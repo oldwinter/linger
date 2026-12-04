@@ -3732,6 +3732,45 @@ paths:
     $ref: '../paths/teamhub-public-web-search.yaml#/backendKey'
   /v0/web-search/default:
     $ref: '../paths/teamhub-public-web-search.yaml#/default'
+  /hooks/v1/{hookId}:
+    parameters:
+      - name: hookId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/webhooks.yaml#/components/schemas/WebhookId'
+    $ref: '../paths/teamhub-public-webhooks.yaml#/inbound'
+  /v0/tenants/{tenantId}/webhooks:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-webhooks.yaml#/collection'
+  /v0/tenants/{tenantId}/webhooks/{hookId}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - name: hookId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/webhooks.yaml#/components/schemas/WebhookId'
+    $ref: '../paths/teamhub-public-webhooks.yaml#/item'
+  /v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - name: hookId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/webhooks.yaml#/components/schemas/WebhookId'
+    $ref: '../paths/teamhub-public-webhooks.yaml#/rotateSecret'
+  /v0/tenants/{tenantId}/webhooks/{hookId}/deliveries:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - name: hookId
+        in: path
+        required: true
+        schema:
+          $ref: '../components/webhooks.yaml#/components/schemas/WebhookId'
+    $ref: '../paths/teamhub-public-webhooks.yaml#/deliveries'
   /v0/work-items/{workItemId}/documents/uploads:
     parameters:
       - $ref: '#/components/parameters/WorkItemId'

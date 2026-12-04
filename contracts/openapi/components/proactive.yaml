@@ -361,11 +361,13 @@ components:
       pattern: "^tsub_[a-f0-9]{32}$"
     TaskSubscriptionSourceType:
       type: string
-      enum: [mail, herdr, github]
+      enum: [mail, herdr, github, linear, webhook]
       x-enum-varnames:
         - TaskSubscriptionSourceMail
         - TaskSubscriptionSourceHerdr
         - TaskSubscriptionSourceGitHub
+        - TaskSubscriptionSourceLinear
+        - TaskSubscriptionSourceWebhook
       description: External thread source family routed to a delegated Task.
     TaskSubscriptionStatus:
       type: string

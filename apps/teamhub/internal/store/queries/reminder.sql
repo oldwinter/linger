@@ -18,19 +18,23 @@ FOR KEY SHARE OF membership;
 SELECT count(*)::bigint
 FROM room_reminders
 WHERE room_id=sqlc.arg(room_id)::text AND tenant_id=sqlc.arg(tenant_id)::text
-  AND (cadence_kind<>'once' OR enabled);
+  AND (cadence_kind NOT IN ('once', 'once_wait') OR enabled);
 
 -- name: CreateRoomReminder :one
 INSERT INTO room_reminders (
     id, tenant_id, room_id, created_by_actor_id, name, instruction, mention_actor_id,
     cadence_kind, timezone, hour, minute, weekdays, interval_minutes, run_at,
+    cron_expression, model_override, precheck_command,
+    wait_event_source, wait_event_key, wait_event_kinds,
     enabled, next_run_at, template_agent_actor_id, template_routine_key, "trigger",
     tracking_item_id, tracking_purpose
 ) VALUES (
     sqlc.arg(id), sqlc.arg(tenant_id), sqlc.arg(room_id), sqlc.arg(created_by_actor_id),
     sqlc.arg(name), sqlc.arg(instruction), sqlc.narg(mention_actor_id), sqlc.narg(cadence_kind), sqlc.arg(timezone),
     sqlc.narg(hour), sqlc.narg(minute), sqlc.narg(weekdays)::text[], sqlc.narg(interval_minutes),
-    sqlc.narg(run_at), sqlc.arg(enabled), sqlc.narg(next_run_at), sqlc.narg(template_agent_actor_id),
+    sqlc.narg(run_at), sqlc.narg(cron_expression), sqlc.narg(model_override), sqlc.narg(precheck_command),
+    sqlc.narg(wait_event_source), sqlc.narg(wait_event_key), sqlc.narg(wait_event_kinds)::text[],
+    sqlc.arg(enabled), sqlc.narg(next_run_at), sqlc.narg(template_agent_actor_id),
     sqlc.narg(template_routine_key), sqlc.narg(trigger_spec)::jsonb,
     sqlc.narg(tracking_item_id), sqlc.narg(tracking_purpose)
 )
@@ -71,6 +75,12 @@ SET name=sqlc.arg(name),
     weekdays=sqlc.narg(weekdays)::text[],
     interval_minutes=sqlc.narg(interval_minutes),
     run_at=sqlc.narg(run_at),
+    cron_expression=sqlc.narg(cron_expression),
+    model_override=sqlc.narg(model_override),
+    precheck_command=sqlc.narg(precheck_command),
+    wait_event_source=sqlc.narg(wait_event_source),
+    wait_event_key=sqlc.narg(wait_event_key),
+    wait_event_kinds=sqlc.narg(wait_event_kinds)::text[],
     enabled=sqlc.arg(enabled),
     next_run_at=sqlc.narg(next_run_at),
     revision=revision+1,
@@ -105,6 +115,17 @@ RETURNING *;
 DELETE FROM room_reminders
 WHERE template_routine_key=sqlc.arg(template_routine_key)::text
 RETURNING *;
+
+-- name: GetDueRoomReminderOccurrence :one
+-- Reads a due occurrence without locking so an optional precheck command can
+-- run before acquiring the row lock.
+SELECT reminder.*
+FROM room_reminders reminder
+JOIN rooms room ON room.id=reminder.room_id AND room.tenant_id=reminder.tenant_id
+WHERE reminder.id=sqlc.arg(id)::text
+  AND reminder.enabled
+  AND reminder.next_run_at=sqlc.arg(due_at)::timestamptz
+  AND room.deleted_at IS NULL;
 
 -- name: LockDueRoomReminderOccurrence :one
 -- Locks one scheduled occurrence. An edited, paused, deleted, or already advanced
@@ -290,4 +311,61 @@ SELECT
 UPDATE room_reminders
 SET enabled=false, next_run_at=NULL, revision=revision+1, updated_at=clock_timestamp()
 WHERE template_agent_actor_id=$1
+RETURNING *;
+
+-- name: RecordRoomReminderFireOutcome :exec
+UPDATE room_reminders
+SET last_fire_status=sqlc.arg(last_fire_status)::text,
+    last_fire_at=sqlc.arg(last_fire_at)::timestamptz,
+    last_fire_detail=sqlc.arg(last_fire_detail)::text,
+    updated_at=clock_timestamp()
+WHERE id=sqlc.arg(id)::text;
+
+-- name: ListMatchingOnceWaitReminders :many
+-- Active once_wait Routines belonging to a Room the event owner participates in
+-- whose wait_event_source and wait_event_key match the incoming event.
+SELECT reminder.*
+FROM room_reminders reminder
+JOIN rooms room
+  ON room.id = reminder.room_id
+ AND room.tenant_id = reminder.tenant_id
+ AND room.deleted_at IS NULL
+WHERE reminder.tenant_id = sqlc.arg(tenant_id)::text
+  AND reminder.cadence_kind = 'once_wait'
+  AND reminder.enabled
+  AND reminder.wait_event_source = sqlc.arg(wait_event_source)::text
+  AND reminder.wait_event_key = sqlc.arg(wait_event_key)::text
+  AND EXISTS (
+      SELECT 1
+      FROM active_room_members member
+      WHERE member.room_id = reminder.room_id
+        AND member.tenant_id = reminder.tenant_id
+        AND member.actor_id = sqlc.arg(owner_actor_id)::text
+  )
+ORDER BY reminder.created_at ASC, reminder.id ASC;
+
+-- name: LockActiveOnceWaitReminder :one
+SELECT reminder.*
+FROM room_reminders reminder
+JOIN rooms room
+  ON room.id = reminder.room_id
+ AND room.tenant_id = reminder.tenant_id
+ AND room.deleted_at IS NULL
+WHERE reminder.id = sqlc.arg(id)::text
+  AND reminder.tenant_id = sqlc.arg(tenant_id)::text
+  AND reminder.cadence_kind = 'once_wait'
+  AND reminder.enabled
+FOR UPDATE OF reminder;
+
+-- name: FinishOnceWaitReminder :one
+UPDATE room_reminders
+SET enabled = false,
+    next_run_at = NULL,
+    last_fire_status = sqlc.arg(last_fire_status)::text,
+    last_fire_at = sqlc.arg(last_fire_at)::timestamptz,
+    last_fire_detail = sqlc.arg(last_fire_detail)::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = sqlc.arg(id)::text
+  AND enabled
 RETURNING *;

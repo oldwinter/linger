@@ -20,14 +20,19 @@ type SubscriptionSourceType string
 
 // Supported external thread source types for Task Subscriptions.
 const (
-	SubscriptionSourceMail   SubscriptionSourceType = "mail"
-	SubscriptionSourceHerdr  SubscriptionSourceType = "herdr"
-	SubscriptionSourceGitHub SubscriptionSourceType = "github"
+	SubscriptionSourceMail    SubscriptionSourceType = "mail"
+	SubscriptionSourceHerdr   SubscriptionSourceType = "herdr"
+	SubscriptionSourceGitHub  SubscriptionSourceType = "github"
+	SubscriptionSourceLinear  SubscriptionSourceType = "linear"
+	SubscriptionSourceWebhook SubscriptionSourceType = "webhook"
 )
 
-// SourceGitHub is the proactive event source name for GitHub issue and pull
-// request events.
-const SourceGitHub = "github"
+// Proactive event source names for GitHub, Linear, and generic Webhook events.
+const (
+	SourceGitHub  = "github"
+	SourceLinear  = "linear"
+	SourceWebhook = "webhook"
+)
 
 // ErrInvalidSubscriptionKey means an external source identifier cannot be
 // normalized into a valid canonical SubscriptionKey.
@@ -51,6 +56,24 @@ type GitHubRef struct {
 	Number    int64  `json:"number"`
 	EventType string `json:"event_type,omitempty"`
 	CommentID string `json:"comment_id,omitempty"`
+}
+
+// LinearRef identifies one Linear issue carried on a proactive Event.
+type LinearRef struct {
+	TeamKey   string `json:"team_key"`
+	Number    int64  `json:"number"`
+	EventType string `json:"event_type,omitempty"`
+	CommentID string `json:"comment_id,omitempty"`
+}
+
+// WebhookRef identifies one inbound Webhook delivery and optional subject
+// folding key carried on a proactive Event.
+type WebhookRef struct {
+	WebhookID  string `json:"webhook_id"`
+	Adapter    string `json:"adapter"`
+	EventType  string `json:"event_type,omitempty"`
+	SubjectKey string `json:"subject_key,omitempty"`
+	DeliveryID string `json:"delivery_id,omitempty"`
 }
 
 // EventActorKind classifies who or what produced an outside proactive event.
@@ -95,6 +118,10 @@ func NormalizeSubscriptionSourceType(rawSource string) (SubscriptionSourceType, 
 		return SubscriptionSourceHerdr, true
 	case SourceGitHub, "github_issue", "github_pr", "github_pull_request":
 		return SubscriptionSourceGitHub, true
+	case SourceLinear, "linear_issue", "linear_comment":
+		return SubscriptionSourceLinear, true
+	case SourceWebhook, "webhook_event":
+		return SubscriptionSourceWebhook, true
 	default:
 		return "", false
 	}
@@ -123,6 +150,10 @@ func NormalizeSubscriptionKey(rawSource, rawAccount, rawExternalID string) (Subs
 		return normalizeHerdrFromParts(account, externalID)
 	case SubscriptionSourceGitHub:
 		return NormalizeGitHubSubscriptionKey(externalID)
+	case SubscriptionSourceLinear:
+		return NormalizeLinearSubscriptionKey(externalID)
+	case SubscriptionSourceWebhook:
+		return normalizeWebhookFromParts(account, externalID)
 	default:
 		return SubscriptionKey{}, ErrInvalidSubscriptionKey
 	}
@@ -164,6 +195,20 @@ func SubscriptionKeyFromEvent(event Event) (SubscriptionKey, bool, error) {
 			return key, true, err
 		}
 		key, err := NormalizeGitHubSubscriptionKey(event.ExternalID)
+		return key, true, err
+	case SubscriptionSourceLinear:
+		if event.Linear != nil {
+			key, err := NormalizeLinearIssueKey(event.Linear.TeamKey, event.Linear.Number)
+			return key, true, err
+		}
+		key, err := NormalizeLinearSubscriptionKey(event.ExternalID)
+		return key, true, err
+	case SubscriptionSourceWebhook:
+		if event.Webhook != nil && strings.TrimSpace(event.Webhook.SubjectKey) != "" {
+			key, err := NormalizeWebhookSubscriptionKey(event.Webhook.WebhookID, event.Webhook.SubjectKey)
+			return key, true, err
+		}
+		key, err := normalizeWebhookFromParts(event.WebhookEndpointID, event.ExternalID)
 		return key, true, err
 	default:
 		return SubscriptionKey{}, false, nil
@@ -449,19 +494,149 @@ func truncateDisplayLabel(label string) string {
 	return string([]rune(label)[:maxDisplayLabelRunes])
 }
 
+// NormalizeLinearIssueKey validates and normalizes an explicit Linear team key
+// and issue number into canonical lowercase "<team>-<number>" with an
+// uppercase display label "<TEAM>-<number>".
+func NormalizeLinearIssueKey(teamKey string, number int64) (SubscriptionKey, error) {
+	normTeam := strings.ToLower(strings.TrimSpace(teamKey))
+	if !validLinearTeamKey(normTeam) || number < 1 {
+		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	numStr := strconv.FormatInt(number, 10)
+	normalized := normTeam + "-" + numStr
+	return SubscriptionKey{
+		SourceType:    SubscriptionSourceLinear,
+		NormalizedKey: normalized,
+		DisplayLabel:  strings.ToUpper(normTeam) + "-" + numStr,
+	}, nil
+}
+
+// NormalizeLinearSubscriptionKey parses and normalizes a Linear issue key
+// ("ENG-42", "eng-42", or a linear.app issue URL) into canonical lowercase
+// "<team>-<number>".
+func NormalizeLinearSubscriptionKey(raw string) (SubscriptionKey, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || hasControlOrSpace(trimmed) {
+		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		parsed, err := url.Parse(trimmed)
+		if err != nil {
+			return SubscriptionKey{}, ErrInvalidSubscriptionKey
+		}
+		host := strings.ToLower(parsed.Hostname())
+		if host != "linear.app" && host != "www.linear.app" {
+			return SubscriptionKey{}, ErrInvalidSubscriptionKey
+		}
+		return parseLinearPath(strings.TrimPrefix(parsed.Path, "/"))
+	}
+	for _, hostPrefix := range []string{"linear.app/", "www.linear.app/"} {
+		if strings.HasPrefix(lower, hostPrefix) {
+			pathPart := trimmed[len(hostPrefix):]
+			if idx := strings.IndexAny(pathPart, "?#"); idx >= 0 {
+				pathPart = pathPart[:idx]
+			}
+			return parseLinearPath(pathPart)
+		}
+	}
+	teamPart, numPart, found := strings.Cut(trimmed, "-")
+	if !found || strings.Contains(numPart, "-") || strings.Contains(numPart, "/") {
+		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	number, err := parsePositiveGitHubNumber(numPart)
+	if err != nil {
+		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	return NormalizeLinearIssueKey(teamPart, number)
+}
+
+func parseLinearPath(rawPath string) (SubscriptionKey, error) {
+	parts := strings.Split(strings.Trim(rawPath, "/"), "/")
+	// Expected forms: "<workspace>/issue/<TEAM>-<NUM>" or "<workspace>/issue/<TEAM>-<NUM>/<slug>"
+	if len(parts) < 3 || len(parts) > 4 || strings.ToLower(parts[1]) != "issue" {
+		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	return NormalizeLinearSubscriptionKey(parts[2])
+}
+
+func validLinearTeamKey(team string) bool {
+	if len(team) == 0 || len(team) > 16 {
+		return false
+	}
+	if team[0] < 'a' || team[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(team); i++ {
+		c := team[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// NormalizeWebhookSubscriptionKey normalizes a webhook endpoint ID and
+// subject_from value into a canonical webhook SubscriptionKey
+// ("<webhookID>:<subject>", or "<subject>" when webhookID is empty).
+func NormalizeWebhookSubscriptionKey(webhookID, subject string) (SubscriptionKey, error) {
+	hook := strings.ToLower(strings.TrimSpace(webhookID))
+	subj := strings.ToLower(strings.TrimSpace(subject))
+	if subj == "" || hasControlOrSpace(subj) {
+		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	normalized := subj
+	if hook != "" {
+		if hasControlOrSpace(hook) || strings.ContainsAny(hook, ":/\\") || len(hook) > 128 {
+			return SubscriptionKey{}, ErrInvalidSubscriptionKey
+		}
+		prefix := hook + ":"
+		subj = strings.TrimPrefix(subj, prefix)
+		if subj == "" {
+			return SubscriptionKey{}, ErrInvalidSubscriptionKey
+		}
+		normalized = prefix + subj
+	}
+	if utf8.RuneCountInString(normalized) > maxNormalizedKeyRunes {
+		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	return SubscriptionKey{
+		SourceType:    SubscriptionSourceWebhook,
+		NormalizedKey: normalized,
+		DisplayLabel:  truncateDisplayLabel(normalized),
+	}, nil
+}
+
+func normalizeWebhookFromParts(webhookID, externalID string) (SubscriptionKey, error) {
+	hook := strings.TrimSpace(webhookID)
+	ext := strings.TrimSpace(externalID)
+	if ext == "" {
+		return SubscriptionKey{}, ErrInvalidSubscriptionKey
+	}
+	if hook != "" {
+		return NormalizeWebhookSubscriptionKey(hook, ext)
+	}
+	if prefix, subj, found := strings.Cut(ext, ":"); found && strings.HasPrefix(strings.ToLower(prefix), "wh_") {
+		return NormalizeWebhookSubscriptionKey(prefix, subj)
+	}
+	return NormalizeWebhookSubscriptionKey("", ext)
+}
+
 // GitHubEventInput builds a structured GitHub issue/PR proactive Event.
 type GitHubEventInput struct {
-	Grant        *reminder.GrantReference
-	TenantID     string
-	OwnerActorID string
-	Owner        string
-	Repo         string
-	Number       int64
-	EventType    string
-	CommentID    string
-	State        string
-	Summary      string
-	Actor        *EventActor
+	Grant             *reminder.GrantReference
+	WebhookEndpointID string
+	TenantID          string
+	OwnerActorID      string
+	Owner             string
+	Repo              string
+	Number            int64
+	EventType         string
+	CommentID         string
+	State             string
+	Summary           string
+	Urgent            bool
+	Actor             *EventActor
 }
 
 // GitHubEvent constructs a proactive Event for a GitHub issue or pull request
@@ -480,21 +655,139 @@ func GitHubEvent(input GitHubEventInput) (Event, error) {
 		state = strings.TrimSpace(input.CommentID)
 	}
 	return Event{
-		Grant:        input.Grant,
-		TenantID:     input.TenantID,
-		OwnerActorID: input.OwnerActorID,
-		Source:       SourceGitHub,
-		ExternalID:   key.NormalizedKey,
-		State:        state,
-		Kind:         kind,
-		Summary:      strings.TrimSpace(input.Summary),
-		Actor:        input.Actor,
+		Grant:             input.Grant,
+		WebhookEndpointID: strings.TrimSpace(input.WebhookEndpointID),
+		TenantID:          input.TenantID,
+		OwnerActorID:      input.OwnerActorID,
+		Source:            SourceGitHub,
+		ExternalID:        key.NormalizedKey,
+		State:             state,
+		Kind:              kind,
+		Summary:           strings.TrimSpace(input.Summary),
+		Urgent:            input.Urgent,
+		Actor:             input.Actor,
 		GitHub: &GitHubRef{
 			Owner:     strings.ToLower(strings.TrimSpace(input.Owner)),
 			Repo:      strings.ToLower(strings.TrimSpace(input.Repo)),
 			Number:    input.Number,
 			EventType: kind,
 			CommentID: strings.TrimSpace(input.CommentID),
+		},
+	}, nil
+}
+
+// LinearEventInput builds a structured Linear issue/comment proactive Event.
+type LinearEventInput struct {
+	Grant             *reminder.GrantReference
+	WebhookEndpointID string
+	TenantID          string
+	OwnerActorID      string
+	TeamKey           string
+	Number            int64
+	EventType         string
+	CommentID         string
+	State             string
+	Summary           string
+	Urgent            bool
+	Actor             *EventActor
+}
+
+// LinearEvent constructs a proactive Event for a Linear issue or comment event
+// with normalized ExternalID ("<team>-<number>") and structured LinearRef + Actor.
+func LinearEvent(input LinearEventInput) (Event, error) {
+	key, err := NormalizeLinearIssueKey(input.TeamKey, input.Number)
+	if err != nil {
+		return Event{}, err
+	}
+	kind := strings.TrimSpace(input.EventType)
+	if kind == "" {
+		kind = "issue_updated"
+	}
+	state := strings.TrimSpace(input.State)
+	if state == "" {
+		state = strings.TrimSpace(input.CommentID)
+	}
+	return Event{
+		Grant:             input.Grant,
+		WebhookEndpointID: strings.TrimSpace(input.WebhookEndpointID),
+		TenantID:          input.TenantID,
+		OwnerActorID:      input.OwnerActorID,
+		Source:            SourceLinear,
+		ExternalID:        key.NormalizedKey,
+		State:             state,
+		Kind:              kind,
+		Summary:           strings.TrimSpace(input.Summary),
+		Urgent:            input.Urgent,
+		Actor:             input.Actor,
+		Linear: &LinearRef{
+			TeamKey:   strings.ToLower(strings.TrimSpace(input.TeamKey)),
+			Number:    input.Number,
+			EventType: kind,
+			CommentID: strings.TrimSpace(input.CommentID),
+		},
+	}, nil
+}
+
+// WebhookEventInput builds a structured generic inbound Webhook proactive Event.
+type WebhookEventInput struct {
+	WebhookEndpointID string
+	TenantID          string
+	OwnerActorID      string
+	Adapter           string
+	EventType         string
+	SubjectKey        string
+	DeliveryID        string
+	State             string
+	Summary           string
+	Urgent            bool
+	Actor             *EventActor
+}
+
+// WebhookEvent constructs a proactive Event for an inbound Webhook delivery.
+func WebhookEvent(input WebhookEventInput) (Event, error) {
+	hookID := strings.TrimSpace(input.WebhookEndpointID)
+	if hookID == "" {
+		return Event{}, ErrInvalidEvent
+	}
+	externalID := strings.TrimSpace(input.DeliveryID)
+	var subjectNorm string
+	if strings.TrimSpace(input.SubjectKey) != "" {
+		key, err := NormalizeWebhookSubscriptionKey(hookID, input.SubjectKey)
+		if err != nil {
+			return Event{}, err
+		}
+		subjectNorm = key.NormalizedKey
+		externalID = key.NormalizedKey
+	} else if externalID != "" {
+		externalID = hookID + ":" + externalID
+	} else {
+		return Event{}, ErrInvalidEvent
+	}
+	kind := strings.TrimSpace(input.EventType)
+	if kind == "" {
+		kind = "webhook.call"
+	}
+	state := strings.TrimSpace(input.State)
+	if state == "" {
+		state = strings.TrimSpace(input.DeliveryID)
+	}
+	return Event{
+		WebhookEndpointID: hookID,
+		TenantID:          input.TenantID,
+		OwnerActorID:      input.OwnerActorID,
+		Source:            SourceWebhook,
+		ExternalID:        externalID,
+		State:             state,
+		Kind:              kind,
+		Summary:           strings.TrimSpace(input.Summary),
+		Urgent:            input.Urgent,
+		Actor:             input.Actor,
+		Webhook: &WebhookRef{
+			WebhookID:  hookID,
+			Adapter:    strings.ToLower(strings.TrimSpace(input.Adapter)),
+			EventType:  kind,
+			SubjectKey: subjectNorm,
+			DeliveryID: strings.TrimSpace(input.DeliveryID),
 		},
 	}, nil
 }
@@ -527,6 +820,16 @@ func ClassifyEventActor(event Event) EventActorKind {
 		}
 		if event.Actor != nil && isGitHubBotHandle(event.Actor.Handle) {
 			return EventActorBot
+		}
+	case SubscriptionSourceLinear:
+		if event.Actor != nil && isLinearBotActor(event.Actor) {
+			return EventActorBot
+		}
+	case SubscriptionSourceWebhook:
+		// Generic inbound webhooks are machine-originated by default so
+		// automated alerts never revive ended Tasks.
+		if event.Actor == nil || event.Actor.Kind != EventActorHuman {
+			return EventActorAutomated
 		}
 	case SubscriptionSourceMail:
 		if event.Actor != nil && event.Actor.Email != "" && isAutomatedMailAddress(event.Actor.Email) {
@@ -595,6 +898,20 @@ func isGitHubBotHandle(handle string) bool {
 	default:
 		return false
 	}
+}
+
+func isLinearBotActor(actor *EventActor) bool {
+	if actor == nil {
+		return false
+	}
+	handle := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(actor.Handle, "@")))
+	if strings.HasSuffix(handle, "[bot]") || strings.HasSuffix(handle, "-bot") || handle == "linear" {
+		return true
+	}
+	if actor.Email != "" && isAutomatedMailAddress(actor.Email) {
+		return true
+	}
+	return false
 }
 
 func isAutomatedMailAddress(email string) bool {

@@ -28,6 +28,34 @@ func CheckComputer(ctx context.Context, queries *store.Queries, tenantID, ownerA
 	return err
 }
 
+// CheckWebhookEndpoint returns ErrWebhookRevoked unless webhookID is an
+// enabled Webhook Endpoint owned by ownerActorID in tenantID.
+func CheckWebhookEndpoint(ctx context.Context, queries *store.Queries, tenantID, ownerActorID, webhookID string) error {
+	enabled, err := queries.IsWebhookEndpointAuthorized(ctx, store.IsWebhookEndpointAuthorizedParams{
+		ID:           webhookID,
+		TenantID:     tenantID,
+		OwnerActorID: ownerActorID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !enabled) {
+		return ErrWebhookRevoked
+	}
+	return err
+}
+
+// CheckPendingWakeAuthorized reports whether a stored proactive pending wake's
+// authority (Local Computer, Webhook Endpoint, or app connection grant) still
+// admits delivery.
+func CheckPendingWakeAuthorized(ctx context.Context, queries *store.Queries, wake store.ProactivePendingWake) (bool, error) {
+	if wake.WebhookEndpointID.Valid {
+		err := CheckWebhookEndpoint(ctx, queries, wake.TenantID, wake.AuthorActorID, wake.WebhookEndpointID.String)
+		if errors.Is(err, ErrWebhookRevoked) {
+			return false, nil
+		}
+		return err == nil, err
+	}
+	return WakeAuthorized(ctx, queries, wake.Source, wake.TenantID, wake.AuthorActorID, wake.AgentActorID, wake.ConnectionGrant, wake.LocalComputerID)
+}
+
 // WakeAuthorized reports whether a queued wake's authority still admits it: the
 // Local Computer that observed its event, still owned by the Human who speaks
 // the wake, or else the exact connection grant generation, for this tenant and

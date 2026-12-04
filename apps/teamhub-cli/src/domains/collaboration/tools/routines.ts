@@ -115,6 +115,69 @@ const onceScheduleSchema = z
     "Post once at a set time, for example a check before a meeting; the Routine is done afterwards.",
   );
 
+const cronScheduleSchema = z
+  .object({
+    kind: z
+      .literal("cron")
+      .describe("Repeat on a standard 5-field cron schedule."),
+    cron_expression: z
+      .string()
+      .min(9)
+      .max(120)
+      .describe(
+        'Standard 5-field cron expression ("minute hour dom month dow"), for example "*/15 9-18 * * 1-5".',
+      ),
+    timezone: timezoneSchema.optional(),
+  })
+  .strict()
+  .describe(
+    "Repeat on a standard 5-field cron schedule evaluated in timezone (defaults to UTC).",
+  );
+
+const waitEventSourceSchema = z.enum(["github", "linear", "webhook"]);
+
+const onceWaitScheduleSchema = z
+  .object({
+    kind: z
+      .literal("once_wait")
+      .describe(
+        "Fire once on the first matching external event or at run_at, whichever comes first.",
+      ),
+    wait_event_source: waitEventSourceSchema.describe(
+      "External event source family watched by this Routine.",
+    ),
+    wait_event_key: z
+      .string()
+      .min(1)
+      .max(512)
+      .describe(
+        "Normalized external event subject key, for example owner/repo#42 or eng-123.",
+      ),
+    wait_event_kinds: z
+      .array(
+        z
+          .string()
+          .min(1)
+          .max(64)
+          .describe("One external event kind that triggers this Routine."),
+      )
+      .min(1)
+      .max(32)
+      .optional()
+      .describe("Optional list of event kinds that trigger this Routine."),
+    run_at: z
+      .string()
+      .datetime({ offset: true })
+      .describe(
+        "Future deadline in RFC 3339 with offset; fires at deadline if no matching event arrives first.",
+      ),
+    timezone: timezoneSchema.optional(),
+  })
+  .strict()
+  .describe(
+    "Wait once for a matching external event or until run_at, then automatically disable.",
+  );
+
 export const routineScheduleSchema = z
   .discriminatedUnion("kind", [
     dailyScheduleSchema,
@@ -122,10 +185,43 @@ export const routineScheduleSchema = z
     intervalScheduleSchema,
     hourlyIntervalScheduleSchema,
     onceScheduleSchema,
+    cronScheduleSchema,
+    onceWaitScheduleSchema,
   ])
   .describe(
-    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at.",
+    "When the Routine posts. daily and weekly use a clock time and timezone. every_n_minutes (or compatibility alias every_n_hours) repeats from now. once posts a single time at run_at. cron evaluates a 5-field cron expression. once_wait fires once on a matching event or at the run_at deadline.",
   );
+
+const modelOverrideSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^\S+$/u, "model_override must not contain whitespace.")
+  .describe("Optional model or tier override used when this Routine fires.");
+
+const precheckCommandSchema = z
+  .string()
+  .min(1)
+  .max(1000)
+  .refine(
+    (value) => !/[\r\n\0]/u.test(value),
+    "precheck_command must be a single line.",
+  )
+  .describe(
+    "Optional precheck command; non-zero exit records skipped_precheck without waking an Agent.",
+  );
+
+const lastFireStatusSchema = z
+  .enum([
+    "fired",
+    "skipped_precheck",
+    "skipped_overlap",
+    "skipped_inactive",
+    "skipped_closed",
+    "event_triggered",
+    "deadline_triggered",
+  ])
+  .describe("Outcome recorded on the most recent Routine evaluation.");
 
 const mentionSchema = teamHubIdSchema.describe(
   'Omit to post plain text. Use "self" to wake yourself. Otherwise pass the actor id of an Agent still in this room.',
@@ -162,6 +258,21 @@ export const routineSchema = z
       .describe(
         "Present instead of schedule on an app listener. It can only be paused and enabled, and goes away when the Human revokes your access to the app.",
       ),
+    model_override: modelOverrideSchema.optional(),
+    precheck_command: precheckCommandSchema.optional(),
+    last_fire_status: lastFireStatusSchema.optional(),
+    last_fire_at: z
+      .string()
+      .min(1)
+      .describe("UTC timestamp of the most recent Routine evaluation.")
+      .optional(),
+    last_fire_detail: z
+      .string()
+      .max(500)
+      .describe(
+        "Short diagnostic detail from the most recent Routine evaluation.",
+      )
+      .optional(),
     enabled: z.boolean().describe("Whether the Routine will post on schedule."),
     next_run_at: z
       .string()
@@ -195,6 +306,8 @@ export const createRoutineInputSchema = z
       .describe("The message posted in this room when the Routine fires."),
     schedule: routineScheduleSchema,
     mention_actor_id: mentionSchema.optional(),
+    model_override: modelOverrideSchema.optional(),
+    precheck_command: precheckCommandSchema.optional(),
     tracking_item_id: z
       .string()
       .regex(/^ti_[a-f0-9]{32}$/u)
@@ -253,6 +366,22 @@ export const updateRoutineInputSchema = z
     schedule: routineScheduleSchema
       .optional()
       .describe("New schedule. Omit to keep the current one."),
+    model_override: z
+      .union([
+        modelOverrideSchema,
+        z.null().describe("Clear the model override."),
+      ])
+      .optional()
+      .describe(
+        "Omit to keep, set to override the model/tier, or null to clear.",
+      ),
+    precheck_command: z
+      .union([
+        precheckCommandSchema,
+        z.null().describe("Clear the precheck command."),
+      ])
+      .optional()
+      .describe("Omit to keep, set a precheck command, or null to clear."),
     enabled: z
       .boolean()
       .optional()
@@ -266,6 +395,8 @@ export const updateRoutineInputSchema = z
         input.instruction,
         input.mention_actor_id,
         input.schedule,
+        input.model_override,
+        input.precheck_command,
         input.enabled,
       ].some((value) => value !== undefined),
     "Provide at least one field to change.",

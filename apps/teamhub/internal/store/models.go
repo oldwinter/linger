@@ -1489,6 +1489,7 @@ type ProactivePendingWake struct {
 	LocalComputerID         pgtype.Text        `json:"local_computer_id"`
 	DeliverAt               pgtype.Timestamptz `json:"deliver_at"`
 	Urgent                  bool               `json:"urgent"`
+	WebhookEndpointID       pgtype.Text        `json:"webhook_endpoint_id"`
 }
 
 type ProactivePotentialItem struct {
@@ -1758,6 +1759,15 @@ type RoomReminder struct {
 	TrackingItemID       pgtype.Text        `json:"tracking_item_id"`
 	TrackingPurpose      pgtype.Text        `json:"tracking_purpose"`
 	IntervalMinutes      pgtype.Int4        `json:"interval_minutes"`
+	CronExpression       pgtype.Text        `json:"cron_expression"`
+	ModelOverride        pgtype.Text        `json:"model_override"`
+	PrecheckCommand      pgtype.Text        `json:"precheck_command"`
+	WaitEventSource      pgtype.Text        `json:"wait_event_source"`
+	WaitEventKey         pgtype.Text        `json:"wait_event_key"`
+	WaitEventKinds       []string           `json:"wait_event_kinds"`
+	LastFireStatus       pgtype.Text        `json:"last_fire_status"`
+	LastFireAt           pgtype.Timestamptz `json:"last_fire_at"`
+	LastFireDetail       string             `json:"last_fire_detail"`
 }
 
 type RoomRoutineListener struct {
@@ -2235,6 +2245,40 @@ type WebSearchSetting struct {
 	Singleton      bool               `json:"singleton"`
 	DefaultBackend pgtype.Text        `json:"default_backend"`
 	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
+type WebhookDelivery struct {
+	ID             string             `json:"id"`
+	WebhookID      string             `json:"webhook_id"`
+	TenantID       string             `json:"tenant_id"`
+	OwnerActorID   string             `json:"owner_actor_id"`
+	Adapter        string             `json:"adapter"`
+	EventType      string             `json:"event_type"`
+	SubjectKey     string             `json:"subject_key"`
+	DedupeKey      string             `json:"dedupe_key"`
+	Status         string             `json:"status"`
+	HttpStatus     int32              `json:"http_status"`
+	PayloadSummary []byte             `json:"payload_summary"`
+	ErrorCode      string             `json:"error_code"`
+	ReceivedAt     pgtype.Timestamptz `json:"received_at"`
+}
+
+type WebhookEndpoint struct {
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	Name             string             `json:"name"`
+	TargetRoomID     pgtype.Text        `json:"target_room_id"`
+	TargetAgentID    pgtype.Text        `json:"target_agent_id"`
+	Adapter          string             `json:"adapter"`
+	SecretCiphertext []byte             `json:"secret_ciphertext"`
+	SecretEpoch      int64              `json:"secret_epoch"`
+	FiltersJson      []byte             `json:"filters_json"`
+	RateLimitPerHour int32              `json:"rate_limit_per_hour"`
+	Enabled          bool               `json:"enabled"`
+	CreatedByActorID string             `json:"created_by_actor_id"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
 }
 
 type WikiCurrentSource struct {

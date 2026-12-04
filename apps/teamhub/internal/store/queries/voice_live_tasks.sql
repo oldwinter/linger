@@ -83,7 +83,7 @@ WHERE registration.actor_id=sqlc.arg(actor_id)::text AND registration.tenant_id=
 
 -- name: ListVoiceLiveRoomPendingWakes :many
 -- Proactive wakes ready to tell during a live call in this Room, oldest first.
-SELECT id,source,body,connection_grant,local_computer_id,author_actor_id,agent_actor_id,tenant_id FROM proactive_pending_wakes
+SELECT id,source,body,connection_grant,local_computer_id,webhook_endpoint_id,author_actor_id,agent_actor_id,tenant_id FROM proactive_pending_wakes
 WHERE room_id=sqlc.arg(room_id)::text AND delivered_at IS NULL
   AND (deliver_at IS NULL OR deliver_at<=clock_timestamp())
 ORDER BY created_at

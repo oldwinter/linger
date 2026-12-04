@@ -99,10 +99,26 @@ func (q *Queries) DeleteExpiredVoiceTranscriptSegments(ctx context.Context, rowL
 	return result.RowsAffected(), nil
 }
 
+const deleteExpiredWebhookDeliveries = `-- name: DeleteExpiredWebhookDeliveries :execrows
+DELETE FROM webhook_deliveries WHERE id IN (
+  SELECT id FROM webhook_deliveries
+  WHERE received_at < now() - interval '7 days'
+  LIMIT $1::int)
+`
+
+// Webhook delivery logs stay for seven days for debugging and audit.
+func (q *Queries) DeleteExpiredWebhookDeliveries(ctx context.Context, rowLimit int32) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredWebhookDeliveries, rowLimit)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteFinishedOneShotRoutines = `-- name: DeleteFinishedOneShotRoutines :execrows
 DELETE FROM room_reminders WHERE id IN (
   SELECT id FROM room_reminders
-  WHERE cadence_kind='once' AND NOT enabled AND updated_at<now()-interval '7 days'
+  WHERE cadence_kind IN ('once', 'once_wait') AND NOT enabled AND updated_at<now()-interval '7 days'
   LIMIT $1::int)
 `
 

@@ -295,6 +295,66 @@ async function respond(request: Request): Promise<Response> {
     });
   if (endpoint.endsWith("/routines/deletion"))
     return Response.json({ deleted: true, routine_id: "routine_one" });
+  if (endpoint.includes("/webhooks")) {
+    const webhookEndpoint = {
+      id: "wh_0123456789abcdef0123456789abcdef",
+      tenant_id: "tenant_one",
+      owner_actor_id: "actor_human",
+      name: "GitHub PRs",
+      ingest_path: "/hooks/v1/wh_0123456789abcdef0123456789abcdef",
+      adapter: "github",
+      secret_epoch: 1,
+      filters: {
+        where: [{ path: "action", op: "eq", value: "opened" }],
+        pick: ["action"],
+        subject_from: "repository.full_name",
+      },
+      rate_limit_per_hour: 200,
+      enabled: !endpoint.endsWith("/updates"),
+      created_by_actor_id: "actor_agent",
+      created_at: "2026-10-27T00:00:00Z",
+      updated_at: "2026-10-27T00:00:00Z",
+    };
+    if (endpoint.endsWith("/api/agent/v1/webhooks")) {
+      return Response.json(
+        {
+          endpoint: webhookEndpoint,
+          secret: "whsec_0123456789abcdef0123456789abcdef",
+        },
+        { status: 201 },
+      );
+    }
+    if (endpoint.endsWith("/webhooks/rotate-secret")) {
+      return Response.json({
+        endpoint: { ...webhookEndpoint, secret_epoch: 2 },
+        secret: "whsec_fedcba9876543210fedcba9876543210",
+      });
+    }
+    if (endpoint.endsWith("/webhooks/query")) {
+      return Response.json({ items: [webhookEndpoint] });
+    }
+    if (endpoint.endsWith("/webhooks/deliveries")) {
+      return Response.json({
+        items: [
+          {
+            id: "whd_0123456789abcdef0123456789abcdef",
+            webhook_id: webhookEndpoint.id,
+            adapter: "github",
+            event_type: "pull_request",
+            subject_key: "oldwinter/linger#42",
+            status: "accepted",
+            http_status: 202,
+            payload_summary: { action: "opened" },
+            received_at: "2026-10-27T00:05:00Z",
+          },
+        ],
+      });
+    }
+    if (endpoint.endsWith("/webhooks/deletion")) {
+      return Response.json({ deleted: true, webhook_id: webhookEndpoint.id });
+    }
+    return Response.json(webhookEndpoint);
+  }
   if (endpoint.includes("/routines")) {
     const routine = {
       id: "routine_one",

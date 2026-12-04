@@ -1,0 +1,298 @@
+package webhook
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// VerifySignature verifies the cryptographic signature (and timestamp replay
+// window, where applicable) of an inbound webhook request according to its
+// configured adapter. All digest comparisons use constant-time hmac.Equal.
+func VerifySignature(adapter Adapter, secret string, headers http.Header, rawBody []byte, now time.Time, replayWindow time.Duration) error {
+	if secret == "" {
+		return ErrSignatureInvalid
+	}
+	if replayWindow <= 0 {
+		replayWindow = DefaultReplayWindow
+	}
+	switch adapter {
+	case AdapterStandard:
+		return verifyStandardSignature(secret, headers, rawBody, now, replayWindow)
+	case AdapterGitHub:
+		return verifyGitHubSignature(secret, headers, rawBody)
+	case AdapterSentry:
+		return verifySentrySignature(secret, headers, rawBody)
+	case AdapterLinear:
+		return verifyLinearSignature(secret, headers, rawBody, now, replayWindow)
+	case AdapterPagerDuty:
+		return verifyPagerDutySignature(secret, headers, rawBody)
+	case AdapterStripe:
+		return verifyStripeSignature(secret, headers, rawBody, now, replayWindow)
+	default:
+		return ErrSignatureInvalid
+	}
+}
+
+// verifyStandardSignature implements the Standard Webhooks HMAC-SHA256 spec:
+// headers webhook-id, webhook-timestamp (Unix seconds), webhook-signature
+// (space-delimited "v1,<base64>"), signing "<id>.<timestamp>.<body>".
+// When webhook-signature is absent, it also accepts X-Webhook-Timestamp +
+// X-Webhook-Signature ("sha256=<hex>" over "<timestamp>.<body>") with the same
+// replay window check.
+func verifyStandardSignature(secret string, headers http.Header, rawBody []byte, now time.Time, replayWindow time.Duration) error {
+	if sigHeader := strings.TrimSpace(headers.Get("webhook-signature")); sigHeader != "" {
+		msgID := strings.TrimSpace(headers.Get("webhook-id"))
+		tsRaw := strings.TrimSpace(headers.Get("webhook-timestamp"))
+		if msgID == "" || tsRaw == "" {
+			return ErrSignatureInvalid
+		}
+		ts, err := parseUnixSeconds(tsRaw)
+		if err != nil {
+			return ErrTimestampReplay
+		}
+		if !withinReplayWindow(ts, now, replayWindow) {
+			return ErrTimestampReplay
+		}
+		key := standardSigningKey(secret)
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte(msgID))
+		mac.Write([]byte("."))
+		mac.Write([]byte(tsRaw))
+		mac.Write([]byte("."))
+		mac.Write(rawBody)
+		expected := mac.Sum(nil)
+
+		for _, token := range strings.Fields(sigHeader) {
+			version, encoded, ok := strings.Cut(token, ",")
+			if !ok || version != "v1" || encoded == "" {
+				continue
+			}
+			got, decErr := base64.StdEncoding.DecodeString(encoded)
+			if decErr != nil {
+				continue
+			}
+			if hmac.Equal(expected, got) {
+				return nil
+			}
+		}
+		return ErrSignatureInvalid
+	}
+
+	// Simple timestamped HMAC fallback: X-Webhook-Timestamp + X-Webhook-Signature: sha256=<hex>
+	tsRaw := strings.TrimSpace(headers.Get("X-Webhook-Timestamp"))
+	sigRaw := strings.TrimSpace(headers.Get("X-Webhook-Signature"))
+	if tsRaw == "" || sigRaw == "" {
+		return ErrSignatureInvalid
+	}
+	ts, err := parseUnixSeconds(tsRaw)
+	if err != nil || !withinReplayWindow(ts, now, replayWindow) {
+		return ErrTimestampReplay
+	}
+	hexSig, ok := cutPrefixFold(sigRaw, "sha256=")
+	if !ok {
+		return ErrSignatureInvalid
+	}
+	got, err := decodeHexSHA256(hexSig)
+	if err != nil {
+		return ErrSignatureInvalid
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(tsRaw))
+	mac.Write([]byte("."))
+	mac.Write(rawBody)
+	if !hmac.Equal(mac.Sum(nil), got) {
+		return ErrSignatureInvalid
+	}
+	return nil
+}
+
+func standardSigningKey(secret string) []byte {
+	if trimmed, ok := strings.CutPrefix(secret, "whsec_"); ok && trimmed != "" {
+		if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(decoded) > 0 {
+			return decoded
+		}
+	}
+	return []byte(secret)
+}
+
+// verifyGitHubSignature verifies GitHub's X-Hub-Signature-256 ("sha256=<hex>").
+func verifyGitHubSignature(secret string, headers http.Header, rawBody []byte) error {
+	header := strings.TrimSpace(headers.Get("X-Hub-Signature-256"))
+	hexSig, ok := cutPrefixFold(header, "sha256=")
+	if !ok {
+		return ErrSignatureInvalid
+	}
+	got, err := decodeHexSHA256(hexSig)
+	if err != nil {
+		return ErrSignatureInvalid
+	}
+	expected := computeHMACSHA256([]byte(secret), rawBody)
+	if !hmac.Equal(expected, got) {
+		return ErrSignatureInvalid
+	}
+	return nil
+}
+
+// verifySentrySignature verifies Sentry's Sentry-Hook-Signature (<hex>).
+func verifySentrySignature(secret string, headers http.Header, rawBody []byte) error {
+	header := strings.TrimSpace(headers.Get("Sentry-Hook-Signature"))
+	got, err := decodeHexSHA256(header)
+	if err != nil {
+		return ErrSignatureInvalid
+	}
+	expected := computeHMACSHA256([]byte(secret), rawBody)
+	if !hmac.Equal(expected, got) {
+		return ErrSignatureInvalid
+	}
+	return nil
+}
+
+// verifyLinearSignature verifies Linear's Linear-Signature (<hex>) and, when
+// the payload carries webhookTimestamp, enforces replay window protection.
+func verifyLinearSignature(secret string, headers http.Header, rawBody []byte, now time.Time, replayWindow time.Duration) error {
+	header := strings.TrimSpace(headers.Get("Linear-Signature"))
+	got, err := decodeHexSHA256(header)
+	if err != nil {
+		return ErrSignatureInvalid
+	}
+	expected := computeHMACSHA256([]byte(secret), rawBody)
+	if !hmac.Equal(expected, got) {
+		return ErrSignatureInvalid
+	}
+	var tsProbe struct {
+		WebhookTimestamp *int64 `json:"webhookTimestamp"`
+	}
+	if json.Unmarshal(rawBody, &tsProbe) == nil && tsProbe.WebhookTimestamp != nil {
+		rawTS := *tsProbe.WebhookTimestamp
+		var ts time.Time
+		if rawTS >= 1_000_000_000_000 {
+			ts = time.UnixMilli(rawTS).UTC()
+		} else {
+			ts = time.Unix(rawTS, 0).UTC()
+		}
+		if !withinReplayWindow(ts, now, replayWindow) {
+			return ErrTimestampReplay
+		}
+	}
+	return nil
+}
+
+// verifyPagerDutySignature verifies PagerDuty v3 X-PagerDuty-Signature
+// (comma-separated "v1=<hex>" digests).
+func verifyPagerDutySignature(secret string, headers http.Header, rawBody []byte) error {
+	header := strings.TrimSpace(headers.Get("X-PagerDuty-Signature"))
+	if header == "" {
+		return ErrSignatureInvalid
+	}
+	expected := computeHMACSHA256([]byte(secret), rawBody)
+	for _, item := range strings.Split(header, ",") {
+		trimmed := strings.TrimSpace(item)
+		hexSig, ok := cutPrefixFold(trimmed, "v1=")
+		if !ok {
+			continue
+		}
+		got, err := decodeHexSHA256(hexSig)
+		if err != nil {
+			continue
+		}
+		if hmac.Equal(expected, got) {
+			return nil
+		}
+	}
+	return ErrSignatureInvalid
+}
+
+// verifyStripeSignature verifies Stripe's Stripe-Signature header
+// ("t=<unix_seconds>,v1=<hex>[,v1=<hex>...]") with timestamp replay check.
+func verifyStripeSignature(secret string, headers http.Header, rawBody []byte, now time.Time, replayWindow time.Duration) error {
+	header := strings.TrimSpace(headers.Get("Stripe-Signature"))
+	if header == "" {
+		return ErrSignatureInvalid
+	}
+	var tsRaw string
+	var sigs [][]byte
+	for _, part := range strings.Split(header, ",") {
+		key, val, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(key) {
+		case "t":
+			tsRaw = strings.TrimSpace(val)
+		case "v1":
+			if decoded, err := decodeHexSHA256(strings.TrimSpace(val)); err == nil {
+				sigs = append(sigs, decoded)
+			}
+		}
+	}
+	if tsRaw == "" || len(sigs) == 0 {
+		return ErrSignatureInvalid
+	}
+	ts, err := parseUnixSeconds(tsRaw)
+	if err != nil || !withinReplayWindow(ts, now, replayWindow) {
+		return ErrTimestampReplay
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(tsRaw))
+	mac.Write([]byte("."))
+	mac.Write(rawBody)
+	expected := mac.Sum(nil)
+	for _, got := range sigs {
+		if hmac.Equal(expected, got) {
+			return nil
+		}
+	}
+	return ErrSignatureInvalid
+}
+
+func computeHMACSHA256(key, data []byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write(data)
+	return mac.Sum(nil)
+}
+
+func decodeHexSHA256(raw string) ([]byte, error) {
+	if len(raw) != 64 {
+		return nil, ErrSignatureInvalid
+	}
+	decoded, err := hex.DecodeString(raw)
+	if err != nil || len(decoded) != sha256.Size {
+		return nil, ErrSignatureInvalid
+	}
+	return decoded, nil
+}
+
+func parseUnixSeconds(raw string) (time.Time, error) {
+	sec, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}, ErrTimestampReplay
+	}
+	return time.Unix(sec, 0).UTC(), nil
+}
+
+func withinReplayWindow(ts, now time.Time, window time.Duration) bool {
+	diff := now.UTC().Sub(ts.UTC())
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= window
+}
+
+func cutPrefixFold(s, prefix string) (string, bool) {
+	if len(s) < len(prefix) || !strings.EqualFold(s[:len(prefix)], prefix) {
+		return "", false
+	}
+	return s[len(prefix):], true
+}
+
+// scalarFloatIntEqual is kept local to filter.go; math import guard here for
+// future numeric checks if needed.
+var _ = math.Abs

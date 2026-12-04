@@ -40,6 +40,8 @@ export const workItemsViewMessages = defineMessages("workItemsView", {
   subscriptionSourceMail: "Mail",
   subscriptionSourceHerdr: "herdr",
   subscriptionSourceGitHub: "GitHub",
+  subscriptionSourceLinear: "Linear",
+  subscriptionSourceWebhook: "Webhook",
   subscriptionStatusActive: "Active",
   subscriptionStatusDroppedByOwner: "Unsubscribed by you",
   subscriptionStatusDroppedByAnotherMe: "Unsubscribed by Another Me",

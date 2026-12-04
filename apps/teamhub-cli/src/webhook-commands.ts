@@ -1,0 +1,766 @@
+import type {
+  CommandArguments,
+  CommandDefinition,
+  CommandInputReader,
+  CommandOption,
+} from "./command-definition.js";
+import {
+  assertPositionals,
+  jsonSource,
+  option,
+  values,
+} from "./command-input.js";
+import { displayText } from "./display-text.js";
+import { CliError } from "./errors.js";
+import { teamHubData } from "./http-client.js";
+import {
+  conflictingFlags,
+  echo,
+  flagOutOfRange,
+  invalidFlag,
+  missingFlag,
+} from "./input-issues.js";
+
+type Json = Record<string, unknown>;
+
+const webhookAdapters = [
+  "standard",
+  "github",
+  "sentry",
+  "linear",
+  "pagerduty",
+  "stripe",
+] as const;
+
+const webhookUnavailableInTask =
+  "A Task cannot create or manage inbound webhooks. Say what you need in your final reply; the Meta can manage webhooks.";
+
+const line = (value: unknown) =>
+  displayText(value ?? "—")
+    .replace(/\s+/gu, " ")
+    .trim();
+
+const flag = (description: string, repeatable = false): CommandOption => ({
+  description,
+  ...(repeatable ? { repeatable: true } : {}),
+});
+
+const optional = (field: string, value: unknown): Json =>
+  value === undefined ? {} : { [field]: value };
+
+function parseIntegerFlag(
+  value: string | undefined,
+  label: string,
+  min: number,
+  max: number,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (
+    !/^(?:0|[1-9]\d*)$/u.test(value) ||
+    !Number.isSafeInteger(Number(value)) ||
+    Number(value) < min ||
+    Number(value) > max
+  ) {
+    throw flagOutOfRange(label, min, max, value);
+  }
+  return Number(value);
+}
+
+function parseHookId(raw: string | undefined): string {
+  const id = (raw ?? "").trim();
+  if (!/^wh_[a-f0-9]{16,32}$/u.test(id)) {
+    throw invalidFlag(
+      "<hook-id>",
+      "invalid_format",
+      `expected a webhook ID such as wh_0123456789abcdef0123456789abcdef; got ${echo(raw)}.`,
+    );
+  }
+  return id;
+}
+
+function parseAdapter(
+  raw: string | undefined,
+): (typeof webhookAdapters)[number] {
+  if (raw === undefined) throw missingFlag(["--adapter"]);
+  const normalized = raw.trim().toLowerCase();
+  if (!(webhookAdapters as readonly string[]).includes(normalized)) {
+    throw invalidFlag(
+      "--adapter",
+      "invalid_value",
+      `expected one of ${webhookAdapters.join(", ")}; got ${echo(raw)}.`,
+    );
+  }
+  return normalized as (typeof webhookAdapters)[number];
+}
+
+function parseScalar(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  if (trimmed === "null") return null;
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/u.test(trimmed)) return Number(trimmed);
+  return trimmed;
+}
+
+/**
+ * Parses a shorthand --where predicate:
+ * - path:exists / path:!exists
+ * - path:in:a,b,c
+ * - path!=value
+ * - path~substring
+ * - path=value
+ */
+export function parseWhereRule(raw: string): Json {
+  const expr = raw.trim();
+  if (!expr) {
+    throw invalidFlag(
+      "--where",
+      "invalid_format",
+      "predicate must not be blank.",
+    );
+  }
+  if (expr.endsWith(":exists")) {
+    const path = expr.slice(0, -":exists".length).trim();
+    if (!path)
+      throw invalidFlag("--where", "invalid_format", "path is required.");
+    return { path, op: "exists" };
+  }
+  if (expr.endsWith(":!exists")) {
+    const path = expr.slice(0, -":!exists".length).trim();
+    if (!path)
+      throw invalidFlag("--where", "invalid_format", "path is required.");
+    return { path, op: "not_exists" };
+  }
+  const inIdx = expr.indexOf(":in:");
+  if (inIdx > 0) {
+    const path = expr.slice(0, inIdx).trim();
+    const listRaw = expr.slice(inIdx + ":in:".length).trim();
+    const vals = listRaw
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+      .map(parseScalar);
+    if (!path || !vals.length) {
+      throw invalidFlag(
+        "--where",
+        "invalid_format",
+        `expected path:in:val1,val2; got ${echo(raw)}.`,
+      );
+    }
+    return { path, op: "in", values: vals };
+  }
+  const neqIdx = expr.indexOf("!=");
+  if (neqIdx > 0) {
+    const path = expr.slice(0, neqIdx).trim();
+    const value = expr.slice(neqIdx + 2);
+    return { path, op: "neq", value: parseScalar(value) };
+  }
+  const containsIdx = expr.indexOf("~");
+  if (containsIdx > 0) {
+    const path = expr.slice(0, containsIdx).trim();
+    const value = expr.slice(containsIdx + 1);
+    return { path, op: "contains", value };
+  }
+  const eqIdx = expr.indexOf("=");
+  if (eqIdx > 0) {
+    const path = expr.slice(0, eqIdx).trim();
+    const value = expr.slice(eqIdx + 1);
+    return { path, op: "eq", value: parseScalar(value) };
+  }
+  throw invalidFlag(
+    "--where",
+    "invalid_format",
+    `expected path=value, path!=value, path~substr, path:in:a,b, path:exists, or path:!exists; got ${echo(raw)}.`,
+  );
+}
+
+async function parseFilters(
+  args: CommandArguments,
+  reader: CommandInputReader,
+): Promise<Json | undefined> {
+  const jsonProvided = ["--filters", "--filters-file"].some(
+    (name) => option(args, name) !== undefined,
+  );
+  const whereFlags = values(args, "--where");
+  const pickFlags = values(args, "--pick");
+  const subjectFrom = option(args, "--subject-from");
+  const shorthandProvided =
+    whereFlags.length > 0 || pickFlags.length > 0 || subjectFrom !== undefined;
+
+  if (jsonProvided && shorthandProvided) {
+    throw conflictingFlags([
+      option(args, "--filters") !== undefined ? "--filters" : "--filters-file",
+      ...(whereFlags.length ? ["--where"] : []),
+      ...(pickFlags.length ? ["--pick"] : []),
+      ...(subjectFrom !== undefined ? ["--subject-from"] : []),
+    ]);
+  }
+  if (jsonProvided) {
+    const parsed = await jsonSource(
+      args,
+      reader,
+      "--filters",
+      "--filters-file",
+    );
+    if (
+      parsed === null ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed)
+    ) {
+      throw invalidFlag("--filters", "invalid_type", "expected a JSON object.");
+    }
+    return parsed as Json;
+  }
+  if (!shorthandProvided) return undefined;
+  return {
+    ...(whereFlags.length ? { where: whereFlags.map(parseWhereRule) } : {}),
+    ...(pickFlags.length
+      ? { pick: pickFlags.map((item) => item.trim()).filter(Boolean) }
+      : {}),
+    ...(subjectFrom !== undefined ? { subject_from: subjectFrom.trim() } : {}),
+  };
+}
+
+const webhookFiltersSchema = {
+  type: "object",
+  properties: {
+    where: {
+      type: "array",
+      maxItems: 32,
+      items: {
+        type: "object",
+        properties: {
+          path: { type: "string", minLength: 1, maxLength: 256 },
+          op: { enum: ["eq", "neq", "in", "contains", "exists", "not_exists"] },
+          value: {},
+          values: { type: "array", minItems: 1, maxItems: 64 },
+        },
+        required: ["path", "op"],
+        additionalProperties: false,
+      },
+    },
+    pick: {
+      type: "array",
+      maxItems: 64,
+      items: { type: "string", minLength: 1, maxLength: 256 },
+    },
+    subject_from: { type: "string", minLength: 1, maxLength: 256 },
+  },
+  additionalProperties: false,
+};
+
+const webhookEndpointSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    tenant_id: { type: "string" },
+    owner_actor_id: { type: "string" },
+    name: { type: "string" },
+    ingest_path: { type: "string" },
+    target_room_id: { type: "string" },
+    target_agent_id: { type: "string" },
+    adapter: { enum: [...webhookAdapters] },
+    secret_epoch: { type: "integer" },
+    filters: webhookFiltersSchema,
+    rate_limit_per_hour: { type: "integer" },
+    enabled: { type: "boolean" },
+    created_by_actor_id: { type: "string" },
+    created_at: { type: "string" },
+    updated_at: { type: "string" },
+  },
+  required: [
+    "id",
+    "name",
+    "ingest_path",
+    "adapter",
+    "secret_epoch",
+    "rate_limit_per_hour",
+    "enabled",
+  ],
+};
+
+function renderEndpoint(endpoint: Json, secret?: unknown): string {
+  const lines = [
+    `Webhook: ${line(endpoint.name)} (${line(endpoint.id)})`,
+    `Adapter: ${line(endpoint.adapter)}`,
+    `Ingest path: ${line(endpoint.ingest_path)}`,
+    `Enabled: ${String(endpoint.enabled)}`,
+    `Rate limit: ${String(endpoint.rate_limit_per_hour)}/hour`,
+    `Secret epoch: ${String(endpoint.secret_epoch)}`,
+  ];
+  if (endpoint.target_room_id)
+    lines.push(`Target Room: ${line(endpoint.target_room_id)}`);
+  if (endpoint.target_agent_id)
+    lines.push(`Target Agent: ${line(endpoint.target_agent_id)}`);
+  const filters = endpoint.filters as Json | undefined;
+  if (
+    filters &&
+    ((Array.isArray(filters.where) && filters.where.length > 0) ||
+      (Array.isArray(filters.pick) && filters.pick.length > 0) ||
+      Boolean(filters.subject_from))
+  ) {
+    lines.push(`Filters: ${JSON.stringify(filters)}`);
+  }
+  if (typeof secret === "string" && secret) {
+    lines.push(`Signing secret (shown once): ${secret}`);
+  }
+  return lines.join("\n");
+}
+
+const filterOptions = {
+  "--where": flag(
+    "Filter predicate: path=value, path!=value, path~substr, path:in:a,b, path:exists, or path:!exists. Repeatable.",
+    true,
+  ),
+  "--pick": flag(
+    "Dot-separated JSON path to keep in the delivery summary and fenced payload. Repeatable.",
+    true,
+  ),
+  "--subject-from": flag(
+    "Dot-separated JSON path used to derive a stable folding subject key.",
+  ),
+  "--filters": {
+    ...flag("Declarative filter JSON object ({where, pick, subject_from})."),
+    json: "filters",
+  },
+  "--filters-file": flag("Read filter JSON from a file or - for stdin."),
+};
+
+const webhookCreate: CommandDefinition = {
+  command: ["webhook", "create"],
+  toolName: "create_webhook",
+  operationId: false,
+  readOnly: false,
+  unavailableInTask: webhookUnavailableInTask,
+  description:
+    "Create an inbound webhook endpoint and mint its signing secret (shown once).",
+  usage: [
+    "teamhub webhook create --name <name> --adapter <standard|github|sentry|linear|pagerduty|stripe> [flags]",
+  ],
+  options: {
+    "--name": flag("Human-readable endpoint name (1-120 characters)."),
+    "--adapter": flag(
+      "Signature and payload adapter: standard, github, sentry, linear, pagerduty, or stripe.",
+    ),
+    "--target-room": flag("Optional Room ID to wake on matching deliveries."),
+    "--target-agent": flag(
+      "Optional Agent Actor ID in the target Room to mention on wake.",
+    ),
+    "--rate-limit": flag(
+      "Hourly delivery quota for this endpoint (1-10000, default 200).",
+    ),
+    "--disabled": {
+      description: "Create the endpoint in a disabled state.",
+      boolean: true,
+    },
+    ...filterOptions,
+  },
+  examples: [
+    'teamhub webhook create --name "GitHub PRs" --adapter github --target-room room_one --where action:in:opened,submitted,completed',
+    'teamhub webhook create --name "Linear Issues" --adapter linear --pick type --pick action --pick data.identifier',
+  ],
+  inputSchema: {
+    type: "object",
+    properties: {
+      name: { type: "string", minLength: 1, maxLength: 120 },
+      adapter: { enum: [...webhookAdapters] },
+      target_room_id: { type: "string", minLength: 1, maxLength: 64 },
+      target_agent_id: { type: "string", minLength: 1, maxLength: 64 },
+      rate_limit_per_hour: { type: "integer", minimum: 1, maximum: 10000 },
+      enabled: { type: "boolean" },
+      filters: webhookFiltersSchema,
+    },
+    required: ["name", "adapter"],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      endpoint: webhookEndpointSchema,
+      secret: { type: "string" },
+    },
+    required: ["endpoint", "secret"],
+  },
+  normalize: async (args, reader) => {
+    assertPositionals(args, 0);
+    const name = option(args, "--name")?.trim();
+    if (!name || [...name].length > 120) {
+      throw name === undefined
+        ? missingFlag(["--name"])
+        : invalidFlag("--name", "out_of_range", "must be 1-120 characters.");
+    }
+    const adapter = parseAdapter(option(args, "--adapter"));
+    const targetRoom = option(args, "--target-room")?.trim();
+    const targetAgent = option(args, "--target-agent")?.trim();
+    const rateLimit = parseIntegerFlag(
+      option(args, "--rate-limit"),
+      "--rate-limit",
+      1,
+      10000,
+    );
+    const disabled = option(args, "--disabled") !== undefined;
+    const filters = await parseFilters(args, reader);
+    return {
+      input: {
+        name,
+        adapter,
+        ...optional("target_room_id", targetRoom || undefined),
+        ...optional("target_agent_id", targetAgent || undefined),
+        ...optional("rate_limit_per_hour", rateLimit),
+        ...(disabled ? { enabled: false } : {}),
+        ...optional("filters", filters),
+      },
+    };
+  },
+  execute: async (input, context) =>
+    await teamHubData(
+      context.client.api.POST("/api/agent/v1/webhooks", {
+        body: input as never,
+      }),
+    ),
+  render: (result) => renderEndpoint(result.endpoint as Json, result.secret),
+};
+
+const webhookList: CommandDefinition = {
+  command: ["webhook", "list"],
+  toolName: "list_webhooks",
+  operationId: false,
+  readOnly: true,
+  unavailableInTask: webhookUnavailableInTask,
+  description: "List inbound webhook endpoints owned by your Human.",
+  usage: ["teamhub webhook list [--limit 1-100]"],
+  options: {
+    "--limit": flag("Maximum webhook endpoints to return (1-100, default 50)."),
+  },
+  inputSchema: {
+    type: "object",
+    properties: {
+      limit: { type: "integer", minimum: 1, maximum: 100 },
+    },
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      items: { type: "array", items: webhookEndpointSchema },
+    },
+    required: ["items"],
+  },
+  normalize: async (args) => {
+    assertPositionals(args, 0);
+    const limit = parseIntegerFlag(option(args, "--limit"), "--limit", 1, 100);
+    return { input: { ...optional("limit", limit) } };
+  },
+  execute: async (input, context) =>
+    await teamHubData(
+      context.client.api.POST("/api/agent/v1/webhooks/query", {
+        body: input as never,
+      }),
+    ),
+  render: (result) => {
+    const items = (result.items as Json[] | undefined) ?? [];
+    if (!items.length) return "No webhook endpoints.";
+    return [
+      `${items.length} webhook${items.length === 1 ? "" : "s"}`,
+      "",
+      "ID  ADAPTER  ENABLED  RATE/HR  INGEST PATH  NAME",
+      ...items.map((item) =>
+        [
+          line(item.id),
+          line(item.adapter),
+          String(item.enabled),
+          String(item.rate_limit_per_hour),
+          line(item.ingest_path),
+          line(item.name),
+        ].join("  "),
+      ),
+    ].join("\n");
+  },
+};
+
+const webhookGet: CommandDefinition = {
+  command: ["webhook", "get"],
+  toolName: "get_webhook",
+  operationId: false,
+  readOnly: true,
+  unavailableInTask: webhookUnavailableInTask,
+  description:
+    "Show metadata and filter rules for one inbound webhook endpoint.",
+  usage: ["teamhub webhook get <hook-id>"],
+  arguments: ["<hook-id>  Webhook endpoint ID (wh_...)."],
+  options: {},
+  inputSchema: {
+    type: "object",
+    properties: {
+      webhook_id: { type: "string", pattern: "^wh_[a-f0-9]{16,32}$" },
+    },
+    required: ["webhook_id"],
+    additionalProperties: false,
+  },
+  outputSchema: webhookEndpointSchema,
+  normalize: async (args) => {
+    assertPositionals(args, 1);
+    return { input: { webhook_id: parseHookId(args.positionals[0]) } };
+  },
+  execute: async (input, context) =>
+    await teamHubData(
+      context.client.api.POST("/api/agent/v1/webhooks/get", {
+        body: input as never,
+      }),
+    ),
+  render: (result) => renderEndpoint(result),
+};
+
+const webhookUpdate: CommandDefinition = {
+  command: ["webhook", "update"],
+  toolName: "update_webhook",
+  operationId: false,
+  readOnly: false,
+  unavailableInTask: webhookUnavailableInTask,
+  description:
+    "Update name, target Room/Agent, filters, rate limit, or enabled state of a webhook endpoint.",
+  usage: ["teamhub webhook update <hook-id> [flags]"],
+  arguments: ["<hook-id>  Webhook endpoint ID (wh_...)."],
+  options: {
+    "--name": flag("New endpoint name (1-120 characters)."),
+    "--target-room": flag("Set target Room ID."),
+    "--clear-target-room": {
+      description: "Clear the target Room binding.",
+      boolean: true,
+    },
+    "--target-agent": flag("Set target Agent Actor ID."),
+    "--clear-target-agent": {
+      description: "Clear the target Agent binding.",
+      boolean: true,
+    },
+    "--rate-limit": flag("Hourly delivery quota (1-10000)."),
+    "--on": { description: "Enable the webhook endpoint.", boolean: true },
+    "--off": { description: "Disable the webhook endpoint.", boolean: true },
+    ...filterOptions,
+  },
+  inputSchema: {
+    type: "object",
+    properties: {
+      webhook_id: { type: "string", pattern: "^wh_[a-f0-9]{16,32}$" },
+      name: { type: "string", minLength: 1, maxLength: 120 },
+      target_room_id: { type: ["string", "null"] },
+      target_agent_id: { type: ["string", "null"] },
+      rate_limit_per_hour: { type: "integer", minimum: 1, maximum: 10000 },
+      enabled: { type: "boolean" },
+      filters: webhookFiltersSchema,
+    },
+    required: ["webhook_id"],
+    additionalProperties: false,
+  },
+  outputSchema: webhookEndpointSchema,
+  normalize: async (args, reader) => {
+    assertPositionals(args, 1);
+    const webhookId = parseHookId(args.positionals[0]);
+    const name = option(args, "--name")?.trim();
+    if (
+      option(args, "--name") !== undefined &&
+      (!name || [...name].length > 120)
+    ) {
+      throw invalidFlag("--name", "out_of_range", "must be 1-120 characters.");
+    }
+    const targetRoom = option(args, "--target-room")?.trim();
+    const clearRoom = option(args, "--clear-target-room") !== undefined;
+    if (targetRoom !== undefined && clearRoom) {
+      throw conflictingFlags(["--target-room", "--clear-target-room"]);
+    }
+    const targetAgent = option(args, "--target-agent")?.trim();
+    const clearAgent = option(args, "--clear-target-agent") !== undefined;
+    if (targetAgent !== undefined && clearAgent) {
+      throw conflictingFlags(["--target-agent", "--clear-target-agent"]);
+    }
+    const on = option(args, "--on") !== undefined;
+    const off = option(args, "--off") !== undefined;
+    if (on && off) throw conflictingFlags(["--on", "--off"]);
+    const rateLimit = parseIntegerFlag(
+      option(args, "--rate-limit"),
+      "--rate-limit",
+      1,
+      10000,
+    );
+    const filters = await parseFilters(args, reader);
+    const input: Json = {
+      webhook_id: webhookId,
+      ...optional("name", name),
+      ...(clearRoom
+        ? { target_room_id: null }
+        : optional("target_room_id", targetRoom)),
+      ...(clearAgent
+        ? { target_agent_id: null }
+        : optional("target_agent_id", targetAgent)),
+      ...optional("rate_limit_per_hour", rateLimit),
+      ...(on !== off ? { enabled: on } : {}),
+      ...optional("filters", filters),
+    };
+    if (Object.keys(input).length === 1) {
+      throw new CliError(
+        "usage",
+        "Provide at least one field to update (--name, --target-room, --target-agent, --rate-limit, --on, --off, or filter flags).",
+      );
+    }
+    return { input };
+  },
+  execute: async (input, context) =>
+    await teamHubData(
+      context.client.api.POST("/api/agent/v1/webhooks/updates", {
+        body: input as never,
+      }),
+    ),
+  render: (result) => renderEndpoint(result),
+};
+
+const webhookRotateSecret: CommandDefinition = {
+  command: ["webhook", "rotate-secret"],
+  toolName: "rotate_webhook_secret",
+  operationId: false,
+  readOnly: false,
+  unavailableInTask: webhookUnavailableInTask,
+  description:
+    "Rotate the signing secret of an inbound webhook endpoint and return the new secret once.",
+  usage: ["teamhub webhook rotate-secret <hook-id>"],
+  arguments: ["<hook-id>  Webhook endpoint ID (wh_...)."],
+  options: {},
+  inputSchema: {
+    type: "object",
+    properties: {
+      webhook_id: { type: "string", pattern: "^wh_[a-f0-9]{16,32}$" },
+    },
+    required: ["webhook_id"],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      endpoint: webhookEndpointSchema,
+      secret: { type: "string" },
+    },
+    required: ["endpoint", "secret"],
+  },
+  normalize: async (args) => {
+    assertPositionals(args, 1);
+    return { input: { webhook_id: parseHookId(args.positionals[0]) } };
+  },
+  execute: async (input, context) =>
+    await teamHubData(
+      context.client.api.POST("/api/agent/v1/webhooks/rotate-secret", {
+        body: input as never,
+      }),
+    ),
+  render: (result) => renderEndpoint(result.endpoint as Json, result.secret),
+};
+
+const webhookDeliveries: CommandDefinition = {
+  command: ["webhook", "deliveries"],
+  toolName: "list_webhook_deliveries",
+  operationId: false,
+  readOnly: true,
+  unavailableInTask: webhookUnavailableInTask,
+  description:
+    "List recent deliveries (up to 7 days retention) for one inbound webhook endpoint.",
+  usage: ["teamhub webhook deliveries <hook-id> [--limit 1-100]"],
+  arguments: ["<hook-id>  Webhook endpoint ID (wh_...)."],
+  options: {
+    "--limit": flag("Maximum delivery logs to return (1-100, default 50)."),
+  },
+  inputSchema: {
+    type: "object",
+    properties: {
+      webhook_id: { type: "string", pattern: "^wh_[a-f0-9]{16,32}$" },
+      limit: { type: "integer", minimum: 1, maximum: 100 },
+    },
+    required: ["webhook_id"],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      items: { type: "array", items: { type: "object" } },
+    },
+    required: ["items"],
+  },
+  normalize: async (args) => {
+    assertPositionals(args, 1);
+    const webhookId = parseHookId(args.positionals[0]);
+    const limit = parseIntegerFlag(option(args, "--limit"), "--limit", 1, 100);
+    return { input: { webhook_id: webhookId, ...optional("limit", limit) } };
+  },
+  execute: async (input, context) =>
+    await teamHubData(
+      context.client.api.POST("/api/agent/v1/webhooks/deliveries", {
+        body: input as never,
+      }),
+    ),
+  render: (result) => {
+    const items = (result.items as Json[] | undefined) ?? [];
+    if (!items.length) return "No webhook deliveries.";
+    return [
+      `${items.length} deliver${items.length === 1 ? "y" : "ies"}`,
+      "",
+      "ID  STATUS  HTTP  EVENT  SUBJECT  RECEIVED AT",
+      ...items.map((item) =>
+        [
+          line(item.id),
+          line(item.status),
+          String(item.http_status),
+          line(item.event_type),
+          line(item.subject_key),
+          line(item.received_at),
+        ].join("  "),
+      ),
+    ].join("\n");
+  },
+};
+
+const webhookDelete: CommandDefinition = {
+  command: ["webhook", "delete"],
+  toolName: "delete_webhook",
+  operationId: false,
+  readOnly: false,
+  unavailableInTask: webhookUnavailableInTask,
+  description:
+    "Delete an inbound webhook endpoint and its retained delivery logs.",
+  usage: ["teamhub webhook delete <hook-id>"],
+  arguments: ["<hook-id>  Webhook endpoint ID (wh_...)."],
+  options: {},
+  inputSchema: {
+    type: "object",
+    properties: {
+      webhook_id: { type: "string", pattern: "^wh_[a-f0-9]{16,32}$" },
+    },
+    required: ["webhook_id"],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: {
+      deleted: { const: true },
+      webhook_id: { type: "string" },
+    },
+    required: ["deleted", "webhook_id"],
+  },
+  normalize: async (args) => {
+    assertPositionals(args, 1);
+    return { input: { webhook_id: parseHookId(args.positionals[0]) } };
+  },
+  execute: async (input, context) =>
+    await teamHubData(
+      context.client.api.POST("/api/agent/v1/webhooks/deletion", {
+        body: input as never,
+      }),
+    ),
+  render: (result) => `Deleted webhook ${line(result.webhook_id)}`,
+};
+
+export const webhookCommandDefinitions: readonly CommandDefinition[] = [
+  webhookCreate,
+  webhookList,
+  webhookGet,
+  webhookUpdate,
+  webhookRotateSecret,
+  webhookDeliveries,
+  webhookDelete,
+];

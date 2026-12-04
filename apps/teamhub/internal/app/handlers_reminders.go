@@ -106,10 +106,12 @@ func reminderCreateInput(request httpapi.RoutineCreateRequest) (reminder.CreateI
 		return reminder.CreateInput{}, err
 	}
 	input := reminder.CreateInput{
-		Name:        request.Name,
-		Instruction: request.Instruction,
-		Cadence:     cadence,
-		Enabled:     request.Enabled,
+		Name:            request.Name,
+		Instruction:     request.Instruction,
+		Cadence:         cadence,
+		ModelOverride:   request.ModelOverride,
+		PrecheckCommand: request.PrecheckCommand,
+		Enabled:         request.Enabled,
 	}
 	if request.MentionActorId != nil {
 		mention := *request.MentionActorId
@@ -139,6 +141,16 @@ func reminderUpdateInput(request httpapi.RoutineUpdateRequest, payload []byte) (
 	if mention, ok := mentionPatch(payload); ok {
 		input.MentionActorID = &mention
 	}
+	if modelOverride, ok, err := nullableStringPatch(payload, "model_override"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrModelOverrideInvalid
+	} else if ok {
+		input.ModelOverride = &modelOverride
+	}
+	if precheck, ok, err := nullableStringPatch(payload, "precheck_command"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrPrecheckInvalid
+	} else if ok {
+		input.PrecheckCommand = &precheck
+	}
 	return input, nil
 }
 
@@ -166,6 +178,18 @@ func reminderCadence(value httpapi.RoutineCadence) (reminder.Cadence, error) {
 	cadence := reminder.Cadence{
 		Kind: string(value.Kind), Timezone: value.Timezone, Hour: value.Hour,
 		Minute: value.Minute, RunAt: value.RunAt,
+	}
+	if value.CronExpression != nil {
+		cadence.CronExpression = *value.CronExpression
+	}
+	if value.WaitEventSource != nil {
+		cadence.WaitEventSource = string(*value.WaitEventSource)
+	}
+	if value.WaitEventKey != nil {
+		cadence.WaitEventKey = *value.WaitEventKey
+	}
+	if value.WaitEventKinds != nil {
+		cadence.WaitEventKinds = append([]string(nil), (*value.WaitEventKinds)...)
 	}
 	if value.Weekdays != nil {
 		cadence.Weekdays = make([]string, 0, len(*value.Weekdays))
@@ -213,6 +237,26 @@ func reminderModel(value reminder.Reminder) httpapi.Routine {
 		mention := *value.MentionActorID
 		model.MentionActorId = &mention
 	}
+	if value.ModelOverride != nil {
+		override := *value.ModelOverride
+		model.ModelOverride = &override
+	}
+	if value.PrecheckCommand != nil {
+		cmd := *value.PrecheckCommand
+		model.PrecheckCommand = &cmd
+	}
+	if value.LastFireStatus != nil {
+		status := httpapi.RoutineFireStatus(*value.LastFireStatus)
+		model.LastFireStatus = &status
+	}
+	if value.LastFireAt != nil {
+		firedAt := value.LastFireAt.UTC()
+		model.LastFireAt = &firedAt
+	}
+	if value.LastFireDetail != "" {
+		detail := value.LastFireDetail
+		model.LastFireDetail = &detail
+	}
 	if value.NextRunAt != nil {
 		model.NextRunAt = value.NextRunAt
 	}
@@ -242,6 +286,22 @@ func reminderCadenceModel(value reminder.Cadence) httpapi.RoutineCadence {
 		}
 		model.Weekdays = &days
 	}
+	if value.CronExpression != "" {
+		expr := value.CronExpression
+		model.CronExpression = &expr
+	}
+	if value.WaitEventSource != "" {
+		source := httpapi.RoutineWaitEventSource(value.WaitEventSource)
+		model.WaitEventSource = &source
+	}
+	if value.WaitEventKey != "" {
+		key := value.WaitEventKey
+		model.WaitEventKey = &key
+	}
+	if len(value.WaitEventKinds) > 0 {
+		kinds := append([]string(nil), value.WaitEventKinds...)
+		model.WaitEventKinds = &kinds
+	}
 	return model
 }
 
@@ -258,6 +318,14 @@ func (a *App) writeReminderError(c *gin.Context, action string, err error) bool 
 	switch {
 	case errors.Is(err, reminder.ErrIntervalInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine interval must be a multiple of 10 minutes between 10 and 10080 (7 days)")
+	case errors.Is(err, reminder.ErrCronInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine cron expression must be a valid 5-field cron expression")
+	case errors.Is(err, reminder.ErrWaitEventInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine once_wait schedule requires a valid event source, event key, and future deadline")
+	case errors.Is(err, reminder.ErrModelOverrideInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine model override is invalid")
+	case errors.Is(err, reminder.ErrPrecheckInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Routine precheck command is invalid")
 	case errors.Is(err, reminder.ErrInvalid):
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Reminder input is invalid")
 	case errors.Is(err, reminder.ErrNotFound):

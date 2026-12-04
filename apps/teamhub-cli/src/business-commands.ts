@@ -1,4 +1,5 @@
-import { teamHubData } from "./http-client.js";
+import { operationHeaders, teamHubData } from "./http-client.js";
+import { agentOperationInvocationId } from "./business-routes.js";
 import { loadAgentCommandSchema } from "./command-schema-loader.js";
 import type {
   CommandArguments,
@@ -105,8 +106,13 @@ const scheduleFlags = [
   "--every-minutes",
   "--every-hours",
   "--at",
+  "--cron",
+  "--wait-source",
   "--timezone",
   "--weekday",
+  "--wait-key",
+  "--wait-kind",
+  "--by",
 ];
 const definitionsByTool = new Map<string, CommandDefinition>();
 /**
@@ -1583,28 +1589,96 @@ async function schedule(
     everyMinutes = option(args, "--every-minutes"),
     everyHours = option(args, "--every-hours"),
     at = option(args, "--at"),
+    cron = option(args, "--cron"),
+    waitSource = option(args, "--wait-source"),
+    waitKey = option(args, "--wait-key"),
+    waitKinds = values(args, "--wait-kind"),
+    by = option(args, "--by"),
     timezone = option(args, "--timezone"),
     weekdays = values(args, "--weekday");
-  const simple = [daily, weekly, everyMinutes, everyHours, at].filter(
-    (value) => value !== undefined,
-  ).length;
+  const simple = [
+    daily,
+    weekly,
+    everyMinutes,
+    everyHours,
+    at,
+    cron,
+    waitSource,
+  ].filter((value) => value !== undefined).length;
   if (jsonProvided) {
-    if (simple || timezone !== undefined || weekdays.length)
+    if (
+      simple ||
+      timezone !== undefined ||
+      weekdays.length ||
+      waitKey !== undefined ||
+      waitKinds.length ||
+      by !== undefined
+    )
       throw conflictingFlags([
         option(args, "--schedule") !== undefined
           ? "--schedule"
           : "--schedule-file",
-        ...scheduleFlags.filter((name) => option(args, name) !== undefined),
+        ...scheduleFlags.filter(
+          (name) =>
+            option(args, name) !== undefined || values(args, name).length > 0,
+        ),
       ]);
     return jsonSource(args, reader, "--schedule", "--schedule-file");
   }
-  if (!simple) throw missingFlag([...scheduleFlags.slice(0, 5), "--schedule"]);
+  if (!simple) throw missingFlag([...scheduleFlags.slice(0, 7), "--schedule"]);
   if (simple > 1)
     throw conflictingFlags(
       scheduleFlags
-        .slice(0, 5)
+        .slice(0, 7)
         .filter((name) => option(args, name) !== undefined),
     );
+  const hasWaitExtras =
+    waitKey !== undefined || waitKinds.length > 0 || by !== undefined;
+  if (waitSource !== undefined) {
+    if (weekdays.length) throw conflictingFlags(["--wait-source", "--weekday"]);
+    const source = waitSource.trim().toLowerCase();
+    if (!["github", "linear", "webhook"].includes(source))
+      throw invalidFlag(
+        "--wait-source",
+        "invalid_value",
+        `expected github, linear, or webhook; got ${echo(waitSource)}.`,
+      );
+    const key = waitKey?.trim();
+    if (!key) throw missingFlag(["--wait-key"]);
+    if (by === undefined) throw missingFlag(["--by"]);
+    if (!/(?:Z|[+-]\d{2}:\d{2})$/u.test(by) || Number.isNaN(Date.parse(by)))
+      throw invalidFlag(
+        "--by",
+        "invalid_format",
+        `expected a deadline with offset, for example 2026-10-22T14:30:00Z; got ${echo(by)}.`,
+      );
+    return {
+      kind: "once_wait",
+      wait_event_source: source,
+      wait_event_key: key,
+      ...(waitKinds.length ? { wait_event_kinds: [...waitKinds] } : {}),
+      run_at: by,
+      ...optional("timezone", timezone),
+    };
+  }
+  if (hasWaitExtras) {
+    throw missingFlag(["--wait-source"]);
+  }
+  if (cron !== undefined) {
+    if (weekdays.length) throw conflictingFlags(["--cron", "--weekday"]);
+    const trimmed = cron.trim();
+    if (trimmed.split(/\s+/u).length !== 5)
+      throw invalidFlag(
+        "--cron",
+        "invalid_format",
+        `expected a 5-field cron expression ("minute hour dom month dow"); got ${echo(cron)}.`,
+      );
+    return {
+      kind: "cron",
+      cron_expression: trimmed,
+      ...optional("timezone", timezone),
+    };
+  }
   if (at !== undefined) {
     if (weekdays.length) throw conflictingFlags(["--at", "--weekday"]);
     if (!/(?:Z|[+-]\d{2}:\d{2})$/u.test(at) || Number.isNaN(Date.parse(at)))
@@ -1668,9 +1742,14 @@ async function schedulePatch(
       "--every-minutes",
       "--every-hours",
       "--at",
+      "--cron",
+      "--wait-source",
+      "--wait-key",
+      "--by",
       "--timezone",
     ].some((name) => option(args, name) !== undefined) ||
-    values(args, "--weekday").length > 0;
+    values(args, "--weekday").length > 0 ||
+    values(args, "--wait-kind").length > 0;
   return provided ? schedule(args, reader) : undefined;
 }
 
@@ -1692,12 +1771,14 @@ const routines = ["create", "list", "pause", "enable", "run", "delete"].map(
               ),
               ...jsonOptions(
                 "schedule",
-                "Complete daily, weekly, every_n_minutes or once schedule JSON.",
+                "Complete daily, weekly, every_n_minutes, once, cron, or once_wait schedule JSON.",
               ),
               "--daily": flag("Daily local time as HH:MM."),
               "--weekly": flag("Weekly local time as HH:MM."),
               "--weekday": flag("Selected weekday; repeat unique days.", true),
-              "--timezone": flag("Explicit IANA timezone for daily or weekly."),
+              "--timezone": flag(
+                "Explicit IANA timezone for daily, weekly, or cron schedules.",
+              ),
               "--every-minutes": flag(
                 "Repeat every 10-10080 minutes (multiples of 10).",
               ),
@@ -1706,6 +1787,28 @@ const routines = ["create", "list", "pause", "enable", "run", "delete"].map(
               ),
               "--at": flag(
                 "Fire once at this RFC 3339 time (with offset); done afterwards.",
+              ),
+              "--cron": flag(
+                'Standard 5-field cron expression ("minute hour dom month dow").',
+              ),
+              "--wait-source": flag(
+                "External event source for once_wait: github, linear, or webhook.",
+              ),
+              "--wait-key": flag(
+                "Normalized subject key for once_wait (for example owner/repo#42 or eng-123).",
+              ),
+              "--wait-kind": flag(
+                "Event kind filter for once_wait; repeat for multiple kinds.",
+                true,
+              ),
+              "--by": flag(
+                "Deadline in RFC 3339 with offset for once_wait; fires at deadline if no event arrives.",
+              ),
+              "--model": flag(
+                "Optional model or tier override when this Routine fires.",
+              ),
+              "--precheck": flag(
+                "Optional single-line precheck command; non-zero exit skips waking an Agent.",
               ),
               "--tracking-item": flag(
                 "Tracking Item ID this Routine serves; requires --purpose.",
@@ -1731,6 +1834,8 @@ const routines = ["create", "list", "pause", "enable", "run", "delete"].map(
                   "mention_actor_id",
                   option(args, "--mention-actor-id"),
                 ),
+                ...optional("model_override", option(args, "--model")),
+                ...optional("precheck_command", option(args, "--precheck")),
                 ...optional(
                   "tracking_item_id",
                   option(args, "--tracking-item"),
@@ -1793,12 +1898,14 @@ const routineUpdate = definition(
     },
     ...jsonOptions(
       "schedule",
-      "Complete daily, weekly, every_n_minutes or once schedule JSON.",
+      "Complete daily, weekly, every_n_minutes, once, cron, or once_wait schedule JSON.",
     ),
     "--daily": flag("Daily local time as HH:MM."),
     "--weekly": flag("Weekly local time as HH:MM."),
     "--weekday": flag("Selected weekday; repeat unique days.", true),
-    "--timezone": flag("Explicit IANA timezone for daily or weekly."),
+    "--timezone": flag(
+      "Explicit IANA timezone for daily, weekly, or cron schedules.",
+    ),
     "--every-minutes": flag("Repeat every 10-10080 minutes (multiples of 10)."),
     "--every-hours": flag(
       "Repeat every 1-168 hours (compatibility alias for --every-minutes).",
@@ -1806,6 +1913,28 @@ const routineUpdate = definition(
     "--at": flag(
       "Fire once at this RFC 3339 time (with offset); done afterwards.",
     ),
+    "--cron": flag(
+      'Standard 5-field cron expression ("minute hour dom month dow").',
+    ),
+    "--wait-source": flag(
+      "External event source for once_wait: github, linear, or webhook.",
+    ),
+    "--wait-key": flag("Normalized subject key for once_wait."),
+    "--wait-kind": flag(
+      "Event kind filter for once_wait; repeat for multiple kinds.",
+      true,
+    ),
+    "--by": flag("Deadline in RFC 3339 with offset for once_wait."),
+    "--model": flag("Set model or tier override for this Routine."),
+    "--no-model": {
+      description: "Clear the model override.",
+      boolean: true,
+    },
+    "--precheck": flag("Set single-line precheck command for this Routine."),
+    "--no-precheck": {
+      description: "Clear the precheck command.",
+      boolean: true,
+    },
     "--on": { description: "Enable the Routine.", boolean: true },
     "--off": { description: "Pause the Routine.", boolean: true },
     "--expected-revision": flag(
@@ -1833,6 +1962,14 @@ const routineUpdate = definition(
       throw invalidInput("Choose --on or --off, not both.", [
         inputIssue("--on", "conflict", "give only one of --on, --off."),
       ]);
+    const model = option(args, "--model"),
+      clearModel = option(args, "--no-model") !== undefined;
+    if (model !== undefined && clearModel)
+      throw conflictingFlags(["--model", "--no-model"]);
+    const precheck = option(args, "--precheck"),
+      clearPrecheck = option(args, "--no-precheck") !== undefined;
+    if (precheck !== undefined && clearPrecheck)
+      throw conflictingFlags(["--precheck", "--no-precheck"]);
     const input: Json = {
       routine_id: args.positionals[0],
       ...optional("name", option(args, "--name")),
@@ -1841,6 +1978,12 @@ const routineUpdate = definition(
       ...(clearMention
         ? { mention_actor_id: null }
         : optional("mention_actor_id", mention)),
+      ...(clearModel
+        ? { model_override: null }
+        : optional("model_override", model)),
+      ...(clearPrecheck
+        ? { precheck_command: null }
+        : optional("precheck_command", precheck)),
       ...optional("enabled", on !== off ? on : undefined),
       ...optional(
         "expected_revision",
@@ -1849,7 +1992,7 @@ const routineUpdate = definition(
     };
     if (Object.keys(input).length === 1)
       throw invalidInput(
-        "Provide --name, --content, a schedule flag, a mention flag, --on or --off.",
+        "Provide --name, --content, a schedule flag, a mention flag, --model, --precheck, --on or --off.",
         [
           inputIssue(
             "input",
@@ -1877,6 +2020,165 @@ const routineUpdate = definition(
     },
   },
 );
+
+const defaultWatchPrEventKinds = [
+  "check_suite",
+  "check_run",
+  "pull_request_review",
+  "issue_comment",
+  "pull_request",
+];
+
+function normalizePullRequestRef(raw: string): string {
+  const trimmed = raw.trim();
+  const urlMatch =
+    /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/(?:pull|issues)\/([1-9]\d*)(?:[/?#].*)?$/iu.exec(
+      trimmed,
+    );
+  if (urlMatch) {
+    return `${urlMatch[1]!.toLowerCase()}/${urlMatch[2]!.toLowerCase()}#${urlMatch[3]!}`;
+  }
+  const shortMatch = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#([1-9]\d*)$/u.exec(
+    trimmed,
+  );
+  if (shortMatch) {
+    return `${shortMatch[1]!.toLowerCase()}/${shortMatch[2]!.toLowerCase()}#${shortMatch[3]!}`;
+  }
+  throw invalidFlag(
+    "<pr>",
+    "invalid_format",
+    `expected owner/repo#number or a GitHub pull request URL; got ${echo(raw)}.`,
+  );
+}
+
+const routineWatchPr: CommandDefinition = {
+  command: ["routine", "watch-pr"],
+  toolName: "watch_pr_routine",
+  description:
+    "Create a one-shot once_wait Routine watching a GitHub PR for CI/review events or a fallback deadline.",
+  readOnly: false,
+  schema: true,
+  operationId: true,
+  defaultTarget: "room-or-task",
+  usage: [
+    "teamhub routine watch-pr <owner/repo#number|github-pr-url> [--hours 1-168 | --by <rfc3339>] [--model <override>] [--name <name>] [--content <instruction>]",
+  ],
+  arguments: [
+    "<pr>  GitHub pull request reference (owner/repo#42 or https://github.com/owner/repo/pull/42).",
+  ],
+  options: {
+    "--name": flag(
+      "Optional Routine name; defaults to Watch PR <owner/repo#n>.",
+    ),
+    ...bodyOptions,
+    "--by": flag(
+      "Explicit fallback deadline in RFC 3339 with offset; mutually exclusive with --hours.",
+    ),
+    "--hours": flag(
+      "Hours from now for the fallback deadline (1-168, default 2).",
+    ),
+    "--kind": flag(
+      "GitHub event kind to wake on; repeat to override the default CI/review kinds.",
+      true,
+    ),
+    "--model": flag("Optional model or tier override when the Routine fires."),
+    "--mention-actor-id": flag(
+      "Agent Actor ID to mention on wake; defaults to self.",
+    ),
+    "--timezone": flag("Optional IANA timezone for display."),
+  },
+  examples: [
+    "teamhub routine watch-pr oldwinter/linger#42 --hours 2",
+    "teamhub routine watch-pr https://github.com/oldwinter/linger/pull/42 --by 2026-12-05T18:00:00Z --model fast",
+  ],
+  inputSchema: {
+    type: "object",
+    properties: {
+      name: { type: "string", minLength: 1, maxLength: 120 },
+      instruction: { type: "string", minLength: 1, maxLength: 50000 },
+      mention_actor_id: { type: "string" },
+      model_override: { type: "string", minLength: 1, maxLength: 128 },
+      schedule: {
+        type: "object",
+        properties: {
+          kind: { const: "once_wait" },
+          wait_event_source: { const: "github" },
+          wait_event_key: { type: "string" },
+          wait_event_kinds: { type: "array", items: { type: "string" } },
+          run_at: { type: "string", format: "date-time" },
+          timezone: { type: "string" },
+        },
+        required: ["kind", "wait_event_source", "wait_event_key", "run_at"],
+        additionalProperties: false,
+      },
+    },
+    required: ["name", "instruction", "schedule"],
+    additionalProperties: false,
+  },
+  outputSchema: {
+    type: "object",
+    properties: { routine: { type: "object" } },
+    required: ["routine"],
+  },
+  normalize: async (args, reader) => {
+    assertPositionals(args, 1);
+    const prKey = normalizePullRequestRef(args.positionals[0]!);
+    const by = option(args, "--by");
+    const hoursRaw = option(args, "--hours");
+    if (by !== undefined && hoursRaw !== undefined) {
+      throw conflictingFlags(["--by", "--hours"]);
+    }
+    let runAt: string;
+    if (by !== undefined) {
+      if (!/(?:Z|[+-]\d{2}:\d{2})$/u.test(by) || Number.isNaN(Date.parse(by))) {
+        throw invalidFlag(
+          "--by",
+          "invalid_format",
+          `expected RFC 3339 timestamp with offset; got ${echo(by)}.`,
+        );
+      }
+      runAt = by;
+    } else {
+      const hours = integer(hoursRaw, "--hours", 1, 168) ?? 2;
+      runAt = new Date(Date.now() + hours * 3_600_000).toISOString();
+    }
+    const kinds = values(args, "--kind");
+    const customBody = await markdownBodySource(args, reader, false);
+    const name = (option(args, "--name") ?? `Watch PR ${prKey}`).trim();
+    const instruction =
+      customBody ??
+      `Check GitHub PR ${prKey} status (CI checks and review comments). If checks fail or review requests changes, apply at most 2 bounded fix rounds and push updates; otherwise summarize the final status.`;
+    const mention = option(args, "--mention-actor-id") ?? "self";
+    const timezone = option(args, "--timezone");
+    const model = option(args, "--model");
+    const input: Json = {
+      name,
+      instruction,
+      mention_actor_id: mention,
+      ...optional("model_override", model),
+      schedule: {
+        kind: "once_wait",
+        wait_event_source: "github",
+        wait_event_key: prKey,
+        wait_event_kinds: kinds.length ? [...kinds] : defaultWatchPrEventKinds,
+        run_at: runAt,
+        ...optional("timezone", timezone),
+      },
+    };
+    return { input: await validate("create_routine", input) };
+  },
+  execute: async (input, context) =>
+    await teamHubData(
+      context.client.api.POST("/api/agent/v1/routines", {
+        body: {
+          ...input,
+          invocation_id: agentOperationInvocationId(context.operationId!),
+        } as never,
+        headers: operationHeaders(context.operationId),
+      }),
+    ),
+  render: (result) => renderBusinessResult("routine watch-pr", result),
+};
 
 const itemFlag = (args: CommandArguments): string => {
   if (option(args, "--item-file") !== undefined) return "--item-file";
@@ -2120,4 +2422,5 @@ export const businessCommandDefinitions: readonly CommandDefinition[] = [
   taskUpdate,
   ...routines,
   routineUpdate,
+  routineWatchPr,
 ];

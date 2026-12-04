@@ -61,9 +61,11 @@ type Wake struct {
 	// TrackingItemID cancels the wake when that Tracking Item is deleted.
 	TrackingItemID string
 	// An event wake carries the authority that admitted its event: Grant for
-	// app data, or ComputerID, the Local Computer that observed it.
-	Grant      *GrantReference
-	ComputerID string
+	// app data, ComputerID for a Local Computer, or WebhookEndpointID for an
+	// inbound webhook endpoint.
+	Grant             *GrantReference
+	ComputerID        string
+	WebhookEndpointID string
 	// FiredRoutine is set only by the Routine scheduler; the delivered
 	// Message records it.
 	FiredRoutine *messagecreation.FiredRoutine
@@ -95,19 +97,32 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, wake Wake) error {
 	if strings.TrimSpace(wake.Body) == "" || wake.TenantID == "" || wake.RoomID == "" {
 		return errors.New("quiet wake is incomplete")
 	}
-	if wake.Grant != nil && wake.ComputerID != "" {
-		return errors.New("quiet wake has two authorities")
+	authorities := 0
+	if wake.Grant != nil {
+		authorities++
 	}
-	if wake.Source == SourceEvent && wake.Grant == nil && wake.ComputerID == "" {
+	if wake.ComputerID != "" {
+		authorities++
+	}
+	if wake.WebhookEndpointID != "" {
+		authorities++
+	}
+	if authorities > 1 {
+		return errors.New("quiet wake has multiple authorities")
+	}
+	if wake.Source == SourceEvent && authorities == 0 {
 		return ErrGrantRevoked
 	}
 	id := ids.New("pwake")
-	var tracking, computer pgtype.Text
+	var tracking, computer, webhookEndpoint pgtype.Text
 	if wake.TrackingItemID != "" {
 		tracking = pgtype.Text{String: wake.TrackingItemID, Valid: true}
 	}
 	if wake.ComputerID != "" {
 		computer = pgtype.Text{String: wake.ComputerID, Valid: true}
+	}
+	if wake.WebhookEndpointID != "" {
+		webhookEndpoint = pgtype.Text{String: wake.WebhookEndpointID, Valid: true}
 	}
 	var firedRoutineID, firedRoutineInstruction pgtype.Text
 	if wake.FiredRoutine != nil {
@@ -125,7 +140,7 @@ func EnqueueTx(ctx context.Context, tx pgx.Tx, wake Wake) error {
 	}
 	if err := store.New(tx).InsertPendingWake(ctx, store.InsertPendingWakeParams{
 		ID: id, TenantID: wake.TenantID, RoomID: wake.RoomID, AuthorActorID: wake.Author.ID,
-		ConnectionGrant: grant, LocalComputerID: computer, AgentActorID: wake.Agent.ID, Body: wake.Body, TrackingItemID: tracking, Source: wake.Source,
+		ConnectionGrant: grant, LocalComputerID: computer, WebhookEndpointID: webhookEndpoint, AgentActorID: wake.Agent.ID, Body: wake.Body, TrackingItemID: tracking, Source: wake.Source,
 		FiredRoutineID: firedRoutineID, FiredRoutineInstruction: firedRoutineInstruction,
 		DeliverAt: deliverAt, Urgent: wake.Urgent,
 	}); err != nil {
@@ -222,7 +237,7 @@ func Deliver(ctx context.Context, pool *pgxpool.Pool, wakeID string, now time.Ti
 		return wait, nil
 	}
 	deliver, snooze, err := planWakeDelivery(pending, wakeID, now, func(item store.ProactivePendingWake) (bool, error) {
-		authorized, err := WakeAuthorized(ctx, queries, item.Source, item.TenantID, item.AuthorActorID, item.AgentActorID, item.ConnectionGrant, item.LocalComputerID)
+		authorized, err := CheckPendingWakeAuthorized(ctx, queries, item)
 		if err != nil {
 			return false, err
 		}

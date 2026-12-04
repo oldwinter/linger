@@ -11,6 +11,7 @@ func (a *App) publicRoutes() []contractRoute {
 	session := a.requireSession()
 	idempotencyKeyRequired := a.requireValidIdempotencyKey
 	return []contractRoute{
+		route(http.MethodPost, "/hooks/v1/:hookId", nil, a.receiveInboundWebhook),
 		route(http.MethodPost, "/v0/account/email", nil, session, a.changeEmail),
 		route(http.MethodPost, "/v0/account/password", nil, session, a.changePassword),
 		route(http.MethodPost, "/v0/auth/login", nil, a.login),
@@ -245,6 +246,13 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/tenants/:tenantId/voice-media-policy", nil, session, a.getVoiceMediaPolicy),
 		route(http.MethodGet, "/v0/tenants/:tenantId/voice-settings", nil, session, a.getVoiceSettings),
 		route(http.MethodPut, "/v0/tenants/:tenantId/voice-settings", nil, session, a.updateVoiceSettings),
+		route(http.MethodGet, "/v0/tenants/:tenantId/webhooks", httpapi.ListTenantWebhooksParams{}, session, a.listTenantWebhooks),
+		route(http.MethodPost, "/v0/tenants/:tenantId/webhooks", nil, session, a.createTenantWebhook),
+		route(http.MethodGet, "/v0/tenants/:tenantId/webhooks/:hookId", nil, session, a.getTenantWebhook),
+		route(http.MethodPatch, "/v0/tenants/:tenantId/webhooks/:hookId", nil, session, a.updateTenantWebhook),
+		route(http.MethodDelete, "/v0/tenants/:tenantId/webhooks/:hookId", nil, session, a.deleteTenantWebhook),
+		route(http.MethodPost, "/v0/tenants/:tenantId/webhooks/:hookId/rotate-secret", nil, session, a.rotateTenantWebhookSecret),
+		route(http.MethodGet, "/v0/tenants/:tenantId/webhooks/:hookId/deliveries", httpapi.ListTenantWebhookDeliveriesParams{}, session, a.listTenantWebhookDeliveries),
 		route(http.MethodGet, "/v0/tenants/:tenantId/work-items", httpapi.ListWorkItemsParams{}, session, a.listWorkItems),
 		route(http.MethodPost, "/v0/tenants/:tenantId/work-items", httpapi.CreateWorkItemParams{}, session, a.createWorkItem),
 		route(http.MethodGet, "/v0/voice-captures/:captureSessionId", nil, session, a.getVoiceCapture),

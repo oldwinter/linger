@@ -36,6 +36,7 @@ func (a *App) createAgentRoutine(c *gin.Context) {
 	}
 	result, err := a.reminders.Create(c.Request.Context(), reminder.AgentCaller(room), room.RoomID, agentauth.IdempotencyKey("create_routine", request.InvocationId), hashRoutineBody(raw), reminder.CreateInput{
 		Name: request.Name, Instruction: request.Instruction, MentionActorID: mention, Cadence: schedule,
+		ModelOverride: request.ModelOverride, PrecheckCommand: request.PrecheckCommand,
 		TrackingItemID: valueOrEmpty(request.TrackingItemId), TrackingPurpose: valueOrEmpty(request.TrackingPurpose),
 	})
 	if a.writeAgentRoutineError(c, err) {
@@ -134,6 +135,16 @@ func agentRoutineUpdateInput(request teamhubagentapi.AgentUpdateRoutineRequest, 
 		}
 		input.MentionActorID = &mention
 	}
+	if modelOverride, ok, err := nullableStringPatch(raw, "model_override"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrModelOverrideInvalid
+	} else if ok {
+		input.ModelOverride = &modelOverride
+	}
+	if precheck, ok, err := nullableStringPatch(raw, "precheck_command"); err != nil {
+		return reminder.UpdateInput{}, reminder.ErrPrecheckInvalid
+	} else if ok {
+		input.PrecheckCommand = &precheck
+	}
 	return input, nil
 }
 
@@ -228,6 +239,26 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 			Path: "schedule.interval_minutes", Code: "invalid_interval",
 			Message: "Use a multiple of 10 minutes between 10 and 10080 (7 days).",
 		}})
+	case errors.Is(err, reminder.ErrCronInvalid):
+		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine cron expression is invalid", []teamhubagentapi.AgentApiErrorIssue{{
+			Path: "schedule.cron_expression", Code: "invalid_cron",
+			Message: "Use a valid 5-field cron expression (minute hour dom month dow) with a valid IANA timezone.",
+		}})
+	case errors.Is(err, reminder.ErrWaitEventInvalid):
+		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine once_wait specification is invalid", []teamhubagentapi.AgentApiErrorIssue{{
+			Path: "schedule.wait_event_key", Code: "invalid_once_wait",
+			Message: "Provide wait_event_source (github, linear, or webhook), wait_event_key, and a future run_at deadline.",
+		}})
+	case errors.Is(err, reminder.ErrModelOverrideInvalid):
+		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine model override is invalid", []teamhubagentapi.AgentApiErrorIssue{{
+			Path: "model_override", Code: "invalid_model_override",
+			Message: "Use a non-empty model or tier identifier up to 128 characters without whitespace.",
+		}})
+	case errors.Is(err, reminder.ErrPrecheckInvalid):
+		a.writeAgentAPIErrorWithIssues(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine precheck command is invalid", []teamhubagentapi.AgentApiErrorIssue{{
+			Path: "precheck_command", Code: "invalid_precheck_command",
+			Message: "Use a single-line precheck command up to 1000 characters.",
+		}})
 	case errors.Is(err, reminder.ErrInvalid), errors.Is(err, agentauth.ErrInvalid):
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine input is invalid")
 	case errors.Is(err, reminder.ErrNotFound), errors.Is(err, agentauth.ErrForbidden):
@@ -292,6 +323,18 @@ func reminderSchedule(schedule teamhubagentapi.AgentRoutineSchedule) reminder.Sc
 		parsed.IntervalHours = &hours
 	}
 	parsed.RunAt = schedule.RunAt
+	if schedule.CronExpression != nil {
+		parsed.CronExpression = *schedule.CronExpression
+	}
+	if schedule.WaitEventSource != nil {
+		parsed.WaitEventSource = string(*schedule.WaitEventSource)
+	}
+	if schedule.WaitEventKey != nil {
+		parsed.WaitEventKey = *schedule.WaitEventKey
+	}
+	if schedule.WaitEventKinds != nil {
+		parsed.WaitEventKinds = append([]string(nil), (*schedule.WaitEventKinds)...)
+	}
 	return parsed
 }
 
@@ -306,6 +349,20 @@ func agentRoutineModel(value reminder.Reminder) teamhubagentapi.AgentRoutine {
 		model.Schedule = agentRoutineSchedule(value.Cadence)
 	}
 	model.MentionActorId = value.MentionActorID
+	model.ModelOverride = value.ModelOverride
+	model.PrecheckCommand = value.PrecheckCommand
+	if value.LastFireStatus != nil {
+		status := teamhubagentapi.AgentRoutineLastFireStatus(*value.LastFireStatus)
+		model.LastFireStatus = &status
+	}
+	if value.LastFireAt != nil {
+		firedAt := value.LastFireAt.UTC()
+		model.LastFireAt = &firedAt
+	}
+	if value.LastFireDetail != "" {
+		detail := value.LastFireDetail
+		model.LastFireDetail = &detail
+	}
 	model.TrackingItemId = value.TrackingItemID
 	if value.NextRunAt != nil {
 		next := value.NextRunAt.UTC()
@@ -331,6 +388,22 @@ func agentRoutineSchedule(cadence reminder.Cadence) *teamhubagentapi.AgentRoutin
 			days = append(days, teamhubagentapi.AgentRoutineWeekday(day))
 		}
 		model.Weekdays = &days
+	}
+	if schedule.CronExpression != "" {
+		expr := schedule.CronExpression
+		model.CronExpression = &expr
+	}
+	if schedule.WaitEventSource != "" {
+		source := teamhubagentapi.AgentRoutineScheduleWaitEventSource(schedule.WaitEventSource)
+		model.WaitEventSource = &source
+	}
+	if schedule.WaitEventKey != "" {
+		key := schedule.WaitEventKey
+		model.WaitEventKey = &key
+	}
+	if len(schedule.WaitEventKinds) > 0 {
+		kinds := append([]string(nil), schedule.WaitEventKinds...)
+		model.WaitEventKinds = &kinds
 	}
 	return model
 }

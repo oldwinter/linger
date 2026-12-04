@@ -7,10 +7,15 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata"
+	"unicode"
 	"unicode/utf8"
 )
 
-var clockPattern = regexp.MustCompile(`^(?:[01][0-9]|2[0-3]):[0-5][0-9]$`)
+var (
+	clockPattern         = regexp.MustCompile(`^(?:[01][0-9]|2[0-3]):[0-5][0-9]$`)
+	modelOverridePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/+@-]{0,127}$`)
+	waitEventKindPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:-]{0,63}$`)
+)
 
 var weekdayIndex = map[string]time.Weekday{
 	"sunday":    time.Sunday,
@@ -38,11 +43,84 @@ func normalizePrompt(value string) (string, error) {
 	return trimmed, nil
 }
 
+func normalizeModelOverride(value *string) (*string, error) {
+	if value == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" || !modelOverridePattern.MatchString(trimmed) {
+		return nil, ErrModelOverrideInvalid
+	}
+	return &trimmed, nil
+}
+
+func normalizePrecheckCommand(value *string) (*string, error) {
+	if value == nil {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(*value)
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > 1000 || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return nil, ErrPrecheckInvalid
+	}
+	return &trimmed, nil
+}
+
+func normalizeWaitEventSource(raw string) (string, error) {
+	source := strings.ToLower(strings.TrimSpace(raw))
+	switch source {
+	case "github", "linear", "webhook":
+		return source, nil
+	default:
+		return "", ErrWaitEventInvalid
+	}
+}
+
+func normalizeWaitEventKey(raw string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > 512 {
+		return "", ErrWaitEventInvalid
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return "", ErrWaitEventInvalid
+		}
+	}
+	return trimmed, nil
+}
+
+func normalizeWaitEventKinds(kinds []string) ([]string, error) {
+	if len(kinds) == 0 {
+		return nil, nil
+	}
+	if len(kinds) > 32 {
+		return nil, ErrWaitEventInvalid
+	}
+	result := make([]string, 0, len(kinds))
+	for _, kind := range kinds {
+		normalized := strings.ToLower(strings.TrimSpace(kind))
+		if !waitEventKindPattern.MatchString(normalized) {
+			return nil, ErrWaitEventInvalid
+		}
+		if !slices.Contains(result, normalized) {
+			result = append(result, normalized)
+		}
+	}
+	slices.Sort(result)
+	return result, nil
+}
+
 const (
 	minIntervalMinutes = 10
 	maxIntervalMinutes = 7 * 24 * 60
 	intervalMinuteStep = 10
 )
+
+func hasExtraCadenceFields(cadence Cadence) bool {
+	return strings.TrimSpace(cadence.CronExpression) != "" ||
+		strings.TrimSpace(cadence.WaitEventSource) != "" ||
+		strings.TrimSpace(cadence.WaitEventKey) != "" ||
+		len(cadence.WaitEventKinds) > 0
+}
 
 func validateCadence(cadence Cadence) (Cadence, error) {
 	timezone := strings.TrimSpace(cadence.Timezone)
@@ -56,13 +134,13 @@ func validateCadence(cadence Cadence) (Cadence, error) {
 	switch kind {
 	case "daily":
 		hour, minute, err := requireClock(cadence.Hour, cadence.Minute)
-		if err != nil || cadence.Weekdays != nil || cadence.IntervalMinutes != nil || cadence.RunAt != nil {
+		if err != nil || cadence.Weekdays != nil || cadence.IntervalMinutes != nil || cadence.RunAt != nil || hasExtraCadenceFields(cadence) {
 			return Cadence{}, ErrInvalid
 		}
 		return Cadence{Kind: kind, Timezone: timezone, Hour: &hour, Minute: &minute}, nil
 	case "weekly":
 		hour, minute, err := requireClock(cadence.Hour, cadence.Minute)
-		if err != nil || cadence.IntervalMinutes != nil || cadence.RunAt != nil {
+		if err != nil || cadence.IntervalMinutes != nil || cadence.RunAt != nil || hasExtraCadenceFields(cadence) {
 			return Cadence{}, ErrInvalid
 		}
 		weekdays, err := normalizeWeekdays(cadence.Weekdays)
@@ -71,7 +149,7 @@ func validateCadence(cadence Cadence) (Cadence, error) {
 		}
 		return Cadence{Kind: kind, Timezone: timezone, Hour: &hour, Minute: &minute, Weekdays: weekdays}, nil
 	case "every_n_minutes":
-		if cadence.Hour != nil || cadence.Minute != nil || cadence.Weekdays != nil || cadence.RunAt != nil {
+		if cadence.Hour != nil || cadence.Minute != nil || cadence.Weekdays != nil || cadence.RunAt != nil || hasExtraCadenceFields(cadence) {
 			return Cadence{}, ErrInvalid
 		}
 		if cadence.IntervalMinutes == nil ||
@@ -84,11 +162,55 @@ func validateCadence(cadence Cadence) (Cadence, error) {
 		return Cadence{Kind: kind, Timezone: timezone, IntervalMinutes: &minutes}, nil
 	case "once":
 		if cadence.RunAt == nil || cadence.Hour != nil || cadence.Minute != nil ||
-			cadence.Weekdays != nil || cadence.IntervalMinutes != nil {
+			cadence.Weekdays != nil || cadence.IntervalMinutes != nil || hasExtraCadenceFields(cadence) {
 			return Cadence{}, ErrInvalid
 		}
 		runAt := cadence.RunAt.UTC().Truncate(time.Second)
 		return Cadence{Kind: kind, Timezone: timezone, RunAt: &runAt}, nil
+	case "cron":
+		if cadence.Hour != nil || cadence.Minute != nil || cadence.Weekdays != nil ||
+			cadence.IntervalMinutes != nil || cadence.RunAt != nil ||
+			strings.TrimSpace(cadence.WaitEventSource) != "" ||
+			strings.TrimSpace(cadence.WaitEventKey) != "" ||
+			len(cadence.WaitEventKinds) > 0 {
+			return Cadence{}, ErrInvalid
+		}
+		parsed, err := ParseCron(cadence.CronExpression)
+		if err != nil {
+			return Cadence{}, err
+		}
+		return Cadence{
+			Kind:           kind,
+			Timezone:       timezone,
+			CronExpression: parsed.Canonical(),
+		}, nil
+	case "once_wait":
+		if cadence.RunAt == nil || cadence.Hour != nil || cadence.Minute != nil ||
+			cadence.Weekdays != nil || cadence.IntervalMinutes != nil ||
+			strings.TrimSpace(cadence.CronExpression) != "" {
+			return Cadence{}, ErrInvalid
+		}
+		source, err := normalizeWaitEventSource(cadence.WaitEventSource)
+		if err != nil {
+			return Cadence{}, err
+		}
+		key, err := normalizeWaitEventKey(cadence.WaitEventKey)
+		if err != nil {
+			return Cadence{}, err
+		}
+		kinds, err := normalizeWaitEventKinds(cadence.WaitEventKinds)
+		if err != nil {
+			return Cadence{}, err
+		}
+		runAt := cadence.RunAt.UTC().Truncate(time.Second)
+		return Cadence{
+			Kind:            kind,
+			Timezone:        timezone,
+			RunAt:           &runAt,
+			WaitEventSource: source,
+			WaitEventKey:    key,
+			WaitEventKinds:  kinds,
+		}, nil
 	default:
 		return Cadence{}, ErrInvalid
 	}
@@ -97,9 +219,13 @@ func validateCadence(cadence Cadence) (Cadence, error) {
 // ParseSchedule validates an Agent-facing Schedule and returns a Cadence.
 func ParseSchedule(schedule Schedule) (Cadence, error) {
 	kind := strings.TrimSpace(schedule.Kind)
+	extraPresent := strings.TrimSpace(schedule.CronExpression) != "" ||
+		strings.TrimSpace(schedule.WaitEventSource) != "" ||
+		strings.TrimSpace(schedule.WaitEventKey) != "" ||
+		len(schedule.WaitEventKinds) > 0
 	switch kind {
 	case "daily", "weekly":
-		if schedule.IntervalMinutes != nil || schedule.IntervalHours != nil || schedule.RunAt != nil || (kind == "daily" && schedule.Weekdays != nil) {
+		if schedule.IntervalMinutes != nil || schedule.IntervalHours != nil || schedule.RunAt != nil || (kind == "daily" && schedule.Weekdays != nil) || extraPresent {
 			return Cadence{}, ErrInvalid
 		}
 		hour, minute, err := parseClock(schedule.Time)
@@ -114,7 +240,7 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 		}
 		return validateCadence(cadence)
 	case "every_n_minutes":
-		if strings.TrimSpace(schedule.Time) != "" || strings.TrimSpace(schedule.Timezone) != "" || schedule.Weekdays != nil || schedule.RunAt != nil || schedule.IntervalHours != nil {
+		if strings.TrimSpace(schedule.Time) != "" || strings.TrimSpace(schedule.Timezone) != "" || schedule.Weekdays != nil || schedule.RunAt != nil || schedule.IntervalHours != nil || extraPresent {
 			return Cadence{}, ErrInvalid
 		}
 		if schedule.IntervalMinutes == nil {
@@ -123,7 +249,7 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 		minutes := *schedule.IntervalMinutes
 		return validateCadence(Cadence{Kind: kind, Timezone: "UTC", IntervalMinutes: &minutes})
 	case "every_n_hours":
-		if strings.TrimSpace(schedule.Time) != "" || strings.TrimSpace(schedule.Timezone) != "" || schedule.Weekdays != nil || schedule.RunAt != nil || schedule.IntervalMinutes != nil {
+		if strings.TrimSpace(schedule.Time) != "" || strings.TrimSpace(schedule.Timezone) != "" || schedule.Weekdays != nil || schedule.RunAt != nil || schedule.IntervalMinutes != nil || extraPresent {
 			return Cadence{}, ErrInvalid
 		}
 		if schedule.IntervalHours == nil || *schedule.IntervalHours < 1 || *schedule.IntervalHours > maxIntervalMinutes/60 {
@@ -133,7 +259,7 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 		return validateCadence(Cadence{Kind: "every_n_minutes", Timezone: "UTC", IntervalMinutes: &minutes})
 	case "once":
 		if strings.TrimSpace(schedule.Time) != "" || schedule.Weekdays != nil ||
-			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil || schedule.RunAt == nil {
+			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil || schedule.RunAt == nil || extraPresent {
 			return Cadence{}, ErrInvalid
 		}
 		timezone := strings.TrimSpace(schedule.Timezone)
@@ -141,6 +267,46 @@ func ParseSchedule(schedule Schedule) (Cadence, error) {
 			timezone = "UTC"
 		}
 		return validateCadence(Cadence{Kind: kind, Timezone: timezone, RunAt: schedule.RunAt})
+	case "cron":
+		if strings.TrimSpace(schedule.Time) != "" || schedule.Weekdays != nil ||
+			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil || schedule.RunAt != nil ||
+			strings.TrimSpace(schedule.WaitEventSource) != "" ||
+			strings.TrimSpace(schedule.WaitEventKey) != "" ||
+			len(schedule.WaitEventKinds) > 0 {
+			return Cadence{}, ErrInvalid
+		}
+		timezone := strings.TrimSpace(schedule.Timezone)
+		if timezone == "" {
+			timezone = "UTC"
+		}
+		return validateCadence(Cadence{
+			Kind:           kind,
+			Timezone:       timezone,
+			CronExpression: schedule.CronExpression,
+		})
+	case "once_wait":
+		if strings.TrimSpace(schedule.Time) != "" || schedule.Weekdays != nil ||
+			schedule.IntervalMinutes != nil || schedule.IntervalHours != nil ||
+			strings.TrimSpace(schedule.CronExpression) != "" {
+			return Cadence{}, ErrInvalid
+		}
+		timezone := strings.TrimSpace(schedule.Timezone)
+		if timezone == "" {
+			timezone = "UTC"
+		}
+		runAt := schedule.RunAt
+		if runAt == nil {
+			deadline := time.Now().UTC().Add(DefaultOnceWaitTTL).Truncate(time.Second)
+			runAt = &deadline
+		}
+		return validateCadence(Cadence{
+			Kind:            kind,
+			Timezone:        timezone,
+			RunAt:           runAt,
+			WaitEventSource: schedule.WaitEventSource,
+			WaitEventKey:    schedule.WaitEventKey,
+			WaitEventKinds:  schedule.WaitEventKinds,
+		})
 	default:
 		return Cadence{}, ErrInvalid
 	}
@@ -153,6 +319,19 @@ func ScheduleFromCadence(cadence Cadence) Schedule {
 	}
 	if cadence.Kind == "once" {
 		return Schedule{Kind: cadence.Kind, Timezone: cadence.Timezone, RunAt: cadence.RunAt}
+	}
+	if cadence.Kind == "cron" {
+		return Schedule{Kind: cadence.Kind, Timezone: cadence.Timezone, CronExpression: cadence.CronExpression}
+	}
+	if cadence.Kind == "once_wait" {
+		return Schedule{
+			Kind:            cadence.Kind,
+			Timezone:        cadence.Timezone,
+			RunAt:           cadence.RunAt,
+			WaitEventSource: cadence.WaitEventSource,
+			WaitEventKey:    cadence.WaitEventKey,
+			WaitEventKinds:  cadence.WaitEventKinds,
+		}
 	}
 	schedule := Schedule{Kind: cadence.Kind, Timezone: cadence.Timezone, Weekdays: cadence.Weekdays}
 	if cadence.Hour != nil && cadence.Minute != nil {
@@ -221,12 +400,22 @@ func nextRunAt(cadence Cadence, after time.Time) (time.Time, error) {
 			return time.Time{}, ErrInvalid
 		}
 		return next, nil
-	case "once":
-		// A one-shot time already past has no next occurrence.
+	case "once", "once_wait":
+		// A one-shot or once_wait deadline already past has no next occurrence.
 		if !normalized.RunAt.After(after) {
 			return time.Time{}, ErrInvalid
 		}
 		return *normalized.RunAt, nil
+	case "cron":
+		loc, err := time.LoadLocation(normalized.Timezone)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("%w: timezone", ErrInvalid)
+		}
+		parsed, err := ParseCron(normalized.CronExpression)
+		if err != nil {
+			return time.Time{}, err
+		}
+		return parsed.Next(after, loc)
 	default:
 		return time.Time{}, ErrInvalid
 	}

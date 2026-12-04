@@ -18,7 +18,7 @@ SET next_run_at=$1::timestamptz,
 WHERE id=$2::text
   AND enabled
   AND next_run_at=$3::timestamptz
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 `
 
 type AdvanceRoomReminderScheduleParams struct {
@@ -55,6 +55,15 @@ func (q *Queries) AdvanceRoomReminderSchedule(ctx context.Context, arg AdvanceRo
 		&i.TrackingItemID,
 		&i.TrackingPurpose,
 		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
 	)
 	return i, err
 }
@@ -63,7 +72,7 @@ const countRoomReminders = `-- name: CountRoomReminders :one
 SELECT count(*)::bigint
 FROM room_reminders
 WHERE room_id=$1::text AND tenant_id=$2::text
-  AND (cadence_kind<>'once' OR enabled)
+  AND (cadence_kind NOT IN ('once', 'once_wait') OR enabled)
 `
 
 type CountRoomRemindersParams struct {
@@ -83,6 +92,8 @@ const createRoomReminder = `-- name: CreateRoomReminder :one
 INSERT INTO room_reminders (
     id, tenant_id, room_id, created_by_actor_id, name, instruction, mention_actor_id,
     cadence_kind, timezone, hour, minute, weekdays, interval_minutes, run_at,
+    cron_expression, model_override, precheck_command,
+    wait_event_source, wait_event_key, wait_event_kinds,
     enabled, next_run_at, template_agent_actor_id, template_routine_key, "trigger",
     tracking_item_id, tracking_purpose
 ) VALUES (
@@ -90,10 +101,12 @@ INSERT INTO room_reminders (
     $5, $6, $7, $8, $9,
     $10, $11, $12::text[], $13,
     $14, $15, $16, $17,
-    $18, $19::jsonb,
-    $20, $21
+    $18, $19, $20::text[],
+    $21, $22, $23,
+    $24, $25::jsonb,
+    $26, $27
 )
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 `
 
 type CreateRoomReminderParams struct {
@@ -111,6 +124,12 @@ type CreateRoomReminderParams struct {
 	Weekdays             []string           `json:"weekdays"`
 	IntervalMinutes      pgtype.Int4        `json:"interval_minutes"`
 	RunAt                pgtype.Timestamptz `json:"run_at"`
+	CronExpression       pgtype.Text        `json:"cron_expression"`
+	ModelOverride        pgtype.Text        `json:"model_override"`
+	PrecheckCommand      pgtype.Text        `json:"precheck_command"`
+	WaitEventSource      pgtype.Text        `json:"wait_event_source"`
+	WaitEventKey         pgtype.Text        `json:"wait_event_key"`
+	WaitEventKinds       []string           `json:"wait_event_kinds"`
 	Enabled              bool               `json:"enabled"`
 	NextRunAt            pgtype.Timestamptz `json:"next_run_at"`
 	TemplateAgentActorID pgtype.Text        `json:"template_agent_actor_id"`
@@ -136,6 +155,12 @@ func (q *Queries) CreateRoomReminder(ctx context.Context, arg CreateRoomReminder
 		arg.Weekdays,
 		arg.IntervalMinutes,
 		arg.RunAt,
+		arg.CronExpression,
+		arg.ModelOverride,
+		arg.PrecheckCommand,
+		arg.WaitEventSource,
+		arg.WaitEventKey,
+		arg.WaitEventKinds,
 		arg.Enabled,
 		arg.NextRunAt,
 		arg.TemplateAgentActorID,
@@ -170,6 +195,15 @@ func (q *Queries) CreateRoomReminder(ctx context.Context, arg CreateRoomReminder
 		&i.TrackingItemID,
 		&i.TrackingPurpose,
 		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
 	)
 	return i, err
 }
@@ -180,7 +214,7 @@ WHERE id=$1::text
   AND tenant_id=$2::text
   AND room_id=$3::text
   AND revision=$4::bigint
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 `
 
 type DeleteRoomReminderParams struct {
@@ -223,6 +257,15 @@ func (q *Queries) DeleteRoomReminder(ctx context.Context, arg DeleteRoomReminder
 		&i.TrackingItemID,
 		&i.TrackingPurpose,
 		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
 	)
 	return i, err
 }
@@ -230,7 +273,7 @@ func (q *Queries) DeleteRoomReminder(ctx context.Context, arg DeleteRoomReminder
 const deleteTemplateRoomReminders = `-- name: DeleteTemplateRoomReminders :many
 DELETE FROM room_reminders
 WHERE template_routine_key=$1::text
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 `
 
 func (q *Queries) DeleteTemplateRoomReminders(ctx context.Context, templateRoutineKey string) ([]RoomReminder, error) {
@@ -267,6 +310,15 @@ func (q *Queries) DeleteTemplateRoomReminders(ctx context.Context, templateRouti
 			&i.TrackingItemID,
 			&i.TrackingPurpose,
 			&i.IntervalMinutes,
+			&i.CronExpression,
+			&i.ModelOverride,
+			&i.PrecheckCommand,
+			&i.WaitEventSource,
+			&i.WaitEventKey,
+			&i.WaitEventKinds,
+			&i.LastFireStatus,
+			&i.LastFireAt,
+			&i.LastFireDetail,
 		); err != nil {
 			return nil, err
 		}
@@ -282,7 +334,7 @@ const deleteTrackingItemRoomReminders = `-- name: DeleteTrackingItemRoomReminder
 DELETE FROM room_reminders
 WHERE tenant_id=$1::text
   AND tracking_item_id=ANY($2::text[])
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 `
 
 type DeleteTrackingItemRoomRemindersParams struct {
@@ -326,6 +378,15 @@ func (q *Queries) DeleteTrackingItemRoomReminders(ctx context.Context, arg Delet
 			&i.TrackingItemID,
 			&i.TrackingPurpose,
 			&i.IntervalMinutes,
+			&i.CronExpression,
+			&i.ModelOverride,
+			&i.PrecheckCommand,
+			&i.WaitEventSource,
+			&i.WaitEventKey,
+			&i.WaitEventKinds,
+			&i.LastFireStatus,
+			&i.LastFireAt,
+			&i.LastFireDetail,
 		); err != nil {
 			return nil, err
 		}
@@ -337,6 +398,73 @@ func (q *Queries) DeleteTrackingItemRoomReminders(ctx context.Context, arg Delet
 	return items, nil
 }
 
+const finishOnceWaitReminder = `-- name: FinishOnceWaitReminder :one
+UPDATE room_reminders
+SET enabled = false,
+    next_run_at = NULL,
+    last_fire_status = $1::text,
+    last_fire_at = $2::timestamptz,
+    last_fire_detail = $3::text,
+    revision = revision + 1,
+    updated_at = clock_timestamp()
+WHERE id = $4::text
+  AND enabled
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
+`
+
+type FinishOnceWaitReminderParams struct {
+	LastFireStatus string             `json:"last_fire_status"`
+	LastFireAt     pgtype.Timestamptz `json:"last_fire_at"`
+	LastFireDetail string             `json:"last_fire_detail"`
+	ID             string             `json:"id"`
+}
+
+func (q *Queries) FinishOnceWaitReminder(ctx context.Context, arg FinishOnceWaitReminderParams) (RoomReminder, error) {
+	row := q.db.QueryRow(ctx, finishOnceWaitReminder,
+		arg.LastFireStatus,
+		arg.LastFireAt,
+		arg.LastFireDetail,
+		arg.ID,
+	)
+	var i RoomReminder
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.CreatedByActorID,
+		&i.Instruction,
+		&i.MentionActorID,
+		&i.CadenceKind,
+		&i.Timezone,
+		&i.Hour,
+		&i.Minute,
+		&i.Enabled,
+		&i.NextRunAt,
+		&i.Revision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Name,
+		&i.Weekdays,
+		&i.TemplateAgentActorID,
+		&i.TemplateRoutineKey,
+		&i.Trigger,
+		&i.RunAt,
+		&i.TrackingItemID,
+		&i.TrackingPurpose,
+		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
+	)
+	return i, err
+}
+
 const finishRoomReminderSchedule = `-- name: FinishRoomReminderSchedule :one
 UPDATE room_reminders
 SET enabled=false,
@@ -346,7 +474,7 @@ SET enabled=false,
 WHERE id=$1::text
   AND enabled
   AND next_run_at=$2::timestamptz
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 `
 
 type FinishRoomReminderScheduleParams struct {
@@ -383,6 +511,15 @@ func (q *Queries) FinishRoomReminderSchedule(ctx context.Context, arg FinishRoom
 		&i.TrackingItemID,
 		&i.TrackingPurpose,
 		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
 	)
 	return i, err
 }
@@ -411,6 +548,64 @@ func (q *Queries) GetAgentOwnedTrackingItem(ctx context.Context, arg GetAgentOwn
 	row := q.db.QueryRow(ctx, getAgentOwnedTrackingItem, arg.ID, arg.AgentActorID)
 	var i GetAgentOwnedTrackingItemRow
 	err := row.Scan(&i.ID, &i.Content)
+	return i, err
+}
+
+const getDueRoomReminderOccurrence = `-- name: GetDueRoomReminderOccurrence :one
+SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes, reminder.cron_expression, reminder.model_override, reminder.precheck_command, reminder.wait_event_source, reminder.wait_event_key, reminder.wait_event_kinds, reminder.last_fire_status, reminder.last_fire_at, reminder.last_fire_detail
+FROM room_reminders reminder
+JOIN rooms room ON room.id=reminder.room_id AND room.tenant_id=reminder.tenant_id
+WHERE reminder.id=$1::text
+  AND reminder.enabled
+  AND reminder.next_run_at=$2::timestamptz
+  AND room.deleted_at IS NULL
+`
+
+type GetDueRoomReminderOccurrenceParams struct {
+	ID    string             `json:"id"`
+	DueAt pgtype.Timestamptz `json:"due_at"`
+}
+
+// Reads a due occurrence without locking so an optional precheck command can
+// run before acquiring the row lock.
+func (q *Queries) GetDueRoomReminderOccurrence(ctx context.Context, arg GetDueRoomReminderOccurrenceParams) (RoomReminder, error) {
+	row := q.db.QueryRow(ctx, getDueRoomReminderOccurrence, arg.ID, arg.DueAt)
+	var i RoomReminder
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.CreatedByActorID,
+		&i.Instruction,
+		&i.MentionActorID,
+		&i.CadenceKind,
+		&i.Timezone,
+		&i.Hour,
+		&i.Minute,
+		&i.Enabled,
+		&i.NextRunAt,
+		&i.Revision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Name,
+		&i.Weekdays,
+		&i.TemplateAgentActorID,
+		&i.TemplateRoutineKey,
+		&i.Trigger,
+		&i.RunAt,
+		&i.TrackingItemID,
+		&i.TrackingPurpose,
+		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
+	)
 	return i, err
 }
 
@@ -458,7 +653,7 @@ func (q *Queries) GetLatestActiveHumanMessageAuthorID(ctx context.Context, arg G
 }
 
 const getRoomReminder = `-- name: GetRoomReminder :one
-SELECT id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+SELECT id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 FROM room_reminders
 WHERE id=$1::text AND tenant_id=$2::text AND room_id=$3::text
 `
@@ -497,6 +692,15 @@ func (q *Queries) GetRoomReminder(ctx context.Context, arg GetRoomReminderParams
 		&i.TrackingItemID,
 		&i.TrackingPurpose,
 		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
 	)
 	return i, err
 }
@@ -648,6 +852,96 @@ func (q *Queries) ListActiveHumanRoomMemberIDs(ctx context.Context, arg ListActi
 	return items, nil
 }
 
+const listMatchingOnceWaitReminders = `-- name: ListMatchingOnceWaitReminders :many
+SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes, reminder.cron_expression, reminder.model_override, reminder.precheck_command, reminder.wait_event_source, reminder.wait_event_key, reminder.wait_event_kinds, reminder.last_fire_status, reminder.last_fire_at, reminder.last_fire_detail
+FROM room_reminders reminder
+JOIN rooms room
+  ON room.id = reminder.room_id
+ AND room.tenant_id = reminder.tenant_id
+ AND room.deleted_at IS NULL
+WHERE reminder.tenant_id = $1::text
+  AND reminder.cadence_kind = 'once_wait'
+  AND reminder.enabled
+  AND reminder.wait_event_source = $2::text
+  AND reminder.wait_event_key = $3::text
+  AND EXISTS (
+      SELECT 1
+      FROM active_room_members member
+      WHERE member.room_id = reminder.room_id
+        AND member.tenant_id = reminder.tenant_id
+        AND member.actor_id = $4::text
+  )
+ORDER BY reminder.created_at ASC, reminder.id ASC
+`
+
+type ListMatchingOnceWaitRemindersParams struct {
+	TenantID        string `json:"tenant_id"`
+	WaitEventSource string `json:"wait_event_source"`
+	WaitEventKey    string `json:"wait_event_key"`
+	OwnerActorID    string `json:"owner_actor_id"`
+}
+
+// Active once_wait Routines belonging to a Room the event owner participates in
+// whose wait_event_source and wait_event_key match the incoming event.
+func (q *Queries) ListMatchingOnceWaitReminders(ctx context.Context, arg ListMatchingOnceWaitRemindersParams) ([]RoomReminder, error) {
+	rows, err := q.db.Query(ctx, listMatchingOnceWaitReminders,
+		arg.TenantID,
+		arg.WaitEventSource,
+		arg.WaitEventKey,
+		arg.OwnerActorID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RoomReminder{}
+	for rows.Next() {
+		var i RoomReminder
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.RoomID,
+			&i.CreatedByActorID,
+			&i.Instruction,
+			&i.MentionActorID,
+			&i.CadenceKind,
+			&i.Timezone,
+			&i.Hour,
+			&i.Minute,
+			&i.Enabled,
+			&i.NextRunAt,
+			&i.Revision,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Name,
+			&i.Weekdays,
+			&i.TemplateAgentActorID,
+			&i.TemplateRoutineKey,
+			&i.Trigger,
+			&i.RunAt,
+			&i.TrackingItemID,
+			&i.TrackingPurpose,
+			&i.IntervalMinutes,
+			&i.CronExpression,
+			&i.ModelOverride,
+			&i.PrecheckCommand,
+			&i.WaitEventSource,
+			&i.WaitEventKey,
+			&i.WaitEventKinds,
+			&i.LastFireStatus,
+			&i.LastFireAt,
+			&i.LastFireDetail,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOverdueRoomReminderOccurrences = `-- name: ListOverdueRoomReminderOccurrences :many
 SELECT reminder.id, reminder.next_run_at
 FROM room_reminders reminder
@@ -684,7 +978,7 @@ func (q *Queries) ListOverdueRoomReminderOccurrences(ctx context.Context) ([]Lis
 }
 
 const listRoomReminders = `-- name: ListRoomReminders :many
-SELECT id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+SELECT id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 FROM room_reminders
 WHERE room_id=$1::text
   AND tenant_id=$2::text
@@ -744,6 +1038,15 @@ func (q *Queries) ListRoomReminders(ctx context.Context, arg ListRoomRemindersPa
 			&i.TrackingItemID,
 			&i.TrackingPurpose,
 			&i.IntervalMinutes,
+			&i.CronExpression,
+			&i.ModelOverride,
+			&i.PrecheckCommand,
+			&i.WaitEventSource,
+			&i.WaitEventKey,
+			&i.WaitEventKinds,
+			&i.LastFireStatus,
+			&i.LastFireAt,
+			&i.LastFireDetail,
 		); err != nil {
 			return nil, err
 		}
@@ -755,8 +1058,68 @@ func (q *Queries) ListRoomReminders(ctx context.Context, arg ListRoomRemindersPa
 	return items, nil
 }
 
+const lockActiveOnceWaitReminder = `-- name: LockActiveOnceWaitReminder :one
+SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes, reminder.cron_expression, reminder.model_override, reminder.precheck_command, reminder.wait_event_source, reminder.wait_event_key, reminder.wait_event_kinds, reminder.last_fire_status, reminder.last_fire_at, reminder.last_fire_detail
+FROM room_reminders reminder
+JOIN rooms room
+  ON room.id = reminder.room_id
+ AND room.tenant_id = reminder.tenant_id
+ AND room.deleted_at IS NULL
+WHERE reminder.id = $1::text
+  AND reminder.tenant_id = $2::text
+  AND reminder.cadence_kind = 'once_wait'
+  AND reminder.enabled
+FOR UPDATE OF reminder
+`
+
+type LockActiveOnceWaitReminderParams struct {
+	ID       string `json:"id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) LockActiveOnceWaitReminder(ctx context.Context, arg LockActiveOnceWaitReminderParams) (RoomReminder, error) {
+	row := q.db.QueryRow(ctx, lockActiveOnceWaitReminder, arg.ID, arg.TenantID)
+	var i RoomReminder
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.RoomID,
+		&i.CreatedByActorID,
+		&i.Instruction,
+		&i.MentionActorID,
+		&i.CadenceKind,
+		&i.Timezone,
+		&i.Hour,
+		&i.Minute,
+		&i.Enabled,
+		&i.NextRunAt,
+		&i.Revision,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Name,
+		&i.Weekdays,
+		&i.TemplateAgentActorID,
+		&i.TemplateRoutineKey,
+		&i.Trigger,
+		&i.RunAt,
+		&i.TrackingItemID,
+		&i.TrackingPurpose,
+		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
+	)
+	return i, err
+}
+
 const lockDueRoomReminderOccurrence = `-- name: LockDueRoomReminderOccurrence :one
-SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes
+SELECT reminder.id, reminder.tenant_id, reminder.room_id, reminder.created_by_actor_id, reminder.instruction, reminder.mention_actor_id, reminder.cadence_kind, reminder.timezone, reminder.hour, reminder.minute, reminder.enabled, reminder.next_run_at, reminder.revision, reminder.created_at, reminder.updated_at, reminder.name, reminder.weekdays, reminder.template_agent_actor_id, reminder.template_routine_key, reminder.trigger, reminder.run_at, reminder.tracking_item_id, reminder.tracking_purpose, reminder.interval_minutes, reminder.cron_expression, reminder.model_override, reminder.precheck_command, reminder.wait_event_source, reminder.wait_event_key, reminder.wait_event_kinds, reminder.last_fire_status, reminder.last_fire_at, reminder.last_fire_detail
 FROM room_reminders reminder
 JOIN rooms room ON room.id=reminder.room_id AND room.tenant_id=reminder.tenant_id
 WHERE reminder.id=$1::text
@@ -801,12 +1164,21 @@ func (q *Queries) LockDueRoomReminderOccurrence(ctx context.Context, arg LockDue
 		&i.TrackingItemID,
 		&i.TrackingPurpose,
 		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
 	)
 	return i, err
 }
 
 const lockRoomReminder = `-- name: LockRoomReminder :one
-SELECT id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+SELECT id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 FROM room_reminders
 WHERE id=$1::text AND tenant_id=$2::text AND room_id=$3::text
 FOR NO KEY UPDATE
@@ -848,6 +1220,15 @@ func (q *Queries) LockRoomReminder(ctx context.Context, arg LockRoomReminderPara
 		&i.TrackingItemID,
 		&i.TrackingPurpose,
 		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
 	)
 	return i, err
 }
@@ -856,7 +1237,7 @@ const pauseAgentTemplateOriginRoutines = `-- name: PauseAgentTemplateOriginRouti
 UPDATE room_reminders
 SET enabled=false, next_run_at=NULL, revision=revision+1, updated_at=clock_timestamp()
 WHERE template_agent_actor_id=$1
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 `
 
 func (q *Queries) PauseAgentTemplateOriginRoutines(ctx context.Context, templateAgentActorID pgtype.Text) ([]RoomReminder, error) {
@@ -893,6 +1274,15 @@ func (q *Queries) PauseAgentTemplateOriginRoutines(ctx context.Context, template
 			&i.TrackingItemID,
 			&i.TrackingPurpose,
 			&i.IntervalMinutes,
+			&i.CronExpression,
+			&i.ModelOverride,
+			&i.PrecheckCommand,
+			&i.WaitEventSource,
+			&i.WaitEventKey,
+			&i.WaitEventKinds,
+			&i.LastFireStatus,
+			&i.LastFireAt,
+			&i.LastFireDetail,
 		); err != nil {
 			return nil, err
 		}
@@ -902,6 +1292,32 @@ func (q *Queries) PauseAgentTemplateOriginRoutines(ctx context.Context, template
 		return nil, err
 	}
 	return items, nil
+}
+
+const recordRoomReminderFireOutcome = `-- name: RecordRoomReminderFireOutcome :exec
+UPDATE room_reminders
+SET last_fire_status=$1::text,
+    last_fire_at=$2::timestamptz,
+    last_fire_detail=$3::text,
+    updated_at=clock_timestamp()
+WHERE id=$4::text
+`
+
+type RecordRoomReminderFireOutcomeParams struct {
+	LastFireStatus string             `json:"last_fire_status"`
+	LastFireAt     pgtype.Timestamptz `json:"last_fire_at"`
+	LastFireDetail string             `json:"last_fire_detail"`
+	ID             string             `json:"id"`
+}
+
+func (q *Queries) RecordRoomReminderFireOutcome(ctx context.Context, arg RecordRoomReminderFireOutcomeParams) error {
+	_, err := q.db.Exec(ctx, recordRoomReminderFireOutcome,
+		arg.LastFireStatus,
+		arg.LastFireAt,
+		arg.LastFireDetail,
+		arg.ID,
+	)
+	return err
 }
 
 const resolveReminderAgentRoomAuthority = `-- name: ResolveReminderAgentRoomAuthority :one
@@ -990,19 +1406,25 @@ SET name=$1,
     weekdays=$8::text[],
     interval_minutes=$9,
     run_at=$10,
-    enabled=$11,
-    next_run_at=$12,
+    cron_expression=$11,
+    model_override=$12,
+    precheck_command=$13,
+    wait_event_source=$14,
+    wait_event_key=$15,
+    wait_event_kinds=$16::text[],
+    enabled=$17,
+    next_run_at=$18,
     revision=revision+1,
     updated_at=clock_timestamp()
-WHERE id=$13::text
-  AND tenant_id=$14::text
-  AND room_id=$15::text
-  AND revision=$16::bigint
-  AND (NOT $11::boolean OR template_agent_actor_id IS NULL OR EXISTS (
+WHERE id=$19::text
+  AND tenant_id=$20::text
+  AND room_id=$21::text
+  AND revision=$22::bigint
+  AND (NOT $17::boolean OR template_agent_actor_id IS NULL OR EXISTS (
       SELECT 1 FROM agent_registrations registration
       WHERE registration.actor_id=room_reminders.template_agent_actor_id AND registration.status='active'
   ))
-RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes
+RETURNING id, tenant_id, room_id, created_by_actor_id, instruction, mention_actor_id, cadence_kind, timezone, hour, minute, enabled, next_run_at, revision, created_at, updated_at, name, weekdays, template_agent_actor_id, template_routine_key, trigger, run_at, tracking_item_id, tracking_purpose, interval_minutes, cron_expression, model_override, precheck_command, wait_event_source, wait_event_key, wait_event_kinds, last_fire_status, last_fire_at, last_fire_detail
 `
 
 type UpdateRoomReminderParams struct {
@@ -1016,6 +1438,12 @@ type UpdateRoomReminderParams struct {
 	Weekdays         []string           `json:"weekdays"`
 	IntervalMinutes  pgtype.Int4        `json:"interval_minutes"`
 	RunAt            pgtype.Timestamptz `json:"run_at"`
+	CronExpression   pgtype.Text        `json:"cron_expression"`
+	ModelOverride    pgtype.Text        `json:"model_override"`
+	PrecheckCommand  pgtype.Text        `json:"precheck_command"`
+	WaitEventSource  pgtype.Text        `json:"wait_event_source"`
+	WaitEventKey     pgtype.Text        `json:"wait_event_key"`
+	WaitEventKinds   []string           `json:"wait_event_kinds"`
 	Enabled          bool               `json:"enabled"`
 	NextRunAt        pgtype.Timestamptz `json:"next_run_at"`
 	ID               string             `json:"id"`
@@ -1036,6 +1464,12 @@ func (q *Queries) UpdateRoomReminder(ctx context.Context, arg UpdateRoomReminder
 		arg.Weekdays,
 		arg.IntervalMinutes,
 		arg.RunAt,
+		arg.CronExpression,
+		arg.ModelOverride,
+		arg.PrecheckCommand,
+		arg.WaitEventSource,
+		arg.WaitEventKey,
+		arg.WaitEventKinds,
 		arg.Enabled,
 		arg.NextRunAt,
 		arg.ID,
@@ -1069,6 +1503,15 @@ func (q *Queries) UpdateRoomReminder(ctx context.Context, arg UpdateRoomReminder
 		&i.TrackingItemID,
 		&i.TrackingPurpose,
 		&i.IntervalMinutes,
+		&i.CronExpression,
+		&i.ModelOverride,
+		&i.PrecheckCommand,
+		&i.WaitEventSource,
+		&i.WaitEventKey,
+		&i.WaitEventKinds,
+		&i.LastFireStatus,
+		&i.LastFireAt,
+		&i.LastFireDetail,
 	)
 	return i, err
 }

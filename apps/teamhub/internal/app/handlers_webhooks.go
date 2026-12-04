@@ -1,0 +1,744 @@
+package app
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/webhook"
+	teamhubapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
+)
+
+const webhookManagementMaxBytes = 64 << 10
+
+// receiveInboundWebhook handles public POST /hooks/v1/:hookId deliveries.
+// It enforces the 1 MiB body limit before delegating cryptographic signature
+// verification, replay protection, rate limiting, filtering, and routing to
+// the webhook service.
+func (a *App) receiveInboundWebhook(c *gin.Context) {
+	if c.Request.Body == nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Webhook request body is required")
+		return
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, webhook.MaxInboundBodyBytes+1))
+	if err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Failed to read webhook request body")
+		return
+	}
+	if len(rawBody) > webhook.MaxInboundBodyBytes {
+		a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Webhook payload exceeds the 1 MiB limit")
+		return
+	}
+	result, err := a.webhooks.Receive(c.Request.Context(), webhook.ReceiveInput{
+		HookID:  c.Param("hookId"),
+		Headers: c.Request.Header,
+		RawBody: rawBody,
+	})
+	if a.writePublicWebhookError(c, "receive inbound webhook", err) {
+		return
+	}
+	c.JSON(http.StatusAccepted, publicWebhookReceiveModel(result))
+}
+
+func (a *App) listTenantWebhooks(c *gin.Context) {
+	params := contractParams[httpapi.ListTenantWebhooksParams](c)
+	auth, ok := a.publicWebhookAuthority(c)
+	if !ok {
+		return
+	}
+	limit := webhook.DefaultListLimit
+	if params.Limit != nil {
+		limit = *params.Limit
+	}
+	items, err := a.webhooks.List(c.Request.Context(), auth, limit)
+	if a.writePublicWebhookError(c, "list webhooks", err) {
+		return
+	}
+	out := make([]httpapi.WebhookEndpoint, 0, len(items))
+	for _, item := range items {
+		out = append(out, publicWebhookEndpointModel(item))
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, httpapi.WebhookEndpointList{Items: out})
+}
+
+func (a *App) createTenantWebhook(c *gin.Context) {
+	auth, ok := a.publicWebhookAuthority(c)
+	if !ok {
+		return
+	}
+	var request httpapi.WebhookCreateRequest
+	if decodeJSON(c, &request) != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Webhook input is invalid")
+		return
+	}
+	created, err := a.webhooks.Create(c.Request.Context(), auth, publicWebhookCreateInput(request))
+	if a.writePublicWebhookError(c, "create webhook", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusCreated, httpapi.WebhookEndpointWithSecret{
+		Endpoint: publicWebhookEndpointModel(created.Endpoint),
+		Secret:   created.Secret,
+	})
+}
+
+func (a *App) getTenantWebhook(c *gin.Context) {
+	auth, ok := a.publicWebhookAuthority(c)
+	if !ok {
+		return
+	}
+	ep, err := a.webhooks.Get(c.Request.Context(), auth, c.Param("hookId"))
+	if a.writePublicWebhookError(c, "get webhook", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, publicWebhookEndpointModel(ep))
+}
+
+func (a *App) updateTenantWebhook(c *gin.Context) {
+	auth, ok := a.publicWebhookAuthority(c)
+	if !ok {
+		return
+	}
+	payload, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, webhookManagementMaxBytes))
+	if err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Webhook update input is invalid")
+		return
+	}
+	var request httpapi.WebhookUpdateRequest
+	if decodeStrictJSON(bytes.NewReader(payload), &request, "request body must contain one JSON object") != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Webhook update input is invalid")
+		return
+	}
+	input, err := publicWebhookUpdateInput(request, payload)
+	if a.writePublicWebhookError(c, "update webhook", err) {
+		return
+	}
+	updated, err := a.webhooks.Update(c.Request.Context(), auth, c.Param("hookId"), input)
+	if a.writePublicWebhookError(c, "update webhook", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, publicWebhookEndpointModel(updated))
+}
+
+func (a *App) rotateTenantWebhookSecret(c *gin.Context) {
+	auth, ok := a.publicWebhookAuthority(c)
+	if !ok {
+		return
+	}
+	rotated, err := a.webhooks.RotateSecret(c.Request.Context(), auth, c.Param("hookId"))
+	if a.writePublicWebhookError(c, "rotate webhook secret", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, httpapi.WebhookEndpointWithSecret{
+		Endpoint: publicWebhookEndpointModel(rotated.Endpoint),
+		Secret:   rotated.Secret,
+	})
+}
+
+func (a *App) deleteTenantWebhook(c *gin.Context) {
+	auth, ok := a.publicWebhookAuthority(c)
+	if !ok {
+		return
+	}
+	if err := a.webhooks.Delete(c.Request.Context(), auth, c.Param("hookId")); a.writePublicWebhookError(c, "delete webhook", err) {
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (a *App) listTenantWebhookDeliveries(c *gin.Context) {
+	params := contractParams[httpapi.ListTenantWebhookDeliveriesParams](c)
+	auth, ok := a.publicWebhookAuthority(c)
+	if !ok {
+		return
+	}
+	limit := webhook.DefaultListLimit
+	if params.Limit != nil {
+		limit = *params.Limit
+	}
+	deliveries, err := a.webhooks.ListDeliveries(c.Request.Context(), auth, c.Param("hookId"), limit)
+	if a.writePublicWebhookError(c, "list webhook deliveries", err) {
+		return
+	}
+	out := make([]httpapi.WebhookDelivery, 0, len(deliveries))
+	for _, delivery := range deliveries {
+		out = append(out, publicWebhookDeliveryModel(delivery))
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, httpapi.WebhookDeliveryList{Items: out})
+}
+
+func (a *App) createAgentWebhook(c *gin.Context) {
+	auth, ok := a.agentWebhookAuthority(c, webhook.ActionCreateWebhook)
+	if !ok {
+		return
+	}
+	var request teamhubapi.WebhookCreateRequest
+	if decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, webhookManagementMaxBytes), &request, "one webhook create object is required") != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook create request is invalid")
+		return
+	}
+	created, err := a.webhooks.Create(c.Request.Context(), auth, agentWebhookCreateInput(request))
+	if a.writeAgentWebhookError(c, "create agent webhook", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusCreated, teamhubapi.WebhookEndpointWithSecret{
+		Endpoint: agentWebhookEndpointModel(created.Endpoint),
+		Secret:   created.Secret,
+	})
+}
+
+func (a *App) listAgentWebhooks(c *gin.Context) {
+	auth, ok := a.agentWebhookAuthority(c, webhook.ActionListWebhooks)
+	if !ok {
+		return
+	}
+	var request teamhubapi.AgentWebhookListRequest
+	if c.Request.Body != nil {
+		if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10), &request, "optional webhook list object"); err != nil && !errors.Is(err, io.EOF) {
+			a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook list request is invalid")
+			return
+		}
+	}
+	limit := webhook.DefaultListLimit
+	if request.Limit != nil {
+		limit = *request.Limit
+	}
+	items, err := a.webhooks.List(c.Request.Context(), auth, limit)
+	if a.writeAgentWebhookError(c, "list agent webhooks", err) {
+		return
+	}
+	out := make([]teamhubapi.WebhookEndpoint, 0, len(items))
+	for _, item := range items {
+		out = append(out, agentWebhookEndpointModel(item))
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, teamhubapi.WebhookEndpointList{Items: out})
+}
+
+func (a *App) getAgentWebhook(c *gin.Context) {
+	auth, ok := a.agentWebhookAuthority(c, webhook.ActionGetWebhook)
+	if !ok {
+		return
+	}
+	var request teamhubapi.AgentWebhookIdRequest
+	if decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10), &request, "one webhook_id object is required") != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook get request is invalid")
+		return
+	}
+	ep, err := a.webhooks.Get(c.Request.Context(), auth, request.WebhookId)
+	if a.writeAgentWebhookError(c, "get agent webhook", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, agentWebhookEndpointModel(ep))
+}
+
+func (a *App) updateAgentWebhook(c *gin.Context) {
+	auth, ok := a.agentWebhookAuthority(c, webhook.ActionUpdateWebhook)
+	if !ok {
+		return
+	}
+	payload, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, webhookManagementMaxBytes))
+	if err != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook update request is invalid")
+		return
+	}
+	var request teamhubapi.AgentWebhookUpdateRequest
+	if decodeStrictJSON(bytes.NewReader(payload), &request, "one webhook update object is required") != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook update request is invalid")
+		return
+	}
+	input, err := agentWebhookUpdateInput(request, payload)
+	if a.writeAgentWebhookError(c, "update agent webhook", err) {
+		return
+	}
+	updated, err := a.webhooks.Update(c.Request.Context(), auth, request.WebhookId, input)
+	if a.writeAgentWebhookError(c, "update agent webhook", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, agentWebhookEndpointModel(updated))
+}
+
+func (a *App) rotateAgentWebhookSecret(c *gin.Context) {
+	auth, ok := a.agentWebhookAuthority(c, webhook.ActionRotateWebhook)
+	if !ok {
+		return
+	}
+	var request teamhubapi.AgentWebhookIdRequest
+	if decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10), &request, "one webhook_id object is required") != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook rotate-secret request is invalid")
+		return
+	}
+	rotated, err := a.webhooks.RotateSecret(c.Request.Context(), auth, request.WebhookId)
+	if a.writeAgentWebhookError(c, "rotate agent webhook secret", err) {
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, teamhubapi.WebhookEndpointWithSecret{
+		Endpoint: agentWebhookEndpointModel(rotated.Endpoint),
+		Secret:   rotated.Secret,
+	})
+}
+
+func (a *App) deleteAgentWebhook(c *gin.Context) {
+	auth, ok := a.agentWebhookAuthority(c, webhook.ActionDeleteWebhook)
+	if !ok {
+		return
+	}
+	var request teamhubapi.AgentWebhookIdRequest
+	if decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10), &request, "one webhook_id object is required") != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook delete request is invalid")
+		return
+	}
+	if err := a.webhooks.Delete(c.Request.Context(), auth, request.WebhookId); a.writeAgentWebhookError(c, "delete agent webhook", err) {
+		return
+	}
+	c.JSON(http.StatusOK, teamhubapi.AgentWebhookDeleteResponse{
+		Deleted:   true,
+		WebhookId: request.WebhookId,
+	})
+}
+
+func (a *App) listAgentWebhookDeliveries(c *gin.Context) {
+	auth, ok := a.agentWebhookAuthority(c, webhook.ActionWebhookDeliveries)
+	if !ok {
+		return
+	}
+	var request teamhubapi.AgentWebhookDeliveriesRequest
+	if decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10), &request, "one webhook deliveries query object is required") != nil {
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook deliveries request is invalid")
+		return
+	}
+	limit := webhook.DefaultListLimit
+	if request.Limit != nil {
+		limit = *request.Limit
+	}
+	deliveries, err := a.webhooks.ListDeliveries(c.Request.Context(), auth, request.WebhookId, limit)
+	if a.writeAgentWebhookError(c, "list agent webhook deliveries", err) {
+		return
+	}
+	out := make([]teamhubapi.WebhookDelivery, 0, len(deliveries))
+	for _, delivery := range deliveries {
+		out = append(out, agentWebhookDeliveryModel(delivery))
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, teamhubapi.WebhookDeliveryList{Items: out})
+}
+
+func (a *App) publicWebhookAuthority(c *gin.Context) (webhook.Authority, bool) {
+	tenantID, actorID, ok := a.pocketNoteOwner(c)
+	if !ok {
+		return webhook.Authority{}, false
+	}
+	return webhook.Authority{
+		TenantID:         tenantID,
+		OwnerActorID:     actorID,
+		CreatedByActorID: actorID,
+	}, true
+}
+
+func (a *App) agentWebhookAuthority(c *gin.Context, action string) (webhook.Authority, bool) {
+	token, ok := a.agentCommandBearer(c)
+	if !ok {
+		return webhook.Authority{}, false
+	}
+	auth, err := a.webhooks.AgentAuthority(c.Request.Context(), a.agentAuth, token, action)
+	if a.writeAgentAuthError(c, "authorize agent webhook "+action, err) {
+		return webhook.Authority{}, false
+	}
+	return auth, true
+}
+
+func (a *App) writePublicWebhookError(c *gin.Context, action string, err error) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, webhook.ErrPayloadTooLarge):
+		a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Webhook payload exceeds the 1 MiB limit")
+	case errors.Is(err, webhook.ErrTimestampReplay):
+		a.writeError(c, http.StatusUnauthorized, "WEBHOOK_TIMESTAMP_REPLAY", "Webhook timestamp is outside the allowed replay window")
+	case errors.Is(err, webhook.ErrSignatureInvalid):
+		a.writeError(c, http.StatusUnauthorized, "WEBHOOK_SIGNATURE_INVALID", "Webhook signature verification failed")
+	case errors.Is(err, webhook.ErrDisabled):
+		a.writeError(c, http.StatusForbidden, "WEBHOOK_DISABLED", "Webhook endpoint is disabled")
+	case errors.Is(err, webhook.ErrForbidden):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Webhook operation is not allowed")
+	case errors.Is(err, webhook.ErrNotFound):
+		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "Webhook endpoint was not found")
+	case errors.Is(err, webhook.ErrRateLimited):
+		a.writeError(c, http.StatusTooManyRequests, "RATE_LIMITED", "Webhook hourly rate limit exceeded")
+	case errors.Is(err, webhook.ErrPayloadInvalid), errors.Is(err, webhook.ErrInvalid):
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Webhook input is invalid")
+	case errors.Is(err, webhook.ErrSecretStorageUnavailable):
+		a.writeError(c, http.StatusServiceUnavailable, "WEBHOOK_SECRET_STORAGE_UNAVAILABLE", "Webhook secret encryption storage is unavailable")
+	default:
+		a.internalError(c, action, err)
+	}
+	return true
+}
+
+func (a *App) writeAgentWebhookError(c *gin.Context, action string, err error) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, webhook.ErrInvalid), errors.Is(err, webhook.ErrPayloadInvalid):
+		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook input is invalid")
+	case errors.Is(err, webhook.ErrNotFound):
+		a.writeAgentAPIError(c, http.StatusNotFound, teamhubapi.AgentApiErrorCodeNotFound, "Webhook endpoint was not found")
+	case errors.Is(err, webhook.ErrForbidden):
+		a.writeAgentAPIError(c, http.StatusForbidden, teamhubapi.AgentApiErrorCodeOperationForbidden, "Webhook operation is not allowed")
+	case errors.Is(err, webhook.ErrSecretStorageUnavailable):
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, teamhubapi.AgentApiErrorCodeDependencyUnavailable, "Webhook secret encryption storage is unavailable")
+	default:
+		a.writeAgentAuthError(c, action, err)
+	}
+	return true
+}
+
+func publicWebhookCreateInput(req httpapi.WebhookCreateRequest) webhook.CreateInput {
+	input := webhook.CreateInput{
+		Name:             req.Name,
+		Adapter:          webhook.Adapter(req.Adapter),
+		TargetRoomID:     req.TargetRoomId,
+		TargetAgentID:    req.TargetAgentId,
+		RateLimitPerHour: req.RateLimitPerHour,
+		Enabled:          req.Enabled,
+	}
+	if req.Filters != nil {
+		input.Filters = publicWebhookFiltersToDomain(*req.Filters)
+	}
+	return input
+}
+
+func agentWebhookCreateInput(req teamhubapi.WebhookCreateRequest) webhook.CreateInput {
+	input := webhook.CreateInput{
+		Name:             req.Name,
+		Adapter:          webhook.Adapter(req.Adapter),
+		TargetRoomID:     req.TargetRoomId,
+		TargetAgentID:    req.TargetAgentId,
+		RateLimitPerHour: req.RateLimitPerHour,
+		Enabled:          req.Enabled,
+	}
+	if req.Filters != nil {
+		input.Filters = agentWebhookFiltersToDomain(*req.Filters)
+	}
+	return input
+}
+
+func publicWebhookUpdateInput(req httpapi.WebhookUpdateRequest, payload []byte) (webhook.UpdateInput, error) {
+	input := webhook.UpdateInput{
+		Name:             req.Name,
+		RateLimitPerHour: req.RateLimitPerHour,
+		Enabled:          req.Enabled,
+	}
+	if req.Filters != nil {
+		filters := publicWebhookFiltersToDomain(*req.Filters)
+		input.Filters = &filters
+	}
+	if targetRoom, ok, err := nullableStringPatch(payload, "target_room_id"); err != nil {
+		return webhook.UpdateInput{}, webhook.ErrInvalid
+	} else if ok {
+		input.TargetRoomID = &targetRoom
+	}
+	if targetAgent, ok, err := nullableStringPatch(payload, "target_agent_id"); err != nil {
+		return webhook.UpdateInput{}, webhook.ErrInvalid
+	} else if ok {
+		input.TargetAgentID = &targetAgent
+	}
+	return input, nil
+}
+
+func agentWebhookUpdateInput(req teamhubapi.AgentWebhookUpdateRequest, payload []byte) (webhook.UpdateInput, error) {
+	input := webhook.UpdateInput{
+		Name:             req.Name,
+		RateLimitPerHour: req.RateLimitPerHour,
+		Enabled:          req.Enabled,
+	}
+	if req.Filters != nil {
+		filters := agentWebhookFiltersToDomain(*req.Filters)
+		input.Filters = &filters
+	}
+	if targetRoom, ok, err := nullableStringPatch(payload, "target_room_id"); err != nil {
+		return webhook.UpdateInput{}, webhook.ErrInvalid
+	} else if ok {
+		input.TargetRoomID = &targetRoom
+	}
+	if targetAgent, ok, err := nullableStringPatch(payload, "target_agent_id"); err != nil {
+		return webhook.UpdateInput{}, webhook.ErrInvalid
+	} else if ok {
+		input.TargetAgentID = &targetAgent
+	}
+	return input, nil
+}
+
+// nullableStringPatch distinguishes an omitted JSON property from an explicit
+// null clearing it or a non-empty string value.
+func nullableStringPatch(payload []byte, field string) (*string, bool, error) {
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &body); err != nil {
+		return nil, false, err
+	}
+	raw, found := body[field]
+	if !found {
+		return nil, false, nil
+	}
+	if string(bytes.TrimSpace(raw)) == "null" {
+		return nil, true, nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err != nil || value == "" {
+		return nil, false, webhook.ErrInvalid
+	}
+	return &value, true, nil
+}
+
+func publicWebhookFiltersToDomain(filters httpapi.WebhookFilters) webhook.FilterConfig {
+	out := webhook.FilterConfig{}
+	if filters.SubjectFrom != nil {
+		out.SubjectFrom = *filters.SubjectFrom
+	}
+	if filters.Pick != nil {
+		out.Pick = append([]string(nil), (*filters.Pick)...)
+	}
+	if filters.Where != nil {
+		out.Where = make([]webhook.WhereRule, 0, len(*filters.Where))
+		for _, rule := range *filters.Where {
+			item := webhook.WhereRule{
+				Path:  rule.Path,
+				Op:    string(rule.Op),
+				Value: rule.Value,
+			}
+			if rule.Values != nil {
+				item.Values = append([]any(nil), (*rule.Values)...)
+			}
+			out.Where = append(out.Where, item)
+		}
+	}
+	return out
+}
+
+func agentWebhookFiltersToDomain(filters teamhubapi.WebhookFilters) webhook.FilterConfig {
+	out := webhook.FilterConfig{}
+	if filters.SubjectFrom != nil {
+		out.SubjectFrom = *filters.SubjectFrom
+	}
+	if filters.Pick != nil {
+		out.Pick = append([]string(nil), (*filters.Pick)...)
+	}
+	if filters.Where != nil {
+		out.Where = make([]webhook.WhereRule, 0, len(*filters.Where))
+		for _, rule := range *filters.Where {
+			item := webhook.WhereRule{
+				Path:  rule.Path,
+				Op:    string(rule.Op),
+				Value: rule.Value,
+			}
+			if rule.Values != nil {
+				item.Values = append([]any(nil), (*rule.Values)...)
+			}
+			out.Where = append(out.Where, item)
+		}
+	}
+	return out
+}
+
+func publicWebhookEndpointModel(ep webhook.Endpoint) httpapi.WebhookEndpoint {
+	return httpapi.WebhookEndpoint{
+		Id:               ep.ID,
+		TenantId:         ep.TenantID,
+		OwnerActorId:     ep.OwnerActorID,
+		Name:             ep.Name,
+		IngestPath:       "/hooks/v1/" + ep.ID,
+		TargetRoomId:     ep.TargetRoomID,
+		TargetAgentId:    ep.TargetAgentID,
+		Adapter:          httpapi.WebhookAdapter(ep.Adapter),
+		SecretEpoch:      ep.SecretEpoch,
+		Filters:          publicWebhookFiltersModel(ep.Filters),
+		RateLimitPerHour: ep.RateLimitPerHour,
+		Enabled:          ep.Enabled,
+		CreatedByActorId: ep.CreatedByActorID,
+		CreatedAt:        ep.CreatedAt,
+		UpdatedAt:        ep.UpdatedAt,
+	}
+}
+
+func agentWebhookEndpointModel(ep webhook.Endpoint) teamhubapi.WebhookEndpoint {
+	return teamhubapi.WebhookEndpoint{
+		Id:               ep.ID,
+		TenantId:         ep.TenantID,
+		OwnerActorId:     ep.OwnerActorID,
+		Name:             ep.Name,
+		IngestPath:       "/hooks/v1/" + ep.ID,
+		TargetRoomId:     ep.TargetRoomID,
+		TargetAgentId:    ep.TargetAgentID,
+		Adapter:          teamhubapi.WebhookAdapter(ep.Adapter),
+		SecretEpoch:      ep.SecretEpoch,
+		Filters:          agentWebhookFiltersModel(ep.Filters),
+		RateLimitPerHour: ep.RateLimitPerHour,
+		Enabled:          ep.Enabled,
+		CreatedByActorId: ep.CreatedByActorID,
+		CreatedAt:        ep.CreatedAt,
+		UpdatedAt:        ep.UpdatedAt,
+	}
+}
+
+func publicWebhookFiltersModel(filters webhook.FilterConfig) httpapi.WebhookFilters {
+	out := httpapi.WebhookFilters{}
+	if filters.SubjectFrom != "" {
+		subject := filters.SubjectFrom
+		out.SubjectFrom = &subject
+	}
+	if len(filters.Pick) > 0 {
+		pick := append([]string(nil), filters.Pick...)
+		out.Pick = &pick
+	}
+	if len(filters.Where) > 0 {
+		rules := make([]httpapi.WebhookWhereRule, 0, len(filters.Where))
+		for _, rule := range filters.Where {
+			item := httpapi.WebhookWhereRule{
+				Path:  rule.Path,
+				Op:    httpapi.WebhookWhereOp(rule.Op),
+				Value: rule.Value,
+			}
+			if len(rule.Values) > 0 {
+				vals := append([]any(nil), rule.Values...)
+				item.Values = &vals
+			}
+			rules = append(rules, item)
+		}
+		out.Where = &rules
+	}
+	return out
+}
+
+func agentWebhookFiltersModel(filters webhook.FilterConfig) teamhubapi.WebhookFilters {
+	out := teamhubapi.WebhookFilters{}
+	if filters.SubjectFrom != "" {
+		subject := filters.SubjectFrom
+		out.SubjectFrom = &subject
+	}
+	if len(filters.Pick) > 0 {
+		pick := append([]string(nil), filters.Pick...)
+		out.Pick = &pick
+	}
+	if len(filters.Where) > 0 {
+		rules := make([]teamhubapi.WebhookWhereRule, 0, len(filters.Where))
+		for _, rule := range filters.Where {
+			item := teamhubapi.WebhookWhereRule{
+				Path:  rule.Path,
+				Op:    teamhubapi.WebhookWhereOp(rule.Op),
+				Value: rule.Value,
+			}
+			if len(rule.Values) > 0 {
+				vals := append([]any(nil), rule.Values...)
+				item.Values = &vals
+			}
+			rules = append(rules, item)
+		}
+		out.Where = &rules
+	}
+	return out
+}
+
+func publicWebhookDeliveryModel(d webhook.Delivery) httpapi.WebhookDelivery {
+	summary := d.PayloadSummary
+	if summary == nil {
+		summary = map[string]any{}
+	}
+	model := httpapi.WebhookDelivery{
+		Id:             d.ID,
+		WebhookId:      d.WebhookID,
+		Adapter:        httpapi.WebhookAdapter(d.Adapter),
+		Status:         httpapi.WebhookDeliveryStatus(d.Status),
+		HttpStatus:     d.HTTPStatus,
+		PayloadSummary: summary,
+		ReceivedAt:     d.ReceivedAt,
+	}
+	if d.EventType != "" {
+		eventType := d.EventType
+		model.EventType = &eventType
+	}
+	if d.SubjectKey != "" {
+		subjectKey := d.SubjectKey
+		model.SubjectKey = &subjectKey
+	}
+	if d.ErrorCode != "" {
+		errorCode := d.ErrorCode
+		model.ErrorCode = &errorCode
+	}
+	return model
+}
+
+func agentWebhookDeliveryModel(d webhook.Delivery) teamhubapi.WebhookDelivery {
+	summary := d.PayloadSummary
+	if summary == nil {
+		summary = map[string]any{}
+	}
+	model := teamhubapi.WebhookDelivery{
+		Id:             d.ID,
+		WebhookId:      d.WebhookID,
+		Adapter:        teamhubapi.WebhookAdapter(d.Adapter),
+		Status:         teamhubapi.WebhookDeliveryStatus(d.Status),
+		HttpStatus:     d.HTTPStatus,
+		PayloadSummary: summary,
+		ReceivedAt:     d.ReceivedAt,
+	}
+	if d.EventType != "" {
+		eventType := d.EventType
+		model.EventType = &eventType
+	}
+	if d.SubjectKey != "" {
+		subjectKey := d.SubjectKey
+		model.SubjectKey = &subjectKey
+	}
+	if d.ErrorCode != "" {
+		errorCode := d.ErrorCode
+		model.ErrorCode = &errorCode
+	}
+	return model
+}
+
+func publicWebhookReceiveModel(result webhook.ReceiveResult) httpapi.WebhookReceiveResponse {
+	resp := httpapi.WebhookReceiveResponse{
+		DeliveryId: result.DeliveryID,
+		Status:     httpapi.WebhookDeliveryStatus(result.Status),
+	}
+	if result.EventType != "" {
+		eventType := result.EventType
+		resp.EventType = &eventType
+	}
+	if result.SubjectKey != "" {
+		subjectKey := result.SubjectKey
+		resp.SubjectKey = &subjectKey
+	}
+	if len(result.MatchedTaskIDs) > 0 {
+		matched := append([]string(nil), result.MatchedTaskIDs...)
+		resp.MatchedTaskIds = &matched
+	}
+	if result.TriggeredRoutineID != "" {
+		routineID := result.TriggeredRoutineID
+		resp.TriggeredRoutineId = &routineID
+	}
+	if result.MessageID != "" {
+		messageID := result.MessageID
+		resp.MessageId = &messageID
+	}
+	if result.Duplicate {
+		dup := true
+		resp.Duplicate = &dup
+	}
+	return resp
+}
