@@ -323,4 +323,20 @@ for corrected_migration in \
   (cd "$fixture_repository" && bash "$checker" target stale) >/dev/null
 done
 
+# A pinned concurrent-merge collision can move byte-identically to its forward
+# version, while deleting or mutating the replacement still fails closed.
+new_repository renumbered_collision_00933
+printf '%s\n' '-- +goose Up' 'SELECT 933;' >"$fixture_repository/apps/teamhub/migrations/00933_personal_profile_activity_sync.sql"
+cp "$script_dir/../migrations/00934_allow_byor_local_runtimes.sql" "$fixture_repository/apps/teamhub/migrations/00933_allow_byor_local_runtimes.sql"
+git -C "$fixture_repository" add .
+git -C "$fixture_repository" commit -qm "colliding-00933"
+git -C "$fixture_repository" branch -f target HEAD
+mv "$fixture_repository/apps/teamhub/migrations/00933_allow_byor_local_runtimes.sql" \
+  "$fixture_repository/apps/teamhub/migrations/00934_allow_byor_local_runtimes.sql"
+(cd "$fixture_repository" && bash "$checker" target) >/dev/null
+printf 'SELECT 1;\n' >>"$fixture_repository/apps/teamhub/migrations/00934_allow_byor_local_runtimes.sql"
+expect_rejected 'missing published migration: apps/teamhub/migrations/00933_allow_byor_local_runtimes.sql'
+rm "$fixture_repository/apps/teamhub/migrations/00934_allow_byor_local_runtimes.sql"
+expect_rejected 'missing published migration: apps/teamhub/migrations/00933_allow_byor_local_runtimes.sql'
+
 printf 'PASS: migration history preserves target SQL and rejects stale or colliding versions\n'
