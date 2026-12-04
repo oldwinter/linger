@@ -11,6 +11,8 @@ import {
 } from "@hugeicons/core-free-icons";
 import { QueryClientContext } from "@tanstack/react-query";
 import {
+  lazy,
+  Suspense,
   useContext,
   useEffect,
   useEffectEvent,
@@ -25,12 +27,16 @@ import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
+import { useDesktopComputer } from "@/features/local-computer/desktop-computer";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import { isRunWorking } from "@/features/teamhub/run-status";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubNeedsYouHerdrTerminalItem,
+  TeamHubRoomListItem,
+} from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
@@ -44,6 +50,8 @@ import {
   tenantRoomActivityQueryKey,
   tenantRoomsQueryKey,
 } from "../room-queries";
+import { openPanelTab } from "../task-sidebar/panel-tab-store";
+import { PANEL_COLLECTION_TAB_TITLES } from "../task-sidebar/panel-tab-types";
 import { useWorkingClock, workingDuration } from "../working-duration";
 import {
   InboxDecisionCardRow,
@@ -53,9 +61,16 @@ import {
 import { actionCenterMessages as m } from "./action-center.messages";
 import { type SnoozePresetId, useNeedsYouInbox } from "./use-needs-you-inbox";
 
+const LazyHerdrCoreComputerDialog = lazy(() =>
+  import("@/features/herdr-core/herdr-core-computer-drawer").then((module) => ({
+    default: module.HerdrCoreComputerDialog,
+  })),
+);
+
 export type ActionCenterTab = "needs-you" | "waiting" | "running" | "snoozed";
 
 export interface ActionCenterDrawerProps {
+  accountId?: string;
   currentActorId?: string;
   failedRoomIds: readonly string[];
   initialTab?: ActionCenterTab;
@@ -141,6 +156,7 @@ function markReadCursorForRoom(room: TeamHubRoomListItem): number | undefined {
  * (including nested Thread runs), and Rooms/Threads needing attention.
  */
 export function ActionCenterDrawer({
+  accountId,
   currentActorId,
   failedRoomIds,
   initialTab = "needs-you",
@@ -156,15 +172,24 @@ export function ActionCenterDrawer({
   const dialogRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const runtime = useOptionalTeamHubRuntime();
+  const desktopComputer = useDesktopComputer();
   const queryClient = useContext(QueryClientContext);
   const [activeTab, setActiveTab] = useState<ActionCenterTab>(initialTab);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionStatus, setActionStatus] = useState<string | null>(null);
+  const [activeTerminal, setActiveTerminal] =
+    useState<TeamHubNeedsYouHerdrTerminalItem | null>(null);
   const [stoppingRoomIds, setStoppingRoomIds] = useState<Set<string>>(
     () => new Set(),
   );
   const [markingReadRoomIds, setMarkingReadRoomIds] = useState<Set<string>>(
     () => new Set(),
   );
+  useEffect(() => {
+    if (!actionStatus) return;
+    const timer = window.setTimeout(() => setActionStatus(null), 4_000);
+    return () => window.clearTimeout(timer);
+  }, [actionStatus]);
   // Capture opener before commit so focus returns to it on close.
   const [initialOpener] = useState<HTMLElement | null>(() =>
     typeof document !== "undefined" &&
@@ -425,6 +450,22 @@ export function ActionCenterDrawer({
     onNavigate?.();
   };
 
+  const handleOpenRoomTerminals = (roomId: string) => {
+    if (!accountId) return;
+    openPanelTab(
+      { accountId, roomId, tenantId },
+      {
+        kind: "terminals",
+        title: PANEL_COLLECTION_TAB_TITLES.terminals,
+      },
+    );
+  };
+
+  const handleDecisionSubmitted = () => {
+    setActionError(null);
+    setActionStatus(t(m.decisionSubmitted));
+  };
+
   const runInboxAction = async (action: () => Promise<void>) => {
     setActionError(null);
     try {
@@ -526,7 +567,7 @@ export function ActionCenterDrawer({
 
   const showDedicatedInboxError = Boolean(
     inbox.error &&
-    ((activeTab === "needs-you" && needsYouCount === 0 && runningCount === 0) ||
+    ((activeTab === "needs-you" && needsYouCount === 0) ||
       (activeTab === "waiting" && activeWaitingItems.length === 0) ||
       (activeTab === "snoozed" && snoozedCount === 0)),
   );
@@ -741,18 +782,20 @@ export function ActionCenterDrawer({
               </h2>
             </div>
             <p className="mt-0.5 text-xs text-app-muted">
-              {isCompletelyEmpty
-                ? t(m.subtitle)
-                : inbox.isAvailable
-                  ? t(m.inboxSummaryCounts, {
-                      needsYou: needsYouCount,
-                      running: runningCount,
-                      waiting: waitingCount,
-                    })
-                  : t(m.summaryCounts, {
-                      attention: attentionItemCount,
-                      running: runningCount,
-                    })}
+              {inbox.isLoading && isCompletelyEmpty
+                ? t(m.loadingInbox)
+                : isCompletelyEmpty
+                  ? t(m.subtitle)
+                  : inbox.isAvailable
+                    ? t(m.inboxSummaryCounts, {
+                        needsYou: needsYouCount,
+                        running: runningCount,
+                        waiting: waitingCount,
+                      })
+                    : t(m.summaryCounts, {
+                        attention: attentionItemCount,
+                        running: runningCount,
+                      })}
             </p>
           </div>
           <button
@@ -806,6 +849,16 @@ export function ActionCenterDrawer({
         </div>
 
         <div className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-4 py-4">
+          {actionStatus ? (
+            <div
+              aria-live="polite"
+              className="mb-3 rounded-lg border border-(--app-status-success-border) bg-(--app-status-success-surface) px-3 py-2 text-xs text-(--app-status-success-text)"
+              role="status"
+            >
+              {actionStatus}
+            </div>
+          ) : null}
+
           {actionError ? (
             <div
               className="mb-3 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
@@ -833,8 +886,10 @@ export function ActionCenterDrawer({
           ) : null}
 
           {activeTab === "needs-you" ? (
-            needsYouCount === 0 && runningCount === 0 ? (
-              inbox.error ? (
+            needsYouCount === 0 ? (
+              inbox.isLoading ? (
+                <InboxLoadingSkeleton label={t(m.loadingInbox)} />
+              ) : inbox.error ? (
                 <InboxErrorState
                   description={t(m.loadFailedDescription)}
                   onRetry={() => void inbox.refresh()}
@@ -844,6 +899,17 @@ export function ActionCenterDrawer({
                   }
                   title={t(m.loadFailedTitle)}
                 />
+              ) : runningCount > 0 ? (
+                <CalmEmptyState
+                  action={{
+                    label: t(m.viewRunningTab),
+                    onClick: () => setActiveTab("running"),
+                  }}
+                  description={t(m.emptyNeedsYouRunningDescription, {
+                    count: runningCount,
+                  })}
+                  title={t(m.emptyNeedsYouTitle)}
+                />
               ) : (
                 <CalmEmptyState
                   description={t(m.emptyDescription)}
@@ -852,6 +918,9 @@ export function ActionCenterDrawer({
               )
             ) : (
               <div className="space-y-5">
+                {inbox.isLoading ? (
+                  <InboxLoadingSkeleton compact label={t(m.loadingInbox)} />
+                ) : null}
                 {activeDecisions.length > 0 ? (
                   <section aria-label={t(m.decisionsTitle)}>
                     <SectionHeading
@@ -871,6 +940,7 @@ export function ActionCenterDrawer({
                           currentActorId={currentActorId}
                           item={item}
                           key={item.decision_id}
+                          onDecisionSubmitted={handleDecisionSubmitted}
                           onNavigate={handleRoomJump}
                           onSnooze={
                             inbox.isAvailable
@@ -907,6 +977,14 @@ export function ActionCenterDrawer({
                           item={item}
                           key={item.id}
                           onNavigate={handleRoomJump}
+                          onOpenRoomTerminals={
+                            item.room_id
+                              ? () => handleOpenRoomTerminals(item.room_id!)
+                              : undefined
+                          }
+                          onOpenTerminal={
+                            runtime ? () => setActiveTerminal(item) : undefined
+                          }
                           onReply={(text) =>
                             inbox.sendTerminalReply({
                               address: item.address,
@@ -932,8 +1010,6 @@ export function ActionCenterDrawer({
                     </ul>
                   </section>
                 ) : null}
-
-                {activeRunsSection}
 
                 {attentionEntries.length > 0 ? (
                   <section aria-label={t(m.needsAttentionTitle)}>
@@ -1118,7 +1194,9 @@ export function ActionCenterDrawer({
 
           {activeTab === "waiting" ? (
             activeWaitingItems.length === 0 ? (
-              inbox.error ? (
+              inbox.isLoading ? (
+                <InboxLoadingSkeleton label={t(m.loadingInbox)} />
+              ) : inbox.error ? (
                 <InboxErrorState
                   description={t(m.loadFailedDescription)}
                   onRetry={() => void inbox.refresh()}
@@ -1194,7 +1272,9 @@ export function ActionCenterDrawer({
 
           {activeTab === "snoozed" ? (
             snoozedCount === 0 ? (
-              inbox.error ? (
+              inbox.isLoading ? (
+                <InboxLoadingSkeleton label={t(m.loadingInbox)} />
+              ) : inbox.error ? (
                 <InboxErrorState
                   description={t(m.loadFailedDescription)}
                   onRetry={() => void inbox.refresh()}
@@ -1229,6 +1309,7 @@ export function ActionCenterDrawer({
                       currentActorId={currentActorId}
                       item={item}
                       key={item.decision_id}
+                      onDecisionSubmitted={handleDecisionSubmitted}
                       onNavigate={handleRoomJump}
                       onUnsnooze={handleUnsnooze("decision", item.decision_id)}
                       pending={inbox.pendingKeys.has(
@@ -1243,6 +1324,14 @@ export function ActionCenterDrawer({
                       item={item}
                       key={item.id}
                       onNavigate={handleRoomJump}
+                      onOpenRoomTerminals={
+                        item.room_id
+                          ? () => handleOpenRoomTerminals(item.room_id!)
+                          : undefined
+                      }
+                      onOpenTerminal={
+                        runtime ? () => setActiveTerminal(item) : undefined
+                      }
                       onReply={(text) =>
                         inbox.sendTerminalReply({
                           address: item.address,
@@ -1279,6 +1368,20 @@ export function ActionCenterDrawer({
           ) : null}
         </div>
       </section>
+      {activeTerminal && runtime ? (
+        <Suspense fallback={null}>
+          <LazyHerdrCoreComputerDialog
+            computerId={activeTerminal.computer_id}
+            computerName={activeTerminal.computer_name}
+            initialAddress={activeTerminal.address}
+            isDesktopLocalComputer={
+              desktopComputer?.status?.computerId === activeTerminal.computer_id
+            }
+            onClose={() => setActiveTerminal(null)}
+            teamHubApi={runtime.client.api}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 
@@ -1344,10 +1447,46 @@ function InboxErrorState({
   );
 }
 
+function InboxLoadingSkeleton({
+  compact = false,
+  label,
+}: {
+  compact?: boolean;
+  label: string;
+}) {
+  const rows = compact ? [0] : [0, 1, 2];
+  return (
+    <div
+      aria-busy="true"
+      aria-label={label}
+      className="space-y-3"
+      data-testid="action-center-loading"
+      role="status"
+    >
+      <span className="sr-only">{label}</span>
+      {rows.map((index) => (
+        <div
+          className="rounded-xl border border-border bg-card p-3"
+          key={index}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="h-3.5 w-32 rounded bg-app-surface-soft motion-safe:animate-pulse" />
+            <div className="h-6 w-16 rounded-lg bg-app-surface-soft motion-safe:animate-pulse" />
+          </div>
+          <div className="mt-2.5 h-3 w-4/5 rounded bg-app-surface-soft motion-safe:animate-pulse" />
+          <div className="mt-1.5 h-3 w-3/5 rounded bg-app-surface-soft motion-safe:animate-pulse" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function CalmEmptyState({
+  action,
   description,
   title,
 }: {
+  action?: { label: string; onClick: () => void };
   description: string;
   title: string;
 }) {
@@ -1360,6 +1499,15 @@ function CalmEmptyState({
       <p className="mt-1 max-w-xs text-xs leading-5 text-app-muted">
         {description}
       </p>
+      {action ? (
+        <button
+          className="mt-4 inline-flex min-h-8 items-center rounded-lg border border-border bg-card px-3 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10"
+          onClick={action.onClick}
+          type="button"
+        >
+          {action.label}
+        </button>
+      ) : null}
     </div>
   );
 }

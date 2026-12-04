@@ -13,6 +13,10 @@ import type {
   TeamHubNeedsYouItemKind,
 } from "@/features/teamhub/teamhub-types";
 
+import { needsYouInboxQueryKey } from "./needs-you-query-key";
+
+export { needsYouInboxQueryKey };
+
 export type SnoozePresetId = "1h" | "later_today" | "tomorrow";
 
 export const EMPTY_NEEDS_YOU_INBOX: TeamHubNeedsYouInbox = {
@@ -26,10 +30,6 @@ export const EMPTY_NEEDS_YOU_INBOX: TeamHubNeedsYouInbox = {
 const detachedQueryClient = new QueryClient({
   defaultOptions: { queries: { enabled: false, retry: false } },
 });
-
-export function needsYouInboxQueryKey(tenantId: string) {
-  return ["teamhub", tenantId, "inbox", "needs-you"] as const;
-}
 
 /** Computes a future UTC RFC 3339 timestamp for one-click snooze presets. */
 export function computeSnoozeUntil(
@@ -115,6 +115,9 @@ export function useNeedsYouInbox(
         );
       },
       queryKey: needsYouInboxQueryKey(tenantId),
+      refetchInterval: 30_000,
+      refetchIntervalInBackground: false,
+      refetchOnWindowFocus: "always",
       staleTime: 10_000,
     },
     queryClient ?? detachedQueryClient,

@@ -18,7 +18,7 @@ describe("Work Item Dashboard filter model", () => {
     expect(
       createWorkItemDashboardFilters(
         new URLSearchParams(
-          "room=room-launch&priority=urgent&assignment=mine&execution=running&archived=true",
+          "room=room-launch&state=waiting&priority=urgent&assignment=mine&execution=running&archived=true",
         ),
       ),
     ).toEqual({
@@ -27,13 +27,14 @@ describe("Work Item Dashboard filter model", () => {
       execution: "running",
       priority: "urgent",
       room: "room-launch",
+      state: "waiting",
       text: "",
     });
 
     expect(
       createWorkItemDashboardFilters(
         new URLSearchParams(
-          "room=%20%20&priority=critical&assignment=someone&execution=busy&archived=1&creator=missing&assignee=missing",
+          "room=%20%20&state=unknown&priority=critical&assignment=someone&execution=busy&archived=1&creator=missing&assignee=missing",
         ),
       ),
     ).toEqual(EMPTY_WORK_ITEM_DASHBOARD_FILTERS);
@@ -47,10 +48,11 @@ describe("Work Item Dashboard filter model", () => {
         execution: "failed",
         priority: "low",
         room: "room-launch",
+        state: "waiting",
         text: "",
       }),
     ).toBe(
-      "room=room-launch&priority=low&assignment=unassigned&execution=failed&archived=true",
+      "room=room-launch&state=waiting&priority=low&assignment=unassigned&execution=failed&archived=true",
     );
     expect(
       workItemDashboardFiltersSearch(EMPTY_WORK_ITEM_DASHBOARD_FILTERS),
@@ -73,6 +75,7 @@ describe("Work Item Dashboard filter model", () => {
       execution: "running" as const,
       priority: "high" as const,
       room: "room-launch",
+      state: "waiting" as const,
       text: "plan release",
     };
 
@@ -104,6 +107,7 @@ describe("Work Item Dashboard filter model", () => {
       execution: "waiting_for_approval" as const,
       priority: "high" as const,
       room: "room-launch",
+      state: "waiting" as const,
       text: "plan release",
     };
 
@@ -134,6 +138,7 @@ describe("Work Item Dashboard filter model", () => {
           execution: "running",
           priority: "high",
           room: "",
+          state: "waiting",
           text: "",
         },
         "actor-jenny",
@@ -143,6 +148,7 @@ describe("Work Item Dashboard filter model", () => {
       assignee_actor_id: "actor-jenny",
       execution_status: "running",
       priority: "high",
+      state: "waiting",
     });
   });
 

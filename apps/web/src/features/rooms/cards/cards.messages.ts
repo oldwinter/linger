@@ -147,6 +147,7 @@ export const cardsMessages = defineMessages("cards", {
   other: "Other…",
   ownAnswerTo: "Your own answer to {question}",
   ownAnswer: "Your own answer",
+  answerSent: "Answer sent.",
 
   // The Another Me setup cards.
   labelAnotherMeSetup: "Another Me setup",

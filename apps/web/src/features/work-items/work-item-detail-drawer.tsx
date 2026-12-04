@@ -1,4 +1,9 @@
-import { Cancel01Icon, PencilEdit02Icon } from "@hugeicons/core-free-icons";
+import {
+  Cancel01Icon,
+  Delete02Icon,
+  PencilEdit02Icon,
+  PlusSignIcon,
+} from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   type FormEvent,
@@ -23,6 +28,8 @@ import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type {
   TeamHubRoomListItem,
   TeamHubWorkItem,
+  TeamHubWorkItemExternalLink,
+  TeamHubWorkItemExternalLinkKind,
   TeamHubWorkItemPriority,
 } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -39,6 +46,13 @@ import {
   WorkItemCopyMarkdownButton,
   WorkItemTimelineSection,
 } from "./work-item-detail-sections";
+import {
+  ExternalLinkChips,
+  externalLinkKindLabel,
+  formatWakeSource,
+  safeExternalHttpUrl,
+  WORK_ITEM_EXTERNAL_LINK_KINDS,
+} from "./work-item-external-links";
 import { updateFailureMessage } from "./work-item-failure";
 import {
   formatWorkItemCommentTime,
@@ -68,32 +82,114 @@ interface WorkItemEditFormHandle {
   getDraftStatus: () => WorkItemDraftStatus;
 }
 
+interface EditableExternalLink {
+  id: number;
+  kind: TeamHubWorkItemExternalLinkKind;
+  label: string;
+  ref: string;
+  status?: string;
+  summary?: string;
+  url: string;
+}
+
 interface WorkItemEditDraftState {
   baseline: TeamHubWorkItem;
   description: string;
+  externalLinks: EditableExternalLink[];
+  nextLinkId: number;
   priority: TeamHubWorkItemPriority;
   saveError: string | null;
   statusValue: string;
   title: string;
+  waitReason: string;
+  wakeSource: string;
 }
 
 type WorkItemEditDraftAction =
+  | { type: "addExternalLink" }
+  | { id: number; type: "removeExternalLink" }
+  | {
+      id: number;
+      patch: Partial<
+        Pick<EditableExternalLink, "kind" | "label" | "ref" | "url">
+      >;
+      type: "updateExternalLink";
+    }
   | { baseline: TeamHubWorkItem; type: "setBaseline" }
   | { description: string; type: "setDescription" }
   | { item: TeamHubWorkItem; type: "loadLatest" }
   | { priority: TeamHubWorkItemPriority; type: "setPriority" }
   | { saveError: string | null; type: "setSaveError" }
   | { statusValue: string; type: "setStatusValue" }
-  | { title: string; type: "setTitle" };
+  | { title: string; type: "setTitle" }
+  | { waitReason: string; type: "setWaitReason" }
+  | { wakeSource: string; type: "setWakeSource" };
+
+function editableExternalLinksFrom(
+  links: readonly TeamHubWorkItemExternalLink[] | undefined,
+): EditableExternalLink[] {
+  return (links ?? []).map((link, index) => ({
+    id: index + 1,
+    kind: link.kind,
+    label: link.label,
+    ref: link.ref ?? "",
+    status: link.status,
+    summary: link.summary,
+    url: link.url ?? "",
+  }));
+}
+
+function normalizeExternalLink(
+  link: Pick<
+    TeamHubWorkItemExternalLink,
+    "kind" | "label" | "ref" | "status" | "summary" | "url"
+  >,
+): TeamHubWorkItemExternalLink {
+  const url = link.url?.trim();
+  const ref = link.ref?.trim();
+  const status = link.status?.trim();
+  const summary = link.summary?.trim();
+  return {
+    kind: link.kind,
+    label: link.label.trim(),
+    ...(ref ? { ref } : {}),
+    ...(status ? { status } : {}),
+    ...(summary ? { summary } : {}),
+    ...(url ? { url } : {}),
+  };
+}
+
+function externalLinksEqual(
+  left: readonly TeamHubWorkItemExternalLink[],
+  right: readonly TeamHubWorkItemExternalLink[],
+): boolean {
+  if (left.length !== right.length) return false;
+  return left.every((entry, index) => {
+    const other = right[index]!;
+    return (
+      entry.kind === other.kind &&
+      entry.label === other.label &&
+      (entry.url ?? "") === (other.url ?? "") &&
+      (entry.ref ?? "") === (other.ref ?? "") &&
+      (entry.status ?? "") === (other.status ?? "") &&
+      (entry.summary ?? "") === (other.summary ?? "")
+    );
+  });
+}
 
 function createInitialEditDraft(item: TeamHubWorkItem): WorkItemEditDraftState {
+  const externalLinks = editableExternalLinksFrom(item.external_links);
   return {
     baseline: item,
     description: item.description,
+    externalLinks,
+    nextLinkId: externalLinks.length + 1,
     priority: item.priority,
     saveError: null,
     statusValue: drawerStatusKey(item.state, item.resolution),
     title: item.title,
+    waitReason: item.wait_reason ?? "",
+    wakeSource: item.wake_source ?? "",
   };
 }
 
@@ -102,6 +198,35 @@ function workItemEditDraftReducer(
   action: WorkItemEditDraftAction,
 ): WorkItemEditDraftState {
   switch (action.type) {
+    case "addExternalLink":
+      return {
+        ...state,
+        externalLinks: [
+          ...state.externalLinks,
+          {
+            id: state.nextLinkId,
+            kind: "url",
+            label: "",
+            ref: "",
+            url: "",
+          },
+        ],
+        nextLinkId: state.nextLinkId + 1,
+      };
+    case "removeExternalLink":
+      return {
+        ...state,
+        externalLinks: state.externalLinks.filter(
+          (link) => link.id !== action.id,
+        ),
+      };
+    case "updateExternalLink":
+      return {
+        ...state,
+        externalLinks: state.externalLinks.map((link) =>
+          link.id === action.id ? { ...link, ...action.patch } : link,
+        ),
+      };
     case "setBaseline":
       return { ...state, baseline: action.baseline };
     case "setDescription":
@@ -116,6 +241,10 @@ function workItemEditDraftReducer(
       return { ...state, statusValue: action.statusValue };
     case "setTitle":
       return { ...state, title: action.title };
+    case "setWaitReason":
+      return { ...state, waitReason: action.waitReason };
+    case "setWakeSource":
+      return { ...state, wakeSource: action.wakeSource };
   }
 }
 
@@ -430,7 +559,7 @@ export function WorkItemDetailDrawer({
               <>
                 <dt className="text-muted-foreground">{t(m.wakeSource)}</dt>
                 <dd className="min-w-0 font-medium text-foreground [overflow-wrap:anywhere]">
-                  {item.wake_source}
+                  {formatWakeSource(item.wake_source, t)}
                 </dd>
               </>
             ) : null}
@@ -450,52 +579,10 @@ export function WorkItemDetailDrawer({
               <>
                 <dt className="text-muted-foreground">{t(m.externalLinks)}</dt>
                 <dd className="min-w-0">
-                  <ul className="flex flex-wrap gap-1.5">
-                    {item.external_links.map((link, index) => {
-                      const key = `${link.kind}:${link.ref ?? link.url ?? link.label}:${index}`;
-                      const safeUrl =
-                        link.url && /^https?:\/\//i.test(link.url)
-                          ? link.url
-                          : undefined;
-                      const inner = (
-                        <>
-                          <span className="font-semibold uppercase text-app-subtle">
-                            {link.kind}
-                          </span>
-                          <span className="truncate font-medium text-foreground">
-                            {link.label}
-                          </span>
-                          {link.status ? (
-                            <span className="rounded bg-app-surface-soft px-1 py-0.5 text-[10px] text-app-muted">
-                              {link.status}
-                            </span>
-                          ) : null}
-                        </>
-                      );
-                      return (
-                        <li className="max-w-full" key={key}>
-                          {safeUrl ? (
-                            <a
-                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-2xs transition-colors hover:border-border-hover hover:bg-app-hover"
-                              href={safeUrl}
-                              rel="noopener noreferrer"
-                              target="_blank"
-                              title={link.summary ?? link.ref ?? link.label}
-                            >
-                              {inner}
-                            </a>
-                          ) : (
-                            <span
-                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-2xs"
-                              title={link.summary ?? link.ref ?? link.label}
-                            >
-                              {inner}
-                            </span>
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
+                  <ExternalLinkChips
+                    className="mt-0"
+                    links={item.external_links}
+                  />
                 </dd>
               </>
             ) : null}
@@ -648,8 +735,17 @@ function WorkItemDrawerEditForm({
     item,
     createInitialEditDraft,
   );
-  const { baseline, description, priority, saveError, statusValue, title } =
-    draft;
+  const {
+    baseline,
+    description,
+    externalLinks,
+    priority,
+    saveError,
+    statusValue,
+    title,
+    waitReason,
+    wakeSource,
+  } = draft;
 
   useEffect(() => {
     titleInputRef.current?.focus();
@@ -657,22 +753,65 @@ function WorkItemDrawerEditForm({
 
   const baselineStatus = drawerStatusKey(baseline.state, baseline.resolution);
   const statusOptions = drawerStatusOptions(baseline, t);
+  const chosenStatusOption = statusOptions.find(
+    (option) => option.value === statusValue,
+  );
+  const targetState = baseline.task_execution
+    ? baseline.state
+    : (chosenStatusOption?.state ?? baseline.state);
   const trimmedTitle = title.trim();
   const trimmedDescription = description.trim();
+  const trimmedWaitReason = waitReason.trim();
+  const trimmedWakeSource = wakeSource.trim();
   const titleTooLong = trimmedTitle.length > WORK_ITEM_TITLE_LIMIT;
+  const externalLinkMissingLabel = externalLinks.some(
+    (link) => !link.label.trim(),
+  );
+  const externalLinkInvalidUrl = externalLinks.some(
+    (link) => Boolean(link.url.trim()) && !safeExternalHttpUrl(link.url),
+  );
+  const normalizedLinks = externalLinks.map(normalizeExternalLink);
+  const baselineNormalizedLinks = (baseline.external_links ?? []).map(
+    normalizeExternalLink,
+  );
+  const hasExternalLinksChange = !externalLinksEqual(
+    normalizedLinks,
+    baselineNormalizedLinks,
+  );
+  const enteringWaiting =
+    baseline.state !== "waiting" && targetState === "waiting";
+  const stayingWaiting =
+    baseline.state === "waiting" && targetState === "waiting";
+  const waitReasonChanged = trimmedWaitReason !== (baseline.wait_reason ?? "");
+  const wakeSourceChanged = trimmedWakeSource !== (baseline.wake_source ?? "");
   const metadataChanges = {
     ...(trimmedTitle === baseline.title ? {} : { title: trimmedTitle }),
     ...(trimmedDescription === baseline.description
       ? {}
       : { description: trimmedDescription }),
     ...(priority === baseline.priority ? {} : { priority }),
+    ...(hasExternalLinksChange ? { externalLinks: normalizedLinks } : {}),
+    ...(stayingWaiting && waitReasonChanged
+      ? { waitReason: trimmedWaitReason }
+      : {}),
+    ...(stayingWaiting && wakeSourceChanged
+      ? { wakeSource: trimmedWakeSource }
+      : {}),
   };
   const hasMetadataChanges = Object.keys(metadataChanges).length > 0;
   const hasStatusChange =
     !baseline.task_execution && statusValue !== baselineStatus;
-  const isDirty = hasMetadataChanges || hasStatusChange;
+  const isDirty =
+    hasMetadataChanges ||
+    hasStatusChange ||
+    (enteringWaiting && (waitReasonChanged || wakeSourceChanged));
   const saving = update.isPending || transition.isPending;
-  const canSave = trimmedTitle.length > 0 && !titleTooLong && !saving;
+  const canSave =
+    trimmedTitle.length > 0 &&
+    !titleTooLong &&
+    !externalLinkMissingLabel &&
+    !externalLinkInvalidUrl &&
+    !saving;
   const remoteChanged = !saving && item.version > baseline.version;
 
   useImperativeHandle(
@@ -706,18 +845,19 @@ function WorkItemDrawerEditForm({
         currentVersion = updated.version;
         dispatch({ baseline: updated, type: "setBaseline" });
       }
-      if (hasStatusChange) {
-        const chosen = statusOptions.find(
-          (option) => option.value === statusValue,
-        );
-        if (chosen) {
-          const transitioned = await transition.mutateAsync({
-            expectedVersion: currentVersion,
-            resolution: chosen.resolution,
-            state: chosen.state,
-          });
-          dispatch({ baseline: transitioned, type: "setBaseline" });
-        }
+      if (hasStatusChange && chosenStatusOption) {
+        const transitioned = await transition.mutateAsync({
+          expectedVersion: currentVersion,
+          resolution: chosenStatusOption.resolution,
+          state: chosenStatusOption.state,
+          ...(enteringWaiting && trimmedWaitReason
+            ? { waitReason: trimmedWaitReason }
+            : {}),
+          ...(enteringWaiting && trimmedWakeSource
+            ? { wakeSource: trimmedWakeSource }
+            : {}),
+        });
+        dispatch({ baseline: transitioned, type: "setBaseline" });
       }
       onSaved();
     } catch (cause) {
@@ -868,6 +1008,177 @@ function WorkItemDrawerEditForm({
             ))}
           </Select>
         </div>
+      </div>
+
+      {targetState === "waiting" ? (
+        <div className="space-y-2.5 rounded-lg border border-app-border bg-app-surface-soft/50 p-2.5">
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-muted-foreground">
+              {t(m.waitReason)}
+            </span>
+            <input
+              aria-label={t(m.waitReason)}
+              className="ui-field-control w-full"
+              disabled={saving}
+              onChange={(event) =>
+                dispatch({
+                  type: "setWaitReason",
+                  waitReason: event.target.value,
+                })
+              }
+              placeholder={t(vm.waitReasonPlaceholder)}
+              value={waitReason}
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-muted-foreground">
+              {t(m.wakeSource)}
+            </span>
+            <input
+              aria-label={t(m.wakeSource)}
+              className="ui-field-control w-full"
+              disabled={saving}
+              onChange={(event) =>
+                dispatch({
+                  type: "setWakeSource",
+                  wakeSource: event.target.value,
+                })
+              }
+              placeholder={t(vm.wakeSourcePlaceholder)}
+              value={wakeSource}
+            />
+          </label>
+        </div>
+      ) : null}
+
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-muted-foreground">
+            {t(m.externalLinks)}
+          </span>
+          <Button
+            disabled={saving}
+            onClick={() => dispatch({ type: "addExternalLink" })}
+            size="compact"
+            tone="ghost"
+            type="button"
+          >
+            <Icon icon={PlusSignIcon} size={12} />
+            <span>{t(vm.addExternalLink)}</span>
+          </Button>
+        </div>
+        {externalLinks.length > 0 ? (
+          <ul className="space-y-2">
+            {externalLinks.map((link) => {
+              const urlInvalid =
+                Boolean(link.url.trim()) && !safeExternalHttpUrl(link.url);
+              return (
+                <li
+                  className="space-y-2 rounded-lg border border-app-border bg-app-surface-soft/40 p-2.5"
+                  key={link.id}
+                >
+                  <div className="flex items-center gap-2">
+                    <Select
+                      aria-label={t(vm.externalLinkKind)}
+                      className="w-28 shrink-0"
+                      disabled={saving}
+                      onValueChange={(value) =>
+                        dispatch({
+                          id: link.id,
+                          patch: {
+                            kind: value as TeamHubWorkItemExternalLinkKind,
+                          },
+                          type: "updateExternalLink",
+                        })
+                      }
+                      value={link.kind}
+                    >
+                      {WORK_ITEM_EXTERNAL_LINK_KINDS.map((kind) => (
+                        <SelectItem key={kind} value={kind}>
+                          {externalLinkKindLabel(kind, t)}
+                        </SelectItem>
+                      ))}
+                    </Select>
+                    <input
+                      aria-invalid={!link.label.trim() || undefined}
+                      aria-label={t(vm.externalLinkLabel)}
+                      className={`ui-field-control min-w-0 flex-1 ${!link.label.trim() ? "!border-app-danger" : ""}`}
+                      disabled={saving}
+                      onChange={(event) =>
+                        dispatch({
+                          id: link.id,
+                          patch: { label: event.target.value },
+                          type: "updateExternalLink",
+                        })
+                      }
+                      placeholder={t(vm.externalLinkLabelPlaceholder)}
+                      value={link.label}
+                    />
+                    <Button
+                      aria-label={t(vm.removeExternalLink)}
+                      data-voice-risk="never"
+                      disabled={saving}
+                      onClick={() =>
+                        dispatch({ id: link.id, type: "removeExternalLink" })
+                      }
+                      size="compactIcon"
+                      title={t(vm.removeExternalLink)}
+                      tone="ghost"
+                      type="button"
+                    >
+                      <Icon icon={Delete02Icon} size={14} />
+                    </Button>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      aria-invalid={urlInvalid || undefined}
+                      aria-label={t(vm.externalLinkUrl)}
+                      className={`ui-field-control w-full ${urlInvalid ? "!border-app-danger" : ""}`}
+                      disabled={saving}
+                      onChange={(event) =>
+                        dispatch({
+                          id: link.id,
+                          patch: { url: event.target.value },
+                          type: "updateExternalLink",
+                        })
+                      }
+                      placeholder={t(vm.externalLinkUrlPlaceholder)}
+                      value={link.url}
+                    />
+                    <input
+                      aria-label={t(vm.externalLinkRef)}
+                      className="ui-field-control w-full"
+                      disabled={saving}
+                      onChange={(event) =>
+                        dispatch({
+                          id: link.id,
+                          patch: { ref: event.target.value },
+                          type: "updateExternalLink",
+                        })
+                      }
+                      placeholder={t(vm.externalLinkRefPlaceholder)}
+                      value={link.ref}
+                    />
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            {t(vm.noExternalLinks)}
+          </p>
+        )}
+        {externalLinkMissingLabel ? (
+          <p className="text-xs text-app-danger" role="alert">
+            {t(vm.externalLinkLabelRequired)}
+          </p>
+        ) : null}
+        {externalLinkInvalidUrl ? (
+          <p className="text-xs text-app-danger" role="alert">
+            {t(vm.externalLinkUrlInvalid)}
+          </p>
+        ) : null}
       </div>
 
       {saveError ? (

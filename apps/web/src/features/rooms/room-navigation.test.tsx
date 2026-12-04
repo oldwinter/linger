@@ -582,6 +582,10 @@ describe("Room navigation", () => {
     const drawer = await screen.findByRole("dialog", { name: "Action center" });
     expect(drawer).toBeVisible();
     expect(
+      within(drawer).queryByRole("region", { name: "Active runs" }),
+    ).toBeNull();
+    fireEvent.click(within(drawer).getByRole("tab", { name: /Running/ }));
+    expect(
       within(drawer).getByRole("region", { name: "Active runs" }),
     ).toBeVisible();
 
@@ -630,6 +634,170 @@ describe("Room navigation", () => {
       name: /^Action center \(([2-9]|\d{2,})\)$/,
     });
     expect(trigger).toBeVisible();
+  });
+
+  it("deduplicates rooms that appear in both needs_you inbox and live-ops mentions without double counting", async () => {
+    const fixture = await navigationFixture();
+    const targetRoom = fixture.rooms[0]!;
+    fixture.rooms = fixture.rooms.map((room) => ({
+      ...room,
+      unread_mention_count: room.id === targetRoom.id ? 2 : 0,
+      unread_message_count: room.id === targetRoom.id ? 2 : 0,
+    }));
+    fixture.runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+        failed_room_ids: [],
+        running_room_ids: [],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+        decisions: [
+          {
+            card: {
+              card_type: "personal_notice",
+              decision_id: "dec-dedup-1",
+              decision_owner: {
+                display_name: "Jenny",
+                id: fixture.runtime.seed.identity.actors[0]!.id,
+                kind: "human",
+              },
+              intent: "decision_requested",
+              kind: "runtime_permission",
+              requester: {
+                display_name: "Codex",
+                id: "actor-codex",
+                kind: "agent",
+              },
+              status: "pending",
+              title: "Confirm action",
+              version: 1,
+            },
+            created_at: "2026-12-04T10:00:00Z",
+            decision_id: "dec-dedup-1",
+            message_id: "msg-dedup-1",
+            room_id: targetRoom.id,
+            room_kind: "room",
+            room_member_decision_allowed: false,
+            room_name: targetRoom.name,
+            snoozed: false,
+          },
+        ],
+        generated_at: "2026-12-04T10:01:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }));
+
+    renderNavigation(fixture, new QueryClient());
+
+    const primary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+    // Room has both a pending decision and 2 unread mentions; total badge must stay 1, not 2.
+    await waitFor(() =>
+      expect(
+        within(primary).getByRole("button", { name: "Action center (1)" }),
+      ).toBeVisible(),
+    );
+  });
+
+  it("never downgrades an urgent failed-run or unread-mention badge to calm blue running style when runningCount > 0", async () => {
+    const fixture = await navigationFixture();
+    const runningRoom = fixture.rooms[0]!;
+    const failedRoom = fixture.rooms[1]!;
+    fixture.rooms = fixture.rooms.map((room) => ({
+      ...room,
+      unread_mention_count: 0,
+      unread_message_count: 0,
+    }));
+    fixture.runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+        failed_room_ids: [failedRoom.id],
+        running_room_ids: [runningRoom.id],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-04T10:01:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }));
+
+    renderNavigation(fixture, new QueryClient());
+
+    const primary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+    const failedTrigger = await within(primary).findByRole("button", {
+      name: "Action center (2)",
+    });
+    const failedBadge = failedTrigger.querySelector(".room-rail-badge");
+    expect(failedBadge?.className).toContain("bg-(--app-unread)");
+    expect(failedBadge?.className).not.toContain("bg-app-info");
+
+    // Also verify unread mentions + running stays urgent (not calm blue).
+    cleanup();
+    const mentionFixture = await navigationFixture();
+    const mentionRunning = mentionFixture.rooms[0]!;
+    const mentionRoom = mentionFixture.rooms[1]!;
+    mentionFixture.rooms = mentionFixture.rooms.map((room) => ({
+      ...room,
+      unread_mention_count: room.id === mentionRoom.id ? 1 : 0,
+      unread_message_count: room.id === mentionRoom.id ? 1 : 0,
+    }));
+    mentionFixture.runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+        failed_room_ids: [],
+        running_room_ids: [mentionRunning.id],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-04T10:01:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }));
+
+    renderNavigation(mentionFixture, new QueryClient());
+    const mentionPrimary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+    const mentionTrigger = await within(mentionPrimary).findByRole("button", {
+      name: "Action center (2)",
+    });
+    const mentionBadge = mentionTrigger.querySelector(".room-rail-badge");
+    expect(mentionBadge?.className).toContain("bg-(--app-unread)");
+    expect(mentionBadge?.className).not.toContain("bg-app-info");
+
+    // When ONLY running rooms exist with no urgent signals, calm blue applies.
+    cleanup();
+    const calmFixture = await navigationFixture();
+    calmFixture.rooms = calmFixture.rooms.map((room) => ({
+      ...room,
+      unread_mention_count: 0,
+      unread_message_count: 0,
+    }));
+    calmFixture.runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+        failed_room_ids: [],
+        running_room_ids: [calmFixture.rooms[0]!.id],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-04T10:01:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }));
+
+    renderNavigation(calmFixture, new QueryClient());
+    const calmPrimary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+    const calmTrigger = await within(calmPrimary).findByRole("button", {
+      name: "Action center (1)",
+    });
+    const calmBadge = calmTrigger.querySelector(".room-rail-badge");
+    expect(calmBadge?.className).toContain("bg-app-info");
   });
 });
 

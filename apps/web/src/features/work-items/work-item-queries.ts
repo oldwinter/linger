@@ -17,8 +17,12 @@ import {
   createTeamHubIdempotencyKey,
   type TeamHubClient,
 } from "@/features/teamhub/teamhub-client";
+import { needsYouInboxQueryKey } from "@/features/rooms/action-center/needs-you-query-key";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubWorkItem,
+  TeamHubWorkItemExternalLink,
+} from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
 
 import {
@@ -177,6 +181,8 @@ interface WorkItemTransitionInput {
   expectedVersion: number;
   resolution?: NonNullable<TeamHubWorkItem["resolution"]>;
   state: TeamHubWorkItem["state"];
+  waitReason?: string;
+  wakeSource?: string;
 }
 
 /**
@@ -194,6 +200,8 @@ export function useWorkItemTransition(tenantId: string, workItemId: string) {
             expected_version: input.expectedVersion,
             resolution: input.resolution,
             state: input.state,
+            wait_reason: input.waitReason,
+            wake_source: input.wakeSource,
           },
           params: {
             header: idempotencyHeader(createTeamHubIdempotencyKey()),
@@ -215,6 +223,9 @@ export function useWorkItemTransition(tenantId: string, workItemId: string) {
       void queryClient.invalidateQueries({
         queryKey: tenantWorkItemTimelineQueryKey(tenantId, workItemId),
       });
+      void queryClient.invalidateQueries({
+        queryKey: needsYouInboxQueryKey(tenantId),
+      });
     },
   });
 }
@@ -227,8 +238,11 @@ interface WorkItemUpdateInput {
   description?: string;
   /** The revision the person saw, so a concurrent change conflicts. */
   expectedVersion: number;
+  externalLinks?: TeamHubWorkItemExternalLink[];
   priority?: TeamHubWorkItem["priority"];
   title?: string;
+  waitReason?: string;
+  wakeSource?: string;
 }
 
 /**
@@ -246,8 +260,11 @@ export function useUpdateWorkItem(tenantId: string, workItemId: string) {
           body: {
             description: input.description,
             expected_version: input.expectedVersion,
+            external_links: input.externalLinks,
             priority: input.priority,
             title: input.title,
+            wait_reason: input.waitReason,
+            wake_source: input.wakeSource,
           },
           params: {
             header: idempotencyHeader(createTeamHubIdempotencyKey()),
@@ -268,6 +285,9 @@ export function useUpdateWorkItem(tenantId: string, workItemId: string) {
       });
       void queryClient.invalidateQueries({
         queryKey: tenantWorkItemTimelineQueryKey(tenantId, workItemId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: needsYouInboxQueryKey(tenantId),
       });
     },
   });

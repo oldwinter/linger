@@ -1681,7 +1681,7 @@ describe("Dashboard page", () => {
     expect(download.triggerArtifactDownload).not.toHaveBeenCalled();
   });
 
-  it("uses a responsive 1-column mobile and 4-column desktop board with a mobile column switcher", async () => {
+  it("uses a responsive 1-column mobile and 5-column desktop board with a mobile column switcher", async () => {
     const runtime = await testRuntime();
     const human = runtime.seed.identity.actors[0]!;
     seedWorkItems(runtime, [
@@ -1694,6 +1694,12 @@ describe("Dashboard page", () => {
         state: "in_progress",
         title: "Active item",
       }),
+      workItem(human, {
+        id: "workitem-grid-3",
+        state: "waiting",
+        title: "Paused on CI",
+        wait_reason: "Waiting for checks",
+      }),
     ]);
 
     renderPage(runtime);
@@ -1702,10 +1708,9 @@ describe("Dashboard page", () => {
     const grid = document.querySelector(".work-items-board > div");
     const gridClasses = grid?.className.split(/\s+/) ?? [];
     expect(gridClasses).toContain("grid-cols-1");
-    expect(gridClasses).toContain("md:grid-cols-4");
-    expect(gridClasses).toContain("md:min-w-[960px]");
-    expect(gridClasses).not.toContain("grid-cols-5");
-    expect(gridClasses).not.toContain("min-w-[960px]");
+    expect(gridClasses).toContain("md:grid-cols-5");
+    expect(gridClasses).toContain("md:min-w-[1180px]");
+    expect(gridClasses).not.toContain("min-w-[1180px]");
 
     const columnTabs = screen.getByRole("tablist", { name: "Board columns" });
     const todoTab = within(columnTabs).getByRole("tab", {
@@ -1714,8 +1719,12 @@ describe("Dashboard page", () => {
     const inProgressTab = within(columnTabs).getByRole("tab", {
       name: /In progress.*\(1\)/u,
     });
+    const waitingTab = within(columnTabs).getByRole("tab", {
+      name: /Waiting.*\(1\)/u,
+    });
     expect(todoTab).toHaveAttribute("aria-selected", "true");
     expect(inProgressTab).toHaveAttribute("aria-selected", "false");
+    expect(waitingTab).toHaveAttribute("aria-selected", "false");
 
     const todoColumn = screen.getByRole("region", { name: "Todo" });
     const inProgressColumn = screen.getByRole("region", {

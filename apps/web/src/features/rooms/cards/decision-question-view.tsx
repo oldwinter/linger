@@ -1,12 +1,9 @@
-import {
-  ArrowLeft01Icon,
-  ArrowRight01Icon,
-  Tick02Icon,
-} from "@hugeicons/core-free-icons";
-import { useEffect, useRef, useState } from "react";
+import { Tick02Icon } from "@hugeicons/core-free-icons";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
@@ -25,15 +22,12 @@ type InteractionQuestion = NonNullable<
 >["questions"][number];
 type AnswerMap = Record<string, string | string[]>;
 
-/** How long a chosen option stays lit before the card moves on. */
-const choiceBeatMs = 140;
-
 /**
  * A question card for its decision owner: the question as the card's bold
  * heading and its options as rows, one question at a time, with an "Other…"
- * row for an answer of their own. An open question is asked in a message
- * instead. Once settled,
- * the chat shows the answers as system lines and the card is gone.
+ * row for an answer of their own and an explicit Send/Next confirmation bar.
+ * An open question is asked in a message instead. Once settled, the chat shows
+ * the answers as system lines and the card is gone.
  */
 export function QuestionDecision({
   card,
@@ -48,14 +42,13 @@ export function QuestionDecision({
 }) {
   const t = useT();
   const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [submitted, setSubmitted] = useState(false);
   const [answers, setAnswers] = useState<AnswerMap>({});
   const [stepIndex, setStepIndex] = useState(0);
   // Fade a step in only once the card has moved, not when it first shows.
   const [stepped, setStepped] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
-  const radioTimerRef = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(radioTimerRef.current), []);
   const pending = card.status === "pending";
   const canDecide = pending && currentActorId === card.decision_owner.id;
   const questions: InteractionQuestion[] = card.question?.questions ?? [];
@@ -64,9 +57,9 @@ export function QuestionDecision({
 
   async function submit(nextAnswers: AnswerMap = answers) {
     if (submittingRef.current) return;
-    window.clearTimeout(radioTimerRef.current);
     submittingRef.current = true;
     setDecisionError(null);
+    setSubmitted(false);
     setSubmitting(true);
     try {
       await onDecision({
@@ -76,6 +69,7 @@ export function QuestionDecision({
         messageId,
         requestId: card.decision_id,
       });
+      setSubmitted(true);
     } catch (error) {
       setDecisionError(
         error instanceof Error
@@ -88,29 +82,19 @@ export function QuestionDecision({
     }
   }
 
-  // The chosen row lights up for a beat before the card moves on.
   function selectRadio(question: InteractionQuestion, optionId: string) {
     if (submittingRef.current) return;
-    window.clearTimeout(radioTimerRef.current);
-    const nextAnswers = { ...answers, [question.id]: optionId };
-    setAnswers(nextAnswers);
-    radioTimerRef.current = window.setTimeout(() => {
-      radioTimerRef.current = undefined;
-      if (isFinalStep) {
-        void submit(nextAnswers);
-        return;
-      }
-      goToStep(stepIndex + 1);
-    }, choiceBeatMs);
+    setSubmitted(false);
+    setAnswers({ ...answers, [question.id]: optionId });
   }
 
   function goToStep(next: number) {
-    window.clearTimeout(radioTimerRef.current);
     setStepped(true);
     setStepIndex(Math.max(0, Math.min(next, questions.length - 1)));
   }
 
   function toggleCheckbox(question: InteractionQuestion, optionId: string) {
+    setSubmitted(false);
     const current = Array.isArray(answers[question.id])
       ? (answers[question.id] as string[])
       : [];
@@ -124,6 +108,7 @@ export function QuestionDecision({
 
   // A written answer replaces a radio choice and joins checkbox choices.
   function writeAnswer(question: InteractionQuestion, text: string) {
+    setSubmitted(false);
     if (question.input !== "checkbox") {
       setAnswers({ ...answers, [question.id]: text });
       return;
@@ -141,117 +126,113 @@ export function QuestionDecision({
   if (!pending || !activeQuestion) return null;
   const value = answers[activeQuestion.id];
   const checkbox = activeQuestion.input === "checkbox";
-  const written = writtenAnswer(activeQuestion, value).trim() !== "";
+  const answered = hasAnswer(activeQuestion, value);
+
+  function advanceOrSubmit() {
+    if (submittingRef.current || !answered) return;
+    if (isFinalStep) {
+      void submit();
+      return;
+    }
+    goToStep(stepIndex + 1);
+  }
+
+  function handleFormSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    advanceOrSubmit();
+  }
 
   return (
     <CardBox label={t(cardsMessages.labelHumanInteraction)}>
-      <AutoHeight>
-        <div className={stepped ? "card-step-in" : undefined} key={stepIndex}>
-          <CardHeading>{activeQuestion.prompt}</CardHeading>
-          <div className="flex flex-col">
-            {(activeQuestion.options ?? []).map((option) => (
-              <ChoiceRow
-                // A single choice moves on at once, so only multiple choices
-                // keep a check.
-                check={checkbox}
-                disabled={submitting || !canDecide}
-                key={option.id}
-                onSelect={
-                  canDecide
-                    ? () =>
-                        checkbox
-                          ? toggleCheckbox(activeQuestion, option.id)
-                          : selectRadio(activeQuestion, option.id)
-                    : undefined
-                }
-                selected={
-                  Array.isArray(value)
-                    ? value.includes(option.id)
-                    : value === option.id
-                }
-              >
-                {option.label}
-              </ChoiceRow>
-            ))}
-            {canDecide ? (
-              <OtherRow
-                disabled={submitting}
-                key={activeQuestion.id}
-                onSubmit={() => {
-                  if (submitting || !hasAnswer(activeQuestion, value)) return;
-                  if (isFinalStep) {
-                    void submit();
-                    return;
+      <form onSubmit={handleFormSubmit}>
+        <AutoHeight>
+          <div className={stepped ? "card-step-in" : undefined} key={stepIndex}>
+            <CardHeading>{activeQuestion.prompt}</CardHeading>
+            <div className="flex flex-col">
+              {(activeQuestion.options ?? []).map((option) => (
+                <ChoiceRow
+                  disabled={submitting || !canDecide}
+                  highlight={!checkbox}
+                  key={option.id}
+                  onConfirmKeyDown={
+                    canDecide && !checkbox ? advanceOrSubmit : undefined
                   }
-                  goToStep(stepIndex + 1);
-                }}
-                onWrite={(text) => writeAnswer(activeQuestion, text)}
-                question={activeQuestion}
-                value={writtenAnswer(activeQuestion, value)}
-              />
-            ) : null}
+                  onSelect={
+                    canDecide
+                      ? () =>
+                          checkbox
+                            ? toggleCheckbox(activeQuestion, option.id)
+                            : selectRadio(activeQuestion, option.id)
+                      : undefined
+                  }
+                  selected={
+                    Array.isArray(value)
+                      ? value.includes(option.id)
+                      : value === option.id
+                  }
+                >
+                  {option.label}
+                </ChoiceRow>
+              ))}
+              {canDecide ? (
+                <OtherRow
+                  disabled={submitting}
+                  key={activeQuestion.id}
+                  onSubmit={advanceOrSubmit}
+                  onWrite={(text) => writeAnswer(activeQuestion, text)}
+                  question={activeQuestion}
+                  value={writtenAnswer(activeQuestion, value)}
+                />
+              ) : null}
+            </div>
           </div>
-        </div>
-        {canDecide && (questions.length > 1 || checkbox || written) ? (
-          <div className="flex items-center justify-between gap-2 pt-1 pb-1.5">
-            <div className="flex items-center gap-0.5 text-xs text-app-muted">
-              {questions.length > 1 ? (
-                <>
-                  <button
-                    aria-label={t(cardsMessages.previousQuestion)}
-                    className="inline-flex size-8 items-center justify-center rounded-md hover:bg-muted hover:text-app-ink disabled:opacity-35"
-                    disabled={stepIndex === 0 || submitting}
-                    onClick={() => goToStep(stepIndex - 1)}
-                    type="button"
-                  >
-                    <Icon icon={ArrowLeft01Icon} size={14} />
-                  </button>
+          {canDecide ? (
+            <div className="flex items-center justify-between gap-2 pt-2 pb-1.5">
+              <div className="flex items-center gap-1.5 text-xs text-app-muted">
+                {questions.length > 1 ? (
                   <span className="tabular-nums">
                     {stepIndex + 1} / {questions.length}
                   </span>
-                  <button
-                    aria-label={t(cardsMessages.nextQuestion)}
-                    className="inline-flex size-8 items-center justify-center rounded-md hover:bg-muted hover:text-app-ink disabled:opacity-35"
-                    disabled={
-                      submitting ||
-                      isFinalStep ||
-                      !hasAnswer(activeQuestion, value)
-                    }
-                    onClick={() => goToStep(stepIndex + 1)}
+                ) : null}
+                {checkbox ? <span>{t(cardsMessages.chooseAny)}</span> : null}
+              </div>
+              <div className="flex items-center gap-2">
+                {stepIndex > 0 ? (
+                  <Button
+                    disabled={submitting}
+                    onClick={() => goToStep(stepIndex - 1)}
+                    size="large"
+                    tone="ghost"
                     type="button"
                   >
-                    <Icon icon={ArrowRight01Icon} size={14} />
-                  </button>
-                </>
-              ) : checkbox ? (
-                <span>{t(cardsMessages.chooseAny)}</span>
-              ) : null}
+                    {t(commonMessages.back)}
+                  </Button>
+                ) : null}
+                <Button
+                  data-voice-risk={isFinalStep ? "never" : undefined}
+                  disabled={submitting || !answered}
+                  loading={submitting}
+                  size="large"
+                  tone="primary"
+                  type="submit"
+                >
+                  {t(isFinalStep ? cardsMessages.send : cardsMessages.next)}
+                </Button>
+              </div>
             </div>
-            {checkbox || written ? (
-              <Button
-                data-voice-risk={isFinalStep ? "never" : undefined}
-                disabled={submitting || !hasAnswer(activeQuestion, value)}
-                onClick={() => {
-                  if (isFinalStep) {
-                    void submit();
-                    return;
-                  }
-                  goToStep(stepIndex + 1);
-                }}
-                size="large"
-                tone="primary"
-              >
-                {t(isFinalStep ? cardsMessages.send : cardsMessages.next)}
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
-        {decisionError ? (
-          <p className="pb-1.5 text-xs text-app-danger" role="alert">
-            {decisionError}
-          </p>
-        ) : null}
-      </AutoHeight>
+          ) : null}
+          {submitted ? (
+            <p className="pb-1.5 text-xs text-app-success" role="status">
+              {t(cardsMessages.answerSent)}
+            </p>
+          ) : null}
+          {decisionError ? (
+            <p className="pb-1.5 text-xs text-app-danger" role="alert">
+              {decisionError}
+            </p>
+          ) : null}
+        </AutoHeight>
+      </form>
     </CardBox>
   );
 }
@@ -333,28 +314,33 @@ function writtenAnswer(
 }
 
 /**
- * An option is a full-width row that tints under the pointer; on a multiple
- * choice question a check marks it chosen.
+ * An option is a full-width row that tints under the pointer; a check marks
+ * the chosen row, and pressing Enter on an already-selected single choice
+ * confirms it without firing on an accidental click.
  */
 function ChoiceRow({
-  check,
   children,
   disabled,
+  highlight = false,
+  onConfirmKeyDown,
   onSelect,
   selected,
 }: {
-  /** Mark a chosen row with a check; only multiple-choice picks stay. */
-  check: boolean;
   children: string;
   disabled?: boolean;
+  /** Adds a subtle selection surface for single-choice radio picks. */
+  highlight?: boolean;
+  onConfirmKeyDown?: () => void;
   onSelect?: () => void;
   selected: boolean;
 }) {
-  const className = `question-choice ${selected ? "question-choice-selected" : ""}`;
+  const className = `question-choice ${selected ? "question-choice-selected" : ""} ${
+    selected && highlight ? "bg-app-selected/60" : ""
+  }`;
   const content = (
     <>
       <span className="min-w-0">{children}</span>
-      {check && selected ? (
+      {selected ? (
         <Icon className="question-choice-check" icon={Tick02Icon} size={16} />
       ) : null}
     </>
@@ -370,6 +356,18 @@ function ChoiceRow({
       className={className}
       disabled={disabled}
       onClick={onSelect}
+      onKeyDown={(event) => {
+        if (
+          event.key === "Enter" &&
+          !event.nativeEvent.isComposing &&
+          !disabled &&
+          selected &&
+          onConfirmKeyDown
+        ) {
+          event.preventDefault();
+          onConfirmKeyDown();
+        }
+      }}
       type="button"
     >
       {content}

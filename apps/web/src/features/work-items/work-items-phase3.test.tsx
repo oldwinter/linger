@@ -615,4 +615,284 @@ describe("Work Items Dashboard Phase 3 features", () => {
       within(peekDialog).getByRole("link", { name: "#all" }),
     ).toBeVisible();
   });
+
+  it("renders a dedicated Waiting column with drag-and-drop transitions and Waiting status filter", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    const todoItem = makeItem(human, {
+      id: "workitem-todo-1",
+      number: 61,
+      state: "open",
+      title: "Start deployment audit",
+      version: 1,
+    });
+    const waitingItem = makeItem(human, {
+      id: "workitem-waiting-1",
+      number: 62,
+      state: "waiting",
+      title: "Wait for security review",
+      version: 2,
+      wait_reason: "Pending external security sign-off",
+      wake_source: "github:pr#402",
+    });
+    runtime.seed.workItems = [todoItem, waitingItem];
+
+    const transitionCalls: unknown[] = [];
+    runtime.server.on(
+      "POST",
+      "/v0/work-items/{workItemId}/transitions",
+      ({ body, params }) => {
+        transitionCalls.push({ body, workItemId: params.workItemId });
+        const payload = body as {
+          expected_version: number;
+          state: TeamHubWorkItem["state"];
+        };
+        const updated = {
+          ...todoItem,
+          state: payload.state,
+          version: payload.expected_version + 1,
+        };
+        runtime.seed.workItems = [updated, waitingItem];
+        return updated;
+      },
+    );
+
+    renderDashboard(runtime);
+
+    // Waiting item renders in the dedicated Waiting column, not buried in In progress.
+    const waitingColumn = await screen.findByRole("region", {
+      name: "Waiting",
+    });
+    const inProgressColumn = screen.getByRole("region", {
+      name: "In progress",
+    });
+    expect(
+      within(waitingColumn).getByText("Wait for security review"),
+    ).toBeVisible();
+    expect(
+      within(waitingColumn).getByText("Pending external security sign-off"),
+    ).toBeVisible();
+    expect(
+      within(inProgressColumn).queryByText("Wait for security review"),
+    ).toBeNull();
+
+    // Dragging a Todo item onto Waiting transitions state to "waiting".
+    const todoCard = screen.getByRole("link", {
+      name: /Start deployment audit/,
+    });
+    const dataTransfer = {
+      dropEffect: "none",
+      effectAllowed: "none",
+      getData: vi.fn((type: string) =>
+        type === "application/x-linger-work-item" || type === "text/plain"
+          ? "workitem-todo-1"
+          : "",
+      ),
+      setData: vi.fn(),
+    };
+    fireEvent.dragStart(todoCard, { dataTransfer });
+    fireEvent.dragOver(waitingColumn, { dataTransfer });
+    fireEvent.drop(waitingColumn, { dataTransfer });
+    fireEvent.dragEnd(todoCard);
+
+    await waitFor(() => expect(transitionCalls).toHaveLength(1));
+    expect(transitionCalls[0]).toEqual({
+      body: { expected_version: 1, state: "waiting" },
+      workItemId: "workitem-todo-1",
+    });
+
+    // Filtering by Status = Waiting narrows to waiting items and syncs URL.
+    const filterGroup = screen.getByRole("group", {
+      name: "Work Item filters",
+    });
+    fireEvent.click(within(filterGroup).getByLabelText("Status"));
+    fireEvent.click(await screen.findByRole("option", { name: "Waiting" }));
+    expect(screen.getByTestId("location")).toHaveTextContent("state=waiting");
+
+    // List view also displays the Waiting status badge.
+    fireEvent.click(screen.getByRole("button", { name: "List" }));
+    const table = screen.getByRole("table", { name: "Work Items list" });
+    expect(within(table).getAllByText("Waiting").length).toBeGreaterThan(0);
+  });
+
+  it("renders localized ExternalLinkChips and wake source in WorkItemDetailDrawer and edits wait_reason, wake_source, and external_links", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    let current = makeItem(human, {
+      description: "Track blocked rollout",
+      external_links: [
+        {
+          kind: "herdr_terminal",
+          label: "db-migrate",
+          ref: "comp-1/term-1",
+          status: "blocked",
+        },
+        {
+          kind: "pr",
+          label: "PR #402",
+          ref: "oldwinter/linger#402",
+          status: "checks_pending",
+          url: "https://github.com/oldwinter/linger/pull/402",
+        },
+      ],
+      id: "workitem-waiting-edit",
+      number: 70,
+      priority: "high",
+      state: "in_progress",
+      title: "Rollout database migration",
+      version: 1,
+    });
+    runtime.seed.workItems = [current];
+
+    const patchBodies: unknown[] = [];
+    const transitionBodies: unknown[] = [];
+    runtime.server
+      .on("GET", "/v0/work-items/{workItemId}", () => current)
+      .on("PATCH", "/v0/work-items/{workItemId}", ({ body }) => {
+        patchBodies.push(body);
+        const payload = body as {
+          description?: string;
+          expected_version: number;
+          external_links?: TeamHubWorkItem["external_links"];
+          priority?: TeamHubWorkItem["priority"];
+          title?: string;
+          wait_reason?: string;
+          wake_source?: string;
+        };
+        current = {
+          ...current,
+          description: payload.description ?? current.description,
+          external_links: payload.external_links ?? current.external_links,
+          priority: payload.priority ?? current.priority,
+          title: payload.title ?? current.title,
+          version: payload.expected_version + 1,
+          wait_reason:
+            payload.wait_reason !== undefined
+              ? payload.wait_reason || undefined
+              : current.wait_reason,
+          wake_source:
+            payload.wake_source !== undefined
+              ? payload.wake_source || undefined
+              : current.wake_source,
+        };
+        runtime.seed.workItems = [current];
+        return current;
+      })
+      .on("POST", "/v0/work-items/{workItemId}/transitions", ({ body }) => {
+        transitionBodies.push(body);
+        const payload = body as {
+          expected_version: number;
+          state: TeamHubWorkItem["state"];
+          wait_reason?: string;
+          wake_source?: string;
+        };
+        current = {
+          ...current,
+          state: payload.state,
+          version: payload.expected_version + 1,
+          wait_reason:
+            payload.state === "waiting" ? payload.wait_reason : undefined,
+          wake_source:
+            payload.state === "waiting" ? payload.wake_source : undefined,
+        };
+        runtime.seed.workItems = [current];
+        return current;
+      });
+
+    renderDashboard(
+      runtime,
+      "/t/tenant-northstar/dashboard/workitem-waiting-edit",
+    );
+
+    const detail = await screen.findByRole("complementary", {
+      name: "Work Item details",
+    });
+
+    // Shared localized ExternalLinkChips render localized kinds/statuses, never raw HERDR_TERMINAL or checks_pending.
+    expect(within(detail).getByText("Terminal")).toBeVisible();
+    expect(within(detail).getByText("Blocked")).toBeVisible();
+    expect(within(detail).getByText("Checks pending")).toBeVisible();
+    expect(within(detail).queryByText(/herdr_terminal/i)).toBeNull();
+    expect(within(detail).queryByText("checks_pending")).toBeNull();
+    expect(
+      within(detail).getByRole("link", { name: /PR #402/ }),
+    ).toHaveAttribute("href", "https://github.com/oldwinter/linger/pull/402");
+
+    // Transition to Waiting with wait_reason, wake_source, and a newly added external link.
+    fireEvent.click(
+      within(detail).getByRole("button", { name: "Edit Work Item" }),
+    );
+    fireEvent.click(within(detail).getByLabelText("Status"));
+    fireEvent.click(await screen.findByRole("option", { name: "Waiting" }));
+
+    fireEvent.change(within(detail).getByLabelText("Wait reason"), {
+      target: { value: "Waiting for GitHub checks" },
+    });
+    fireEvent.change(within(detail).getByLabelText("Wake source"), {
+      target: { value: "github:pr#402" },
+    });
+
+    fireEvent.click(within(detail).getByRole("button", { name: "Add link" }));
+    const labelInputs = within(detail).getAllByLabelText("Label");
+    const urlInputs = within(detail).getAllByLabelText("URL (optional)");
+    fireEvent.change(labelInputs[labelInputs.length - 1]!, {
+      target: { value: "Release checklist" },
+    });
+    fireEvent.change(urlInputs[urlInputs.length - 1]!, {
+      target: { value: "https://example.com/checklist" },
+    });
+
+    fireEvent.click(within(detail).getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(within(detail).getByText("GitHub · PR #402")).toBeVisible(),
+    );
+    expect(within(detail).getByText("Waiting for GitHub checks")).toBeVisible();
+    expect(
+      within(detail).getByRole("link", { name: /Release checklist/ }),
+    ).toHaveAttribute("href", "https://example.com/checklist");
+
+    // PATCH updates external_links first; transition enters waiting with wait_reason + wake_source.
+    expect(patchBodies).toHaveLength(1);
+    expect(patchBodies[0]).toMatchObject({
+      expected_version: 1,
+      external_links: expect.arrayContaining([
+        expect.objectContaining({
+          kind: "url",
+          label: "Release checklist",
+          url: "https://example.com/checklist",
+        }),
+      ]),
+    });
+    expect(transitionBodies).toEqual([
+      {
+        expected_version: 2,
+        state: "waiting",
+        wait_reason: "Waiting for GitHub checks",
+        wake_source: "github:pr#402",
+      },
+    ]);
+
+    // While already waiting, editing wait_reason and wake_source patches them directly.
+    fireEvent.click(
+      within(detail).getByRole("button", { name: "Edit Work Item" }),
+    );
+    fireEvent.change(within(detail).getByLabelText("Wait reason"), {
+      target: { value: "Waiting for quota window" },
+    });
+    fireEvent.change(within(detail).getByLabelText("Wake source"), {
+      target: { value: "quota_reset" },
+    });
+    fireEvent.click(within(detail).getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(within(detail).getByText("Quota reset")).toBeVisible(),
+    );
+    expect(patchBodies).toHaveLength(2);
+    expect(patchBodies[1]).toEqual({
+      expected_version: 3,
+      wait_reason: "Waiting for quota window",
+      wake_source: "quota_reset",
+    });
+  });
 });

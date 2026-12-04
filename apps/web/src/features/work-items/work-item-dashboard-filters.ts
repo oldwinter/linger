@@ -1,6 +1,7 @@
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 
 export type WorkItemDashboardPriority = TeamHubWorkItem["priority"];
+export type WorkItemDashboardState = TeamHubWorkItem["state"];
 export type WorkItemDashboardExecutionStatus = NonNullable<
   TeamHubWorkItem["task_execution"]
 >["status"];
@@ -8,6 +9,7 @@ export type WorkItemDashboardAssignment = "all" | "mine" | "unassigned";
 
 export interface WorkItemDashboardFilters {
   room: string;
+  state: WorkItemDashboardState | "";
   priority: WorkItemDashboardPriority | "";
   assignment: WorkItemDashboardAssignment;
   execution: WorkItemDashboardExecutionStatus | "";
@@ -28,6 +30,7 @@ export interface WorkItemDashboardListQuery {
   assignee_actor_id?: string;
   execution_status?: WorkItemDashboardExecutionStatus;
   priority?: WorkItemDashboardPriority;
+  state?: WorkItemDashboardState;
 }
 
 export const EMPTY_WORK_ITEM_DASHBOARD_FILTERS: WorkItemDashboardFilters = {
@@ -36,8 +39,16 @@ export const EMPTY_WORK_ITEM_DASHBOARD_FILTERS: WorkItemDashboardFilters = {
   execution: "",
   priority: "",
   room: "",
+  state: "",
   text: "",
 };
+
+export const WORK_ITEM_DASHBOARD_STATES = [
+  "open",
+  "in_progress",
+  "waiting",
+  "resolved",
+] as const;
 
 export const WORK_ITEM_DASHBOARD_PRIORITIES = [
   "low",
@@ -87,6 +98,7 @@ export function createWorkItemDashboardFilters(
     priority:
       oneOf(searchParams.get("priority"), WORK_ITEM_DASHBOARD_PRIORITIES) ?? "",
     room: searchParams.get("room")?.trim() ?? "",
+    state: oneOf(searchParams.get("state"), WORK_ITEM_DASHBOARD_STATES) ?? "",
     text: text.trim() ? text : "",
   };
 }
@@ -97,6 +109,7 @@ export function workItemDashboardFiltersSearch(
   const searchParams = new URLSearchParams();
   if (filters.room) searchParams.set("room", filters.room);
   if (filters.text.trim()) searchParams.set("q", filters.text);
+  if (filters.state) searchParams.set("state", filters.state);
   if (filters.priority) searchParams.set("priority", filters.priority);
   if (filters.assignment !== "all") {
     searchParams.set("assignment", filters.assignment);
@@ -171,6 +184,7 @@ export function workItemDashboardListQuery(
   }
   if (filters.execution) query.execution_status = filters.execution;
   if (filters.priority) query.priority = filters.priority;
+  if (filters.state) query.state = filters.state;
   return query;
 }
 

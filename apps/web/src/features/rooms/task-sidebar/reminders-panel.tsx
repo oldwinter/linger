@@ -4,10 +4,12 @@ import {
   ArrowRight01Icon,
   CheckmarkCircle02Icon,
   Clock01Icon,
+  Copy01Icon,
   Delete02Icon,
   PlusSignIcon,
+  Tick02Icon,
 } from "@hugeicons/core-free-icons";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -16,6 +18,7 @@ import {
   SettingsRow,
   SettingsRowText,
 } from "@/components/ui/settings-group";
+import { StatusPill } from "@/components/ui/status-pill";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
 import { type TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
@@ -37,10 +40,13 @@ import {
 import {
   cadenceLabel,
   dayHeading,
+  describeCronExpression,
   formatTimeOfDay,
   formatWhen,
   isEditableRoutine,
+  isInspectableRoutine,
   isScheduled,
+  waitEventSourceLabel,
 } from "./routine-cadence";
 import { laterTodayRunAt } from "./later-today";
 import {
@@ -135,14 +141,20 @@ export function RemindersPanel({
   );
 }
 
-// A one-shot Routine past its time is done and cannot run again; one paused
-// before its time can still be turned back on.
+// A one-shot or event-wait Routine past its time is done and cannot run again;
+// one paused before its time can still be turned back on.
 function isDone(routine: TeamHubScheduledRoutine) {
-  return (
-    !routine.enabled &&
-    routine.cadence.kind === "once" &&
-    Date.parse(routine.cadence.run_at ?? "") <= Date.now()
-  );
+  if (routine.enabled) return false;
+  if (routine.cadence.kind === "once") {
+    return Date.parse(routine.cadence.run_at ?? "") <= Date.now();
+  }
+  if (routine.cadence.kind === "once_wait") {
+    return (
+      Boolean(routine.cadence.run_at) &&
+      Date.parse(routine.cadence.run_at!) <= Date.now()
+    );
+  }
+  return false;
 }
 
 function runTime(routine: TeamHubScheduledRoutine) {
@@ -295,8 +307,22 @@ function RoutineAgenda({
   const reminders = scheduled.filter(
     (routine) => routine.enabled && routine.cadence.kind === "once",
   );
+  const eventWaits = scheduled
+    .filter(
+      (routine) => routine.enabled && routine.cadence.kind === "once_wait",
+    )
+    .sort(
+      (a, b) =>
+        Date.parse(a.cadence.run_at ?? a.next_run_at ?? "9999") -
+        Date.parse(b.cadence.run_at ?? b.next_run_at ?? "9999"),
+    );
   const recurring = scheduled
-    .filter((routine) => routine.enabled && routine.cadence.kind !== "once")
+    .filter(
+      (routine) =>
+        routine.enabled &&
+        routine.cadence.kind !== "once" &&
+        routine.cadence.kind !== "once_wait",
+    )
     .sort(
       (a, b) =>
         Date.parse(a.next_run_at ?? "9999") -
@@ -434,6 +460,21 @@ function RoutineAgenda({
           </ul>
         </SettingsGroup>
       ) : null}
+      {eventWaits.length > 0 ? (
+        <SettingsGroup label={t(m.waitingForEvent)} meta={eventWaits.length}>
+          <ul>
+            {eventWaits.map((routine) => (
+              <RoutineRow
+                {...rowProps}
+                detail={cadenceLabel(routine.cadence, t)}
+                key={routine.id}
+                routine={routine}
+                onOpen={() => onOpen(routine.id)}
+              />
+            ))}
+          </ul>
+        </SettingsGroup>
+      ) : null}
       {recurring.length > 0 ? (
         <SettingsGroup label={t(m.recurring)} meta={recurring.length}>
           <ul>
@@ -490,25 +531,38 @@ function RoutineAgenda({
           {showDone ? (
             <SettingsGroup ariaLabel={t(m.doneRoutines)}>
               <ul>
-                {done.map((routine) => (
-                  <li key={routine.id}>
-                    <button
-                      className="block w-full text-left transition-colors duration-150 hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none"
-                      onClick={() => onOpen(routine.id)}
-                      type="button"
-                    >
-                      <SettingsRow
-                        icon={<Icon icon={CheckmarkCircle02Icon} size={16} />}
+                {done.map((routine) =>
+                  isInspectableRoutine(routine) ? (
+                    <RoutineRow
+                      {...rowProps}
+                      detail={cadenceLabel(routine.cadence, t)}
+                      doneRow
+                      key={routine.id}
+                      routine={routine}
+                      onOpen={() => onOpen(routine.id)}
+                    />
+                  ) : (
+                    <li key={routine.id}>
+                      <button
+                        className="block w-full text-left transition-colors duration-150 hover:bg-muted/60 focus-visible:bg-muted/60 focus-visible:outline-none"
+                        onClick={() => onOpen(routine.id)}
+                        type="button"
                       >
-                        <SettingsRowText
-                          description={formatWhen(routine.cadence.run_at ?? "")}
-                          muted
-                          title={routine.name}
-                        />
-                      </SettingsRow>
-                    </button>
-                  </li>
-                ))}
+                        <SettingsRow
+                          icon={<Icon icon={CheckmarkCircle02Icon} size={16} />}
+                        >
+                          <SettingsRowText
+                            description={formatWhen(
+                              routine.cadence.run_at ?? "",
+                            )}
+                            muted
+                            title={routine.name}
+                          />
+                        </SettingsRow>
+                      </button>
+                    </li>
+                  ),
+                )}
               </ul>
             </SettingsGroup>
           ) : null}
@@ -560,6 +614,7 @@ interface ToggleProps {
 function RoutineRow({
   agentActorId,
   detail,
+  doneRow = false,
   laterAt,
   mentionOptions,
   onDeleteError,
@@ -570,6 +625,7 @@ function RoutineRow({
 }: ToggleProps & {
   agentActorId?: string;
   detail: string;
+  doneRow?: boolean;
   laterAt?: Date;
   mentionOptions: TeamHubActorRef[];
   onDeleteError: (message: string | null) => void;
@@ -601,6 +657,19 @@ function RoutineRow({
       : targetName
         ? t(m.detailWakes, { detail, name: targetName })
         : t(m.detailWakesAgent, { detail });
+  if (isInspectableRoutine(routine)) {
+    return (
+      <InspectableRoutineRow
+        description={description}
+        doneRow={doneRow}
+        onDeleteError={onDeleteError}
+        onDeleted={onDeleted}
+        routine={routine}
+        targetName={targetName}
+        {...toggle}
+      />
+    );
+  }
   if (!isEditableRoutine(routine)) {
     return (
       <li>
@@ -643,6 +712,295 @@ function RoutineRow({
         ) : null}
         <RoutineSwitch routine={routine} {...toggle} />
       </SettingsRow>
+    </li>
+  );
+}
+
+function formatFireStatus(
+  status: NonNullable<TeamHubRoutine["last_fire_status"]>,
+  t: ReturnType<typeof useT>,
+): string {
+  switch (status) {
+    case "fired":
+      return t(m.fireStatusFired);
+    case "skipped_precheck":
+      return t(m.fireStatusSkippedPrecheck);
+    case "skipped_overlap":
+      return t(m.fireStatusSkippedOverlap);
+    case "skipped_inactive":
+      return t(m.fireStatusSkippedInactive);
+    case "skipped_closed":
+      return t(m.fireStatusSkippedClosed);
+    case "event_triggered":
+      return t(m.fireStatusEventTriggered);
+    case "deadline_triggered":
+      return t(m.fireStatusDeadlineTriggered);
+  }
+}
+
+/**
+ * Expandable row for `cron` and `once_wait` routines: shows a clear cadence
+ * badge and toggles an inline inspection drawer with full schedule, trigger,
+ * quiet wake/precheck metadata, copyable cron expression, and lifecycle controls.
+ */
+function InspectableRoutineRow({
+  description,
+  doneRow,
+  onDeleteError,
+  onDeleted,
+  routine,
+  targetName,
+  ...toggle
+}: ToggleProps & {
+  description: string;
+  doneRow: boolean;
+  onDeleteError: (message: string | null) => void;
+  onDeleted: (routineId: string) => void;
+  routine: TeamHubScheduledRoutine;
+  targetName?: string;
+}) {
+  const t = useT();
+  const detailsId = useId();
+  const [expanded, setExpanded] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">(
+    "idle",
+  );
+  useEffect(() => {
+    if (copyState === "idle") return;
+    const timer = window.setTimeout(() => setCopyState("idle"), 2_000);
+    return () => window.clearTimeout(timer);
+  }, [copyState]);
+
+  const isCron = routine.cadence.kind === "cron";
+  const cronExpression = routine.cadence.cron_expression ?? "* * * * *";
+  const readableCron = isCron
+    ? describeCronExpression(routine.cadence.cron_expression, t)
+    : null;
+  const wakeMode = routine.precheck_command
+    ? t(m.wakeModePrecheck)
+    : !routine.mention_actor_id
+      ? t(m.wakeModeMessageOnly)
+      : targetName
+        ? t(m.wakeModeAgent, { name: targetName })
+        : t(m.wakeModeAnyAgent);
+
+  const handleCopyCron = async () => {
+    try {
+      await navigator.clipboard.writeText(cronExpression);
+      setCopyState("copied");
+    } catch {
+      setCopyState("failed");
+    }
+  };
+
+  return (
+    <li className="group transition-colors duration-150 hover:bg-muted/40">
+      <SettingsRow
+        icon={
+          <Icon
+            icon={doneRow ? CheckmarkCircle02Icon : Clock01Icon}
+            size={16}
+          />
+        }
+      >
+        <button
+          aria-controls={detailsId}
+          aria-expanded={expanded}
+          className="-my-1 flex min-w-0 flex-1 items-center gap-2 rounded-md py-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={() => setExpanded((current) => !current)}
+          type="button"
+        >
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-1.5">
+              <span
+                className={`truncate text-[14px] font-medium leading-[18px] ${
+                  !routine.enabled ? "text-muted-foreground" : "text-foreground"
+                }`}
+              >
+                {routine.name}
+              </span>
+              <StatusPill tone={isCron ? "neutral" : "info"}>
+                {t(isCron ? m.badgeCron : m.badgeEventWait)}
+              </StatusPill>
+            </span>
+            <span className="mt-0.5 block truncate text-xs leading-[17px] text-muted-foreground">
+              {description}
+            </span>
+          </span>
+          <Icon
+            className="shrink-0 text-muted-foreground"
+            icon={expanded ? ArrowDown01Icon : ArrowRight01Icon}
+            size={14}
+          />
+        </button>
+        <div className="flex shrink-0 items-center gap-2">
+          <RoutineDeleteButton
+            client={toggle.client}
+            onDeleted={() => onDeleted(routine.id)}
+            onError={onDeleteError}
+            routine={routine}
+            tenantId={toggle.tenantId}
+          />
+          {!doneRow ? <RoutineSwitch routine={routine} {...toggle} /> : null}
+        </div>
+      </SettingsRow>
+
+      {expanded ? (
+        <div
+          className="space-y-2.5 border-t border-border/60 bg-app-surface-soft/50 px-4 py-3 text-xs"
+          id={detailsId}
+        >
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2">
+            {isCron ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(m.detailCronExpression)}
+                </dt>
+                <dd className="flex flex-wrap items-center gap-2">
+                  <code className="rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-foreground ring-1 ring-border">
+                    {cronExpression}
+                  </code>
+                  <button
+                    aria-label={t(m.copyCronExpression)}
+                    className="inline-flex min-h-6 items-center gap-1 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onClick={() => void handleCopyCron()}
+                    type="button"
+                  >
+                    <Icon
+                      icon={copyState === "copied" ? Tick02Icon : Copy01Icon}
+                      size={12}
+                    />
+                    <span>
+                      {copyState === "copied"
+                        ? t(commonMessages.copied)
+                        : copyState === "failed"
+                          ? t(commonMessages.copyFailed)
+                          : t(commonMessages.copy)}
+                    </span>
+                  </button>
+                </dd>
+                {readableCron ? (
+                  <>
+                    <dt className="text-muted-foreground">
+                      {t(m.detailSchedule)}
+                    </dt>
+                    <dd className="font-medium text-foreground">
+                      {readableCron}
+                    </dd>
+                  </>
+                ) : null}
+              </>
+            ) : (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(m.detailEventSource)}
+                </dt>
+                <dd className="font-medium text-foreground">
+                  {waitEventSourceLabel(routine.cadence.wait_event_source, t)}
+                </dd>
+                {routine.cadence.wait_event_key ? (
+                  <>
+                    <dt className="text-muted-foreground">
+                      {t(m.detailEventKey)}
+                    </dt>
+                    <dd className="min-w-0 [overflow-wrap:anywhere]">
+                      <code className="rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-foreground ring-1 ring-border">
+                        {routine.cadence.wait_event_key}
+                      </code>
+                    </dd>
+                  </>
+                ) : null}
+                {routine.cadence.wait_event_kinds?.length ? (
+                  <>
+                    <dt className="text-muted-foreground">
+                      {t(m.detailEventFilter)}
+                    </dt>
+                    <dd className="flex flex-wrap gap-1">
+                      {routine.cadence.wait_event_kinds.map((kind) => (
+                        <span
+                          className="rounded bg-card px-1.5 py-0.5 font-mono text-[11px] text-foreground ring-1 ring-border"
+                          key={kind}
+                        >
+                          {kind}
+                        </span>
+                      ))}
+                    </dd>
+                  </>
+                ) : null}
+                {routine.cadence.run_at ? (
+                  <>
+                    <dt className="text-muted-foreground">
+                      {t(m.detailFallbackTime)}
+                    </dt>
+                    <dd className="font-medium text-foreground">
+                      {formatWhen(routine.cadence.run_at)}
+                    </dd>
+                  </>
+                ) : null}
+              </>
+            )}
+
+            <dt className="text-muted-foreground">{t(m.detailTimezone)}</dt>
+            <dd className="text-foreground">{routine.cadence.timezone}</dd>
+
+            {routine.next_run_at ? (
+              <>
+                <dt className="text-muted-foreground">{t(m.detailNextRun)}</dt>
+                <dd className="text-foreground">
+                  {formatWhen(routine.next_run_at)}
+                </dd>
+              </>
+            ) : null}
+
+            <dt className="text-muted-foreground">{t(m.detailWakeMode)}</dt>
+            <dd className="min-w-0 space-y-1 text-foreground">
+              <span className="block font-medium">{wakeMode}</span>
+              {routine.precheck_command ? (
+                <code className="block break-all rounded bg-card px-1.5 py-1 font-mono text-[11px] text-app-body ring-1 ring-border">
+                  {routine.precheck_command}
+                </code>
+              ) : null}
+            </dd>
+
+            {routine.model_override ? (
+              <>
+                <dt className="text-muted-foreground">
+                  {t(m.detailModelOverride)}
+                </dt>
+                <dd className="font-mono text-[11px] text-foreground">
+                  {routine.model_override}
+                </dd>
+              </>
+            ) : null}
+
+            {routine.last_fire_status || routine.last_fire_at ? (
+              <>
+                <dt className="text-muted-foreground">{t(m.detailLastRun)}</dt>
+                <dd className="min-w-0 text-foreground [overflow-wrap:anywhere]">
+                  {routine.last_fire_status
+                    ? formatFireStatus(routine.last_fire_status, t)
+                    : null}
+                  {routine.last_fire_at
+                    ? `${routine.last_fire_status ? " · " : ""}${formatWhen(routine.last_fire_at)}`
+                    : null}
+                  {routine.last_fire_detail
+                    ? ` — ${routine.last_fire_detail}`
+                    : null}
+                </dd>
+              </>
+            ) : null}
+
+            <dt className="text-muted-foreground">{t(m.instruction)}</dt>
+            <dd className="min-w-0 whitespace-pre-wrap leading-5 text-app-body [overflow-wrap:anywhere]">
+              {routine.instruction}
+            </dd>
+          </dl>
+
+          <p className="text-[11px] text-muted-foreground">
+            {t(m.agentManagedHint)}
+          </p>
+        </div>
+      ) : null}
     </li>
   );
 }

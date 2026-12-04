@@ -100,7 +100,7 @@ describe("QuestionDecision", () => {
     );
   }
 
-  it("puts the question in the box as its heading, with plain option rows", async () => {
+  it("puts the question in the box as its heading, requires explicit Next/Send confirmation, and supports Back navigation", async () => {
     const onDecision = vi.fn();
     renderCard(questionsCard("pending"), onDecision);
     expect(
@@ -111,14 +111,42 @@ describe("QuestionDecision", () => {
     ).toBeVisible();
     // Options carry no letter keys.
     expect(screen.queryByText("A")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Go for a walk" }));
-    // The chosen row stays lit for a beat before the next question.
+    const nextButton = screen.getByRole("button", { name: "Next" });
+    expect(nextButton).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
+
+    const walkOption = screen.getByRole("button", { name: "Go for a walk" });
+    fireEvent.click(walkOption);
+    expect(walkOption).toHaveAttribute("aria-pressed", "true");
+    expect(nextButton).toBeEnabled();
+    // Must not auto-advance after the old 140ms timer.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(
+      screen.getByRole("heading", {
+        level: 3,
+        name: "What would you rather do this weekend?",
+      }),
+    ).toBeVisible();
+    expect(onDecision).not.toHaveBeenCalled();
+
+    fireEvent.click(nextButton);
     expect(
       await screen.findByRole("heading", { name: "Which day?" }),
     ).toBeVisible();
-    expect(onDecision).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Back" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+
+    // Back returns to step 1 preserving the selected choice.
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(
+      screen.getByRole("button", { name: "Go for a walk" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+
     fireEvent.click(screen.getByRole("button", { name: "Saturday" }));
-    await vi.waitFor(() => expect(onDecision).toHaveBeenCalled());
+    expect(onDecision).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await vi.waitFor(() => expect(onDecision).toHaveBeenCalledTimes(1));
     expect(onDecision).toHaveBeenCalledWith(
       expect.objectContaining({
         answers: { day: "sat", hobby: "walk" },
@@ -139,7 +167,9 @@ describe("QuestionDecision", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     fireEvent.click(screen.getByRole("button", { name: "Sunday" }));
-    await vi.waitFor(() => expect(onDecision).toHaveBeenCalled());
+    expect(onDecision).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await vi.waitFor(() => expect(onDecision).toHaveBeenCalledTimes(1));
     expect(onDecision).toHaveBeenCalledWith(
       expect.objectContaining({ answers: { day: "sun", hobby: "Go hiking" } }),
     );
@@ -226,7 +256,7 @@ describe("QuestionDecision", () => {
     expect(settledCardNotice(questionsCard("pending"), assignee.id)).toBeNull();
   });
 
-  it("prevents rapid double-submit on radio options, submits Other… on Enter, and marks errors as alerts", async () => {
+  it("lets users change radio selection safely without auto-submit, confirms via Send or Enter, and marks errors as alerts", async () => {
     const onDecision = vi
       .fn()
       .mockRejectedValueOnce(new Error("Save failed."))
@@ -248,9 +278,15 @@ describe("QuestionDecision", () => {
       },
     };
     renderCard(singleQuestionCard, onDecision);
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+
+    // Clicking Option A then changing to Option B must NOT auto-submit.
     fireEvent.click(screen.getByRole("button", { name: "Option A" }));
     fireEvent.click(screen.getByRole("button", { name: "Option B" }));
+    expect(onDecision).not.toHaveBeenCalled();
 
+    // Explicit Send submits Option B and surfaces errors as alerts.
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Save failed.");
     expect(onDecision).toHaveBeenCalledTimes(1);
@@ -258,6 +294,7 @@ describe("QuestionDecision", () => {
       expect.objectContaining({ answers: { choice: "b" } }),
     );
 
+    // Pressing Enter inside Other… submits custom answer and announces status.
     fireEvent.click(screen.getByRole("button", { name: "Other…" }));
     const input = screen.getByRole("textbox", {
       name: "Your own answer to Pick one",
@@ -269,5 +306,49 @@ describe("QuestionDecision", () => {
     expect(onDecision).toHaveBeenLastCalledWith(
       expect.objectContaining({ answers: { choice: "Custom choice" } }),
     );
+    expect(await screen.findByRole("status")).toHaveTextContent("Answer sent.");
+  });
+
+  it("supports keyboard Enter on an already-selected radio option without firing on an unselected click", async () => {
+    vi.useFakeTimers();
+    try {
+      const onDecision = vi.fn().mockResolvedValue(undefined);
+      const singleQuestionCard: DecisionMessageCard = {
+        ...questionsCard("pending"),
+        question: {
+          questions: [
+            {
+              id: "choice",
+              input: "radio",
+              options: [
+                { id: "a", label: "Option A" },
+                { id: "b", label: "Option B" },
+              ],
+              prompt: "Pick one",
+            },
+          ],
+        },
+      };
+      renderCard(singleQuestionCard, onDecision);
+
+      const optionA = screen.getByRole("button", { name: "Option A" });
+      // Pressing Enter before selecting must not submit.
+      fireEvent.keyDown(optionA, { key: "Enter" });
+      expect(onDecision).not.toHaveBeenCalled();
+
+      // Clicking selects Option A and waiting 500ms must never auto-submit.
+      fireEvent.click(optionA);
+      vi.advanceTimersByTime(500);
+      expect(onDecision).not.toHaveBeenCalled();
+
+      // Pressing Enter on the already-selected Option A confirms and submits.
+      fireEvent.keyDown(optionA, { key: "Enter" });
+      expect(onDecision).toHaveBeenCalledTimes(1);
+      expect(onDecision).toHaveBeenCalledWith(
+        expect.objectContaining({ answers: { choice: "a" } }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
