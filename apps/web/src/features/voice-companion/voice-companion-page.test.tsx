@@ -909,4 +909,31 @@ describe("VoiceCompanionPage", () => {
       screen.getByLabelText(zhCN.voiceCompanion.interruptInputLabel),
     ).toHaveValue("Confirm the release checklist");
   });
+
+  it("classifies 200 HTML SPA fallback responses as structured NOT_FOUND instead of JSON parse errors", async () => {
+    const htmlFetch = vi.fn<typeof fetch>(async () => {
+      return new Response("<!doctype html><html><body>Linger</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    });
+    const htmlClient = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: htmlFetch,
+    });
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <VoiceCompanionPage client={htmlClient} scope="html-fallback-scope" />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Service unavailable")).toBeVisible();
+    expect(
+      screen.getByText(
+        "Voice companion API route is not mounted on this host.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/Unexpected token/i)).toBeNull();
+  });
 });

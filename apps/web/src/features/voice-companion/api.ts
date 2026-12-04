@@ -196,9 +196,18 @@ export function createVoiceCompanionClient(
       });
     }
 
+    const contentType =
+      response.headers.get("content-type")?.toLowerCase() ?? "";
     const text = await response.text();
     if (!text.trim()) {
       return {} as T;
+    }
+    if (contentType.includes("text/html") || text.trimStart().startsWith("<")) {
+      throw new VoiceCompanionApiError({
+        status: 404,
+        code: "NOT_FOUND",
+        message: "Voice companion API route is not mounted on this host.",
+      });
     }
     return JSON.parse(text) as T;
   }
