@@ -39,6 +39,15 @@ export const keyboardShortcutGroups: readonly KeyboardShortcutGroup[] = [
         keys: { mac: "⌘F", other: "Ctrl F" },
       },
       {
+        action: "Toggle Action Center",
+        keys: { mac: "⌘.", other: "Ctrl ." },
+      },
+      {
+        action: "Open Quick Note from any app",
+        keys: { mac: "⌘⌥⇧N", other: "Ctrl Alt Shift N" },
+        note: "Desktop app only — configurable in Desktop global shortcuts.",
+      },
+      {
         action: "Close the active sidebar tab, or collapse the sidebar",
         keys: { mac: "Escape" },
       },

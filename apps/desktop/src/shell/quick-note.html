@@ -11,9 +11,10 @@
       :root {
         --canvas: #ffffff;
         --surface: #ffffff;
+        --surface-soft: #f5f5f3;
         --ink: #202020;
         --body: #404040;
-        --muted: #737373;
+        --muted: #595954;
         --border: #d4d4d4;
         --focus: #202020;
         --focus-ring: rgba(32, 32, 32, 0.14);
@@ -28,9 +29,10 @@
         :root {
           --canvas: #161614;
           --surface: #1f1f1c;
+          --surface-soft: #262622;
           --ink: #f2f1ed;
           --body: #d4d3cd;
-          --muted: #9c9a90;
+          --muted: #a3a197;
           --border: #35352f;
           --focus: #f2f1ed;
           --focus-ring: rgba(242, 241, 237, 0.22);
@@ -43,6 +45,9 @@
       }
       * {
         box-sizing: border-box;
+      }
+      [hidden] {
+        display: none !important;
       }
       html,
       body {
@@ -70,9 +75,60 @@
         height: 100%;
         gap: 10px;
       }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-height: 20px;
+      }
       label {
         color: var(--muted);
         font-size: 12px;
+        font-weight: 500;
+      }
+      .header-meta {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .draft-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 1px 8px;
+        border-radius: 999px;
+        background: var(--surface-soft);
+        border: 1px solid var(--border);
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 18px;
+        white-space: nowrap;
+      }
+      .draft-clear {
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: var(--ink);
+        font: inherit;
+        font-size: 11px;
+        font-weight: 500;
+        text-decoration: underline;
+        cursor: pointer;
+      }
+      .draft-clear:hover {
+        background: transparent;
+        opacity: 0.8;
+      }
+      .char-count {
+        color: var(--muted);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .char-count[data-tone="error"] {
+        color: var(--error);
         font-weight: 500;
       }
       textarea {
@@ -98,8 +154,14 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 12px;
-        min-height: 28px;
+        gap: 10px;
+        min-height: 30px;
+      }
+      .footer-info {
+        display: flex;
+        align-items: center;
+        flex: 1;
+        min-width: 0;
       }
       #status {
         flex: 1;
@@ -107,6 +169,9 @@
         margin: 0;
         font-size: 12px;
         overflow-wrap: anywhere;
+      }
+      #status:empty {
+        flex: 0 0 auto;
       }
       #status:not(:empty) + .hint {
         display: none;
@@ -125,6 +190,12 @@
         font-size: 12px;
         white-space: nowrap;
       }
+      .actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: none;
+      }
       button {
         flex: none;
         padding: 6px 14px;
@@ -136,6 +207,15 @@
         font-size: 13px;
         font-weight: 500;
         cursor: pointer;
+      }
+      button.secondary {
+        padding: 6px 11px;
+        border: 1px solid var(--border);
+        background: transparent;
+        color: var(--ink);
+      }
+      button.secondary:hover:not(:disabled) {
+        background: var(--surface-soft);
       }
       button:hover:not(:disabled) {
         background: var(--action-hover);
@@ -152,7 +232,26 @@
   </head>
   <body>
     <main>
-      <label for="note" data-t="label"></label>
+      <div class="header">
+        <label for="note" data-t="label"></label>
+        <div class="header-meta">
+          <span class="draft-pill" id="draft-pill" hidden>
+            <span data-t="draftRestored"></span>
+            <button
+              class="draft-clear"
+              id="clear-draft"
+              type="button"
+              data-t="clearDraft"
+            ></button>
+          </span>
+          <span
+            class="char-count"
+            id="char-count"
+            aria-live="polite"
+            hidden
+          ></span>
+        </div>
+      </div>
       <textarea
         id="note"
         autofocus
@@ -160,16 +259,79 @@
         data-t-placeholder="placeholder"
       ></textarea>
       <div class="footer">
-        <p id="status" role="status" aria-live="polite"></p>
-        <span class="hint" data-t="shortcutHint"></span>
-        <button id="save" type="button" data-t="save"></button>
+        <div class="footer-info">
+          <p id="status" role="status" aria-live="polite"></p>
+          <span class="hint" id="shortcut-hint" data-t="shortcutHint"></span>
+        </div>
+        <div class="actions">
+          <button
+            class="secondary"
+            id="cancel"
+            type="button"
+            data-t="cancel"
+          ></button>
+          <button id="save" type="button" data-t="save"></button>
+        </div>
       </div>
     </main>
     <script>
+      const DRAFT_KEY = "linger.quick-note.draft:v1";
+      const MAXIMUM_NOTE_LENGTH = 20_000;
+      const COUNTER_SHOW_THRESHOLD = 16_000;
       const note = document.getElementById("note");
       const status = document.getElementById("status");
+      const hint = document.getElementById("shortcut-hint");
       const save = document.getElementById("save");
+      const cancel = document.getElementById("cancel");
+      const draftPill = document.getElementById("draft-pill");
+      const clearDraftBtn = document.getElementById("clear-draft");
+      const charCount = document.getElementById("char-count");
       let busy = false;
+      let savedRecently = false;
+
+      const isMac = () =>
+        window.lingerQuickNote?.platform === "darwin" ||
+        /Mac/i.test(navigator.platform || navigator.userAgent);
+
+      const updateShortcutHint = () => {
+        hint.textContent = t(isMac() ? "shortcutHintMac" : "shortcutHintOther");
+      };
+
+      const readDraft = () => {
+        try {
+          return localStorage.getItem(DRAFT_KEY) ?? "";
+        } catch {
+          return "";
+        }
+      };
+
+      const writeDraft = (value) => {
+        try {
+          if (value) localStorage.setItem(DRAFT_KEY, value);
+          else localStorage.removeItem(DRAFT_KEY);
+        } catch {
+          // Storage may be unavailable; in-window editing still works.
+        }
+      };
+
+      const updateCounter = () => {
+        const len = note.value.length;
+        const tooLong = len > MAXIMUM_NOTE_LENGTH;
+        save.disabled = busy || tooLong;
+        if (len < COUNTER_SHOW_THRESHOLD) {
+          charCount.hidden = true;
+          charCount.textContent = "";
+          delete charCount.dataset.tone;
+          return;
+        }
+        charCount.hidden = false;
+        charCount.textContent = `${len.toLocaleString()} / ${MAXIMUM_NOTE_LENGTH.toLocaleString()}`;
+        if (tooLong) {
+          charCount.dataset.tone = "error";
+        } else {
+          delete charCount.dataset.tone;
+        }
+      };
 
       const show = (text, tone) => {
         status.textContent = text;
@@ -178,7 +340,13 @@
 
       const setBusy = (value) => {
         busy = value;
-        save.disabled = value;
+        save.disabled = value || note.value.length > MAXIMUM_NOTE_LENGTH;
+        cancel.disabled = value;
+      };
+
+      const closeWindow = () => {
+        writeDraft(note.value);
+        window.lingerQuickNote.cancel();
       };
 
       const submit = async () => {
@@ -189,12 +357,21 @@
           note.focus();
           return;
         }
+        if (text.length > MAXIMUM_NOTE_LENGTH) {
+          show(t("tooLong"), "error");
+          note.focus();
+          return;
+        }
         setBusy(true);
         show(t("saving"), "muted");
         try {
           const result = await window.lingerQuickNote.submit(text);
           if (result.ok) {
             note.value = "";
+            writeDraft("");
+            draftPill.hidden = true;
+            savedRecently = true;
+            updateCounter();
             show(t("saved"), "ok");
             return;
           }
@@ -207,10 +384,60 @@
         }
       };
 
+      // Restore any unsaved draft left from an earlier close or Esc dismissal.
+      const restored = readDraft();
+      if (restored) {
+        note.value = restored;
+        draftPill.hidden = false;
+      }
+      updateShortcutHint();
+      updateCounter();
+
+      clearDraftBtn.addEventListener("click", () => {
+        note.value = "";
+        writeDraft("");
+        draftPill.hidden = true;
+        updateCounter();
+        show("", "muted");
+        note.focus();
+      });
+
       note.addEventListener("input", () => {
+        if (savedRecently) {
+          savedRecently = false;
+          window.lingerQuickNote?.cancelAutoClose?.();
+        }
+        writeDraft(note.value);
+        if (!note.value) draftPill.hidden = true;
+        updateCounter();
         if (status.textContent) show("", "muted");
       });
+
+      window.addEventListener("beforeunload", () => {
+        writeDraft(note.value);
+      });
+
+      window.lingerQuickNote?.onLanguageChanged?.((payload) => {
+        if (!payload || !payload.messages) return;
+        MESSAGES.language = payload.language;
+        MESSAGES.messages = payload.messages;
+        document.documentElement.lang = payload.language;
+        for (const el of document.querySelectorAll("[data-t]"))
+          el.textContent = t(el.dataset.t);
+        for (const attribute of ["title", "aria-label", "placeholder", "alt"])
+          for (const el of document.querySelectorAll(`[data-t-${attribute}]`))
+            el.setAttribute(
+              attribute,
+              t(el.getAttribute(`data-t-${attribute}`)),
+            );
+        updateShortcutHint();
+        updateCounter();
+      });
+
       save.addEventListener("click", () => void submit());
+      cancel.addEventListener("click", () => {
+        if (!busy) closeWindow();
+      });
       document.addEventListener("keydown", (event) => {
         if (event.isComposing || event.keyCode === 229) return;
         if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
@@ -218,7 +445,7 @@
           void submit();
         } else if (event.key === "Escape" && !busy) {
           event.preventDefault();
-          window.lingerQuickNote.cancel();
+          closeWindow();
         }
       });
       note.focus();

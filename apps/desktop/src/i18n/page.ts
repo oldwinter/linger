@@ -13,12 +13,15 @@ const SCRIPT = /<script>([\s\S]*?)<\/script>/u;
  * page's script. The page then only picks plural forms and fills
  * placeholders, with the same rules as `formatMessage`.
  */
-export function localizePage(
-  page: string,
-  runtime: string,
+export interface ResolvedPageMessages {
+  readonly language: Language;
+  readonly messages: Readonly<Record<string, readonly [string, unknown]>>;
+}
+
+export function resolvePageMessages(
   messages: Readonly<Record<string, Message>>,
   language: Language,
-): string {
+): ResolvedPageMessages {
   const catalog = catalogFor(language);
   const resolved = Object.fromEntries(
     Object.entries(messages).map(([name, message]) => {
@@ -27,11 +30,20 @@ export function localizePage(
         language,
         catalog,
       );
-      return [name, [shown, text]];
+      return [name, [shown, text] as const];
     }),
   );
+  return { language, messages: resolved };
+}
+
+export function localizePage(
+  page: string,
+  runtime: string,
+  messages: Readonly<Record<string, Message>>,
+  language: Language,
+): string {
   // "<" escaped keeps any text from closing the JSON block.
-  const data = JSON.stringify({ language, messages: resolved }).replace(
+  const data = JSON.stringify(resolvePageMessages(messages, language)).replace(
     /</gu,
     "\\u003c",
   );

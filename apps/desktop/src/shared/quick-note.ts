@@ -6,12 +6,24 @@ export type QuickNoteResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly message: string };
 
+export interface QuickNoteLocalePayload {
+  readonly language: string;
+  readonly messages: Readonly<Record<string, readonly [string, unknown]>>;
+}
+
 export interface LingerQuickNoteApi {
+  readonly platform: "darwin" | "win32" | "linux";
   submit(text: string): Promise<QuickNoteResult>;
   cancel(): void;
+  cancelAutoClose(): void;
+  onLanguageChanged(
+    callback: (payload: QuickNoteLocalePayload) => void,
+  ): () => void;
 }
 
 export const QUICK_NOTE_IPC = {
   submit: "quick-note.submit",
   cancel: "quick-note.cancel",
+  cancelAutoClose: "quick-note.cancel-auto-close",
+  languageChanged: "quick-note.language-changed",
 } as const;

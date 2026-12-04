@@ -1,5 +1,6 @@
 import { isRecord } from "@linger/service-kit";
 
+import { subscribeDesktopPocketNoteUpdated } from "@/app/desktop-shell";
 import type { TeamHubPocketNote } from "@/features/teamhub/teamhub-types";
 
 import {
@@ -186,7 +187,13 @@ export function subscribePocketNoteUpdates(
     handlers.onRemoteChange();
   };
   window.addEventListener("storage", onStorage);
+  const offDesktop = subscribeDesktopPocketNoteUpdated((event) => {
+    if (event.tenantId !== scope.tenantId) return;
+    if (event.date && event.date !== scope.date) return;
+    handlers.onRemoteChange();
+  });
   return () => {
+    offDesktop();
     window.removeEventListener("storage", onStorage);
     try {
       channel?.close();

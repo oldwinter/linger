@@ -26,6 +26,10 @@ import { ConnectorOAuth } from "./connector-oauth.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
 import type { DriverUpdaterHost } from "./driver-updater.js";
 import type { EnrollmentModule } from "./enrollment.js";
+import {
+  isValidGlobalAccelerator,
+  type GlobalShortcutModule,
+} from "./global-shortcut.js";
 import type { HerdrCoreBridgeHost } from "./herdr-core/module.js";
 import type { LanguageModule } from "./language.js";
 import type { LocalModelsStorageHost } from "./local-models-storage.js";
@@ -87,6 +91,23 @@ const settingsPatchInput = z
   .object({
     displayName: z.string().min(1).max(120).optional(),
     preventSleep: z.boolean().optional(),
+  })
+  .strict();
+
+const shortcutsPatchInput = z
+  .object({
+    enabled: z.boolean().optional(),
+    accelerator: z
+      .union([
+        z.null(),
+        z
+          .string()
+          .trim()
+          .min(1)
+          .max(64)
+          .refine(isValidGlobalAccelerator, "Invalid shortcut accelerator"),
+      ])
+      .optional(),
   })
   .strict();
 
@@ -176,6 +197,7 @@ export class DesktopIpcModule implements Module {
   ];
   readonly stopDependsOn = [
     "WindowManager",
+    "GlobalShortcut",
     "Tray",
     "LocalServer",
     "MobileCompanion",
@@ -571,6 +593,20 @@ export class DesktopIpcModule implements Module {
       if (process.platform === "darwin") app.focus({ steal: true });
     });
 
+    handleMainFrame(IPC.windowShowAndFocus, () => {
+      windows.show();
+      if (process.platform === "darwin") app.focus({ steal: true });
+    });
+
+    const globalShortcut =
+      optionalModule<GlobalShortcutModule>("GlobalShortcut");
+    if (globalShortcut) {
+      handleMainFrame(IPC.shortcutsGet, () => globalShortcut.state());
+      handleMainFrame(IPC.shortcutsSet, (patch) =>
+        globalShortcut.update(shortcutsPatchInput.parse(patch)),
+      );
+    }
+
     const localModelsStorage = this.#localModelsStorage;
     if (localModelsStorage) {
       handleMainFrame(IPC.localModelsStorageOpenFolder, () =>
@@ -709,6 +745,16 @@ export class DesktopIpcModule implements Module {
       ctx.bus.on("computer.changed", push),
       ctx.bus.on("update.changed", pushUpdate),
       ctx.bus.on("bundle.update_changed", pushUpdate),
+      ctx.bus.on("pocket-note.updated", (payload) =>
+        sendToWindow(IPC.pocketNoteUpdated, payload),
+      ),
+      ...(globalShortcut
+        ? [
+            ctx.bus.on("shortcuts.changed", () =>
+              sendToWindow(IPC.shortcutsEvent, globalShortcut.state()),
+            ),
+          ]
+        : []),
       ...(driverUpdater
         ? [
             ctx.bus.on("driver-update.changed", () =>

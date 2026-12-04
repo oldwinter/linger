@@ -38,6 +38,7 @@ const fake = vi.hoisted(() => {
       on: () => {},
       setWindowOpenHandler: () => {},
       reload: vi.fn(),
+      send: vi.fn(),
     };
     readonly events = new Map<string, () => void>();
     loadURL = vi.fn(async () => {});
@@ -106,6 +107,7 @@ vi.mock("../shell/messages.html", () => ({
 
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 
+const { EventBus } = await import("./modules.js");
 const { LanguageModule } = await import("./language.js");
 const { QUICK_NOTE_URL, QuickNoteModule } = await import("./quick-note.js");
 const { stubModule, testHost } = await import("./test-support.js");
@@ -143,11 +145,16 @@ const fixture = async (
     preload: "/preload/quick-note.cjs",
     sessionCookie,
   });
-  const host = testHost([stubModule("Config"), language, module], {
-    serverUrl: SERVER,
-    tenantId: "tenantId" in options ? options.tenantId : TENANT,
-    computerId: "computer-1",
-  });
+  const bus = new EventBus();
+  const host = testHost(
+    [stubModule("Config"), language, module],
+    {
+      serverUrl: SERVER,
+      tenantId: "tenantId" in options ? options.tenantId : TENANT,
+      computerId: "computer-1",
+    },
+    bus,
+  );
   await host.start();
   module.show();
   const window = fake.windows[fake.windows.length - 1]!;
@@ -159,7 +166,7 @@ const fixture = async (
       },
       text,
     );
-  return { host, language, module, sessionCookie, window, invoke };
+  return { bus, host, language, module, sessionCookie, window, invoke };
 };
 
 const respond = (given: readonly Response[]) => {
@@ -213,6 +220,7 @@ describe("QuickNoteModule", () => {
     expect(calls[1]!.init.method).toBe("PUT");
     expect(JSON.parse(requestBodyText(calls[1]!.init.body))).toEqual({
       text: "Morning thoughts\n\nA new idea",
+      expected_updated_at: "2026-11-15T08:00:00Z",
     });
     expect(f.window.close).not.toHaveBeenCalled();
     vi.advanceTimersByTime(900);
@@ -227,6 +235,7 @@ describe("QuickNoteModule", () => {
     expect(await f.invoke("First note")).toEqual({ ok: true });
     expect(JSON.parse(requestBodyText(calls[1]!.init.body))).toEqual({
       text: "First note",
+      expected_updated_at: "",
     });
     await f.host.stop("quit");
   });
@@ -439,5 +448,92 @@ describe("QuickNoteModule", () => {
 
     expect(vi.getTimerCount()).toBe(0);
     expect(f.window.close).not.toHaveBeenCalled();
+  });
+
+  it("retries on 409 conflict with fresh expected_updated_at and emits pocket-note.updated", async () => {
+    const putResponse = (text: string, updatedAt: string) =>
+      new Response(
+        JSON.stringify({
+          date: "2026-11-15",
+          text,
+          updated_at: updatedAt,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const listWith = (text: string, updatedAt: string) =>
+      new Response(
+        JSON.stringify({
+          today: "2026-11-15",
+          items: [{ date: "2026-11-15", text, updated_at: updatedAt }],
+          page: { has_more: false },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const { calls } = respond([
+      listWith("Morning", "2026-11-15T08:00:00Z"),
+      new Response(JSON.stringify({ code: "POCKET_NOTE_CONFLICT" }), {
+        status: 409,
+        headers: { "content-type": "application/json" },
+      }),
+      listWith("Morning\n\nWeb edit", "2026-11-15T08:01:00Z"),
+      putResponse(
+        "Morning\n\nWeb edit\n\nQuick capture",
+        "2026-11-15T08:02:00Z",
+      ),
+    ]);
+    const f = await fixture();
+    const updated = vi.fn();
+    f.bus.on("pocket-note.updated", updated);
+
+    expect(await f.invoke("Quick capture")).toEqual({ ok: true });
+    expect(calls).toHaveLength(4);
+    expect(JSON.parse(requestBodyText(calls[3]!.init.body))).toEqual({
+      text: "Morning\n\nWeb edit\n\nQuick capture",
+      expected_updated_at: "2026-11-15T08:01:00Z",
+    });
+    expect(updated).toHaveBeenCalledExactlyOnceWith({
+      tenantId: TENANT,
+      date: "2026-11-15",
+      updatedAt: "2026-11-15T08:02:00Z",
+    });
+    await f.host.stop("quit");
+  });
+
+  it("cancels the 900ms auto-close timer when cancelAutoClose arrives", async () => {
+    vi.useFakeTimers();
+    respond([pageResponse("Earlier"), pageResponse("")]);
+    const f = await fixture();
+
+    expect(await f.invoke("First capture")).toEqual({ ok: true });
+    vi.advanceTimersByTime(400);
+    fake.listeners.get(QUICK_NOTE_IPC.cancelAutoClose)!({
+      sender: f.window.webContents,
+      senderFrame: { url: QUICK_NOTE_URL },
+    });
+    vi.advanceTimersByTime(600);
+
+    expect(f.window.close).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+
+  it("updates language in place via IPC instead of reloading the window", async () => {
+    const f = await fixture();
+
+    f.language.choose("zh-CN");
+
+    expect(f.window.setTitle).toHaveBeenLastCalledWith(
+      zhCN.quickNote.pageTitle,
+    );
+    expect(f.window.webContents.reload).not.toHaveBeenCalled();
+    expect(f.window.webContents.send).toHaveBeenLastCalledWith(
+      QUICK_NOTE_IPC.languageChanged,
+      expect.objectContaining({
+        language: "zh-CN",
+        messages: expect.objectContaining({
+          label: ["zh-CN", zhCN.quickNote.label],
+        }),
+      }),
+    );
+    await f.host.stop("quit");
   });
 });

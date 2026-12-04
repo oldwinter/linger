@@ -111,11 +111,8 @@ import { readPanelSidebarWidth } from "./task-sidebar/panel-width";
 import { AuthenticatedRouteLoading } from "./route-loading-surface";
 import { RoomPresentationBoundary } from "./room-presentation-boundary";
 import { MobileNavigationButton } from "./mobile-navigation";
-import { roomAddDocumentPath } from "./room-add-document";
 import { roomSurfaceMessages } from "./room-surface.messages";
 import { RoomWatchLink } from "./room-watch-link";
-import { workMovesPath } from "./work-moves";
-import { whoManagesPath } from "./who-manages";
 import { steerRunPath } from "./steer-run";
 import { useRoomActivity } from "./use-room-activity";
 
@@ -454,6 +451,15 @@ function RoomSurfaceContent({
   // Narrow layouts hide the chat behind the panel; follow the requested state so
   // the chat is back under the panel while it slides away.
   const panelLayoutActive = panelVisible;
+  const notifyRightPanelOpen = shell?.onRightPanelOpenChange;
+  useEffect(() => {
+    notifyRightPanelOpen?.(Boolean(legacyProfileActor) || panelLayoutActive);
+  }, [legacyProfileActor, notifyRightPanelOpen, panelLayoutActive]);
+  useEffect(() => {
+    return () => {
+      notifyRightPanelOpen?.(false);
+    };
+  }, [notifyRightPanelOpen]);
   const openPanelTabFromRoom = useDetailPanelFocusReturn({
     detailOpen,
     openPanelTab,
@@ -579,7 +585,14 @@ function RoomSurfaceContent({
                 onTeamMdPublished={openCollaboration}
                 onJumpToPinnedMessage={openPinnedMessage}
                 onOpenAgent={openProfile}
+                onOpenCollaboration={openCollaboration}
                 onOpenDelete={() => setDeleteOpen(true)}
+                onOpenFiles={() =>
+                  openPanelTabFromRoom({
+                    kind: "file",
+                    title: PANEL_COLLECTION_TAB_TITLES.file,
+                  })
+                }
                 onOpenRoutines={() =>
                   openPanelTabFromRoom({
                     kind: "routines",
@@ -587,7 +600,7 @@ function RoomSurfaceContent({
                   })
                 }
                 onOpenSettings={() =>
-                  openPanelTab({
+                  openPanelTabFromRoom({
                     kind: "roomSettings",
                     title: PANEL_COLLECTION_TAB_TITLES.roomSettings,
                   })
@@ -854,7 +867,9 @@ function RoomHeader({
   onTeamMdPublished,
   onJumpToPinnedMessage,
   onOpenAgent,
+  onOpenCollaboration,
   onOpenDelete,
+  onOpenFiles,
   onOpenRoutines,
   onOpenSearch,
   onOpenSettings,
@@ -879,7 +894,9 @@ function RoomHeader({
   onTeamMdPublished: () => void;
   onJumpToPinnedMessage: (messageId: string) => void;
   onOpenAgent: (actorId: string) => void;
+  onOpenCollaboration: () => void;
   onOpenDelete: () => void;
+  onOpenFiles: () => void;
   onOpenRoutines: () => void;
   onOpenSearch?: (room: SearchRoomScope) => void;
   onOpenSettings: () => void;
@@ -905,8 +922,9 @@ function RoomHeader({
     const header = headerRef.current;
     if (!header) return;
     function updateWidth(width: number) {
-      // Side panels reduce the Room column even on a wide desktop window.
-      if (width > 0) setCompact(width < 960);
+      // Collapse header controls only once the Room column becomes genuinely narrow,
+      // keeping "Search in room" directly accessible on standard 1280px laptop windows.
+      if (width > 0) setCompact(width < 640);
     }
     updateWidth(header.getBoundingClientRect().width);
     const observer = new ResizeObserver(() =>
@@ -920,19 +938,19 @@ function RoomHeader({
     {
       icon: FileAddIcon,
       label: t(roomSurfaceMessages.addDocumentAction),
-      path: roomAddDocumentPath(tenantId, roomId),
+      onSelect: onOpenFiles,
     },
     ...(room.kind === "room"
       ? [
           {
             icon: WorkflowSquare01Icon,
             label: t(roomSurfaceMessages.howWorkMoves),
-            path: workMovesPath(tenantId, roomId),
+            onSelect: onOpenCollaboration,
           },
           {
             icon: UserGroupIcon,
             label: t(roomSurfaceMessages.whoCanManage),
-            path: whoManagesPath(tenantId, roomId),
+            onSelect: onOpenSettings,
           },
         ]
       : []),

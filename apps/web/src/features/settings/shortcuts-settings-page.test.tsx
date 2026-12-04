@@ -1,8 +1,23 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 
+import type { DesktopQuickNoteShortcutState } from "@/app/desktop-shell";
 import { keyboardShortcutGroups } from "./keyboard-shortcuts";
-import { ShortcutsSettingsPage } from "./shortcuts-settings-page";
+import {
+  formatAcceleratorKeys,
+  keyboardEventToAccelerator,
+  ShortcutsSettingsPage,
+} from "./shortcuts-settings-page";
+
+afterEach(() => {
+  delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+});
 
 describe("Shortcuts settings page", () => {
   it("lists every group and its shortcuts", () => {
@@ -133,8 +148,117 @@ describe("Shortcuts settings page", () => {
       expect(
         within(stage).getByText("Play or pause the Meeting recording"),
       ).toBeVisible();
+
+      const cmdPeriod = new KeyboardEvent("keydown", {
+        bubbles: true,
+        cancelable: true,
+        key: ".",
+        metaKey: true,
+      });
+      fireEvent(document.body, cmdPeriod);
+      expect(cmdPeriod.defaultPrevented).toBe(true);
+      expect(within(stage).getByText("Toggle Action Center")).toBeVisible();
     } finally {
       document.body.removeEventListener("keydown", bubbleListener);
     }
+  });
+
+  it("lets Desktop users toggle, remap, reset, and see conflicts for the Quick Note global shortcut", async () => {
+    let state: DesktopQuickNoteShortcutState = {
+      enabled: true,
+      accelerator: "CommandOrControl+Alt+Shift+N",
+      defaultAccelerator: "CommandOrControl+Alt+Shift+N",
+      registered: false,
+      conflict: true,
+    };
+    const get = vi.fn(async () => state);
+    const set = vi.fn(
+      async (patch: { enabled?: boolean; accelerator?: string | null }) => {
+        state = {
+          ...state,
+          ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+          ...(patch.accelerator !== undefined
+            ? {
+                accelerator: patch.accelerator ?? state.defaultAccelerator,
+              }
+            : {}),
+          registered: patch.enabled ?? state.enabled,
+          conflict: false,
+        };
+        return state;
+      },
+    );
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      platform: "darwin",
+      shortcuts: { get, set },
+    };
+
+    render(<ShortcutsSettingsPage />);
+
+    expect(
+      await screen.findByRole("heading", {
+        level: 2,
+        name: "Desktop global shortcuts",
+      }),
+    ).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("already used");
+
+    // Toggle off disables the global shortcut.
+    const toggle = screen.getByRole("switch", {
+      name: "Enable Quick Note global shortcut",
+    });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(toggle);
+    await waitFor(() => expect(set).toHaveBeenCalledWith({ enabled: false }));
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+
+    // Recording a new shortcut captures Cmd+Alt+K and saves it.
+    fireEvent.click(screen.getByRole("button", { name: "Change shortcut" }));
+    fireEvent.keyDown(window, {
+      altKey: true,
+      code: "KeyK",
+      key: "˚",
+      metaKey: true,
+    });
+    await waitFor(() =>
+      expect(set).toHaveBeenCalledWith({
+        accelerator: "CommandOrControl+Alt+K",
+        enabled: true,
+      }),
+    );
+
+    // Reset default restores the built-in accelerator.
+    fireEvent.click(screen.getByRole("button", { name: "Reset default" }));
+    await waitFor(() =>
+      expect(set).toHaveBeenCalledWith({
+        accelerator: null,
+        enabled: true,
+      }),
+    );
+
+    expect(formatAcceleratorKeys("CommandOrControl+Alt+Shift+N")).toEqual({
+      mac: "⌘⌥⇧N",
+      other: "Ctrl Alt Shift N",
+    });
+    expect(
+      keyboardEventToAccelerator({
+        altKey: true,
+        code: "KeyN",
+        ctrlKey: false,
+        key: "˜",
+        metaKey: true,
+        shiftKey: true,
+      }),
+    ).toBe("CommandOrControl+Alt+Shift+N");
+    expect(
+      keyboardEventToAccelerator({
+        altKey: false,
+        code: "KeyN",
+        ctrlKey: false,
+        key: "n",
+        metaKey: false,
+        shiftKey: true,
+      }),
+    ).toBeNull();
   });
 });

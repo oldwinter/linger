@@ -3,6 +3,7 @@ import { defineMessages } from "@linger/service-kit/messages";
 // Native macOS application menu labels (app-menu.ts).
 export const appMenuMessages = defineMessages("appMenu", {
   about: "About LingerX",
+  settings: "Settings…",
   services: "Services",
   hide: "Hide LingerX",
   hideOthers: "Hide Others",
@@ -16,7 +17,14 @@ export const appMenuMessages = defineMessages("appMenu", {
   pasteAndMatchStyle: "Paste and Match Style",
   delete: "Delete",
   selectAll: "Select All",
+  view: "View",
+  reload: "Reload",
+  actualSize: "Actual Size",
+  zoomIn: "Zoom In",
+  zoomOut: "Zoom Out",
+  toggleFullScreen: "Toggle Full Screen",
   window: "Window",
+  showMainWindow: "Show Main Window",
   minimize: "Minimize",
   zoom: "Zoom",
   close: "Close Window",

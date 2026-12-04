@@ -1,0 +1,226 @@
+// @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
+import {
+  localizePage,
+  resolvePageMessages,
+  type ResolvedPageMessages,
+} from "../i18n/page.js";
+import { quickNoteMessages } from "./quick-note.messages.js";
+
+const shellFile = (name: string): string =>
+  readFileSync(
+    path.join(path.dirname(fileURLToPath(import.meta.url)), name),
+    "utf8",
+  );
+
+const rawPage = shellFile("quick-note.html");
+const messagesRuntime = shellFile("messages.html");
+
+interface MountOptions {
+  language?: "en" | "zh-CN";
+  platform?: string;
+  submitResult?: { ok: true } | { ok: false; message: string };
+}
+
+function mountQuickNote(options: MountOptions = {}) {
+  const language = options.language ?? "en";
+  const submit = vi.fn(
+    async (_text: string) => options.submitResult ?? ({ ok: true } as const),
+  );
+  const cancel = vi.fn();
+  const cancelAutoClose = vi.fn();
+  let langListener: ((payload: ResolvedPageMessages) => void) | undefined;
+
+  Object.defineProperty(window, "lingerQuickNote", {
+    configurable: true,
+    value: {
+      platform: options.platform ?? "darwin",
+      submit,
+      cancel,
+      cancelAutoClose,
+      onLanguageChanged: (cb: (payload: ResolvedPageMessages) => void) => {
+        langListener = cb;
+        return () => {
+          langListener = undefined;
+        };
+      },
+    },
+  });
+
+  const page = localizePage(
+    rawPage,
+    messagesRuntime,
+    quickNoteMessages,
+    language,
+  );
+  const bodyMatch = /<body[^>]*>([\s\S]*)<\/body>/u.exec(page);
+  expect(bodyMatch).not.toBeNull();
+  const body = bodyMatch![1]!;
+  const jsonMatch =
+    /<script type="application\/json" id="linger-messages">([\s\S]*?)<\/script>/u.exec(
+      body,
+    );
+  expect(jsonMatch).not.toBeNull();
+  const scriptMatches = [...body.matchAll(/<script>([\s\S]*?)<\/script>/gu)];
+  expect(scriptMatches.length).toBeGreaterThanOrEqual(1);
+
+  document.body.innerHTML = body.replace(/<script[\s\S]*?<\/script>/gu, "");
+  const json = document.createElement("script");
+  json.type = "application/json";
+  json.id = "linger-messages";
+  json.textContent = jsonMatch![1]!;
+  document.body.appendChild(json);
+
+  for (const match of scriptMatches) {
+    new Function(match[1]!)();
+  }
+
+  return {
+    submit,
+    cancel,
+    cancelAutoClose,
+    pushLanguage: (nextLang: "en" | "zh-CN") => {
+      langListener?.(resolvePageMessages(quickNoteMessages, nextLang));
+    },
+  };
+}
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    clear: () => store.clear(),
+    getItem: (key: string) => store.get(key) ?? null,
+    key: (index: number) => [...store.keys()][index] ?? null,
+    get length() {
+      return store.size;
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    setItem: (key: string, value: string) => {
+      store.set(key, value);
+    },
+  };
+}
+
+let storage: Storage;
+
+beforeEach(() => {
+  storage = createMemoryStorage();
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: storage,
+  });
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: storage,
+  });
+  document.body.innerHTML = "";
+});
+
+afterEach(() => {
+  storage.clear();
+  vi.restoreAllMocks();
+});
+
+describe("quick-note.html draft safety, UX controls, and live language update", () => {
+  it("shows OS-aware shortcut hints, persists drafts across Esc/Cancel, and allows clearing restored drafts", () => {
+    const first = mountQuickNote({ platform: "darwin" });
+    expect(document.getElementById("shortcut-hint")?.textContent).toBe(
+      "⌘↵ to save · Esc to close",
+    );
+
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    textarea.value = "Draft thought to keep";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+    // Pressing Escape preserves the draft locally and requests window close.
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    );
+    expect(first.cancel).toHaveBeenCalledOnce();
+    expect(localStorage.getItem("linger.quick-note.draft:v1")).toBe(
+      "Draft thought to keep",
+    );
+
+    // Reopening restores the draft, reveals the restored pill, and Clear wipes it.
+    const second = mountQuickNote({ platform: "win32" });
+    expect(document.getElementById("shortcut-hint")?.textContent).toBe(
+      "Ctrl+Enter to save · Esc to close",
+    );
+    const restoredTextarea = document.getElementById(
+      "note",
+    ) as HTMLTextAreaElement;
+    expect(restoredTextarea.value).toBe("Draft thought to keep");
+    expect(document.getElementById("draft-pill")?.hidden).toBe(false);
+
+    document.getElementById("clear-draft")!.click();
+    expect(restoredTextarea.value).toBe("");
+    expect(document.getElementById("draft-pill")?.hidden).toBe(true);
+    expect(localStorage.getItem("linger.quick-note.draft:v1")).toBeNull();
+
+    // Explicit Cancel button also closes cleanly.
+    document.getElementById("cancel")!.click();
+    expect(second.cancel).toHaveBeenCalledOnce();
+  });
+
+  it("cancels auto-close on new input after a successful save and updates language in place without wiping draft", async () => {
+    const mounted = mountQuickNote({ platform: "darwin" });
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    const saveBtn = document.getElementById("save") as HTMLButtonElement;
+
+    textarea.value = "First saved note";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    saveBtn.click();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mounted.submit).toHaveBeenCalledWith("First saved note");
+    expect(textarea.value).toBe("");
+    expect(localStorage.getItem("linger.quick-note.draft:v1")).toBeNull();
+
+    // Typing a second note immediately cancels the 900ms auto-close timer.
+    textarea.value = "Second note in progress";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(mounted.cancelAutoClose).toHaveBeenCalledOnce();
+
+    // Switching language updates UI strings in place without losing textarea text.
+    mounted.pushLanguage("zh-CN");
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(document.querySelector('label[for="note"]')?.textContent).toBe(
+      zhCN.quickNote.label,
+    );
+    expect(document.getElementById("cancel")?.textContent).toBe(
+      zhCN.quickNote.cancel,
+    );
+    expect(textarea.value).toBe("Second note in progress");
+  });
+
+  it("shows the character counter near the 20,000-character limit and blocks oversized submits", () => {
+    const mounted = mountQuickNote({ platform: "darwin" });
+    const textarea = document.getElementById("note") as HTMLTextAreaElement;
+    const counter = document.getElementById("char-count")!;
+    const saveBtn = document.getElementById("save") as HTMLButtonElement;
+
+    expect(counter.hidden).toBe(true);
+
+    textarea.value = "a".repeat(16_000);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(counter.hidden).toBe(false);
+    expect(counter.dataset.tone).toBeUndefined();
+    expect(saveBtn.disabled).toBe(false);
+
+    textarea.value = "a".repeat(20_005);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(counter.dataset.tone).toBe("error");
+    expect(saveBtn.disabled).toBe(true);
+
+    saveBtn.click();
+    expect(mounted.submit).not.toHaveBeenCalled();
+  });
+});

@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 
+import { focusDesktopWindow } from "@/app/desktop-shell";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
@@ -89,7 +90,7 @@ export function useAnotherMeNotifications({
       tag: notice.messageId,
     });
     notification.onclick = () => {
-      window.focus();
+      focusDesktopWindow();
       open(roomId);
       notification.close();
     };

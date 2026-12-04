@@ -258,6 +258,59 @@ describe("pocket-note-draft storage and isolation", () => {
     expect(onRemoteChange).toHaveBeenCalledOnce();
     unsubscribe();
   });
+
+  it("triggers onRemoteChange when Desktop Quick Note emits pocketNotes.onUpdated for the active tenant and date", () => {
+    let listener:
+      | ((event: {
+          tenantId: string;
+          date: string;
+          updatedAt?: string;
+        }) => void)
+      | undefined;
+    const unsubscribeDesktop = vi.fn();
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      pocketNotes: {
+        onUpdated: (
+          cb: (event: {
+            tenantId: string;
+            date: string;
+            updatedAt?: string;
+          }) => void,
+        ) => {
+          listener = cb;
+          return unsubscribeDesktop;
+        },
+      },
+    };
+    try {
+      const onNote = vi.fn();
+      const onRemoteChange = vi.fn();
+      const unsubscribe = subscribePocketNoteUpdates(
+        {
+          accountId: "account-alice",
+          date: "2026-10-01",
+          tenantId: "tenant-1",
+        },
+        { onNote, onRemoteChange },
+      );
+
+      listener?.({ tenantId: "tenant-other", date: "2026-10-01" });
+      listener?.({ tenantId: "tenant-1", date: "2026-09-30" });
+      expect(onRemoteChange).not.toHaveBeenCalled();
+
+      listener?.({
+        tenantId: "tenant-1",
+        date: "2026-10-01",
+        updatedAt: "2026-10-01T10:05:00Z",
+      });
+      expect(onRemoteChange).toHaveBeenCalledOnce();
+
+      unsubscribe();
+      expect(unsubscribeDesktop).toHaveBeenCalledOnce();
+    } finally {
+      delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    }
+  });
 });
 
 describe("pocket-note-conflict helpers", () => {

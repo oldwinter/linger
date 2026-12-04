@@ -78,6 +78,108 @@ export function markDesktopShell(root: HTMLElement = document.documentElement) {
   if (isDesktopShell()) root.dataset.desktopShell = "";
 }
 
+export interface DesktopQuickNoteShortcutState {
+  readonly enabled: boolean;
+  readonly accelerator: string;
+  readonly defaultAccelerator: string;
+  readonly registered: boolean;
+  readonly conflict: boolean;
+}
+
+export interface DesktopQuickNoteShortcutPatch {
+  readonly enabled?: boolean;
+  readonly accelerator?: string | null;
+}
+
+export interface DesktopShortcutsApi {
+  get(): Promise<DesktopQuickNoteShortcutState>;
+  set(
+    patch: DesktopQuickNoteShortcutPatch,
+  ): Promise<DesktopQuickNoteShortcutState>;
+  onChange?(
+    callback: (state: DesktopQuickNoteShortcutState) => void,
+  ): () => void;
+}
+
+export interface DesktopPocketNoteUpdateEvent {
+  readonly tenantId: string;
+  readonly date: string;
+  readonly updatedAt?: string;
+}
+
+/**
+ * Raises and focuses the Electron main window (even when hidden to the tray)
+ * alongside `window.focus()`. Falls back cleanly in browsers and older desktop
+ * builds.
+ */
+export function focusDesktopWindow(): void {
+  if (typeof window === "undefined") return;
+  const desktop = (
+    window as {
+      lingerDesktop?: {
+        window?: { showAndFocus?: () => Promise<void> };
+        voiceWindow?: { showMainWindow?: () => Promise<void> };
+      };
+    }
+  ).lingerDesktop;
+  const wake =
+    desktop?.window?.showAndFocus ?? desktop?.voiceWindow?.showMainWindow;
+  if (typeof wake === "function") {
+    void Promise.resolve(wake()).catch(() => undefined);
+  }
+  window.focus();
+}
+
+/** Configurable global desktop shortcuts bridge when running in LingerX Desktop. */
+export function desktopShortcuts(): DesktopShortcutsApi | undefined {
+  if (typeof window === "undefined") return undefined;
+  const candidate = (
+    window as { lingerDesktop?: { shortcuts?: DesktopShortcutsApi } }
+  ).lingerDesktop?.shortcuts;
+  return typeof candidate?.get === "function" &&
+    typeof candidate?.set === "function"
+    ? candidate
+    : undefined;
+}
+
+/** Subscribes to main-process navigation requests (e.g. macOS menu Settings…). */
+export function subscribeDesktopWindowNavigate(
+  callback: (path: string) => void,
+): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const subscribe = (
+    window as {
+      lingerDesktop?: {
+        window?: { onNavigate?: (cb: (path: string) => void) => () => void };
+      };
+    }
+  ).lingerDesktop?.window?.onNavigate;
+  return typeof subscribe === "function"
+    ? subscribe(callback)
+    : () => undefined;
+}
+
+/** Subscribes to Desktop Quick Note save notifications so Pocket Notes refresh immediately. */
+export function subscribeDesktopPocketNoteUpdated(
+  callback: (event: DesktopPocketNoteUpdateEvent) => void,
+): () => void {
+  if (typeof window === "undefined") return () => undefined;
+  const subscribe = (
+    window as {
+      lingerDesktop?: {
+        pocketNotes?: {
+          onUpdated?: (
+            cb: (event: DesktopPocketNoteUpdateEvent) => void,
+          ) => () => void;
+        };
+      };
+    }
+  ).lingerDesktop?.pocketNotes?.onUpdated;
+  return typeof subscribe === "function"
+    ? subscribe(callback)
+    : () => undefined;
+}
+
 /** Whether the Chats list beside the rail is collapsed (desktop only). */
 export function useDesktopListCollapsed(tenantId: string) {
   const storageKey = `linger:desktop-list-collapsed:chats:${tenantId}`;

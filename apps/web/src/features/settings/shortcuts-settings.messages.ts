@@ -30,6 +30,8 @@ export const shortcutsSettingsMessages = defineMessages("shortcutsSettings", {
   actionOpenSearch: "Open search",
   actionJump: "Jump to a room, meeting, or library place",
   actionSearchInRoom: "Search in current room",
+  actionToggleActionCenter: "Toggle Action Center",
+  actionOpenQuickNote: "Open Quick Note from any app",
   actionCloseSidebar: "Close the active sidebar tab, or collapse the sidebar",
   actionReopenSidebar: "Reopen the last closed sidebar tab",
   actionSwitchSidebar: "Switch to the previous or next sidebar tab",
@@ -57,4 +59,22 @@ export const shortcutsSettingsMessages = defineMessages("shortcutsSettings", {
   actionSeekMeeting: "Seek backward or forward 5 seconds",
   noteDesktopOnlyReopenTab:
     "Desktop app only — browsers reserve this shortcut to reopen closed tabs.",
+  noteDesktopOnlyQuickNote:
+    "Desktop app only — configurable in Desktop global shortcuts.",
+  desktopGlobalTitle: "Desktop global shortcuts",
+  desktopGlobalDescription:
+    "Works even when LingerX is in the background. Disable or remap if it conflicts with another app.",
+  desktopQuickNoteLabel: "Quick Note global shortcut",
+  desktopQuickNoteToggle: "Enable Quick Note global shortcut",
+  desktopShortcutDisabled: "Disabled",
+  desktopShortcutChange: "Change shortcut",
+  desktopShortcutCancel: "Cancel",
+  desktopShortcutReset: "Reset default",
+  desktopShortcutRecordPrompt:
+    "Press a shortcut with Cmd/Ctrl or Alt, or press Escape to cancel.",
+  desktopShortcutRequiresModifier:
+    "Include Cmd, Ctrl, or Alt with another key.",
+  desktopShortcutConflict:
+    "This shortcut is already used by another app on your computer. Choose a different shortcut or disable it.",
+  desktopShortcutSaveFailed: "Could not update the desktop shortcut.",
 });

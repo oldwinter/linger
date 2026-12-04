@@ -1,13 +1,17 @@
 import type { MenuItemConstructorOptions } from "electron";
 
 import type { Translate } from "../i18n/language.js";
+import { DEFAULT_QUICK_NOTE_ACCELERATOR, IPC } from "../shared/api.js";
 import { appMenuMessages as am } from "./app-menu.messages.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
 import { configuredUpdateFeedUrl } from "./config.js";
 import type { DiagnosticsModule } from "./diagnostics.js";
+import type { EnrollmentModule } from "./enrollment.js";
+import type { GlobalShortcutModule } from "./global-shortcut.js";
 import type { LanguageModule } from "./language.js";
 import type { MobileCompanionModule } from "./mobile-companion.js";
 import type { Module, ModuleContext } from "./modules.js";
+import type { PowerGuardModule } from "./power-guard.js";
 import type { QuickNoteModule } from "./quick-note.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import type { TrayUpdateState } from "./tray-menu.js";
@@ -19,11 +23,16 @@ import {
   toTrayUpdateState,
 } from "./update-state.js";
 import type { UpdaterModule } from "./updater.js";
+import type { WindowManagerModule } from "./window-manager.js";
 
 export interface AppMenuActions {
+  readonly openSettings?: () => void;
+  readonly showMainWindow?: () => void;
   readonly checkForUpdates: () => void;
   readonly installUpdate: () => void;
   readonly newNote: () => void;
+  readonly reconnect?: () => void;
+  readonly togglePreventSleep?: () => void;
   readonly mobileCompanion: () => void;
   readonly showLogs: () => void;
   readonly saveDiagnostics: () => void;
@@ -36,6 +45,9 @@ export interface MacAppMenuOptions {
   readonly update: TrayUpdateState;
   readonly actions: AppMenuActions;
   readonly t: Translate;
+  readonly enrolled?: boolean;
+  readonly preventSleep?: boolean;
+  readonly quickNoteAccelerator?: string | null;
 }
 
 function updateMenuItem(
@@ -97,12 +109,15 @@ function updateMenuItem(
 }
 
 // Builds a localized native macOS Application Menu with LingerX actions and
-// standard Edit/Window/Help menus, omitting Electron's default developer menu.
+// standard Edit/View/Window/Help menus, omitting Electron's developer items.
 export function buildMacAppMenuTemplate({
   appName = "LingerX",
   update,
   actions,
   t,
+  enrolled = false,
+  preventSleep = false,
+  quickNoteAccelerator = DEFAULT_QUICK_NOTE_ACCELERATOR,
 }: MacAppMenuOptions): MenuItemConstructorOptions[] {
   const helpSubmenu: MenuItemConstructorOptions[] = [
     {
@@ -129,13 +144,38 @@ export function buildMacAppMenuTemplate({
       submenu: [
         { role: "about", label: t(am.about) },
         { type: "separator" },
+        {
+          label: t(am.settings),
+          accelerator: "CommandOrControl+,",
+          click: () => actions.openSettings?.(),
+        },
         updateMenuItem(update, actions, t),
         { type: "separator" },
         {
           label: t(tm.newNote),
-          accelerator: "CommandOrControl+Shift+N",
+          ...(quickNoteAccelerator
+            ? { accelerator: quickNoteAccelerator }
+            : {}),
           click: () => actions.newNote(),
         },
+        ...(actions.reconnect
+          ? [
+              {
+                label: enrolled ? t(tm.reconnect) : t(tm.connect),
+                click: () => actions.reconnect?.(),
+              },
+            ]
+          : []),
+        ...(actions.togglePreventSleep
+          ? [
+              {
+                type: "checkbox" as const,
+                label: t(tm.preventSleep),
+                checked: preventSleep,
+                click: () => actions.togglePreventSleep?.(),
+              },
+            ]
+          : []),
         {
           label: t(tm.mobileCompanion),
           click: () => actions.mobileCompanion(),
@@ -169,8 +209,25 @@ export function buildMacAppMenuTemplate({
       ],
     },
     {
+      label: t(am.view),
+      submenu: [
+        { role: "reload", label: t(am.reload) },
+        { type: "separator" },
+        { role: "resetZoom", label: t(am.actualSize) },
+        { role: "zoomIn", label: t(am.zoomIn) },
+        { role: "zoomOut", label: t(am.zoomOut) },
+        { type: "separator" },
+        { role: "togglefullscreen", label: t(am.toggleFullScreen) },
+      ],
+    },
+    {
       label: t(am.window),
       submenu: [
+        {
+          label: t(am.showMainWindow),
+          click: () => actions.showMainWindow?.(),
+        },
+        { type: "separator" },
         { role: "minimize", label: t(am.minimize) },
         { role: "zoom", label: t(am.zoom) },
         { role: "close", label: t(am.close) },
@@ -191,13 +248,20 @@ export interface AppMenuOptions {
   readonly headless?: () => boolean;
   readonly setMenu: (template: MenuItemConstructorOptions[]) => void;
   readonly quit: () => void;
+  readonly focusApp?: () => void;
   readonly sendDiagnostics?: () => void;
 }
 
 export class AppMenuModule implements Module {
   readonly name = "AppMenu";
   readonly dependsOn = ["Language", "Updater", "QuickNote", "Diagnostics"];
-  readonly stopDependsOn = ["MobileCompanion"];
+  readonly stopDependsOn = [
+    "MobileCompanion",
+    "WindowManager",
+    "GlobalShortcut",
+    "PowerGuard",
+    "Enrollment",
+  ];
   readonly #options: AppMenuOptions;
   #ctx: ModuleContext | undefined;
   readonly #unsubscribe: (() => void)[] = [];
@@ -214,6 +278,9 @@ export class AppMenuModule implements Module {
       ctx.bus.on("language.changed", () => this.#refresh()),
       ctx.bus.on("update.changed", () => this.#refresh()),
       ctx.bus.on("bundle.update_changed", () => this.#refresh()),
+      ctx.bus.on("shortcuts.changed", () => this.#refresh()),
+      ctx.bus.on("power.changed", () => this.#refresh()),
+      ctx.bus.on("computer.changed", () => this.#refresh()),
     );
     this.#refresh();
   }
@@ -249,19 +316,46 @@ export class AppMenuModule implements Module {
     );
   }
 
+  #showMainWindow(): void {
+    this.#optional<WindowManagerModule>("WindowManager")?.show();
+    this.#options.focusApp?.();
+  }
+
+  #openSettings(): void {
+    this.#showMainWindow();
+    const contents =
+      this.#optional<WindowManagerModule>("WindowManager")?.webContents();
+    if (contents && !contents.isDestroyed?.()) {
+      contents.send(IPC.windowNavigate, "/settings");
+    }
+  }
+
   #refresh(): void {
     const ctx = this.#ctx;
     if (!ctx) return;
     const t = ctx.get<LanguageModule>("Language").t;
     const updater = ctx.get<UpdaterModule>("Updater");
     const diagnostics = ctx.get<DiagnosticsModule>("Diagnostics");
+    const power = this.#optional<PowerGuardModule>("PowerGuard");
+    const enrollment = this.#optional<EnrollmentModule>("Enrollment");
+    const shortcutState =
+      this.#optional<GlobalShortcutModule>("GlobalShortcut")?.state();
     const canSend = Boolean(
       diagnostics.uploadUrl() && this.#options.sendDiagnostics,
     );
     const template = buildMacAppMenuTemplate({
       update: this.#mergedUpdateState(),
       t,
+      enrolled: Boolean(ctx.config.get().computerId),
+      preventSleep: power?.alwaysOn() ?? false,
+      quickNoteAccelerator: shortcutState
+        ? shortcutState.enabled
+          ? shortcutState.accelerator
+          : null
+        : DEFAULT_QUICK_NOTE_ACCELERATOR,
       actions: {
+        openSettings: () => this.#openSettings(),
+        showMainWindow: () => this.#showMainWindow(),
         checkForUpdates: () => {
           void updater.check();
           void this.#optional<BundleUpdaterModule>("BundleUpdater")?.check();
@@ -276,6 +370,21 @@ export class AppMenuModule implements Module {
           });
         },
         newNote: () => ctx.get<QuickNoteModule>("QuickNote").show(),
+        ...(enrollment
+          ? {
+              reconnect: () =>
+                void enrollment.enroll().catch((error: unknown) =>
+                  ctx.log.warn("app_menu.enroll_failed", {
+                    error: String(error),
+                  }),
+                ),
+            }
+          : {}),
+        ...(power
+          ? {
+              togglePreventSleep: () => power.setAlwaysOn(!power.alwaysOn()),
+            }
+          : {}),
         mobileCompanion: () =>
           this.#optional<MobileCompanionModule>("MobileCompanion")?.show(),
         showLogs: () =>

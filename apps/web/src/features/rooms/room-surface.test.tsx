@@ -187,10 +187,37 @@ describe("RoomSurface command availability", () => {
       );
       fireEvent.click(screen.getByRole("menuitem", { name: "Add a document" }));
       expect(router.state.location.pathname).toBe(
-        "/t/tenant-northstar/rooms/room-all/add-document",
+        "/t/tenant-northstar/rooms/room-all/chat",
       );
+      expect(await screen.findByRole("tab", { name: "Files" })).toBeVisible();
     } finally {
       geometry.mockRestore();
+    }
+  });
+
+  it("keeps Search this Room visible at 700px", async () => {
+    const mediumGeometry = mockRoomHeaderWidth(700);
+    try {
+      await renderRoomSurface();
+      const header = await screen.findByRole("banner");
+      expect(
+        within(header).getByRole("button", { name: "Search this Room" }),
+      ).toBeVisible();
+    } finally {
+      mediumGeometry.mockRestore();
+    }
+  });
+
+  it("folds Search this Room into More actions below 640px", async () => {
+    const narrowGeometry = mockRoomHeaderWidth(639);
+    try {
+      await renderRoomSurface();
+      const header = await screen.findByRole("banner");
+      expect(
+        within(header).queryByRole("button", { name: "Search this Room" }),
+      ).not.toBeInTheDocument();
+    } finally {
+      narrowGeometry.mockRestore();
     }
   });
 
@@ -507,9 +534,29 @@ describe("RoomSurface command availability", () => {
   });
 
   it.each([
-    ["Add a document", "add-document"],
-    ["How work moves", "how-work-moves"],
-    ["Who can manage", "who-manages"],
+    ["Add a document", "Files"],
+    ["How work moves", "Collaboration"],
+    ["Who can manage", "Room settings"],
+  ])(
+    "opens %s in the right-side panel without unmounting chat",
+    async (label, tabName) => {
+      const router = await renderRoomSurface();
+      const header = await screen.findByRole("banner");
+      fireEvent.click(
+        within(header).getByRole("button", {
+          name: translate(roomListMessages.moreActions, { name: "all" }),
+        }),
+      );
+      fireEvent.click(await screen.findByRole("menuitem", { name: label }));
+      expect(await screen.findByRole("tab", { name: tabName })).toBeVisible();
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/rooms/room-all/chat",
+      );
+      expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([
     ["Hand off", "hand-off"],
     ["Step out", "step-out"],
   ])("opens %s from the Room actions menu", async (label, path) => {

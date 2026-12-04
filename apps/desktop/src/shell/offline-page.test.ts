@@ -590,4 +590,37 @@ describe("offline.html", () => {
       "app://offline/connect?server=https%3A%2F%2Fteam.example.com",
     ]);
   });
+
+  it("renders the full LingerX brand lockup and local-service recovery controls for loopback servers", () => {
+    const { navigations } = openOfflinePage(
+      "?server=http%3A%2F%2F127.0.0.1%3A3000&error=ERR_CONNECTION_REFUSED",
+      "en",
+    );
+
+    expect(document.querySelector(".brand-top span")?.textContent).toBe(
+      "LingerX",
+    );
+    expect(document.body.dataset.localHost).toBe("true");
+    expect(document.getElementById("title")!.textContent).toBe(
+      "Local service is not responding",
+    );
+    expect(document.getElementById("reason")!.textContent).toContain(
+      "local service",
+    );
+    expect(document.getElementById("reason")!.textContent).not.toContain("VPN");
+    expect(document.getElementById("retry-label")!.textContent).toBe(
+      "Restart local service",
+    );
+    const localLogs = document.getElementById(
+      "local-logs",
+    ) as HTMLButtonElement;
+    expect(localLogs.hidden).toBe(false);
+
+    document.getElementById("retry")!.click();
+    localLogs.click();
+    expect(navigations).toEqual([
+      "app://offline/restart",
+      "app://offline/logs",
+    ]);
+  });
 });

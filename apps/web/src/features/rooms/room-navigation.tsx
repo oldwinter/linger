@@ -59,12 +59,17 @@ const RAIL_TOGGLE_MS = 450;
 export function RoomNavigation({
   accountId,
   accountMenu,
+  actionCenterOpen: controlledActionCenterOpen,
+  autoListCollapsed = false,
   username,
   anotherMeRoomId,
   navigationStatus,
   mobileOpen,
+  onActionCenterOpenChange,
   onCloseMobile,
   onCreateRoom,
+  onExpandAutoCollapsedList,
+  onOpenJump,
   onOpenSearch,
   pendingPathname,
   rooms,
@@ -73,12 +78,17 @@ export function RoomNavigation({
   /** Scopes the away recap's dismissal to this Account in this Tenant. */
   accountId?: string;
   accountMenu?: ReactNode;
+  actionCenterOpen?: boolean;
+  autoListCollapsed?: boolean;
   username: string;
   anotherMeRoomId?: string;
   navigationStatus?: ReactNode;
   mobileOpen: boolean;
+  onActionCenterOpenChange?: (open: boolean) => void;
   onCloseMobile: () => void;
   onCreateRoom: () => void;
+  onExpandAutoCollapsedList?: () => void;
+  onOpenJump?: () => void;
   onOpenSearch?: () => void;
   pendingPathname?: string;
   rooms: TeamHubRoomListItem[];
@@ -88,7 +98,15 @@ export function RoomNavigation({
   const t = useT();
   const spaceName = t(navigationMessages.space, { name: username });
   const [expanded, setExpanded] = useState(false);
-  const [actionCenterOpen, setActionCenterOpen] = useState(false);
+  const [uncontrolledActionCenterOpen, setUncontrolledActionCenterOpen] =
+    useState(false);
+  const actionCenterOpen =
+    controlledActionCenterOpen ?? uncontrolledActionCenterOpen;
+  function setActionCenterOpen(next: boolean | ((open: boolean) => boolean)) {
+    const value = typeof next === "function" ? next(actionCenterOpen) : next;
+    if (onActionCenterOpenChange) onActionCenterOpenChange(value);
+    else setUncontrolledActionCenterOpen(value);
+  }
   const actionCenterButtonRef = useRef<HTMLButtonElement>(null);
   // Width also changes when the Room list is dragged wider; animating only while
   // the rail is toggling keeps the drag following the pointer with no lag.
@@ -122,8 +140,10 @@ export function RoomNavigation({
   const roomNavigationVisible = effectivePathname.startsWith(
     `${tenantPrefix}/rooms`,
   );
+  const effectiveListCollapsed =
+    (desktopShell && listCollapsed) || autoListCollapsed;
   const secondaryNavigationVisible =
-    roomNavigationVisible && !(desktopShell && listCollapsed);
+    roomNavigationVisible && !effectiveListCollapsed;
   const mobilePrimaryOnly = mobileOpen && !secondaryNavigationVisible;
   const railExpanded = expanded || mobilePrimaryOnly;
   const wikiVisible =
@@ -250,13 +270,17 @@ export function RoomNavigation({
               </button>
             )}
           </div>
-          {desktopShell && roomNavigationVisible && listCollapsed ? (
-            // The desktop app's Chat list folds away; this brings it back.
+          {roomNavigationVisible && effectiveListCollapsed ? (
+            // Brings the Chat list back when collapsed manually on desktop or
+            // automatically to protect chat width on compact laptop screens.
             <div className="primary-navigation-list-toggle">
               <button
                 aria-label={t(navigationMessages.showChatList)}
                 className="primary-navigation-toggle flex shrink-0 items-center justify-center text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink"
-                onClick={() => setListCollapsed(false)}
+                onClick={() => {
+                  if (desktopShell && listCollapsed) setListCollapsed(false);
+                  onExpandAutoCollapsedList?.();
+                }}
                 title={t(navigationMessages.showChatList)}
                 type="button"
               >
@@ -348,6 +372,7 @@ export function RoomNavigation({
               actorId={actorId}
               onCloseMobile={onCloseMobile}
               onCreateRoom={onCreateRoom}
+              onOpenJump={onOpenJump}
               onOpenSearch={onOpenSearch}
               rooms={rooms}
               failedRoomIds={failedRoomIds}
@@ -434,6 +459,7 @@ function RailActionCenterButton({
   return (
     <button
       aria-expanded={active}
+      aria-keyshortcuts="Control+. Meta+."
       aria-label={ariaLabel}
       className={`room-rail-link relative flex cursor-pointer select-none items-center ${
         active ? "text-app-ink" : "text-app-muted"

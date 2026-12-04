@@ -7,6 +7,10 @@ export const offlineMessages = defineMessages("offline", {
   unreachableTitle: "Can't reach the server",
   unreachable:
     "LingerX can't reach <host>{host}</host>. Check your network or VPN and make sure the server is running.",
+  localUnreachableTitle: "Local service is not responding",
+  localUnreachable:
+    "LingerX on this computer (<host>{host}</host>) isn't responding right now. Restart the local service or view the logs to see what stopped.",
+  restartLocalService: "Restart local service",
   tryAgain: "Try Again",
   changeServer: "Change Server",
   showLogs: "Show Logs",

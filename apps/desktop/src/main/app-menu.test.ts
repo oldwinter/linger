@@ -22,6 +22,8 @@ describe("buildMacAppMenuTemplate", () => {
     const actions = {
       checkForUpdates: vi.fn(),
       installUpdate: vi.fn(),
+      openSettings: vi.fn(),
+      showMainWindow: vi.fn(),
       newNote: vi.fn(),
       mobileCompanion: vi.fn(),
       showLogs: vi.fn(),
@@ -37,6 +39,7 @@ describe("buildMacAppMenuTemplate", () => {
     expect(template.map((menu) => menu.label)).toEqual([
       "LingerX",
       "Edit",
+      "View",
       "Window",
       "Help",
     ]);
@@ -49,6 +52,11 @@ describe("buildMacAppMenuTemplate", () => {
     expect(allLabels).not.toContain("Learn More");
 
     const appSubmenu = submenuOf(template, 0);
+    const settingsItem = appSubmenu.find((item) => item.label === "Settings…");
+    expect(settingsItem?.accelerator).toBe("CommandOrControl+,");
+    settingsItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.openSettings).toHaveBeenCalledOnce();
+
     const checkItem = appSubmenu.find(
       (item) => item.label === "Check for Updates…",
     );
@@ -62,7 +70,22 @@ describe("buildMacAppMenuTemplate", () => {
     quitItem?.click?.(undefined as never, undefined, undefined as never);
     expect(actions.quit).toHaveBeenCalledOnce();
 
-    const helpSubmenu = submenuOf(template, 3);
+    const viewSubmenu = submenuOf(template, 2);
+    expect(viewSubmenu.map((item) => item.role)).toContain("reload");
+    expect(viewSubmenu.map((item) => item.role)).toContain("resetZoom");
+    expect(viewSubmenu.map((item) => item.role)).toContain("zoomIn");
+    expect(viewSubmenu.map((item) => item.role)).toContain("zoomOut");
+    expect(viewSubmenu.map((item) => item.role)).toContain("togglefullscreen");
+
+    const windowSubmenu = submenuOf(template, 3);
+    const showMain = windowSubmenu.find(
+      (item) => item.label === "Show Main Window",
+    );
+    expect(showMain).toBeDefined();
+    showMain?.click?.(undefined as never, undefined, undefined as never);
+    expect(actions.showMainWindow).toHaveBeenCalledOnce();
+
+    const helpSubmenu = submenuOf(template, 4);
     expect(helpSubmenu.map((item) => item.label)).toEqual([
       "Show Logs",
       "Save Diagnostics…",
@@ -88,6 +111,7 @@ describe("buildMacAppMenuTemplate", () => {
     expect(template.map((menu) => menu.label)).toEqual([
       "LingerX",
       zhCN.appMenu.edit,
+      zhCN.appMenu.view,
       zhCN.appMenu.window,
       zhCN.appMenu.help,
     ]);
@@ -151,6 +175,7 @@ describe("AppMenuModule", () => {
     expect(applied[0]?.map((m) => m.label)).toEqual([
       "LingerX",
       "Edit",
+      "View",
       "Window",
       "Help",
     ]);
@@ -349,5 +374,73 @@ describe("AppMenuModule", () => {
     shellState = { kind: "idle" };
     bus.emit("bundle.update_changed", "idle");
     expect(applied).toHaveLength(4);
+  });
+
+  it("rebuilds when shortcuts.changed fires so the Quick Note accelerator stays in sync", async () => {
+    const applied: MenuItemConstructorOptions[][] = [];
+    let shortcutState = {
+      enabled: true,
+      accelerator: "CommandOrControl+Alt+Shift+N",
+      defaultAccelerator: "CommandOrControl+Alt+Shift+N",
+      registered: true,
+      conflict: false,
+    };
+    const bus = new EventBus();
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "idle" }),
+          check: vi.fn(),
+          install: vi.fn(),
+        } as never,
+        { ...stubModule("QuickNote"), show: vi.fn() } as never,
+        { ...stubModule("MobileCompanion"), show: vi.fn() } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => undefined,
+          openLogs: vi.fn(),
+          save: vi.fn(),
+        } as never,
+        {
+          ...stubModule("GlobalShortcut"),
+          state: () => shortcutState,
+        } as never,
+        new AppMenuModule({
+          platform: "darwin",
+          setMenu: (template) => applied.push(template),
+          quit: vi.fn(),
+        }),
+      ],
+      {},
+      bus,
+    );
+
+    await host.start();
+    const firstQuickNote = submenuOf(applied[0]!, 0).find(
+      (item) => item.label === "New Note",
+    );
+    expect(firstQuickNote?.accelerator).toBe("CommandOrControl+Alt+Shift+N");
+
+    shortcutState = {
+      ...shortcutState,
+      accelerator: "CommandOrControl+Alt+K",
+    };
+    bus.emit("shortcuts.changed");
+    const updatedQuickNote = submenuOf(applied[1]!, 0).find(
+      (item) => item.label === "New Note",
+    );
+    expect(updatedQuickNote?.accelerator).toBe("CommandOrControl+Alt+K");
+
+    shortcutState = { ...shortcutState, enabled: false };
+    bus.emit("shortcuts.changed");
+    const disabledQuickNote = submenuOf(applied[2]!, 0).find(
+      (item) => item.label === "New Note",
+    );
+    expect(disabledQuickNote?.accelerator).toBeUndefined();
+
+    await host.stop("quit");
   });
 });

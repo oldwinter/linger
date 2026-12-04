@@ -2144,7 +2144,7 @@ a[href][aria-disabled="true"],
    resolve against the same containing block in both properties, so the parked
    offset always matches the width the panel actually renders at. */
 .panel-sidebar {
-  --panel-sidebar-clamp: min(100%, max(50vw, calc(100% - min(22.5rem, 45%))));
+  --panel-sidebar-clamp: max(0px, min(100%, calc(100% - 23.75rem)));
   width: var(--panel-sidebar-width);
   max-width: var(--panel-sidebar-clamp);
   transition:
@@ -4666,7 +4666,7 @@ button.question-choice:focus-visible {
   }
 }
 
-@media (max-width: 63.999rem) {
+@media (max-width: 70rem) {
   .app-room-layout[data-detail-open="true"] .app-room-surface {
     display: none;
   }

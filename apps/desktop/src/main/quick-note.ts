@@ -10,7 +10,7 @@ import { z } from "zod";
 
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
-import { localizePage } from "../i18n/page.js";
+import { localizePage, resolvePageMessages } from "../i18n/page.js";
 import messagesHtml from "../shell/messages.html";
 import quickNoteHtml from "../shell/quick-note.html";
 import { quickNoteMessages } from "../shell/quick-note.messages.js";
@@ -20,6 +20,7 @@ import type { Module, ModuleContext } from "./modules.js";
 import { currentShellColors, onShellThemeChange } from "./shell-theme.js";
 
 type Schemas = components["schemas"];
+type PocketNote = Schemas["PocketNote"];
 type PocketNotePage = Schemas["PocketNotePage"];
 type PocketNoteUpdateRequest = Schemas["PocketNoteUpdateRequest"];
 
@@ -30,6 +31,7 @@ const REQUEST_TIMEOUT_MS = 30_000;
 // Long enough to read the confirmation before the window goes away.
 const CLOSE_DELAY_MS = 900;
 const MAXIMUM_NOTE_LENGTH = 20_000;
+const MAX_CONFLICT_RETRIES = 3;
 
 const noteInput = z.string().max(MAXIMUM_NOTE_LENGTH);
 
@@ -69,6 +71,10 @@ export class QuickNoteModule implements Module {
       if (!fromCapture(event)) return;
       this.#close();
     };
+    const cancelAutoClose = (event: IpcMainEvent): void => {
+      if (!fromCapture(event)) return;
+      this.#clearCloseTimer();
+    };
     ipcMain.handle(
       QUICK_NOTE_IPC.submit,
       (event: IpcMainInvokeEvent, text: unknown) => {
@@ -77,9 +83,12 @@ export class QuickNoteModule implements Module {
       },
     );
     ipcMain.on(QUICK_NOTE_IPC.cancel, cancel);
+    ipcMain.on(QUICK_NOTE_IPC.cancelAutoClose, cancelAutoClose);
     this.#unsubscribe.push(
       () => ipcMain.removeHandler(QUICK_NOTE_IPC.submit),
       () => ipcMain.removeListener(QUICK_NOTE_IPC.cancel, cancel),
+      () =>
+        ipcMain.removeListener(QUICK_NOTE_IPC.cancelAutoClose, cancelAutoClose),
       () => pages.protocol.unhandle("app"),
       onShellThemeChange((colors) => {
         if (this.#window && !this.#window.isDestroyed())
@@ -87,8 +96,12 @@ export class QuickNoteModule implements Module {
       }),
       ctx.bus.on("language.changed", () => {
         if (this.#window && !this.#window.isDestroyed()) {
+          const currentLanguage = ctx.get<LanguageModule>("Language").current();
           this.#window.setTitle(this.#t(quickNoteMessages.pageTitle));
-          this.#window.webContents.reload();
+          this.#window.webContents.send(
+            QUICK_NOTE_IPC.languageChanged,
+            resolvePageMessages(quickNoteMessages, currentLanguage),
+          );
         }
       }),
     );
@@ -111,8 +124,8 @@ export class QuickNoteModule implements Module {
       return;
     }
     const window = new BrowserWindow({
-      width: 460,
-      height: 240,
+      width: 468,
+      height: 264,
       resizable: false,
       maximizable: false,
       fullscreenable: false,
@@ -193,31 +206,69 @@ export class QuickNoteModule implements Module {
         ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
       });
     const base = `/v0/tenants/${encodeURIComponent(tenantId)}/me/pocket-notes`;
-    const page = await request(base);
-    if (page.status === 401)
-      return { ok: false, message: this.#t(quickNoteMessages.sessionEnded) };
-    if (!page.ok)
-      return { ok: false, message: this.#t(quickNoteMessages.readFailed) };
-    const body = (await page.json()) as PocketNotePage;
-    if (typeof body.today !== "string" || !Array.isArray(body.items))
-      return { ok: false, message: this.#t(quickNoteMessages.readFailed) };
-    const today = body.items.find((item) => item.date === body.today)?.text;
-    const text = today ? `${today.trimEnd()}\n\n${note}` : note;
-    if (text.length > MAXIMUM_NOTE_LENGTH)
-      return {
-        ok: false,
-        message: this.#t(quickNoteMessages.tooLongForToday),
+    for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt += 1) {
+      const page = await request(base);
+      if (page.status === 401)
+        return { ok: false, message: this.#t(quickNoteMessages.sessionEnded) };
+      if (!page.ok)
+        return { ok: false, message: this.#t(quickNoteMessages.readFailed) };
+      const body = (await page.json()) as PocketNotePage;
+      if (typeof body.today !== "string" || !Array.isArray(body.items))
+        return { ok: false, message: this.#t(quickNoteMessages.readFailed) };
+      const todayItem = body.items.find((item) => item.date === body.today);
+      const todayText = todayItem?.text ?? "";
+      const expectedUpdatedAt =
+        !todayItem || todayText === "" ? "" : todayItem.updated_at || undefined;
+      const text = todayText ? `${todayText.trimEnd()}\n\n${note}` : note;
+      if (text.length > MAXIMUM_NOTE_LENGTH)
+        return {
+          ok: false,
+          message: this.#t(quickNoteMessages.tooLongForToday),
+        };
+      const updateBody: PocketNoteUpdateRequest = {
+        text,
+        ...(expectedUpdatedAt !== undefined
+          ? { expected_updated_at: expectedUpdatedAt }
+          : {}),
       };
-    const saved = await request(`${base}/today`, {
-      method: "PUT",
-      body: { text } satisfies PocketNoteUpdateRequest,
-    });
-    if (saved.status === 401)
-      return { ok: false, message: this.#t(quickNoteMessages.sessionEnded) };
-    if (!saved.ok)
-      return { ok: false, message: this.#t(quickNoteMessages.saveFailed) };
-    ctx.log.info("quick_note.saved", {});
-    return { ok: true };
+      const saved = await request(`${base}/today`, {
+        method: "PUT",
+        body: updateBody,
+      });
+      if (saved.status === 401)
+        return { ok: false, message: this.#t(quickNoteMessages.sessionEnded) };
+      if (saved.status === 409) {
+        if (attempt < MAX_CONFLICT_RETRIES) continue;
+        return {
+          ok: false,
+          message: this.#t(quickNoteMessages.conflictRetryFailed),
+        };
+      }
+      if (!saved.ok)
+        return { ok: false, message: this.#t(quickNoteMessages.saveFailed) };
+      let updatedAt: string | undefined;
+      let savedDate = body.today;
+      try {
+        const savedNote = (await saved.json()) as Partial<PocketNote>;
+        if (typeof savedNote.date === "string" && savedNote.date)
+          savedDate = savedNote.date;
+        if (typeof savedNote.updated_at === "string" && savedNote.updated_at)
+          updatedAt = savedNote.updated_at;
+      } catch {
+        // Older responses without a JSON body still saved successfully.
+      }
+      ctx.log.info("quick_note.saved", {});
+      ctx.bus.emit("pocket-note.updated", {
+        tenantId,
+        date: savedDate,
+        ...(updatedAt ? { updatedAt } : {}),
+      });
+      return { ok: true };
+    }
+    return {
+      ok: false,
+      message: this.#t(quickNoteMessages.conflictRetryFailed),
+    };
   }
 
   #closeSoon(): void {

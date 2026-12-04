@@ -6,6 +6,8 @@ import {
   supportsFramelessVoiceIsland,
   type ComputerStatus,
   type DesktopDriverInstallState,
+  type DesktopPocketNoteUpdateEvent,
+  type DesktopQuickNoteShortcutState,
   type DesktopSettings,
   type DesktopUpdateState,
   type LingerDesktopApi,
@@ -51,6 +53,43 @@ const api: LingerDesktopApi = {
   },
   notifications: {
     setBadgeCount: (count) => ipcRenderer.invoke(IPC.notificationsBadge, count),
+  },
+  window: {
+    showAndFocus: () => ipcRenderer.invoke(IPC.windowShowAndFocus),
+    onNavigate: (callback) => {
+      const listener = (_event: unknown, targetPath: string): void =>
+        callback(targetPath);
+      ipcRenderer.on(IPC.windowNavigate, listener);
+      return () => {
+        ipcRenderer.off(IPC.windowNavigate, listener);
+      };
+    },
+  },
+  shortcuts: {
+    get: () => ipcRenderer.invoke(IPC.shortcutsGet),
+    set: (patch) => ipcRenderer.invoke(IPC.shortcutsSet, patch),
+    onChange: (callback) => {
+      const listener = (
+        _event: unknown,
+        state: DesktopQuickNoteShortcutState,
+      ): void => callback(state);
+      ipcRenderer.on(IPC.shortcutsEvent, listener);
+      return () => {
+        ipcRenderer.off(IPC.shortcutsEvent, listener);
+      };
+    },
+  },
+  pocketNotes: {
+    onUpdated: (callback) => {
+      const listener = (
+        _event: unknown,
+        payload: DesktopPocketNoteUpdateEvent,
+      ): void => callback(payload);
+      ipcRenderer.on(IPC.pocketNoteUpdated, listener);
+      return () => {
+        ipcRenderer.off(IPC.pocketNoteUpdated, listener);
+      };
+    },
   },
   localAccount: {
     available: () => ipcRenderer.invoke(IPC.localAccountAvailable),
