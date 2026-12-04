@@ -12,6 +12,8 @@ import { useT } from "@/i18n/use-translation";
 import {
   isWikiCollection,
   wikiCollections,
+  wikiPageKey,
+  wikiPagePath,
   type WikiCollection,
 } from "./wiki-display-state";
 import { useWikiGraphNodes } from "./wiki-graph-queries";
@@ -20,12 +22,14 @@ import {
   entityColor,
   entryName,
   initials,
+  pageName,
   personAvatarStyle,
   useWikiCollectionPages,
   WikiBack,
   WikiEntryLink,
   WikiHomePage,
 } from "./wiki-home-page";
+import { WikiHiddenPagesDisclosure } from "./wiki-hidden-pages";
 import { type WikiEntry, wikiPreviewPages } from "./wiki-preview-pages";
 import { matchWikiPage, wikiSearchText } from "./wiki-page-search";
 import { usePersonalWikiRefresh } from "./wiki-refresh";
@@ -107,6 +111,14 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
   const [query, setQuery] = useState("");
   const t = useT();
   const all = collections.entries(collection, previews);
+  const hiddenPages = collections.hiddenOf(collection).map((page) => {
+    const path = wikiPagePath(page);
+    return {
+      key: wikiPageKey(path),
+      path,
+      title: pageName(page),
+    };
+  });
   const words = wikiCollections[collection];
   const label = t(words.label);
   const description = (entry: WikiEntry) =>
@@ -248,9 +260,18 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
         <p className="text-sm text-muted-foreground">
           {needle
             ? t(words.noMatch, { query: query.trim() })
-            : t(words.noneGenerated)}
+            : hiddenPages.length > 0
+              ? t(m.allPagesHidden)
+              : t(words.noneGenerated)}
         </p>
       )}
+      <WikiHiddenPagesDisclosure
+        className="mt-6"
+        disabled={!collections.displayReady}
+        onRestore={collections.restore}
+        onRestoreAll={collections.restoreMany}
+        pages={hiddenPages}
+      />
     </div>
   );
 }

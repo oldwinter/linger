@@ -1,0 +1,125 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { beforeEach, describe, expect, it } from "vitest";
+
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubDocumentPlacementNode } from "@/features/teamhub/teamhub-types";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { SharedDocumentsTree } from "./shared-documents-tree";
+
+describe("SharedDocumentsTree", () => {
+  beforeEach(() => {
+    window.sessionStorage.clear();
+    window.sessionStorage.setItem(
+      "linger:library-shared-collapsed:v2:tenant-northstar",
+      "false",
+    );
+  });
+
+  it("requires explicit confirmation before deleting a shared folder", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let items: TeamHubDocumentPlacementNode[] = [
+      {
+        created_at: "2026-08-26T10:00:00.000Z",
+        id: "shared-folder-1",
+        name: "Partner Docs",
+        node_kind: "folder",
+        sort_key: "shared-folder-1",
+        updated_at: "2026-08-26T10:00:00.000Z",
+      },
+    ];
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/shared-document-tree",
+      () => ({ items }),
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+      ({ params }) => {
+        items = items.filter((item) => item.id !== params.folderId);
+        return undefined;
+      },
+    );
+
+    render(
+      <MemoryRouter>
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <SharedDocumentsTree tenantId="tenant-northstar" />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByRole("treeitem", { name: "Partner Docs" }),
+    ).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Actions for shared folder Partner Docs",
+      }),
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "Delete folder" });
+    expect(dialog).toHaveTextContent("Partner Docs");
+    expect(
+      runtime.server.requestsTo(
+        "DELETE",
+        "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+      ),
+    ).toHaveLength(0);
+
+    // Cancel aborts deletion.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Delete folder" })).toBeNull();
+    expect(
+      runtime.server.requestsTo(
+        "DELETE",
+        "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+      ),
+    ).toHaveLength(0);
+
+    // Confirm executes deletion and removes the folder.
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Actions for shared folder Partner Docs",
+      }),
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Delete folder",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Delete folder" }),
+    );
+
+    await waitFor(() =>
+      expect(
+        runtime.server.requestsTo(
+          "DELETE",
+          "/v0/tenants/{tenantId}/me/shared-document-folders/{folderId}",
+        ),
+      ).toHaveLength(1),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("treeitem", { name: "Partner Docs" }),
+      ).toBeNull(),
+    );
+  });
+});

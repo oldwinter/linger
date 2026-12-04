@@ -38,18 +38,23 @@ export const PANEL_HIDDEN_CREATE_KINDS = new Set<PanelCreateChoice>([
   "roomInfo",
 ]);
 
-export function panelCreateItems(includeAgentInfo = false) {
+export function panelCreateItems(
+  includeAgentInfo = false,
+  isDirectRoom = includeAgentInfo,
+) {
   return ALL_PANEL_CREATE_ITEMS.filter((item) =>
-    isPanelCreateChoiceEnabled(item.kind, includeAgentInfo),
+    isPanelCreateChoiceEnabled(item.kind, includeAgentInfo, isDirectRoom),
   );
 }
 
 export function isPanelCreateChoiceEnabled(
   choice: PanelCreateChoice,
   includeAgentInfo = false,
+  isDirectRoom = includeAgentInfo,
 ) {
   return (
     !PANEL_HIDDEN_CREATE_KINDS.has(choice) &&
-    (choice !== "agentInfo" || includeAgentInfo)
+    (choice !== "agentInfo" || includeAgentInfo) &&
+    (choice !== "collaboration" || !isDirectRoom)
   );
 }

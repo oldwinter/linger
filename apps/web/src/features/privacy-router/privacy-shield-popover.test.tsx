@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -96,6 +97,31 @@ describe("PrivacyShieldPopover", () => {
 
     fireEvent.click(
       screen.getByRole("button", { name: /Purge session vault/i }),
+    );
+    // Requires explicit confirmation before purging the session vault.
+    expect(onPurgeSession).not.toHaveBeenCalled();
+    const confirmDialog = screen.getByRole("dialog", {
+      name: "Purge session vault?",
+    });
+    expect(confirmDialog).toHaveTextContent("volatile RAM");
+    // Cancel leaves the vault intact and keeps the popover open.
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(onPurgeSession).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("dialog", { name: "Session Privacy Shield" }),
+    ).toBeInTheDocument();
+
+    // Confirm triggers the purge callback.
+    fireEvent.click(
+      screen.getByRole("button", { name: /Purge session vault/i }),
+    );
+    const secondConfirm = screen.getByRole("dialog", {
+      name: "Purge session vault?",
+    });
+    fireEvent.click(
+      within(secondConfirm).getByRole("button", { name: "Purge vault" }),
     );
     expect(onPurgeSession).toHaveBeenCalledWith("sess-alpha");
 

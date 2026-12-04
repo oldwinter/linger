@@ -225,6 +225,28 @@ describe("Web search connectors", () => {
       await within(dialog).findByRole("button", { name: "Make default" }),
     ).toBeVisible();
     fireEvent.click(within(dialog).getByRole("button", { name: "Remove key" }));
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Remove Tavily API key?",
+    });
+    expect(requests).toEqual(['default {"backend":"tavily"}', "clear default"]);
+
+    // Canceling preserves the saved key.
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(
+      screen.queryByRole("dialog", { name: "Remove Tavily API key?" }),
+    ).toBeNull();
+    expect(requests).toEqual(['default {"backend":"tavily"}', "clear default"]);
+
+    // Confirming removes the saved key.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove key" }));
+    const secondConfirm = await screen.findByRole("dialog", {
+      name: "Remove Tavily API key?",
+    });
+    fireEvent.click(
+      within(secondConfirm).getByRole("button", { name: "Remove key" }),
+    );
     expect(
       await within(dialog).findByRole("button", { name: "Save key" }),
     ).toBeVisible();

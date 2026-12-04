@@ -1,11 +1,20 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import * as pocketNoteDraft from "@/features/rooms/pocket-notes/pocket-note-draft";
+import { storeTodayPocketNote } from "@/features/rooms/pocket-notes/pocket-note-queries";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { DayReviewPage } from "./day-review-page";
 
@@ -45,6 +54,8 @@ function daily(day: string, summary: string): TeamHubMemoryEntry {
 }
 
 describe("This day", () => {
+  afterEach(() => vi.restoreAllMocks());
+
   it("walks Pocket, meetings, and the Daily, then saves today's note", async () => {
     const runtime = createTestTeamHubRuntime();
     const notes = [
@@ -180,5 +191,203 @@ describe("This day", () => {
     expect(
       await screen.findByText("Saved. Another Me reads this into memory."),
     ).toBeTruthy();
+  });
+
+  it("sends expected_updated_at, broadcasts updates, and handles 409 conflicts with Reload and Overwrite", async () => {
+    const broadcastSpy = vi.spyOn(
+      pocketNoteDraft,
+      "broadcastPocketNoteUpdated",
+    );
+    const runtime = createTestTeamHubRuntime();
+    let serverNote = {
+      date: "2026-11-14",
+      text: "Buy milk",
+      updated_at: "2026-11-14T08:00:00Z",
+    };
+    const putBodies: Array<{ expected_updated_at?: string; text: string }> = [];
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/pocket-notes", () => ({
+      items: [serverNote],
+      page: { has_more: false },
+      today: "2026-11-14",
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
+      items: [],
+    }));
+    runtime.server.on(
+      "PUT",
+      "/v0/tenants/{tenantId}/me/pocket-notes/today",
+      ({ body }) => {
+        const payload = body as { expected_updated_at?: string; text: string };
+        putBodies.push(payload);
+        if (payload.expected_updated_at !== serverNote.updated_at) {
+          return teamHubErrorResponse(
+            409,
+            "POCKET_NOTE_CONFLICT",
+            "Note changed on server.",
+          );
+        }
+        serverNote = {
+          date: "2026-11-14",
+          text: payload.text,
+          updated_at: "2026-11-14T12:00:00Z",
+        };
+        return serverNote;
+      },
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const router = createMemoryRouter(
+      [
+        {
+          element: <DayReviewPage />,
+          path: "/t/:tenantId/library/day",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library/day"] },
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const textarea = await screen.findByLabelText("Today's Pocket Note");
+    expect(textarea).toHaveValue("Buy milk");
+
+    // Another surface updates the server ahead of DayReviewPage.
+    serverNote = {
+      date: "2026-11-14",
+      text: "Buy milk from floating panel",
+      updated_at: "2026-11-14T09:00:00Z",
+    };
+
+    fireEvent.change(textarea, { target: { value: "Buy oat milk" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save to Pocket" }));
+
+    const alert = await screen.findByRole("alert", {
+      name: "Today's Pocket Note was updated elsewhere.",
+    });
+    expect(putBodies[0]).toEqual({
+      expected_updated_at: "2026-11-14T08:00:00Z",
+      text: "Buy oat milk",
+    });
+    expect(alert).toHaveTextContent("Buy milk from floating panel");
+    expect(textarea).toHaveValue("Buy oat milk");
+
+    // Overwrite uses the newly fetched updated_at token and broadcasts.
+    fireEvent.click(within(alert).getByRole("button", { name: "Overwrite" }));
+    await waitFor(() => expect(putBodies).toHaveLength(2));
+    expect(putBodies[1]).toEqual({
+      expected_updated_at: "2026-11-14T09:00:00Z",
+      text: "Buy oat milk",
+    });
+    expect(broadcastSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        note: expect.objectContaining({
+          date: "2026-11-14",
+          text: "Buy oat milk",
+          updated_at: "2026-11-14T12:00:00Z",
+        }),
+        tenantId: "tenant-northstar",
+      }),
+    );
+
+    // Same-tab external cache update syncs a clean editor automatically.
+    storeTodayPocketNote(queryClient, "tenant-northstar", {
+      date: "2026-11-14",
+      text: "Synced from panel",
+      updated_at: "2026-11-14T13:00:00Z",
+    });
+    await waitFor(() => expect(textarea).toHaveValue("Synced from panel"));
+
+    // Dirty editor receiving an external update surfaces conflict and Reload latest restores it.
+    fireEvent.change(textarea, { target: { value: "Local unsaved edit" } });
+    storeTodayPocketNote(queryClient, "tenant-northstar", {
+      date: "2026-11-14",
+      text: "Newer panel edit",
+      updated_at: "2026-11-14T14:00:00Z",
+    });
+    const externalAlert = await screen.findByRole("alert", {
+      name: "Today's Pocket Note was updated elsewhere.",
+    });
+    expect(externalAlert).toHaveTextContent("Newer panel edit");
+    fireEvent.click(
+      within(externalAlert).getByRole("button", { name: "Reload latest" }),
+    );
+    await waitFor(() => expect(textarea).toHaveValue("Newer panel edit"));
+  });
+
+  it("guards unsaved TodayPocket edits when switching dates or navigating back", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/me/pocket-notes", () => ({
+      items: [
+        {
+          date: "2026-11-14",
+          text: "Buy milk",
+          updated_at: "2026-11-14T08:00:00Z",
+        },
+        {
+          date: "2026-11-13",
+          text: "Yesterday note",
+          updated_at: "2026-11-13T08:00:00Z",
+        },
+      ],
+      page: { has_more: false },
+      today: "2026-11-14",
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", () => ({
+      items: [],
+    }));
+    const router = createMemoryRouter(
+      [
+        {
+          element: <DayReviewPage />,
+          path: "/t/:tenantId/library/day",
+        },
+        {
+          element: <div>Library home</div>,
+          path: "/t/:tenantId/library",
+        },
+      ],
+      { initialEntries: ["/t/tenant-northstar/library/day"] },
+    );
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const textarea = await screen.findByLabelText("Today's Pocket Note");
+    fireEvent.change(textarea, { target: { value: "Unsaved draft text" } });
+
+    // Attempt to switch day -> blocked by confirmation dialog.
+    fireEvent.click(screen.getByRole("link", { name: "Previous day" }));
+    const dayGuard = await screen.findByRole("dialog", {
+      name: "Discard unsaved changes?",
+    });
+    fireEvent.click(
+      within(dayGuard).getByRole("button", { name: "Keep editing" }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(textarea).toHaveValue("Unsaved draft text");
+
+    // Attempt to navigate back to Library -> blocked, then confirmed to discard.
+    fireEvent.click(screen.getByRole("link", { name: "Back to Library" }));
+    const backGuard = await screen.findByRole("dialog", {
+      name: "Discard unsaved changes?",
+    });
+    fireEvent.click(
+      within(backGuard).getByRole("button", { name: "Discard changes" }),
+    );
+    expect(await screen.findByText("Library home")).toBeVisible();
   });
 });

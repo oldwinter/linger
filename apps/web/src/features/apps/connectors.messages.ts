@@ -208,6 +208,9 @@ export const connectorMessages = defineMessages("connectors", {
   apiKey: "API key",
   replaceKey: "Replace key",
   removeKey: "Remove key",
+  removeKeyConfirmTitle: "Remove {backend} API key?",
+  removeKeyConfirmDescription:
+    "Agents will stop using this saved key for {backend} searches. You can save a new key at any time.",
   savedKeyRefused: "{backend} refused the saved key. Paste a new one.",
   savedKeyUnverified:
     "A key is saved. {backend} has no key check, so the first search proves it.",

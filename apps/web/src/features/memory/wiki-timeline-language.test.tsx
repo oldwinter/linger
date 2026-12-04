@@ -99,7 +99,7 @@ describe("Wiki Timeline in the language on screen", () => {
     );
 
     expect(
-      screen.getByRole("heading", { level: 1, name: words.dailyReport }),
+      screen.getByRole("heading", { level: 1, name: zhCN.wiki.knowledgeGraph }),
     ).toBeVisible();
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       words.day,
@@ -117,7 +117,7 @@ describe("Wiki Timeline in the language on screen", () => {
 
     await act(() => setLanguage("en"));
     expect(
-      screen.getByRole("heading", { level: 1, name: "Daily report" }),
+      screen.getByRole("heading", { level: 1, name: "Knowledge Graph" }),
     ).toBeVisible();
     expect(
       screen.getByRole("searchbox", { name: "Search daily reports" }),

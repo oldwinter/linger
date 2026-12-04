@@ -30,7 +30,9 @@ import { writeDocumentLinkClipboard } from "@/features/rooms/files/document-clip
 import {
   libraryDocumentsTenantQueryKey,
   myDocumentTreeQueryKey,
+  sharedDocumentTreeQueryKey,
 } from "./library-queries";
+import { DeleteFolderDialog } from "./library-folder-browser";
 import {
   FolderRenameInput,
   revealCurrentTreeNode,
@@ -96,7 +98,7 @@ function useSharedDocumentsTreeModel({
     useState<TeamHubDocumentTreeSummary | null>(null);
   const [trashPending, setTrashPending] = useState(false);
   const queryClient = useQueryClient();
-  const queryKey = ["teamhub", tenantId, "shared-document-tree"] as const;
+  const queryKey = sharedDocumentTreeQueryKey(tenantId);
   const tree = useQuery({
     queryFn: () =>
       teamHubData(
@@ -143,6 +145,8 @@ function useSharedDocumentsTreeModel({
   const [moving, setMoving] = useState<TeamHubDocumentPlacementNode | null>(
     null,
   );
+  const [confirmingDeleteFolder, setConfirmingDeleteFolder] =
+    useState<SharedFolder | null>(null);
   const [deletingFolderId, setDeletingFolderId] = useState<string | null>(null);
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
   const [dragTargetId, setDragTargetId] = useState<string | null>(null);
@@ -304,6 +308,7 @@ function useSharedDocumentsTreeModel({
       );
       setRenaming(null);
       await refresh();
+      setConfirmingDeleteFolder(null);
     } catch (cause) {
       setError(sharedTreeError(cause, t(m.folderNotRenamed)));
     }
@@ -339,6 +344,7 @@ function useSharedDocumentsTreeModel({
       }
       setMoving(null);
       await refresh();
+      setConfirmingDeleteFolder(null);
     } catch (cause) {
       setError(sharedTreeError(cause, t(m.itemNotMoved)));
     }
@@ -356,6 +362,7 @@ function useSharedDocumentsTreeModel({
         ),
       );
       await refresh();
+      setConfirmingDeleteFolder(null);
     } catch (cause) {
       setError(sharedTreeError(cause, t(m.folderNotDeleted)));
     } finally {
@@ -429,6 +436,7 @@ function useSharedDocumentsTreeModel({
     activeDocumentId,
     collapsed,
     collectionCollapsed,
+    confirmingDeleteFolder,
     creating,
     deletingFolderId,
     documentsById,
@@ -448,7 +456,18 @@ function useSharedDocumentsTreeModel({
     onCreateFolder: (parentId?: string) => void createFolder(parentId),
     onCopyLink: (document: TeamHubDocumentTreeSummary) =>
       void copyLink(document),
-    onDeleteFolder: (folderId: string) => void deleteFolder(folderId),
+    onDeleteFolder: (folder: SharedFolder) => {
+      setError(null);
+      setConfirmingDeleteFolder(folder);
+    },
+    onDeleteFolderCancel: () => {
+      if (deletingFolderId) return;
+      setConfirmingDeleteFolder(null);
+    },
+    onDeleteFolderConfirm: () => {
+      if (!confirmingDeleteFolder) return;
+      void deleteFolder(confirmingDeleteFolder.id);
+    },
     onDragTargetChange: setDragTargetId,
     onFocusNode: setFocusedNodeId,
     onExport: (document: TeamHubDocumentTreeSummary) =>
@@ -479,6 +498,7 @@ function SharedDocumentsTreeSurface({
   activeDocumentId,
   collapsed,
   collectionCollapsed,
+  confirmingDeleteFolder,
   creating,
   deletingFolderId,
   documentsById,
@@ -493,6 +513,8 @@ function SharedDocumentsTreeSurface({
   onCreateFolder,
   onCopyLink,
   onDeleteFolder,
+  onDeleteFolderCancel,
+  onDeleteFolderConfirm,
   onDragTargetChange,
   onFocusNode,
   onExport,
@@ -517,6 +539,7 @@ function SharedDocumentsTreeSurface({
   activeDocumentId?: string;
   collapsed: ReadonlySet<string>;
   collectionCollapsed: boolean;
+  confirmingDeleteFolder: SharedFolder | null;
   creating: boolean;
   deletingFolderId: string | null;
   documentsById: ReadonlyMap<string, TeamHubDocumentTreeSummary>;
@@ -530,7 +553,9 @@ function SharedDocumentsTreeSurface({
   onCollectionToggle: () => void;
   onCreateFolder: (parentId?: string) => void;
   onCopyLink: (document: TeamHubDocumentTreeSummary) => void;
-  onDeleteFolder: (folderId: string) => void;
+  onDeleteFolder: (folder: SharedFolder) => void;
+  onDeleteFolderCancel: () => void;
+  onDeleteFolderConfirm: () => void;
   onDragTargetChange: (folderId: string | null) => void;
   onFocusNode: (nodeId: string) => void;
   onExport: (document: TeamHubDocumentTreeSummary) => void;
@@ -557,6 +582,15 @@ function SharedDocumentsTreeSurface({
           error={error}
           onCancel={onTrashCancel}
           onConfirm={onTrashConfirm}
+        />
+      ) : null}
+      {confirmingDeleteFolder ? (
+        <DeleteFolderDialog
+          error={error}
+          name={confirmingDeleteFolder.name}
+          onCancel={onDeleteFolderCancel}
+          onConfirm={onDeleteFolderConfirm}
+          pending={deletingFolderId === confirmingDeleteFolder.id}
         />
       ) : null}
       <div className="flex items-center justify-between gap-1">
@@ -678,7 +712,7 @@ function renderSharedTreeLevel(input: {
   onBeginRename: (folder: SharedFolder) => void;
   onCreateFolder: (parentId?: string) => void;
   onCopyLink: (document: TeamHubDocumentTreeSummary) => void;
-  onDeleteFolder: (folderId: string) => void;
+  onDeleteFolder: (folder: SharedFolder) => void;
   onDragTargetChange: (folderId: string | null) => void;
   onFocusNode: (nodeId: string) => void;
   onExport: (document: TeamHubDocumentTreeSummary) => void;
@@ -813,7 +847,7 @@ function renderSharedTreeLevel(input: {
                         icon: <Icon icon={Delete02Icon} size={14} />,
                         voiceRisk: "never",
                         label: input.t(commonMessages.delete),
-                        onSelect: () => input.onDeleteFolder(item.id),
+                        onSelect: () => input.onDeleteFolder(item),
                         separatorBefore: true,
                       },
                     ]}

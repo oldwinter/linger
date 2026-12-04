@@ -240,6 +240,7 @@ function KeySection({
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
   const saved = backend.key_state !== "none";
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState(false);
   const remove = useMutation({
     mutationFn: () =>
       teamHubDone(
@@ -247,8 +248,10 @@ function KeySection({
           params: { path: { backend: backend.id } },
         }),
       ),
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: webSearchQueryKey }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: webSearchQueryKey });
+      setConfirmRemoveOpen(false);
+    },
   });
   return (
     <section aria-label={t(m.apiKey)} className="space-y-3">
@@ -266,17 +269,58 @@ function KeySection({
           <Button
             data-voice-risk="never"
             loading={remove.isPending}
-            onClick={() => remove.mutate()}
+            onClick={() => {
+              remove.reset();
+              setConfirmRemoveOpen(true);
+            }}
             tone="danger"
           >
             {t(m.removeKey)}
           </Button>
-          {remove.error ? (
+          {!confirmRemoveOpen && remove.error ? (
             <p className="text-xs text-app-danger" role="alert">
               {remove.error.message}
             </p>
           ) : null}
         </div>
+      ) : null}
+      {confirmRemoveOpen ? (
+        <ModalDialog
+          closeOnBackdrop={!remove.isPending}
+          description={t(m.removeKeyConfirmDescription, {
+            backend: backend.name,
+          })}
+          footer={
+            <>
+              <Button
+                disabled={remove.isPending}
+                onClick={() => setConfirmRemoveOpen(false)}
+                tone="secondary"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+              <Button
+                data-voice-risk="never"
+                loading={remove.isPending}
+                onClick={() => remove.mutate()}
+                tone="danger"
+              >
+                {t(m.removeKey)}
+              </Button>
+            </>
+          }
+          onClose={() => {
+            if (!remove.isPending) setConfirmRemoveOpen(false);
+          }}
+          size="sm"
+          title={t(m.removeKeyConfirmTitle, { backend: backend.name })}
+        >
+          {remove.error ? (
+            <p className="px-5 py-4 text-sm text-app-danger" role="alert">
+              {remove.error.message}
+            </p>
+          ) : null}
+        </ModalDialog>
       ) : null}
     </section>
   );

@@ -30,6 +30,7 @@ export function LibrarySidebar({
   id,
   mobileOpen = false,
   onMobileClose,
+  onNavigate,
   holdsOpenFile = null,
   tenantId,
 }: {
@@ -40,6 +41,8 @@ export function LibrarySidebar({
   id?: string;
   mobileOpen?: boolean;
   onMobileClose?: () => void;
+  /** Navigation callback owned by LibraryLayout so toast Undo survives sidebar unmount. */
+  onNavigate?: (to: string) => void;
   /** The knowledge collection the routed file belongs to, if any. */
   holdsOpenFile?: "wiki" | null;
   tenantId: string;
@@ -100,7 +103,11 @@ export function LibrarySidebar({
       style={navigationWidth.style}
     >
       {wikiOnly ? (
-        <WikiDirectory tenantId={tenantId} onFileOpen={onMobileClose} />
+        <WikiDirectory
+          tenantId={tenantId}
+          onFileOpen={onMobileClose}
+          onNavigate={onNavigate}
+        />
       ) : (
         <>
           <header

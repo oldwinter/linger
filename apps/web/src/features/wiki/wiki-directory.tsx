@@ -6,13 +6,14 @@ import {
   Briefcase01Icon,
   Building03Icon,
   Cancel01Icon,
-  NoteEditIcon,
+  ChartRelationshipIcon,
   Search01Icon,
   Tag01Icon,
   UserGroupIcon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
+import { showToast } from "@/components/ui/toast-store";
 import { isShortcutKeyEvent } from "@/lib/keyboard-shortcut";
 import {
   Link,
@@ -53,11 +54,15 @@ import { wikiPreviewPages } from "./wiki-preview-pages";
 import { usePersonalWikiRefresh } from "./wiki-refresh";
 import { filterWikiEntries } from "./wiki-title-filter";
 import { useRecordRecentWikiPage } from "./use-recent-wiki-pages";
+import {
+  WikiHiddenPagesDisclosure,
+  type HiddenWikiPageItem,
+} from "./wiki-hidden-pages";
 import { wikiMessages as m } from "./wiki.messages";
 
 const entries = [
   { id: "profile", label: m.profileTab, icon: UserIcon },
-  { id: "graph", label: m.timeline, icon: NoteEditIcon },
+  { id: "graph", label: m.knowledgeGraph, icon: ChartRelationshipIcon },
   {
     id: "projects",
     label: wikiCollections.projects.label,
@@ -86,9 +91,12 @@ function pageRowTitle(page: { title: string }) {
 export function WikiDirectory({
   tenantId,
   onFileOpen,
+  onNavigate,
 }: {
   tenantId: string;
   onFileOpen?: () => void;
+  /** Survives sidebar unmount when hiding the open page navigates away. */
+  onNavigate?: (to: string) => void;
 }) {
   const { client } = useTeamHubRuntime();
   const t = useT();
@@ -148,16 +156,34 @@ export function WikiDirectory({
         : null;
   const display = useWikiDisplayState(tenantId);
   const clientQuery = useQueryClient();
-  const pages =
+  const allWikiPages =
     documents.data?.pages
       .flatMap((page) => page.items)
       .filter(
         (page) =>
-          wikiCollection(page) === collection &&
           page.from.some((source) => source.binding_kind === "wiki_page") &&
-          !/\/index\.md$/i.test(wikiPagePath(page)) &&
-          display.decisions[wikiPageKey(wikiPagePath(page))] !== "delete",
+          !/\/index\.md$/i.test(wikiPagePath(page)),
       ) ?? [];
+  const collectionPages = allWikiPages.filter(
+    (page) => wikiCollection(page) === collection,
+  );
+  const pages = collectionPages.filter(
+    (page) => display.decisions[wikiPageKey(wikiPagePath(page))] !== "delete",
+  );
+  const hiddenPages: HiddenWikiPageItem[] = (
+    collection ? collectionPages : allWikiPages
+  )
+    .filter(
+      (page) => display.decisions[wikiPageKey(wikiPagePath(page))] === "delete",
+    )
+    .map((page) => {
+      const path = wikiPagePath(page);
+      return {
+        key: wikiPageKey(path),
+        path,
+        title: pageRowTitle(page),
+      };
+    });
   const pageKeys = new Set(
     pages.map((page) => wikiPageKey(wikiPagePath(page))),
   );
@@ -241,42 +267,51 @@ export function WikiDirectory({
         className={`space-y-0.5 pt-2 ${animateNavigation ? (collection ? "wiki-directory-forward" : "wiki-directory-back") : ""}`}
       >
         {!collection ? (
-          entries.map((entry) => {
-            const current =
-              location.pathname ===
-              (entry.id === "profile" ? base : `${base}/${entry.id}`);
-            return (
-              <Link
-                key={entry.id}
-                className={rowClass(current)}
-                aria-current={current ? "page" : undefined}
-                to={entry.id === "profile" ? base : `${base}/${entry.id}`}
-                onClick={() => {
-                  if (isWikiCollection(entry.id)) {
-                    setAnimateNavigation(true);
-                    setLocked(entry.id);
-                  } else setLocked(null);
-                  onFileOpen?.();
-                }}
-              >
-                <Icon
-                  icon={entry.icon}
-                  className={current ? "shrink-0" : "shrink-0 text-app-muted"}
-                  size={WORKSPACE_HEADING_ICON_SIZE}
-                />
-                <span className="min-w-0 flex-1 truncate">
-                  {t(entry.label)}
-                </span>
-                {entry.id !== "profile" && entry.id !== "graph" ? (
+          <>
+            {entries.map((entry) => {
+              const current =
+                location.pathname ===
+                (entry.id === "profile" ? base : `${base}/${entry.id}`);
+              return (
+                <Link
+                  key={entry.id}
+                  className={rowClass(current)}
+                  aria-current={current ? "page" : undefined}
+                  to={entry.id === "profile" ? base : `${base}/${entry.id}`}
+                  onClick={() => {
+                    if (isWikiCollection(entry.id)) {
+                      setAnimateNavigation(true);
+                      setLocked(entry.id);
+                    } else setLocked(null);
+                    onFileOpen?.();
+                  }}
+                >
                   <Icon
-                    icon={ArrowRight01Icon}
-                    className="shrink-0 text-app-muted"
-                    size={WORKSPACE_TREE_CHEVRON_SIZE}
+                    icon={entry.icon}
+                    className={current ? "shrink-0" : "shrink-0 text-app-muted"}
+                    size={WORKSPACE_HEADING_ICON_SIZE}
                   />
-                ) : null}
-              </Link>
-            );
-          })
+                  <span className="min-w-0 flex-1 truncate">
+                    {t(entry.label)}
+                  </span>
+                  {entry.id !== "profile" && entry.id !== "graph" ? (
+                    <Icon
+                      icon={ArrowRight01Icon}
+                      className="shrink-0 text-app-muted"
+                      size={WORKSPACE_TREE_CHEVRON_SIZE}
+                    />
+                  ) : null}
+                </Link>
+              );
+            })}
+            <WikiHiddenPagesDisclosure
+              className="mt-2"
+              disabled={!display.ready}
+              onRestore={(path) => display.restore(path)}
+              onRestoreAll={(paths) => display.restoreMany(paths)}
+              pages={hiddenPages}
+            />
+          </>
         ) : (
           <>
             {pages.length > 0 || newPages.length > 0 ? (
@@ -337,7 +372,7 @@ export function WikiDirectory({
                 <button
                   className="shrink-0 font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
                   onClick={() => {
-                    display.decide(hiddenNotice.path, "keep");
+                    display.restore(hiddenNotice.path);
                     setHiddenNotice(null);
                   }}
                   type="button"
@@ -370,7 +405,11 @@ export function WikiDirectory({
               newPages.length === 0 &&
               !documents.hasNextPage ? (
               <p className="px-2 py-2 text-sm text-app-muted">
-                {t(wikiCollections[collection].noneGenerated)}
+                {t(
+                  hiddenPages.length > 0
+                    ? m.allPagesHidden
+                    : wikiCollections[collection].noneGenerated,
+                )}
               </p>
             ) : filtering &&
               visiblePages.length === 0 &&
@@ -433,14 +472,34 @@ export function WikiDirectory({
                       type="button"
                       onClick={() => {
                         const path = wikiPagePath(page);
+                        const title = pageRowTitle(page);
                         display.decide(path, "delete");
-                        setHiddenNotice({
-                          collection,
-                          path,
-                          title: pageRowTitle(page),
-                        });
-                        if (documentId === page.id)
+                        if (documentId === page.id) {
+                          const returnPath = wikiDocumentPath(
+                            tenantId,
+                            page.id,
+                          );
+                          const restoreNavigate =
+                            onNavigate ?? ((to: string) => void navigate(to));
+                          showToast({
+                            action: {
+                              label: t(m.undo),
+                              onClick: () => {
+                                display.restore(path);
+                                restoreNavigate(returnPath);
+                              },
+                            },
+                            durationMs: 8_000,
+                            message: t(m.hiddenPage, { title }),
+                          });
                           void navigate(`${base}/${collection}`);
+                        } else {
+                          setHiddenNotice({
+                            collection,
+                            path,
+                            title,
+                          });
+                        }
                       }}
                     >
                       {t(m.hide)}
@@ -462,6 +521,13 @@ export function WikiDirectory({
                 </span>
               </Link>
             ))}
+            <WikiHiddenPagesDisclosure
+              className="mt-2"
+              disabled={!display.ready}
+              onRestore={(path) => display.restore(path)}
+              onRestoreAll={(paths) => display.restoreMany(paths)}
+              pages={hiddenPages}
+            />
           </>
         )}
       </nav>

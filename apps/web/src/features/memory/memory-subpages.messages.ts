@@ -45,6 +45,18 @@ export const memorySubpagesMessages = defineMessages("memorySubpages", {
   saveToPocket: "Save to Pocket",
   pocketSaved: "Saved. Another Me reads this into memory.",
   pocketNotSaved: "Pocket was not saved.",
+  pocketConflictTitle: "Today's Pocket Note was updated elsewhere.",
+  pocketConflictBody:
+    "Reload the latest version or overwrite it with your edits.",
+  pocketConflictServerVersion: "Latest saved version",
+  pocketConflictEmptyServer: "(Cleared on server)",
+  pocketConflictReload: "Reload latest",
+  pocketConflictOverwrite: "Overwrite",
+  discardUnsavedPocketTitle: "Discard unsaved changes?",
+  discardUnsavedPocketDescription:
+    "Your unsaved edits to today's Pocket Note will be lost.",
+  keepEditing: "Keep editing",
+  discardChanges: "Discard changes",
   meetings: "Meetings",
   loadingMeetings: "Loading meetings…",
   noMeetings: "No meetings.",
@@ -54,7 +66,7 @@ export const memorySubpagesMessages = defineMessages("memorySubpages", {
   loadingReport: "Loading the report…",
   reportLoadFailed: "The report could not be loaded.",
   reportWrittenFallback: "Another Me wrote this day.",
-  openOnTimeline: "Open on the timeline",
+  openOnTimeline: "Open in Knowledge Graph",
   reportNotWritten: "Another Me has not written this day.",
 
   // Day shape page.

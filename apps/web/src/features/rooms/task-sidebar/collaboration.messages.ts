@@ -14,6 +14,12 @@ export const collaborationMessages = defineMessages("collaboration", {
   emptyTitle: "No collaboration plan yet",
   emptyBody:
     "When an Agent publishes team.md for this Room, its team and relationships appear here.",
+  emptySetupCta: "Draft collaboration plan",
+  emptyAddAgentsCta: "Add Agents",
+  emptySetupPrompt:
+    "Design a multi-agent collaboration plan for this Room and publish team.md defining each Agent's role, handoffs, and reporting paths.",
+  emptyPromptInserted: "Draft added to the chat composer. Send it to start.",
+  emptyPromptCopied: "Setup prompt copied. Paste it in chat to start.",
   // The collaboration patterns of team.md.
   patternClassifyAndAct: "Classify and act",
   patternFanOutAndSynthesize: "Fan out and synthesize",

@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ToastViewport } from "@/components/ui/toast";
 import { LibraryLayout } from "@/features/library/library-layout";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import {
@@ -151,6 +152,7 @@ async function setup(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
         <RouterProvider router={router} />
+        <ToastViewport />
       </TeamHubRuntimeProvider>
     </QueryClientProvider>,
   );
@@ -763,6 +765,12 @@ describe("Wiki directory", () => {
     const directory = await screen.findByRole("navigation", {
       name: "Wiki directory",
     });
+    expect(
+      within(directory).getByRole("link", { name: "Knowledge Graph" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/library/wiki/graph");
+    expect(
+      within(directory).queryByRole("link", { name: "Timeline" }),
+    ).toBeNull();
     fireEvent.click(within(directory).getByRole("link", { name: "Topics" }));
     // A link in a Topic then opens a Project page.
     await router.navigate("/t/tenant-northstar/documents/beta");
@@ -1127,6 +1135,106 @@ describe("Wiki directory", () => {
     expect(
       await within(files).findByRole("link", { name: "alpha" }),
     ).toBeVisible();
+  });
+  it("keeps Undo alive in an app toast when hiding the currently viewed Wiki page", async () => {
+    const { router } = await setup("/t/tenant-northstar/documents/alpha");
+    const hideAlpha = await screen.findByRole("button", {
+      name: translate(m.hidePage, { title: "alpha" }),
+    });
+    await waitFor(() => expect(hideAlpha).toBeEnabled());
+    fireEvent.click(hideAlpha);
+
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/library/wiki/projects",
+      ),
+    );
+    expect(
+      screen.queryByRole("navigation", { name: "Projects files" }),
+    ).toBeNull();
+    expect(screen.queryByRole("link", { name: /alpha/ })).toBeNull();
+    expect(screen.getByRole("link", { name: /beta/ })).toBeVisible();
+
+    const notifications = screen.getByRole("region", { name: "Notifications" });
+    expect(notifications).toHaveTextContent(
+      translate(m.hiddenPage, { title: "alpha" }),
+    );
+    fireEvent.click(
+      within(notifications).getByRole("button", { name: translate(m.undo) }),
+    );
+
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/documents/alpha",
+      ),
+    );
+    const files = await screen.findByRole("navigation", {
+      name: "Projects files",
+    });
+    expect(within(files).getByRole("link", { name: "alpha" })).toBeVisible();
+  });
+  it("lists hidden Wiki pages in the directory and collection view and restores one or all", async () => {
+    const { router } = await setup("/t/tenant-northstar/documents/alpha");
+    const hideBeta = await screen.findByRole("button", {
+      name: translate(m.hidePage, { title: "beta" }),
+    });
+    await waitFor(() => expect(hideBeta).toBeEnabled());
+    fireEvent.click(hideBeta);
+
+    const files = screen.getByRole("navigation", { name: "Projects files" });
+    expect(within(files).queryByRole("link", { name: "beta" })).toBeNull();
+
+    const hiddenToggle = within(files).getByRole("button", {
+      name: translate(m.hiddenPagesToggle, { count: 1 }),
+    });
+    expect(hiddenToggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(hiddenToggle);
+    expect(hiddenToggle).toHaveAttribute("aria-expanded", "true");
+
+    const hiddenRegion = within(files).getByRole("region", {
+      name: translate(m.hiddenPagesList),
+    });
+    fireEvent.click(
+      within(hiddenRegion).getByRole("button", {
+        name: translate(m.restorePage, { title: "beta" }),
+      }),
+    );
+    expect(within(files).getByRole("link", { name: "beta" })).toBeVisible();
+    expect(
+      within(files).queryByRole("region", {
+        name: translate(m.hiddenPagesList),
+      }),
+    ).toBeNull();
+
+    // Hide both pages (ending with the currently open one) and restore all from the collection view.
+    fireEvent.click(
+      within(files).getByRole("button", {
+        name: translate(m.hidePage, { title: "beta" }),
+      }),
+    );
+    fireEvent.click(
+      within(files).getByRole("button", {
+        name: translate(m.hidePage, { title: "alpha" }),
+      }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.pathname).toBe(
+        "/t/tenant-northstar/library/wiki/projects",
+      ),
+    );
+    expect(screen.getByText(translate(m.allPagesHidden))).toBeVisible();
+    const collectionHiddenToggle = screen.getByRole("button", {
+      name: translate(m.hiddenPagesToggle, { count: 2 }),
+    });
+    fireEvent.click(collectionHiddenToggle);
+    fireEvent.click(
+      screen.getByRole("button", { name: translate(m.restoreAll) }),
+    );
+    expect(await screen.findByRole("link", { name: /alpha/ })).toBeVisible();
+    expect(screen.getByRole("link", { name: /beta/ })).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: translate(m.hiddenPagesList) }),
+    ).toBeNull();
   });
   it("filters hidden graph nodes and all their links without mutating the graph", () => {
     const result = filterWikiGraph(graph, {

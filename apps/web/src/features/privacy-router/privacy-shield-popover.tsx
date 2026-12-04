@@ -11,9 +11,11 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { SettingsGroup, SettingsRow } from "@/components/ui/settings-group";
 import { StatusPill } from "@/components/ui/status-pill";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -125,6 +127,7 @@ export function PrivacyAirlockControls({
   const t = useT();
   const [newTerm, setNewTerm] = useState("");
   const [newCategory, setNewCategory] = useState<EntityCategory>("COMPANY");
+  const [confirmPurgeOpen, setConfirmPurgeOpen] = useState(false);
 
   const activeCategories = ENTITY_CATEGORIES.filter(
     (category) => (sessionAudit.entity_counts[category] ?? 0) > 0,
@@ -257,13 +260,48 @@ export function PrivacyAirlockControls({
             data-privacy-purge-vault="true"
             data-voice-risk="never"
             loading={isPurging}
-            onClick={() => onPurgeSession(sessionAudit.session_id)}
+            onClick={() => setConfirmPurgeOpen(true)}
             size="compact"
             tone="danger"
           >
             <Icon icon={Delete02Icon} size={14} />
             {isPurging ? t(m.shieldPurgingVault) : t(m.shieldPurgeVault)}
           </Button>
+          {confirmPurgeOpen ? (
+            <ModalDialog
+              closeOnBackdrop={!isPurging}
+              description={t(m.shieldPurgeConfirmDescription)}
+              footer={
+                <>
+                  <Button
+                    disabled={isPurging}
+                    onClick={() => setConfirmPurgeOpen(false)}
+                    tone="secondary"
+                  >
+                    {t(commonMessages.cancel)}
+                  </Button>
+                  <Button
+                    data-voice-risk="never"
+                    loading={isPurging}
+                    onClick={() => {
+                      setConfirmPurgeOpen(false);
+                      onPurgeSession(sessionAudit.session_id);
+                    }}
+                    tone="danger"
+                  >
+                    {t(m.shieldPurgeConfirmAction)}
+                  </Button>
+                </>
+              }
+              onClose={() => {
+                if (!isPurging) setConfirmPurgeOpen(false);
+              }}
+              size="sm"
+              title={t(m.shieldPurgeConfirmTitle)}
+            >
+              {null}
+            </ModalDialog>
+          ) : null}
         </div>
 
         {activeCategories.length === 0 ? (
@@ -443,6 +481,7 @@ export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
     if (!open) return;
 
     function handleKeyDown(event: KeyboardEvent) {
+      if (document.querySelector("dialog[open]")) return;
       if (event.key === "Escape") {
         event.preventDefault();
         setOpen(false);
@@ -451,6 +490,7 @@ export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
     }
 
     function handlePointerDown(event: MouseEvent) {
+      if (document.querySelector("dialog[open]")) return;
       const target = event.target;
       if (
         target instanceof Node &&

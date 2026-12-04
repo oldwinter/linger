@@ -358,6 +358,11 @@ describe("Room creation", () => {
     // members can be added later.
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onClose).not.toHaveBeenCalled();
+    const skipSection = await screen.findByRole("region", {
+      name: "Skip adding members",
+    });
+    expect(skipSection).toHaveTextContent(/top left of this room/i);
+    expect(skipSection).not.toHaveTextContent(/top right/i);
     fireEvent.click(
       await screen.findByRole("button", { name: "Skip for now" }),
     );

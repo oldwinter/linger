@@ -423,11 +423,13 @@ export function RenameFolderDialog({
 }
 
 export function DeleteFolderDialog({
+  error,
   name,
   onCancel,
   onConfirm,
   pending,
 }: {
+  error?: string | null;
   name: string;
   onCancel: () => void;
   onConfirm: () => void;
@@ -465,7 +467,11 @@ export function DeleteFolderDialog({
       size="sm"
       title={t(m.deleteFolderTitle)}
     >
-      {null}
+      {error ? (
+        <p className="px-5 py-4 text-sm text-app-danger" role="alert">
+          {error}
+        </p>
+      ) : null}
     </ModalDialog>
   );
 }

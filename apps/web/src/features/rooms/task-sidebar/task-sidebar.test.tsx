@@ -965,6 +965,9 @@ describe("TaskSidebar", () => {
     expect(
       within(launcher).getByText("Sinclair · Settings & activity"),
     ).toBeVisible();
+    expect(
+      within(launcher).queryByRole("button", { name: "Collaboration" }),
+    ).toBeNull();
     fireEvent.click(
       within(launcher).getByRole("button", { name: "Agent info" }),
     );

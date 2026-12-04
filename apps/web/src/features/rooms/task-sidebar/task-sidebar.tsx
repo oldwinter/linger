@@ -144,6 +144,7 @@ interface TaskSidebarProps {
   activeTabId: string | null;
   actors: TeamHubActor[];
   directPeer?: TeamHubActorRef;
+  isDirectRoom?: boolean;
   documents: TeamHubDocument[];
   currentActorId?: string;
   lastActivatedAt: Record<string, number>;
@@ -189,6 +190,7 @@ export function TaskSidebar({
   activeTabId,
   actors,
   directPeer,
+  isDirectRoom = Boolean(directPeer),
   documents,
   currentActorId,
   lastActivatedAt,
@@ -381,6 +383,7 @@ export function TaskSidebar({
       >
         <PanelTabStrip
           includeAgentInfo={directPeer?.kind === "agent"}
+          isDirectRoom={isDirectRoom}
           activeTabId={activeTabId}
           launcherOpen={launcherOpen}
           maximized={maximized}
@@ -426,6 +429,7 @@ export function TaskSidebar({
                   : undefined
               }
               documentCount={documents.length}
+              isDirectRoom={isDirectRoom}
               onOpenAgentInfo={() => {
                 if (directPeer?.kind !== "agent") return;
                 focusActiveTabRef.current = true;
@@ -712,6 +716,7 @@ function MountedPanelTab({
           <CollaborationPanel
             actors={roomMembers}
             hidden={hidden || !sidebarOpen}
+            onOpenRoomSettings={onOpenRoomSettings}
             roomId={roomId}
             tenantId={tenantId}
           />

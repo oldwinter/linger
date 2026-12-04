@@ -564,6 +564,59 @@ describe("RoomMembersSection", () => {
       runtime.server.requestsTo("GET", "/v0/rooms/{roomId}/members"),
     ).toHaveLength(before);
   });
+
+  it("filters candidates in AddMemberDialog and adds multiple members before clicking Done", async () => {
+    const runtime = createTestTeamHubRuntime();
+    acceptRoomMembers(runtime);
+
+    await renderPanel(runtime, { roomId: "room-dm-codex" });
+    await screen.findByRole("region", { name: "Room members" });
+    fireEvent.click(screen.getByRole("button", { name: "Add member" }));
+
+    const dialog = screen.getByRole("dialog", { name: "Add Room member" });
+    const search = within(dialog).getByRole("searchbox", {
+      name: "Search people and agents",
+    });
+
+    fireEvent.change(search, { target: { value: "maya" } });
+    expect(
+      within(dialog).getByRole("button", { name: /Maya Chen/ }),
+    ).toBeVisible();
+    expect(
+      within(dialog).queryByRole("button", { name: /Lev8 GTM/ }),
+    ).not.toBeInTheDocument();
+
+    // Add first member -> dialog stays open with status feedback.
+    fireEvent.click(within(dialog).getByRole("button", { name: /Maya Chen/ }));
+    expect(await within(dialog).findByText("Added Maya Chen.")).toBeVisible();
+    expect(
+      screen.getByRole("dialog", { name: "Add Room member" }),
+    ).toBeVisible();
+
+    // Filter to second member and add without reopening the dialog.
+    fireEvent.change(search, { target: { value: "zzz" } });
+    expect(
+      within(dialog).getByText(
+        translate(roomSettingsMessages.noMembersMatch, { query: "zzz" }),
+      ),
+    ).toBeVisible();
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Clear search" }),
+    );
+    expect(search).toHaveValue("");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Lev8 GTM/ }));
+    expect(await within(dialog).findByText("2 members added.")).toBeVisible();
+    expect(
+      runtime.server.requestsTo("PUT", "/v0/rooms/{roomId}/members/{actorId}"),
+    ).toHaveLength(2);
+
+    // Explicit Done button closes the dialog.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Done" }));
+    expect(
+      screen.queryByRole("dialog", { name: "Add Room member" }),
+    ).not.toBeInTheDocument();
+  });
 });
 
 async function runtimeWithOnlyCurrentMember(

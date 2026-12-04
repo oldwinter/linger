@@ -49,6 +49,7 @@ export function PanelTabStrip({
   activeTabId,
   launcherOpen,
   includeAgentInfo = false,
+  isDirectRoom = includeAgentInfo,
   maximized = false,
   onActivate,
   onClose,
@@ -62,6 +63,7 @@ export function PanelTabStrip({
   activeTabId: string | null;
   launcherOpen: boolean;
   includeAgentInfo?: boolean;
+  isDirectRoom?: boolean;
   maximized?: boolean;
   onActivate: (tabId: string) => void;
   onClose: (tabId: string) => void;
@@ -87,15 +89,16 @@ export function PanelTabStrip({
   const resizeLabel = t(maximized ? m.restoreSidebar : m.maximizeSidebar);
   const hideLabel = t(roomSurfaceMessages.hideSidebar);
   const resizeIcon = maximized ? ArrowShrink01Icon : ArrowExpand01Icon;
-  const createItems: ActionMenuItem[] = panelCreateItems(includeAgentInfo).map(
-    (item) => {
-      return {
-        icon: <Icon icon={kindIcons[item.kind] ?? File01Icon} size={14} />,
-        label: t(item.label),
-        onSelect: () => onCreate(item.kind),
-      };
-    },
-  );
+  const createItems: ActionMenuItem[] = panelCreateItems(
+    includeAgentInfo,
+    isDirectRoom,
+  ).map((item) => {
+    return {
+      icon: <Icon icon={kindIcons[item.kind] ?? File01Icon} size={14} />,
+      label: t(item.label),
+      onSelect: () => onCreate(item.kind),
+    };
+  });
 
   if (launcherOpen) {
     return (

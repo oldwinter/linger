@@ -167,7 +167,7 @@ export function WikiGraphPage() {
         {!showReportStream ? (
           <div className="mb-6 flex items-center justify-between gap-3">
             <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-              {t(m.dailyReport)}
+              {t(wikiMessages.knowledgeGraph)}
             </h1>
             {failureNotice}
           </div>

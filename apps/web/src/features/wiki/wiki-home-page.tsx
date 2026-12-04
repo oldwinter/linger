@@ -125,21 +125,32 @@ export function editedLabel(page: TeamHubDocument) {
 export function useWikiCollectionPages(tenantId: string) {
   const documents = useWikiDocuments(tenantId);
   const display = useWikiDisplayState(tenantId);
-  const pages = (
+  const allWikiPages = (
     documents.data?.pages.flatMap((page) => page.items) ?? []
   ).filter(
     (page) =>
       page.from.some((source) => source.binding_kind === "wiki_page") &&
-      !/\/index\.md$/i.test(wikiPagePath(page)) &&
-      display.decisions[wikiPageKey(wikiPagePath(page))] !== "delete",
+      !/\/index\.md$/i.test(wikiPagePath(page)),
+  );
+  const pages = allWikiPages.filter(
+    (page) => display.decisions[wikiPageKey(wikiPagePath(page))] !== "delete",
+  );
+  const hiddenPages = allWikiPages.filter(
+    (page) => display.decisions[wikiPageKey(wikiPagePath(page))] === "delete",
   );
   const of = (collection: WikiCollection) =>
     pages.filter((page) => wikiCollection(page) === collection);
+  const hiddenOf = (collection: WikiCollection) =>
+    hiddenPages.filter((page) => wikiCollection(page) === collection);
   return {
+    displayReady: display.ready,
     pending: documents.isPending,
     error: Boolean(documents.error),
+    hiddenOf,
     of,
     pages,
+    restore: display.restore,
+    restoreMany: display.restoreMany,
     /** The collection's cards with the running refresh's pages in place. */
     entries: (collection: WikiCollection, previews: WikiPreviewPage[]) =>
       wikiEntries(

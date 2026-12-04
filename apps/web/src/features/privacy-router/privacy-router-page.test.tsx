@@ -175,6 +175,8 @@ describe("PrivacyRouterPage and client", () => {
     fireEvent.click(
       screen.getByRole("button", { name: /Purge session vault/i }),
     );
+    expect(client.purgeSessionVault).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Purge vault" }));
     await waitFor(() => {
       expect(client.purgeSessionVault).toHaveBeenCalledWith("sess-live");
     });
@@ -307,6 +309,7 @@ describe("PrivacyRouterPage and client", () => {
     fireEvent.click(
       screen.getByRole("button", { name: /Purge session vault/i }),
     );
+    fireEvent.click(screen.getByRole("button", { name: "Purge vault" }));
     expect(
       await screen.findByText("Vault purge rejected by daemon"),
     ).toBeVisible();

@@ -29,6 +29,10 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   shieldMaskedSummary: "{masked} masked · {rehydrated} restored",
   shieldPurgeVault: "Purge session vault",
   shieldPurgingVault: "Purging...",
+  shieldPurgeConfirmTitle: "Purge session vault?",
+  shieldPurgeConfirmDescription:
+    "This clears all masked entity mappings stored in volatile RAM for this session. Existing placeholders in this session can no longer be restored to their original values.",
+  shieldPurgeConfirmAction: "Purge vault",
   shieldPolicyModeLabel: "3-tier airlock policy",
   shieldPolicyModeAria: "Select privacy airlock policy mode",
   policyModeStandard: "Standard (Pseudonymize PII, block private keys)",
