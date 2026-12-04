@@ -2126,6 +2126,24 @@ func (e ExternalProviderKeyStatusSource) Valid() bool {
 	}
 }
 
+// Defines values for GoogleAuthMode.
+const (
+	GoogleAuthModeComposio    GoogleAuthMode = "composio"
+	GoogleAuthModeDirectOAuth GoogleAuthMode = "direct_oauth"
+)
+
+// Valid indicates whether the value is a known member of the GoogleAuthMode enum.
+func (e GoogleAuthMode) Valid() bool {
+	switch e {
+	case GoogleAuthModeComposio:
+		return true
+	case GoogleAuthModeDirectOAuth:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for GoogleCalendarAccessRole.
 const (
 	GoogleCalendarAccessRoleOwner  GoogleCalendarAccessRole = "owner"
@@ -2141,6 +2159,168 @@ func (e GoogleCalendarAccessRole) Valid() bool {
 	case GoogleCalendarAccessRoleReader:
 		return true
 	case GoogleCalendarAccessRoleWriter:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GoogleDirectGuardrailSummaryCalendarMutationTier.
+const (
+	GoogleDirectGuardrailSummaryCalendarMutationTierConfirmStrict GoogleDirectGuardrailSummaryCalendarMutationTier = "confirm_strict"
+)
+
+// Valid indicates whether the value is a known member of the GoogleDirectGuardrailSummaryCalendarMutationTier enum.
+func (e GoogleDirectGuardrailSummaryCalendarMutationTier) Valid() bool {
+	switch e {
+	case GoogleDirectGuardrailSummaryCalendarMutationTierConfirmStrict:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GoogleDirectGuardrailSummaryDriveShareTier.
+const (
+	GoogleDirectGuardrailSummaryDriveShareTierConfirmStrict GoogleDirectGuardrailSummaryDriveShareTier = "confirm_strict"
+)
+
+// Valid indicates whether the value is a known member of the GoogleDirectGuardrailSummaryDriveShareTier enum.
+func (e GoogleDirectGuardrailSummaryDriveShareTier) Valid() bool {
+	switch e {
+	case GoogleDirectGuardrailSummaryDriveShareTierConfirmStrict:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GoogleDirectGuardrailSummarySendEmailTier.
+const (
+	ConfirmStrict GoogleDirectGuardrailSummarySendEmailTier = "confirm_strict"
+)
+
+// Valid indicates whether the value is a known member of the GoogleDirectGuardrailSummarySendEmailTier enum.
+func (e GoogleDirectGuardrailSummarySendEmailTier) Valid() bool {
+	switch e {
+	case ConfirmStrict:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GoogleDirectOAuthConnectionStatus.
+const (
+	GoogleDirectOAuthStatusConfigured    GoogleDirectOAuthConnectionStatus = "configured"
+	GoogleDirectOAuthStatusConnected     GoogleDirectOAuthConnectionStatus = "connected"
+	GoogleDirectOAuthStatusError         GoogleDirectOAuthConnectionStatus = "error"
+	GoogleDirectOAuthStatusExpired       GoogleDirectOAuthConnectionStatus = "expired"
+	GoogleDirectOAuthStatusNotConfigured GoogleDirectOAuthConnectionStatus = "not_configured"
+)
+
+// Valid indicates whether the value is a known member of the GoogleDirectOAuthConnectionStatus enum.
+func (e GoogleDirectOAuthConnectionStatus) Valid() bool {
+	switch e {
+	case GoogleDirectOAuthStatusConfigured:
+		return true
+	case GoogleDirectOAuthStatusConnected:
+		return true
+	case GoogleDirectOAuthStatusError:
+		return true
+	case GoogleDirectOAuthStatusExpired:
+		return true
+	case GoogleDirectOAuthStatusNotConfigured:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GoogleDirectOAuthScope.
+const (
+	GoogleDirectOAuthScopeCalendarEvents   GoogleDirectOAuthScope = "calendar.events"
+	GoogleDirectOAuthScopeCalendarReadonly GoogleDirectOAuthScope = "calendar.readonly"
+	GoogleDirectOAuthScopeDriveFile        GoogleDirectOAuthScope = "drive.file"
+	GoogleDirectOAuthScopeDriveReadonly    GoogleDirectOAuthScope = "drive.readonly"
+	GoogleDirectOAuthScopeGmailCompose     GoogleDirectOAuthScope = "gmail.compose"
+	GoogleDirectOAuthScopeGmailReadonly    GoogleDirectOAuthScope = "gmail.readonly"
+)
+
+// Valid indicates whether the value is a known member of the GoogleDirectOAuthScope enum.
+func (e GoogleDirectOAuthScope) Valid() bool {
+	switch e {
+	case GoogleDirectOAuthScopeCalendarEvents:
+		return true
+	case GoogleDirectOAuthScopeCalendarReadonly:
+		return true
+	case GoogleDirectOAuthScopeDriveFile:
+		return true
+	case GoogleDirectOAuthScopeDriveReadonly:
+		return true
+	case GoogleDirectOAuthScopeGmailCompose:
+		return true
+	case GoogleDirectOAuthScopeGmailReadonly:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GoogleDirectScopeAccess.
+const (
+	GoogleDirectScopeAccessRead  GoogleDirectScopeAccess = "read"
+	GoogleDirectScopeAccessWrite GoogleDirectScopeAccess = "write"
+)
+
+// Valid indicates whether the value is a known member of the GoogleDirectScopeAccess enum.
+func (e GoogleDirectScopeAccess) Valid() bool {
+	switch e {
+	case GoogleDirectScopeAccessRead:
+		return true
+	case GoogleDirectScopeAccessWrite:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GoogleDirectServiceKey.
+const (
+	GoogleDirectServiceKeyGmail          GoogleDirectServiceKey = "gmail"
+	GoogleDirectServiceKeyGoogleCalendar GoogleDirectServiceKey = "google_calendar"
+	GoogleDirectServiceKeyGoogleDrive    GoogleDirectServiceKey = "googledrive"
+)
+
+// Valid indicates whether the value is a known member of the GoogleDirectServiceKey enum.
+func (e GoogleDirectServiceKey) Valid() bool {
+	switch e {
+	case GoogleDirectServiceKeyGmail:
+		return true
+	case GoogleDirectServiceKeyGoogleCalendar:
+		return true
+	case GoogleDirectServiceKeyGoogleDrive:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GoogleServiceAuthMode.
+const (
+	GoogleServiceAuthModeComposio    GoogleServiceAuthMode = "composio"
+	GoogleServiceAuthModeDirectOAuth GoogleServiceAuthMode = "direct_oauth"
+	GoogleServiceAuthModeNone        GoogleServiceAuthMode = "none"
+)
+
+// Valid indicates whether the value is a known member of the GoogleServiceAuthMode enum.
+func (e GoogleServiceAuthMode) Valid() bool {
+	switch e {
+	case GoogleServiceAuthModeComposio:
+		return true
+	case GoogleServiceAuthModeDirectOAuth:
+		return true
+	case GoogleServiceAuthModeNone:
 		return true
 	default:
 		return false
@@ -10096,6 +10276,9 @@ type GitHubRepositoryPage struct {
 	Repositories []GitHubRepository `json:"repositories"`
 }
 
+// GoogleAuthMode Connector authentication mode distinguishing local BYO Google Cloud OAuth from Composio-managed accounts.
+type GoogleAuthMode string
+
 // GoogleCalendar defines model for GoogleCalendar.
 type GoogleCalendar struct {
 	AccessRole GoogleCalendarAccessRole `json:"access_role"`
@@ -10114,6 +10297,117 @@ type GoogleCalendarPage struct {
 	Calendars     []GoogleCalendar `json:"calendars"`
 	NextPageToken *string          `json:"next_page_token,omitempty"`
 }
+
+// GoogleDirectGuardrailSummary defines model for GoogleDirectGuardrailSummary.
+type GoogleDirectGuardrailSummary struct {
+	AlwaysAllowPermitted    bool                                             `json:"always_allow_permitted"`
+	CalendarMutationTier    GoogleDirectGuardrailSummaryCalendarMutationTier `json:"calendar_mutation_tier"`
+	DraftSha256LockRequired bool                                             `json:"draft_sha256_lock_required"`
+	DriveShareTier          GoogleDirectGuardrailSummaryDriveShareTier       `json:"drive_share_tier"`
+	SendEmailTier           GoogleDirectGuardrailSummarySendEmailTier        `json:"send_email_tier"`
+}
+
+// GoogleDirectGuardrailSummaryCalendarMutationTier defines model for GoogleDirectGuardrailSummary.CalendarMutationTier.
+type GoogleDirectGuardrailSummaryCalendarMutationTier string
+
+// GoogleDirectGuardrailSummaryDriveShareTier defines model for GoogleDirectGuardrailSummary.DriveShareTier.
+type GoogleDirectGuardrailSummaryDriveShareTier string
+
+// GoogleDirectGuardrailSummarySendEmailTier defines model for GoogleDirectGuardrailSummary.SendEmailTier.
+type GoogleDirectGuardrailSummarySendEmailTier string
+
+// GoogleDirectOAuthConfigPutRequest defines model for GoogleDirectOAuthConfigPutRequest.
+type GoogleDirectOAuthConfigPutRequest struct {
+	AccountEmail *string `json:"account_email,omitempty"`
+
+	// AuthMode Connector authentication mode distinguishing local BYO Google Cloud OAuth from Composio-managed accounts.
+	AuthMode *GoogleAuthMode `json:"auth_mode,omitempty"`
+	ClientId string          `json:"client_id"`
+
+	// ClientSecret Write-only Google Cloud OAuth client secret sealed at rest. Omit or leave empty to preserve an existing secret.
+	ClientSecret *string                  `json:"client_secret,omitempty"`
+	LastError    *string                  `json:"last_error,omitempty"`
+	Scopes       []GoogleDirectOAuthScope `json:"scopes"`
+
+	// Status Lifecycle and token health status for Direct Google OAuth mode.
+	Status *GoogleDirectOAuthConnectionStatus `json:"status,omitempty"`
+
+	// TokenExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	TokenExpiresAt *Timestamp `json:"token_expires_at,omitempty"`
+}
+
+// GoogleDirectOAuthConfigView Redacted status and configuration view for local Direct Google OAuth mode. Client secrets and OAuth tokens are never returned.
+type GoogleDirectOAuthConfigView struct {
+	AccountEmail *string `json:"account_email,omitempty"`
+
+	// AuthMode Connector authentication mode distinguishing local BYO Google Cloud OAuth from Composio-managed accounts.
+	AuthMode                GoogleAuthMode                `json:"auth_mode"`
+	AvailableScopes         []GoogleDirectScopeDescriptor `json:"available_scopes"`
+	ClientId                *string                       `json:"client_id,omitempty"`
+	ClientSecretConfigured  bool                          `json:"client_secret_configured"`
+	Configured              bool                          `json:"configured"`
+	Connected               bool                          `json:"connected"`
+	Guardrails              GoogleDirectGuardrailSummary  `json:"guardrails"`
+	LastError               *string                       `json:"last_error,omitempty"`
+	LoopbackRedirectPattern string                        `json:"loopback_redirect_pattern"`
+	Scopes                  []GoogleDirectOAuthScope      `json:"scopes"`
+	Services                []GoogleDirectServiceStatus   `json:"services"`
+
+	// Status Lifecycle and token health status for Direct Google OAuth mode.
+	Status           GoogleDirectOAuthConnectionStatus `json:"status"`
+	StorageAvailable bool                              `json:"storage_available"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// TokenExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
+	TokenExpiresAt *Timestamp `json:"token_expires_at,omitempty"`
+	TokenHealthy   bool       `json:"token_healthy"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// GoogleDirectOAuthConnectionStatus Lifecycle and token health status for Direct Google OAuth mode.
+type GoogleDirectOAuthConnectionStatus string
+
+// GoogleDirectOAuthScope Minimal least-privilege Google OAuth scope key selectable by the user.
+type GoogleDirectOAuthScope string
+
+// GoogleDirectScopeAccess defines model for GoogleDirectScopeAccess.
+type GoogleDirectScopeAccess string
+
+// GoogleDirectScopeDescriptor defines model for GoogleDirectScopeDescriptor.
+type GoogleDirectScopeDescriptor struct {
+	Access      GoogleDirectScopeAccess `json:"access"`
+	Description string                  `json:"description"`
+
+	// Key Minimal least-privilege Google OAuth scope key selectable by the user.
+	Key GoogleDirectOAuthScope `json:"key"`
+
+	// Service Google Workspace service identifier aligned with the TeamHub external app catalog.
+	Service GoogleDirectServiceKey `json:"service"`
+	Uri     string                 `json:"uri"`
+}
+
+// GoogleDirectServiceKey Google Workspace service identifier aligned with the TeamHub external app catalog.
+type GoogleDirectServiceKey string
+
+// GoogleDirectServiceStatus defines model for GoogleDirectServiceStatus.
+type GoogleDirectServiceStatus struct {
+	ComposioConnected  bool `json:"composio_connected"`
+	DirectOauthEnabled bool `json:"direct_oauth_enabled"`
+
+	// EffectiveAuthMode Effective authentication mode active for one Google service.
+	EffectiveAuthMode GoogleServiceAuthMode    `json:"effective_auth_mode"`
+	Scopes            []GoogleDirectOAuthScope `json:"scopes"`
+
+	// Service Google Workspace service identifier aligned with the TeamHub external app catalog.
+	Service GoogleDirectServiceKey `json:"service"`
+}
+
+// GoogleServiceAuthMode Effective authentication mode active for one Google service.
+type GoogleServiceAuthMode string
 
 // HerdrCoreCreateTerminalRequest defines model for HerdrCoreCreateTerminalRequest.
 type HerdrCoreCreateTerminalRequest struct {
@@ -16980,6 +17274,9 @@ type PutAgentSkillBindingJSONRequestBody = AgentSkillBindingPutRequest
 
 // UploadAgentSkillPackageMultipartRequestBody defines body for UploadAgentSkillPackage for multipart/form-data ContentType.
 type UploadAgentSkillPackageMultipartRequestBody = AgentSkillPackageUploadRequest
+
+// SaveGoogleDirectOAuthConfigJSONRequestBody defines body for SaveGoogleDirectOAuthConfig for application/json ContentType.
+type SaveGoogleDirectOAuthConfigJSONRequestBody = GoogleDirectOAuthConfigPutRequest
 
 // OpenDirectRoomJSONRequestBody defines body for OpenDirectRoom for application/json ContentType.
 type OpenDirectRoomJSONRequestBody = DirectRoomOpenRequest

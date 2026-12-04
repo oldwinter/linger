@@ -3904,6 +3904,10 @@ paths:
     parameters:
       - $ref: '#/components/parameters/TenantId'
     $ref: '../paths/teamhub-public-webhooks.yaml#/collection'
+  /v0/tenants/{tenantId}/connectors/google-direct:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    $ref: '../paths/teamhub-public-google-direct.yaml#/config'
   /v0/tenants/{tenantId}/webhooks/{hookId}:
     parameters:
       - $ref: '#/components/parameters/TenantId'

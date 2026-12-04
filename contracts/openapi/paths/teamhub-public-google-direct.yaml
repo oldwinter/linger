@@ -1,0 +1,72 @@
+config:
+  get:
+    tags: [External Sources]
+    operationId: getGoogleDirectOAuthConfig
+    summary: Read local Direct Google OAuth configuration, token health, and Composio coexistence status.
+    description: >-
+      Returns the signed-in Human's Direct Google OAuth settings for this Space,
+      whether Gmail, Google Calendar, and Google Drive are connected via Composio
+      or Direct Google OAuth, and the 4-tier guardrail invariants enforced on
+      outbound writes. Plaintext client secrets and OAuth tokens are never returned.
+    responses:
+      "200":
+        description: Redacted Direct Google OAuth configuration and coexistence status.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/google-direct.yaml#/components/schemas/GoogleDirectOAuthConfigView"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  put:
+    tags: [External Sources]
+    operationId: saveGoogleDirectOAuthConfig
+    summary: Save or update local Direct Google OAuth client credentials, scopes, and connection health.
+    description: >-
+      Stores the user's BYO Google Cloud OAuth Client ID, sealed write-only Client
+      Secret (AES-256-GCM), selected least-privilege scopes, and optional local
+      OAuth connection status. Leaving client_secret empty preserves an already
+      sealed secret. Plaintext secrets are never echoed back or logged.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/google-direct.yaml#/components/schemas/GoogleDirectOAuthConfigPutRequest"
+    responses:
+      "200":
+        description: Updated redacted Direct Google OAuth configuration.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/google-direct.yaml#/components/schemas/GoogleDirectOAuthConfigView"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  delete:
+    tags: [External Sources]
+    operationId: deleteGoogleDirectOAuthConfig
+    summary: Disconnect and remove stored Direct Google OAuth credentials for this Space.
+    description: >-
+      Deletes the signed-in account's Direct Google OAuth configuration and sealed
+      client secret without disturbing any Composio-managed connections. Idempotent
+      when no Direct Google OAuth configuration is saved.
+    responses:
+      "204":
+        description: Direct Google OAuth configuration removed.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

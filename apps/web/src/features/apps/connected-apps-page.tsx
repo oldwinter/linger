@@ -47,6 +47,10 @@ import {
 } from "./connected-apps-queries";
 import { ConnectAppStatus, useConnectAppFlow } from "./connect-app-flow";
 import { connectorMessages as m } from "./connectors.messages";
+import {
+  GoogleDirectOAuthSection,
+  matchesGoogleDirectQuery,
+} from "./google-direct-oauth-section";
 import { WebSearchSection } from "./web-search-connectors";
 
 const APP_GRID_CLASS = "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3";
@@ -154,6 +158,11 @@ export function ConnectedAppsPage() {
   const showSearch =
     searchFilter ||
     (effectiveFilter === "all" && (!hasSearch || searchBackends.length > 0));
+  const showDirectGoogle =
+    !searchFilter &&
+    !connectedOnly &&
+    (effectiveFilter === "all" || effectiveFilter === "mail-calendar") &&
+    (!hasSearch || matchesGoogleDirectQuery(normalizedQuery));
   const emptySearchTab =
     searchFilter &&
     hasSearch &&
@@ -424,6 +433,9 @@ export function ConnectedAppsPage() {
                 heading={!searchFilter}
                 list={webSearch}
               />
+            ) : null}
+            {showDirectGoogle ? (
+              <GoogleDirectOAuthSection className="mt-7" />
             ) : null}
           </>
         )}

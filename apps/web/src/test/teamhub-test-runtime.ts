@@ -1931,6 +1931,101 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     .on("GET", "/v0/external-connections", () => ({
       connections: seed.externalSources.connections,
     }))
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/connectors/google-direct",
+      ({ params }) => {
+        const activeProviders = new Set(
+          seed.externalSources.connections
+            .filter((item) => item.status === "active")
+            .map((item) => item.provider),
+        );
+        const services = (
+          ["gmail", "google_calendar", "googledrive"] as const
+        ).map((service) => {
+          const composioConnected = activeProviders.has(service);
+          return {
+            composio_connected: composioConnected,
+            direct_oauth_enabled: false,
+            effective_auth_mode: composioConnected
+              ? ("composio" as const)
+              : ("none" as const),
+            scopes: [],
+            service,
+          };
+        });
+        return {
+          auth_mode: services.some((s) => s.composio_connected)
+            ? ("composio" as const)
+            : ("direct_oauth" as const),
+          available_scopes: [
+            {
+              access: "read" as const,
+              description: "Read Gmail messages, threads, and profile metadata",
+              key: "gmail.readonly" as const,
+              service: "gmail" as const,
+              uri: "https://www.googleapis.com/auth/gmail.readonly",
+            },
+            {
+              access: "write" as const,
+              description:
+                "Create and update Gmail drafts (sending requires strict Sponsor confirmation)",
+              key: "gmail.compose" as const,
+              service: "gmail" as const,
+              uri: "https://www.googleapis.com/auth/gmail.compose",
+            },
+            {
+              access: "read" as const,
+              description: "Read Google Calendar calendars and events",
+              key: "calendar.readonly" as const,
+              service: "google_calendar" as const,
+              uri: "https://www.googleapis.com/auth/calendar.readonly",
+            },
+            {
+              access: "write" as const,
+              description:
+                "Create or modify Google Calendar events (mutations require strict Sponsor confirmation)",
+              key: "calendar.events" as const,
+              service: "google_calendar" as const,
+              uri: "https://www.googleapis.com/auth/calendar.events",
+            },
+            {
+              access: "read" as const,
+              description:
+                "Search, inspect, download, and export Google Drive files",
+              key: "drive.readonly" as const,
+              service: "googledrive" as const,
+              uri: "https://www.googleapis.com/auth/drive.readonly",
+            },
+            {
+              access: "write" as const,
+              description:
+                "Create and access app-scoped Drive files (sharing requires strict Sponsor confirmation)",
+              key: "drive.file" as const,
+              service: "googledrive" as const,
+              uri: "https://www.googleapis.com/auth/drive.file",
+            },
+          ],
+          client_secret_configured: false,
+          configured: false,
+          connected: false,
+          guardrails: {
+            always_allow_permitted: false,
+            calendar_mutation_tier: "confirm_strict" as const,
+            draft_sha256_lock_required: true,
+            drive_share_tier: "confirm_strict" as const,
+            send_email_tier: "confirm_strict" as const,
+          },
+          loopback_redirect_pattern: "http://127.0.0.1:<port>/oauth2/callback",
+          scopes: [],
+          services,
+          status: "not_configured" as const,
+          storage_available: true,
+          tenant_id: params.tenantId ?? seed.tenant.id,
+          token_healthy: false,
+        };
+      },
+    )
     .on("GET", "/v0/web-search/backends", ({ query }) =>
       query.get("include_quota") === "false"
         ? {

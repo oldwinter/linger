@@ -66,6 +66,7 @@ func defaultDeps() deps {
 			return stopUnreachableDaemon(ctx, configPath, environment)
 		},
 		waitForDaemonStop: waitUntilDaemonStops,
+		openGoogleBrowser: openBrowser(os.Stdout, runtime.GOOS, environment),
 	}
 	result.inspectDaemon = func(ctx context.Context, stateDirectory string) doctorCheck {
 		return inspectDaemonHealth(ctx, newDaemonClient(stateDirectory), commandName)

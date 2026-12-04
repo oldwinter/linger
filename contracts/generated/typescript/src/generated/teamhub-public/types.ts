@@ -3296,6 +3296,36 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/connectors/google-direct": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read local Direct Google OAuth configuration, token health, and Composio coexistence status.
+     * @description Returns the signed-in Human's Direct Google OAuth settings for this Space, whether Gmail, Google Calendar, and Google Drive are connected via Composio or Direct Google OAuth, and the 4-tier guardrail invariants enforced on outbound writes. Plaintext client secrets and OAuth tokens are never returned.
+     */
+    get: operations["getGoogleDirectOAuthConfig"];
+    /**
+     * Save or update local Direct Google OAuth client credentials, scopes, and connection health.
+     * @description Stores the user's BYO Google Cloud OAuth Client ID, sealed write-only Client Secret (AES-256-GCM), selected least-privilege scopes, and optional local OAuth connection status. Leaving client_secret empty preserves an already sealed secret. Plaintext secrets are never echoed back or logged.
+     */
+    put: operations["saveGoogleDirectOAuthConfig"];
+    post?: never;
+    /**
+     * Disconnect and remove stored Direct Google OAuth credentials for this Space.
+     * @description Deletes the signed-in account's Direct Google OAuth configuration and sealed client secret without disturbing any Composio-managed connections. Idempotent when no Direct Google OAuth configuration is saved.
+     */
+    delete: operations["deleteGoogleDirectOAuthConfig"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/webhooks/{hookId}": {
     parameters: {
       query?: never;
@@ -11622,6 +11652,101 @@ export interface components {
       /** @description Plaintext signing secret returned once on creation or rotation. */
       secret: string;
     };
+    /**
+     * @description Connector authentication mode distinguishing local BYO Google Cloud OAuth from Composio-managed accounts.
+     * @enum {string}
+     */
+    GoogleAuthMode: "direct_oauth" | "composio";
+    /**
+     * @description Lifecycle and token health status for Direct Google OAuth mode.
+     * @enum {string}
+     */
+    GoogleDirectOAuthConnectionStatus:
+      | "not_configured"
+      | "configured"
+      | "connected"
+      | "expired"
+      | "error";
+    /**
+     * @description Minimal least-privilege Google OAuth scope key selectable by the user.
+     * @enum {string}
+     */
+    GoogleDirectOAuthScope:
+      | "gmail.readonly"
+      | "gmail.compose"
+      | "calendar.readonly"
+      | "calendar.events"
+      | "drive.readonly"
+      | "drive.file";
+    /**
+     * @description Google Workspace service identifier aligned with the TeamHub external app catalog.
+     * @enum {string}
+     */
+    GoogleDirectServiceKey: "gmail" | "google_calendar" | "googledrive";
+    /** @enum {string} */
+    GoogleDirectScopeAccess: "read" | "write";
+    GoogleDirectScopeDescriptor: {
+      key: components["schemas"]["GoogleDirectOAuthScope"];
+      /** Format: uri */
+      uri: string;
+      service: components["schemas"]["GoogleDirectServiceKey"];
+      access: components["schemas"]["GoogleDirectScopeAccess"];
+      description: string;
+    };
+    /**
+     * @description Effective authentication mode active for one Google service.
+     * @enum {string}
+     */
+    GoogleServiceAuthMode: "direct_oauth" | "composio" | "none";
+    GoogleDirectServiceStatus: {
+      service: components["schemas"]["GoogleDirectServiceKey"];
+      composio_connected: boolean;
+      direct_oauth_enabled: boolean;
+      effective_auth_mode: components["schemas"]["GoogleServiceAuthMode"];
+      scopes: components["schemas"]["GoogleDirectOAuthScope"][];
+    };
+    GoogleDirectGuardrailSummary: {
+      /** @enum {string} */
+      send_email_tier: "confirm_strict";
+      /** @enum {string} */
+      calendar_mutation_tier: "confirm_strict";
+      /** @enum {string} */
+      drive_share_tier: "confirm_strict";
+      draft_sha256_lock_required: boolean;
+      always_allow_permitted: boolean;
+    };
+    /** @description Redacted status and configuration view for local Direct Google OAuth mode. Client secrets and OAuth tokens are never returned. */
+    GoogleDirectOAuthConfigView: {
+      tenant_id: components["schemas"]["Id"];
+      auth_mode: components["schemas"]["GoogleAuthMode"];
+      configured: boolean;
+      connected: boolean;
+      status: components["schemas"]["GoogleDirectOAuthConnectionStatus"];
+      client_id?: string;
+      client_secret_configured: boolean;
+      scopes: components["schemas"]["GoogleDirectOAuthScope"][];
+      available_scopes: components["schemas"]["GoogleDirectScopeDescriptor"][];
+      account_email?: string;
+      token_expires_at?: components["schemas"]["Timestamp"];
+      token_healthy: boolean;
+      last_error?: string;
+      storage_available: boolean;
+      loopback_redirect_pattern: string;
+      services: components["schemas"]["GoogleDirectServiceStatus"][];
+      guardrails: components["schemas"]["GoogleDirectGuardrailSummary"];
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    GoogleDirectOAuthConfigPutRequest: {
+      auth_mode?: components["schemas"]["GoogleAuthMode"];
+      client_id: string;
+      /** @description Write-only Google Cloud OAuth client secret sealed at rest. Omit or leave empty to preserve an existing secret. */
+      client_secret?: string;
+      scopes: components["schemas"]["GoogleDirectOAuthScope"][];
+      status?: components["schemas"]["GoogleDirectOAuthConnectionStatus"];
+      account_email?: string;
+      token_expires_at?: components["schemas"]["Timestamp"];
+      last_error?: string;
+    };
     WebhookUpdateRequest: {
       name?: string;
       target_room_id?: string | null;
@@ -19458,6 +19583,85 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getGoogleDirectOAuthConfig: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Redacted Direct Google OAuth configuration and coexistence status. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["GoogleDirectOAuthConfigView"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  saveGoogleDirectOAuthConfig: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["GoogleDirectOAuthConfigPutRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated redacted Direct Google OAuth configuration. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["GoogleDirectOAuthConfigView"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteGoogleDirectOAuthConfig: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Direct Google OAuth configuration removed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
     };
   };
   getTenantWebhook: {
