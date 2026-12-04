@@ -25,9 +25,9 @@ type humanItemCommand struct {
 
 // lockDeliveryScope takes the Work Item's Rooms and then its bound Documents,
 // before any Account lock: Rooms -> Documents -> delivery Accounts.
-func lockDeliveryScope(ctx context.Context, tx pgx.Tx, queries *store.Queries, item store.WorkItem) error {
-	if err := queries.LockWorkItemDeliveryRooms(ctx, store.LockWorkItemDeliveryRoomsParams{
-		TenantID: item.TenantID, WorkItemID: item.ID,
+func lockDeliveryScope(ctx context.Context, tx pgx.Tx, queries *store.Queries, item store.WorkItem, extraRoomIDs ...string) error {
+	if err := queries.LockWorkItemDeliveryRoomsWithDirect(ctx, store.LockWorkItemDeliveryRoomsWithDirectParams{
+		TenantID: item.TenantID, ExtraRoomIds: nonNilStrings(extraRoomIDs), WorkItemID: item.ID,
 	}); err != nil {
 		return err
 	}

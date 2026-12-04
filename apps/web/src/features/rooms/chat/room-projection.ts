@@ -3,6 +3,7 @@ import { meetingsQueryKey } from "@/features/memory/memory-queries";
 import { refreshQueriesInBackground } from "@/features/teamhub/background-query-refresh";
 import { captureQuickNotesQueryKey } from "./message-meeting-notes";
 import { roomBackgroundTasksQueryKey } from "./use-room-background-tasks";
+import { roomWorkItemsQueryKey } from "./use-room-work-items";
 import type {
   InfiniteData,
   QueryClient,
@@ -297,7 +298,8 @@ async function projectEvent(
     case "message.hidden":
       return;
     case "work_item.changed":
-      // A Task this Room's Meta delegated just started or changed.
+      // A Task this Room's Meta delegated, or a specialist-assigned Work Item
+      // surfaced in this Direct Room, just started or changed.
       await Promise.all([
         refreshActiveQuery(
           queryClient,
@@ -306,6 +308,10 @@ async function projectEvent(
         refreshActiveQuery(
           queryClient,
           roomBackgroundTasksQueryKey(tenantId, roomId),
+        ),
+        refreshActiveQuery(
+          queryClient,
+          roomWorkItemsQueryKey(tenantId, roomId),
         ),
       ]);
       return;

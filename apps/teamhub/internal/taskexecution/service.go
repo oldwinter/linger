@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -401,30 +402,109 @@ func appendExecutionEvent(
 	workItemVersion, executionRevision int64,
 	status string,
 ) error {
-	if roomID == "" || actorID == "" {
+	return appendExecutionEventsForRooms(
+		ctx, queries, tenantID, []string{roomID}, taskID, actorID,
+		workItemVersion, executionRevision, status, false,
+	)
+}
+
+func appendExecutionEventsForRooms(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID string,
+	primaryRoomIDs []string,
+	taskID, actorID string,
+	workItemVersion, executionRevision int64,
+	status string,
+	includeAssigneeDirectRooms bool,
+) error {
+	if actorID == "" {
 		return ErrInvalid
 	}
-	// Tenant fanout follows this Room event. Prelock its full Account set
-	// before the narrower Room delivery can acquire sequence locks.
+	primarySeen := make(map[string]struct{}, len(primaryRoomIDs))
+	primary := make([]string, 0, len(primaryRoomIDs))
+	for _, roomID := range primaryRoomIDs {
+		if roomID == "" {
+			continue
+		}
+		if _, exists := primarySeen[roomID]; exists {
+			continue
+		}
+		primarySeen[roomID] = struct{}{}
+		primary = append(primary, roomID)
+	}
+	if len(primary) == 0 {
+		return ErrInvalid
+	}
+
+	var extraDirectRooms []string
+	if includeAssigneeDirectRooms {
+		directRooms, err := queries.ListWorkItemAssigneeDirectRooms(ctx, store.ListWorkItemAssigneeDirectRoomsParams{
+			WorkItemID: taskID, TenantID: tenantID,
+		})
+		if err != nil {
+			return err
+		}
+		for _, directRoomID := range directRooms {
+			if directRoomID == "" {
+				continue
+			}
+			if _, exists := primarySeen[directRoomID]; exists {
+				continue
+			}
+			primarySeen[directRoomID] = struct{}{}
+			extraDirectRooms = append(extraDirectRooms, directRoomID)
+		}
+	}
+
+	allRoomIDs := make([]string, 0, len(primary)+len(extraDirectRooms))
+	allRoomIDs = append(allRoomIDs, primary...)
+	allRoomIDs = append(allRoomIDs, extraDirectRooms...)
+	slices.Sort(allRoomIDs)
+
+	// Tenant fanout follows these Room events. Prelock the full Room set in
+	// canonical ID order before any Room sequence lock is acquired.
 	if err := queries.LockTenantDeliveryAccountsForRooms(ctx, store.LockTenantDeliveryAccountsForRoomsParams{
-		TenantID: tenantID, RoomIds: []string{roomID},
+		TenantID: tenantID, RoomIds: allRoomIDs,
 	}); err != nil {
 		return err
 	}
-	roomSeq, err := roomevent.Append(ctx, queries, roomevent.Input{
-		TenantID: tenantID, RoomID: roomID, EventType: "work_item.changed",
-		ActorID: actorID, ResourceID: taskID,
-		Payload: map[string]any{
-			"kind": "work_item.changed", "work_item_id": taskID, "version": workItemVersion,
-			"task_execution_revision": executionRevision, "task_execution_status": status,
-		},
-	})
-	if err != nil {
-		return err
+	payload := map[string]any{
+		"kind": "work_item.changed", "work_item_id": taskID, "version": workItemVersion,
+		"task_execution_revision": executionRevision, "task_execution_status": status,
 	}
-	return roomattention.AppendForTenantHumans(ctx, queries, roomattention.RoomSummaryUpdate{
-		TenantID: tenantID, RoomID: roomID, RoomSeq: roomSeq, Reason: "work_item.changed",
-	})
+	for _, roomID := range primary {
+		roomSeq, err := roomevent.Append(ctx, queries, roomevent.Input{
+			TenantID: tenantID, RoomID: roomID, EventType: "work_item.changed",
+			ActorID: actorID, ResourceID: taskID, Payload: payload,
+		})
+		if err != nil {
+			return err
+		}
+		if err := roomattention.AppendForTenantHumans(ctx, queries, roomattention.RoomSummaryUpdate{
+			TenantID: tenantID, RoomID: roomID, RoomSeq: roomSeq, Reason: "work_item.changed",
+		}); err != nil {
+			return err
+		}
+	}
+	for _, directRoomID := range extraDirectRooms {
+		roomSeq, err := roomevent.Append(ctx, queries, roomevent.Input{
+			TenantID: tenantID, RoomID: directRoomID, EventType: "work_item.changed",
+			ActorID: actorID, ResourceID: taskID, Payload: payload,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := roomattention.AppendForTenantHumans(ctx, queries, roomattention.RoomSummaryUpdate{
+			TenantID: tenantID, RoomID: directRoomID, RoomSeq: roomSeq, Reason: "work_item.changed",
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func canonicalObject(raw json.RawMessage) ([]byte, error) {

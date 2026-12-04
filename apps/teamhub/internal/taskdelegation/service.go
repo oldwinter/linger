@@ -210,6 +210,27 @@ func StartForAgentInTx(
 	if err := queries.AcquireAdvisoryTransactionLock(ctx, "task-delegation|"+assigneeActorID); err != nil {
 		return "", err
 	}
+	// When delegating to another Agent whose Sponsor Direct Room already exists,
+	// prelock both Rooms in canonical ID order before LockActiveRoomForMutation
+	// so the post-create work_item.changed event on the Direct Room cannot deadlock.
+	if assigneeActorID != authorization.AgentActorID && authorization.SponsorActorID != "" {
+		directRoomID, directErr := queries.GetCurrentDirectRoom(ctx, store.GetCurrentDirectRoomParams{
+			TenantID:     authorization.TenantID,
+			HumanActorID: authorization.SponsorActorID,
+			AgentActorID: assigneeActorID,
+		})
+		if directErr != nil && !errors.Is(directErr, pgx.ErrNoRows) {
+			return "", directErr
+		}
+		if directErr == nil && directRoomID != "" && directRoomID != authorization.RoomID {
+			if err := queries.LockTenantDeliveryRooms(ctx, store.LockTenantDeliveryRoomsParams{
+				TenantID: authorization.TenantID,
+				RoomIds:  []string{authorization.RoomID, directRoomID},
+			}); err != nil {
+				return "", err
+			}
+		}
+	}
 	if _, err := queries.LockActiveRoomForMutation(ctx, authorization.RoomID); errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrForbidden
 	} else if err != nil {

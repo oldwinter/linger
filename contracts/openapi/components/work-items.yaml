@@ -203,11 +203,19 @@ components:
             $ref: "#/components/schemas/WorkItemAccessGrant"
         origin_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        origin_room_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Display name of the Origin Room when visible to the caller in the same Tenant.
         origin_message_id:
           $ref: "./common.yaml#/components/schemas/Id"
           description: Present only with origin_room_id and bound to that Room.
         work_room_id:
           $ref: "./common.yaml#/components/schemas/Id"
+        assigned_externally:
+          type: boolean
+          description: True when this Work Item originated in a different Room and was surfaced via Direct Room specialist assignment.
         task_execution:
           $ref: "#/components/schemas/WorkItemTaskExecutionSummary"
           description: Current PostgreSQL-authoritative execution projection for a Task.

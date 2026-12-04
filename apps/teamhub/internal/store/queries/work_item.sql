@@ -313,3 +313,192 @@ SELECT activity.work_item_id, activity.details, activity.occurred_at,
                                       activity.details->>'rule_id', activity.details->>'strength') AS revoked
 FROM work_item_activities activity
 WHERE activity.kind = 'mandate_recorded' AND activity.work_item_id = ANY(sqlc.arg(work_item_ids)::text[]);
+
+-- name: GetOwnedActiveAgentForRoomWorkItems :one
+SELECT agent.id
+FROM agent_registrations registration
+JOIN actors agent
+  ON agent.id = registration.actor_id
+ AND agent.tenant_id = registration.tenant_id
+WHERE registration.tenant_id = sqlc.arg(tenant_id)::text
+  AND registration.actor_id = sqlc.arg(agent_actor_id)::text
+  AND registration.status = 'active'
+  AND registration.created_by_actor_id = sqlc.arg(human_actor_id)::text
+  AND agent.kind = 'agent';
+
+-- name: ListWorkItemsForRoom :many
+SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
+       wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
+       wi.archived_at, wi.created_at, wi.updated_at,
+       wi.task_source_key, wi.task_execution_generation, wi.task_execution_status,
+       wi.task_execution_revision, wi.task_execution_reason_code, wi.task_desired_control,
+       wi.task_control_revision, wi.task_control_settled_revision, wi.task_control_outcome,
+       wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id,
+       wi.task_control_requested_at, wi.task_control_payload,
+       wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
+       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links
+FROM work_items wi
+WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+  AND (sqlc.arg(include_archived)::boolean OR wi.archived_at IS NULL)
+  AND EXISTS (
+      SELECT 1 FROM actors caller
+      WHERE caller.tenant_id = wi.tenant_id
+        AND caller.account_id = sqlc.arg(account_id)::text
+        AND caller.kind = 'human'
+        AND (
+            EXISTS (
+                SELECT 1 FROM work_item_room_links link
+                WHERE link.work_item_id = wi.id
+                  AND link.tenant_id = wi.tenant_id
+                  AND link.link_type IN ('origin', 'work')
+                  AND link.room_id = sqlc.arg(room_id)::text
+            )
+            OR (
+                sqlc.arg(peer_actor_id)::text <> ''
+                AND EXISTS (
+                    SELECT 1 FROM work_item_assignments assignment
+                    JOIN actors peer
+                      ON peer.id = assignment.actor_id
+                     AND peer.tenant_id = wi.tenant_id
+                     AND peer.kind = 'agent'
+                    JOIN agent_registrations registration
+                      ON registration.actor_id = assignment.actor_id
+                     AND registration.tenant_id = wi.tenant_id
+                     AND registration.status = 'active'
+                     AND registration.created_by_actor_id = caller.id
+                    WHERE assignment.work_item_id = wi.id
+                      AND assignment.tenant_id = wi.tenant_id
+                      AND assignment.actor_id = sqlc.arg(peer_actor_id)::text
+                )
+            )
+        )
+  )
+  AND (
+      NOT sqlc.arg(has_cursor)::boolean
+      OR (
+          CASE
+              WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+              WHEN wi.state IN ('in_progress', 'waiting') THEN 1
+              WHEN wi.state = 'open' THEN 2
+              ELSE 3
+          END > sqlc.arg(cursor_rank)::int
+          OR (
+              CASE
+                  WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                  WHEN wi.state IN ('in_progress', 'waiting') THEN 1
+                  WHEN wi.state = 'open' THEN 2
+                  ELSE 3
+              END = sqlc.arg(cursor_rank)::int
+              AND (wi.updated_at, wi.id) < (sqlc.arg(cursor_updated_at)::timestamptz, sqlc.arg(cursor_id)::text)
+          )
+      )
+  )
+ORDER BY
+  CASE
+      WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+      WHEN wi.state IN ('in_progress', 'waiting') THEN 1
+      WHEN wi.state = 'open' THEN 2
+      ELSE 3
+  END ASC,
+  wi.updated_at DESC,
+  wi.id DESC
+LIMIT sqlc.arg(page_limit)::int;
+
+-- name: ListVisibleRoomDisplayNamesForHuman :many
+SELECT r.id,
+       CASE
+           WHEN r.direct_agent_actor_id IS NOT NULL THEN COALESCE(NULLIF(BTRIM(peer.display_name), ''), NULLIF(BTRIM(r.name), ''), '')
+           ELSE COALESCE(NULLIF(BTRIM(r.name), ''), NULLIF(BTRIM(access_room.name), ''), '')
+       END::text AS display_name
+FROM rooms r
+JOIN actors caller
+  ON caller.tenant_id = r.tenant_id
+ AND caller.account_id = sqlc.arg(account_id)::text
+ AND caller.kind = 'human'
+JOIN rooms access_room
+  ON access_room.id = COALESCE(r.parent_room_id, r.id)
+ AND access_room.deleted_at IS NULL
+JOIN room_members membership
+  ON membership.room_id = access_room.id
+ AND membership.actor_id = caller.id
+LEFT JOIN actors peer
+  ON peer.id = r.direct_agent_actor_id
+ AND peer.tenant_id = r.tenant_id
+WHERE r.tenant_id = sqlc.arg(tenant_id)::text
+  AND r.deleted_at IS NULL
+  AND r.id = ANY(sqlc.arg(room_ids)::text[]);
+
+-- name: ListWorkItemAssigneeDirectRooms :many
+SELECT DISTINCT direct.id
+FROM work_item_assignments assignment
+JOIN agent_registrations registration
+  ON registration.actor_id = assignment.actor_id
+ AND registration.tenant_id = assignment.tenant_id
+ AND registration.status = 'active'
+JOIN rooms direct
+  ON direct.tenant_id = assignment.tenant_id
+ AND direct.direct_agent_actor_id = assignment.actor_id
+ AND direct.direct_human_actor_id = registration.created_by_actor_id
+ AND direct.deletion_started_at IS NULL
+ AND direct.deleted_at IS NULL
+JOIN active_room_members member
+  ON member.room_id = direct.id
+ AND member.tenant_id = direct.tenant_id
+ AND member.actor_id = direct.direct_agent_actor_id
+WHERE assignment.work_item_id = sqlc.arg(work_item_id)::text
+  AND assignment.tenant_id = sqlc.arg(tenant_id)::text
+ORDER BY direct.id;
+
+-- name: GetAgentSponsorDirectRoom :one
+SELECT direct.id
+FROM agent_registrations registration
+JOIN rooms direct
+  ON direct.tenant_id = registration.tenant_id
+ AND direct.direct_agent_actor_id = registration.actor_id
+ AND direct.direct_human_actor_id = registration.created_by_actor_id
+ AND direct.deletion_started_at IS NULL
+ AND direct.deleted_at IS NULL
+JOIN active_room_members member
+  ON member.room_id = direct.id
+ AND member.tenant_id = direct.tenant_id
+ AND member.actor_id = direct.direct_agent_actor_id
+WHERE registration.tenant_id = sqlc.arg(tenant_id)::text
+  AND registration.actor_id = sqlc.arg(agent_actor_id)::text
+  AND registration.status = 'active';
+
+-- name: LockWorkItemDeliveryRoomsWithDirect :exec
+SELECT id FROM rooms
+WHERE tenant_id = sqlc.arg(tenant_id)::text AND (
+  id = sqlc.arg(origin_room_id)::text
+  OR id = ANY(sqlc.arg(extra_room_ids)::text[])
+  OR id IN (
+    SELECT room_id FROM message_cards
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND work_item_id = sqlc.arg(work_item_id)::text
+    UNION
+    SELECT room_id FROM work_item_room_links
+    WHERE tenant_id = sqlc.arg(tenant_id)::text
+      AND work_item_id = sqlc.arg(work_item_id)::text
+    UNION
+    SELECT direct.id
+    FROM work_item_assignments assignment
+    JOIN agent_registrations registration
+      ON registration.actor_id = assignment.actor_id
+     AND registration.tenant_id = assignment.tenant_id
+     AND registration.status = 'active'
+    JOIN rooms direct
+      ON direct.tenant_id = assignment.tenant_id
+     AND direct.direct_agent_actor_id = assignment.actor_id
+     AND direct.direct_human_actor_id = registration.created_by_actor_id
+     AND direct.deletion_started_at IS NULL
+     AND direct.deleted_at IS NULL
+    JOIN active_room_members member
+      ON member.room_id = direct.id
+     AND member.tenant_id = direct.tenant_id
+     AND member.actor_id = direct.direct_agent_actor_id
+    WHERE assignment.work_item_id = sqlc.arg(work_item_id)::text
+      AND assignment.tenant_id = sqlc.arg(tenant_id)::text
+  )
+)
+ORDER BY id FOR NO KEY UPDATE;

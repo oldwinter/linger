@@ -78,7 +78,7 @@ async function setup(
 }
 
 describe("Agent Info", () => {
-  it("shows Details, Routines, Look Around, Connectors, and Memory tabs", async () => {
+  it("shows Details, Tasks, Routines, Look Around, Connectors, and Memory tabs", async () => {
     await setup();
     expect(await screen.findByRole("tab", { name: "Details" })).toBeVisible();
     const tabs = within(
@@ -86,6 +86,7 @@ describe("Agent Info", () => {
     );
     expect(tabs.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "Details",
+      "Tasks",
       "Routines",
       "Look Around",
       "Connectors",
@@ -97,6 +98,18 @@ describe("Agent Info", () => {
       expect(tab).not.toHaveClass("truncate", "w-[92px]");
     }
     expect(tabs.getAllByRole("tab")[0]).not.toHaveClass("flex-1");
+  });
+
+  it("explains assigned tasks need an open Room when opened outside a Room", async () => {
+    await setup();
+    fireEvent.click(await screen.findByRole("tab", { name: "Tasks" }));
+    expect(
+      await screen.findByText(
+        "Open this Agent from a Room to view its assigned tasks.",
+        undefined,
+        { timeout: 10_000 },
+      ),
+    ).toBeVisible();
   });
 
   it("opens the Look Around tab with read-only sweep settings and Suggestions Queue", async () => {

@@ -16269,8 +16269,11 @@ type WebhookWhereRule struct {
 // WorkItem defines model for WorkItem.
 type WorkItem struct {
 	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
-	ArchivedAt *Timestamp           `json:"archived_at,omitempty"`
-	Assignees  []WorkItemAssignment `json:"assignees"`
+	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
+
+	// AssignedExternally True when this Work Item originated in a different Room and was surfaced via Direct Room specialist assignment.
+	AssignedExternally *bool                `json:"assigned_externally,omitempty"`
+	Assignees          []WorkItemAssignment `json:"assignees"`
 
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt            Timestamp             `json:"created_at"`
@@ -16295,7 +16298,10 @@ type WorkItem struct {
 	OriginMessageId *Id `json:"origin_message_id,omitempty"`
 
 	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
-	OriginRoomId     *Id                 `json:"origin_room_id,omitempty"`
+	OriginRoomId *Id `json:"origin_room_id,omitempty"`
+
+	// OriginRoomName Display name of the Origin Room when visible to the caller in the same Tenant.
+	OriginRoomName   *string             `json:"origin_room_name,omitempty"`
 	Priority         WorkItemPriority    `json:"priority"`
 	ReferencedActors []ActorRef          `json:"referenced_actors"`
 	Resolution       *WorkItemResolution `json:"resolution,omitempty"`
@@ -17018,6 +17024,16 @@ type ListRoomRuntimePresentationRunsParams struct {
 
 	// MessageId Loaded Room Message IDs that bound finished Run recovery.
 	MessageId *[]Id `form:"message_id,omitempty" json:"message_id,omitempty"`
+}
+
+// ListRoomWorkItemsParams defines parameters for ListRoomWorkItems.
+type ListRoomWorkItemsParams struct {
+	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
+	Limit  *Limit  `form:"limit,omitempty" json:"limit,omitempty"`
+
+	// IncludeAssigned When true (the default for Direct Rooms), include visible Work Items assigned to the Direct Room's Sponsor-owned specialist Agent across other Rooms in the same Tenant.
+	IncludeAssigned *bool `form:"include_assigned,omitempty" json:"include_assigned,omitempty"`
+	Archived        *bool `form:"archived,omitempty" json:"archived,omitempty"`
 }
 
 // DeleteRoutineParams defines parameters for DeleteRoutine.

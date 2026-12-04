@@ -2056,6 +2056,46 @@ paths:
     $ref: '../paths/room-run-control.yaml#/backgroundTasks'
   /v0/rooms/{roomId}/background-tasks/{taskId}/cancel:
     $ref: '../paths/room-run-control.yaml#/cancelBackgroundTask'
+  /v0/rooms/{roomId}/work-items:
+    parameters:
+      - $ref: '#/components/parameters/RoomId'
+    get:
+      tags: [Work Items]
+      operationId: listRoomWorkItems
+      summary: List Work Items linked to a Room or assigned to a Direct Room's specialist Agent.
+      description: >-
+        Returns Work Items linked to this Room as their origin or work Room, ordered with active
+        executions and in-progress or waiting items first, then by descending update time. For a
+        Direct Room with an active Sponsor-owned Agent, also includes visible Work Items assigned
+        to that specialist Agent across other Rooms in the same Tenant unless include_assigned=false.
+      parameters:
+        - $ref: '../components/common.yaml#/components/parameters/Cursor'
+        - $ref: '../components/common.yaml#/components/parameters/Limit'
+        - name: include_assigned
+          in: query
+          description: >-
+            When true (the default for Direct Rooms), include visible Work Items assigned to the
+            Direct Room's Sponsor-owned specialist Agent across other Rooms in the same Tenant.
+          schema:
+            type: boolean
+        - name: archived
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Page of Room and specialist-assigned Work Items.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/work-items.yaml#/components/schemas/WorkItemPage'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
   /v0/rooms/{roomId}/runs/{runId}/cancel:
     $ref: '../paths/room-run-control.yaml#/cancelRun'
   /v0/rooms/{roomId}/runs/{runId}/redeliver-unconfirmed-inputs:

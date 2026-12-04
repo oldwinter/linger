@@ -78,8 +78,10 @@ type Item struct {
 	Assignees            []Assignment          `json:"assignees"`
 	ExplicitAccessGrants []AccessGrant         `json:"explicit_access_grants"`
 	OriginRoomID         *string               `json:"origin_room_id,omitempty"`
+	OriginRoomName       *string               `json:"origin_room_name,omitempty"`
 	OriginMessageID      *string               `json:"origin_message_id,omitempty"`
 	WorkRoomID           *string               `json:"work_room_id,omitempty"`
+	AssignedExternally   *bool                 `json:"assigned_externally,omitempty"`
 	TaskExecution        *TaskExecutionSummary `json:"task_execution,omitempty"`
 	// Mandate is set when Another Me created the Work Item under one of its
 	// Human's rules.
@@ -112,6 +114,15 @@ type ListFilter struct {
 	AssigneeActorID string
 	OriginRoomID    string
 	WorkRoomID      string
+	IncludeArchived bool
+}
+
+// RoomListFilter configures Room-scoped Work Item queries, including optional
+// Direct Room aggregation of active and recent items assigned to the peer Agent.
+type RoomListFilter struct {
+	Cursor          string
+	Limit           int32
+	IncludeAssigned *bool
 	IncludeArchived bool
 }
 

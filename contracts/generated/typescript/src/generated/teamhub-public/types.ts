@@ -1500,6 +1500,28 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/work-items": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * List Work Items linked to a Room or assigned to a Direct Room's specialist Agent.
+     * @description Returns Work Items linked to this Room as their origin or work Room, ordered with active executions and in-progress or waiting items first, then by descending update time. For a Direct Room with an active Sponsor-owned Agent, also includes visible Work Items assigned to that specialist Agent across other Rooms in the same Tenant unless include_assigned=false.
+     */
+    get: operations["listRoomWorkItems"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/runs/{runId}/cancel": {
     parameters: {
       query?: never;
@@ -9778,9 +9800,13 @@ export interface components {
       assignees: components["schemas"]["WorkItemAssignment"][];
       explicit_access_grants: components["schemas"]["WorkItemAccessGrant"][];
       origin_room_id?: components["schemas"]["Id"];
+      /** @description Display name of the Origin Room when visible to the caller in the same Tenant. */
+      origin_room_name?: string;
       /** @description Present only with origin_room_id and bound to that Room. */
       origin_message_id?: components["schemas"]["Id"];
       work_room_id?: components["schemas"]["Id"];
+      /** @description True when this Work Item originated in a different Room and was surfaced via Direct Room specialist assignment. */
+      assigned_externally?: boolean;
       /** @description Current PostgreSQL-authoritative execution projection for a Task. */
       task_execution?: components["schemas"]["WorkItemTaskExecutionSummary"];
       /** @description Set when Another Me created the Work Item under one of its Human's rules. */
@@ -9873,6 +9899,10 @@ export interface components {
        * @enum {string}
        */
       status: "canceled" | "not_running";
+    };
+    WorkItemPage: {
+      items: components["schemas"]["WorkItem"][];
+      page: components["schemas"]["PageMeta"];
     };
     RoomRunCancelRequest: {
       request_id: components["schemas"]["IdempotencyKey"];
@@ -11338,10 +11368,6 @@ export interface components {
     };
     SkillManifestPage: {
       items: components["schemas"]["SkillManifest"][];
-      page: components["schemas"]["PageMeta"];
-    };
-    WorkItemPage: {
-      items: components["schemas"]["WorkItem"][];
       page: components["schemas"]["PageMeta"];
     };
     WorkItemCreateRequest: {
@@ -16930,6 +16956,37 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  listRoomWorkItems: {
+    parameters: {
+      query?: {
+        cursor?: components["parameters"]["Cursor"];
+        limit?: components["parameters"]["Limit"];
+        /** @description When true (the default for Direct Rooms), include visible Work Items assigned to the Direct Room's Sponsor-owned specialist Agent across other Rooms in the same Tenant. */
+        include_assigned?: boolean;
+        archived?: boolean;
+      };
+      header?: never;
+      path: {
+        roomId: components["parameters"]["RoomId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Page of Room and specialist-assigned Work Items. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WorkItemPage"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   cancelRoomRun: {

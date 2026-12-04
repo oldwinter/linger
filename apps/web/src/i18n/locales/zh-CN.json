@@ -450,6 +450,7 @@
     "tabLookAround": "主动巡检",
     "tabMemory": "记忆",
     "tabRoutines": "Routine",
+    "tabTasks": "任务",
     "tasksInProgress": {
       "other": "{count} 个任务进行中"
     },
@@ -2407,6 +2408,37 @@
     "thinkingEffort": "思考强度",
     "title": "新建本地 Agent",
     "useThisComputer": "使用这台电脑"
+  },
+  "directRoomWorkItems": {
+    "activeTasksCount": {
+      "other": "{count} 个后台任务进行中"
+    },
+    "activeTasksRegion": "进行中的后台任务",
+    "collapseTasks": "收起",
+    "emptyActiveHeading": "{name} 正在处理后台任务",
+    "emptyRecentHeading": "{name} 的近期后台任务",
+    "emptySubheading": "随时可以在这里发消息，或点击下方任务查看实时进展。",
+    "externalAssignment": "来自其他 Room 委派",
+    "externalBadge": "跨 Room 委派",
+    "fromRoom": "来自 {room}",
+    "inspectTask": "查看任务 {title}",
+    "panelEmpty": "当前没有分配给此 Agent 的进行中或近期任务。",
+    "panelLoadFailed": "暂时无法加载任务列表。",
+    "panelNeedsRoom": "请从 Room 打开此 Agent 以查看分配的任务。",
+    "panelTitle": "分配的任务",
+    "sectionActive": "进行中的任务",
+    "sectionOther": "其他任务",
+    "sectionRecent": "近期已完成",
+    "showAllTasks": "展开全部（{count}）",
+    "statusCanceled": "已取消",
+    "statusCompleted": "已完成",
+    "statusFailed": "失败",
+    "statusInProgress": "进行中",
+    "statusOpen": "待处理",
+    "statusRunning": "运行中",
+    "statusWaiting": "等待中",
+    "statusWaitingApproval": "等待批准",
+    "updatedAgo": "更新于 {time}"
   },
   "documentComments": {
     "actionFailed": "评论操作失败",
