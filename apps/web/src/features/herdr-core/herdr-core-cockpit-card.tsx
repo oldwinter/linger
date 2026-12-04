@@ -20,6 +20,7 @@ import {
   createHerdrCoreClient,
   getDesktopHerdrCoreApi,
   HerdrCoreApiError,
+  isHerdrCoreNotInstalledError,
   type HerdrCoreClient,
 } from "./api";
 import { herdrCoreMessages as m } from "./herdr-core.messages";
@@ -206,6 +207,12 @@ export function HerdrCoreCockpitCard({
     !isAvailable &&
     !isChecking &&
     (!computerOnline || statusError?.kind === "offline");
+  const isNotInstalled =
+    !isAvailable &&
+    !isChecking &&
+    !isOffline &&
+    (isHerdrCoreNotInstalledError(statusError) ||
+      (isDesktopLocalComputer && directBridge?.detection.installed === false));
   const coreIdentity =
     resolvedStatus && isAvailable ? formatCoreIdentity(resolvedStatus) : null;
 
@@ -218,7 +225,9 @@ export function HerdrCoreCockpitCard({
       ? t(m.cockpitChecking)
       : isOffline
         ? t(m.cockpitOffline)
-        : t(m.cockpitUnavailable);
+        : isNotInstalled
+          ? t(m.cockpitNotInstalled)
+          : t(m.cockpitUnavailable);
 
   function copyStartCommand() {
     startCmdCopy.copy(START_COMMAND);
@@ -315,9 +324,13 @@ export function HerdrCoreCockpitCard({
           data-testid="herdr-core-degraded-note"
         >
           <span>
-            {isOffline ? t(m.cockpitOfflineHint) : t(m.cockpitUnavailableHint)}
+            {isOffline
+              ? t(m.cockpitOfflineHint)
+              : isNotInstalled
+                ? directBridge?.detection.installHint || t(m.notInstalledBody)
+                : t(m.cockpitUnavailableHint)}
           </span>
-          {!isOffline ? (
+          {!isOffline && !isNotInstalled ? (
             <div className="flex items-center gap-1.5">
               <code className="rounded bg-card px-2 py-0.5 font-mono text-[11px] text-foreground shadow-outline">
                 {START_COMMAND}

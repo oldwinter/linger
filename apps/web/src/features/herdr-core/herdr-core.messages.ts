@@ -10,6 +10,10 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   noComputersTitle: "No Local Computer connected",
   noComputersBody:
     "Connect a Local Computer first to inspect or launch herdr-core terminals.",
+  notInstalledTitle: "herdr-core is not installed on this Computer",
+  notInstalledBody:
+    "Install herdr-core (hc) on this Computer, then refresh to view and control live terminals.",
+  checkAgain: "Check again",
   unavailableTitle: "herdr-core is not running",
   unavailableBody:
     "Start herdr-core on this computer to view and control live terminals.",
@@ -172,6 +176,7 @@ export const herdrCoreMessages = defineMessages("herdrCore", {
   cockpitOffline: "herdr-core offline",
   cockpitOfflineHint:
     "Reconnect this Computer to monitor live herdr-core terminals.",
+  cockpitNotInstalled: "herdr-core not installed",
   cockpitUnavailable: "herdr-core unavailable",
   cockpitUnavailableHint:
     "Install or start herdr-core on this Computer to monitor live terminals here.",
