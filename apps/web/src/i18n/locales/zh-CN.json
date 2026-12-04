@@ -3096,6 +3096,7 @@
     "scopesSelectedCount": {
       "other": "已选 {count} 项权限范围"
     },
+    "searchKeywords": "google gmail calendar drive oauth direct self-hosted composio 谷歌 直连 邮箱 日历 云盘 谷歌邮箱 谷歌日历 谷歌云盘",
     "serviceCalendar": "Google Calendar",
     "serviceDrive": "Google Drive",
     "serviceGmail": "Gmail",
