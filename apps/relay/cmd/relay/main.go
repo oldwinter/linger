@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/relay/internal/config"
+	"github.com/simplexai-labs/linger/apps/relay/internal/connectoringress"
 	"github.com/simplexai-labs/linger/apps/relay/internal/push"
 	"github.com/simplexai-labs/linger/apps/relay/internal/relay"
 )
@@ -37,19 +38,35 @@ func run(logger *slog.Logger) error {
 
 	server := relay.New(relay.Options{Logger: logger, TrustedProxies: cfg.TrustedProxies})
 	handler := server.Handler()
-	if cfg.PushSealKey != nil {
-		pushService, err := push.New(push.Options{
-			SealKey: cfg.PushSealKey, ExpoAccessToken: cfg.PushExpoAccessToken, ExpoURL: cfg.PushExpoURL,
-			Logger: logger, ClientAddress: server.ClientAddress,
-		})
-		if err != nil {
-			return err
-		}
+	var connectorService *connectoringress.Service
+	if cfg.PushSealKey != nil || cfg.ConnectorIngressKey != nil {
 		mux := http.NewServeMux()
-		pushService.Register(mux)
+		if cfg.PushSealKey != nil {
+			pushService, err := push.New(push.Options{
+				SealKey: cfg.PushSealKey, ExpoAccessToken: cfg.PushExpoAccessToken, ExpoURL: cfg.PushExpoURL,
+				Logger: logger, ClientAddress: server.ClientAddress,
+			})
+			if err != nil {
+				return err
+			}
+			pushService.Register(mux)
+			logger.Info("relay.push_enabled")
+		}
+		if cfg.ConnectorIngressKey != nil {
+			svc, err := connectoringress.New(connectoringress.Options{
+				HostAuthKey:   cfg.ConnectorIngressKey,
+				Logger:        logger,
+				ClientAddress: server.ClientAddress,
+			})
+			if err != nil {
+				return err
+			}
+			svc.Register(mux)
+			connectorService = svc
+			logger.Info("relay.connector_ingress_enabled")
+		}
 		mux.Handle("/", handler)
 		handler = mux
-		logger.Info("relay.push_enabled")
 	}
 	httpServer := &http.Server{
 		Addr:              cfg.HTTPAddress,
@@ -74,5 +91,8 @@ func run(logger *slog.Logger) error {
 	// Upgraded sockets are outside http.Server's tracking; close them with
 	// going away so phones and hosts reconnect promptly.
 	_ = server.Shutdown(shutdownCtx)
+	if connectorService != nil {
+		_ = connectorService.Shutdown(shutdownCtx)
+	}
 	return nil
 }

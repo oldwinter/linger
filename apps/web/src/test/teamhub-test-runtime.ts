@@ -719,6 +719,25 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     lookAroundConfigByAgent.set(agentId, initial);
     return initial;
   };
+  const externalAskersByAgent = new Map<
+    string,
+    Array<
+      import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["ExternalAsker"]
+    >
+  >();
+  const externalBindingsByAgent = new Map<
+    string,
+    Array<
+      import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["ExternalChannelBinding"]
+    >
+  >();
+  const externalLinksByAgent = new Map<
+    string,
+    Array<
+      import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["ExternalConversationLink"]
+    >
+  >();
+  let nextExternalSeq = 1;
 
   server
     .on(
@@ -1020,6 +1039,177 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
           all.map((item) => (item.id === suggestionId ? updated : item)),
         );
         return updated;
+      },
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+      ({ params }) => {
+        const agentId = params.agentId!;
+        const items = externalAskersByAgent.get(agentId) ?? [];
+        const activeCount = items.filter((a) => a.status === "active").length;
+        return { items, active_count: activeCount, max_active: 200 };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+      ({ body, params }) => {
+        const tenantId = params.tenantId!;
+        const agentId = params.agentId!;
+        const input =
+          body as import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["ExternalAskerAllowRequest"];
+        const now = new Date().toISOString();
+        const seq = String(nextExternalSeq++).padStart(32, "0");
+        const created: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["ExternalAsker"] =
+          {
+            id: `eask_${seq}`,
+            tenant_id: tenantId,
+            agent_actor_id: agentId,
+            provider: input.provider,
+            workspace_id: input.workspace_id,
+            external_user_id: input.external_user_id,
+            display_name: input.display_name ?? input.external_user_id,
+            granted_by_actor_id: currentActor().id,
+            status: "active",
+            created_at: now,
+            updated_at: now,
+          };
+        const current = externalAskersByAgent.get(agentId) ?? [];
+        externalAskersByAgent.set(agentId, [...current, created]);
+        return created;
+      },
+    )
+    .on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-askers/{askerId}",
+      ({ params }) => {
+        const agentId = params.agentId!;
+        const askerId = params.askerId!;
+        const current = externalAskersByAgent.get(agentId) ?? [];
+        const target = current.find((a) => a.id === askerId);
+        if (!target) return teamHubErrorResponse(404, "NOT_FOUND");
+        const now = new Date().toISOString();
+        const revoked = {
+          ...target,
+          status: "revoked" as const,
+          revoked_at: now,
+          updated_at: now,
+        };
+        externalAskersByAgent.set(
+          agentId,
+          current.filter((a) => a.id !== askerId),
+        );
+        return revoked;
+      },
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+      ({ params }) => ({
+        items: externalBindingsByAgent.get(params.agentId!) ?? [],
+      }),
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+      ({ body, params }) => {
+        const tenantId = params.tenantId!;
+        const agentId = params.agentId!;
+        const input =
+          body as import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["ExternalChannelBindingCreateRequest"];
+        const now = new Date().toISOString();
+        const seq = String(nextExternalSeq++).padStart(32, "0");
+        const created: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["ExternalChannelBinding"] =
+          {
+            id: `echb_${seq}`,
+            tenant_id: tenantId,
+            agent_actor_id: agentId,
+            provider: input.provider,
+            workspace_id: input.workspace_id,
+            workspace_name: input.workspace_name ?? "",
+            external_bot_id: input.external_bot_id ?? "",
+            external_bot_handle: input.external_bot_handle ?? "",
+            owner_external_user_id: input.owner_external_user_id ?? "",
+            relay_route_id: `ecrt_${seq}`,
+            credentials: {
+              has_signing_secret: Boolean(input.signing_secret),
+              has_bot_token: Boolean(input.bot_token),
+              has_config_refresh_token: Boolean(input.config_refresh_token),
+            },
+            mirror_owner_replies: input.mirror_owner_replies ?? true,
+            enabled: input.enabled ?? true,
+            created_by_actor_id: currentActor().id,
+            created_at: now,
+            updated_at: now,
+          };
+        const current = externalBindingsByAgent.get(agentId) ?? [];
+        externalBindingsByAgent.set(agentId, [...current, created]);
+        return created;
+      },
+    )
+    .on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+      ({ body, params }) => {
+        const agentId = params.agentId!;
+        const bindingId = params.bindingId!;
+        const input =
+          body as import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["ExternalChannelBindingUpdateRequest"];
+        const current = externalBindingsByAgent.get(agentId) ?? [];
+        const existing = current.find((b) => b.id === bindingId);
+        if (!existing) return teamHubErrorResponse(404, "NOT_FOUND");
+        const updated = {
+          ...existing,
+          ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+          ...(input.mirror_owner_replies !== undefined
+            ? { mirror_owner_replies: input.mirror_owner_replies }
+            : {}),
+          updated_at: new Date().toISOString(),
+        };
+        externalBindingsByAgent.set(
+          agentId,
+          current.map((b) => (b.id === bindingId ? updated : b)),
+        );
+        return updated;
+      },
+    )
+    .on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+      ({ params }) => {
+        const agentId = params.agentId!;
+        const bindingId = params.bindingId!;
+        const current = externalBindingsByAgent.get(agentId) ?? [];
+        externalBindingsByAgent.set(
+          agentId,
+          current.filter((b) => b.id !== bindingId),
+        );
+      },
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-threads",
+      ({ params }) => ({
+        items: externalLinksByAgent.get(params.agentId!) ?? [],
+      }),
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/leave",
+      ({ params }) => {
+        const agentId = params.agentId!;
+        const linkId = params.linkId!;
+        const current = externalLinksByAgent.get(agentId) ?? [];
+        const existing = current.find((l) => l.id === linkId);
+        if (!existing) return teamHubErrorResponse(404, "NOT_FOUND");
+        const now = new Date().toISOString();
+        const muted = { ...existing, muted_at: now, updated_at: now };
+        externalLinksByAgent.set(
+          agentId,
+          current.map((l) => (l.id === linkId ? muted : l)),
+        );
+        return muted;
       },
     )
     .on("GET", "/v0/session", () => ({

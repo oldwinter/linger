@@ -15,6 +15,7 @@ import { lazy, type ReactNode, Suspense, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { ExternalAccessRequestDecisionView } from "@/features/external-channels/external-access-request-view";
 import type { VoiceRisk } from "@/features/rooms/chat/voice-mode/voice-ui-bridge";
 import {
   formatLocale,
@@ -246,7 +247,9 @@ function ApprovalDecision({
       ? cardsMessages.labelPermissionRequest
       : roomCreation
         ? cardsMessages.labelRoomCreation
-        : cardsMessages.labelConfirmationRequest,
+        : card.kind === "external_access_request"
+          ? cardsMessages.labelExternalAccessRequest
+          : cardsMessages.labelConfirmationRequest,
   );
   const words = approvalWords(card);
   // The title heads the box; the row then names what runs without repeating it.
@@ -306,6 +309,11 @@ function ApprovalDecision({
             <RoomCreationDecisionView
               actorDisplayNames={actorDisplayNames}
               view={card.room_creation}
+            />
+          ) : null}
+          {card.external_access_request ? (
+            <ExternalAccessRequestDecisionView
+              view={card.external_access_request}
             />
           ) : null}
         </CardRowDetails>
@@ -439,6 +447,16 @@ interface ApprovalWords {
 
 /** The buttons and outcomes in the words of what the approval does. */
 function approvalWords(card: DecisionMessageCard): ApprovalWords {
+  if (card.external_access_request)
+    return {
+      approve: cardsMessages.grantAccess,
+      approveRisk: "confirm",
+      approved: cardsMessages.granted,
+      deny: cardsMessages.decline,
+      denyRisk: "confirm",
+      denied: cardsMessages.declined,
+      running: cardsMessages.grantingAccess,
+    };
   if (card.room_creation)
     return {
       approve: cardsMessages.createRoom,
@@ -580,6 +598,23 @@ function approvalSummary(
       title: create
         ? t(cardsMessages.newAgent, { name: change.agent_name })
         : t(cardsMessages.changeAgent, { name: change.agent_name }),
+    };
+  }
+  const externalAccess = card.external_access_request;
+  if (externalAccess) {
+    const providerName =
+      externalAccess.provider === "slack"
+        ? "Slack"
+        : externalAccess.provider === "github"
+          ? "GitHub"
+          : "Linear";
+    return {
+      detail: externalAccess.workspace_name || externalAccess.workspace_id,
+      icon: <Icon icon={UserAdd01Icon} size={16} />,
+      title: t(cardsMessages.externalAccessRequestSummary, {
+        name: externalAccess.external_display_name,
+        provider: providerName,
+      }),
     };
   }
   const room = card.room_creation;

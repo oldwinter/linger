@@ -101,6 +101,15 @@ func (a *App) agentAPIRoutes() []contractRoute {
 		route(http.MethodPatch, "/api/agent/v1/look-around/config", nil, a.updateAgentCliLookAroundConfig),
 		route(http.MethodGet, "/api/agent/v1/look-around/suggestions", teamhubagentapi.ListAgentCliLookAroundSuggestionsParams{}, a.listAgentCliLookAroundSuggestions),
 		route(http.MethodPost, "/api/agent/v1/look-around/suggestions", nil, a.createAgentCliLookAroundSuggestion),
+		route(http.MethodPost, "/api/agent/v1/external-channels/askers/query", nil, a.listAgentCliExternalAskers),
+		route(http.MethodPost, "/api/agent/v1/external-channels/askers/allow", nil, a.allowAgentCliExternalAsker),
+		route(http.MethodPost, "/api/agent/v1/external-channels/askers/revoke", nil, a.revokeAgentCliExternalAsker),
+		route(http.MethodPost, "/api/agent/v1/external-channels/bindings/query", nil, a.listAgentCliExternalChannelBindings),
+		route(http.MethodPost, "/api/agent/v1/external-channels/bindings", nil, a.createAgentCliExternalChannelBinding),
+		route(http.MethodPost, "/api/agent/v1/external-channels/bindings/deletion", nil, a.deleteAgentCliExternalChannelBinding),
+		route(http.MethodPost, "/api/agent/v1/external-channels/threads/query", nil, a.listAgentCliExternalThreads),
+		route(http.MethodPost, "/api/agent/v1/external-channels/threads/leave", nil, a.leaveAgentCliExternalThread),
+		route(http.MethodPost, "/api/agent/v1/external-channels/replies/prepare", nil, a.prepareAgentCliExternalReply),
 	}
 }
 

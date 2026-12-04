@@ -1,0 +1,386 @@
+inbound:
+  parameters:
+    - name: provider
+      in: path
+      required: true
+      schema:
+        $ref: "../components/external-channels.yaml#/components/schemas/ExternalChannelProvider"
+    - name: relayRouteId
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 64
+  post:
+    tags: [External Sources]
+    operationId: receiveExternalChannelCallback
+    security: []
+    summary: Receive and verify an inbound Slack, GitHub, or Linear channel callback.
+    description: >-
+      Verifies the provider-specific HMAC signature (constant-time) over a raw
+      body capped at 1 MiB, answers verified Slack URL verification challenges,
+      enforces default-deny "Who can ask" ACL, posts Sponsor-locked
+      external_access_request cards for unauthorized triggers, stores
+      non-allowlisted thread comments as untrusted read-only context, and
+      routes authorized triggers to linked Linger Rooms.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: true
+    responses:
+      "200":
+        description: Verified Slack url_verification challenge response.
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge]
+              properties:
+                challenge:
+                  type: string
+      "202":
+        description: Verified external channel callback processed according to ACL policy.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalChannelInboundResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+agentExternalAskers:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Agents]
+    operationId: listAgentExternalAskers
+    summary: List an Agent's "Who can ask" external asker allowlist.
+    parameters:
+      - name: include_revoked
+        in: query
+        schema:
+          type: boolean
+    responses:
+      "200":
+        description: External asker allowlist entries for the Agent.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalAskerListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Agents]
+    operationId: allowAgentExternalAsker
+    summary: Add or reactivate an external user on an Agent's "Who can ask" allowlist (Sponsor only, max 200 active).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/ExternalAskerAllowRequest"
+    responses:
+      "201":
+        description: Granted external asker entry.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalAsker"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+
+agentExternalAskerById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: askerId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  delete:
+    tags: [Agents]
+    operationId: revokeAgentExternalAsker
+    summary: Revoke an external user from an Agent's "Who can ask" allowlist (Sponsor only).
+    responses:
+      "200":
+        description: Revoked external asker entry.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalAsker"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+agentExternalChannelBindings:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Agents]
+    operationId: listAgentExternalChannelBindings
+    summary: List connected external channel bindings (Slack, GitHub, Linear) for an Agent without returning plaintext secrets.
+    responses:
+      "200":
+        description: Redacted external channel bindings for the Agent.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalChannelBindingListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+  post:
+    tags: [Agents]
+    operationId: createAgentExternalChannelBinding
+    summary: Connect an external Slack, GitHub, or Linear channel binding to an Agent (Sponsor only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/ExternalChannelBindingCreateRequest"
+    responses:
+      "201":
+        description: Created external channel binding with redacted credential metadata.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalChannelBinding"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+
+agentExternalChannelBindingById:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: bindingId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  patch:
+    tags: [Agents]
+    operationId: updateAgentExternalChannelBinding
+    summary: Update an Agent's external channel binding settings or encrypted credentials (Sponsor only).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/ExternalChannelBindingUpdateRequest"
+    responses:
+      "200":
+        description: Updated external channel binding.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalChannelBinding"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
+  delete:
+    tags: [Agents]
+    operationId: deleteAgentExternalChannelBinding
+    summary: Remove an external channel binding from an Agent (Sponsor only).
+    responses:
+      "204":
+        description: External channel binding removed.
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+agentExternalConversationLinks:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Agents]
+    operationId: listAgentExternalConversationLinks
+    summary: List bidirectional external thread links for an Agent.
+    parameters:
+      - name: include_muted
+        in: query
+        schema:
+          type: boolean
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+    responses:
+      "200":
+        description: Linked external conversation threads with Open in Linger deep links.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalConversationLinkListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+agentExternalConversationLeave:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: linkId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: leaveAgentExternalThread
+    summary: Mute a linked external thread so the Agent stops routing and mirroring it.
+    responses:
+      "200":
+        description: Muted external conversation link.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalConversationLink"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+
+agentExternalConversationContext:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: linkId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  get:
+    tags: [Agents]
+    operationId: listAgentExternalThreadContext
+    summary: List untrusted read-only context entries captured from non-allowlisted comments on a linked external thread.
+    parameters:
+      - name: limit
+        in: query
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 200
+    responses:
+      "200":
+        description: Untrusted read-only context entries (can_authorize is always false).
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalConversationContextListResponse"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"

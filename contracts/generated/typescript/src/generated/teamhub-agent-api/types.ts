@@ -1751,6 +1751,159 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/external-channels/askers/query": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List the Agent's "Who can ask" external asker allowlist. */
+    post: operations["listAgentCliExternalAskers"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/external-channels/askers/allow": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Add or reactivate an external user on the Agent's "Who can ask" allowlist (blocked in non-Owner external threads and Tasks). */
+    post: operations["allowAgentCliExternalAsker"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/external-channels/askers/revoke": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Revoke an external user from the Agent's "Who can ask" allowlist. */
+    post: operations["revokeAgentCliExternalAsker"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/external-channels/bindings/query": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List the Agent's external channel bindings (redacted credentials). */
+    post: operations["listAgentCliExternalChannelBindings"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/external-channels/bindings": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Connect an external Slack, GitHub, or Linear channel binding for the Agent. */
+    post: operations["createAgentCliExternalChannelBinding"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/external-channels/bindings/deletion": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Remove an external channel binding for the Agent. */
+    post: operations["deleteAgentCliExternalChannelBinding"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/external-channels/threads/query": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** List bidirectional external thread links for the Agent. */
+    post: operations["listAgentCliExternalThreads"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/external-channels/threads/leave": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Mute a linked external thread (--leave-thread) so the Agent stops tracking and mirroring it. */
+    post: operations["leaveAgentCliExternalThread"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/external-channels/replies/prepare": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Format an outbound reply for a linked external thread with Open in Linger deep link and deterministic non-Owner attribution watermark. */
+    post: operations["prepareAgentCliExternalReply"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -4206,6 +4359,148 @@ export interface components {
       reason?: string;
       active_count: number;
       max_active_suggestions: number;
+    };
+    AgentExternalAskerListRequest: {
+      include_revoked?: boolean;
+    };
+    /**
+     * @description Supported bidirectional external channel integration provider.
+     * @enum {string}
+     */
+    ExternalChannelProvider: "slack" | "github" | "linear";
+    /** @enum {string} */
+    ExternalAskerStatus: "active" | "revoked";
+    ExternalAsker: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      external_user_id: string;
+      display_name: string;
+      granted_by_actor_id: components["schemas"]["Id"];
+      status: components["schemas"]["ExternalAskerStatus"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      revoked_at?: components["schemas"]["Timestamp"];
+    };
+    ExternalAskerListResponse: {
+      items: components["schemas"]["ExternalAsker"][];
+      active_count: number;
+      max_active: number;
+    };
+    ExternalAskerAllowRequest: {
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      external_user_id: string;
+      display_name?: string;
+    };
+    AgentExternalAskerRevokeRequest: {
+      asker_id?: components["schemas"]["Id"];
+      provider?: components["schemas"]["ExternalChannelProvider"];
+      workspace_id?: string;
+      external_user_id?: string;
+    };
+    ExternalChannelCredentialMetadata: {
+      has_signing_secret: boolean;
+      has_bot_token: boolean;
+      has_config_refresh_token: boolean;
+      signing_secret_preview?: string;
+    };
+    ExternalChannelBinding: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      workspace_name: string;
+      external_bot_id: string;
+      external_bot_handle: string;
+      owner_external_user_id: string;
+      default_room_id?: components["schemas"]["Id"];
+      relay_route_id: string;
+      credentials: components["schemas"]["ExternalChannelCredentialMetadata"];
+      mirror_owner_replies: boolean;
+      enabled: boolean;
+      created_by_actor_id: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    ExternalChannelBindingListResponse: {
+      items: components["schemas"]["ExternalChannelBinding"][];
+    };
+    ExternalChannelBindingCreateRequest: {
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      workspace_name?: string;
+      external_bot_id?: string;
+      external_bot_handle?: string;
+      owner_external_user_id?: string;
+      default_room_id?: components["schemas"]["Id"];
+      signing_secret?: string;
+      bot_token?: string;
+      config_refresh_token?: string;
+      mirror_owner_replies?: boolean;
+      enabled?: boolean;
+    };
+    AgentExternalChannelBindingDeleteRequest: {
+      binding_id: components["schemas"]["Id"];
+    };
+    AgentExternalConversationLinkListRequest: {
+      include_muted?: boolean;
+      limit?: number;
+    };
+    ExternalChannelDeepLink: {
+      label: string;
+      url: string;
+    };
+    ExternalConversationLink: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      binding_id?: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      channel_id: string;
+      thread_id: string;
+      room_id: components["schemas"]["Id"];
+      thread_root_message_id?: components["schemas"]["Id"];
+      task_id?: components["schemas"]["Id"];
+      trigger_external_user_id: string;
+      trigger_display_name: string;
+      triggered_by_owner: boolean;
+      external_url: string;
+      deep_link: components["schemas"]["ExternalChannelDeepLink"];
+      muted_at?: components["schemas"]["Timestamp"];
+      muted_by_actor_id?: components["schemas"]["Id"];
+      last_inbound_at?: components["schemas"]["Timestamp"];
+      last_outbound_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    ExternalConversationLinkListResponse: {
+      items: components["schemas"]["ExternalConversationLink"][];
+    };
+    AgentExternalThreadLeaveRequest: {
+      link_id: components["schemas"]["Id"];
+    };
+    ExternalReplyPrepareRequest: {
+      link_id: components["schemas"]["Id"];
+      body: string;
+      authored_by_owner?: boolean;
+      include_deep_link?: boolean;
+    };
+    ExternalReplyPreparedResponse: {
+      link_id: components["schemas"]["Id"];
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      channel_id: string;
+      thread_id: string;
+      body: string;
+      attribution_applied: boolean;
+      attribution_footer?: string;
+      deep_link: components["schemas"]["ExternalChannelDeepLink"];
+      skipped_mirror_policy: boolean;
     };
   };
   responses: {
@@ -7663,6 +7958,259 @@ export interface operations {
       400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
+    };
+  };
+  listAgentCliExternalAskers: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentExternalAskerListRequest"];
+      };
+    };
+    responses: {
+      /** @description External asker allowlist entries. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalAskerListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  allowAgentCliExternalAsker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ExternalAskerAllowRequest"];
+      };
+    };
+    responses: {
+      /** @description Granted external asker entry. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalAsker"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  revokeAgentCliExternalAsker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentExternalAskerRevokeRequest"];
+      };
+    };
+    responses: {
+      /** @description Revoked external asker entry. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalAsker"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentCliExternalChannelBindings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Redacted external channel bindings. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalChannelBindingListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  createAgentCliExternalChannelBinding: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ExternalChannelBindingCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created external channel binding. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalChannelBinding"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  deleteAgentCliExternalChannelBinding: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentExternalChannelBindingDeleteRequest"];
+      };
+    };
+    responses: {
+      /** @description External channel binding removed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  listAgentCliExternalThreads: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentExternalConversationLinkListRequest"];
+      };
+    };
+    responses: {
+      /** @description Linked external conversation threads. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalConversationLinkListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  leaveAgentCliExternalThread: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentExternalThreadLeaveRequest"];
+      };
+    };
+    responses: {
+      /** @description Muted external conversation link. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalConversationLink"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  prepareAgentCliExternalReply: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ExternalReplyPrepareRequest"];
+      };
+    };
+    responses: {
+      /** @description Formatted outbound reply payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalReplyPreparedResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
     };
   };
 }

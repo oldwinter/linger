@@ -61,7 +61,8 @@ func taskContextBlocked(tool string) bool {
 		"list_proactive_subscriptions", "drop_proactive_subscription",
 		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries",
 		"update_look_around_config",
-		"add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown":
+		"add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown",
+		"allow_external_asker", "revoke_external_asker", "upsert_external_channel_binding", "delete_external_channel_binding", "leave_external_thread":
 		return true
 	}
 	return false
@@ -230,7 +231,10 @@ func businessAction(action string) bool {
 		"record_shadow_divergence", "act_under_mandate", "list_proactive_subscriptions", "drop_proactive_subscription", "ask_herdr_pane", "ask_herdr_core_terminal", "call_herdr_core",
 		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries",
 		"get_look_around_config", "update_look_around_config", "list_look_around_suggestions", "create_look_around_suggestion",
-		"list_subscription_accounts", "add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown", "read_subscription_accounts_usage":
+		"list_subscription_accounts", "add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown", "read_subscription_accounts_usage",
+		"list_external_askers", "allow_external_asker", "revoke_external_asker",
+		"list_external_channel_bindings", "upsert_external_channel_binding", "delete_external_channel_binding",
+		"list_external_conversation_links", "leave_external_thread", "prepare_external_reply":
 		return true
 	}
 	return knowledgeAction(action)

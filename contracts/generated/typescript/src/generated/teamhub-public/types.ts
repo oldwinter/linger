@@ -6201,6 +6201,176 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/channels/v1/{provider}/{relayRouteId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        provider: components["schemas"]["ExternalChannelProvider"];
+        relayRouteId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Receive and verify an inbound Slack, GitHub, or Linear channel callback.
+     * @description Verifies the provider-specific HMAC signature (constant-time) over a raw body capped at 1 MiB, answers verified Slack URL verification challenges, enforces default-deny "Who can ask" ACL, posts Sponsor-locked external_access_request cards for unauthorized triggers, stores non-allowlisted thread comments as untrusted read-only context, and routes authorized triggers to linked Linger Rooms.
+     */
+    post: operations["receiveExternalChannelCallback"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/external-askers": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List an Agent's "Who can ask" external asker allowlist. */
+    get: operations["listAgentExternalAskers"];
+    put?: never;
+    /** Add or reactivate an external user on an Agent's "Who can ask" allowlist (Sponsor only, max 200 active). */
+    post: operations["allowAgentExternalAsker"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/external-askers/{askerId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        askerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Revoke an external user from an Agent's "Who can ask" allowlist (Sponsor only). */
+    delete: operations["revokeAgentExternalAsker"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/external-channels": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List connected external channel bindings (Slack, GitHub, Linear) for an Agent without returning plaintext secrets. */
+    get: operations["listAgentExternalChannelBindings"];
+    put?: never;
+    /** Connect an external Slack, GitHub, or Linear channel binding to an Agent (Sponsor only). */
+    post: operations["createAgentExternalChannelBinding"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        bindingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Remove an external channel binding from an Agent (Sponsor only). */
+    delete: operations["deleteAgentExternalChannelBinding"];
+    options?: never;
+    head?: never;
+    /** Update an Agent's external channel binding settings or encrypted credentials (Sponsor only). */
+    patch: operations["updateAgentExternalChannelBinding"];
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/external-threads": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List bidirectional external thread links for an Agent. */
+    get: operations["listAgentExternalConversationLinks"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/leave": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        linkId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Mute a linked external thread so the Agent stops routing and mirroring it. */
+    post: operations["leaveAgentExternalThread"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/context": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        linkId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List untrusted read-only context entries captured from non-allowlisted comments on a linked external thread. */
+    get: operations["listAgentExternalThreadContext"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -8918,7 +9088,8 @@ export interface components {
       | "browser_connection"
       | "room_creation"
       | "computer_permission"
-      | "search_key";
+      | "search_key"
+      | "external_access_request";
     /**
      * @description For connector_write and agent_change, approved and executing mean TeamHub is running the approved request, and unknown means a run stopped midway and may have taken effect; TeamHub does not run it again. A question or AnotherMe setup card ends answered. An approved runtime_permission lets the Agent retry that one call until expires_at, and ends consumed once it does. An approved connection_auth is authorizing until the OAuth it started completes (succeeded), fails, or expires. A provider_key ends answered when someone saves a Composio key, denied when its Human declines. A browser_connection ends answered when its owner connects or skips to the built-in browser, denied when they decline. A room_creation ends succeeded with its Room created, or denied. A computer_permission ends answered once every permission it asks for is granted, denied when its owner declines. A search_key ends answered when someone saves any web search key, denied when its Human declines.
      * @enum {string}
@@ -9147,6 +9318,22 @@ export interface components {
       /** @enum {string} */
       reason: "missing" | "rejected" | "free_limit";
     };
+    /** @description An unauthorized external asker who tried to trigger an Agent from Slack, GitHub, or Linear. Only the Agent's Sponsor may grant or decline access. */
+    ExternalAccessRequestDecisionView: {
+      prompt: string;
+      agent_actor_id: components["schemas"]["Id"];
+      agent_display_name: string;
+      /** @enum {string} */
+      provider: "slack" | "github" | "linear";
+      workspace_id: string;
+      workspace_name?: string;
+      external_user_id: string;
+      external_display_name: string;
+      channel_id?: string;
+      thread_id?: string;
+      external_url?: string;
+      message_preview?: string;
+    };
     /** @description A request waiting on one Human's decision. TeamHub runs what the decision approves and reports the result to the requesting Agent. Exactly the view property named by kind is present; both AnotherMe setup kinds use profile_setup. */
     DecisionRequestedMessageCard: {
       /** @constant */
@@ -9183,6 +9370,7 @@ export interface components {
       room_creation?: components["schemas"]["RoomCreationDecisionView"];
       computer_permission?: components["schemas"]["ComputerPermissionDecisionView"];
       search_key?: components["schemas"]["SearchKeyDecisionView"];
+      external_access_request?: components["schemas"]["ExternalAccessRequestDecisionView"];
     };
     /** @description The Message author, an Agent, created this General Agent. Without approved_by it was created here and joined this Room; with approved_by it was created after that Human approved the confirmation card and joined no Room. */
     AgentCreatedNotice: {
@@ -13318,6 +13506,150 @@ export interface components {
       /** Format: date-time */
       snoozed_until?: string;
       duration_hours?: number;
+    };
+    /**
+     * @description Supported bidirectional external channel integration provider.
+     * @enum {string}
+     */
+    ExternalChannelProvider: "slack" | "github" | "linear";
+    ExternalChannelInboundResponse: {
+      status: string;
+      challenge?: string;
+      link_id?: components["schemas"]["Id"];
+      room_id?: components["schemas"]["Id"];
+      message_id?: components["schemas"]["Id"];
+      decision_id?: components["schemas"]["Id"];
+      context_entry_id?: components["schemas"]["Id"];
+      can_authorize: boolean;
+      executed: boolean;
+      triggered_by_owner: boolean;
+    };
+    /** @enum {string} */
+    ExternalAskerStatus: "active" | "revoked";
+    ExternalAsker: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      external_user_id: string;
+      display_name: string;
+      granted_by_actor_id: components["schemas"]["Id"];
+      status: components["schemas"]["ExternalAskerStatus"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      revoked_at?: components["schemas"]["Timestamp"];
+    };
+    ExternalAskerListResponse: {
+      items: components["schemas"]["ExternalAsker"][];
+      active_count: number;
+      max_active: number;
+    };
+    ExternalAskerAllowRequest: {
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      external_user_id: string;
+      display_name?: string;
+    };
+    ExternalChannelCredentialMetadata: {
+      has_signing_secret: boolean;
+      has_bot_token: boolean;
+      has_config_refresh_token: boolean;
+      signing_secret_preview?: string;
+    };
+    ExternalChannelBinding: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      workspace_name: string;
+      external_bot_id: string;
+      external_bot_handle: string;
+      owner_external_user_id: string;
+      default_room_id?: components["schemas"]["Id"];
+      relay_route_id: string;
+      credentials: components["schemas"]["ExternalChannelCredentialMetadata"];
+      mirror_owner_replies: boolean;
+      enabled: boolean;
+      created_by_actor_id: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    ExternalChannelBindingListResponse: {
+      items: components["schemas"]["ExternalChannelBinding"][];
+    };
+    ExternalChannelBindingCreateRequest: {
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      workspace_name?: string;
+      external_bot_id?: string;
+      external_bot_handle?: string;
+      owner_external_user_id?: string;
+      default_room_id?: components["schemas"]["Id"];
+      signing_secret?: string;
+      bot_token?: string;
+      config_refresh_token?: string;
+      mirror_owner_replies?: boolean;
+      enabled?: boolean;
+    };
+    ExternalChannelBindingUpdateRequest: {
+      workspace_name?: string;
+      external_bot_id?: string;
+      external_bot_handle?: string;
+      owner_external_user_id?: string;
+      /** @description Room ID for new threads; pass an empty string to clear the default Room. */
+      default_room_id?: string;
+      signing_secret?: string;
+      bot_token?: string;
+      config_refresh_token?: string;
+      mirror_owner_replies?: boolean;
+      enabled?: boolean;
+    };
+    ExternalChannelDeepLink: {
+      label: string;
+      url: string;
+    };
+    ExternalConversationLink: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      binding_id?: components["schemas"]["Id"];
+      agent_actor_id: components["schemas"]["Id"];
+      provider: components["schemas"]["ExternalChannelProvider"];
+      workspace_id: string;
+      channel_id: string;
+      thread_id: string;
+      room_id: components["schemas"]["Id"];
+      thread_root_message_id?: components["schemas"]["Id"];
+      task_id?: components["schemas"]["Id"];
+      trigger_external_user_id: string;
+      trigger_display_name: string;
+      triggered_by_owner: boolean;
+      external_url: string;
+      deep_link: components["schemas"]["ExternalChannelDeepLink"];
+      muted_at?: components["schemas"]["Timestamp"];
+      muted_by_actor_id?: components["schemas"]["Id"];
+      last_inbound_at?: components["schemas"]["Timestamp"];
+      last_outbound_at?: components["schemas"]["Timestamp"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    ExternalConversationLinkListResponse: {
+      items: components["schemas"]["ExternalConversationLink"][];
+    };
+    ExternalConversationContextEntry: {
+      id: components["schemas"]["Id"];
+      link_id: components["schemas"]["Id"];
+      external_user_id: string;
+      display_name: string;
+      external_message_id: string;
+      body: string;
+      /** @description Always false for non-allowlisted comments stored as untrusted read-only context. */
+      can_authorize: boolean;
+      received_at: components["schemas"]["Timestamp"];
+    };
+    ExternalConversationContextListResponse: {
+      items: components["schemas"]["ExternalConversationContextEntry"][];
     };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
@@ -24471,6 +24803,337 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+    };
+  };
+  receiveExternalChannelCallback: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        provider: components["schemas"]["ExternalChannelProvider"];
+        relayRouteId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": {
+          [key: string]: unknown;
+        };
+      };
+    };
+    responses: {
+      /** @description Verified Slack url_verification challenge response. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": {
+            challenge: string;
+          };
+        };
+      };
+      /** @description Verified external channel callback processed according to ACL policy. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalChannelInboundResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listAgentExternalAskers: {
+    parameters: {
+      query?: {
+        include_revoked?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description External asker allowlist entries for the Agent. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalAskerListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  allowAgentExternalAsker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ExternalAskerAllowRequest"];
+      };
+    };
+    responses: {
+      /** @description Granted external asker entry. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalAsker"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  revokeAgentExternalAsker: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        askerId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Revoked external asker entry. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalAsker"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listAgentExternalChannelBindings: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Redacted external channel bindings for the Agent. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalChannelBindingListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createAgentExternalChannelBinding: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ExternalChannelBindingCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created external channel binding with redacted credential metadata. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalChannelBinding"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  deleteAgentExternalChannelBinding: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        bindingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description External channel binding removed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updateAgentExternalChannelBinding: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        bindingId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ExternalChannelBindingUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated external channel binding. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalChannelBinding"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listAgentExternalConversationLinks: {
+    parameters: {
+      query?: {
+        include_muted?: boolean;
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Linked external conversation threads with Open in Linger deep links. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalConversationLinkListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  leaveAgentExternalThread: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        linkId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Muted external conversation link. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalConversationLink"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listAgentExternalThreadContext: {
+    parameters: {
+      query?: {
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+        linkId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Untrusted read-only context entries (can_authorize is always false). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ExternalConversationContextListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
 }

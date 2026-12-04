@@ -1,0 +1,255 @@
+listAskers:
+  post:
+    operationId: listAgentCliExternalAskers
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: List the Agent's "Who can ask" external asker allowlist.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/AgentExternalAskerListRequest"
+    responses:
+      "200":
+        description: External asker allowlist entries.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalAskerListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+allowAsker:
+  post:
+    operationId: allowAgentCliExternalAsker
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Add or reactivate an external user on the Agent's "Who can ask" allowlist (blocked in non-Owner external threads and Tasks).
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/ExternalAskerAllowRequest"
+    responses:
+      "201":
+        description: Granted external asker entry.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalAsker"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+revokeAsker:
+  post:
+    operationId: revokeAgentCliExternalAsker
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Revoke an external user from the Agent's "Who can ask" allowlist.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/AgentExternalAskerRevokeRequest"
+    responses:
+      "200":
+        description: Revoked external asker entry.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalAsker"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+listBindings:
+  post:
+    operationId: listAgentCliExternalChannelBindings
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: List the Agent's external channel bindings (redacted credentials).
+    responses:
+      "200":
+        description: Redacted external channel bindings.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalChannelBindingListResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+createBinding:
+  post:
+    operationId: createAgentCliExternalChannelBinding
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Connect an external Slack, GitHub, or Linear channel binding for the Agent.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/ExternalChannelBindingCreateRequest"
+    responses:
+      "201":
+        description: Created external channel binding.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalChannelBinding"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+deleteBinding:
+  post:
+    operationId: deleteAgentCliExternalChannelBinding
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Remove an external channel binding for the Agent.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/AgentExternalChannelBindingDeleteRequest"
+    responses:
+      "204":
+        description: External channel binding removed.
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+listThreads:
+  post:
+    operationId: listAgentCliExternalThreads
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: List bidirectional external thread links for the Agent.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/AgentExternalConversationLinkListRequest"
+    responses:
+      "200":
+        description: Linked external conversation threads.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalConversationLinkListResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+leaveThread:
+  post:
+    operationId: leaveAgentCliExternalThread
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Mute a linked external thread (--leave-thread) so the Agent stops tracking and mirroring it.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/AgentExternalThreadLeaveRequest"
+    responses:
+      "200":
+        description: Muted external conversation link.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalConversationLink"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+prepareReply:
+  post:
+    operationId: prepareAgentCliExternalReply
+    tags: [Agent Business API]
+    security: [{ agentBearer: [] }]
+    summary: Format an outbound reply for a linked external thread with Open in Linger deep link and deterministic non-Owner attribution watermark.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/external-channels.yaml#/components/schemas/ExternalReplyPrepareRequest"
+    responses:
+      "200":
+        description: Formatted outbound reply payload.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/external-channels.yaml#/components/schemas/ExternalReplyPreparedResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

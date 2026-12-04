@@ -33,18 +33,19 @@ import (
 // any web search key; a Room creation runs in its decision; a Document access
 // card follows the Document access request it shows.
 const (
-	DecisionKindConnectorWrite      = "connector_write"
-	DecisionKindAgentChange         = "agent_change"
-	DecisionKindQuestion            = "question"
-	DecisionKindRuntimePermission   = "runtime_permission"
-	DecisionKindProfileSetupApps    = "profile_setup_apps"
-	DecisionKindProfileSetupSources = "profile_setup_sources"
-	DecisionKindConnectionAuth      = "connection_auth"
-	DecisionKindProviderKey         = "provider_key"
-	DecisionKindBrowserConnection   = "browser_connection"
-	DecisionKindRoomCreation        = "room_creation"
-	DecisionKindComputerPermission  = "computer_permission"
-	DecisionKindSearchKey           = "search_key"
+	DecisionKindConnectorWrite        = "connector_write"
+	DecisionKindAgentChange           = "agent_change"
+	DecisionKindQuestion              = "question"
+	DecisionKindRuntimePermission     = "runtime_permission"
+	DecisionKindProfileSetupApps      = "profile_setup_apps"
+	DecisionKindProfileSetupSources   = "profile_setup_sources"
+	DecisionKindConnectionAuth        = "connection_auth"
+	DecisionKindProviderKey           = "provider_key"
+	DecisionKindBrowserConnection     = "browser_connection"
+	DecisionKindRoomCreation          = "room_creation"
+	DecisionKindComputerPermission    = "computer_permission"
+	DecisionKindSearchKey             = "search_key"
+	DecisionKindExternalAccessRequest = "external_access_request"
 )
 
 // decisionTTL bounds how long a Connector write or Agent change waits for its
@@ -497,6 +498,14 @@ func normalizeDecisionAnswer(kind string, view []byte, command DecisionAnswerCom
 			return decisionAnswer{}, "", ErrInvalid
 		}
 		return decisionAnswer{Decision: "deny", Comment: command.Comment}, "denied", nil
+	case DecisionKindExternalAccessRequest:
+		if command.Decision == "approve" && command.Comment == "" {
+			return decisionAnswer{Decision: "approve"}, "succeeded", nil
+		}
+		if command.Decision == "deny" {
+			return decisionAnswer{Decision: "deny", Comment: command.Comment}, "denied", nil
+		}
+		return decisionAnswer{}, "", ErrInvalid
 	default:
 		if command.Decision != "approve" && command.Decision != "deny" || command.Decision == "approve" && command.Comment != "" {
 			return decisionAnswer{}, "", ErrInvalid
@@ -696,6 +705,21 @@ func (d *decisionAnswerStep) apply(ctx context.Context, tx pgx.Tx, queries *stor
 		if status == "authorizing" {
 			lifetime = connectionAuthorizationTTL.Seconds()
 		}
+	case authority.Kind == DecisionKindExternalAccessRequest:
+		outcomeText, err := applyExternalAccessRequestDecision(ctx, tx, queries, authority, answer)
+		if err != nil {
+			return decisionOutcome{}, err
+		}
+		resultJSON, err := json.Marshal(decisionStoredResult{Outcome: outcomeText})
+		if err != nil {
+			return decisionOutcome{}, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE decisions SET status=$2, answer=$3, result=$4, decided_at=clock_timestamp(), decided_by_actor_id=$5,
+ finished_at=clock_timestamp()
+ WHERE id=$1 AND status='pending'`, d.id, status, encoded, resultJSON, authority.CallerActorID); err != nil {
+			return decisionOutcome{}, err
+		}
+		return decisionOutcome{}, nil
 	}
 	var expiresAt pgtype.Timestamptz
 	if err := tx.QueryRow(ctx, `UPDATE decisions SET status=$2, answer=$3, decided_at=clock_timestamp(), decided_by_actor_id=$5,
@@ -1046,7 +1070,7 @@ func decisionNoticeText(decisionID string, decision decisionRecord) (string, err
 		return computerPermissionNoticeText(decisionID, view, decision.Status), nil
 	case DecisionKindSearchKey:
 		return searchKeyNoticeText(decisionID, decision, answer, result)
-	case DecisionKindProfileSetupApps, DecisionKindProfileSetupSources, DecisionKindRoomCreation:
+	case DecisionKindProfileSetupApps, DecisionKindProfileSetupSources, DecisionKindRoomCreation, DecisionKindExternalAccessRequest:
 		return "", nil
 	default:
 		return "", fmt.Errorf("unsupported decision kind %q", decision.Kind)
@@ -1079,17 +1103,18 @@ type decisionCard struct {
 	DecidedAt     *time.Time      `json:"decided_at,omitempty"`
 	// Exactly the view named by Kind is set; both AnotherMe setup kinds use
 	// ProfileSetup.
-	ConnectorWrite     json.RawMessage `json:"connector_write,omitempty"`
-	AgentChange        json.RawMessage `json:"agent_change,omitempty"`
-	Question           json.RawMessage `json:"question,omitempty"`
-	RuntimePermission  json.RawMessage `json:"runtime_permission,omitempty"`
-	ProfileSetup       json.RawMessage `json:"profile_setup,omitempty"`
-	ConnectionAuth     json.RawMessage `json:"connection_auth,omitempty"`
-	ProviderKey        json.RawMessage `json:"provider_key,omitempty"`
-	BrowserConnection  json.RawMessage `json:"browser_connection,omitempty"`
-	RoomCreation       json.RawMessage `json:"room_creation,omitempty"`
-	ComputerPermission json.RawMessage `json:"computer_permission,omitempty"`
-	SearchKey          json.RawMessage `json:"search_key,omitempty"`
+	ConnectorWrite        json.RawMessage `json:"connector_write,omitempty"`
+	AgentChange           json.RawMessage `json:"agent_change,omitempty"`
+	Question              json.RawMessage `json:"question,omitempty"`
+	RuntimePermission     json.RawMessage `json:"runtime_permission,omitempty"`
+	ProfileSetup          json.RawMessage `json:"profile_setup,omitempty"`
+	ConnectionAuth        json.RawMessage `json:"connection_auth,omitempty"`
+	ProviderKey           json.RawMessage `json:"provider_key,omitempty"`
+	BrowserConnection     json.RawMessage `json:"browser_connection,omitempty"`
+	RoomCreation          json.RawMessage `json:"room_creation,omitempty"`
+	ComputerPermission    json.RawMessage `json:"computer_permission,omitempty"`
+	SearchKey             json.RawMessage `json:"search_key,omitempty"`
+	ExternalAccessRequest json.RawMessage `json:"external_access_request,omitempty"`
 }
 
 // encodeDecisionCard projects one decision card. decidedBy is the Human who
@@ -1184,6 +1209,13 @@ func encodeDecisionCard(
 		if card.SearchKey, err = searchKeyCardView(view); err != nil {
 			return nil, err
 		}
+	case DecisionKindExternalAccessRequest:
+		var view ExternalAccessRequestView
+		if err := json.Unmarshal(decision.View, &view); err != nil {
+			return nil, err
+		}
+		card.Title = view.Prompt
+		card.ExternalAccessRequest = decision.View
 	default:
 		return nil, fmt.Errorf("unsupported decision kind %q", decision.Kind)
 	}

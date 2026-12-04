@@ -64,7 +64,8 @@ WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
       'browser_connection'::text,
       'room_creation'::text,
       'computer_permission'::text,
-      'search_key'::text
+      'search_key'::text,
+      'external_access_request'::text
   ])
   AND (
       decision.decider_actor_id = sqlc.arg(caller_actor_id)::text
@@ -332,7 +333,8 @@ SELECT
               'browser_connection'::text,
               'room_creation'::text,
               'computer_permission'::text,
-              'search_key'::text
+              'search_key'::text,
+              'external_access_request'::text
           ])
           AND (
               decision.decider_actor_id = sqlc.arg(caller_actor_id)::text
@@ -378,7 +380,8 @@ SELECT
               'browser_connection'::text,
               'room_creation'::text,
               'computer_permission'::text,
-              'search_key'::text
+              'search_key'::text,
+              'external_access_request'::text
           ])
           AND (
               decision.decider_actor_id = sqlc.arg(caller_actor_id)::text

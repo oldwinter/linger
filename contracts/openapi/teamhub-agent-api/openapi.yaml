@@ -1510,6 +1510,24 @@ paths:
     $ref: "../paths/agent-look-around.yaml#/config"
   /api/agent/v1/look-around/suggestions:
     $ref: "../paths/agent-look-around.yaml#/suggestions"
+  /api/agent/v1/external-channels/askers/query:
+    $ref: "../paths/agent-external-channels.yaml#/listAskers"
+  /api/agent/v1/external-channels/askers/allow:
+    $ref: "../paths/agent-external-channels.yaml#/allowAsker"
+  /api/agent/v1/external-channels/askers/revoke:
+    $ref: "../paths/agent-external-channels.yaml#/revokeAsker"
+  /api/agent/v1/external-channels/bindings/query:
+    $ref: "../paths/agent-external-channels.yaml#/listBindings"
+  /api/agent/v1/external-channels/bindings:
+    $ref: "../paths/agent-external-channels.yaml#/createBinding"
+  /api/agent/v1/external-channels/bindings/deletion:
+    $ref: "../paths/agent-external-channels.yaml#/deleteBinding"
+  /api/agent/v1/external-channels/threads/query:
+    $ref: "../paths/agent-external-channels.yaml#/listThreads"
+  /api/agent/v1/external-channels/threads/leave:
+    $ref: "../paths/agent-external-channels.yaml#/leaveThread"
+  /api/agent/v1/external-channels/replies/prepare:
+    $ref: "../paths/agent-external-channels.yaml#/prepareReply"
 components:
   schemas:
     AgentMessageCommitMetadata:

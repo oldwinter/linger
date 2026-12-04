@@ -1,0 +1,113 @@
+package agentconnectedapps
+
+import (
+	"context"
+	"encoding/json"
+	"maps"
+	"strings"
+	"testing"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
+)
+
+type stubAttributionResolver struct{}
+
+func (stubAttributionResolver) ResolveExternalAttribution(context.Context, string, string, string, string) (ExternalAttribution, error) {
+	return ExternalAttribution{}, nil
+}
+
+func (stubAttributionResolver) ApplyToolWatermark(_ string, arguments map[string]any, askerName, agentName string) map[string]any {
+	cloned := maps.Clone(arguments)
+	if body, ok := cloned["body"].(string); ok {
+		cloned["body"] = body + "\n\nasked by " + askerName + " via " + agentName
+	}
+	return cloned
+}
+
+type stubWriteProvider struct {
+	tool     composio.Tool
+	executed bool
+}
+
+func (p *stubWriteProvider) SearchTools(context.Context, composio.ToolSearchRequest) ([]composio.Tool, error) {
+	return nil, nil
+}
+func (p *stubWriteProvider) GetTool(context.Context, string, string) (composio.Tool, error) {
+	return p.tool, nil
+}
+func (p *stubWriteProvider) ExecuteTool(context.Context, string, string, string, string, map[string]any) (composio.ToolExecution, error) {
+	p.executed = true
+	return composio.ToolExecution{Successful: true, Data: map[string]any{"ok": true}}, nil
+}
+func (p *stubWriteProvider) GetConnectionStatusForToolkit(context.Context, string, string) (composio.ConnectionStatus, error) {
+	return composio.ConnectionActive, nil
+}
+func (p *stubWriteProvider) GetDiscordChannelGuild(context.Context, string, string) (string, error) {
+	return "", nil
+}
+
+func TestExternalNonOwnerForcesSponsorConfirmationAndWatermark(t *testing.T) {
+	tool := composio.Tool{
+		Slug:    "GITHUB_CREATE_AN_ISSUE_COMMENT",
+		Version: "20260401_01",
+	}
+	tool.Toolkit.Slug = "github"
+	provider := &stubWriteProvider{tool: tool}
+	svc := &Service{
+		provider:            provider,
+		externalAttribution: stubAttributionResolver{},
+	}
+	conn := externalsource.AgentToolConnection{
+		ID:                   "conn_github_1",
+		AppKey:               "github",
+		ToolkitSlug:          "github",
+		UpstreamConnectionID: "up_1",
+		UserID:               "usr_owner",
+		WritePolicy:          externalsource.WritePolicyAlwaysAllow,
+	}
+	attr := ExternalAttribution{
+		ExternalNonOwner: true,
+		AskerDisplayName: "Alice",
+		AgentDisplayName: "CodeBot",
+	}
+
+	// Even with WritePolicyAlwaysAllow, a non-Owner external trigger MUST be
+	// held for Sponsor confirmation (canRemember=false) AND carry the watermark.
+	res, err := svc.executeWithAttribution(t.Context(), ExecuteInput{
+		ConnectionID: conn.ID,
+		ToolSlug:     "GITHUB_CREATE_AN_ISSUE_COMMENT",
+		ToolVersion:  "20260401_01",
+		Arguments: map[string]any{
+			"owner":        "acme",
+			"repo":         "app",
+			"issue_number": 42,
+			"body":         "Tests look green.",
+		},
+	}, &attr, func(context.Context) (externalsource.AgentToolConnection, error) {
+		return conn, nil
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if provider.executed {
+		t.Fatal("non-Owner external write must never execute without Sponsor confirmation")
+	}
+	if res.Confirmation == nil {
+		t.Fatal("expected PreparedConfirmation for non-Owner external write")
+	}
+	if res.Confirmation.Card.CanRemember {
+		t.Fatal("non-Owner external write confirmation must have CanRemember=false")
+	}
+	var stored confirmationAction
+	if err := json.Unmarshal(res.Confirmation.Action, &stored); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := stored.Arguments["body"].(string)
+	if !strings.HasSuffix(body, "\n\nasked by Alice via CodeBot") {
+		t.Fatalf("expected watermarked body on stored action, got %q", body)
+	}
+	if res.Confirmation.Card.Message == nil || !strings.Contains(res.Confirmation.Card.Message.Body, "asked by Alice via CodeBot") {
+		t.Fatalf("expected watermarked body visible on Sponsor confirmation card, got %+v", res.Confirmation.Card.Message)
+	}
+}

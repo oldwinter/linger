@@ -26,6 +26,7 @@ import { calendarCommandDefinitions } from "./connector-calendar.js";
 import { outlookCalendarCommandDefinitions } from "./connector-outlook-calendar.js";
 import { webCommandDefinitions } from "./web-commands.js";
 import { webhookCommandDefinitions } from "./webhook-commands.js";
+import { externalChannelCommandDefinitions } from "./external-channels-commands.js";
 import { mcpCommandDefinitions } from "./mcp-commands.js";
 import { lookAroundCommandDefinitions } from "./look-around-commands.js";
 import { computerAccountsCommandDefinitions } from "./computer-accounts-commands.js";
@@ -49,6 +50,7 @@ export const commandDefinitions: readonly CommandDefinition[] = [
   ...outlookCalendarCommandDefinitions,
   ...webCommandDefinitions,
   ...webhookCommandDefinitions,
+  ...externalChannelCommandDefinitions,
   ...mcpCommandDefinitions,
   ...lookAroundCommandDefinitions,
   ...computerAccountsCommandDefinitions,
@@ -179,6 +181,7 @@ export function domainHelp(prefix: readonly string[] = []): string {
       "higgsfield",
       "web",
       "webhook",
+      "channel",
     ].includes(prefix[0]!)
   ) {
     const children = new Map<string, string>();

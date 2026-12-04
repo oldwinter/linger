@@ -6151,6 +6151,22 @@ paths:
     $ref: '../paths/teamhub-public-look-around.yaml#/agentLookAroundSuggestionDismiss'
   /v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/snooze:
     $ref: '../paths/teamhub-public-look-around.yaml#/agentLookAroundSuggestionSnooze'
+  /channels/v1/{provider}/{relayRouteId}:
+    $ref: '../paths/teamhub-public-external-channels.yaml#/inbound'
+  /v0/tenants/{tenantId}/agents/{agentId}/external-askers:
+    $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalAskers'
+  /v0/tenants/{tenantId}/agents/{agentId}/external-askers/{askerId}:
+    $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalAskerById'
+  /v0/tenants/{tenantId}/agents/{agentId}/external-channels:
+    $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalChannelBindings'
+  /v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}:
+    $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalChannelBindingById'
+  /v0/tenants/{tenantId}/agents/{agentId}/external-threads:
+    $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalConversationLinks'
+  /v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/leave:
+    $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalConversationLeave'
+  /v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/context:
+    $ref: '../paths/teamhub-public-external-channels.yaml#/agentExternalConversationContext'
 components:
   schemas:
     VoiceLiveClientEvent:

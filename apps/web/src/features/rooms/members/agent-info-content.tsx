@@ -23,6 +23,7 @@ import {
 } from "@/components/ui/inline-name";
 import { AgentConnectors } from "@/features/apps/agent-connectors";
 import { AgentMcpServersSection } from "@/features/apps/agent-mcp-servers-section";
+import { AgentExternalChannelsSection } from "@/features/external-channels/agent-external-channels-section";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
@@ -249,6 +250,10 @@ export function AgentInfoContent({
         >
           <AgentConnectors agentActorId={actor.id} tenantId={tenantId} />
           <AgentMcpServersSection agentId={actor.id} tenantId={tenantId} />
+          <AgentExternalChannelsSection
+            agentId={actor.id}
+            tenantId={tenantId}
+          />
         </div>
       ) : null}
       {tab === "memory" ? (

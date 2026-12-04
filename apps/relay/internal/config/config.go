@@ -24,6 +24,10 @@ type Config struct {
 	PushExpoAccessToken string
 	// PushExpoURL is Expo's push endpoint.
 	PushExpoURL string
+	// ConnectorIngressKey turns the External Channel Connector Ingress on
+	// when set (32 bytes in base64). Self-hosted deployments may set it to
+	// receive Slack/GitHub/Linear webhooks over outbound tunnels.
+	ConnectorIngressKey []byte
 }
 
 const (
@@ -56,6 +60,13 @@ func Load() (Config, error) {
 	cfg.PushExpoURL = strings.TrimSpace(os.Getenv("RELAY_PUSH_EXPO_URL"))
 	if cfg.PushExpoURL == "" {
 		cfg.PushExpoURL = defaultPushExpoURL
+	}
+	if raw := strings.TrimSpace(os.Getenv("RELAY_CONNECTOR_INGRESS_SECRET")); raw != "" {
+		key, err := base64.StdEncoding.DecodeString(raw)
+		if err != nil || len(key) != 32 {
+			return Config{}, fmt.Errorf("RELAY_CONNECTOR_INGRESS_SECRET must be 32 bytes in base64")
+		}
+		cfg.ConnectorIngressKey = key
 	}
 	return cfg, nil
 }

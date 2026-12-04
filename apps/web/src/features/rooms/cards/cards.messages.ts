@@ -42,7 +42,12 @@ export const cardsMessages = defineMessages("cards", {
   // The approval card: its label, its words and how it ended.
   labelPermissionRequest: "Permission request",
   labelRoomCreation: "Room creation",
+  labelExternalAccessRequest: "External access request",
   labelConfirmationRequest: "Confirmation request",
+  grantAccess: "Grant access",
+  grantingAccess: "Granting…",
+  decline: "Decline",
+  externalAccessRequestSummary: "{name} on {provider}",
   createRoom: "Create Room",
   create: "Create",
   created: "Created",

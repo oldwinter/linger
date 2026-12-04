@@ -52,6 +52,17 @@ only it holds the app's push credentials.
 | `RELAY_PUSH_EXPO_ACCESS_TOKEN` | empty                                  | Expo access token; turn on enhanced push security in the Expo project. Required with the key. |
 | `RELAY_PUSH_EXPO_URL`          | `https://exp.host/--/api/v2/push/send` | Expo's push endpoint.                                                                         |
 
+### Connector Ingress (self-hostable external channel webhooks)
+
+Set `RELAY_CONNECTOR_INGRESS_SECRET` to turn on stateless Slack Events API,
+GitHub App, and Linear webhook verification with a bounded 24-hour per-host
+offline queue delivered over outbound WebSocket or HTTP long-poll tunnels (zero
+public inbound ports on the user's machine).
+
+| Variable                         | Default | Meaning                                                                                                |
+| -------------------------------- | ------- | ------------------------------------------------------------------------------------------------------ |
+| `RELAY_CONNECTOR_INGRESS_SECRET` | empty   | 32 random bytes in base64 used to derive and verify per-host bearer tokens for connector-ingress APIs. |
+
 ## TLS
 
 The Relay itself speaks plain HTTP. Everything it forwards is already
