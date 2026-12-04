@@ -6,6 +6,7 @@ package updater
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -32,8 +33,6 @@ const (
 	EnvUpdateURL = "LINGER_MOBILE_UPDATE_URL"
 	// EnvAllowInsecureHTTP opts into plain HTTP endpoints in local tests only.
 	EnvAllowInsecureHTTP = "LINGER_MOBILE_UPDATE_ALLOW_HTTP"
-
-	pluginID = "linger_android_updater"
 )
 
 // BuildVersion may be injected at link time via:
@@ -270,18 +269,37 @@ func SummarizeReleaseNotes(body string, maxRunes int) string {
 	return summary
 }
 
-// ValidateURL verifies that rawURL is well-formed and uses HTTPS (unless allowHTTP is true).
+// ValidateURL verifies that rawURL is well-formed, has a non-empty host without
+// embedded credentials or control characters, and uses HTTPS (unless allowHTTP is true).
 func ValidateURL(rawURL string, allowHTTP bool) error {
 	rawURL = strings.TrimSpace(rawURL)
 	if rawURL == "" {
 		return newUpdateError(ErrCodeInsecureURL, "empty update URL", nil)
 	}
-	low := strings.ToLower(rawURL)
-	if strings.HasPrefix(low, "https://") {
-		return nil
+	for i := 0; i < len(rawURL); i++ {
+		if rawURL[i] <= 0x20 || rawURL[i] == 0x7f {
+			return newUpdateError(ErrCodeInsecureURL, "update URL contains invalid control or whitespace characters", nil)
+		}
 	}
-	if allowHTTP && strings.HasPrefix(low, "http://") {
-		return nil
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return newUpdateError(ErrCodeInsecureURL, fmt.Sprintf("invalid update URL: %v", err), err)
 	}
-	return newUpdateError(ErrCodeInsecureURL, fmt.Sprintf("update URL must use https:// (got %q)", rawURL), nil)
+	if u.User != nil {
+		return newUpdateError(ErrCodeInsecureURL, "update URL must not contain embedded credentials", nil)
+	}
+	if u.Host == "" || strings.TrimSpace(u.Hostname()) == "" {
+		return newUpdateError(ErrCodeInsecureURL, "update URL must specify a valid host", nil)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if allowHTTP {
+			return nil
+		}
+		return newUpdateError(ErrCodeInsecureURL, fmt.Sprintf("update URL must use https:// (got %q)", rawURL), nil)
+	default:
+		return newUpdateError(ErrCodeInsecureURL, fmt.Sprintf("update URL must use https:// (got %q)", rawURL), nil)
+	}
 }

@@ -53,8 +53,12 @@ type Manager struct {
 	savePrefs   func(config.UpdatePreferences) error
 	onChange    func(Snapshot)
 
+	prefsMu            sync.Mutex
 	mu                 sync.Mutex
 	appInfoLoaded      bool
+	checking           bool
+	installing         bool
+	opGen              uint64
 	cacheDirOverride   string
 	cacheDir           string
 	status             Status
@@ -284,27 +288,33 @@ func (m *Manager) CheckNow(ctx context.Context) Snapshot {
 
 func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 	m.mu.Lock()
-	if m.status == StatusChecking || m.status == StatusDownloading || m.status == StatusVerifying || m.status == StatusInstalling {
+	if m.checking || m.installing || m.status == StatusChecking || m.status == StatusDownloading || m.status == StatusVerifying || m.status == StatusInstalling {
 		snap := m.snapshotLocked()
 		m.mu.Unlock()
 		return snap
 	}
+	m.checking = true
 	appLoaded := m.appInfoLoaded
 	m.mu.Unlock()
+
+	defer func() {
+		m.mu.Lock()
+		m.checking = false
+		m.mu.Unlock()
+	}()
 
 	if !appLoaded {
 		m.RefreshAppInfo(ctx)
 	}
 
 	m.mu.Lock()
-	if m.status == StatusChecking || m.status == StatusDownloading || m.status == StatusVerifying || m.status == StatusInstalling {
+	if m.installing || m.status == StatusChecking || m.status == StatusDownloading || m.status == StatusVerifying || m.status == StatusInstalling {
 		snap := m.snapshotLocked()
 		m.mu.Unlock()
 		return snap
 	}
 	prevStatus := m.status
 	prevRelease := m.release.Clone()
-	prevBannerDismissed := m.bannerDismissed
 	if manual {
 		m.status = StatusChecking
 		m.errorCode = ErrCodeNone
@@ -347,22 +357,21 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 	if err != nil {
 		m.mu.Lock()
 		if manual {
-			if errors.Is(err, context.Canceled) || CodeOf(err) == ErrCodeCanceled {
-				m.status = prevStatus
-				if m.status == StatusChecking {
-					m.status = StatusIdle
+			if m.status == StatusChecking {
+				if errors.Is(err, context.Canceled) || CodeOf(err) == ErrCodeCanceled {
+					m.status = prevStatus
+					if m.status == StatusChecking {
+						m.status = StatusIdle
+					}
+				} else {
+					m.status = StatusError
+					m.errorCode = CodeOf(err)
+					m.errorMessage = err.Error()
 				}
-			} else {
-				m.status = StatusError
-				m.errorCode = CodeOf(err)
-				m.errorMessage = err.Error()
 			}
-		} else {
-			// Background check failures stay silent so launch UX is never disrupted.
-			m.status = prevStatus
-			m.release = prevRelease
-			m.bannerDismissed = prevBannerDismissed
 		}
+		// Background check failures stay silent and never clobber state mutated while
+		// the check was in flight (such as SkipCurrentRelease or DownloadAndInstall).
 		snap := m.snapshotLocked()
 		m.mu.Unlock()
 		if manual {
@@ -394,7 +403,7 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 	newer, verErr := IsNewer(res.Release.Version, currentVer)
 	if verErr != nil {
 		m.mu.Lock()
-		if manual {
+		if manual && m.status == StatusChecking {
 			m.status = StatusError
 			m.errorCode = ErrCodeInvalidRelease
 			m.errorMessage = verErr.Error()
@@ -407,11 +416,12 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 		return snap
 	}
 
-	// Check whether a verified APK for this release is already cached on disk.
+	// Check whether a verified regular APK (never following symlinks) for this
+	// release is already cached on disk.
 	var readyAPKPath, readySHA string
 	if newer && canSelfInstall && res.Release.APKAsset != nil && cacheDir != "" {
 		candidatePath := TargetAPKPath(cacheDir, res.Release.Version, res.Release.APKAsset.Name)
-		if info, statErr := os.Stat(candidatePath); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		if info, statErr := os.Lstat(candidatePath); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
 			if res.Release.ExpectedSHA256 != "" {
 				if sum, hashErr := FileSHA256(candidatePath); hashErr == nil && sum == res.Release.ExpectedSHA256 {
 					readyAPKPath = candidatePath
@@ -434,6 +444,13 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 		m.etag = newETag
 	}
 	m.cachedRelease = res.Release.Clone()
+	// Do not clobber an active download, verification, or installation started
+	// concurrently while a silent background check was in flight.
+	if m.installing || m.status == StatusDownloading || m.status == StatusVerifying || m.status == StatusInstalling {
+		snap := m.snapshotLocked()
+		m.mu.Unlock()
+		return snap
+	}
 	m.errorCode = ErrCodeNone
 	m.errorMessage = ""
 
@@ -484,23 +501,18 @@ func (m *Manager) check(ctx context.Context, manual bool) Snapshot {
 // permission, and launches the Android package installer.
 func (m *Manager) DownloadAndInstall(ctx context.Context) Snapshot {
 	m.mu.Lock()
-	if m.status == StatusDownloading || m.status == StatusVerifying || m.status == StatusInstalling {
+	if m.installing || m.status == StatusDownloading || m.status == StatusVerifying || m.status == StatusInstalling {
 		snap := m.snapshotLocked()
 		m.mu.Unlock()
 		return snap
 	}
 	rel := m.release.Clone()
-	canSelfInstall := m.canSelfInstall
-	cacheDir := m.cacheDir
-	currentVer := m.currentVersion
-	primaryABI := m.primaryABI
-	m.mu.Unlock()
-
 	if rel == nil {
-		return m.Snapshot()
+		snap := m.snapshotLocked()
+		m.mu.Unlock()
+		return snap
 	}
-	if !canSelfInstall {
-		m.mu.Lock()
+	if !m.canSelfInstall {
 		m.status = StatusError
 		m.errorCode = ErrCodeUnsupported
 		m.errorMessage = "in-app APK installation is only supported on Android"
@@ -510,25 +522,19 @@ func (m *Manager) DownloadAndInstall(ctx context.Context) Snapshot {
 		return snap
 	}
 	if rel.APKAsset == nil {
-		m.mu.Lock()
 		m.status = StatusError
 		m.errorCode = ErrCodeNoCompatibleAPK
-		m.errorMessage = fmt.Sprintf("no compatible Android APK for ABI %q in release %s", primaryABI, rel.TagName)
+		m.errorMessage = fmt.Sprintf("no compatible Android APK for ABI %q in release %s", m.primaryABI, rel.TagName)
 		snap := m.snapshotLocked()
 		m.mu.Unlock()
 		m.notify()
 		return snap
 	}
-
-	// Clear any prior skip marker when the user explicitly requests installation.
-	_ = m.updatePrefs(func(p *config.UpdatePreferences) {
-		if NormalizeVersion(p.SkippedVersion) == NormalizeVersion(rel.Version) {
-			p.SkippedVersion = ""
-		}
-	})
-
+	cacheDir := m.cacheDir
+	currentVer := m.currentVersion
 	dlCtx, dlCancel := context.WithCancel(ctx)
-	m.mu.Lock()
+	m.opGen++
+	myGen := m.opGen
 	m.downloadCancel = dlCancel
 	m.status = StatusDownloading
 	m.errorCode = ErrCodeNone
@@ -541,10 +547,19 @@ func (m *Manager) DownloadAndInstall(ctx context.Context) Snapshot {
 	m.mu.Unlock()
 	m.notify()
 
+	// Clear any prior skip marker when the user explicitly requests installation.
+	_ = m.updatePrefs(func(p *config.UpdatePreferences) {
+		if NormalizeVersion(p.SkippedVersion) == NormalizeVersion(rel.Version) {
+			p.SkippedVersion = ""
+		}
+	})
+
 	defer func() {
 		dlCancel()
 		m.mu.Lock()
-		m.downloadCancel = nil
+		if m.opGen == myGen {
+			m.downloadCancel = nil
+		}
 		m.mu.Unlock()
 	}()
 
@@ -576,7 +591,7 @@ func (m *Manager) DownloadAndInstall(ctx context.Context) Snapshot {
 		AllowHTTP:      m.allowHTTP,
 		OnProgress: func(p DownloadProgress) {
 			m.mu.Lock()
-			if m.status == StatusDownloading {
+			if m.opGen == myGen && m.status == StatusDownloading {
 				m.progress = p
 			}
 			m.mu.Unlock()
@@ -584,7 +599,9 @@ func (m *Manager) DownloadAndInstall(ctx context.Context) Snapshot {
 		},
 		OnVerifying: func() {
 			m.mu.Lock()
-			m.status = StatusVerifying
+			if m.opGen == myGen {
+				m.status = StatusVerifying
+			}
 			m.mu.Unlock()
 			m.notify()
 		},
@@ -603,7 +620,7 @@ func (m *Manager) DownloadAndInstall(ctx context.Context) Snapshot {
 	}
 	m.mu.Unlock()
 
-	return m.InstallDownloaded(ctx)
+	return m.installDownloaded(ctx, true)
 }
 
 func (m *Manager) handleDownloadError(err error) Snapshot {
@@ -637,14 +654,20 @@ func (m *Manager) CancelDownload() {
 // InstallDownloaded verifies the cached APK on disk, checks unknown-sources install
 // permission, and launches Android's system package installer via FileProvider.
 func (m *Manager) InstallDownloaded(ctx context.Context) Snapshot {
+	return m.installDownloaded(ctx, false)
+}
+
+func (m *Manager) installDownloaded(ctx context.Context, fromDownload bool) Snapshot {
 	m.mu.Lock()
+	if m.installing || (!fromDownload && (m.status == StatusDownloading || m.status == StatusVerifying || m.status == StatusInstalling)) {
+		snap := m.snapshotLocked()
+		m.mu.Unlock()
+		return snap
+	}
 	apkPath := m.downloadedAPKPath
 	rel := m.release.Clone()
 	canSelfInstall := m.canSelfInstall
-	m.mu.Unlock()
-
 	if !canSelfInstall {
-		m.mu.Lock()
 		m.status = StatusError
 		m.errorCode = ErrCodeUnsupported
 		m.errorMessage = "in-app APK installation is only supported on Android"
@@ -654,16 +677,46 @@ func (m *Manager) InstallDownloaded(ctx context.Context) Snapshot {
 		return snap
 	}
 	if apkPath == "" {
+		if fromDownload {
+			m.status = StatusError
+			m.errorCode = ErrCodeInstallFailed
+			m.errorMessage = "downloaded APK path is empty"
+			snap := m.snapshotLocked()
+			m.mu.Unlock()
+			m.notify()
+			return snap
+		}
+		m.mu.Unlock()
 		return m.DownloadAndInstall(ctx)
 	}
-	if info, err := os.Stat(apkPath); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+	m.installing = true
+	m.mu.Unlock()
+
+	clearInstalling := func() {
 		m.mu.Lock()
+		m.installing = false
+		m.mu.Unlock()
+	}
+
+	if info, err := os.Lstat(apkPath); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		m.mu.Lock()
+		m.installing = false
 		m.downloadedAPKPath = ""
 		m.verifiedSHA256 = ""
+		if fromDownload {
+			m.status = StatusError
+			m.errorCode = ErrCodeInstallFailed
+			m.errorMessage = "downloaded APK file is missing or invalid"
+			snap := m.snapshotLocked()
+			m.mu.Unlock()
+			m.notify()
+			return snap
+		}
 		m.status = StatusAvailable
 		m.mu.Unlock()
 		return m.DownloadAndInstall(ctx)
 	}
+	defer clearInstalling()
 
 	// Re-verify SHA-256 right before invoking the package installer when an expected hash exists.
 	if rel != nil && strings.TrimSpace(rel.ExpectedSHA256) != "" {
@@ -839,7 +892,6 @@ func (m *Manager) SkipCurrentRelease() error {
 		p.SkippedVersion = norm
 	})
 	m.mu.Lock()
-	m.skippedVersion = norm
 	m.bannerDismissed = true
 	m.mu.Unlock()
 	m.notify()
@@ -859,9 +911,6 @@ func (m *Manager) SetAutoCheckEnabled(enabled bool) error {
 	err := m.updatePrefs(func(p *config.UpdatePreferences) {
 		p.AutoCheckDisabled = !enabled
 	})
-	m.mu.Lock()
-	m.autoCheckEnabled = enabled
-	m.mu.Unlock()
 	m.notify()
 	return err
 }
@@ -881,6 +930,8 @@ func (m *Manager) syncPrefsFromStore() {
 	if m.loadPrefs == nil {
 		return
 	}
+	m.prefsMu.Lock()
+	defer m.prefsMu.Unlock()
 	prefs := config.NormalizeUpdatePreferences(m.loadPrefs())
 	m.mu.Lock()
 	m.autoCheckEnabled = prefs.AutoCheckEnabled()
@@ -895,6 +946,8 @@ func (m *Manager) syncPrefsFromStore() {
 }
 
 func (m *Manager) updatePrefs(mutate func(*config.UpdatePreferences)) error {
+	m.prefsMu.Lock()
+	defer m.prefsMu.Unlock()
 	var prefs config.UpdatePreferences
 	if m.loadPrefs != nil {
 		prefs = config.NormalizeUpdatePreferences(m.loadPrefs())
@@ -950,12 +1003,24 @@ func saveReleaseCache(cacheDir string, cache persistedReleaseCache) {
 	if err != nil {
 		return
 	}
-	target := filepath.Join(dir, releaseCacheFile)
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, releaseCacheFile+".*.tmp")
+	if err != nil {
 		return
 	}
-	_ = os.Rename(tmp, target)
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return
+	}
+	target := filepath.Join(dir, releaseCacheFile)
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+	}
 }
 
 func cleanupTempParts(cacheDir string) {

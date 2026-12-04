@@ -8,8 +8,6 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-const pluginID = "linger_qr_scanner"
-
 // OpenOptions configures which physical camera lens to open.
 type OpenOptions struct {
 	Front bool

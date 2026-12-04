@@ -155,7 +155,7 @@ func structurePocketNoteDeterministic(raw string) StructuredPocketNote {
 	}
 
 	// 4. Derive a concise title from the first meaningful clause or todo.
-	titleSource := ""
+	var titleSource string
 	if len(proseClauses) > 0 {
 		titleSource = proseClauses[0]
 	} else if len(todos) > 0 {
@@ -315,8 +315,8 @@ func deriveNoteTitle(src string) string {
 		words = words[:7]
 	}
 	title := capitalizeFirst(strings.Join(words, " "))
-	if len(title) > 54 {
-		title = strings.TrimSpace(title[:51]) + "..."
+	if runes := []rune(title); len(runes) > 54 {
+		title = strings.TrimSpace(string(runes[:51])) + "..."
 	}
 	return title
 }
@@ -409,8 +409,8 @@ func (m *EdgeModel) TriageDecisionCard(ctx context.Context, in DecisionTriageInp
 		cancel()
 		if err == nil && strings.TrimSpace(resp.Text) != "" {
 			summary := strings.TrimSpace(strings.Split(resp.Text, "\n")[0])
-			if len(summary) > 110 {
-				summary = strings.TrimSpace(summary[:107]) + "..."
+			if runes := []rune(summary); len(runes) > 110 {
+				summary = strings.TrimSpace(string(runes[:107])) + "..."
 			}
 			// Prepend bridge summary while keeping deterministic risk floor intact (never downgrade HIGH RISK).
 			bullets := append([]string{summary}, res.Bullets...)
@@ -738,6 +738,7 @@ var secretRules = []secretRule{
 	{"generic_secret", "Secret Assignment", "medium", regexp.MustCompile(`(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|db_pass)\s*[:=]\s*["']?[^\s"']{8,}["']?`)},
 }
 
+//nolint:misspell // intentional mobile typo correction dictionary keys
 var mobileTypoDict = map[string]string{
 	"teh":         "the",
 	"becuase":     "because",
@@ -1139,19 +1140,26 @@ func formatSourceTypeLabel(src string) string {
 
 func compactSnippet(s string, maxChars int) string {
 	s = strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	if maxChars <= 0 {
+		return ""
+	}
 	runes := []rune(s)
 	if len(runes) <= maxChars {
 		return s
+	}
+	if maxChars == 1 {
+		return string(runes[:1])
 	}
 	return strings.TrimSpace(string(runes[:maxChars-1])) + "..."
 }
 
 func compactPath(p string) string {
 	p = strings.TrimSpace(p)
-	if len(p) <= 44 {
+	runes := []rune(p)
+	if len(runes) <= 44 {
 		return p
 	}
-	return "..." + p[len(p)-41:]
+	return "..." + string(runes[len(runes)-41:])
 }
 
 func capitalizeFirst(s string) string {

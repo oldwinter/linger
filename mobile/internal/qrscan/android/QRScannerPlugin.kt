@@ -27,6 +27,7 @@ import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import org.json.JSONObject
 import java.util.EnumMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -72,7 +73,7 @@ class QRScannerPlugin : MyGoPlugin {
         var rowBuffer: ByteArray? = null
     }
 
-    private val sessions = HashMap<Long, Session>()
+    private val sessions = ConcurrentHashMap<Long, Session>()
 
     init {
         PluginHost.registerView(VIEW_TYPE) { context, id, args ->

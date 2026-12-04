@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -501,6 +502,17 @@ func TestValidateLiveKitEndpoint(t *testing.T) {
 	if err := voice.ValidateLiveKitEndpoint("ftp://livekit.example.com", "https://192.168.1.42:8788"); err == nil {
 		t.Fatal("expected unsupported scheme rejected")
 	}
+	for _, bad := range []string{
+		"",
+		"ws://:7880",
+		"wss://user:secret@livekit.example.com",
+		"wss://livekit.example.com\r\nX-Injected: 1",
+		"wss://livekit.example.com/room with space",
+	} {
+		if err := voice.ValidateLiveKitEndpoint(bad, ""); err == nil {
+			t.Errorf("ValidateLiveKitEndpoint(%q) succeeded unexpectedly", bad)
+		}
+	}
 }
 
 func TestPolicyEvaluationMatrix(t *testing.T) {
@@ -986,4 +998,145 @@ func TestControllerSuspendAndDisconnectZeroGoroutineLeak(t *testing.T) {
 		runtime.GC()
 		return runtime.NumGoroutine() <= baseline+3
 	})
+}
+
+func TestControllerGenerationRaceDisconnectCallbackAndSubtitleCap(t *testing.T) {
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer srv.Close()
+
+	srv.ConfigureVoiceMedia(func(pol *api.VoiceMediaPolicy, st *testutil.VoiceServerState) {
+		pol.VoiceAvailable = boolPtr(true)
+		pol.VoiceMediaSupported = true
+		pol.LiveSupported = boolPtr(true)
+		pol.LiveEnabled = boolPtr(true)
+		st.CredentialTTL = 1100 * time.Millisecond
+	})
+
+	cl := newTestClient(t, srv)
+	perms := &fakePermissionProvider{checkStatus: voice.PermissionGranted}
+	audio := &fakeAudioDevice{}
+	transport := &fakeRoomTransport{}
+
+	ctl := voice.NewController(voice.Dependencies{
+		Client:                func() *api.Client { return cl },
+		TenantID:              func() string { return srv.TenantID },
+		Permissions:           perms,
+		Audio:                 audio,
+		Transport:             transport,
+		CredentialRefreshLead: 100 * time.Millisecond,
+		ReadinessPollInterval: 10 * time.Millisecond,
+	})
+	defer ctl.Close()
+
+	// Nil MyGoAudioPlayback methods must not panic.
+	var nilPB *voice.MyGoAudioPlayback
+	if err := nilPB.WriteSamples([]float32{0.1}, voice.SampleRate, voice.Channels); err != nil {
+		t.Fatalf("nilPB.WriteSamples: %v", err)
+	}
+	nilPB.SetMuted(true)
+	if err := nilPB.Close(); err != nil {
+		t.Fatalf("nilPB.Close: %v", err)
+	}
+
+	// 1. Concurrent credential refresh + participant attribute callbacks + readiness watcher under -race.
+	if err := ctl.Connect(context.Background(), "room_general", "Product Launch", api.VoicePurposeChatLive); err != nil {
+		t.Fatalf("Connect #1: %v", err)
+	}
+	room1 := transport.LastSession()
+	// Make room1 readiness initially false so runReadinessWatcher polls concurrently with refresher.
+	room1.mu.Lock()
+	room1.runtimeReady = false
+	room1.mu.Unlock()
+
+	var attrWG sync.WaitGroup
+	stopAttrs := make(chan struct{})
+	attrWG.Add(1)
+	go func() {
+		defer attrWG.Done()
+		for {
+			select {
+			case <-stopAttrs:
+				return
+			default:
+				room1.cb.OnParticipantAttributesChanged("agent-1", true, map[string]string{
+					"linger.voice_ready_generation": "2",
+					"linger.voice_provider_ready":   "1",
+				})
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+	}()
+
+	waitUntil(t, 4*time.Second, "credential refresh to generation 2", func() bool {
+		return ctl.Snapshot().Generation >= 2
+	})
+	close(stopAttrs)
+	attrWG.Wait()
+
+	// 2. Oversized reply_delta spam must stay bounded.
+	chunkRaw, _ := json.Marshal(api.VoiceLiveRuntimeEvent{
+		Type: "reply_delta",
+		Text: strings.Repeat("a", 8192),
+	})
+	for range 10 {
+		room1.cb.OnDataPacket(api.VoiceLiveDataTopic, "voice-runtime-agent", chunkRaw)
+	}
+	if got := len(ctl.Snapshot().ReplySubtitle); got > 32*1024 {
+		t.Fatalf("ReplySubtitle exceeded 32 KiB cap: len=%d", got)
+	}
+
+	// 3. Reconnect to a new call and ensure late OnDisconnected from room1 does NOT tear down room2.
+	if err := ctl.Connect(context.Background(), "room_general", "Product Launch", api.VoicePurposeChatLive); err != nil {
+		t.Fatalf("Connect #2: %v", err)
+	}
+	room2 := transport.LastSession()
+	if room2 == room1 {
+		t.Fatal("expected distinct session for Connect #2")
+	}
+	room1.cb.OnDisconnected("stale disconnect from old call")
+	time.Sleep(50 * time.Millisecond)
+	if snap := ctl.Snapshot(); snap.Phase != voice.PhaseConnected {
+		t.Fatalf("stale disconnect tore down replacement call: phase=%s err=%s", snap.Phase, snap.ErrorMessage)
+	}
+
+	// 4. Rapid Connect + immediate Disconnect from OnChange exercises wg.Add before active publish.
+	var (
+		ctlRapid  *voice.Controller
+		rapidOnce sync.Once
+	)
+	ctlRapid = voice.NewController(voice.Dependencies{
+		Client:      func() *api.Client { return cl },
+		TenantID:    func() string { return srv.TenantID },
+		Permissions: perms,
+		Audio:       audio,
+		Transport:   transport,
+		OnChange: func() {
+			if ctlRapid != nil && ctlRapid.Snapshot().Phase == voice.PhaseConnected {
+				rapidOnce.Do(func() {
+					go ctlRapid.Disconnect(context.Background())
+				})
+			}
+		},
+	})
+	defer ctlRapid.Close()
+
+	var raceWG sync.WaitGroup
+	raceWG.Add(2)
+	go func() {
+		defer raceWG.Done()
+		for range 5 {
+			_ = ctlRapid.Connect(context.Background(), "room_general", "Product Launch", api.VoicePurposeChatLive)
+		}
+	}()
+	go func() {
+		defer raceWG.Done()
+		for range 10 {
+			ctlRapid.Disconnect(context.Background())
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+	raceWG.Wait()
 }

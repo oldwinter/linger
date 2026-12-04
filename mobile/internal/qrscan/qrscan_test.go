@@ -3,10 +3,13 @@ package qrscan_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -192,12 +195,12 @@ func (f *fakePermProvider) OpenSettings() error {
 }
 
 type fakeSession struct {
-	mu           sync.Mutex
-	destroyed    atomic.Int32
-	torchOn      bool
-	torchErr     error
-	paused       bool
-	cb           qrscan.SessionCallbacks
+	mu        sync.Mutex
+	destroyed atomic.Int32
+	torchOn   bool
+	torchErr  error
+	paused    bool
+	cb        qrscan.SessionCallbacks
 }
 
 func (s *fakeSession) View() ui.NativeWebView { return nil }
@@ -597,5 +600,170 @@ func TestControllerProcessFrameThrottlingAndAsyncDecode(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for async ProcessFrame QR decode")
+	}
+}
+
+func TestDecodeGrayOverflowAndOversizedImageRejection(t *testing.T) {
+	// Integer overflow dimensions must not panic or allocate.
+	if _, err := qrscan.DecodeGray(1<<30, 1<<30, []byte{1, 2, 3}); !errors.Is(err, qrscan.ErrFrameTooLarge) {
+		t.Fatalf("DecodeGray(overflow) = %v, want ErrFrameTooLarge", err)
+	}
+	// Exceeding pixel cap (e.g. 5000x5000 = 25MP > 16MP) must be rejected before allocation.
+	if _, err := qrscan.DecodeGray(5000, 5000, make([]byte, 16)); !errors.Is(err, qrscan.ErrFrameTooLarge) {
+		t.Fatalf("DecodeGray(5000x5000) = %v, want ErrFrameTooLarge", err)
+	}
+	// Craft a valid PNG IHDR claiming 10000x10000 pixels (decompression bomb header).
+	ihdrChunk := []byte{
+		'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x27, 0x10, // width = 10000
+		0x00, 0x00, 0x27, 0x10, // height = 10000
+		0x08, 0x00, 0x00, 0x00, 0x00, // 8-bit grayscale
+	}
+	var pngHeader bytes.Buffer
+	pngHeader.Write([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})
+	_ = binary.Write(&pngHeader, binary.BigEndian, uint32(13))
+	pngHeader.Write(ihdrChunk)
+	_ = binary.Write(&pngHeader, binary.BigEndian, crc32.ChecksumIEEE(ihdrChunk))
+	if _, err := qrscan.DecodeBytes(pngHeader.Bytes()); !errors.Is(err, qrscan.ErrFrameTooLarge) {
+		t.Fatalf("DecodeBytes(10000x10000 PNG bomb) = %v, want ErrFrameTooLarge", err)
+	}
+}
+
+func TestControllerRejectsMalformedOversizedAndControlCharQRPayloads(t *testing.T) {
+	perm := &fakePermProvider{checkStatus: qrscan.PermissionGranted}
+	backend := &fakeBackend{supported: true, autoReady: true}
+
+	var (
+		mu       sync.Mutex
+		lastErr  error
+		lastText string
+	)
+	ctl := qrscan.NewController(qrscan.Dependencies{
+		Backend:           backend,
+		Permissions:       perm,
+		DuplicateCooldown: -1,
+		OnInvalidQR: func(raw string, err error) {
+			mu.Lock()
+			lastText = raw
+			lastErr = err
+			mu.Unlock()
+		},
+	})
+	defer ctl.Shutdown()
+
+	ctl.Open(nil)
+	waitForPhase(t, ctl, qrscan.PhaseScanning)
+
+	// 1. Oversized payload (>8 KiB) must be rejected and preview truncated cleanly.
+	huge := "lingerx://pair?d=" + strings.Repeat("A", 16*1024)
+	ctl.InjectPayload(huge)
+	mu.Lock()
+	gotErr, gotText := lastErr, lastText
+	mu.Unlock()
+	if !errors.Is(gotErr, qrscan.ErrPayloadTooLarge) {
+		t.Fatalf("oversized payload err = %v, want ErrPayloadTooLarge", gotErr)
+	}
+	if len([]rune(gotText)) > 260 {
+		t.Fatalf("oversized InvalidQRText was not truncated: len=%d", len([]rune(gotText)))
+	}
+
+	// 2. Control characters (NUL / CRLF / ANSI ESC) must be rejected and stripped from preview.
+	ctl.InjectPayload("lingerx://pair?v=1\x00\x1b[31m\r\n&host=127.0.0.1")
+	mu.Lock()
+	gotErr, gotText = lastErr, lastText
+	mu.Unlock()
+	if !errors.Is(gotErr, qrscan.ErrInvalidControlChars) {
+		t.Fatalf("control-char payload err = %v, want ErrInvalidControlChars", gotErr)
+	}
+	if strings.ContainsAny(gotText, "\x00\x1b\r\n") {
+		t.Fatalf("sanitized InvalidQRText still contains control chars: %q", gotText)
+	}
+
+	// 3. Invalid base64url / JSON relay URI must keep scanner open and report invalid.
+	ctl.InjectPayload("lingerx://pair?d=!!!not-valid-base64!!!")
+	snap := ctl.Snapshot()
+	if !snap.Open || snap.Phase != qrscan.PhaseScanning || snap.InvalidCount < 3 {
+		t.Fatalf("scanner should stay open after malformed relay URI: %+v", snap)
+	}
+}
+
+type ctxBlockingPermProvider struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (p *ctxBlockingPermProvider) Check(ctx context.Context) (qrscan.PermissionStatus, error) {
+	p.once.Do(func() { close(p.started) })
+	<-ctx.Done()
+	return qrscan.PermissionUnknown, ctx.Err()
+}
+
+func (p *ctxBlockingPermProvider) Request(ctx context.Context) (qrscan.PermissionStatus, error) {
+	return p.Check(ctx)
+}
+
+func (p *ctxBlockingPermProvider) OpenSettings() error { return nil }
+
+func TestControllerConcurrentStartStopCallbacksAndShutdownRaceSafe(t *testing.T) {
+	perm := &fakePermProvider{checkStatus: qrscan.PermissionGranted}
+	backend := &fakeBackend{supported: true, autoReady: true, hasTorch: true, openDelay: 2 * time.Millisecond}
+	ctl := qrscan.NewController(qrscan.Dependencies{
+		Backend:           backend,
+		Permissions:       perm,
+		FrameInterval:     -1,
+		DuplicateCooldown: -1,
+	})
+
+	blank := image.NewGray(image.Rect(0, 0, 80, 80))
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := range 20 {
+				switch (id + j) % 6 {
+				case 0:
+					ctl.Open(nil)
+				case 1:
+					ctl.Retry()
+				case 2:
+					ctl.ProcessFrame(blank)
+				case 3:
+					ctl.ToggleTorch()
+				case 4:
+					ctl.SetSuspended(j%2 == 0)
+				case 5:
+					ctl.Close()
+				}
+				_ = ctl.Snapshot()
+			}
+		}(i)
+	}
+	time.Sleep(15 * time.Millisecond)
+	ctl.Shutdown()
+	wg.Wait()
+
+	// Verify Shutdown cancels a blocked permission re-check on resume cleanly.
+	blockPerm := &ctxBlockingPermProvider{started: make(chan struct{})}
+	denyFirst := &fakePermProvider{checkStatus: qrscan.PermissionDenied}
+	ctl2 := qrscan.NewController(qrscan.Dependencies{
+		Backend:     &fakeBackend{supported: true, autoReady: true},
+		Permissions: denyFirst,
+	})
+	ctl2.Open(nil)
+	waitForPhase(t, ctl2, qrscan.PhasePermissionDenied)
+	ctl2.SetPermissionProvider(blockPerm)
+	ctl2.SetSuspended(false)
+	<-blockPerm.started
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		ctl2.Shutdown()
+		close(shutdownDone)
+	}()
+	select {
+	case <-shutdownDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown blocked on uncanceled permission check")
 	}
 }

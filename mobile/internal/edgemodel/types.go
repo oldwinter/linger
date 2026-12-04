@@ -350,7 +350,11 @@ func QuantizeInt8(vec []float32) ([]byte, float32) {
 	}
 	var maxAbs float32
 	for _, v := range vec {
-		av := float32(math.Abs(float64(v)))
+		fv := float64(v)
+		if math.IsNaN(fv) || math.IsInf(fv, 0) {
+			continue
+		}
+		av := float32(math.Abs(fv))
 		if av > maxAbs {
 			maxAbs = av
 		}
@@ -362,6 +366,11 @@ func QuantizeInt8(vec []float32) ([]byte, float32) {
 	scale := maxAbs / 127.0
 	invScale := 127.0 / maxAbs
 	for i, v := range vec {
+		fv := float64(v)
+		if math.IsNaN(fv) || math.IsInf(fv, 0) {
+			blob[i] = 0
+			continue
+		}
 		q := int(math.Round(float64(v * invScale)))
 		if q > 127 {
 			q = 127
@@ -395,6 +404,9 @@ func CosineSimilarity(a, b []float32) float64 {
 	for i := 0; i < n; i++ {
 		av := float64(a[i])
 		bv := float64(b[i])
+		if math.IsNaN(av) || math.IsInf(av, 0) || math.IsNaN(bv) || math.IsInf(bv, 0) {
+			return 0
+		}
 		dot += av * bv
 		normA += av * av
 		normB += bv * bv
@@ -408,12 +420,15 @@ func CosineSimilarity(a, b []float32) float64 {
 // CosineSimilarityInt8 computes cosine similarity directly against a quantized int8 blob.
 func CosineSimilarityInt8(query []float32, blob []byte, scale float32) float64 {
 	n := len(query)
-	if n == 0 || n != len(blob) || scale == 0 {
+	if n == 0 || n != len(blob) || scale == 0 || math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) {
 		return 0
 	}
 	var dot, normQ, normB float64
 	for i := 0; i < n; i++ {
 		qv := float64(query[i])
+		if math.IsNaN(qv) || math.IsInf(qv, 0) {
+			return 0
+		}
 		bv := float64(int8(blob[i])) * float64(scale)
 		dot += qv * bv
 		normQ += qv * qv

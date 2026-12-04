@@ -78,6 +78,15 @@ type Dependencies struct {
 const (
 	defaultFrameInterval     = 150 * time.Millisecond
 	defaultDuplicateCooldown = 2 * time.Second
+	maxQRPayloadBytes        = 8192
+	maxInvalidQRPreviewRunes = 256
+)
+
+var (
+	// ErrPayloadTooLarge indicates a scanned QR string exceeds the maximum pairing URI size.
+	ErrPayloadTooLarge = errors.New("qrscan: QR payload exceeds maximum allowed size")
+	// ErrInvalidControlChars indicates a scanned QR string contains forbidden ASCII control characters.
+	ErrInvalidControlChars = errors.New("qrscan: QR payload contains control characters")
 )
 
 // Controller manages the QR camera scanner state machine, OS camera permission flow,
@@ -94,11 +103,13 @@ type Controller struct {
 	onInvalidQR       func(raw string, err error)
 
 	open            bool
+	shutdown        bool
 	phase           Phase
 	permission      PermissionStatus
 	gen             uint64
 	win             *mygo.Window
 	session         PreviewSession
+	sessionCtx      context.Context
 	sessionCancel   context.CancelFunc
 	hasTorch        bool
 	torchOn         bool
@@ -113,7 +124,7 @@ type Controller struct {
 	detected        bool
 	pausedBySuspend bool
 
-	decoding    bool
+	decodingGen uint64
 	lastFrameAt time.Time
 	bgWG        sync.WaitGroup
 }
@@ -211,7 +222,7 @@ func (c *Controller) PreviewView() ui.NativeWebView {
 // Calling Open while already open is a no-op to prevent duplicate camera sessions.
 func (c *Controller) Open(win *mygo.Window) {
 	c.mu.Lock()
-	if c.open && c.phase != PhaseClosed && c.phase != PhaseDetected {
+	if c.shutdown || (c.open && c.phase != PhaseClosed && c.phase != PhaseDetected) {
 		c.mu.Unlock()
 		return
 	}
@@ -226,6 +237,7 @@ func (c *Controller) Open(win *mygo.Window) {
 	c.hasTorch = false
 	c.detected = false
 	c.pausedBySuspend = false
+	c.decodingGen = 0
 
 	backend := c.backend
 	if !backend.Supported(win) {
@@ -241,11 +253,15 @@ func (c *Controller) Open(win *mygo.Window) {
 	prevCancel := c.sessionCancel
 	prevSess := c.session
 	ctx, cancel := context.WithCancel(context.Background())
+	c.sessionCtx = ctx
 	c.sessionCancel = cancel
 	c.session = nil
 	c.open = true
 	c.phase = PhaseRequestingPermission
 	c.permission = PermissionUnknown
+	started := c.launchAsyncLocked(func() {
+		c.startFlow(ctx, gen, win, false)
+	})
 	c.mu.Unlock()
 
 	if prevCancel != nil {
@@ -254,16 +270,17 @@ func (c *Controller) Open(win *mygo.Window) {
 	if prevSess != nil {
 		prevSess.Destroy()
 	}
+	if !started {
+		cancel()
+		return
+	}
 	c.notify()
-	c.launchAsync(func() {
-		c.startFlow(ctx, gen, win, false)
-	})
 }
 
 // Retry re-runs permission verification and camera startup from denied, error, or unsupported states.
 func (c *Controller) Retry() {
 	c.mu.Lock()
-	if !c.open {
+	if c.shutdown || !c.open {
 		c.mu.Unlock()
 		return
 	}
@@ -277,6 +294,7 @@ func (c *Controller) Retry() {
 	c.hasTorch = false
 	c.detected = false
 	c.pausedBySuspend = false
+	c.decodingGen = 0
 
 	if !backend.Supported(win) {
 		c.phase = PhaseUnsupported
@@ -290,9 +308,13 @@ func (c *Controller) Retry() {
 	prevCancel := c.sessionCancel
 	prevSess := c.session
 	ctx, cancel := context.WithCancel(context.Background())
+	c.sessionCtx = ctx
 	c.sessionCancel = cancel
 	c.session = nil
 	c.phase = PhaseRequestingPermission
+	started := c.launchAsyncLocked(func() {
+		c.startFlow(ctx, gen, win, true)
+	})
 	c.mu.Unlock()
 
 	if prevCancel != nil {
@@ -301,18 +323,22 @@ func (c *Controller) Retry() {
 	if prevSess != nil {
 		prevSess.Destroy()
 	}
+	if !started {
+		cancel()
+		return
+	}
 	c.notify()
-	c.launchAsync(func() {
-		c.startFlow(ctx, gen, win, true)
-	})
 }
 
 // OpenSettings opens the OS settings page so the user can grant camera access.
 func (c *Controller) OpenSettings() {
 	c.mu.Lock()
+	if c.shutdown {
+		c.mu.Unlock()
+		return
+	}
 	perm := c.perm
-	c.mu.Unlock()
-	c.launchAsync(func() {
+	c.launchAsyncLocked(func() {
 		if err := perm.OpenSettings(); err != nil {
 			c.mu.Lock()
 			if c.open && c.phase == PhasePermissionDenied {
@@ -322,22 +348,25 @@ func (c *Controller) OpenSettings() {
 			c.notify()
 		}
 	})
+	c.mu.Unlock()
 }
 
 // ToggleTorch switches the device camera flashlight when supported by the active session.
 func (c *Controller) ToggleTorch() {
 	c.mu.Lock()
 	sess := c.session
-	if !c.open || sess == nil || !c.hasTorch {
+	if c.shutdown || !c.open || sess == nil || !c.hasTorch {
 		c.mu.Unlock()
 		return
 	}
 	next := !c.torchOn
 	gen := c.gen
-	c.mu.Unlock()
-
-	c.launchAsync(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	parentCtx := c.sessionCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	c.launchAsyncLocked(func() {
+		ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
 		defer cancel()
 		if err := sess.SetTorch(ctx, next); err != nil {
 			return
@@ -349,12 +378,20 @@ func (c *Controller) ToggleTorch() {
 		c.mu.Unlock()
 		c.notify()
 	})
+	c.mu.Unlock()
 }
 
 // Close closes the scanner overlay and synchronously releases any active camera session.
 func (c *Controller) Close() {
+	c.closeInternal(false)
+}
+
+func (c *Controller) closeInternal(permanent bool) {
 	c.mu.Lock()
 	wasOpen := c.open || c.session != nil || c.phase != PhaseClosed
+	if permanent {
+		c.shutdown = true
+	}
 	c.gen++
 	c.open = false
 	c.phase = PhaseClosed
@@ -365,8 +402,10 @@ func (c *Controller) Close() {
 	c.errorCode = ""
 	c.errorMsg = ""
 	c.pausedBySuspend = false
+	c.decodingGen = 0
 	cancel := c.sessionCancel
 	c.sessionCancel = nil
+	c.sessionCtx = nil
 	sess := c.session
 	c.session = nil
 	c.mu.Unlock()
@@ -382,9 +421,9 @@ func (c *Controller) Close() {
 	}
 }
 
-// Shutdown closes any active scanner session and waits for background goroutines to exit.
+// Shutdown permanently closes any active scanner session and waits for background goroutines to exit.
 func (c *Controller) Shutdown() {
-	c.Close()
+	c.closeInternal(true)
 	c.bgWG.Wait()
 }
 
@@ -400,9 +439,11 @@ func (c *Controller) SetSuspended(suspended bool) {
 		c.gen++
 		c.pausedBySuspend = true
 		c.torchOn = false
+		c.decodingGen = 0
 		c.phase = PhaseStarting
 		cancel := c.sessionCancel
 		c.sessionCancel = nil
+		c.sessionCtx = nil
 		sess := c.session
 		c.session = nil
 		c.mu.Unlock()
@@ -418,7 +459,7 @@ func (c *Controller) SetSuspended(suspended bool) {
 	}
 
 	c.mu.Lock()
-	if !c.open {
+	if c.shutdown || !c.open {
 		c.mu.Unlock()
 		return
 	}
@@ -427,43 +468,77 @@ func (c *Controller) SetSuspended(suspended bool) {
 		win := c.win
 		c.gen++
 		gen := c.gen
+		prevCancel := c.sessionCancel
+		prevSess := c.session
 		ctx, cancel := context.WithCancel(context.Background())
+		c.sessionCtx = ctx
 		c.sessionCancel = cancel
+		c.session = nil
 		c.phase = PhaseStarting
-		c.mu.Unlock()
-		c.notify()
-		c.launchAsync(func() {
+		started := c.launchAsyncLocked(func() {
 			c.startFlow(ctx, gen, win, false)
 		})
+		c.mu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+		}
+		if prevSess != nil {
+			prevSess.Destroy()
+		}
+		if !started {
+			cancel()
+			return
+		}
+		c.notify()
 		return
 	}
 	if c.phase == PhasePermissionDenied {
 		win := c.win
 		gen := c.gen
 		perm := c.perm
-		c.mu.Unlock()
-		c.launchAsync(func() {
-			st, err := perm.Check(context.Background())
-			if err != nil || st != PermissionGranted {
+		prevCancel := c.sessionCancel
+		checkCtx, checkCancel := context.WithCancel(context.Background())
+		c.sessionCtx = checkCtx
+		c.sessionCancel = checkCancel
+		started := c.launchAsyncLocked(func() {
+			st, err := perm.Check(checkCtx)
+			if err != nil || checkCtx.Err() != nil || st != PermissionGranted {
 				return
 			}
 			c.mu.Lock()
-			if !c.open || c.gen != gen || c.phase != PhasePermissionDenied {
+			if c.shutdown || !c.open || c.gen != gen || c.phase != PhasePermissionDenied {
 				c.mu.Unlock()
 				return
 			}
 			c.gen++
 			nextGen := c.gen
+			oldCancel := c.sessionCancel
+			oldSess := c.session
 			ctx, cancel := context.WithCancel(context.Background())
+			c.sessionCtx = ctx
 			c.sessionCancel = cancel
+			c.session = nil
 			c.permission = PermissionGranted
 			c.phase = PhaseStarting
 			c.errorCode = ""
 			c.errorMsg = ""
 			c.mu.Unlock()
+			if oldCancel != nil {
+				oldCancel()
+			}
+			if oldSess != nil {
+				oldSess.Destroy()
+			}
 			c.notify()
 			c.startFlow(ctx, nextGen, win, false)
 		})
+		c.mu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+		}
+		if !started {
+			checkCancel()
+		}
 		return
 	}
 	c.mu.Unlock()
@@ -476,24 +551,24 @@ func (c *Controller) ProcessFrame(img image.Image) {
 		return
 	}
 	c.mu.Lock()
-	if !c.open || c.detected || (c.phase != PhaseScanning && c.phase != PhaseStarting) {
+	if c.shutdown || !c.open || c.detected || (c.phase != PhaseScanning && c.phase != PhaseStarting) {
 		c.mu.Unlock()
 		return
 	}
 	now := c.nowFn()
-	if c.decoding || (c.frameInterval > 0 && !c.lastFrameAt.IsZero() && now.Sub(c.lastFrameAt) < c.frameInterval) {
+	if c.decodingGen == c.gen || (c.frameInterval > 0 && !c.lastFrameAt.IsZero() && now.Sub(c.lastFrameAt) < c.frameInterval) {
 		c.mu.Unlock()
 		return
 	}
-	c.decoding = true
-	c.lastFrameAt = now
 	gen := c.gen
-	c.mu.Unlock()
-
-	c.launchAsync(func() {
+	c.decodingGen = gen
+	c.lastFrameAt = now
+	started := c.launchAsyncLocked(func() {
 		defer func() {
 			c.mu.Lock()
-			c.decoding = false
+			if c.decodingGen == gen {
+				c.decodingGen = 0
+			}
 			c.mu.Unlock()
 		}()
 		txt, err := DecodeImage(img)
@@ -502,6 +577,10 @@ func (c *Controller) ProcessFrame(img image.Image) {
 		}
 		c.handleQRForGen(gen, txt)
 	})
+	if !started {
+		c.decodingGen = 0
+	}
+	c.mu.Unlock()
 }
 
 // InjectFrame synchronously decodes a synthetic or captured QR image frame and feeds the
@@ -662,7 +741,7 @@ func (c *Controller) startFlow(ctx context.Context, gen uint64, win *mygo.Window
 }
 
 func (c *Controller) handleQRForGen(gen uint64, raw string) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.Trim(raw, " \t")
 	if trimmed == "" {
 		return
 	}
@@ -671,7 +750,12 @@ func (c *Controller) handleQRForGen(gen uint64, raw string) {
 		payload  discovery.PairingPayload
 		parseErr error
 	)
-	if discovery.IsRelayPairingURI(trimmed) {
+	switch {
+	case len(trimmed) > maxQRPayloadBytes:
+		parseErr = ErrPayloadTooLarge
+	case containsControlChar(trimmed):
+		parseErr = ErrInvalidControlChars
+	case discovery.IsRelayPairingURI(trimmed):
 		var relayPayload discovery.RelayPairingPayload
 		relayPayload, parseErr = discovery.ParseRelayPairingURI(trimmed)
 		if parseErr == nil {
@@ -687,7 +771,7 @@ func (c *Controller) handleQRForGen(gen uint64, raw string) {
 				HostKey:  relayPayload.HostKey,
 			}
 		}
-	} else {
+	default:
 		payload, parseErr = discovery.ParsePairingURI(trimmed)
 	}
 
@@ -698,21 +782,22 @@ func (c *Controller) handleQRForGen(gen uint64, raw string) {
 	}
 
 	if parseErr != nil {
+		preview := sanitizeInvalidQRPreview(trimmed, maxInvalidQRPreviewRunes)
 		now := c.nowFn()
-		if trimmed == c.lastInvalidText && c.duplicateCooldown > 0 && !c.lastInvalidAt.IsZero() && now.Sub(c.lastInvalidAt) < c.duplicateCooldown {
+		if preview == c.lastInvalidText && c.duplicateCooldown > 0 && !c.lastInvalidAt.IsZero() && now.Sub(c.lastInvalidAt) < c.duplicateCooldown {
 			c.mu.Unlock()
 			return
 		}
-		c.lastInvalidText = trimmed
+		c.lastInvalidText = preview
 		c.lastInvalidAt = now
-		c.invalidQRText = trimmed
+		c.invalidQRText = preview
 		c.invalidQRError = parseErr.Error()
 		c.invalidCount++
 		onInvalid := c.onInvalidQR
 		c.mu.Unlock()
 		c.notify()
 		if onInvalid != nil {
-			onInvalid(trimmed, parseErr)
+			onInvalid(preview, parseErr)
 		}
 		return
 	}
@@ -726,9 +811,11 @@ func (c *Controller) handleQRForGen(gen uint64, raw string) {
 	c.invalidQRError = ""
 	c.hasTorch = false
 	c.torchOn = false
+	c.decodingGen = 0
 	c.gen++
 	cancel := c.sessionCancel
 	c.sessionCancel = nil
+	c.sessionCtx = nil
 	sess := c.session
 	c.session = nil
 	onScanned := c.onPairingScanned
@@ -746,6 +833,38 @@ func (c *Controller) handleQRForGen(gen uint64, raw string) {
 	}
 }
 
+func containsControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeInvalidQRPreview(raw string, maxRunes int) string {
+	var b strings.Builder
+	b.Grow(min(len(raw), maxRunes))
+	count := 0
+	truncated := false
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		if count >= maxRunes {
+			truncated = true
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	out := strings.TrimSpace(b.String())
+	if truncated {
+		return out + "..."
+	}
+	return out
+}
+
 func (c *Controller) notify() {
 	c.mu.Lock()
 	fn := c.onChange
@@ -755,10 +874,14 @@ func (c *Controller) notify() {
 	}
 }
 
-func (c *Controller) launchAsync(fn func()) {
+func (c *Controller) launchAsyncLocked(fn func()) bool {
+	if c.shutdown {
+		return false
+	}
 	c.bgWG.Add(1)
 	go func() {
 		defer c.bgWG.Done()
 		fn()
 	}()
+	return true
 }

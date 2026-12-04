@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -35,6 +37,10 @@ func RequestPushGrant(ctx context.Context, httpClient *http.Client, serviceURL, 
 	if base == "" {
 		base = DefaultPushServiceURL
 	}
+	allowLoopbackHTTP := httpClient != nil && isLoopbackServiceURL(base)
+	if err := validateEndpointPolicy(base, allowLoopbackHTTP); err != nil {
+		return PushGrantResponse{}, err
+	}
 	if strings.TrimSpace(expoToken) == "" {
 		return PushGrantResponse{}, errors.New("api: push token is required")
 	}
@@ -57,18 +63,31 @@ func RequestPushGrant(ctx context.Context, httpClient *http.Client, serviceURL, 
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", UserAgent)
 
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{
+		Timeout:       15 * time.Second,
+		CheckRedirect: disallowRedirects,
 	}
-	resp, err := httpClient.Do(req)
+	if httpClient != nil {
+		cloned := *httpClient
+		if cloned.Timeout <= 0 {
+			cloned.Timeout = 15 * time.Second
+		}
+		cloned.CheckRedirect = disallowRedirects
+		client = &cloned
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return PushGrantResponse{}, err
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	const maxPushGrantBytes int64 = 64 * 1024
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxPushGrantBytes+1))
 	if err != nil {
 		return PushGrantResponse{}, err
+	}
+	if int64(len(raw)) > maxPushGrantBytes {
+		return PushGrantResponse{}, errors.New("api: push grant response exceeds safety limit")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return PushGrantResponse{}, parseAPIError(resp.StatusCode, raw)
@@ -81,6 +100,19 @@ func RequestPushGrant(ctx context.Context, httpClient *http.Client, serviceURL, 
 		return PushGrantResponse{}, errors.New("api: push service returned empty grant")
 	}
 	return out, nil
+}
+
+func isLoopbackServiceURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // PutPhonePushGrant registers a sealed Push Service grant with TeamHub

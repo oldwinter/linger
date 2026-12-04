@@ -23,7 +23,7 @@ type audioStreamBasicDescription struct {
 	bytesPerFrame    uint32
 	channelsPerFrame uint32
 	bitsPerChannel   uint32
-	reserved         uint32
+	_                uint32 // C AudioStreamBasicDescription.mReserved ABI padding
 }
 
 type audioQueueBuffer struct {
@@ -37,13 +37,13 @@ type audioQueueBuffer struct {
 }
 
 const (
-	kAudioFormatLinearPCM     = 0x6C70636D // 'lpcm'
-	kAudioFormatFlagIsFloat   = 1
-	kAudioFormatFlagIsPacked  = 8
-	darwinInputBufferCount    = 6
-	darwinDispatchTimeNow     = 0
-	darwinWaitSlice           = 80 * time.Millisecond
-	darwinStallLimit          = 25 // ~2s with zero buffers implies hardware/permission loss
+	kAudioFormatLinearPCM    = 0x6C70636D // 'lpcm'
+	kAudioFormatFlagIsFloat  = 1
+	kAudioFormatFlagIsPacked = 8
+	darwinInputBufferCount   = 6
+	darwinDispatchTimeNow    = 0
+	darwinWaitSlice          = 80 * time.Millisecond
+	darwinStallLimit         = 25 // ~2s with zero buffers implies hardware/permission loss
 )
 
 type darwinCCaller struct{ args [6]uintptr }
@@ -163,7 +163,7 @@ func openPlatformCapture(ctx context.Context, sampleRate, channels, frameSamples
 			_ = d.Close()
 			return nil, fmt.Errorf("voice: AudioQueueAllocateBuffer failed (OSStatus %d)", st)
 		}
-		if st := int32(d.cc.call(audioQueueEnqueueBufferIn, d.q, uintptr(unsafe.Pointer(d.bufs[i])), 0, 0)); st != 0 {
+		if st := int32(d.cc.call(audioQueueEnqueueBufferIn, d.q, uintptr(unsafe.Pointer(d.bufs[i])), 0, 0)); st != 0 { //nolint:gosec // CoreAudio C FFI pointer pass
 			_ = d.Close()
 			return nil, fmt.Errorf("voice: AudioQueueEnqueueBuffer failed (OSStatus %d)", st)
 		}
@@ -213,9 +213,9 @@ func (d *darwinAudioCapture) ReadFrame(ctx context.Context) (AudioFrame, error) 
 		}
 		samples := make([]float32, sampleCount)
 		if sampleCount > 0 && b.audioData != nil {
-			copy(samples, unsafe.Slice((*float32)(b.audioData), sampleCount))
+			copy(samples, unsafe.Slice((*float32)(b.audioData), sampleCount)) //nolint:gosec // CoreAudio C FFI PCM buffer view bounded by frameSamples*channels
 		}
-		st := int32(d.cc.call(audioQueueEnqueueBufferIn, d.q, uintptr(unsafe.Pointer(b)), 0, 0))
+		st := int32(d.cc.call(audioQueueEnqueueBufferIn, d.q, uintptr(unsafe.Pointer(b)), 0, 0)) //nolint:gosec // CoreAudio C FFI pointer pass
 		d.ioMu.Unlock()
 
 		if st != 0 && !d.closed.Load() {
@@ -235,8 +235,12 @@ func (d *darwinAudioCapture) ReadFrame(ctx context.Context) (AudioFrame, error) 
 func (d *darwinAudioCapture) Close() error {
 	d.closeOp.Do(func() {
 		d.closed.Store(true)
-		// Wake any blocked ReadFrame wait slice immediately.
-		d.cc.call(dispatchSemaphoreSignalIn, d.sema)
+		// Wake any blocked ReadFrame wait slice immediately using a stack-local
+		// caller so Close never races on d.cc.args with ReadFrame under d.ioMu.
+		if d.sema != 0 {
+			var cc darwinCCaller
+			cc.call(dispatchSemaphoreSignalIn, d.sema)
+		}
 		d.ioMu.Lock()
 		defer d.ioMu.Unlock()
 		if d.q != 0 {

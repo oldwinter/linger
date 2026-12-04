@@ -5,6 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,4 +246,281 @@ func TestDirectTeamHubLoginRenewAndFailover(t *testing.T) {
 	if client.Token() != "" {
 		t.Fatal("expected token cleared after Logout")
 	}
+}
+
+func TestAPIErrorAndClientNilSafetyAndEndpointValidation(t *testing.T) {
+	var nilErr *api.APIError
+	if got := nilErr.Error(); got != "" {
+		t.Fatalf("(*APIError)(nil).Error() = %q, want empty", got)
+	}
+	var nilClient *api.Client
+	nilClient.CloseIdleConnections()
+	if err := nilClient.Close(); err != nil {
+		t.Fatalf("(*Client)(nil).Close() = %v", err)
+	}
+
+	badBaseURLs := []string{
+		"https://",
+		"https:///only-path",
+		"https://user:secret@host.example.com",
+		"https://host.example.com?token=abc",
+		"https://host.example.com#frag",
+		"https://host.example.com\r\nX-Test: 1",
+		"ftp://host.example.com",
+	}
+	for _, raw := range badBaseURLs {
+		if _, err := api.NewClient(api.ClientConfig{BaseURL: raw, AllowPlainHTTP: true}); err == nil {
+			t.Errorf("NewClient(%q) succeeded unexpectedly", raw)
+		}
+	}
+}
+
+func TestRequestPathAuthorityHijackAndCredentialRedaction(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		// Echo sensitive headers back in a 500 error body to test redaction.
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"code":"UPSTREAM_ERR","message":"failed auth Bearer super_secret_bearer_token_999 cookie teamhub_session=sess_secret_val token lmc_secretcompaniontoken123456 url https://alice:hunter2@host.local/?api_key=key_secret_99"}}`))
+	}))
+	defer srv.Close()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        srv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "lmc_secretcompaniontoken123456",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	// Authority-hijacking and malformed paths must be rejected before any HTTP call.
+	for _, badPath := range []string{
+		"",
+		"@evil.example.com/steal",
+		".evil.example.com/steal",
+		"//evil.example.com/steal",
+		"/\\evil.example.com/steal",
+		"/v0/me\r\nX-Injected: 1",
+	} {
+		if err := client.DoJSON(context.Background(), http.MethodGet, badPath, nil, nil); err == nil {
+			t.Errorf("DoJSON(%q) succeeded unexpectedly", badPath)
+		}
+		if _, _, err := client.DoBytes(context.Background(), http.MethodGet, badPath, nil, nil); err == nil {
+			t.Errorf("DoBytes(%q) succeeded unexpectedly", badPath)
+		}
+		if resp, err := client.OpenSSE(context.Background(), badPath); err == nil {
+			_ = resp.Body.Close()
+			t.Errorf("OpenSSE(%q) succeeded unexpectedly", badPath)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("malformed paths must not reach network, hits=%d", hits.Load())
+	}
+
+	// Upstream error echoing secrets must be redacted in both APIError and PresentError.
+	err = client.DoJSON(context.Background(), http.MethodGet, "/v0/me", nil, nil)
+	if err == nil {
+		t.Fatal("expected 500 error")
+	}
+	presented := api.PresentError(err)
+	for _, leak := range []string{
+		"super_secret_bearer_token_999",
+		"sess_secret_val",
+		"lmc_secretcompaniontoken123456",
+		"hunter2",
+		"key_secret_99",
+	} {
+		if strings.Contains(err.Error(), leak) {
+			t.Errorf("APIError.Error() leaked %q: %s", leak, err.Error())
+		}
+		if strings.Contains(presented, leak) {
+			t.Errorf("PresentError() leaked %q: %s", leak, presented)
+		}
+	}
+}
+
+func TestRequestPushGrantRejectsPlainHTTPAndRedirects(t *testing.T) {
+	// Plain HTTP to non-loopback host must be rejected.
+	if _, err := api.RequestPushGrant(context.Background(), nil, "http://relay.example.com", "ExpoPushToken[abc]", "0123456789abcdef0123456789abcdef", "en"); err == nil {
+		t.Fatal("expected plain HTTP non-loopback push service URL rejected")
+	}
+	// Embedded credentials in push service URL must be rejected.
+	if _, err := api.RequestPushGrant(context.Background(), nil, "https://user:pass@relay.example.com", "ExpoPushToken[abc]", "0123456789abcdef0123456789abcdef", "en"); err == nil {
+		t.Fatal("expected userinfo push service URL rejected")
+	}
+
+	// Redirect must NOT be followed so expo_token is never forwarded to another host.
+	var targetHits atomic.Int32
+	evilTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		_, _ = w.Write([]byte(`{"grant":"stolen","expires_at":"2026-12-31T00:00:00Z"}`))
+	}))
+	defer evilTarget.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evilTarget.URL+"/v1/push/grants", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	if _, err := api.RequestPushGrant(context.Background(), redirector.Client(), redirector.URL, "ExpoPushToken[secret]", "0123456789abcdef0123456789abcdef", "en"); err == nil {
+		t.Fatal("expected redirect response to fail without following")
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target must never receive push token, hits=%d", targetHits.Load())
+	}
+}
+
+func TestTelemetrySSEStreamCancellationAndSizeCap(t *testing.T) {
+	// 1. Oversized multi-line SSE data event (>2 MiB) fails closed without unbounded buffering.
+	bigSSESrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		chunk := "data: " + strings.Repeat("x", 64*1024) + "\n"
+		for range 40 {
+			_, _ = w.Write([]byte(chunk))
+		}
+		_, _ = w.Write([]byte("\n"))
+	}))
+	defer bigSSESrv.Close()
+
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        bigSSESrv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "lmc_test_sse_token_123456",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if err := client.StreamLocalComputerSystemTelemetry(context.Background(), "t_1", "comp_1", func(api.SystemTelemetryView) bool {
+		return true
+	}); err == nil || !strings.Contains(err.Error(), "exceeds safety limit") {
+		t.Fatalf("expected SSE size-limit error, got %v", err)
+	}
+
+	// 2. Context cancellation unblocks an idle SSE stream promptly without leaking body/goroutine.
+	streamStarted := make(chan struct{})
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+	idleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(": keepalive\n\n"))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-streamStarted:
+		default:
+			close(streamStarted)
+		}
+		select {
+		case <-r.Context().Done():
+		case <-blockCh:
+		}
+	}))
+	defer idleSrv.Close()
+
+	idleClient, err := api.NewClient(api.ClientConfig{
+		BaseURL:        idleSrv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          "lmc_test_sse_token_654321",
+		AllowPlainHTTP: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient idle: %v", err)
+	}
+	defer func() { _ = idleClient.Close() }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- idleClient.StreamLocalComputerSystemTelemetry(ctx, "t_1", "comp_1", func(api.SystemTelemetryView) bool {
+			return true
+		})
+	}()
+	<-streamStarted
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on idle SSE cancel, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StreamLocalComputerSystemTelemetry hung after context cancel")
+	}
+}
+
+func TestClientConcurrentTokenHostSwitchAndTOFURaceSafe(t *testing.T) {
+	srv1, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer 1: %v", err)
+	}
+	defer srv1.Close()
+
+	// Concurrent ProbeCompanionTOFU calls must have zero data races on observedFP.
+	var tofuWG sync.WaitGroup
+	for range 4 {
+		tofuWG.Add(1)
+		go func() {
+			defer tofuWG.Done()
+			res, err := api.ProbeCompanionTOFU(context.Background(), srv1.URL, false)
+			if err != nil {
+				t.Errorf("ProbeCompanionTOFU: %v", err)
+				return
+			}
+			if res.ObservedFingerprint != srv1.Fingerprint {
+				t.Errorf("TOFU fp = %q, want %q", res.ObservedFingerprint, srv1.Fingerprint)
+			}
+		}()
+	}
+	tofuWG.Wait()
+
+	// Concurrent SetToken, ProbeAndSelectEndpoint, DoJSON, and AuthenticatedHTTPClient under -race.
+	client, err := api.NewClient(api.ClientConfig{
+		BaseURL:        srv1.URL,
+		FallbackURL:    srv1.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          srv1.ValidToken,
+		TLSFingerprint: srv1.Fingerprint,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	authHTTP := client.AuthenticatedHTTPClient()
+	var wg sync.WaitGroup
+	for i := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ctx := context.Background()
+			for j := range 10 {
+				switch (id + j) % 4 {
+				case 0:
+					client.SetToken(srv1.ValidToken)
+				case 1:
+					_, _ = client.ProbeAndSelectEndpoint(ctx, 500*time.Millisecond)
+				case 2:
+					_, _ = client.GetCompanionInfo(ctx)
+				case 3:
+					req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, client.BaseURL()+"/companion/v1/info", nil)
+					if reqErr == nil {
+						if resp, doErr := authHTTP.Do(req); doErr == nil {
+							_ = resp.Body.Close()
+						}
+					}
+				}
+				_ = client.ActiveEndpoint()
+				_ = client.ActiveRouteTier()
+			}
+		}(i)
+	}
+	wg.Wait()
 }

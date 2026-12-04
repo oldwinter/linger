@@ -3,12 +3,15 @@ package edgemodel_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -323,7 +326,7 @@ func TestScenarioD_GuardAndPolishDraft(t *testing.T) {
 	}
 
 	// Polish fixes typos and spacing while preserving @mentions, /skills, URLs, and inline code.
-	messy := "hey @Scout   pls   check teh deployemnt status for `/deploy --env=prod` at https://example.com/teh"
+	messy := "hey @Scout   pls   check teh deployemnt status for `/deploy --env=prod` at https://example.com/teh" //nolint:misspell // intentional typo fixture
 	polRes, err := em.GuardAndPolishDraft(ctx, messy)
 	if err != nil {
 		t.Fatalf("GuardAndPolishDraft polish: %v", err)
@@ -383,9 +386,255 @@ func TestConcurrentEdgeModelAccessRaceSafe(t *testing.T) {
 				}
 				_, _ = em.StructurePocketNote(ctx, "um remember to check release")
 				_, _ = em.EmbedText(ctx, "release rollout checklist")
-				_, _ = em.GuardAndPolishDraft(ctx, "pls check teh build")
+				_, _ = em.GuardAndPolishDraft(ctx, "pls check teh build") //nolint:misspell // intentional typo fixture
 			}
 		}(i)
 	}
 	wg.Wait()
+}
+
+type blockingProbeEngine struct {
+	name      edgemodel.BackendKind
+	started   chan struct{}
+	release   chan struct{}
+	embedResp [][]float32
+}
+
+func (b *blockingProbeEngine) Name() edgemodel.BackendKind { return b.name }
+
+func (b *blockingProbeEngine) Probe(ctx context.Context) (edgemodel.ProbeResult, error) {
+	if b.started != nil {
+		select {
+		case <-b.started:
+		default:
+			close(b.started)
+		}
+	}
+	if b.release != nil {
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return edgemodel.ProbeResult{}, ctx.Err()
+		}
+	}
+	return edgemodel.ProbeResult{
+		Reachable: true,
+		Backend:   b.name,
+		Models:    []string{string(edgemodel.ModelTinyText05B), string(edgemodel.ModelEmbedMultilingual)},
+	}, nil
+}
+
+func (b *blockingProbeEngine) GenerateText(_ context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+	return edgemodel.TextResponse{Text: strings.Repeat("\u4e2d", 140), Backend: b.name}, nil
+}
+
+func (b *blockingProbeEngine) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return b.embedResp, nil
+}
+
+func TestValidateLoopbackBridgeURLRejectsControlQueryAndFragment(t *testing.T) {
+	bad := []string{
+		"http://127.0.0.1:11435?foo=bar",
+		"http://127.0.0.1:11435#frag",
+		"http://127.0.0.1:11435\r\nX-Injected: 1",
+		"http://localhost:11435\n",
+		"unix:///tmp/edge.sock\x00evil",
+	}
+	for _, raw := range bad {
+		if _, err := edgemodel.ValidateLoopbackBridgeURL(raw); !errors.Is(err, edgemodel.ErrBridgeNotLoopback) {
+			t.Fatalf("ValidateLoopbackBridgeURL(%q) err = %v, want ErrBridgeNotLoopback", raw, err)
+		}
+	}
+}
+
+func TestLocalBridgeEmbedValidationAndFallback(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "DuplicateIndex",
+			body: `{"data":[{"index":0,"embedding":[0.6,0.8]},{"index":0,"embedding":[0.8,0.6]}]}`,
+		},
+		{
+			name: "MismatchedDimensions",
+			body: `{"data":[{"index":0,"embedding":[0.6,0.8]},{"index":1,"embedding":[0.5,0.5,0.5]}]}`,
+		},
+		{
+			name: "EmptyVector",
+			body: `{"data":[{"index":0,"embedding":[0.6,0.8]},{"index":1,"embedding":[]}]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/embeddings" {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(tc.body))
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer srv.Close()
+
+			eng, err := edgemodel.NewLocalBridgeEngine(edgemodel.BackendLlamaCpp, srv.URL)
+			if err != nil {
+				t.Fatalf("NewLocalBridgeEngine: %v", err)
+			}
+			defer eng.Close()
+
+			if _, err := eng.Embed(context.Background(), []string{"first", "second"}); err == nil {
+				t.Fatalf("expected Embed to reject malformed payload %s", tc.name)
+			}
+		})
+	}
+
+	// Custom bridge returning a partial empty element in batch must trigger clean BuiltinEngine fallback.
+	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto"})
+	badBridge := &blockingProbeEngine{
+		name:      edgemodel.BackendMLXSwift,
+		embedResp: [][]float32{{0.6, 0.8}, {}},
+	}
+	em.SetBridgeEngine(badBridge)
+	_ = em.ProbeBridge(context.Background())
+
+	vecs, err := em.EmbedTexts(context.Background(), []string{"first note", "second note"})
+	if err != nil {
+		t.Fatalf("EmbedTexts fallback: %v", err)
+	}
+	if len(vecs) != 2 || len(vecs[0]) != edgemodel.DefaultEmbeddingDim || len(vecs[1]) != edgemodel.DefaultEmbeddingDim {
+		t.Fatalf("expected builtin fallback vectors of dim %d, got lens (%d, %d)", edgemodel.DefaultEmbeddingDim, len(vecs[0]), len(vecs[1]))
+	}
+}
+
+func TestStaleProbeAndDiscoverDoNotClobberConcurrentConfigure(t *testing.T) {
+	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto"})
+	staleBridge := &blockingProbeEngine{
+		name:    edgemodel.BackendMLXSwift,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	em.SetBridgeEngine(staleBridge)
+
+	probeDone := make(chan edgemodel.EngineStatus, 1)
+	go func() {
+		probeDone <- em.ProbeBridge(context.Background())
+	}()
+
+	<-staleBridge.started
+	// Reconfigure to built-in while ProbeBridge is in flight.
+	em.Configure(config.EdgeAIPreferences{Enabled: true, Backend: "builtin", BridgeURL: ""})
+	close(staleBridge.release)
+	<-probeDone
+
+	st := em.Status()
+	if st.BridgeReachable || st.ActiveBackend != edgemodel.BackendBuiltin {
+		t.Fatalf("stale ProbeBridge clobbered newer Configure state: %+v", st)
+	}
+
+	// Same generation guard for DiscoverBridge racing with Configure.
+	discStarted := make(chan struct{})
+	discRelease := make(chan struct{})
+	var startOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startOnce.Do(func() { close(discStarted) })
+		<-discRelease
+		switch r.URL.Path {
+		case "/v1/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "backend": "apple_fm", "thermal_state": "nominal", "battery_safe": true})
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"backend": "apple_fm", "data": []map[string]any{{"id": string(edgemodel.ModelTinyText05B)}}})
+		}
+	}))
+	defer srv.Close()
+
+	em2 := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto"})
+	discDone := make(chan struct{})
+	go func() {
+		defer close(discDone)
+		_, _ = em2.DiscoverBridge(context.Background(), edgemodel.BridgeCandidate{
+			Name:    "slow-apple",
+			Backend: edgemodel.BackendAppleFM,
+			URL:     srv.URL,
+		})
+	}()
+
+	<-discStarted
+	em2.Configure(config.EdgeAIPreferences{Enabled: true, Backend: "builtin", BridgeURL: ""})
+	close(discRelease)
+	<-discDone
+
+	st2 := em2.Status()
+	if st2.BridgeReachable || st2.BridgeURL != "" || st2.ActiveBackend != edgemodel.BackendBuiltin {
+		t.Fatalf("stale DiscoverBridge clobbered newer Configure state: %+v", st2)
+	}
+}
+
+func TestUTF8SafeTruncationAndNonFiniteVectorGuards(t *testing.T) {
+	// 1. BuiltinEngine.GenerateText must preserve valid UTF-8 across multi-byte CJK runes.
+	be := edgemodel.NewBuiltinEngine(edgemodel.DefaultEmbeddingDim)
+	gen, err := be.GenerateText(context.Background(), edgemodel.TextRequest{
+		Prompt:    strings.Repeat("\u4e2d\u6587\u6d4b\u8bd5", 10),
+		MaxTokens: 2,
+	})
+	if err != nil {
+		t.Fatalf("BuiltinEngine.GenerateText: %v", err)
+	}
+	if !utf8.ValidString(gen.Text) {
+		t.Fatalf("truncated GenerateText produced invalid UTF-8: %q", gen.Text)
+	}
+
+	// 2. StructurePocketNote title and TriageDecisionCard bridge summary preserve UTF-8.
+	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto"})
+	longUTF8 := strings.Repeat("\u5b89\u5168\u5ba1\u8ba1\u6d4b\u8bd5", 20)
+	note, err := em.StructurePocketNote(context.Background(), longUTF8)
+	if err != nil {
+		t.Fatalf("StructurePocketNote UTF-8: %v", err)
+	}
+	if !utf8.ValidString(note.Title) {
+		t.Fatalf("StructurePocketNote title has invalid UTF-8: %q", note.Title)
+	}
+
+	utf8Bridge := &blockingProbeEngine{name: edgemodel.BackendAppleFM}
+	em.SetBridgeEngine(utf8Bridge)
+	_ = em.ProbeBridge(context.Background())
+	triage, err := em.TriageDecisionCard(context.Background(), edgemodel.DecisionTriageInput{
+		Kind:    "runtime_permission",
+		Title:   "Review long path",
+		Tool:    "shell",
+		Command: "go test ./...",
+		Cwd:     "/" + strings.Repeat("\u76ee\u5f55/", 20) + "app",
+	})
+	if err != nil {
+		t.Fatalf("TriageDecisionCard UTF-8: %v", err)
+	}
+	for _, b := range triage.Bullets {
+		if !utf8.ValidString(b) {
+			t.Fatalf("TriageDecisionCard bullet has invalid UTF-8: %q", b)
+		}
+	}
+
+	// 3. QuantizeInt8 and CosineSimilarity guard against NaN and Inf inputs.
+	nan := float32(math.NaN())
+	inf := float32(math.Inf(1))
+	blob, scale := edgemodel.QuantizeInt8([]float32{nan, inf, 0.5, -0.5})
+	if len(blob) != 4 || math.IsNaN(float64(scale)) || math.IsInf(float64(scale), 0) || scale == 0 {
+		t.Fatalf("QuantizeInt8 produced invalid output for non-finite input: blob=%v scale=%v", blob, scale)
+	}
+	if blob[0] != 0 || blob[1] != 0 {
+		t.Fatalf("expected non-finite elements quantized to 0, got %v", blob)
+	}
+	if sim := edgemodel.CosineSimilarity([]float32{nan, 1}, []float32{1, 1}); sim != 0 {
+		t.Fatalf("CosineSimilarity with NaN = %v, want 0", sim)
+	}
+	if sim := edgemodel.CosineSimilarity([]float32{inf, 1}, []float32{1, 1}); sim != 0 {
+		t.Fatalf("CosineSimilarity with Inf = %v, want 0", sim)
+	}
+	if sim := edgemodel.CosineSimilarityInt8([]float32{1, 0, 0, 0}, blob, nan); sim != 0 {
+		t.Fatalf("CosineSimilarityInt8 with NaN scale = %v, want 0", sim)
+	}
+	if sim := edgemodel.CosineSimilarityInt8([]float32{nan, 0, 0, 0}, blob, scale); sim != 0 {
+		t.Fatalf("CosineSimilarityInt8 with NaN query = %v, want 0", sim)
+	}
 }

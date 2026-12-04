@@ -262,12 +262,17 @@ private final class QRScannerPreviewView: UIView, AVCaptureMetadataOutputObjects
 
 /// Native iOS AVFoundation live preview + hardware QR metadata scanner plugin for LingerX Mobile.
 final class QRScannerPlugin: MyGoPlugin {
+    private let viewsLock = NSLock()
     private var views: [Int: QRScannerPreviewView] = [:]
 
     init() {
         PluginHost.registerView("linger_qr_scanner") { [weak self] id, args in
             let view = QRScannerPreviewView(id: id)
-            self?.views[id] = view
+            if let self {
+                self.viewsLock.lock()
+                self.views[id] = view
+                self.viewsLock.unlock()
+            }
             view.start(front: args["front"] as? Bool ?? false)
             return view
         }
@@ -277,7 +282,13 @@ final class QRScannerPlugin: MyGoPlugin {
         guard let id = args["id"] as? Int else {
             return reply(.failure(PluginFailure("InvalidArgs", "Missing scanner view id")))
         }
-        guard let view = views[id] else {
+        viewsLock.lock()
+        let view = views[id]
+        if method == "dispose" {
+            views[id] = nil
+        }
+        viewsLock.unlock()
+        guard let view else {
             if method == "dispose" {
                 return reply(.success(nil))
             }
@@ -292,7 +303,6 @@ final class QRScannerPlugin: MyGoPlugin {
             view.setPaused(paused)
             reply(.success(nil))
         case "dispose":
-            views[id] = nil
             view.stop()
             reply(.success(nil))
         default:

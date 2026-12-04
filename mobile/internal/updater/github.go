@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"path"
 	"runtime"
 	"strings"
 	"time"
@@ -86,6 +85,7 @@ func FetchLatestRelease(
 
 	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
 	if resp.StatusCode == http.StatusNotModified {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		if cachedRelease == nil {
 			return CheckResult{}, newUpdateError(ErrCodeInvalidRelease, "received 304 Not Modified without cached release metadata", nil)
 		}
@@ -101,18 +101,25 @@ func FetchLatestRelease(
 
 	if resp.StatusCode == http.StatusTooManyRequests ||
 		(resp.StatusCode == http.StatusForbidden && resp.Header.Get("X-RateLimit-Remaining") == "0") {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return CheckResult{}, newUpdateError(ErrCodeRateLimited, "GitHub API rate limit exceeded; try again later", nil)
 	}
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return CheckResult{}, newUpdateError(ErrCodeInvalidRelease, "no published release found", nil)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return CheckResult{}, newUpdateError(ErrCodeNetwork, fmt.Sprintf("GitHub Releases returned HTTP %d", resp.StatusCode), nil)
 	}
 
-	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	const maxReleaseBodyBytes int64 = 4 * 1024 * 1024
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxReleaseBodyBytes+1))
 	if err != nil {
 		return CheckResult{}, newUpdateError(ErrCodeNetwork, "failed to read GitHub Releases response", err)
+	}
+	if int64(len(rawBody)) > maxReleaseBodyBytes {
+		return CheckResult{}, newUpdateError(ErrCodeFileTooLarge, "GitHub Releases response exceeds maximum allowed size", nil)
 	}
 
 	var payload githubReleasePayload
@@ -157,7 +164,7 @@ func FetchLatestRelease(
 	}
 
 	htmlURL := strings.TrimSpace(payload.HTMLURL)
-	if htmlURL == "" {
+	if htmlURL == "" || ValidateURL(htmlURL, false) != nil {
 		htmlURL = DefaultReleasePageURL
 	}
 	displayName := strings.TrimSpace(payload.Name)
@@ -226,6 +233,7 @@ func FetchExpectedSHA256(
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return "", newUpdateError(ErrCodeChecksumFetch, fmt.Sprintf("SHA256SUMS.txt returned HTTP %d", resp.StatusCode), nil)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, DefaultMaxChecksumsBytes+1))
@@ -245,12 +253,19 @@ func FetchExpectedSHA256(
 
 // ParseSHA256Sums extracts the lowercase 64-character SHA-256 hex digest for assetName
 // from standard sha256sum output ("<hash>  <filename>" or "<hash> *<filename>").
+// Entries containing path traversal or directory prefixes are rejected, and
+// conflicting duplicate entries for the same asset fail closed.
 func ParseSHA256Sums(content, assetName string) (string, bool) {
-	want := strings.ToLower(path.Base(strings.TrimSpace(assetName)))
-	if want == "" || want == "." || want == "/" {
+	want, ok := sanitizeChecksumFilename(assetName)
+	if !ok {
 		return "", false
 	}
 	sc := bufio.NewScanner(strings.NewReader(content))
+	sc.Buffer(make([]byte, 0, 64*1024), int(DefaultMaxChecksumsBytes)+1)
+	var (
+		matchedDigest string
+		found         bool
+	)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -268,11 +283,41 @@ func ParseSHA256Sums(content, assetName string) (string, bool) {
 		rest := strings.TrimSpace(line[len(fields[0]):])
 		rest = strings.TrimPrefix(rest, "*")
 		rest = strings.TrimPrefix(rest, "./")
-		if strings.ToLower(path.Base(rest)) == want {
-			return digest, true
+		entryName, entryOK := sanitizeChecksumFilename(rest)
+		if !entryOK {
+			continue
+		}
+		if entryName == want {
+			if found && matchedDigest != digest {
+				return "", false
+			}
+			matchedDigest = digest
+			found = true
 		}
 	}
-	return "", false
+	if sc.Err() != nil {
+		return "", false
+	}
+	return matchedDigest, found
+}
+
+// sanitizeChecksumFilename validates that name is a plain release filename
+// without directory separators, path traversal segments, or control characters,
+// returning its canonical lowercase form.
+func sanitizeChecksumFilename(name string) (string, bool) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed == "." || trimmed == ".." {
+		return "", false
+	}
+	if strings.ContainsAny(trimmed, "/\\") || strings.Contains(trimmed, "..") {
+		return "", false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "", false
+		}
+	}
+	return strings.ToLower(trimmed), true
 }
 
 // MatchAPKAsset selects the best Android APK asset for supportedABIs.
@@ -450,7 +495,19 @@ func newSafeHTTPClient(base *http.Client, allowHTTP bool, timeout time.Duration)
 			if len(via) >= 10 {
 				return newUpdateError(ErrCodeNetwork, "too many redirects while downloading update", nil)
 			}
-			if err := ValidateURL(req.URL.String(), allowHTTP); err != nil {
+			if req.URL == nil {
+				return newUpdateError(ErrCodeInsecureURL, "redirect target URL is empty", nil)
+			}
+			// Never allow an HTTPS -> HTTP scheme downgrade across redirects even
+			// when allowHTTP is enabled for local HTTP test endpoints.
+			hopAllowHTTP := allowHTTP
+			for _, prev := range via {
+				if prev != nil && prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") {
+					hopAllowHTTP = false
+					break
+				}
+			}
+			if err := ValidateURL(req.URL.String(), hopAllowHTTP); err != nil {
 				return err
 			}
 			if len(via) > 0 {

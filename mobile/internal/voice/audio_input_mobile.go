@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 )
@@ -54,6 +55,11 @@ func openPlatformCapture(ctx context.Context, sampleRate, channels, frameSamples
 	}
 
 	capStream.offFrame = p.On("frame", func(data []byte) {
+		select {
+		case <-capStream.done:
+			return
+		default:
+		}
 		var ev mobileMicFrameEvent
 		if json.Unmarshal(data, &ev) != nil || ev.PCM == "" {
 			return
@@ -153,7 +159,9 @@ func (m *mobileAudioCapture) Close() error {
 	m.closeOnce.Do(func() {
 		close(m.done)
 		m.cleanupListeners()
-		_ = mygo.Native(mobileMicPluginID).Call(context.Background(), "stop", nil, nil)
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = mygo.Native(mobileMicPluginID).Call(stopCtx, "stop", nil, nil)
 	})
 	return nil
 }

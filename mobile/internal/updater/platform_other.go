@@ -22,7 +22,7 @@ func NewDefaultPlatform() Platform {
 }
 
 func (nonAndroidPlatform) AppInfo(_ context.Context) (AppInfo, error) {
-	cacheDir := ""
+	var cacheDir string
 	if dir, err := mygo.App.Path(mygo.PathCache); err == nil && strings.TrimSpace(dir) != "" {
 		cacheDir = dir
 	} else {

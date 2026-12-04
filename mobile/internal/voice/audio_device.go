@@ -90,7 +90,7 @@ func NewMyGoAudioPlayback(sampleRate, channels int) *MyGoAudioPlayback {
 
 // WriteSamples appends decoded PCM frames to the live playback ring buffer.
 func (p *MyGoAudioPlayback) WriteSamples(samples []float32, sampleRate, channels int) error {
-	if len(samples) == 0 {
+	if p == nil || p.dec == nil || len(samples) == 0 {
 		return nil
 	}
 	if sampleRate != p.dec.rate || channels != p.dec.channels {
@@ -101,13 +101,21 @@ func (p *MyGoAudioPlayback) WriteSamples(samples []float32, sampleRate, channels
 
 // SetMuted silences output without tearing down the underlying audio session.
 func (p *MyGoAudioPlayback) SetMuted(muted bool) {
+	if p == nil || p.dec == nil {
+		return
+	}
 	p.dec.SetMuted(muted)
 }
 
 // Close stops playback and unblocks the decoder goroutine synchronously.
 func (p *MyGoAudioPlayback) Close() error {
+	if p == nil {
+		return nil
+	}
 	p.once.Do(func() {
-		p.dec.Close()
+		if p.dec != nil {
+			_ = p.dec.Close()
+		}
 		if p.player != nil {
 			p.player.Stop()
 			p.player.Close()
