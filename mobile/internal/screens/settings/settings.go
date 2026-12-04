@@ -173,6 +173,11 @@ func (s *Screen) SelectSection(idx int) {
 	})
 }
 
+// ActiveSection returns the currently active Settings sub-section index.
+func (s *Screen) ActiveSection() int {
+	return s.section
+}
+
 // Refresh fetches Proactive Rules, Profiles, Insights, External Connections,
 // Web Search backends, Voice Media Policy, and SQLite Cache stats.
 func (s *Screen) Refresh(ctx context.Context) {
@@ -559,9 +564,13 @@ func (s *Screen) viewOverviewSection(c *ui.Context, loading bool) {
 							s.section = SectionIntegrations
 						})
 					components.InsetDivider(c, 56)
+					prefsSub := i18n.T("settings.nav.prefs_sub")
+					if snap.Update.HasPendingUpdate() && snap.Update.Release != nil {
+						prefsSub = i18n.Tf("updater.overview_badge", map[string]any{"version": snap.Update.Release.Version})
+					}
 					s.hubRow(c, theme.IconSliders, theme.Nature.Lavender,
 						i18n.T("settings.nav.prefs_title"),
-						i18n.T("settings.nav.prefs_sub"), func() {
+						prefsSub, func() {
 							s.section = SectionPreferences
 						})
 				})

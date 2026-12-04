@@ -30,6 +30,7 @@ var RequiredPermissions = []string{
 	"android.permission.RECORD_AUDIO",
 	"android.permission.MODIFY_AUDIO_SETTINGS",
 	"android.permission.USE_BIOMETRIC",
+	"android.permission.REQUEST_INSTALL_PACKAGES",
 }
 
 // RequiredURLSchemes lists the custom URL schemes declared in mobile/mygo.json.

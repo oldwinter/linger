@@ -100,3 +100,45 @@ func TestParseThemeAndLanguagePreference(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdatePreferencesDefaultsAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	prefsPath := filepath.Join(dir, "preferences.json")
+	secretsPath := filepath.Join(dir, "secrets.json")
+
+	store := NewStore(NewFilePreferencesBackend(prefsPath), NewFileSecretsBackend(secretsPath))
+	got := store.Preferences()
+	if !got.Updates.AutoCheckEnabled() {
+		t.Fatal("expected AutoCheckEnabled true by default")
+	}
+
+	got.Updates = UpdatePreferences{
+		AutoCheckDisabled: true,
+		SkippedVersion:    " v0.3.2 ",
+		LastCheckedAtUnix: 1764800000,
+		ETag:              ` W/"abc123" `,
+	}
+	if err := store.SetPreferences(got); err != nil {
+		t.Fatalf("SetPreferences: %v", err)
+	}
+
+	reopened := NewStore(NewFilePreferencesBackend(prefsPath), NewFileSecretsBackend(secretsPath))
+	reloaded := reopened.Preferences().Updates
+	if reloaded.AutoCheckEnabled() {
+		t.Fatal("expected AutoCheckDisabled persisted")
+	}
+	if reloaded.SkippedVersion != "0.3.2" {
+		t.Fatalf("SkippedVersion = %q, want 0.3.2", reloaded.SkippedVersion)
+	}
+	if reloaded.LastCheckedAtUnix != 1764800000 {
+		t.Fatalf("LastCheckedAtUnix = %d, want 1764800000", reloaded.LastCheckedAtUnix)
+	}
+	if reloaded.ETag != `W/"abc123"` {
+		t.Fatalf("ETag = %q, want trimmed value", reloaded.ETag)
+	}
+
+	norm := NormalizeUpdatePreferences(UpdatePreferences{LastCheckedAtUnix: -5, SkippedVersion: "V1.2.3"})
+	if norm.LastCheckedAtUnix != 0 || norm.SkippedVersion != "1.2.3" {
+		t.Fatalf("unexpected normalized UpdatePreferences: %+v", norm)
+	}
+}

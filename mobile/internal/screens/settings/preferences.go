@@ -157,6 +157,9 @@ func (s *Screen) viewPreferencesSection(c *ui.Context) {
 					}
 				})
 
+				// App Updates (GitHub Releases)
+				s.viewAppUpdatesCard(c, prefs)
+
 				// On-Device Small Models (Edge AI)
 				s.viewEdgeAIPreferencesCard(c, prefs)
 

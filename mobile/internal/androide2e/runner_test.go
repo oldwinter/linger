@@ -115,6 +115,7 @@ func (f *fakeADBRunner) handleShell(ctx context.Context, cmd string) ([]byte, er
       android.permission.RECORD_AUDIO
       android.permission.MODIFY_AUDIO_SETTINGS
       android.permission.USE_BIOMETRIC
+      android.permission.REQUEST_INSTALL_PACKAGES
     runtime permissions:
       android.permission.CAMERA: granted=%v
 `, f.cameraGrant)), nil

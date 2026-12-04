@@ -462,7 +462,7 @@ func (s *Shell) applySettingsDeepLink(target string) {
 		s.settingsScr.SelectSection(settings.SectionRules)
 	case strings.Contains(low, "profile"):
 		s.settingsScr.SelectSection(settings.SectionProfile)
-	case strings.Contains(low, "prefs"), strings.Contains(low, "preferences"), strings.Contains(low, "security"):
+	case strings.Contains(low, "prefs"), strings.Contains(low, "preferences"), strings.Contains(low, "security"), strings.Contains(low, "update"):
 		s.settingsScr.SelectSection(settings.SectionPreferences)
 	}
 }
@@ -524,6 +524,15 @@ func (s *Shell) View(c *ui.Context) {
 	renderMainStage := func(activeTab int, router *ui.Router) {
 		// Editorial top navigation bar with live connection health beacon.
 		s.viewTopBar(c, snap, activeTab, router, m)
+
+		// Non-intrusive app update bar when a newer unskipped release is available.
+		inUpdatePrefs := activeTab == state.TabMore &&
+			router.Path() == "/more" &&
+			s.settingsScr != nil &&
+			s.settingsScr.ActiveSection() == settings.SectionPreferences
+		if snap.Update.HasBannerUpdate() && snap.Update.Release != nil && !inUpdatePrefs {
+			s.viewUpdateBanner(c, snap)
+		}
 
 		// Optional transient semantic toast banner (auto-dismissed via cancellable timer).
 		s.mu.Lock()
@@ -660,6 +669,11 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 		workBadge = formatBadge(s.workScr.BadgeCount())
 	}
 
+	moreBadge := ""
+	if snap.Update.HasPendingUpdate() {
+		moreBadge = "1"
+	}
+
 	return []navTabSpec{
 		{
 			Index:      state.TabRooms,
@@ -699,6 +713,9 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 			Label:      i18n.T("tab.more"),
 			Icon:       theme.IconMore,
 			ActiveIcon: theme.IconMoreActive,
+			Badge:      moreBadge,
+			BadgeColor: ex.Brand,
+			BadgeText:  ex.OnBrand,
 		},
 	}
 }
