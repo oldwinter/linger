@@ -716,6 +716,54 @@ func (e AgentMessageTreeResourceStatus) Valid() bool {
 	}
 }
 
+// Defines values for AgentPackagePlanItemKind.
+const (
+	AgentPackagePlanItemKindAgent     AgentPackagePlanItemKind = "agent"
+	AgentPackagePlanItemKindMcpServer AgentPackagePlanItemKind = "mcp_server"
+	AgentPackagePlanItemKindMemory    AgentPackagePlanItemKind = "memory"
+	AgentPackagePlanItemKindSchedule  AgentPackagePlanItemKind = "schedule"
+	AgentPackagePlanItemKindSkill     AgentPackagePlanItemKind = "skill"
+	AgentPackagePlanItemKindSoul      AgentPackagePlanItemKind = "soul"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackagePlanItemKind enum.
+func (e AgentPackagePlanItemKind) Valid() bool {
+	switch e {
+	case AgentPackagePlanItemKindAgent:
+		return true
+	case AgentPackagePlanItemKindMcpServer:
+		return true
+	case AgentPackagePlanItemKindMemory:
+		return true
+	case AgentPackagePlanItemKindSchedule:
+		return true
+	case AgentPackagePlanItemKindSkill:
+		return true
+	case AgentPackagePlanItemKindSoul:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentPackageSecretFindingSeverity.
+const (
+	Critical AgentPackageSecretFindingSeverity = "critical"
+	High     AgentPackageSecretFindingSeverity = "high"
+)
+
+// Valid indicates whether the value is a known member of the AgentPackageSecretFindingSeverity enum.
+func (e AgentPackageSecretFindingSeverity) Valid() bool {
+	switch e {
+	case Critical:
+		return true
+	case High:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentPresentationSequencePause.
 const (
 	Brief   AgentPresentationSequencePause = "brief"
@@ -1618,16 +1666,16 @@ func (e ProactiveMandateStrength) Valid() bool {
 
 // Defines values for ReferenceSegmentTargetType.
 const (
-	ReferenceSegmentTargetTypeAgent ReferenceSegmentTargetType = "agent"
-	ReferenceSegmentTargetTypeUser  ReferenceSegmentTargetType = "user"
+	Agent ReferenceSegmentTargetType = "agent"
+	User  ReferenceSegmentTargetType = "user"
 )
 
 // Valid indicates whether the value is a known member of the ReferenceSegmentTargetType enum.
 func (e ReferenceSegmentTargetType) Valid() bool {
 	switch e {
-	case ReferenceSegmentTargetTypeAgent:
+	case Agent:
 		return true
-	case ReferenceSegmentTargetTypeUser:
+	case User:
 		return true
 	default:
 		return false
@@ -3673,6 +3721,121 @@ type AgentMessageTreeResource struct {
 
 // AgentMessageTreeResourceStatus defines model for AgentMessageTreeResource.Status.
 type AgentMessageTreeResourceStatus string
+
+// AgentPackageBlockedResponse defines model for AgentPackageBlockedResponse.
+type AgentPackageBlockedResponse struct {
+	// Blocked Always true when secret scanning refuses to emit or import a package.
+	Blocked  bool                        `json:"blocked"`
+	Code     string                      `json:"code"`
+	Findings []AgentPackageSecretFinding `json:"findings"`
+	Message  string                      `json:"message"`
+	Stripped []AgentPackageStrippedItem  `json:"stripped"`
+}
+
+// AgentPackageCliExportRequest defines model for AgentPackageCliExportRequest.
+type AgentPackageCliExportRequest struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId           *Id   `json:"actor_id,omitempty"`
+	IncludeMcpServers *bool `json:"include_mcp_servers,omitempty"`
+	IncludeMemory     *bool `json:"include_memory,omitempty"`
+	IncludeSchedules  *bool `json:"include_schedules,omitempty"`
+	IncludeSkills     *bool `json:"include_skills,omitempty"`
+}
+
+// AgentPackageCliImportRequest defines model for AgentPackageCliImportRequest.
+type AgentPackageCliImportRequest struct {
+	// ArchiveBase64 Base64-encoded .linger-agent.zip archive bytes.
+	ArchiveBase64 string `json:"archive_base64"`
+
+	// DryRun When true, validate and return the structured import plan without creating an Agent.
+	DryRun           *bool   `json:"dry_run,omitempty"`
+	ImportMcpServers *bool   `json:"import_mcp_servers,omitempty"`
+	ImportMemory     *bool   `json:"import_memory,omitempty"`
+	Model            *string `json:"model,omitempty"`
+	Name             *string `json:"name,omitempty"`
+	ReasoningEffort  *string `json:"reasoning_effort,omitempty"`
+	RuntimeType      *string `json:"runtime_type,omitempty"`
+}
+
+// AgentPackageImportPlan defines model for AgentPackageImportPlan.
+type AgentPackageImportPlan struct {
+	Comes              []AgentPackagePlanItem     `json:"comes"`
+	RequiredConnectors []string                   `json:"required_connectors"`
+	Stripped           []AgentPackageStrippedItem `json:"stripped"`
+	Warnings           []string                   `json:"warnings"`
+}
+
+// AgentPackageImportResponse defines model for AgentPackageImportResponse.
+type AgentPackageImportResponse struct {
+	Blocked       bool                        `json:"blocked"`
+	DryRun        bool                        `json:"dry_run"`
+	Findings      []AgentPackageSecretFinding `json:"findings"`
+	ImportedAgent *AgentPackageImportedAgent  `json:"imported_agent,omitempty"`
+	Manifest      AgentPackageManifestSummary `json:"manifest"`
+	Plan          AgentPackageImportPlan      `json:"plan"`
+}
+
+// AgentPackageImportedAgent defines model for AgentPackageImportedAgent.
+type AgentPackageImportedAgent struct {
+	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ActorId     Id      `json:"actor_id"`
+	AvatarKey   *string `json:"avatar_key,omitempty"`
+	Description string  `json:"description"`
+
+	// DirectRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DirectRoomId       *Id    `json:"direct_room_id,omitempty"`
+	McpServersImported int    `json:"mcp_servers_imported"`
+	MemoryImported     bool   `json:"memory_imported"`
+	Name               string `json:"name"`
+	SchedulesImported  int    `json:"schedules_imported"`
+	SkillsImported     int    `json:"skills_imported"`
+}
+
+// AgentPackageManifestSummary defines model for AgentPackageManifestSummary.
+type AgentPackageManifestSummary struct {
+	AvatarKey       *string  `json:"avatar_key,omitempty"`
+	Description     string   `json:"description"`
+	HasMemory       bool     `json:"has_memory"`
+	McpServersCount int      `json:"mcp_servers_count"`
+	MemoryFiles     []string `json:"memory_files"`
+	Name            string   `json:"name"`
+	PackageKind     string   `json:"package_kind"`
+	SchedulesCount  int      `json:"schedules_count"`
+	SchemaVersion   string   `json:"schema_version"`
+	Skills          []string `json:"skills"`
+}
+
+// AgentPackagePlanItem defines model for AgentPackagePlanItem.
+type AgentPackagePlanItem struct {
+	Detail string                   `json:"detail"`
+	Kind   AgentPackagePlanItemKind `json:"kind"`
+	Name   string                   `json:"name"`
+}
+
+// AgentPackagePlanItemKind defines model for AgentPackagePlanItemKind.
+type AgentPackagePlanItemKind string
+
+// AgentPackageSecretFinding Sanitized finding reported when export or import secret scanning blocks a package. Never contains raw secret text or secret substrings.
+type AgentPackageSecretFinding struct {
+	Column         int    `json:"column"`
+	File           string `json:"file"`
+	Line           int    `json:"line"`
+	MaskedLocation string `json:"masked_location"`
+	Rule           string `json:"rule"`
+
+	// Severity Severity classification for a detected secret pattern or high-entropy credential.
+	Severity AgentPackageSecretFindingSeverity `json:"severity"`
+}
+
+// AgentPackageSecretFindingSeverity Severity classification for a detected secret pattern or high-entropy credential.
+type AgentPackageSecretFindingSeverity string
+
+// AgentPackageStrippedItem defines model for AgentPackageStrippedItem.
+type AgentPackageStrippedItem struct {
+	Kind   string `json:"kind"`
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
 
 // AgentPersonalProfileBuildRequest Records that this Agent has started writing its owner's Personal Profile. The next revision ends the build; otherwise it ends after 30 minutes. Repeating it keeps the original start, so the invocation ID is not stored.
 type AgentPersonalProfileBuildRequest struct {
@@ -5938,6 +6101,12 @@ type DispatchAgentJSONRequestBody = AgentDispatchRequest
 
 // GetAgentJSONRequestBody defines body for GetAgent for application/json ContentType.
 type GetAgentJSONRequestBody = AgentGetAgentRequest
+
+// ExportAgentCliPackageJSONRequestBody defines body for ExportAgentCliPackage for application/json ContentType.
+type ExportAgentCliPackageJSONRequestBody = AgentPackageCliExportRequest
+
+// ImportAgentCliPackageJSONRequestBody defines body for ImportAgentCliPackage for application/json ContentType.
+type ImportAgentCliPackageJSONRequestBody = AgentPackageCliImportRequest
 
 // ListAgentTemplatesJSONRequestBody defines body for ListAgentTemplates for application/json ContentType.
 type ListAgentTemplatesJSONRequestBody = AgentTemplateListRequest

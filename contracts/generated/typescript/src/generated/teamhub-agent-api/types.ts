@@ -1941,6 +1941,46 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/agents/package/export": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.
+     * @description Exports the calling Agent (or another Sponsor-owned General Agent) into a declarative .linger-agent.zip archive with hard secret-scan blocking. Returns 422 with blocked=true if any secret is detected.
+     */
+    post: operations["exportAgentCliPackage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/api/agent/v1/agents/package/import": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Preview or import a .linger-agent.zip package for the calling Agent's Sponsor.
+     * @description Validates a base64-encoded .linger-agent.zip package against zip-slip, zip bombs, schema version, secret-bearing fields, and embedded secrets. Supports dry_run preview and confirmed General Agent creation with schedules disabled by default.
+     */
+    post: operations["importAgentCliPackage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -4604,6 +4644,103 @@ export interface components {
       attribution_footer?: string;
       deep_link: components["schemas"]["ExternalChannelDeepLink"];
       skipped_mirror_policy: boolean;
+    };
+    AgentPackageCliExportRequest: {
+      /** @description Optional General Agent Actor ID owned by the calling Agent's Sponsor. Defaults to the calling Agent. */
+      actor_id?: components["schemas"]["Id"];
+      include_memory?: boolean;
+      include_schedules?: boolean;
+      include_mcp_servers?: boolean;
+      include_skills?: boolean;
+    };
+    /**
+     * @description Severity classification for a detected secret pattern or high-entropy credential.
+     * @enum {string}
+     */
+    AgentPackageSecretFindingSeverity: "high" | "critical";
+    /** @description Sanitized finding reported when export or import secret scanning blocks a package. Never contains raw secret text or secret substrings. */
+    AgentPackageSecretFinding: {
+      file: string;
+      line: number;
+      column: number;
+      rule: string;
+      severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
+      masked_location: string;
+    };
+    AgentPackageStrippedItem: {
+      kind: string;
+      name: string;
+      reason: string;
+    };
+    AgentPackageBlockedResponse: {
+      /** @description Always true when secret scanning refuses to emit or import a package. */
+      blocked: boolean;
+      code: string;
+      message: string;
+      findings: components["schemas"]["AgentPackageSecretFinding"][];
+      stripped: components["schemas"]["AgentPackageStrippedItem"][];
+    };
+    AgentPackageCliImportRequest: {
+      /** @description Base64-encoded .linger-agent.zip archive bytes. */
+      archive_base64: string;
+      /** @description When true, validate and return the structured import plan without creating an Agent. */
+      dry_run?: boolean;
+      name?: string;
+      runtime_type?: string;
+      model?: string;
+      reasoning_effort?: string;
+      import_memory?: boolean;
+      import_mcp_servers?: boolean;
+    };
+    AgentPackageManifestSummary: {
+      schema_version: string;
+      package_kind: string;
+      name: string;
+      description: string;
+      avatar_key?: string;
+      has_memory: boolean;
+      memory_files: string[];
+      skills: string[];
+      schedules_count: number;
+      mcp_servers_count: number;
+    };
+    /** @enum {string} */
+    AgentPackagePlanItemKind:
+      | "agent"
+      | "soul"
+      | "memory"
+      | "skill"
+      | "schedule"
+      | "mcp_server";
+    AgentPackagePlanItem: {
+      kind: components["schemas"]["AgentPackagePlanItemKind"];
+      name: string;
+      detail: string;
+    };
+    AgentPackageImportPlan: {
+      comes: components["schemas"]["AgentPackagePlanItem"][];
+      stripped: components["schemas"]["AgentPackageStrippedItem"][];
+      warnings: string[];
+      required_connectors: string[];
+    };
+    AgentPackageImportedAgent: {
+      actor_id: components["schemas"]["Id"];
+      name: string;
+      description: string;
+      avatar_key?: string;
+      direct_room_id?: components["schemas"]["Id"];
+      memory_imported: boolean;
+      skills_imported: number;
+      schedules_imported: number;
+      mcp_servers_imported: number;
+    };
+    AgentPackageImportResponse: {
+      dry_run: boolean;
+      blocked: boolean;
+      manifest: components["schemas"]["AgentPackageManifestSummary"];
+      plan: components["schemas"]["AgentPackageImportPlan"];
+      findings: components["schemas"]["AgentPackageSecretFinding"][];
+      imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
     };
   };
   responses: {
@@ -8383,6 +8520,97 @@ export interface operations {
       403: components["responses"]["Forbidden"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  exportAgentCliPackage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPackageCliExportRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified declarative .linger-agent.zip archive. */
+      200: {
+        headers: {
+          "Content-Disposition"?: string;
+          "X-Linger-Package-Sha256"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "application/zip": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Export refused because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+        };
+      };
+      503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  importAgentCliPackage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AgentPackageCliImportRequest"];
+      };
+    };
+    responses: {
+      /** @description Dry-run import preview plan. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageImportResponse"];
+        };
+      };
+      /** @description General Agent imported from the verified package. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageImportResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Import refused because the archive contains detected credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+        };
+      };
+      503: components["responses"]["ServiceUnavailable"];
       default: components["responses"]["InternalError"];
     };
   };

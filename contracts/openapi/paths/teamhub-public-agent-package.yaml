@@ -1,0 +1,120 @@
+exportAgentPackage:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+    - name: agentId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: exportTenantAgentPackage
+    summary: Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip package.
+    description: >-
+      Builds a declarative .linger-agent.zip archive containing manifest.json, SOUL.md, optional
+      curated MEMORY.md, bound Skill files, schedules.json (all schedules forced enabled=false),
+      and non-secret HTTP/SSE MCP server descriptors (stripping all local stdio MCPs, secrets,
+      webhooks, OAuth tokens, and import notes). Runs a strict secret scanner across every file
+      before emitting any archive bytes; if any secret is detected, returns 422 with blocked=true
+      and sanitized location findings without producing an archive.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageExportRequest"
+    responses:
+      "200":
+        description: Verified declarative .linger-agent.zip archive.
+        headers:
+          Content-Disposition:
+            schema:
+              type: string
+          X-Linger-Package-Sha256:
+            schema:
+              type: string
+        content:
+          application/zip:
+            schema:
+              type: string
+              format: binary
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "422":
+        description: Export refused because the secret scanner detected potential credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
+
+importAgentPackage:
+  parameters:
+    - name: tenantId
+      in: path
+      required: true
+      schema:
+        $ref: "../components/common.yaml#/components/schemas/Id"
+  post:
+    tags: [Agents]
+    operationId: importTenantAgentPackage
+    summary: Preview or import a declarative .linger-agent.zip package as a General Agent.
+    description: >-
+      Safely validates a .linger-agent.zip upload against zip-slip, symlinks, zip bombs, unknown
+      schema versions, secret-bearing fields, and embedded credentials. When dry_run=true, returns
+      a structured import plan (comes, stripped, warnings, required_connectors). When confirmed
+      (dry_run=false), creates the General Agent with schedules disabled by default and optional
+      runtime overrides.
+    parameters:
+      - name: dry_run
+        in: query
+        required: false
+        schema:
+          type: boolean
+        description: Validate and preview the import plan without creating an Agent.
+    requestBody:
+      required: true
+      content:
+        multipart/form-data:
+          schema:
+            $ref: "../components/agent-package.yaml#/components/schemas/AgentPackagePublicImportMultipart"
+    responses:
+      "200":
+        description: Dry-run import preview plan.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageImportResponse"
+      "201":
+        description: General Agent imported from the verified package.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageImportResponse"
+      "400":
+        $ref: "../components/common.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/common.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/common.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/common.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/common.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/common.yaml#/components/responses/PayloadTooLarge"
+      "422":
+        description: Import refused because the archive contains detected credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"

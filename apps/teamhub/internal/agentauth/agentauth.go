@@ -61,6 +61,7 @@ func taskContextBlocked(tool string) bool {
 		"list_proactive_subscriptions", "drop_proactive_subscription",
 		"create_webhook", "list_webhooks", "get_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook", "list_webhook_deliveries",
 		"update_look_around_config", "trigger_look_around_run",
+		"export_agent_package", "import_agent_package",
 		"add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown",
 		"allow_external_asker", "revoke_external_asker", "upsert_external_channel_binding", "delete_external_channel_binding", "leave_external_thread":
 		return true
@@ -225,7 +226,7 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 func businessAction(action string) bool {
 	switch action {
 	case "apply_document_semantic_mutation", "ask_user", "check_task", "create_document", "create_task", "create_room", "create_routine", "create_team_md", "delete_routine", "enable_routine", "get_document_comment_thread", "hand_off_to_room", "list_agent_templates", "list_available_agents", "list_routines", "pause_routine", "replace_document_comment_text", "reply_document_comment", "run_routine", "send_direct_message", "send_emoji", "send_message", "send_message_sequence", "send_task", "show_fragment", "stop_task", "update_routine", "update_task", "upload_artifact_tree", "upload_artifacts",
-		"add_room_member", "create_agent", "dispatch_agent", "get_agent", "update_agent", "list_connected_apps", "search_app_tools", "execute_app_tool", "manage_auto_reminders",
+		"add_room_member", "create_agent", "dispatch_agent", "get_agent", "update_agent", "export_agent_package", "import_agent_package", "list_connected_apps", "search_app_tools", "execute_app_tool", "manage_auto_reminders",
 		"get_personal_profile", "write_personal_profile", "start_personal_profile_build", "get_account_profile", "update_account_profile",
 		"request_browser_connection", "read_computer_permissions", "request_computer_permission", "web_search", "list_mcp_servers",
 		"record_shadow_divergence", "act_under_mandate", "list_proactive_subscriptions", "drop_proactive_subscription", "ask_herdr_pane", "ask_herdr_core_terminal", "call_herdr_core",
@@ -260,7 +261,7 @@ func businessCapability(i Authorization, action string) bool {
 		return false
 	}
 	switch action {
-	case "list_agent_templates", "list_available_agents", "get_agent", "create_agent", "update_agent":
+	case "list_agent_templates", "list_available_agents", "get_agent", "create_agent", "update_agent", "export_agent_package", "import_agent_package":
 		// Any meta Context; an alter_ego cannot manage Agents.
 		return i.ParticipantTaskID == "" && i.Target.Kind != "document"
 	case "get_personal_profile", "write_personal_profile", "start_personal_profile_build", "get_account_profile", "update_account_profile":

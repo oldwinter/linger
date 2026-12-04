@@ -219,6 +219,41 @@ export function createTeamHubClient(
             "remote",
           );
         }
+        if (
+          response.status === 422 &&
+          record(value) &&
+          value.blocked === true &&
+          Array.isArray(value.findings)
+        ) {
+          const issues = value.findings
+            .filter((item): item is Record<string, unknown> => record(item))
+            .map((item) => ({
+              path: `${typeof item.file === "string" ? item.file : "package"}:${typeof item.line === "number" ? item.line : 1}`,
+              code:
+                typeof item.rule === "string" ? item.rule : "secret_detected",
+              message:
+                typeof item.masked_location === "string"
+                  ? item.masked_location
+                  : "Secret pattern detected",
+            }));
+          throw new CliError(
+            "invalid_request",
+            typeof value.message === "string"
+              ? value.message
+              : "Package blocked by secret scanner.",
+            {
+              blocked: true,
+              findings: value.findings,
+              ...(Array.isArray(value.stripped)
+                ? { stripped: value.stripped }
+                : {}),
+              issues,
+              http_status: response.status,
+              ...(operationId ? { operation_id: operationId } : {}),
+            },
+            "local",
+          );
+        }
         throw new CliError(
           statusCodes[response.status] ??
             (response.status >= 500

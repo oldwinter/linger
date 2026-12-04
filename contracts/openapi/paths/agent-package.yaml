@@ -1,0 +1,105 @@
+exportPackage:
+  post:
+    tags: [Agent Business API]
+    operationId: exportAgentCliPackage
+    summary: Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip archive.
+    description: >-
+      Exports the calling Agent (or another Sponsor-owned General Agent) into a declarative
+      .linger-agent.zip archive with hard secret-scan blocking. Returns 422 with blocked=true
+      if any secret is detected.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 30000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageCliExportRequest"
+    responses:
+      "200":
+        description: Verified declarative .linger-agent.zip archive.
+        headers:
+          Content-Disposition:
+            schema:
+              type: string
+          X-Linger-Package-Sha256:
+            schema:
+              type: string
+        content:
+          application/zip:
+            schema:
+              type: string
+              format: binary
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "422":
+        description: Export refused because the secret scanner detected potential credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+importPackage:
+  post:
+    tags: [Agent Business API]
+    operationId: importAgentCliPackage
+    summary: Preview or import a .linger-agent.zip package for the calling Agent's Sponsor.
+    description: >-
+      Validates a base64-encoded .linger-agent.zip package against zip-slip, zip bombs, schema
+      version, secret-bearing fields, and embedded secrets. Supports dry_run preview and
+      confirmed General Agent creation with schedules disabled by default.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 60000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageCliImportRequest"
+    responses:
+      "200":
+        description: Dry-run import preview plan.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageImportResponse"
+      "201":
+        description: General Agent imported from the verified package.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageImportResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "409":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Conflict"
+      "413":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/PayloadTooLarge"
+      "422":
+        description: Import refused because the archive contains detected credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-package.yaml#/components/schemas/AgentPackageBlockedResponse"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"

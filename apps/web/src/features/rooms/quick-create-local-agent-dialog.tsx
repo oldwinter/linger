@@ -1,6 +1,6 @@
 import { Add01Icon, ArrowLeft01Icon } from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Link } from "react-router";
 import { chooseLocalAgentPlacement } from "@linger/service-kit/agent-defaults";
 
@@ -67,6 +67,11 @@ import {
   reasoningEffortLabel,
 } from "./members/use-agent-model-selection";
 
+const AgentPackagePanel = lazy(async () => ({
+  default: (await import("@/features/agents/package/agent-package-panel"))
+    .AgentPackagePanel,
+}));
+
 const localRuntimeLabels: Record<TeamHubLocalRuntimeType, string> = {
   claude: "Claude Code",
   codex: "Codex",
@@ -93,6 +98,9 @@ export function QuickCreateLocalAgentDialog({
   const [effort, setEffort] = useState<TeamHubAgentReasoningEffort>();
   const [selectedTemplate, setSelectedTemplate] =
     useState<TeamHubAgentTemplatePackage | null>(null);
+  const [packageMode, setPackageMode] = useState<"export" | "import" | null>(
+    null,
+  );
   const [target, setTarget] = useState<LocalAgentTarget>();
   const templatesQuery = useQuery(
     tenantAgentTemplatesQueryOptions(client, tenantId),
@@ -231,6 +239,43 @@ export function QuickCreateLocalAgentDialog({
     </Link>
   );
 
+  if (packageMode) {
+    return (
+      <ModalDialog
+        onClose={onClose}
+        size="lg"
+        title={t(createAgentMessages.title)}
+      >
+        <Suspense
+          fallback={
+            <div className="flex justify-center px-5 py-8">
+              <Spinner />
+            </div>
+          }
+        >
+          <AgentPackagePanel
+            mode={packageMode}
+            onBack={() => setPackageMode(null)}
+            onImported={onClose}
+            runtimeOverride={
+              selectedComputer && selectedRuntime && selectedModel
+                ? {
+                    computerId: selectedComputer.computer_id,
+                    workspaceGrantId:
+                      selectedComputer.workspace_grants[0]?.grant_id,
+                    runtimeType: selectedRuntime.type,
+                    model: selectedModel.id,
+                    reasoningEffort: selectedEffort,
+                  }
+                : undefined
+            }
+            tenantId={tenantId}
+          />
+        </Suspense>
+      </ModalDialog>
+    );
+  }
+
   if (target)
     return (
       <ModalDialog
@@ -368,6 +413,8 @@ export function QuickCreateLocalAgentDialog({
             {templates.length > 0 ? (
               <div className="px-2 pt-2">
                 <AgentTemplateGallery
+                  onExportPackage={() => setPackageMode("export")}
+                  onImportPackage={() => setPackageMode("import")}
                   onSelectTemplate={setSelectedTemplate}
                   selectedTemplateId={selectedTemplate?.id ?? null}
                   templates={templates}

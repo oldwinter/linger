@@ -6025,6 +6025,51 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/agents/{agentId}/export-package": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Export a Sponsor-owned Agent as a secret-scanned .linger-agent.zip package.
+     * @description Builds a declarative .linger-agent.zip archive containing manifest.json, SOUL.md, optional curated MEMORY.md, bound Skill files, schedules.json (all schedules forced enabled=false), and non-secret HTTP/SSE MCP server descriptors (stripping all local stdio MCPs, secrets, webhooks, OAuth tokens, and import notes). Runs a strict secret scanner across every file before emitting any archive bytes; if any secret is detected, returns 422 with blocked=true and sanitized location findings without producing an archive.
+     */
+    post: operations["exportTenantAgentPackage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/agents/import-package": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Preview or import a declarative .linger-agent.zip package as a General Agent.
+     * @description Safely validates a .linger-agent.zip upload against zip-slip, symlinks, zip bombs, unknown schema versions, secret-bearing fields, and embedded credentials. When dry_run=true, returns a structured import plan (comes, stripped, warnings, required_connectors). When confirmed (dry_run=false), creates the General Agent with schedules disabled by default and optional runtime overrides.
+     */
+    post: operations["importTenantAgentPackage"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}": {
     parameters: {
       query?: never;
@@ -13470,6 +13515,127 @@ export interface components {
       };
       allowed_tools?: string[];
       enabled?: boolean;
+    };
+    AgentPackageExportRequest: {
+      /** @description Include curated working memory (MEMORY.md) in the exported archive. Defaults to true. */
+      include_memory?: boolean;
+      /** @description Include Agent schedules in schedules.json with every schedule forced enabled=false. Defaults to true. */
+      include_schedules?: boolean;
+      /** @description Include non-secret HTTP/SSE MCP server endpoint descriptors. Local stdio MCPs and all credentials are always stripped. Defaults to true. */
+      include_mcp_servers?: boolean;
+      /** @description Include explicitly bound Skill packages under skills/<name>/. Defaults to true. */
+      include_skills?: boolean;
+    };
+    /**
+     * @description Severity classification for a detected secret pattern or high-entropy credential.
+     * @enum {string}
+     */
+    AgentPackageSecretFindingSeverity: "high" | "critical";
+    /** @description Sanitized finding reported when export or import secret scanning blocks a package. Never contains raw secret text or secret substrings. */
+    AgentPackageSecretFinding: {
+      file: string;
+      line: number;
+      column: number;
+      rule: string;
+      severity: components["schemas"]["AgentPackageSecretFindingSeverity"];
+      masked_location: string;
+    };
+    AgentPackageStrippedItem: {
+      kind: string;
+      name: string;
+      reason: string;
+    };
+    AgentPackageBlockedResponse: {
+      /** @description Always true when secret scanning refuses to emit or import a package. */
+      blocked: boolean;
+      code: string;
+      message: string;
+      findings: components["schemas"]["AgentPackageSecretFinding"][];
+      stripped: components["schemas"]["AgentPackageStrippedItem"][];
+    };
+    AgentPackagePublicImportMultipart: {
+      /**
+       * Format: binary
+       * @description Declarative .linger-agent.zip archive to preview or import.
+       */
+      package: string;
+      /** @description Optional Agent display name override. */
+      name?: string;
+      /** @description Optional target Computer ID override for the imported General Agent. */
+      computer_id?: string;
+      /** @description Optional target workspace grant ID override. */
+      workspace_grant_id?: string;
+      /** @description Optional Local Runtime type override. */
+      runtime_type?: string;
+      /** @description Optional Runtime model ID override. */
+      model?: string;
+      /** @description Optional reasoning effort override. */
+      reasoning_effort?: string;
+      /**
+       * @description Optional Agent visibility scope override. Defaults to sponsor.
+       * @enum {string}
+       */
+      visibility_scope?: "sponsor" | "tenant";
+      /**
+       * @description Whether to seed imported working memory when present in the archive. Defaults to true.
+       * @enum {string}
+       */
+      import_memory?: "true" | "false";
+      /**
+       * @description Whether to register non-secret HTTP/SSE MCP endpoints from the archive. Defaults to true.
+       * @enum {string}
+       */
+      import_mcp_servers?: "true" | "false";
+    };
+    AgentPackageManifestSummary: {
+      schema_version: string;
+      package_kind: string;
+      name: string;
+      description: string;
+      avatar_key?: string;
+      has_memory: boolean;
+      memory_files: string[];
+      skills: string[];
+      schedules_count: number;
+      mcp_servers_count: number;
+    };
+    /** @enum {string} */
+    AgentPackagePlanItemKind:
+      | "agent"
+      | "soul"
+      | "memory"
+      | "skill"
+      | "schedule"
+      | "mcp_server";
+    AgentPackagePlanItem: {
+      kind: components["schemas"]["AgentPackagePlanItemKind"];
+      name: string;
+      detail: string;
+    };
+    AgentPackageImportPlan: {
+      comes: components["schemas"]["AgentPackagePlanItem"][];
+      stripped: components["schemas"]["AgentPackageStrippedItem"][];
+      warnings: string[];
+      required_connectors: string[];
+    };
+    AgentPackageImportedAgent: {
+      actor_id: components["schemas"]["Id"];
+      name: string;
+      description: string;
+      avatar_key?: string;
+      direct_room_id?: components["schemas"]["Id"];
+      memory_imported: boolean;
+      skills_imported: number;
+      schedules_imported: number;
+      mcp_servers_imported: number;
+    };
+    AgentPackageImportResponse: {
+      dry_run: boolean;
+      blocked: boolean;
+      manifest: components["schemas"]["AgentPackageManifestSummary"];
+      plan: components["schemas"]["AgentPackageImportPlan"];
+      findings: components["schemas"]["AgentPackageSecretFinding"][];
+      imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
     };
     AgentMcpServerUpdateRequest: {
       name?: string;
@@ -24638,6 +24804,101 @@ export interface operations {
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  exportTenantAgentPackage: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+        agentId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["AgentPackageExportRequest"];
+      };
+    };
+    responses: {
+      /** @description Verified declarative .linger-agent.zip archive. */
+      200: {
+        headers: {
+          "Content-Disposition"?: string;
+          "X-Linger-Package-Sha256"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "application/zip": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      /** @description Export refused because the secret scanner detected potential credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+        };
+      };
+    };
+  };
+  importTenantAgentPackage: {
+    parameters: {
+      query?: {
+        /** @description Validate and preview the import plan without creating an Agent. */
+        dry_run?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "multipart/form-data": components["schemas"]["AgentPackagePublicImportMultipart"];
+      };
+    };
+    responses: {
+      /** @description Dry-run import preview plan. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageImportResponse"];
+        };
+      };
+      /** @description General Agent imported from the verified package. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageImportResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+      413: components["responses"]["PayloadTooLarge"];
+      /** @description Import refused because the archive contains detected credentials. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentPackageBlockedResponse"];
+        };
+      };
     };
   };
   deleteAgentMcpServer: {

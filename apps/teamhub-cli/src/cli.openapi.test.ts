@@ -1023,6 +1023,60 @@ async function respond(request: Request): Promise<Response> {
       active_count: 1,
       max_active_suggestions: 5,
     });
+  if (endpoint === "/api/agent/v1/agents/package/export")
+    return new Response(Uint8Array.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]), {
+      status: 200,
+      headers: {
+        "content-type": "application/zip",
+        "content-disposition":
+          'attachment; filename="reviewer.linger-agent.zip"',
+        "x-linger-package-sha256": digest(
+          Uint8Array.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]),
+        ),
+      },
+    });
+  if (endpoint === "/api/agent/v1/agents/package/import")
+    return Response.json({
+      dry_run: true,
+      blocked: false,
+      manifest: {
+        schema_version: "1.0",
+        package_kind: "linger-agent",
+        name: "Release Guardian",
+        description: "Checks release readiness.",
+        has_memory: true,
+        memory_files: [],
+        skills: ["release-check"],
+        schedules_count: 1,
+        mcp_servers_count: 1,
+      },
+      plan: {
+        comes: [
+          {
+            kind: "agent",
+            name: "Release Guardian",
+            detail: "Checks release readiness.",
+          },
+          {
+            kind: "soul",
+            name: "SOUL.md",
+            detail: "120 characters of Agent instructions",
+          },
+        ],
+        stripped: [
+          {
+            kind: "mcp_stdio",
+            name: "local-shell",
+            reason: "Local command (stdio) MCP server stripped.",
+          },
+        ],
+        warnings: [
+          "1 schedule(s) will be imported disabled by default; review and enable them manually.",
+        ],
+        required_connectors: ["github"],
+      },
+      findings: [],
+    });
   if (endpoint.endsWith("/web/connect"))
     return Response.json({
       status: "connection_requested",
@@ -1054,6 +1108,10 @@ async function fixture(
   await writeFile(
     path.join(cwd, "playground/skill/release-check/SKILL.md"),
     skillMarkdown,
+  );
+  await writeFile(
+    path.join(cwd, "playground/bot.linger-agent.zip"),
+    Uint8Array.from([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]),
   );
   const operations: string[] = [];
   const requests: Request[] = [];

@@ -716,6 +716,7 @@ function MountedPanelTab({
           <CollaborationPanel
             actors={roomMembers}
             hidden={hidden || !sidebarOpen}
+            onOpenProfile={onOpenProfile}
             onOpenRoomSettings={onOpenRoomSettings}
             roomId={roomId}
             tenantId={tenantId}

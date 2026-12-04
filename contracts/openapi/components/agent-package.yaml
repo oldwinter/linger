@@ -1,0 +1,339 @@
+components:
+  schemas:
+    AgentPackageSecretFindingSeverity:
+      type: string
+      enum: [high, critical]
+      description: Severity classification for a detected secret pattern or high-entropy credential.
+    AgentPackageSecretFinding:
+      type: object
+      additionalProperties: false
+      required: [file, line, column, rule, severity, masked_location]
+      description: >-
+        Sanitized finding reported when export or import secret scanning blocks a package.
+        Never contains raw secret text or secret substrings.
+      properties:
+        file:
+          type: string
+          minLength: 1
+          maxLength: 512
+        line:
+          type: integer
+          minimum: 1
+        column:
+          type: integer
+          minimum: 1
+        rule:
+          type: string
+          minLength: 1
+          maxLength: 120
+        severity:
+          $ref: "#/components/schemas/AgentPackageSecretFindingSeverity"
+        masked_location:
+          type: string
+          minLength: 1
+          maxLength: 256
+    AgentPackageStrippedItem:
+      type: object
+      additionalProperties: false
+      required: [kind, name, reason]
+      properties:
+        kind:
+          type: string
+          minLength: 1
+          maxLength: 80
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+    AgentPackagePlanItemKind:
+      type: string
+      enum: [agent, soul, memory, skill, schedule, mcp_server]
+    AgentPackagePlanItem:
+      type: object
+      additionalProperties: false
+      required: [kind, name, detail]
+      properties:
+        kind:
+          $ref: "#/components/schemas/AgentPackagePlanItemKind"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        detail:
+          type: string
+          minLength: 1
+          maxLength: 500
+    AgentPackageExportRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        include_memory:
+          type: boolean
+          description: Include curated working memory (MEMORY.md) in the exported archive. Defaults to true.
+        include_schedules:
+          type: boolean
+          description: Include Agent schedules in schedules.json with every schedule forced enabled=false. Defaults to true.
+        include_mcp_servers:
+          type: boolean
+          description: Include non-secret HTTP/SSE MCP server endpoint descriptors. Local stdio MCPs and all credentials are always stripped. Defaults to true.
+        include_skills:
+          type: boolean
+          description: Include explicitly bound Skill packages under skills/<name>/. Defaults to true.
+    AgentPackageCliExportRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional General Agent Actor ID owned by the calling Agent's Sponsor. Defaults to the calling Agent.
+        include_memory:
+          type: boolean
+        include_schedules:
+          type: boolean
+        include_mcp_servers:
+          type: boolean
+        include_skills:
+          type: boolean
+    AgentPackageBlockedResponse:
+      type: object
+      additionalProperties: false
+      required: [blocked, code, message, findings, stripped]
+      properties:
+        blocked:
+          type: boolean
+          description: Always true when secret scanning refuses to emit or import a package.
+        code:
+          type: string
+          minLength: 1
+          maxLength: 80
+        message:
+          type: string
+          minLength: 1
+          maxLength: 500
+        findings:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentPackageSecretFinding"
+        stripped:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentPackageStrippedItem"
+    AgentPackageManifestSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - schema_version
+        - package_kind
+        - name
+        - description
+        - has_memory
+        - memory_files
+        - skills
+        - schedules_count
+        - mcp_servers_count
+      properties:
+        schema_version:
+          type: string
+          minLength: 1
+          maxLength: 32
+        package_kind:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 1000
+        avatar_key:
+          type: string
+          maxLength: 64
+        has_memory:
+          type: boolean
+        memory_files:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
+        skills:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 120
+        schedules_count:
+          type: integer
+          minimum: 0
+        mcp_servers_count:
+          type: integer
+          minimum: 0
+    AgentPackageImportPlan:
+      type: object
+      additionalProperties: false
+      required: [comes, stripped, warnings, required_connectors]
+      properties:
+        comes:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentPackagePlanItem"
+        stripped:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentPackageStrippedItem"
+        warnings:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 500
+        required_connectors:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 80
+    AgentPackageImportedAgent:
+      type: object
+      additionalProperties: false
+      required:
+        - actor_id
+        - name
+        - description
+        - memory_imported
+        - skills_imported
+        - schedules_imported
+        - mcp_servers_imported
+      properties:
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        description:
+          type: string
+          maxLength: 1000
+        avatar_key:
+          type: string
+          maxLength: 64
+        direct_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        memory_imported:
+          type: boolean
+        skills_imported:
+          type: integer
+          minimum: 0
+        schedules_imported:
+          type: integer
+          minimum: 0
+        mcp_servers_imported:
+          type: integer
+          minimum: 0
+    AgentPackageImportResponse:
+      type: object
+      additionalProperties: false
+      required: [dry_run, blocked, manifest, plan, findings]
+      properties:
+        dry_run:
+          type: boolean
+        blocked:
+          type: boolean
+        manifest:
+          $ref: "#/components/schemas/AgentPackageManifestSummary"
+        plan:
+          $ref: "#/components/schemas/AgentPackageImportPlan"
+        findings:
+          type: array
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/AgentPackageSecretFinding"
+        imported_agent:
+          $ref: "#/components/schemas/AgentPackageImportedAgent"
+    AgentPackagePublicImportMultipart:
+      type: object
+      required: [package]
+      properties:
+        package:
+          type: string
+          format: binary
+          description: Declarative .linger-agent.zip archive to preview or import.
+        name:
+          type: string
+          maxLength: 120
+          description: Optional Agent display name override.
+        computer_id:
+          type: string
+          maxLength: 128
+          description: Optional target Computer ID override for the imported General Agent.
+        workspace_grant_id:
+          type: string
+          maxLength: 128
+          description: Optional target workspace grant ID override.
+        runtime_type:
+          type: string
+          maxLength: 64
+          description: Optional Local Runtime type override.
+        model:
+          type: string
+          maxLength: 120
+          description: Optional Runtime model ID override.
+        reasoning_effort:
+          type: string
+          maxLength: 32
+          description: Optional reasoning effort override.
+        visibility_scope:
+          type: string
+          enum: [sponsor, tenant]
+          description: Optional Agent visibility scope override. Defaults to sponsor.
+        import_memory:
+          type: string
+          enum: ["true", "false"]
+          description: Whether to seed imported working memory when present in the archive. Defaults to true.
+        import_mcp_servers:
+          type: string
+          enum: ["true", "false"]
+          description: Whether to register non-secret HTTP/SSE MCP endpoints from the archive. Defaults to true.
+    AgentPackageCliImportRequest:
+      type: object
+      additionalProperties: false
+      required: [archive_base64]
+      properties:
+        archive_base64:
+          type: string
+          minLength: 4
+          maxLength: 24000000
+          description: Base64-encoded .linger-agent.zip archive bytes.
+        dry_run:
+          type: boolean
+          description: When true, validate and return the structured import plan without creating an Agent.
+        name:
+          type: string
+          maxLength: 120
+        runtime_type:
+          type: string
+          maxLength: 64
+        model:
+          type: string
+          maxLength: 120
+        reasoning_effort:
+          type: string
+          maxLength: 32
+        import_memory:
+          type: boolean
+        import_mcp_servers:
+          type: boolean

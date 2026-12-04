@@ -25,6 +25,8 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { ActorAvatar } from "../members/actor-avatar";
+import { LiveTopologyView } from "../collaboration/live-topology-view";
+import { liveTopologyMessages as tm } from "../collaboration/live-topology.messages";
 import { useRoomOutletContext } from "../room-connectivity";
 import { collaborationMessages as m } from "./collaboration.messages";
 import { PanelLoading } from "./panel-loading";
@@ -51,19 +53,23 @@ const patternIcons: Record<
 export function CollaborationPanel({
   actors,
   hidden,
+  onOpenProfile,
   onOpenRoomSettings,
   roomId,
   tenantId,
 }: {
   actors: TeamHubActorRef[];
   hidden: boolean;
+  onOpenProfile?: (actorId: string) => void;
   onOpenRoomSettings?: () => void;
   roomId: string;
   tenantId: string;
 }) {
   const t = useT();
   const { client } = useTeamHubRuntime();
-  const { insertComposerDraft } = useRoomOutletContext();
+  const { insertComposerDraft, openProfile } = useRoomOutletContext();
+  const [viewMode, setViewMode] = useState<"protocol" | "topology">("protocol");
+  const resolvedOpenProfile = onOpenProfile ?? openProfile;
   // team_md.published refreshes this query, so it does not poll.
   const query = useQuery({
     ...roomTeamMdQueryOptions(client, tenantId, roomId),
@@ -165,11 +171,56 @@ export function CollaborationPanel({
           </Button>
         </div>
       ) : query.data ? (
-        <CollaborationGraph
-          actors={actors}
-          document={query.data}
-          key={roomId}
-        />
+        <>
+          <div
+            aria-label={t(tm.viewSwitcherLabel)}
+            className="mx-3 mt-2.5 mb-2 inline-flex w-fit items-center gap-1 rounded-lg bg-app-sidebar p-0.5 text-xs"
+            role="tablist"
+          >
+            {(
+              [
+                ["protocol", tm.tabProtocol],
+                ["topology", tm.tabLiveTopology],
+              ] as const
+            ).map(([mode, label]) => {
+              const selected = viewMode === mode;
+              return (
+                <button
+                  aria-selected={selected}
+                  className={`rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:outline-2 focus-visible:outline-app-focus ${
+                    selected
+                      ? "bg-app-surface text-app-ink shadow-xs"
+                      : "text-app-muted hover:text-app-ink"
+                  }`}
+                  key={mode}
+                  onClick={() => setViewMode(mode)}
+                  role="tab"
+                  tabIndex={selected ? 0 : -1}
+                  type="button"
+                >
+                  {t(label)}
+                </button>
+              );
+            })}
+          </div>
+          {viewMode === "topology" ? (
+            <LiveTopologyView
+              actors={actors}
+              document={query.data}
+              hidden={hidden}
+              key={`topology:${roomId}`}
+              onOpenProfile={resolvedOpenProfile}
+              roomId={roomId}
+              tenantId={tenantId}
+            />
+          ) : (
+            <CollaborationGraph
+              actors={actors}
+              document={query.data}
+              key={roomId}
+            />
+          )}
+        </>
       ) : (
         <div className="px-6 py-12 text-center">
           <Icon

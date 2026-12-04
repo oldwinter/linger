@@ -441,6 +441,12 @@ export const commandExamples: Record<string, string[]> = {
     "--source-url",
     "https://github.com/oldwinter/linger/pull/252",
   ],
+  export_agent_package: ["--output", "playground/exported.linger-agent.zip"],
+  import_agent_package: [
+    "--file",
+    "playground/bot.linger-agent.zip",
+    "--dry-run",
+  ],
 };
 
 export const fileExamples = [
