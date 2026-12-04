@@ -459,7 +459,10 @@ before a Run, the downloaded model that Run's Agent names.
   `recommendation_reasons`, `baseline_comparison`, `quality_score`,
   `estimated_tokens_per_second` on `LocalModel`) is similarly sanitized
   forward-compatibly and sent only when `runner.welcome`'s `service_features`
-  names `local_models_catalog_v2` (and stripped otherwise). When
+  names `local_models_catalog_v2` (and stripped otherwise). The per-tier pick
+  `best_for_tier` on `LocalModel` is sent only when `service_features` names
+  `local_models_best_for_tier`: an Agent Service built before the field
+  otherwise closes the connection on the unknown model property. When
   `state` is `"loaded"` with a positive `effective_posture.context_tokens`,
   `PiCatalog.Merge()`, `loadedKey` change detection, PolyStrata prefix warm-up,
   concurrency probe fingerprinting, and resident Pi `piShape` recycling (`context_window`)
@@ -509,7 +512,10 @@ before a Run, the downloaded model that Run's Agent names.
   `<state>/pi-home/.pi/agent/models.json` (`SyncLocalPiProfile` in
   `pi_profile.go`) with one provider entry (`localmodels-lib-<slug>`) per
   loaded model while preserving any configured `localmodels-byok` provider,
-  setting `headers: {"Connection": "close"}` and escaping any API key literal
+  setting `headers: {"Connection": "close"}`, setting
+  `compat: {"supportsDeveloperRole": false}` on non-OpenAI/non-OpenRouter
+  `openai-completions` models (both local and BYOK) so Pi sends `role: "system"`
+  instead of `role: "developer"`, and escaping any API key literal
   (`$` -> `$$`, leading `!` -> `$!`) so Pi never interprets shell commands or
   env vars. Each model's `pi_model`
   (`localmodels-lib-<slug>/<model_id>`) is passed through as `localmodels`

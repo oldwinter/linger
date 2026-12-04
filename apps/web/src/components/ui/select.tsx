@@ -33,6 +33,7 @@ export function Select({
   disabled = false,
   onValueChange,
   placeholder,
+  popupClassName,
   value,
   variant = "field",
 }: {
@@ -47,6 +48,7 @@ export function Select({
   disabled?: boolean;
   onValueChange: (value: string) => void;
   placeholder?: string;
+  popupClassName?: string;
   value: string;
   /** "pill" is the compact filter trigger; "subtle" is a quiet micro-chip; "field" matches form inputs. */
   variant?: "field" | "pill" | "subtle";
@@ -117,6 +119,7 @@ export function Select({
         <Suspense fallback={null}>
           <SelectPopup
             align={align}
+            className={popupClassName}
             id={listboxId}
             onChoose={(option) => {
               onValueChange(option.value);

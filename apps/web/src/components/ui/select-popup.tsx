@@ -26,6 +26,8 @@ export interface SelectItemProps {
   disabled?: boolean;
   /** Optional section heading rendered above contiguous items sharing this group label. */
   group?: string;
+  /** A visual divider before this option, outside its interactive area. */
+  separated?: boolean;
   /** Compact label rendered in the trigger when selected; falls back to `children`. */
   triggerLabel?: ReactNode;
   value: string;
@@ -199,6 +201,7 @@ export function useAnchoredSelectPopup({
 
 export function SelectPopup({
   align,
+  className = "",
   id,
   onChoose,
   onClose,
@@ -207,6 +210,7 @@ export function SelectPopup({
   value,
 }: {
   align?: SelectPopupPositionOptions["align"];
+  className?: string;
   id: string;
   onChoose: (option: SelectItemProps) => void;
   onClose: (focusTrigger?: boolean) => void;
@@ -277,7 +281,7 @@ export function SelectPopup({
 
   return createPortal(
     <DropdownOptions
-      className="z-[100] m-0 text-app-ink"
+      className={`z-[100] m-0 text-app-ink ${className}`}
       data-select-portal=""
       data-side={position.side}
       id={id}
@@ -292,6 +296,14 @@ export function SelectPopup({
           Boolean(option.group) && option.group !== options[index - 1]?.group;
         return (
           <Fragment key={option.value}>
+            {option.separated && index > 0 ? (
+              <div
+                aria-hidden
+                className="my-1 h-px shrink-0 bg-border/70"
+                data-select-separator=""
+                role="presentation"
+              />
+            ) : null}
             {showGroup ? (
               <div
                 className="px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground first:pt-1"
