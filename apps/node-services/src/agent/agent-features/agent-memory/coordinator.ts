@@ -695,6 +695,10 @@ export class AgentMemoryCoordinator {
     const ghost = await host.getGhost(agentId);
     if (!ghost) {
       // Ghost store maps only HTTP 404 to null (teamhub-ghost-store.ts get catch + isNotFound).
+      this.#runs.delete(agentId);
+      this.#lastRunAt.delete(agentId);
+      this.#backoff.delete(agentId);
+      this.#settled.delete(agentId);
       this.options.logger.log("info", "agent_memory.settled_config_gone", {
         agentId,
         status: 404,
@@ -1496,9 +1500,6 @@ export class AgentMemoryCoordinator {
               agentId,
               restoredCount: guardedResult.restoredEntries.length,
               restoredHeadings: guardedResult.restoredHeadings,
-              restoredLines: guardedResult.restoredEntries.map(
-                (entry) => entry.line,
-              ),
             },
           );
         }

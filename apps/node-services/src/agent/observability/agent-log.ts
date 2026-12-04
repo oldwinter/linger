@@ -144,6 +144,7 @@ const METADATA_CONTENT_FIELD_NAMES = new Set([
   "request",
   "response",
   "responsebody",
+  "restoredlines",
   "result",
   "rpcmessage",
   "segments",

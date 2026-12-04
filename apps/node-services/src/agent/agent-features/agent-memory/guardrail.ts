@@ -316,6 +316,8 @@ export function applyExplicitForget(
  * approvals during the turn, and automatically restores silently removed lines
  * when the turn converges.
  */
+const MAX_TRACKED_MEMORY_AGENTS = 1024;
+
 export class MemoryTurnGuard {
   readonly #baselines = new Map<string, string>();
   readonly #explicitForgets = new Map<
@@ -332,7 +334,21 @@ export class MemoryTurnGuard {
 
   /** Records the authoritative baseline memory for an Agent prior to a turn. */
   captureBaseline(agentId: string, markdown: string): void {
+    this.#baselines.delete(agentId);
+    if (this.#baselines.size >= MAX_TRACKED_MEMORY_AGENTS) {
+      const oldest = this.#baselines.keys().next().value;
+      if (oldest !== undefined) {
+        this.#baselines.delete(oldest);
+        this.#explicitForgets.delete(oldest);
+      }
+    }
     this.#baselines.set(agentId, markdown);
+  }
+
+  /** Removes tracked baseline and explicit-forget state for an Agent. */
+  forgetAgent(agentId: string): void {
+    this.#baselines.delete(agentId);
+    this.#explicitForgets.delete(agentId);
   }
 
   /** Returns the current baseline tracked for an Agent, if captured. */
@@ -385,7 +401,6 @@ export class MemoryTurnGuard {
         agentId: event.agentId,
         restoredCount: event.restoredCount,
         restoredHeadings: event.restoredHeadings,
-        restoredLines: event.restoredEntries.map((entry) => entry.line),
       });
       this.options.onSilentDeleteRestored?.(event);
     }

@@ -25,20 +25,32 @@ var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("198.51.100.0/24"),
 	netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("::ffff:0:0:0/96"),
 	netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2001:2::/48"),
+	netip.MustParsePrefix("2001:10::/28"),
+	netip.MustParsePrefix("2001:20::/28"),
 	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
 	netip.MustParsePrefix("fec0::/10"),
 }
 
 // IsPublicIP reports whether addr is a globally routable public IP address,
-// rejecting loopback, private, link-local, metadata, CGNAT, multicast, and
-// reserved ranges.
+// rejecting loopback, private, link-local, metadata, CGNAT, multicast, zone-ID,
+// and reserved ranges.
 func IsPublicIP(addr netip.Addr) bool {
+	if addr.Zone() != "" {
+		return false
+	}
 	unmapped := addr.Unmap()
 	if !unmapped.IsValid() || !unmapped.IsGlobalUnicast() || unmapped.IsPrivate() ||
 		unmapped.IsLoopback() || unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() ||
@@ -77,22 +89,54 @@ func ValidateExternalMCPURL(rawURL string, allowUnsafeForTest bool) (*url.URL, e
 	} else if scheme != "https" {
 		return nil, fmt.Errorf("%w: external MCP URL must use https", ErrSSRFBlocked)
 	}
-	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	host := strings.ToLower(strings.TrimRight(parsed.Hostname(), "."))
 	if host == "" {
 		return nil, fmt.Errorf("%w: URL host is required", ErrSSRFBlocked)
 	}
 	if !allowUnsafeForTest {
-		if isBlockedHostname(host) {
+		if strings.Contains(host, "%") || isBlockedHostname(host) {
 			return nil, fmt.Errorf("%w: host %q is not publicly routable", ErrSSRFBlocked, host)
 		}
 		if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
 			if !IsPublicIP(addr) {
 				return nil, fmt.Errorf("%w: IP address %q is not publicly routable", ErrSSRFBlocked, host)
 			}
+		} else if isAlternativeIPv4Host(host) {
+			return nil, fmt.Errorf("%w: non-canonical numeric IP host %q is not permitted", ErrSSRFBlocked, host)
 		}
 	}
 	parsed.Scheme = scheme
 	return parsed, nil
+}
+
+func isAlternativeIPv4Host(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		if strings.HasPrefix(part, "0x") {
+			if len(part) == 2 {
+				return false
+			}
+			for i := 2; i < len(part); i++ {
+				c := part[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					return false
+				}
+			}
+			continue
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isBlockedHostname(host string) bool {

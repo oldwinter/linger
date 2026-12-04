@@ -4,6 +4,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
+import type { LookupAllOptions, LookupOneOptions } from "node:dns";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 
@@ -139,6 +140,13 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
   // Node 26.5.0's bundled Undici can queue POST bodies behind an open HTTP/2
   // subscription. Use the pinned, fixed client for this relay only.
   readonly #upstreamDispatcher = new Agent({ allowH2: true });
+  // External MCP targets with enforceSsrf use a dedicated dispatcher whose
+  // dial-time DNS lookup validates every resolved IP once, closing DNS
+  // rebinding TOCTOU windows.
+  readonly #ssrfUpstreamDispatcher = new Agent({
+    allowH2: true,
+    connect: { lookup: ssrfGuardedLookup },
+  });
   readonly #authorities = new Map<string, RelayAuthority>();
   readonly #runAuthorities = new Map<string, Set<string>>();
   readonly #operationActiveRequests = new Map<string, number>();
@@ -225,6 +233,7 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       });
       descriptors.push(structuredClone(descriptor));
     }
+    this.#pruneExpiredAuthorities(Date.now());
     this.revoke(options.run);
     if (pendingAuthorities.length > 0) {
       const runKey = localRunKey(options.run);
@@ -236,6 +245,22 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       this.#runAuthorities.set(runKey, owned);
     }
     return descriptors;
+  }
+
+  #pruneExpiredAuthorities(nowMs: number): void {
+    for (const [relayId, authority] of [...this.#authorities.entries()]) {
+      if (authority.expiresAt > nowMs) continue;
+      for (const controller of authority.activeControllers) {
+        controller.abort();
+      }
+      this.#authorities.delete(relayId);
+      const runKey = localRunKey(authority.run);
+      const owned = this.#runAuthorities.get(runKey);
+      if (owned) {
+        owned.delete(relayId);
+        if (owned.size === 0) this.#runAuthorities.delete(runKey);
+      }
+    }
   }
 
   revoke(run: LocalMcpRelayRunIdentity): void {
@@ -299,7 +324,10 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
     }
     this.#authorities.clear();
     this.#runAuthorities.clear();
-    this.#closePromise = this.#upstreamDispatcher.destroy();
+    this.#closePromise = Promise.all([
+      this.#upstreamDispatcher.destroy(),
+      this.#ssrfUpstreamDispatcher.destroy(),
+    ]).then(() => undefined);
     return this.#closePromise;
   }
 
@@ -374,6 +402,7 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
     const operationActiveRequests =
       this.#operationActiveRequests.get(operationKey) ?? 0;
     if (
+      authority.activeRequests + 1 > this.#maxActiveRequestsPerOperation ||
       operationActiveRequests + 1 > this.#maxActiveRequestsPerOperation ||
       this.#activeRequests + 1 > this.#maxActiveRequests
     ) {
@@ -402,19 +431,20 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       if (remaining === 0) this.#operationActiveRequests.delete(operationKey);
       else this.#operationActiveRequests.set(operationKey, remaining);
     };
-    const authorizationSignal = AbortSignal.any([
-      request.signal,
-      requestController.signal,
-      AbortSignal.timeout(
-        Math.max(1, Math.min(10_000, authority.expiresAt - Date.now())),
-      ),
-    ]);
+    const bodyReadTimeoutMs = Math.max(
+      1,
+      Math.min(REQUEST_TIMEOUT_MS, authority.expiresAt - Date.now()),
+    );
     let body: Uint8Array | undefined;
     let toolCalls: readonly Omit<AuditedToolCall, "auditId">[];
     try {
       body = await readBoundedBody(
         request,
-        AbortSignal.any([request.signal, requestController.signal]),
+        AbortSignal.any([
+          request.signal,
+          requestController.signal,
+          AbortSignal.timeout(bodyReadTimeoutMs),
+        ]),
       );
       const inspected = inspectRelayRequestBody(
         body,
@@ -439,6 +469,13 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
           : "Local MCP Relay request is invalid",
       );
     }
+    const authorizationSignal = AbortSignal.any([
+      request.signal,
+      requestController.signal,
+      AbortSignal.timeout(
+        Math.max(1, Math.min(10_000, authority.expiresAt - Date.now())),
+      ),
+    ]);
     const authorizationStartedAt = performance.now();
     let upstreamStartedAt: number | undefined;
     try {
@@ -514,9 +551,6 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       }
     };
     try {
-      if (authority.enforceSsrf) {
-        await assertResolvedTargetPublic(authority.target);
-      }
       const headers = relayHeaders(request.headers, authority.targetHeaders);
       const remainingAuthorityMs = Math.max(
         1,
@@ -524,7 +558,9 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       );
       upstreamStartedAt = performance.now();
       const upstreamRequest: RequestInit & { dispatcher: Agent } = {
-        dispatcher: this.#upstreamDispatcher,
+        dispatcher: authority.enforceSsrf
+          ? this.#ssrfUpstreamDispatcher
+          : this.#upstreamDispatcher,
         method: request.method,
         headers,
         body: body === undefined ? undefined : Uint8Array.from(body).buffer,
@@ -540,9 +576,7 @@ export class LocalMcpRelay implements LocalMcpRelayRegistrar {
       const response = await fetch(authority.target, upstreamRequest);
       upstreamMs = Math.round(performance.now() - upstreamStartedAt);
       logRequestTiming(response.status, response.ok ? "succeeded" : "failed");
-      // Only this relay may attest non-dispatch. Never trust an upstream's hint.
-      const responseHeaders = new Headers(response.headers);
-      responseHeaders.delete("x-linger-relay-not-dispatched");
+      const responseHeaders = scrubUpstreamResponseHeaders(response.headers);
       if (!response.body) {
         finishAudit(
           auditOutcomes({
@@ -672,7 +706,16 @@ const inspectRelayRequestBody = (
   try {
     value = JSON.parse(Buffer.from(body).toString("utf8")) as unknown;
   } catch {
-    return { methodClass: "other", toolCalls: [] };
+    throw new RelayRequestError(
+      400,
+      "Local MCP Relay request body must be valid JSON",
+    );
+  }
+  if (!Array.isArray(value) && !isRecord(value)) {
+    throw new RelayRequestError(
+      400,
+      "Local MCP Relay request body must be a JSON-RPC object or batch",
+    );
   }
   const requests = Array.isArray(value) ? value : [value];
   if (requests.length > MAX_JSON_RPC_BATCH_ENTRIES) {
@@ -742,15 +785,56 @@ const classifyRelayMethod = (
   }
 };
 
+const connectionNominatedHeaders = (source: Headers): string[] => {
+  const raw = source.get("connection");
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((token) => token.trim().toLowerCase())
+    .filter((token) => token.length > 0);
+};
+
 const relayHeaders = (
   source: Headers,
   target: Readonly<Record<string, string>>,
 ): Headers => {
   const headers = new Headers(source);
-  for (const name of [...HOP_BY_HOP_HEADERS, ...RELAY_IDENTITY_HEADERS]) {
+  const nominated = connectionNominatedHeaders(source);
+  for (const name of [
+    ...HOP_BY_HOP_HEADERS,
+    ...RELAY_IDENTITY_HEADERS,
+    ...nominated,
+  ]) {
     headers.delete(name);
   }
+  for (const name of [...headers.keys()]) {
+    const lower = name.toLowerCase();
+    if (lower.startsWith("x-linger-") || lower.startsWith("x-forwarded-")) {
+      headers.delete(name);
+    }
+  }
   for (const [name, value] of Object.entries(target)) headers.set(name, value);
+  return headers;
+};
+
+const scrubUpstreamResponseHeaders = (source: Headers): Headers => {
+  const headers = new Headers(source);
+  const nominated = connectionNominatedHeaders(source);
+  for (const name of [...HOP_BY_HOP_HEADERS, ...nominated, "set-cookie"]) {
+    headers.delete(name);
+  }
+  // Undici transparently decompresses encoded upstream bodies; forwarding the
+  // compressed content-encoding/content-length headers would corrupt clients.
+  if (headers.has("content-encoding")) {
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+  }
+  // Only this relay may attest non-dispatch. Never trust upstream internal headers.
+  for (const name of [...headers.keys()]) {
+    if (name.toLowerCase().startsWith("x-linger-")) {
+      headers.delete(name);
+    }
+  }
   return headers;
 };
 
@@ -962,17 +1046,32 @@ const parseRelayTarget = (value: string, enforceSsrf = false): URL => {
     const host = url.hostname
       .toLowerCase()
       .replace(/^\[|\]$/g, "")
-      .replace(/\.$/, "");
-    if (!host || isBlockedRelayHostname(host)) {
+      .replace(/\.+$/, "");
+    if (!host || host.includes("%") || isBlockedRelayHostname(host)) {
       throw new Error(
         "External MCP Relay target host is blocked by SSRF policy",
       );
     }
-    if (isIP(host) !== 0 && !isPublicIpAddress(host)) {
+    if (isIP(host) !== 0) {
+      if (!isPublicIpAddress(host)) {
+        throw new Error(
+          "External MCP Relay target IP is blocked by SSRF policy",
+        );
+      }
+    } else if (isAlternativeIpv4Host(host)) {
       throw new Error("External MCP Relay target IP is blocked by SSRF policy");
     }
   }
   return url;
+};
+
+const isAlternativeIpv4Host = (host: string): boolean => {
+  const parts = host.split(".");
+  if (parts.length === 0 || parts.length > 4) return false;
+  return parts.every(
+    (part) =>
+      part.length > 0 && (/^0x[0-9a-f]+$/i.test(part) || /^[0-9]+$/.test(part)),
+  );
 };
 
 const isBlockedRelayHostname = (host: string): boolean =>
@@ -983,20 +1082,34 @@ const isBlockedRelayHostname = (host: string): boolean =>
   host.endsWith(".home.arpa") ||
   host === "metadata.google.internal";
 
-const isPublicIpv4 = (ip: string): boolean => {
-  const parts = ip.split(".").map((part) => Number(part));
+const isPublicIpv4Octets = (
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+): boolean => {
   if (
-    parts.length !== 4 ||
-    parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)
+    !Number.isInteger(a) ||
+    !Number.isInteger(b) ||
+    !Number.isInteger(c) ||
+    !Number.isInteger(d) ||
+    a < 0 ||
+    a > 255 ||
+    b < 0 ||
+    b > 255 ||
+    c < 0 ||
+    c > 255 ||
+    d < 0 ||
+    d > 255
   ) {
     return false;
   }
-  const [a, b, c] = parts as [number, number, number, number];
   if (a === 0 || a === 10 || a === 127) return false;
   if (a === 100 && b >= 64 && b <= 127) return false;
   if (a === 169 && b === 254) return false;
   if (a === 172 && b >= 16 && b <= 31) return false;
   if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
+  if (a === 192 && b === 88 && c === 99) return false;
   if (a === 192 && b === 168) return false;
   if (a === 198 && (b === 18 || b === 19)) return false;
   if (a === 198 && b === 51 && c === 100) return false;
@@ -1005,53 +1118,196 @@ const isPublicIpv4 = (ip: string): boolean => {
   return true;
 };
 
-const isPublicIpAddress = (rawIp: string): boolean => {
+const isPublicIpv4 = (ip: string): boolean => {
+  const parts = ip.split(".");
+  if (
+    parts.length !== 4 ||
+    parts.some((p) => !/^(?:0|[1-9][0-9]{0,2})$/.test(p))
+  ) {
+    return false;
+  }
+  const [a, b, c, d] = parts.map((part) => Number(part)) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+  return isPublicIpv4Octets(a, b, c, d);
+};
+
+const parseIpv6Groups = (raw: string): number[] | undefined => {
+  if (raw.includes("%")) return undefined;
+  let normalized = raw;
+  const lastColon = normalized.lastIndexOf(":");
+  if (lastColon >= 0 && normalized.slice(lastColon + 1).includes(".")) {
+    const v4Part = normalized.slice(lastColon + 1);
+    const octets = v4Part.split(".");
+    if (
+      octets.length !== 4 ||
+      octets.some((p) => !/^(?:0|[1-9][0-9]{0,2})$/.test(p))
+    ) {
+      return undefined;
+    }
+    const nums = octets.map((p) => Number(p));
+    if (nums.some((n) => n < 0 || n > 255)) return undefined;
+    const hi = ((nums[0]! << 8) | nums[1]!).toString(16);
+    const lo = ((nums[2]! << 8) | nums[3]!).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = normalized.split("::");
+  if (halves.length > 2) return undefined;
+  const parseSide = (side: string): number[] | undefined => {
+    if (side === "") return [];
+    const segs = side.split(":");
+    const out: number[] = [];
+    for (const seg of segs) {
+      if (!/^[0-9a-f]{1,4}$/i.test(seg)) return undefined;
+      out.push(Number.parseInt(seg, 16));
+    }
+    return out;
+  };
+  const left = parseSide(halves[0]!);
+  if (!left) return undefined;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : undefined;
+  }
+  const right = parseSide(halves[1]!);
+  if (!right) return undefined;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return undefined;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+};
+
+export const isPublicIpAddress = (rawIp: string): boolean => {
   const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "");
+  if (ip.includes("%")) return false;
   const version = isIP(ip);
   if (version === 4) return isPublicIpv4(ip);
   if (version !== 6) return false;
-  if (ip === "::" || ip === "::1") return false;
-  if (ip.startsWith("::ffff:")) {
-    const mapped = ip.slice("::ffff:".length);
-    return isIP(mapped) === 4 ? isPublicIpv4(mapped) : false;
+  const groups = parseIpv6Groups(ip);
+  if (!groups) return false;
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  // IPv4-mapped IPv6 (::ffff:0:0/96): validate the embedded IPv4 address.
+  if (
+    g0 === 0 &&
+    g1 === 0 &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0 &&
+    g5 === 0xffff
+  ) {
+    return isPublicIpv4Octets(g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff);
   }
-  const firstSegment = ip.split(":", 1)[0] ?? "";
-  if (!firstSegment) return false;
-  const head = Number.parseInt(firstSegment, 16);
-  if (!Number.isFinite(head)) return false;
-  // Reject ULA (fc00::/7), link-local (fe80::/10), site-local (fec0::/10),
-  // multicast (ff00::/8), NAT64 well-known (64:ff9b::), and documentation (2001:db8::).
-  if ((head & 0xfe00) === 0xfc00) return false;
-  if ((head & 0xffc0) === 0xfe80) return false;
-  if ((head & 0xffc0) === 0xfec0) return false;
-  if ((head & 0xff00) === 0xff00) return false;
-  if (ip.startsWith("64:ff9b:") || ip.startsWith("2001:db8:")) return false;
+  // Only global unicast 2000::/3 is publicly routable; this excludes
+  // unspecified, loopback, IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96),
+  // NAT64 (64:ff9b::/96, 64:ff9b:1::/48), discard (100::/64), ULA (fc00::/7),
+  // link-local (fe80::/10), site-local (fec0::/10), and multicast (ff00::/8).
+  if ((g0 & 0xe000) !== 0x2000) return false;
+  // Block Teredo (2001::/32), benchmarking (2001:2::/48), ORCHID/ORCHIDv2
+  // (2001:10::/28, 2001:20::/28), documentation (2001:db8::/32), 6to4 (2002::/16).
+  if (g0 === 0x2001) {
+    if (g1 === 0x0000 || g1 === 0x0db8) return false;
+    if (g1 === 0x0002 && g2 === 0x0000) return false;
+    if ((g1 & 0xfff0) === 0x0010 || (g1 & 0xfff0) === 0x0020) return false;
+  }
+  if (g0 === 0x2002) return false;
+  void g3;
+  void g4;
+  void g5;
   return true;
 };
 
-const assertResolvedTargetPublic = async (target: URL): Promise<void> => {
-  const host = target.hostname
+type SsrfLookupCallback = (
+  err: NodeJS.ErrnoException | null,
+  address: string | { address: string; family: number }[],
+  family?: number,
+) => void;
+
+const ssrfGuardedLookup = (
+  hostname: string,
+  options: LookupOneOptions | LookupAllOptions,
+  callback: SsrfLookupCallback,
+): void => {
+  const host = hostname
     .toLowerCase()
     .replace(/^\[|\]$/g, "")
-    .replace(/\.$/, "");
-  if (!host || isBlockedRelayHostname(host)) {
-    throw new Error("External MCP Relay target host is blocked by SSRF policy");
+    .replace(/\.+$/, "");
+  if (!host || host.includes("%") || isBlockedRelayHostname(host)) {
+    callback(
+      new Error("External MCP Relay target host is blocked by SSRF policy"),
+      "",
+    );
+    return;
   }
-  if (isIP(host) !== 0) {
+  const ipVersion = isIP(host);
+  if (ipVersion !== 0) {
     if (!isPublicIpAddress(host)) {
-      throw new Error("External MCP Relay target IP is blocked by SSRF policy");
+      callback(
+        new Error("External MCP Relay target IP is blocked by SSRF policy"),
+        "",
+      );
+      return;
+    }
+    if (options.all) {
+      callback(null, [{ address: host, family: ipVersion }]);
+    } else {
+      callback(null, host, ipVersion);
     }
     return;
   }
-  const records = await lookup(host, { all: true, verbatim: true });
-  if (records.length === 0) {
-    throw new Error("External MCP Relay target did not resolve");
+  if (isAlternativeIpv4Host(host)) {
+    callback(
+      new Error("External MCP Relay target IP is blocked by SSRF policy"),
+      "",
+    );
+    return;
   }
-  for (const record of records) {
-    if (!isPublicIpAddress(record.address)) {
-      throw new Error("External MCP Relay resolved to a non-public IP address");
-    }
-  }
+  void lookup(host, { all: true, verbatim: true })
+    .then((records) => {
+      if (records.length === 0) {
+        callback(new Error("External MCP Relay target did not resolve"), "");
+        return;
+      }
+      for (const record of records) {
+        if (!isPublicIpAddress(record.address)) {
+          callback(
+            new Error("External MCP Relay resolved to a non-public IP address"),
+            "",
+          );
+          return;
+        }
+      }
+      const requestedFamily =
+        typeof options.family === "number" ? options.family : 0;
+      const filtered =
+        requestedFamily === 4 || requestedFamily === 6
+          ? records.filter((r) => r.family === requestedFamily)
+          : records;
+      if (filtered.length === 0) {
+        callback(new Error("External MCP Relay target did not resolve"), "");
+        return;
+      }
+      if (options.all) {
+        callback(
+          null,
+          filtered.map((r) => ({ address: r.address, family: r.family })),
+        );
+      } else {
+        callback(null, filtered[0]!.address, filtered[0]!.family);
+      }
+    })
+    .catch((error: unknown) => {
+      callback(error instanceof Error ? error : new Error(String(error)), "");
+    });
 };
 
 const bearerToken = (value: string | null): string | undefined => {

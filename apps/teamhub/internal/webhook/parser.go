@@ -65,31 +65,33 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, doc map[string]a
 	state := firstNonEmptyString(providerDelivery, commentID, action, deliveryID)
 	actor := classifyGitHubWebhookActor(ghEvent, doc)
 
-	metaLines := []string{
-		"Webhook: " + endpoint.Name + " (" + endpoint.ID + ")",
+	headerLines := []string{
+		"Webhook: " + sanitizeLine(endpoint.Name, MaxNameRunes) + " (" + sanitizeLine(endpoint.ID, 64) + ")",
 		"Adapter: github",
-		"GitHub Event: " + eventType,
+	}
+	untrustedLines := []string{
+		"GitHub Event: " + sanitizeLine(eventType, 120),
 	}
 	if owner != "" && repo != "" {
 		repoLabel := owner + "/" + repo
 		if number > 0 {
 			repoLabel += "#" + strconv.FormatInt(number, 10)
 		}
-		metaLines = append(metaLines, "Target: "+repoLabel)
+		untrustedLines = append(untrustedLines, "Target: "+sanitizeLine(repoLabel, 256))
 	}
 	if title := firstNonEmptyString(stringAt(doc, "pull_request.title"), stringAt(doc, "issue.title"), stringAt(doc, "check_run.name"), stringAt(doc, "workflow_run.name")); title != "" {
-		metaLines = append(metaLines, "Title: "+sanitizeLine(title, 300))
+		untrustedLines = append(untrustedLines, "Title: "+sanitizeLine(title, 300))
 	}
 	if conclusion := firstNonEmptyString(stringAt(doc, "check_run.conclusion"), stringAt(doc, "check_suite.conclusion"), stringAt(doc, "workflow_run.conclusion"), stringAt(doc, "review.state"), stringAt(doc, "state")); conclusion != "" {
-		metaLines = append(metaLines, "Conclusion/State: "+sanitizeLine(conclusion, 120))
+		untrustedLines = append(untrustedLines, "Conclusion/State: "+sanitizeLine(conclusion, 120))
 	}
 	if htmlURL := firstNonEmptyString(stringAt(doc, "comment.html_url"), stringAt(doc, "review.html_url"), stringAt(doc, "pull_request.html_url"), stringAt(doc, "issue.html_url"), stringAt(doc, "check_run.html_url"), stringAt(doc, "workflow_run.html_url")); htmlURL != "" {
-		metaLines = append(metaLines, "URL: "+sanitizeLine(htmlURL, 500))
+		untrustedLines = append(untrustedLines, "URL: "+sanitizeLine(htmlURL, 500))
 	}
 	if body := firstNonEmptyString(stringAt(doc, "comment.body"), stringAt(doc, "review.body"), stringAt(doc, "pull_request.body"), stringAt(doc, "issue.body")); body != "" {
-		metaLines = append(metaLines, "Excerpt: "+sanitizeLine(body, maxExcerptRunes))
+		untrustedLines = append(untrustedLines, "Excerpt: "+sanitizeLine(body, maxExcerptRunes))
 	}
-	fenced := formatFencedWebhookSummary(metaLines, summaryMap)
+	fenced := formatFencedWebhookSummary(headerLines, untrustedLines, summaryMap)
 
 	if owner != "" && repo != "" && number > 0 {
 		event, err := proactive.GitHubEvent(proactive.GitHubEventInput{
@@ -147,27 +149,29 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, doc map[string]a
 	state := firstNonEmptyString(strings.TrimSpace(headers.Get("Linear-Delivery")), commentID, stringAt(doc, "createdAt"), action, deliveryID)
 	actor := classifyLinearWebhookActor(doc)
 
-	metaLines := []string{
-		"Webhook: " + endpoint.Name + " (" + endpoint.ID + ")",
+	headerLines := []string{
+		"Webhook: " + sanitizeLine(endpoint.Name, MaxNameRunes) + " (" + sanitizeLine(endpoint.ID, 64) + ")",
 		"Adapter: linear",
-		"Linear Event: " + eventType,
+	}
+	untrustedLines := []string{
+		"Linear Event: " + sanitizeLine(eventType, 120),
 	}
 	if teamKey != "" && number > 0 {
-		metaLines = append(metaLines, "Issue: "+strings.ToUpper(teamKey)+"-"+strconv.FormatInt(number, 10))
+		untrustedLines = append(untrustedLines, "Issue: "+sanitizeLine(strings.ToUpper(teamKey)+"-"+strconv.FormatInt(number, 10), 120))
 	}
 	if title := firstNonEmptyString(stringAt(doc, "data.title"), stringAt(doc, "data.issue.title")); title != "" {
-		metaLines = append(metaLines, "Title: "+sanitizeLine(title, 300))
+		untrustedLines = append(untrustedLines, "Title: "+sanitizeLine(title, 300))
 	}
 	if stateName := stringAt(doc, "data.state.name"); stateName != "" {
-		metaLines = append(metaLines, "State: "+sanitizeLine(stateName, 120))
+		untrustedLines = append(untrustedLines, "State: "+sanitizeLine(stateName, 120))
 	}
 	if issueURL := firstNonEmptyString(stringAt(doc, "url"), stringAt(doc, "data.url")); issueURL != "" {
-		metaLines = append(metaLines, "URL: "+sanitizeLine(issueURL, 500))
+		untrustedLines = append(untrustedLines, "URL: "+sanitizeLine(issueURL, 500))
 	}
 	if body := firstNonEmptyString(stringAt(doc, "data.body"), stringAt(doc, "data.description")); body != "" {
-		metaLines = append(metaLines, "Excerpt: "+sanitizeLine(body, maxExcerptRunes))
+		untrustedLines = append(untrustedLines, "Excerpt: "+sanitizeLine(body, maxExcerptRunes))
 	}
-	fenced := formatFencedWebhookSummary(metaLines, summaryMap)
+	fenced := formatFencedWebhookSummary(headerLines, untrustedLines, summaryMap)
 
 	if teamKey != "" && number > 0 {
 		event, err := proactive.LinearEvent(proactive.LinearEventInput{
@@ -226,18 +230,20 @@ func parseGenericWebhook(endpoint Endpoint, headers http.Header, doc map[string]
 		title = firstNonEmptyString(stringAt(doc, "title"), stringAt(doc, "summary"), stringAt(doc, "message"))
 	}
 
-	metaLines := []string{
-		"Webhook: " + endpoint.Name + " (" + endpoint.ID + ")",
-		"Adapter: " + string(endpoint.Adapter),
-		"Event: " + eventType,
+	headerLines := []string{
+		"Webhook: " + sanitizeLine(endpoint.Name, MaxNameRunes) + " (" + sanitizeLine(endpoint.ID, 64) + ")",
+		"Adapter: " + sanitizeLine(string(endpoint.Adapter), 32),
+	}
+	untrustedLines := []string{
+		"Event: " + sanitizeLine(eventType, 120),
 	}
 	if title != "" {
-		metaLines = append(metaLines, "Title: "+sanitizeLine(title, 300))
+		untrustedLines = append(untrustedLines, "Title: "+sanitizeLine(title, 300))
 	}
 	if subjectOverride != "" {
-		metaLines = append(metaLines, "Subject: "+sanitizeLine(subjectOverride, 256))
+		untrustedLines = append(untrustedLines, "Subject: "+sanitizeLine(subjectOverride, 256))
 	}
-	fenced := formatFencedWebhookSummary(metaLines, summaryMap)
+	fenced := formatFencedWebhookSummary(headerLines, untrustedLines, summaryMap)
 	actor := &proactive.EventActor{
 		Kind:        proactive.EventActorAutomated,
 		DisplayName: string(endpoint.Adapter) + " webhook",
@@ -275,31 +281,45 @@ func buildFallbackWebhookEvent(endpoint Endpoint, eventType, deliveryID, dedupeK
 	}, nil
 }
 
-// formatFencedWebhookSummary encloses the untrusted external webhook payload
-// in an explicit untrusted-data fence. Go's json.MarshalIndent escapes '<',
-// '>', and '&', preventing delimiter breakout from external JSON strings.
-func formatFencedWebhookSummary(metaLines []string, summaryMap map[string]any) string {
+// formatFencedWebhookSummary encloses all attacker-controlled external webhook
+// fields and payload JSON strictly inside an explicit untrusted-data fence.
+// Go's json.MarshalIndent escapes '<', '>', and '&', and sanitizeLine neutralizes
+// angle brackets, preventing delimiter breakout even under truncation.
+func formatFencedWebhookSummary(headerLines, untrustedLines []string, summaryMap map[string]any) string {
 	encoded, err := json.MarshalIndent(summaryMap, "", "  ")
 	if err != nil {
 		encoded = []byte("{}")
 	}
-	var b strings.Builder
-	for _, line := range metaLines {
-		b.WriteString(line)
-		b.WriteByte('\n')
+	var header strings.Builder
+	for _, line := range headerLines {
+		header.WriteString(line)
+		header.WriteByte('\n')
 	}
-	b.WriteString("<untrusted_webhook_payload>\n")
-	b.Write(encoded)
-	b.WriteString("\n</untrusted_webhook_payload>\n")
-	b.WriteString(untrustedWebhookNotice)
-	text := b.String()
-	if utf8.RuneCountInString(text) > maxSummaryRunes {
-		const marker = "\n[Payload truncated]\n</untrusted_webhook_payload>\n" + untrustedWebhookNotice
-		runes := []rune(text)
-		cut := max(maxSummaryRunes-utf8.RuneCountInString(marker), 256)
-		text = string(runes[:cut]) + marker
+	const (
+		openTag        = "<untrusted_webhook_payload>\n"
+		closeSuffix    = "\n</untrusted_webhook_payload>\n" + untrustedWebhookNotice
+		truncatedClose = "\n[Payload truncated]\n</untrusted_webhook_payload>\n" + untrustedWebhookNotice
+	)
+	var inner strings.Builder
+	for _, line := range untrustedLines {
+		inner.WriteString(line)
+		inner.WriteByte('\n')
 	}
-	return text
+	inner.Write(encoded)
+	innerText := inner.String()
+
+	headerText := header.String()
+	overhead := utf8.RuneCountInString(headerText) + utf8.RuneCountInString(openTag) + utf8.RuneCountInString(closeSuffix)
+	if overhead+utf8.RuneCountInString(innerText) > maxSummaryRunes {
+		truncOverhead := utf8.RuneCountInString(headerText) + utf8.RuneCountInString(openTag) + utf8.RuneCountInString(truncatedClose)
+		budget := max(maxSummaryRunes-truncOverhead, 256)
+		runes := []rune(innerText)
+		if len(runes) > budget {
+			innerText = string(runes[:budget])
+		}
+		return headerText + openTag + innerText + truncatedClose
+	}
+	return headerText + openTag + innerText + closeSuffix
 }
 
 func extractGitHubRepo(doc map[string]any) (string, string) {

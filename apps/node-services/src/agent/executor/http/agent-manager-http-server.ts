@@ -482,6 +482,7 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
     localComputerManagement,
     pathId,
     readJsonBody,
+    readOptionalTextBody: readBody,
   });
   const debugApi = api as Partial<AgentDebugInspectionApi>;
   const handlers = {

@@ -427,6 +427,26 @@ func tryEvalPath(raw string) string {
 	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
 		return filepath.Clean(resolved)
 	}
+	// Resolve the deepest existing ancestor so symlinks in parent segments
+	// (for example "<symlink-to-ssh>/new-subdir") cannot bypass path checks.
+	var tail []string
+	cur := cleaned
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, filepath.Clean(resolved))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
 	if abs, err := filepath.Abs(cleaned); err == nil {
 		return filepath.Clean(abs)
 	}
@@ -761,7 +781,8 @@ func FilterSensitiveDiffSections(rawDiff string) string {
 	lines := strings.Split(rawDiff, "\n")
 	out := make([]string, 0, len(lines))
 	skipSection := true
-	for _, line := range lines {
+	for _, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
 		if strings.HasPrefix(line, "* Unmerged path ") {
 			skipSection = true
 			unmerged, ok := parseSingleDiffPathToken(strings.TrimSpace(line[len("* Unmerged path "):]))

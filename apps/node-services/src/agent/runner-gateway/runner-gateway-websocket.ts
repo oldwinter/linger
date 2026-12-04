@@ -143,6 +143,10 @@ export const attachRunnerGatewayWebSocket = (
     }
     const authorization = request.headers.authorization;
     const authentication = await credentials.authenticate(authorization);
+    if (closePromise) {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return;
+    }
     if (authentication.status === "unavailable") {
       rejectUpgrade(socket, 503, "Service Unavailable");
       return;
@@ -155,6 +159,10 @@ export const attachRunnerGatewayWebSocket = (
       return;
     }
     webSocketServer.handleUpgrade(request, socket, head, (webSocket) => {
+      if (closePromise) {
+        webSocket.close(1001, "Gateway closing");
+        return;
+      }
       const session = new RunnerSocketSession({
         webSocket,
         gateway: options.gateway,
@@ -985,6 +993,7 @@ const rejectUpgrade = (
   reason: string,
   headers: Readonly<Record<string, string>> = {},
 ): void => {
+  if (socket.destroyed) return;
   const lines = [
     `HTTP/1.1 ${status} ${reason}`,
     "Connection: close",

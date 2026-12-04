@@ -244,6 +244,7 @@ func WithPRDetector(fn func(ctxTimeout time.Duration, dirReal string) *PRInfo) O
 	return func(m *Manager) {
 		if fn != nil {
 			m.prDetector = fn
+			m.customPRDetector = true
 		}
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -33,26 +34,84 @@ const (
 	ActionWebhookDeliveries = "list_webhook_deliveries"
 )
 
+const (
+	rejectLogWindow           = time.Minute
+	rejectLogMaxPerHookStatus = 20
+	rejectLogMaxBuckets       = 1024
+)
+
+type rejectBucket struct {
+	windowStart time.Time
+	count       int
+}
+
 // Service owns webhook endpoint persistence, encrypted secret management,
 // cryptographic inbound verification, rate limiting, filtering, and routing.
 type Service struct {
-	pool         *pgxpool.Pool
-	box          *secretbox.Box
-	proactive    *proactive.Service
-	now          func() time.Time
-	replayWindow time.Duration
+	pool          *pgxpool.Pool
+	box           *secretbox.Box
+	proactive     *proactive.Service
+	now           func() time.Time
+	replayWindow  time.Duration
+	rejectMu      sync.Mutex
+	rejectBuckets map[string]rejectBucket
 }
 
 // New constructs a webhook Service backed by pool, secret encryption box, and
 // the proactive event service.
 func New(pool *pgxpool.Pool, box *secretbox.Box, proactiveService *proactive.Service) *Service {
 	return &Service{
-		pool:         pool,
-		box:          box,
-		proactive:    proactiveService,
-		now:          time.Now,
-		replayWindow: DefaultReplayWindow,
+		pool:          pool,
+		box:           box,
+		proactive:     proactiveService,
+		now:           time.Now,
+		replayWindow:  DefaultReplayWindow,
+		rejectBuckets: make(map[string]rejectBucket),
 	}
+}
+
+// shouldRecordRejectedDelivery caps database writes from repeated unauthenticated
+// or throttled webhook rejections while keeping a strictly bounded in-memory map.
+func (s *Service) shouldRecordRejectedDelivery(hookID, status string, now time.Time) bool {
+	s.rejectMu.Lock()
+	defer s.rejectMu.Unlock()
+	if s.rejectBuckets == nil {
+		s.rejectBuckets = make(map[string]rejectBucket)
+	}
+	key := hookID + "\x00" + status
+	if bucket, ok := s.rejectBuckets[key]; ok {
+		if now.Sub(bucket.windowStart) < rejectLogWindow {
+			if bucket.count >= rejectLogMaxPerHookStatus {
+				return false
+			}
+			bucket.count++
+			s.rejectBuckets[key] = bucket
+			return true
+		}
+		delete(s.rejectBuckets, key)
+	}
+	if len(s.rejectBuckets) >= rejectLogMaxBuckets {
+		for k, b := range s.rejectBuckets {
+			if now.Sub(b.windowStart) >= rejectLogWindow {
+				delete(s.rejectBuckets, k)
+			}
+		}
+		if len(s.rejectBuckets) >= rejectLogMaxBuckets {
+			oldestKey := ""
+			var oldestTime time.Time
+			for k, b := range s.rejectBuckets {
+				if oldestKey == "" || b.windowStart.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = b.windowStart
+				}
+			}
+			if oldestKey != "" {
+				delete(s.rejectBuckets, oldestKey)
+			}
+		}
+	}
+	s.rejectBuckets[key] = rejectBucket{windowStart: now, count: 1}
+	return true
 }
 
 // SetClock overrides the clock used for timestamp replay and rate-limit checks.
@@ -409,7 +468,9 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	deliveryID := ids.New("whd")
 
 	if !ep.Enabled {
-		_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "disabled", http.StatusForbidden, map[string]any{}, "webhook_disabled", now)
+		if s.shouldRecordRejectedDelivery(ep.ID, "disabled", now) {
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "disabled", http.StatusForbidden, map[string]any{}, "webhook_disabled", now)
+		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
 	}
 	if s.box == nil {
@@ -424,7 +485,9 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		if errors.Is(sigErr, ErrTimestampReplay) {
 			code = "timestamp_replay"
 		}
-		_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "signature_failed", http.StatusUnauthorized, map[string]any{}, code, now)
+		if s.shouldRecordRejectedDelivery(ep.ID, "signature_failed:"+code, now) {
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "signature_failed", http.StatusUnauthorized, map[string]any{}, code, now)
+		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "signature_failed"}, sigErr
 	}
 
@@ -437,7 +500,9 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		return ReceiveResult{}, err
 	}
 	if count >= int64(ep.RateLimitPerHour) {
-		_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "rate_limited", http.StatusTooManyRequests, map[string]any{}, "rate_limit_exceeded", now)
+		if s.shouldRecordRejectedDelivery(ep.ID, "rate_limited", now) {
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "rate_limited", http.StatusTooManyRequests, map[string]any{}, "rate_limit_exceeded", now)
+		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "rate_limited"}, ErrRateLimited
 	}
 
@@ -611,14 +676,23 @@ func (s *Service) deliverToTargetRoom(ctx context.Context, ep Endpoint, delivery
 	segments := []messagecreation.Segment{}
 	kind := "conversation"
 	if ep.TargetAgentID != nil && strings.TrimSpace(*ep.TargetAgentID) != "" {
-		agent, agentErr := queries.GetActor(ctx, store.GetActorParams{ID: *ep.TargetAgentID, TenantID: ep.TenantID})
-		if agentErr == nil && agent.Kind == "agent" {
-			segments = append(segments,
-				messagecreation.Segment{Type: "reference", Content: "@" + agent.DisplayName, Target: agent.ID, TargetType: "agent"},
-				messagecreation.Segment{Type: "text", Content: " [Inbound webhook event]\n" + parsed.Event.Summary},
-			)
-			kind = "agent_runtime"
+		targetAgentID := strings.TrimSpace(*ep.TargetAgentID)
+		if _, memberErr := queries.ValidateWebhookTargetAgent(ctx, store.ValidateWebhookTargetAgentParams{
+			AgentActorID: targetAgentID,
+			TenantID:     ep.TenantID,
+			RoomID:       pgtype.Text{String: *ep.TargetRoomID, Valid: true},
+		}); memberErr != nil {
+			return "", memberErr
 		}
+		agent, agentErr := queries.GetActor(ctx, store.GetActorParams{ID: targetAgentID, TenantID: ep.TenantID})
+		if agentErr != nil || agent.Kind != "agent" {
+			return "", ErrInvalid
+		}
+		segments = append(segments,
+			messagecreation.Segment{Type: "reference", Content: "@" + agent.DisplayName, Target: agent.ID, TargetType: "agent"},
+			messagecreation.Segment{Type: "text", Content: " [Inbound webhook event]\n" + parsed.Event.Summary},
+		)
+		kind = "agent_runtime"
 	}
 	if len(segments) == 0 {
 		segments = []messagecreation.Segment{
@@ -795,8 +869,11 @@ func deliveryFromStore(row store.WebhookDelivery) Delivery {
 
 func truncateString(s string, maxLen int) string {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) <= maxLen {
+	if maxLen <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(trimmed) <= maxLen {
 		return trimmed
 	}
-	return trimmed[:maxLen]
+	return string([]rune(trimmed)[:maxLen])
 }

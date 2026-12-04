@@ -172,6 +172,7 @@ const parseClaims = (
     !Number.isSafeInteger(value.exp) ||
     (value.iat as number) > now + CLOCK_SKEW_SECONDS ||
     (value.exp as number) <= (value.iat as number) ||
+    (value.exp as number) <= now ||
     !Array.isArray(owners) ||
     owners.length === 0
   ) {

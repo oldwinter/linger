@@ -61,6 +61,10 @@ export class RunnerLocalCapabilities {
     string,
     Set<{
       readonly connection: ConnectedRunner;
+      readonly tenantId: string;
+      readonly ownerActorId: string;
+      readonly scanId: string;
+      readonly runtimeType: LocalSkillScanCommand["runtimeType"];
       resolve(outcome: LocalSkillOutcome): void;
       reject(error: unknown): void;
     }>
@@ -719,12 +723,7 @@ export class RunnerLocalCapabilities {
     if (envelope.type !== "execute" || envelope.kind !== "skills_scan") {
       throw new RunnerGatewayProtocolError("Invalid Local Skill scan command");
     }
-    const outcome = this.#waitForLocalSkillOutcome(
-      command.commandId,
-      connection,
-      command.expiresAt,
-      command.signal,
-    );
+    const outcome = this.#waitForLocalSkillOutcome(command, connection);
     await this.owners
       .connections()
       .sendToCurrentRunner(envelope)
@@ -760,19 +759,43 @@ export class RunnerLocalCapabilities {
     };
   }
 
-  receiveLocalSkillOutcome(outcome: LocalSkillOutcome): void {
+  receiveLocalSkillOutcome(
+    connection: ConnectedRunner,
+    outcome: LocalSkillOutcome,
+  ): void {
+    if (
+      outcome.runner_id !== connection.runnerId ||
+      outcome.connection_epoch !== connection.connectionEpoch ||
+      connection.tenantOwners.get(outcome.tenant_id) !== outcome.owner_actor_id
+    ) {
+      throw new RunnerGatewayProtocolError(
+        "Runner Local Skill outcome identity mismatch",
+      );
+    }
     const waiters = this.#localSkillWaiters.get(outcome.command_id);
     if (!waiters) return;
-    this.#localSkillWaiters.delete(outcome.command_id);
-    for (const waiter of waiters) waiter.resolve(outcome);
+    const matched = [...waiters].filter(
+      (waiter) =>
+        waiter.connection === connection &&
+        waiter.tenantId === outcome.tenant_id &&
+        waiter.ownerActorId === outcome.owner_actor_id &&
+        waiter.scanId === outcome.scan_id &&
+        (!("runtime_type" in outcome) ||
+          waiter.runtimeType === outcome.runtime_type),
+    );
+    if (matched.length === 0) {
+      throw new RunnerGatewayProtocolError(
+        "Runner Local Skill command identity mismatch",
+      );
+    }
+    for (const waiter of matched) waiter.resolve(outcome);
   }
 
   #waitForLocalSkillOutcome(
-    commandId: string,
+    command: LocalSkillScanCommand,
     connection: ConnectedRunner,
-    expiresAt: string,
-    signal?: AbortSignal,
   ): Promise<LocalSkillOutcome> {
+    const { commandId, expiresAt, signal } = command;
     return new Promise<LocalSkillOutcome>((resolve, reject) => {
       const waiters = this.#localSkillWaiters.get(commandId) ?? new Set();
       const finish = (
@@ -789,6 +812,10 @@ export class RunnerLocalCapabilities {
       };
       const waiter = {
         connection,
+        tenantId: command.tenantId,
+        ownerActorId: command.ownerActorId,
+        scanId: command.scanId,
+        runtimeType: command.runtimeType,
         resolve: (outcome: LocalSkillOutcome) => finish({ outcome }),
         reject: (error: unknown) => finish({ error }),
       };

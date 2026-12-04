@@ -28,6 +28,12 @@ func (s *Set) ComputerEndpoints() []ToolEndpoint {
 	if s == nil {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.computerEndpointsLocked()
+}
+
+func (s *Set) computerEndpointsLocked() []ToolEndpoint {
 	var endpoints []ToolEndpoint
 	for _, b := range s.local {
 		if (b.Name == "computer" || b.Name == "browser") && !s.hidden[b.URL] {
@@ -40,7 +46,12 @@ func (s *Set) ComputerEndpoints() []ToolEndpoint {
 // PrivatizeComputerTools retains driver lifecycle and evidence collection, but
 // removes their public decision surface. Only trusted composition calls this.
 func (s *Set) PrivatizeComputerTools(identity OperationIdentity, required bool) error {
-	if s == nil || s.ui != nil || identity.OperationID == "" || identity.ExecutionLeaseID == "" {
+	if s == nil || identity.OperationID == "" || identity.ExecutionLeaseID == "" {
+		return errors.New("invalid UI orchestration identity")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ui != nil {
 		return errors.New("invalid UI orchestration identity")
 	}
 	var config struct {
@@ -49,8 +60,9 @@ func (s *Set) PrivatizeComputerTools(identity OperationIdentity, required bool) 
 	if err := json.Unmarshal(s.config, &config); err != nil {
 		return err
 	}
+	endpoints := s.computerEndpointsLocked()
 	s.hidden = map[string]bool{}
-	for _, endpoint := range s.ComputerEndpoints() {
+	for _, endpoint := range endpoints {
 		s.hidden[endpoint.URL] = true
 		delete(config.Servers, endpoint.Name)
 	}
@@ -63,13 +75,22 @@ func (s *Set) PrivatizeComputerTools(identity OperationIdentity, required bool) 
 	return nil
 }
 
+func (s *Set) orchestrator() *toolOrchestrator {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ui
+}
+
 // RegisterToolReviewer binds the Run's reviewer to this exact Operation and
 // lease. The closure cannot be supplied by a wire request or another Set.
 func (s *Set) RegisterToolReviewer(reviewer *permission.Reviewer) (func(), error) {
-	if s == nil || s.ui == nil {
+	u := s.orchestrator()
+	if u == nil {
 		return func() {}, nil
 	}
-	u := s.ui
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.closed || u.ready || u.required && reviewer == nil {
@@ -80,23 +101,25 @@ func (s *Set) RegisterToolReviewer(reviewer *permission.Reviewer) (func(), error
 }
 
 func (s *Set) closeToolReviewer() {
-	if s == nil || s.ui == nil {
+	u := s.orchestrator()
+	if u == nil {
 		return
 	}
-	s.ui.mu.Lock()
-	s.ui.closed, s.ui.ready, s.ui.reviewer = true, false, nil
-	s.ui.mu.Unlock()
+	u.mu.Lock()
+	u.closed, u.ready, u.reviewer = true, false, nil
+	u.mu.Unlock()
 }
 
 // ApprovedComputerApps returns the desktop bundle IDs currently approved by
 // this Operation's reviewer, or nil when none is bound.
 func (s *Set) ApprovedComputerApps() []string {
-	if s == nil || s.ui == nil {
+	u := s.orchestrator()
+	if u == nil {
 		return nil
 	}
-	s.ui.mu.Lock()
-	reviewer := s.ui.reviewer
-	s.ui.mu.Unlock()
+	u.mu.Lock()
+	reviewer := u.reviewer
+	u.mu.Unlock()
 	if reviewer == nil {
 		return nil
 	}
@@ -105,21 +128,22 @@ func (s *Set) ApprovedComputerApps() []string {
 
 // ToolReviewerReady reports whether this operation can review nested UI calls.
 func (s *Set) ToolReviewerReady() bool {
-	if s == nil || s.ui == nil {
+	u := s.orchestrator()
+	if u == nil {
 		return false
 	}
-	s.ui.mu.Lock()
-	defer s.ui.mu.Unlock()
-	return s.ui.ready && !s.ui.closed
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.ready && !u.closed
 }
 
 // ReviewTool runs before dispatch, using the original method and real values.
 // The original HTTP driver checks lease authority again at dispatch.
 func (s *Set) ReviewTool(ctx context.Context, server, name string, args json.RawMessage) error {
-	if s == nil || s.ui == nil {
+	u := s.orchestrator()
+	if u == nil {
 		return errors.New("UI action reviewer is unavailable")
 	}
-	u := s.ui
 	u.mu.Lock()
 	ready, reviewer, identity := u.ready && !u.closed, u.reviewer, u.identity
 	u.mu.Unlock()

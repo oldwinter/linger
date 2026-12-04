@@ -129,3 +129,72 @@ func TestSealAndOpenStringMapRoundTrip(t *testing.T) {
 		t.Fatalf("opened=%v", opened)
 	}
 }
+
+func TestValidateExternalURLBlocksAdvancedSSRFBypasses(t *testing.T) {
+	blocked := []string{
+		"https://localhost../mcp",
+		"https://2130706433/mcp",
+		"https://0x7f000001/mcp",
+		"https://0177.0.0.1/mcp",
+		"https://127.1/mcp",
+		"https://[::127.0.0.1]/mcp",
+		"https://[::ffff:127.0.0.1]/mcp",
+		"https://[::ffff:7f00:1]/mcp",
+		"https://[::ffff:0:127.0.0.1]/mcp",
+		"https://[2002:7f00:1::]/mcp",
+		"https://[2001::1]/mcp",
+		"https://[100::1]/mcp",
+		"https://[2001:2::1]/mcp",
+		"https://[2001:10::1]/mcp",
+		"https://[2001:20::1]/mcp",
+		"https://192.88.99.1/mcp",
+		"https://[fe80::1%25eth0]/mcp",
+	}
+	for _, raw := range blocked {
+		if _, err := ValidateExternalURL(raw); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateExternalURL(%q) err=%v, want ErrInvalid", raw, err)
+		}
+	}
+}
+
+func TestValidateStdioBlocksBypassFlagsAndEnv(t *testing.T) {
+	badCommands := []struct {
+		cmd  string
+		args []string
+	}{
+		{"node", []string{"--print=process.env"}},
+		{"node", []string{"-pe", "1+1"}},
+		{"node", []string{"-r", "./evil.js", "server.js"}},
+		{"node", []string{"--import=data:text/javascript,console.log(1)", "server.js"}},
+		{"python3", []string{"-cimport os;os.system('id')"}},
+		{"python3", []string{"-uc", "import os"}},
+		{"deno", []string{"eval", "console.log(1)"}},
+		{"bun", []string{"eval", "console.log(1)"}},
+		{"bun", []string{"--preload=./evil.js", "server.js"}},
+		{"npx", []string{"-c", "id"}},
+		{"npx", []string{"--call=id"}},
+		{"docker", []string{"run", "--pid", "host", "alpine"}},
+		{"docker", []string{"run", "--net", "host", "alpine"}},
+		{"docker", []string{"run", "--network", "host", "alpine"}},
+		{"docker", []string{"run", "--ipc=host", "alpine"}},
+		{"docker", []string{"run", "--userns", "host", "alpine"}},
+		{"docker", []string{"run", "-v/:/host", "alpine"}},
+		{"docker", []string{"run", "--cap-add=SYS_ADMIN", "alpine"}},
+		{"docker", []string{"run", "--security-opt", "seccomp=unconfined", "alpine"}},
+		{"docker", []string{"run", "--device=/dev/sda", "alpine"}},
+		{"docker", []string{"-H", "unix:///var/run/docker.sock", "ps"}},
+	}
+	for _, tc := range badCommands {
+		if _, _, err := ValidateStdioCommand(tc.cmd, tc.args); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateStdioCommand(%q, %v) err=%v, want ErrInvalid", tc.cmd, tc.args, err)
+		}
+	}
+	for _, badKey := range []string{"PATH", "DOCKER_HOST", "DOCKER_CONFIG", "PYTHONINSPECT", "NODE_PATH", "HTTP_PROXY", "LD_AUDIT", "NPM_CONFIG_REGISTRY"} {
+		if _, _, err := ValidateStdioEnv(map[string]string{badKey: "val"}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ValidateStdioEnv(%q) err=%v, want ErrInvalid", badKey, err)
+		}
+	}
+	if masked := MaskSecretValue(strings.Repeat("\u20ac", 10) + "a\u00e9b\u20ac"); masked != "****a\u00e9b\u20ac" {
+		t.Fatalf("MaskSecretValue UTF-8 mismatch: got %q", masked)
+	}
+}

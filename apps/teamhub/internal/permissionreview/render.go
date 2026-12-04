@@ -205,5 +205,5 @@ func escape(value string) string {
 }
 
 func escapeAttr(value string) string {
-	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "\n", " ").Replace(value)
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "\r", " ", "\n", " ").Replace(value)
 }

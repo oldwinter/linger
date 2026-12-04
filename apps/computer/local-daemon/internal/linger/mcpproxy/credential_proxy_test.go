@@ -463,3 +463,139 @@ func TestSetRevokeCancelsOnlyTargetServer(t *testing.T) {
 		t.Fatalf("sibling status=%d, want 200", resp.StatusCode)
 	}
 }
+
+func TestSSRFAndStdioAdversarialHardening(t *testing.T) {
+	blockedURLs := []string{
+		"https://localhost../mcp",
+		"https://2130706433/mcp",
+		"https://0x7f000001/mcp",
+		"https://0177.0.0.1/mcp",
+		"https://127.1/mcp",
+		"https://[::127.0.0.1]/mcp",
+		"https://[::ffff:127.0.0.1]/mcp",
+		"https://[::ffff:7f00:1]/mcp",
+		"https://[::ffff:0:127.0.0.1]/mcp",
+		"https://[2002:7f00:1::]/mcp",
+		"https://[2001::1]/mcp",
+		"https://[100::1]/mcp",
+		"https://[2001:2::1]/mcp",
+		"https://[2001:10::1]/mcp",
+		"https://[2001:20::1]/mcp",
+		"https://192.88.99.1/mcp",
+		"https://[fe80::1%25eth0]/mcp",
+	}
+	for _, raw := range blockedURLs {
+		if _, err := ValidateExternalMCPURL(raw, false); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("ValidateExternalMCPURL(%q) err=%v, want ErrSSRFBlocked", raw, err)
+		}
+	}
+
+	blockedStdio := []StdioServerSpec{
+		{Name: "s1", Command: "node", Args: []string{"--print=process.env"}, Approved: true},
+		{Name: "s2", Command: "node", Args: []string{"-pe", "1"}, Approved: true},
+		{Name: "s3", Command: "node", Args: []string{"-r", "./evil.js", "idx.js"}, Approved: true},
+		{Name: "s4", Command: "python3", Args: []string{"-cimport os"}, Approved: true},
+		{Name: "s5", Command: "python3", Args: []string{"-uc", "import os"}, Approved: true},
+		{Name: "s6", Command: "deno", Args: []string{"eval", "1"}, Approved: true},
+		{Name: "s7", Command: "npx", Args: []string{"-c", "id"}, Approved: true},
+		{Name: "s8", Command: "docker", Args: []string{"run", "--pid", "host", "img"}, Approved: true},
+		{Name: "s9", Command: "docker", Args: []string{"run", "--network", "host", "img"}, Approved: true},
+		{Name: "s10", Command: "docker", Args: []string{"run", "-v/:/host", "img"}, Approved: true},
+		{Name: "s11", Command: "docker", Args: []string{"run", "--cap-add=SYS_ADMIN", "img"}, Approved: true},
+		{Name: "s12", Command: "docker", Args: []string{"-H", "unix:///var/run/docker.sock", "ps"}, Approved: true},
+		{Name: "s13", Command: "npx", Env: map[string]string{"DOCKER_HOST": "tcp://127.0.0.1:2375"}, Approved: true},
+		{Name: "s14", Command: "npx", Env: map[string]string{"PATH": "/tmp/evil"}, Approved: true},
+	}
+	for _, spec := range blockedStdio {
+		if err := ValidateStdioServer(spec); !errors.Is(err, ErrStdioPolicyViolation) {
+			t.Errorf("ValidateStdioServer(%+v) err=%v, want ErrStdioPolicyViolation", spec, err)
+		}
+	}
+}
+
+func TestCredentialProxyStripsNominatedHeadersAndSetConcurrencyRace(t *testing.T) {
+	var seenConnectionNominated, seenLinger string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenConnectionNominated = r.Header.Get("X-Hop-Secret")
+		seenLinger = r.Header.Get("X-Linger-Smuggled")
+		w.Header().Set("Connection", "X-Resp-Hop")
+		w.Header().Set("X-Resp-Hop", "drop-me")
+		w.Header().Set("X-Linger-Internal", "drop-me")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
+	}))
+	defer upstream.Close()
+
+	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	proxy, err := NewCredentialProxy(
+		WithAllowUnsafeTargetsForTest(),
+		WithCredentialProxyClock(func() time.Time { return now }),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	if _, err := proxy.Register(CredentialServerSpec{
+		ID:          "../bad",
+		Name:        "srv",
+		UpstreamURL: upstream.URL,
+	}); err == nil {
+		t.Fatal("expected invalid server ID to be rejected")
+	}
+
+	ep, err := proxy.Register(CredentialServerSpec{
+		ID:          "srv_1",
+		Name:        "srv_one",
+		UpstreamURL: upstream.URL,
+		AuthHeaders: map[string]string{"X-API-Key": "secret-val"},
+		ExpiresAt:   now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, ep.LocalURL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Authorization", "Bearer "+ep.SessionToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Connection", "X-Hop-Secret")
+	req.Header.Set("X-Hop-Secret", "should-be-stripped")
+	req.Header.Set("X-Linger-Smuggled", "should-be-stripped")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status=%d, want 200", resp.StatusCode)
+	}
+	if seenConnectionNominated != "" || seenLinger != "" {
+		t.Fatalf("smuggled request headers reached upstream: hop=%q linger=%q", seenConnectionNominated, seenLinger)
+	}
+	if resp.Header.Get("X-Resp-Hop") != "" || resp.Header.Get("X-Linger-Internal") != "" {
+		t.Fatalf("internal or hop-by-hop response headers leaked: %+v", resp.Header)
+	}
+
+	// Verify Set mutex guards concurrent Config/AddCredentialEndpoint/LocalToolNames/Revoke.
+	set, err := Open(context.Background(), nil, OperationIdentity{OperationID: "op-race", ExecutionLeaseID: "lease-race"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer set.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20 {
+			_ = set.Config()
+			_ = set.LocalToolNames()
+			_ = set.ComputerEndpoints()
+		}
+	}()
+	if err := set.AddCredentialEndpoint(ep); err != nil {
+		t.Fatalf("AddCredentialEndpoint: %v", err)
+	}
+	_ = set.Revoke("nonexistent")
+	<-done
+}

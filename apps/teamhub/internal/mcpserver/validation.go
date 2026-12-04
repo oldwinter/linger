@@ -67,21 +67,49 @@ var interpreterCommands = map[string]bool{
 }
 
 var forbiddenInterpreterFlags = map[string]bool{
-	"-c":      true,
-	"-e":      true,
-	"--eval":  true,
-	"-p":      true,
-	"--print": true,
+	"-c":                    true,
+	"-e":                    true,
+	"--eval":                true,
+	"-p":                    true,
+	"--print":               true,
+	"-r":                    true,
+	"--require":             true,
+	"--import":              true,
+	"--loader":              true,
+	"--experimental-loader": true,
+	"--preload":             true,
+}
+
+var forbiddenInterpreterFlagPrefixes = []string{
+	"--eval=",
+	"--print=",
+	"--require=",
+	"--import=",
+	"--loader=",
+	"--experimental-loader=",
+	"--preload=",
 }
 
 var forbiddenDockerFlags = map[string]bool{
 	"--privileged":   true,
-	"--pid=host":     true,
-	"--net=host":     true,
-	"--network=host": true,
 	"-v":             true,
 	"--volume":       true,
+	"--volumes-from": true,
 	"--mount":        true,
+	"--cap-add":      true,
+	"--security-opt": true,
+	"--device":       true,
+	"--host":         true,
+}
+
+var restrictedDockerNamespaceFlags = map[string]bool{
+	"--pid":      true,
+	"--net":      true,
+	"--network":  true,
+	"--ipc":      true,
+	"--uts":      true,
+	"--userns":   true,
+	"--cgroupns": true,
 }
 
 var forbiddenHeaderNames = map[string]bool{
@@ -100,16 +128,40 @@ var forbiddenHeaderNames = map[string]bool{
 }
 
 var forbiddenEnvKeys = map[string]bool{
-	"LD_PRELOAD":            true,
-	"LD_LIBRARY_PATH":       true,
-	"DYLD_INSERT_LIBRARIES": true,
-	"DYLD_LIBRARY_PATH":     true,
-	"NODE_OPTIONS":          true,
-	"PYTHONPATH":            true,
-	"PYTHONSTARTUP":         true,
-	"BASH_ENV":              true,
-	"ENV":                   true,
-	"ZDOTDIR":               true,
+	"PATH":                       true,
+	"LD_PRELOAD":                 true,
+	"LD_LIBRARY_PATH":            true,
+	"LD_AUDIT":                   true,
+	"LD_DEBUG_OUTPUT":            true,
+	"DYLD_INSERT_LIBRARIES":      true,
+	"DYLD_LIBRARY_PATH":          true,
+	"DYLD_FRAMEWORK_PATH":        true,
+	"DYLD_FALLBACK_LIBRARY_PATH": true,
+	"NODE_OPTIONS":               true,
+	"NODE_PATH":                  true,
+	"NODE_EXTRA_CA_CERTS":        true,
+	"PYTHONPATH":                 true,
+	"PYTHONSTARTUP":              true,
+	"PYTHONINSPECT":              true,
+	"PYTHONUSERBASE":             true,
+	"PERL5OPT":                   true,
+	"RUBYOPT":                    true,
+	"GCONV_PATH":                 true,
+	"IFS":                        true,
+	"BASH_ENV":                   true,
+	"ENV":                        true,
+	"ZDOTDIR":                    true,
+	"DOCKER_HOST":                true,
+	"DOCKER_CONFIG":              true,
+	"HTTP_PROXY":                 true,
+	"HTTPS_PROXY":                true,
+	"ALL_PROXY":                  true,
+	"NO_PROXY":                   true,
+	"SSL_CERT_FILE":              true,
+	"SSL_CERT_DIR":               true,
+	"NPM_CONFIG_REGISTRY":        true,
+	"PIP_INDEX_URL":              true,
+	"UV_INDEX_URL":               true,
 }
 
 var nonPublicPrefixes = []netip.Prefix{
@@ -118,13 +170,22 @@ var nonPublicPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("192.0.0.0/24"),
 	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
 	netip.MustParsePrefix("198.18.0.0/15"),
 	netip.MustParsePrefix("198.51.100.0/24"),
 	netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("::ffff:0:0:0/96"),
 	netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2001:2::/48"),
+	netip.MustParsePrefix("2001:10::/28"),
+	netip.MustParsePrefix("2001:20::/28"),
 	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
 	netip.MustParsePrefix("fec0::/10"),
 }
 
@@ -166,20 +227,52 @@ func ValidateExternalURL(raw string) (string, error) {
 	if scheme != "https" {
 		return "", fmt.Errorf("%w: external MCP URL must use https", ErrInvalid)
 	}
-	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	host := strings.ToLower(strings.TrimRight(parsed.Hostname(), "."))
 	if host == "" {
 		return "", fmt.Errorf("%w: URL host is required", ErrInvalid)
 	}
-	if isBlockedHost(host) {
+	if strings.Contains(host, "%") || isBlockedHost(host) {
 		return "", fmt.Errorf("%w: target host is blocked by SSRF policy", ErrInvalid)
 	}
 	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
 		if !isPublicIP(addr) {
 			return "", fmt.Errorf("%w: target IP is blocked by SSRF policy", ErrInvalid)
 		}
+	} else if isAlternativeIPv4Host(host) {
+		return "", fmt.Errorf("%w: non-canonical numeric IP host is blocked by SSRF policy", ErrInvalid)
 	}
 	parsed.Scheme = scheme
 	return parsed.String(), nil
+}
+
+func isAlternativeIPv4Host(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		if strings.HasPrefix(part, "0x") {
+			if len(part) == 2 {
+				return false
+			}
+			for i := 2; i < len(part); i++ {
+				c := part[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					return false
+				}
+			}
+			continue
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isBlockedHost(host string) bool {
@@ -192,6 +285,9 @@ func isBlockedHost(host string) bool {
 }
 
 func isPublicIP(addr netip.Addr) bool {
+	if addr.Zone() != "" {
+		return false
+	}
 	unmapped := addr.Unmap()
 	if !unmapped.IsValid() || !unmapped.IsGlobalUnicast() || unmapped.IsPrivate() ||
 		unmapped.IsLoopback() || unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() ||
@@ -269,23 +365,88 @@ func ValidateStdioCommand(command string, args []string) (string, []string, erro
 		return "", nil, fmt.Errorf("%w: too many stdio arguments", ErrInvalid)
 	}
 	cleanedArgs := make([]string, 0, len(args))
-	for _, arg := range args {
+	pendingDockerNamespaceFlag := ""
+	for i, arg := range args {
 		if len(arg) > maxArgBytes || containsControl(arg) {
 			return "", nil, fmt.Errorf("%w: stdio argument is invalid", ErrInvalid)
 		}
-		lowerArg := strings.ToLower(strings.TrimSpace(arg))
-		if interpreterCommands[lowerCmd] && (forbiddenInterpreterFlags[lowerArg] || strings.HasPrefix(lowerArg, "--eval=")) {
+		trimmedArg := strings.TrimSpace(arg)
+		lowerArg := strings.ToLower(trimmedArg)
+		if interpreterCommands[lowerCmd] && isForbiddenInterpreterArg(lowerCmd, i, lowerArg) {
+			return "", nil, fmt.Errorf("%w: inline execution flag %q is forbidden", ErrInvalid, arg)
+		}
+		if lowerCmd == "npx" && isForbiddenNpxArg(lowerArg) {
 			return "", nil, fmt.Errorf("%w: inline execution flag %q is forbidden", ErrInvalid, arg)
 		}
 		if lowerCmd == "docker" {
-			flagName, _, _ := strings.Cut(lowerArg, "=")
-			if forbiddenDockerFlags[lowerArg] || forbiddenDockerFlags[flagName] {
+			if pendingDockerNamespaceFlag != "" {
+				if isDangerousDockerNamespaceValue(lowerArg) {
+					return "", nil, fmt.Errorf("%w: docker flag %s %q is forbidden", ErrInvalid, pendingDockerNamespaceFlag, arg)
+				}
+				pendingDockerNamespaceFlag = ""
+			}
+			flagName, flagVal, hasEq := strings.Cut(lowerArg, "=")
+			if forbiddenDockerFlags[lowerArg] || forbiddenDockerFlags[flagName] ||
+				strings.HasPrefix(lowerArg, "-v") && len(lowerArg) > 2 ||
+				trimmedArg == "-H" || strings.HasPrefix(trimmedArg, "-H") && len(trimmedArg) > 2 {
 				return "", nil, fmt.Errorf("%w: docker flag %q is forbidden", ErrInvalid, arg)
+			}
+			if restrictedDockerNamespaceFlags[flagName] {
+				if hasEq {
+					if isDangerousDockerNamespaceValue(flagVal) {
+						return "", nil, fmt.Errorf("%w: docker flag %q is forbidden", ErrInvalid, arg)
+					}
+				} else {
+					pendingDockerNamespaceFlag = flagName
+				}
 			}
 		}
 		cleanedArgs = append(cleanedArgs, arg)
 	}
 	return trimmed, cleanedArgs, nil
+}
+
+func isForbiddenInterpreterArg(lowerCmd string, idx int, lowerArg string) bool {
+	if forbiddenInterpreterFlags[lowerArg] {
+		return true
+	}
+	for _, prefix := range forbiddenInterpreterFlagPrefixes {
+		if strings.HasPrefix(lowerArg, prefix) {
+			return true
+		}
+	}
+	if (lowerCmd == "deno" || lowerCmd == "bun") && idx == 0 && lowerArg == "eval" {
+		return true
+	}
+	// Reject single-dash combined or attached short flags such as -uc, -pe,
+	// -c"import os", -e"...", or -r./preload.js.
+	if strings.HasPrefix(lowerArg, "-") && !strings.HasPrefix(lowerArg, "--") && len(lowerArg) > 1 {
+		if strings.HasPrefix(lowerArg, "-c") || strings.HasPrefix(lowerArg, "-e") ||
+			strings.HasPrefix(lowerArg, "-p") || strings.HasPrefix(lowerArg, "-r") {
+			return true
+		}
+		cluster := lowerArg[1:]
+		allAlpha := true
+		for i := 0; i < len(cluster); i++ {
+			if cluster[i] < 'a' || cluster[i] > 'z' {
+				allAlpha = false
+				break
+			}
+		}
+		if allAlpha && strings.ContainsAny(cluster, "cepr") {
+			return true
+		}
+	}
+	return false
+}
+
+func isForbiddenNpxArg(lowerArg string) bool {
+	return lowerArg == "-c" || lowerArg == "--call" || strings.HasPrefix(lowerArg, "--call=") ||
+		(strings.HasPrefix(lowerArg, "-c") && len(lowerArg) > 2)
+}
+
+func isDangerousDockerNamespaceValue(val string) bool {
+	return val == "host" || strings.HasPrefix(val, "container:")
 }
 
 // ValidateStdioEnv validates secret environment variables supplied to a
@@ -364,10 +525,11 @@ func MaskSecretValue(value string) string {
 			secret = strings.TrimSpace(rest)
 		}
 	}
-	if len(secret) < 12 {
+	runes := []rune(secret)
+	if len(runes) < 12 {
 		return prefix + "****"
 	}
-	return prefix + "****" + secret[len(secret)-4:]
+	return prefix + "****" + string(runes[len(runes)-4:])
 }
 
 func containsControl(value string) bool {

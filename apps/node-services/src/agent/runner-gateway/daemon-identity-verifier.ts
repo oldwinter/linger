@@ -106,8 +106,11 @@ export const createComputerDaemonIdentityVerifier = (
       ) {
         throw invalidIdentity("Computer Daemon Identity proof is invalid");
       }
-      acceptedNonces.set(nonceKey, sentAt);
-      pruneAcceptedNonces(acceptedNonces, now() - proofMaxAgeMs);
+      // Key nonce expiration by monotonic server receive time rather than
+      // client-supplied future sent_at so one future-dated hello cannot stall
+      // pruning of older entries.
+      acceptedNonces.set(nonceKey, serverTimeMs);
+      pruneAcceptedNonces(acceptedNonces, serverTimeMs - proofMaxAgeMs * 2);
     },
   };
 };

@@ -1,17 +1,19 @@
 package webhook
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const maxSignatureHeaderParts = 16
 
 // VerifySignature verifies the cryptographic signature (and timestamp replay
 // window, where applicable) of an inbound webhook request according to its
@@ -70,7 +72,11 @@ func verifyStandardSignature(secret string, headers http.Header, rawBody []byte,
 		mac.Write(rawBody)
 		expected := mac.Sum(nil)
 
-		for _, token := range strings.Fields(sigHeader) {
+		tokens := strings.Fields(sigHeader)
+		if len(tokens) == 0 || len(tokens) > maxSignatureHeaderParts {
+			return ErrSignatureInvalid
+		}
+		for _, token := range tokens {
 			version, encoded, ok := strings.Cut(token, ",")
 			if !ok || version != "v1" || encoded == "" {
 				continue
@@ -167,19 +173,29 @@ func verifyLinearSignature(secret string, headers http.Header, rawBody []byte, n
 	if !hmac.Equal(expected, got) {
 		return ErrSignatureInvalid
 	}
-	var tsProbe struct {
-		WebhookTimestamp *int64 `json:"webhookTimestamp"`
-	}
-	if json.Unmarshal(rawBody, &tsProbe) == nil && tsProbe.WebhookTimestamp != nil {
-		rawTS := *tsProbe.WebhookTimestamp
-		var ts time.Time
-		if rawTS >= 1_000_000_000_000 {
-			ts = time.UnixMilli(rawTS).UTC()
-		} else {
-			ts = time.Unix(rawTS, 0).UTC()
-		}
-		if !withinReplayWindow(ts, now, replayWindow) {
-			return ErrTimestampReplay
+	// Fail closed on malformed or out-of-window webhookTimestamp when the key
+	// is present in the JSON payload.
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.UseNumber()
+	var fields map[string]json.RawMessage
+	if err := dec.Decode(&fields); err == nil {
+		if rawVal, present := fields["webhookTimestamp"]; present {
+			trimmed := strings.TrimSpace(string(rawVal))
+			if trimmed != "" && trimmed != "null" {
+				rawTS, parseErr := strconv.ParseInt(trimmed, 10, 64)
+				if parseErr != nil || rawTS <= 0 {
+					return ErrTimestampReplay
+				}
+				var ts time.Time
+				if rawTS >= 1_000_000_000_000 {
+					ts = time.UnixMilli(rawTS).UTC()
+				} else {
+					ts = time.Unix(rawTS, 0).UTC()
+				}
+				if !withinReplayWindow(ts, now, replayWindow) {
+					return ErrTimestampReplay
+				}
+			}
 		}
 	}
 	return nil
@@ -192,8 +208,12 @@ func verifyPagerDutySignature(secret string, headers http.Header, rawBody []byte
 	if header == "" {
 		return ErrSignatureInvalid
 	}
+	items := strings.Split(header, ",")
+	if len(items) > maxSignatureHeaderParts {
+		return ErrSignatureInvalid
+	}
 	expected := computeHMACSHA256([]byte(secret), rawBody)
-	for _, item := range strings.Split(header, ",") {
+	for _, item := range items {
 		trimmed := strings.TrimSpace(item)
 		hexSig, ok := cutPrefixFold(trimmed, "v1=")
 		if !ok {
@@ -217,15 +237,22 @@ func verifyStripeSignature(secret string, headers http.Header, rawBody []byte, n
 	if header == "" {
 		return ErrSignatureInvalid
 	}
+	parts := strings.Split(header, ",")
+	if len(parts) > maxSignatureHeaderParts {
+		return ErrSignatureInvalid
+	}
 	var tsRaw string
 	var sigs [][]byte
-	for _, part := range strings.Split(header, ",") {
+	for _, part := range parts {
 		key, val, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if !ok {
 			continue
 		}
 		switch strings.TrimSpace(key) {
 		case "t":
+			if tsRaw != "" {
+				return ErrSignatureInvalid
+			}
 			tsRaw = strings.TrimSpace(val)
 		case "v1":
 			if decoded, err := decodeHexSHA256(strings.TrimSpace(val)); err == nil {
@@ -292,7 +319,3 @@ func cutPrefixFold(s, prefix string) (string, bool) {
 	}
 	return s[len(prefix):], true
 }
-
-// scalarFloatIntEqual is kept local to filter.go; math import guard here for
-// future numeric checks if needed.
-var _ = math.Abs

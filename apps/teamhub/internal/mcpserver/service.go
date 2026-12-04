@@ -265,8 +265,22 @@ func (s *Service) SetAgentInheritShared(ctx context.Context, accountID, tenantID
 	if updated == 0 {
 		return httpapi.AgentMcpSettingsResponse{}, ErrNotFound
 	}
+	var sharedServerIDs []string
+	if !inherit {
+		sharedRows, listErr := queries.ListTenantSharedMCPServers(ctx, tenantID)
+		if listErr != nil {
+			return httpapi.AgentMcpSettingsResponse{}, listErr
+		}
+		sharedServerIDs = make([]string, 0, len(sharedRows))
+		for _, row := range sharedRows {
+			sharedServerIDs = append(sharedServerIDs, row.McpServerID)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return httpapi.AgentMcpSettingsResponse{}, err
+	}
+	for _, mcpServerID := range sharedServerIDs {
+		s.revokeActiveRelayBestEffort(ctx, mcpServerID)
 	}
 	return httpapi.AgentMcpSettingsResponse{InheritSharedMcps: inherit}, nil
 }
@@ -602,7 +616,7 @@ func (s *Service) updateServerTx(
 	headersCiphertext := current.HeadersCiphertext
 	envCiphertext := current.EnvCiphertext
 	metaJSON := current.SecretMetadataJson
-	shouldRevoke := !enabled
+	shouldRevoke := !enabled || req.Name != nil || req.AllowedTools != nil
 
 	switch current.Transport {
 	case "streamable_http", "sse":
@@ -651,10 +665,12 @@ func (s *Service) updateServerTx(
 			}
 			cmdVal = pgtype.Text{String: cleanCmd, Valid: true}
 			args = cleanArgs
+			shouldRevoke = true
 		}
 		if req.ClearEnv != nil && *req.ClearEnv {
 			envCiphertext = nil
 			metaJSON = []byte("[]")
+			shouldRevoke = true
 		} else if req.Env != nil {
 			cleanEnv, previews, err := ValidateStdioEnv(*req.Env)
 			if err != nil {
@@ -670,6 +686,7 @@ func (s *Service) updateServerTx(
 				envCiphertext = sealed
 			}
 			metaJSON, _ = json.Marshal(previews)
+			shouldRevoke = true
 		}
 	}
 

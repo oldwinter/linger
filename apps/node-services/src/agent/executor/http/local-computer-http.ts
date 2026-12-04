@@ -112,6 +112,10 @@ export const createLocalComputerRouteHandlers = (options: {
     context: Context,
     maxBodyBytes?: number,
   ) => Promise<unknown>;
+  readonly readOptionalTextBody?: (
+    context: Context,
+    maxBodyBytes?: number,
+  ) => Promise<string>;
 }): LocalComputerRouteHandlers => ({
   removeLocalComputer: async (context) => {
     if (!options.localComputerManagement) {
@@ -235,7 +239,9 @@ export const createLocalComputerRouteHandlers = (options: {
   skipLocalComputerBrowserConnection: (context) =>
     browserConnection(options, context, "skip"),
   startLocalComputerBrowserPairing: async (context) => {
-    const raw = await context.req.text();
+    const raw = options.readOptionalTextBody
+      ? await options.readOptionalTextBody(context)
+      : await context.req.text();
     const body = raw.trim()
       ? parseBrowserPairingStartRequest(parseOptionalJson(raw))
       : undefined;
@@ -459,25 +465,30 @@ export const createLocalComputerRouteHandlers = (options: {
           : { instructions: body.instructions }),
         signal: context.req.raw.signal,
       });
-      const headers = new Headers({
-        "content-type": "audio/pcm",
-        "cache-control": "no-store",
-        "x-audio-sample-rate": String(started.sampleRate),
-        "x-audio-channels": "1",
-        "x-audio-bit-depth": "16",
-      });
-      if (started.model) headers.set("x-tts-model", started.model);
-      if (started.voice) headers.set("x-tts-voice", started.voice);
-      if (started.requestedDevice) {
-        headers.set("x-tts-requested-device", started.requestedDevice);
+      try {
+        const headers = new Headers({
+          "content-type": "audio/pcm",
+          "cache-control": "no-store",
+          "x-audio-sample-rate": String(started.sampleRate),
+          "x-audio-channels": "1",
+          "x-audio-bit-depth": "16",
+        });
+        if (started.model) headers.set("x-tts-model", started.model);
+        if (started.voice) headers.set("x-tts-voice", started.voice);
+        if (started.requestedDevice) {
+          headers.set("x-tts-requested-device", started.requestedDevice);
+        }
+        if (started.effectiveDevice) {
+          headers.set("x-tts-effective-device", started.effectiveDevice);
+        }
+        if (started.fallbackReason) {
+          headers.set("x-tts-fallback-reason", started.fallbackReason);
+        }
+        return new Response(started.stream, { status: 200, headers });
+      } catch (headerError) {
+        started.cancel();
+        throw headerError;
       }
-      if (started.effectiveDevice) {
-        headers.set("x-tts-effective-device", started.effectiveDevice);
-      }
-      if (started.fallbackReason) {
-        headers.set("x-tts-fallback-reason", started.fallbackReason);
-      }
-      return new Response(started.stream, { status: 200, headers });
     } catch (error) {
       throw localTtsSynthesizeRequestError(error);
     }

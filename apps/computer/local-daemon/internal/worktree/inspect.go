@@ -73,9 +73,7 @@ func (m *Manager) Tree(_ context.Context, targetPath, relPath, queryFilter strin
 	}
 
 	needle := strings.ToLower(strings.TrimSpace(queryFilter))
-	if len(needle) > 120 {
-		needle = needle[:120]
-	}
+	needle, _ = TruncateUTF8(needle, 120)
 
 	entries := make([]TreeEntry, 0, 32)
 	truncated := false
@@ -113,7 +111,7 @@ func (m *Manager) Tree(_ context.Context, targetPath, relPath, queryFilter strin
 					continue
 				}
 				if entry.Kind == "dir" && childDirReal != "" {
-					if _, skip := skippedSearchDirs[strings.ToLower(name)]; !skip {
+					if _, skip := skippedSearchDirs[strings.ToLower(name)]; !skip && !HasSensitiveDirectorySegment(entryRel) {
 						if _, seen := visited[childDirReal]; !seen {
 							visited[childDirReal] = struct{}{}
 							queue = append(queue, searchNode{absDir: entryAbs, relDir: entryRel})
@@ -286,14 +284,6 @@ func (m *Manager) ReadFile(_ context.Context, targetPath, relPath string, reques
 		return FileResult{}, newError(CodeSensitiveFileBlocked, ErrSensitiveFileBlocked, "sensitive credential files cannot be read")
 	}
 
-	st, err := os.Stat(realPath)
-	if err != nil {
-		return FileResult{}, newError(CodeNotFound, ErrNotFound, "file not found")
-	}
-	if !st.Mode().IsRegular() {
-		return FileResult{}, newError(CodeNotFile, ErrNotFile, "target path is not a regular file")
-	}
-
 	maxBytes := MaxFileReadBytes
 	if requestedMaxBytes > 0 {
 		if requestedMaxBytes < MinFileReadBytes {
@@ -303,15 +293,36 @@ func (m *Manager) ReadFile(_ context.Context, targetPath, relPath string, reques
 		}
 	}
 
-	file, err := os.Open(realPath)
+	root, err := os.OpenRoot(rootReal)
 	if err != nil {
+		return FileResult{}, newError(CodeForbiddenPath, ErrForbiddenPath, "unable to open worktree root")
+	}
+	defer root.Close()
+
+	file, err := root.Open(filepath.ToSlash(relFromRoot))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return FileResult{}, newError(CodeNotFound, ErrNotFound, "file not found")
+		}
 		return FileResult{}, newError(CodeForbiddenPath, ErrForbiddenPath, "unable to open worktree file")
 	}
 	defer file.Close()
 
-	data, err := io.ReadAll(io.LimitReader(file, int64(maxBytes)))
+	st, err := file.Stat()
+	if err != nil {
+		return FileResult{}, newError(CodeNotFound, ErrNotFound, "file not found")
+	}
+	if !st.Mode().IsRegular() {
+		return FileResult{}, newError(CodeNotFile, ErrNotFile, "target path is not a regular file")
+	}
+
+	data, err := io.ReadAll(io.LimitReader(file, int64(maxBytes)+1))
 	if err != nil {
 		return FileResult{}, newError(CodeForbiddenPath, ErrForbiddenPath, "unable to read worktree file")
+	}
+	truncated := len(data) > maxBytes
+	if truncated {
+		data = data[:maxBytes]
 	}
 
 	sniffLen := min(len(data), binarySniffBytes)
@@ -339,7 +350,9 @@ func (m *Manager) ReadFile(_ context.Context, targetPath, relPath string, reques
 	}
 
 	content := string(data)
-	truncated := st.Size() > int64(len(data))
+	if truncated {
+		content, _ = TruncateUTF8(content, maxBytes)
+	}
 	lineCount := 0
 	if content != "" {
 		lineCount = strings.Count(strings.TrimSuffix(content, "\n"), "\n") + 1
@@ -501,7 +514,7 @@ func (m *Manager) Status(ctx context.Context, targetPath string, opts StatusOpti
 	wtInfo := m.describeWorktree(ctx, rootReal, parsed.Branch, parsed.HeadSHA, len(files))
 	var pr *PRInfo
 	if opts.IncludePR {
-		pr = m.detectPR(rootReal)
+		pr = m.detectPR(ctx, rootReal)
 		if pr != nil {
 			wtInfo.PR = pr
 		}

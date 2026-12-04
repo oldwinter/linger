@@ -460,6 +460,7 @@ export class RunnerLocalTts {
     const signal = command.signal;
     let firstChunkTimer: ReturnType<typeof setTimeout> | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let maxDurationTimer: ReturnType<typeof setTimeout> | undefined;
     let waiter!: StreamWaiter;
     const onAbort = (): void => {
       if (waiter.closed) return;
@@ -484,6 +485,8 @@ export class RunnerLocalTts {
         firstChunkTimer = undefined;
         clearTimeout(idleTimer);
         idleTimer = undefined;
+        clearTimeout(maxDurationTimer);
+        maxDurationTimer = undefined;
         signal?.removeEventListener("abort", onAbort);
         this.#streamWaiters.delete(commandId);
       };
@@ -527,6 +530,23 @@ export class RunnerLocalTts {
         reject(new LocalTtsSynthesizeTimeoutError());
       }, LOCAL_TTS_SYNTHESIZE_TIMEOUT_MS);
       firstChunkTimer.unref();
+      maxDurationTimer = setTimeout(() => {
+        if (waiter.closed) return;
+        waiter.closed = true;
+        cleanup();
+        sendCancel();
+        const err = new LocalTtsSynthesizeTimeoutError();
+        if (!waiter.started) {
+          reject(err);
+        } else {
+          try {
+            waiter.controller?.error(err);
+          } catch {
+            // Consumer already closed or canceled the stream.
+          }
+        }
+      }, LOCAL_TTS_STREAM_MAX_DURATION_MS);
+      maxDurationTimer.unref();
 
       waiter = {
         connection,
@@ -674,17 +694,23 @@ export class RunnerLocalTts {
         waiter.cleanup();
         waiter.sendCancel();
       };
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          waiter.controller = controller;
-          if (pcm.byteLength > 0) {
-            controller.enqueue(pcm);
-          }
+      const MAX_STREAM_BUFFERED_BYTES = 4 * 1024 * 1024;
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          start(controller) {
+            waiter.controller = controller;
+            if (pcm.byteLength > 0) {
+              controller.enqueue(pcm);
+            }
+          },
+          cancel() {
+            cancelStream();
+          },
         },
-        cancel() {
-          cancelStream();
-        },
-      });
+        new ByteLengthQueuingStrategy({
+          highWaterMark: MAX_STREAM_BUFFERED_BYTES,
+        }),
+      );
       waiter.resolveStart({
         sampleRate: envelope.sample_rate,
         ...(envelope.model === undefined ? {} : { model: envelope.model }),
@@ -704,6 +730,27 @@ export class RunnerLocalTts {
       return;
     }
     if (pcm.byteLength > 0) {
+      if (
+        waiter.controller &&
+        typeof waiter.controller.desiredSize === "number" &&
+        waiter.controller.desiredSize <= 0
+      ) {
+        waiter.closed = true;
+        waiter.cleanup();
+        waiter.sendCancel();
+        try {
+          waiter.controller.error(
+            new LocalTtsSynthesizeFailedError(
+              "LOCAL_TTS_STREAM_BACKPRESSURE",
+              "Local TTS stream consumer buffer limit exceeded",
+              false,
+            ),
+          );
+        } catch {
+          // Consumer already closed or canceled the stream.
+        }
+        return;
+      }
       try {
         waiter.controller?.enqueue(pcm);
       } catch {

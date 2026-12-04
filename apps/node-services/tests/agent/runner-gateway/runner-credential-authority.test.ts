@@ -105,4 +105,14 @@ describe("TeamHubRunnerCredentialAuthority", () => {
       fixture.authority.authenticate(`Bearer ${unsigned}.${signature}`),
     ).resolves.toBeNull();
   });
+
+  it("rejects an expired signed credential without querying TeamHub", async () => {
+    const fixture = createRunnerCredentialTestFixture({
+      now: () => 2_100_000_000_000,
+    });
+    await expect(
+      fixture.authority.authenticate(`Bearer ${TEAMHUB_SIGNED_VECTOR}`),
+    ).resolves.toBeNull();
+    expect(fixture.credentialGeneration).not.toHaveBeenCalled();
+  });
 });
