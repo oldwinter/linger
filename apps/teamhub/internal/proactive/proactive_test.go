@@ -49,3 +49,34 @@ func TestJudgeRulesDecideOnlyByActiveRules(t *testing.T) {
 		t.Fatal("a Human without rules must send empty lists, not null")
 	}
 }
+
+func TestServiceClockInjectionAndNilFallback(t *testing.T) {
+	fixed := time.Date(2026, 11, 13, 2, 30, 0, 0, time.Local)
+	svc := New(nil, nil, nil)
+	if svc.now == nil {
+		t.Fatal("New must default clock to time.Now")
+	}
+
+	svc.SetClock(func() time.Time { return fixed })
+	if got := svc.now(); !got.Equal(fixed) {
+		t.Fatalf("SetClock = %v, want %v", got, fixed)
+	}
+
+	later := fixed.Add(10 * time.Hour)
+	derived := svc.WithClock(func() time.Time { return later })
+	if got := derived.now(); !got.Equal(later) {
+		t.Fatalf("WithClock = %v, want %v", got, later)
+	}
+	if got := svc.now(); !got.Equal(fixed) {
+		t.Fatalf("WithClock mutated parent clock: got %v, want %v", got, fixed)
+	}
+
+	// Nil clock arguments safely restore time.Now instead of leaving a nil func.
+	svc.SetClock(nil)
+	if svc.now == nil || svc.now().IsZero() {
+		t.Fatal("SetClock(nil) must restore time.Now")
+	}
+	if fallback := derived.WithClock(nil); fallback.now == nil || fallback.now().IsZero() {
+		t.Fatal("WithClock(nil) must restore time.Now")
+	}
+}

@@ -37,6 +37,7 @@ type Authorization struct {
 	Target                                Target
 	RoomID, ParticipantTaskID, DocumentID string
 	PersonalKnowledgeAgentID              string
+	SponsorAccountID                      string
 }
 
 // AllowsRoomTarget confines a Room command to the caller's Context Room, which
@@ -78,10 +79,17 @@ func TargetFromContext(ctx context.Context) Target {
 	return target
 }
 
+// ConnectedAppAccountChecker reports whether a connected app tool action may
+// proceed without a deployment-wide connection provider (such as Composio) for
+// the authenticated Agent's tenant and Sponsor account, such as when Direct
+// Google OAuth is configured and active for that account.
+type ConnectedAppAccountChecker func(ctx context.Context, tenantID, accountID, action string) (bool, error)
+
 // Service authorizes Agent business commands against current database facts.
 type Service struct {
-	pool          *pgxpool.Pool
-	connectedApps func() bool
+	pool                *pgxpool.Pool
+	connectedApps       func() bool
+	connectedAppAccount ConnectedAppAccountChecker
 }
 
 func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
@@ -89,6 +97,14 @@ func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
 // SetConnectedApps makes the connected app actions depend on configured: while
 // it reports false they are outside the allowlist. Without it they are allowed.
 func (s *Service) SetConnectedApps(configured func() bool) { s.connectedApps = configured }
+
+// SetConnectedAppAccountChecker installs a per-account fallback consulted when
+// SetConnectedApps reports false for search_app_tools or execute_app_tool.
+// Actions that require a deployment-wide provider (such as
+// manage_auto_reminders) still require SetConnectedApps to report true.
+func (s *Service) SetConnectedAppAccountChecker(checker ConnectedAppAccountChecker) {
+	s.connectedAppAccount = checker
+}
 
 func (s *Service) Authorize(ctx context.Context, token, action string) (Authorization, error) {
 	if s == nil || s.pool == nil {
@@ -115,10 +131,20 @@ func (s *Service) AuthorizeInTx(ctx context.Context, tx pgx.Tx, token, action st
 	if tx == nil || !strings.HasPrefix(token, "th_agent_") {
 		return Authorization{}, ErrCredentialInvalid
 	}
-	if !s.actionConfigured(action) {
+	configured := s.actionConfigured(action)
+	if !configured && (s.connectedAppAccount == nil || !supportsDirectConnectedAppAction(action)) {
 		return Authorization{}, ErrProviderKeyRequired
 	}
-	return authorizeAgentPrincipal(ctx, tx, token, action)
+	authorization, err := authorizeAgentPrincipal(ctx, tx, token, action)
+	if err != nil {
+		return Authorization{}, err
+	}
+	if !configured {
+		if err := s.checkActionConfiguredForAccount(ctx, authorization.TenantID, authorization.SponsorAccountID, action); err != nil {
+			return Authorization{}, err
+		}
+	}
+	return authorization, nil
 }
 
 // actionConfigured reports whether the deployment currently runs the feature
@@ -131,6 +157,36 @@ func (s *Service) actionConfigured(action string) bool {
 		return s.connectedApps == nil || s.connectedApps()
 	}
 	return true
+}
+
+func supportsDirectConnectedAppAction(action string) bool {
+	return action == "search_app_tools" || action == "execute_app_tool"
+}
+
+func connectedAppAction(action string) bool {
+	switch action {
+	case "list_connected_apps", "search_app_tools", "execute_app_tool":
+		return true
+	}
+	return false
+}
+
+func (s *Service) checkActionConfiguredForAccount(ctx context.Context, tenantID, accountID, action string) error {
+	if s.actionConfigured(action) {
+		return nil
+	}
+	if s.connectedAppAccount == nil || !supportsDirectConnectedAppAction(action) ||
+		strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" {
+		return ErrProviderKeyRequired
+	}
+	allowed, err := s.connectedAppAccount(ctx, tenantID, accountID, action)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return ErrProviderKeyRequired
+	}
+	return nil
 }
 
 func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action string) (Authorization, error) {
@@ -211,6 +267,12 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 	knowledge := knowledgeAction(action)
 	if knowledge {
 		i.PersonalKnowledgeAgentID, err = resolvePersonalKnowledgeAgentID(ctx, store.New(tx), p.TenantID, p.UserArtifactOwnerActorID)
+		if err != nil {
+			return Authorization{}, err
+		}
+	}
+	if connectedAppAction(action) {
+		i.SponsorAccountID, err = resolveSponsorAccountID(ctx, store.New(tx), p.TenantID, p.SponsorActorID)
 		if err != nil {
 			return Authorization{}, err
 		}
@@ -342,4 +404,21 @@ func resolvePersonalKnowledgeAgentID(ctx context.Context, queries *store.Queries
 		return "", nil
 	}
 	return registration.AgentManagementID.String, nil
+}
+
+func resolveSponsorAccountID(ctx context.Context, queries *store.Queries, tenantID, sponsorActorID string) (string, error) {
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(sponsorActorID) == "" {
+		return "", nil
+	}
+	actor, err := queries.GetActor(ctx, store.GetActorParams{ID: sponsorActorID, TenantID: tenantID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if actor.Kind != "human" || !actor.AccountID.Valid {
+		return "", nil
+	}
+	return strings.TrimSpace(actor.AccountID.String), nil
 }

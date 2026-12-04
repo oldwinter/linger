@@ -180,6 +180,9 @@ type App struct {
 	agentCreationApprovals         agentCreationApprovalService
 	taskDelegation                 *taskdelegation.Service
 	agentConnectedApps             *agentconnectedapps.Service
+	connectorAccountList           func(ctx context.Context, token string) ([]agentconnectedapps.ConnectedApp, error)
+	connectorBindTools             func(ctx context.Context, token string, input agentconnectedapps.BindToolsInput) ([]agentconnectedapps.AppTool, error)
+	connectorCreateDecision        func(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error)
 	memory                         *memoryclient.Client
 	documents                      *document.Service
 	collaboration                  *collaboration.Service
@@ -237,7 +240,10 @@ type Deps struct {
 	PersonalProfile     personalprofile.Generator
 	PersonalInsight     personalinsight.Generator
 	ProactiveEventJudge proactive.EventJudge
-	PermissionJudge     permissionreview.Judge
+	// ProactiveClock overrides time.Now inside proactive.Service for
+	// deterministic quiet-hours and calendar-day tests; nil uses time.Now.
+	ProactiveClock  func() time.Time
+	PermissionJudge permissionreview.Judge
 	// ReminderPrecheckRunner evaluates a Routine's optional precheck command
 	// before waking an Agent.
 	ReminderPrecheckRunner reminder.PrecheckRunner
@@ -601,9 +607,8 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 
 func (a *App) registerAgentAuthorization() *agentauth.Service {
 	agentAuthorization := agentauth.New(a.pool)
-	agentAuthorization.SetConnectedApps(func() bool {
-		return a.connectionProvidersConfigured() || a.googleDirectBridgeConfigured()
-	})
+	agentAuthorization.SetConnectedApps(a.connectionProvidersConfigured)
+	agentAuthorization.SetConnectedAppAccountChecker(a.directGoogleActionConfigured)
 	a.agentAuth = agentAuthorization
 	return agentAuthorization
 }
@@ -680,6 +685,9 @@ func (a *App) registerProactive(cfg config.Config, deps Deps) error {
 		eventJudge = proactive.AgentEventJudge(gateway.JudgeProactiveEvent)
 	}
 	a.proactive = proactive.New(a.pool, eventJudge, nil)
+	if deps.ProactiveClock != nil {
+		a.proactive.SetClock(deps.ProactiveClock)
+	}
 	a.proactive.SetReminderService(a.reminders)
 	return nil
 }

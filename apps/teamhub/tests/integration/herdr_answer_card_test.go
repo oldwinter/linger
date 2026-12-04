@@ -5,9 +5,11 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 )
@@ -38,23 +40,18 @@ func (d *herdrDeliveries) recorded() []typedcard.HerdrDelivery {
 // most once, a run that stopped midway included. A decision.run retry is
 // RunDecision again.
 func TestHerdrAnswerReachesAPaneOnlyFromItsOwnersCard(t *testing.T) {
-	serialIntegrationTest(t, serialProcessEnv)
-	// Pin local time to 02:xx (well inside 22:00-08:00 quiet hours and safely
-	// away from midnight) before creating the test App so quiet-hours gating is
-	// deterministic regardless of host TZ or UTC hour. Register cleanup before
-	// newAgentCLIIdentity so LIFO cleanup stops the test server and pool before
-	// time.Local is restored.
-	previousLocal := time.Local
-	offsetHours := 2 - time.Now().UTC().Hour()
-	if offsetHours <= -12 {
-		offsetHours += 24
-	} else if offsetHours > 12 {
-		offsetHours -= 24
-	}
-	time.Local = time.FixedZone("test-quiet", offsetHours*60*60)
-	t.Cleanup(func() { time.Local = previousLocal })
+	allowParallelIntegrationTest(t)
+	// Inject a deterministic 02:00 local clock (well inside 22:00-08:00 quiet
+	// hours and safely away from midnight) via app.Deps.ProactiveClock instead
+	// of mutating process-global time.Local, keeping the test deterministic
+	// and parallel-safe under any host timezone.
+	quietNow := time.Date(2026, 11, 13, 2, 0, 0, 0, time.Local)
+	var clock atomic.Pointer[time.Time]
+	clock.Store(&quietNow)
 
-	env, alice, issued, roomID := newAgentCLIIdentity(t)
+	env, alice, issued, roomID := newAgentCLIIdentity(t, withDeps(func(deps *app.Deps) {
+		deps.ProactiveClock = func() time.Time { return *clock.Load() }
+	}))
 	// The decision.run job runs this, as the app's worker would.
 	computers := &herdrDeliveries{}
 	cards := typedcard.New(env.pool)
@@ -79,7 +76,7 @@ func TestHerdrAnswerReachesAPaneOnlyFromItsOwnersCard(t *testing.T) {
 		return event.Source + "\x00" + event.ExternalID + "\x00" + event.State
 	}
 	if _, err := env.pool.Exec(t.Context(), `INSERT INTO proactive_potential_items(id,tenant_id,owner_actor_id,content,source,source_key,reminded)
- VALUES('ppi_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','tenant_acme','actor_acme_alice','A coding agent waits','event',$1,true)`, proactive.SourceKey("event", matter(5), proactive.Day(time.Now()))); err != nil {
+ VALUES('ppi_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','tenant_acme','actor_acme_alice','A coding agent waits','event',$1,true)`, proactive.SourceKey("event", matter(5), proactive.Day(quietNow))); err != nil {
 		t.Fatal(err)
 	}
 	ask := func(pane string, seq int, options ...string) (int, string) {
@@ -171,7 +168,7 @@ func TestHerdrAnswerReachesAPaneOnlyFromItsOwnersCard(t *testing.T) {
 	// it ends unknown and is not sent again.
 	if _, err := env.pool.Exec(t.Context(), `INSERT INTO proactive_potential_items(id,tenant_id,owner_actor_id,content,source,source_key,reminded)
  VALUES('ppi_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','tenant_acme','actor_acme_alice','A coding agent waits','event',$1,true)`,
-		proactive.SourceKey("event", matter(7), proactive.Day(time.Now()))); err != nil {
+		proactive.SourceKey("event", matter(7), proactive.Day(quietNow))); err != nil {
 		t.Fatal(err)
 	}
 	status, body = ask("w1:p1", 7, "A")
@@ -196,7 +193,7 @@ func TestHerdrAnswerReachesAPaneOnlyFromItsOwnersCard(t *testing.T) {
 	// anyway; it is told to follow up later.
 	if _, err := env.pool.Exec(t.Context(), `INSERT INTO proactive_potential_items(id,tenant_id,owner_actor_id,content,source,source_key,reminded)
  VALUES('ppi_ffffffffffffffffffffffffffffffff','tenant_acme','actor_acme_alice','A coding agent waits','event',$1,false)`,
-		proactive.SourceKey("event", matter(9), proactive.Day(time.Now()))); err != nil {
+		proactive.SourceKey("event", matter(9), proactive.Day(quietNow))); err != nil {
 		t.Fatal(err)
 	}
 	if status, body := ask("w1:p1", 9, "A"); status != http.StatusConflict || !strings.Contains(body, `"code":"herdr_ask_gated"`) || !strings.Contains(body, "follow this pane state up later") {
@@ -205,12 +202,20 @@ func TestHerdrAnswerReachesAPaneOnlyFromItsOwnersCard(t *testing.T) {
 	if got := countRows(t, env, `SELECT count(*) FROM decisions WHERE request->'herdr'->>'state_change_seq'='9'`); got != 0 {
 		t.Fatal("a gated question got a card")
 	}
-	// Once quiet hours lift on the same local day (12:xx), the same pane state
-	// becomes askable.
-	daytime := proactive.New(env.pool, nil, nil).WithClock(func() time.Time { return time.Now().Add(10 * time.Hour) })
+	// Once quiet hours lift on the same local day (12:00), the same pane state
+	// becomes askable both directly and through the HTTP endpoint.
+	daytimeNow := quietNow.Add(10 * time.Hour)
+	daytime := proactive.New(env.pool, nil, nil).WithClock(func() time.Time { return daytimeNow })
 	askable, err := daytime.HerdrAskable(t.Context(), proactive.Owner{TenantID: "tenant_acme", ActorID: "actor_acme_alice"}, computerID, "w1:p1", 9)
 	if err != nil || askable != proactive.HerdrAskAllowed {
 		t.Fatalf("after quiet hours lift: askable=%v err=%v, want HerdrAskAllowed", askable, err)
+	}
+	clock.Store(&daytimeNow)
+	status, body = ask("w1:p1", 9, "A")
+	var unblocked card
+	decode(t, []byte(body), &unblocked)
+	if status != http.StatusOK || unblocked.InteractionID == "" {
+		t.Fatalf("ask after quiet hours lift: %d %s", status, body)
 	}
 }
 

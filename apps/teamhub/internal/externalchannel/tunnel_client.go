@@ -508,8 +508,6 @@ func (c *TunnelClient) runWSSession(ctx context.Context, conn *websocket.Conn) (
 		defer wg.Done()
 		pingTicker := time.NewTicker(c.pingInterval)
 		defer pingTicker.Stop()
-		syncTicker := time.NewTicker(c.routeSyncInterval)
-		defer syncTicker.Stop()
 		for {
 			select {
 			case <-sessionCtx.Done():
@@ -519,14 +517,23 @@ func (c *TunnelClient) runWSSession(ctx context.Context, conn *websocket.Conn) (
 					cancelSession()
 					return
 				}
-			case <-syncTicker.C:
-				if err := c.syncRoutes(sessionCtx, false); err != nil && sessionCtx.Err() == nil {
-					c.logger.Warn("externalchannel.tunnel.route_sync_failed",
-						"host_id", c.hostID,
-						"error", err,
-					)
+			}
+		}
+	}()
+
+	if c.routes != nil {
+		// Run periodic and triggered route reconciliation on a dedicated
+		// cancelable goroutine so slow multi-batch HTTP route syncs never
+		// delay WebSocket keepalive pings.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			syncTicker := time.NewTicker(c.routeSyncInterval)
+			defer syncTicker.Stop()
+			runSync := func() {
+				if sessionCtx.Err() != nil {
+					return
 				}
-			case <-c.routeSyncCh:
 				if err := c.syncRoutes(sessionCtx, false); err != nil && sessionCtx.Err() == nil {
 					c.logger.Warn("externalchannel.tunnel.route_sync_failed",
 						"host_id", c.hostID,
@@ -534,8 +541,18 @@ func (c *TunnelClient) runWSSession(ctx context.Context, conn *websocket.Conn) (
 					)
 				}
 			}
-		}
-	}()
+			for {
+				select {
+				case <-sessionCtx.Done():
+					return
+				case <-syncTicker.C:
+					runSync()
+				case <-c.routeSyncCh:
+					runSync()
+				}
+			}
+		}()
+	}
 
 	processed := 0
 	for {

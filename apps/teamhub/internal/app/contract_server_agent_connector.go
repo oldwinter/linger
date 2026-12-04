@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -12,10 +13,12 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
+	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 func (a *App) prepareConnectorFileUpload(c *gin.Context) {
@@ -61,16 +64,26 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 	}
 	// No Composio app can be connected without the deployment's Composio key,
 	// so the user is asked for the key first; the Agent then asks again.
-	// Feishu Mail connects through the owner's lark-cli instead.
-	if !a.externalSources.ProviderConfigured() && input.AppKey != externalsource.FeishuMailAppKey {
+	// Feishu Mail connects through the owner's lark-cli instead, and Google
+	// Workspace apps bypass the Composio key prompt whenever Direct Google OAuth
+	// is configured and active (effective_auth_mode == "direct_oauth") for the
+	// Sponsor account.
+	providerConfigured := a.externalSources.ProviderConfigured()
+	if !providerConfigured && input.AppKey != externalsource.FeishuMailAppKey {
 		if !slices.ContainsFunc(a.externalSources.ListApps(), func(app externalsource.ExternalApp) bool { return app.Key == input.AppKey }) {
 			a.writeAgentAPIError(c, 400, api.AgentApiErrorCodeInvalidInput, "Unsupported application")
 			return
 		}
-		a.requestProviderKey(c, token, input.AppKey)
-		return
+		directActive, err := a.directGoogleActiveForToken(c.Request.Context(), token, input.AppKey)
+		if a.writeAgentAuthError(c, "resolve connector account", err) {
+			return
+		}
+		if !directActive {
+			a.requestProviderKey(c, token, input.AppKey)
+			return
+		}
 	}
-	connections, err := a.agentConnectedApps.List(c.Request.Context(), token)
+	connections, err := a.listConnectorAccounts(c.Request.Context(), token)
 	if a.writeAgentConnectedAppsError(c, "resolve connector account", err) {
 		return
 	}
@@ -86,6 +99,10 @@ func (a *App) resolveConnectorAccount(c *gin.Context) {
 			items[i] = agentConnectedAppToContract(candidate)
 		}
 		c.JSON(200, gin.H{"status": "account_ambiguous", "candidates": items})
+		return
+	}
+	if !providerConfigured && input.AppKey != externalsource.FeishuMailAppKey {
+		a.requestProviderKey(c, token, input.AppKey)
 		return
 	}
 	if !a.externalSources.SupportsAgentTools(input.AppKey) {
@@ -176,7 +193,7 @@ func (a *App) postConnectorCard(c *gin.Context, token, action, prompt string, co
 	// pending cards under the same membership lock used by grant decisions.
 	key := "connector-auth-" + idgen.New("request")
 	command.Principal, command.DeciderActorID, command.AlterEgoTaskID = auth.Principal, auth.SponsorActorID, auth.ParticipantTaskID
-	result, err := a.typedCards.CreateDecision(c.Request.Context(), roomID, auth.AgentID, key, digest[:], command)
+	result, err := a.createConnectorDecision(c.Request.Context(), roomID, auth.AgentID, key, digest[:], command)
 	if err != nil {
 		if errors.Is(err, typedcard.ErrForbidden) || errors.Is(err, typedcard.ErrNotFound) || errors.Is(err, typedcard.ErrInvalid) {
 			a.writeAgentAPIError(c, 403, api.AgentApiErrorCodeForbidden, "Connection authorization is unavailable in this chat")
@@ -261,8 +278,8 @@ func (a *App) bindConnectorTools(c *gin.Context) {
 		a.writeAgentAPIError(c, 400, api.AgentApiErrorCodeInvalidInput, "Invalid fixed tool bindings")
 		return
 	}
-	result, err := a.agentConnectedApps.BindTools(c.Request.Context(), token, input)
-	if a.writeAgentConnectedAppsError(c, "bind connector tools", err) {
+	result, err := a.bindConnectedAppTools(c.Request.Context(), token, input)
+	if a.askForProviderKey(c, token, "", err) || a.writeAgentConnectedAppsError(c, "bind connector tools", err) {
 		return
 	}
 	tools := make([]gin.H, 0, len(result))
@@ -297,4 +314,97 @@ func (a *App) prepareConnectorNotionBody(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(200, result)
+}
+
+// isDirectGoogleAppKey reports whether appKey is one of the Google Workspace
+// applications served natively through Direct Google OAuth without Composio.
+func isDirectGoogleAppKey(appKey string) bool {
+	switch appKey {
+	case "gmail", "google_calendar", "googledrive":
+		return true
+	default:
+		return false
+	}
+}
+
+// directGoogleActionConfigured reports whether a connected app tool action may
+// bypass the Composio API key gate because Direct Google OAuth is configured
+// and active (effective_auth_mode == "direct_oauth") for (tenantID, accountID).
+func (a *App) directGoogleActionConfigured(ctx context.Context, tenantID, accountID, _ string) (bool, error) {
+	return a.directGoogleActiveForAccount(ctx, tenantID, accountID, "")
+}
+
+// directGoogleActiveForToken authenticates the caller for list_connected_apps
+// and reports whether appKey is actively backed by Direct Google OAuth for the
+// Sponsor account without requiring a Composio API key.
+func (a *App) directGoogleActiveForToken(ctx context.Context, token, appKey string) (bool, error) {
+	if !isDirectGoogleAppKey(appKey) || !a.googleDirectBridgeConfigured() || a.agentAuth == nil {
+		return false, nil
+	}
+	auth, err := a.agentAuth.Authorize(ctx, token, "list_connected_apps")
+	if err != nil {
+		return false, err
+	}
+	if auth.Principal == nil {
+		return false, nil
+	}
+	return a.directGoogleActiveForAccount(ctx, auth.TenantID, auth.SponsorAccountID, appKey)
+}
+
+// directGoogleActiveForAccount reports whether Direct Google OAuth has a live
+// RPC bridge and is configured, connected, healthy, and active
+// (effective_auth_mode == "direct_oauth") for (tenantID, accountID). When
+// appKey is empty, any active Direct Google service satisfies the check.
+func (a *App) directGoogleActiveForAccount(ctx context.Context, tenantID, accountID, appKey string) (bool, error) {
+	if a == nil || !a.googleDirectBridgeConfigured() {
+		return false, nil
+	}
+	if appKey != "" && !isDirectGoogleAppKey(appKey) {
+		return false, nil
+	}
+	tenantID = strings.TrimSpace(tenantID)
+	accountID = strings.TrimSpace(accountID)
+	if tenantID == "" || accountID == "" {
+		return false, nil
+	}
+	view, err := a.googleDirect.GetConfig(ctx, tenantID, accountID)
+	if err != nil {
+		if errors.Is(err, directgoogle.ErrForbidden) || errors.Is(err, directgoogle.ErrStorageMissing) || errors.Is(err, directgoogle.ErrInvalid) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !view.Configured || !view.Connected || !view.TokenHealthy {
+		return false, nil
+	}
+	for _, svc := range view.Services {
+		if svc.EffectiveAuthMode != httpapi.GoogleServiceAuthModeDirectOAuth {
+			continue
+		}
+		if appKey == "" || string(svc.Service) == appKey {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (a *App) listConnectorAccounts(ctx context.Context, token string) ([]agentconnectedapps.ConnectedApp, error) {
+	if a.connectorAccountList != nil {
+		return a.connectorAccountList(ctx, token)
+	}
+	return a.agentConnectedApps.List(ctx, token)
+}
+
+func (a *App) bindConnectedAppTools(ctx context.Context, token string, input agentconnectedapps.BindToolsInput) ([]agentconnectedapps.AppTool, error) {
+	if a.connectorBindTools != nil {
+		return a.connectorBindTools(ctx, token, input)
+	}
+	return a.agentConnectedApps.BindTools(ctx, token, input)
+}
+
+func (a *App) createConnectorDecision(ctx context.Context, roomID, agentID, key string, digest []byte, command typedcard.DecisionCommand) (typedcard.CreateResult, error) {
+	if a.connectorCreateDecision != nil {
+		return a.connectorCreateDecision(ctx, roomID, agentID, key, digest, command)
+	}
+	return a.typedCards.CreateDecision(ctx, roomID, agentID, key, digest, command)
 }
