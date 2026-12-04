@@ -27,7 +27,11 @@ func (s *Service) PutAssignmentForHuman(ctx context.Context, accountID, workItem
 	} else if found {
 		return replay, commitResult(ctx, command.tx, replay)
 	}
-	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
+	extraDirectRoomIDs, err := lookupAgentSponsorDirectRoom(ctx, command.queries, command.item.TenantID, targetActorID)
+	if err != nil {
+		return Result[Assignment]{}, err
+	}
+	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item, extraDirectRoomIDs...); err != nil {
 		return Result[Assignment]{}, err
 	}
 	actors, err := resolveAssignableActors(ctx, command.queries, command.item.TenantID, []string{targetActorID})
@@ -64,7 +68,7 @@ func (s *Service) PutAssignmentForHuman(ctx context.Context, accountID, workItem
 		if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, "assignment_added", command.actor.ID, "", "", targetActorID); err != nil {
 			return Result[Assignment]{}, err
 		}
-		if err := appendActorRelationChangedRoomEvents(ctx, command.queries, workItemID, command.actor.ID, "assignment"); err != nil {
+		if err := appendActorRelationChangedRoomEvents(ctx, command.queries, workItemID, command.actor.ID, "assignment", extraDirectRoomIDs); err != nil {
 			return Result[Assignment]{}, err
 		}
 	}
@@ -134,7 +138,7 @@ func (s *Service) PutAccessGrantForHuman(ctx context.Context, accountID, workIte
 		if err := createActivity(ctx, command.queries, workItemID, command.item.TenantID, "access_grant_added", command.actor.ID, "", "", targetActorID); err != nil {
 			return Result[AccessGrant]{}, err
 		}
-		if err := appendActorRelationChangedRoomEvents(ctx, command.queries, workItemID, command.actor.ID, "access-grant"); err != nil {
+		if err := appendActorRelationChangedRoomEvents(ctx, command.queries, workItemID, command.actor.ID, "access-grant", nil); err != nil {
 			return Result[AccessGrant]{}, err
 		}
 	}
@@ -164,7 +168,14 @@ func (s *Service) deleteActorRelationForHuman(ctx context.Context, accountID, wo
 	} else if found {
 		return replay, commitResult(ctx, command.tx, replay)
 	}
-	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item); err != nil {
+	var extraDirectRoomIDs []string
+	if relation == "assignment" {
+		extraDirectRoomIDs, err = lookupAgentSponsorDirectRoom(ctx, command.queries, command.item.TenantID, targetActorID)
+		if err != nil {
+			return Result[struct{}]{}, err
+		}
+	}
+	if err := lockDeliveryScope(ctx, command.tx, command.queries, command.item, extraDirectRoomIDs...); err != nil {
 		return Result[struct{}]{}, err
 	}
 	actors, err := resolveActors(ctx, command.queries, command.item.TenantID, []string{targetActorID})
@@ -200,7 +211,7 @@ func (s *Service) deleteActorRelationForHuman(ctx context.Context, accountID, wo
 	}
 	result := Result[struct{}]{Value: struct{}{}}
 	if rows > 0 {
-		if err := appendActorRelationChangedRoomEvents(ctx, command.queries, workItemID, command.actor.ID, relation); err != nil {
+		if err := appendActorRelationChangedRoomEvents(ctx, command.queries, workItemID, command.actor.ID, relation, extraDirectRoomIDs); err != nil {
 			return Result[struct{}]{}, err
 		}
 	}
@@ -216,17 +227,18 @@ func appendActorRelationChangedRoomEvents(
 	workItemID string,
 	actorID string,
 	relation string,
+	extraDirectRoomIDs []string,
 ) error {
 	record, err := queries.GetTypedCardWorkItem(ctx, workItemID)
 	if err != nil {
 		return err
 	}
 	if relation == "assignment" {
-		return appendProjectionChangedRoomEventsForRecord(ctx, queries, record, actorID)
+		return appendProjectionChangedRoomEventsForRecordWithExtraDirectRooms(ctx, queries, record, actorID, extraDirectRoomIDs)
 	}
 	item, err := LoadItem(ctx, queries, record)
 	if err != nil {
 		return err
 	}
-	return appendChangedEvents(ctx, queries, item, actorID)
+	return appendChangedEventsWithExtraDirectRooms(ctx, queries, item, actorID, extraDirectRoomIDs)
 }

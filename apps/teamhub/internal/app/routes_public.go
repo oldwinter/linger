@@ -141,6 +141,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v0/rooms/:roomId/team-md", nil, session, a.getRoomTeamMd),
 		route(http.MethodGet, "/v0/rooms/:roomId/voice-sessions", nil, session, a.getActiveVoiceSession),
 		route(http.MethodPost, "/v0/rooms/:roomId/voice-sessions", nil, session, a.createVoiceSession),
+		route(http.MethodGet, "/v0/rooms/:roomId/work-items", httpapi.ListRoomWorkItemsParams{}, session, a.listRoomWorkItems),
 		route(http.MethodDelete, "/v0/routines/:routineId", httpapi.DeleteRoutineParams{}, session, a.deleteRoutine),
 		route(http.MethodPatch, "/v0/routines/:routineId", nil, session, a.updateRoutine),
 		route(http.MethodPost, "/v0/routines/:routineId/run", nil, session, a.runRoutine),

@@ -34,6 +34,7 @@ import {
 } from "../voice-control/voice-control-context";
 import { createDirectRoomMessagePresenter } from "./direct-room-message";
 import { useRoomBackgroundTasks } from "./use-room-background-tasks";
+import { useRoomWorkItems } from "./use-room-work-items";
 import { useRoomMentionOptions } from "./use-room-mention-options";
 import { useRoomReadAloud } from "./use-room-read-aloud";
 import {
@@ -184,6 +185,16 @@ export function useRoomChatConversationState({
   const backgroundTasks = useRoomBackgroundTasks({
     client,
     enabled: room.participation !== "left",
+    roomId,
+    tenantId,
+  });
+  const directRoomWorkItems = useRoomWorkItems({
+    client,
+    enabled:
+      room.kind === "direct" &&
+      room.direct_peer?.kind === "agent" &&
+      room.participation !== "left",
+    includeAssigned: true,
     roomId,
     tenantId,
   });
@@ -489,6 +500,7 @@ export function useRoomChatConversationState({
     currentActor,
     currentActorId,
     delivery,
+    directRoomWorkItems,
     dock,
     dockVisible,
     documentMetadata,

@@ -337,6 +337,62 @@ func (q *Queries) DeleteWorkItemDescriptionReferences(ctx context.Context, workI
 	return err
 }
 
+const getAgentSponsorDirectRoom = `-- name: GetAgentSponsorDirectRoom :one
+SELECT direct.id
+FROM agent_registrations registration
+JOIN rooms direct
+  ON direct.tenant_id = registration.tenant_id
+ AND direct.direct_agent_actor_id = registration.actor_id
+ AND direct.direct_human_actor_id = registration.created_by_actor_id
+ AND direct.deletion_started_at IS NULL
+ AND direct.deleted_at IS NULL
+JOIN active_room_members member
+  ON member.room_id = direct.id
+ AND member.tenant_id = direct.tenant_id
+ AND member.actor_id = direct.direct_agent_actor_id
+WHERE registration.tenant_id = $1::text
+  AND registration.actor_id = $2::text
+  AND registration.status = 'active'
+`
+
+type GetAgentSponsorDirectRoomParams struct {
+	TenantID     string `json:"tenant_id"`
+	AgentActorID string `json:"agent_actor_id"`
+}
+
+func (q *Queries) GetAgentSponsorDirectRoom(ctx context.Context, arg GetAgentSponsorDirectRoomParams) (string, error) {
+	row := q.db.QueryRow(ctx, getAgentSponsorDirectRoom, arg.TenantID, arg.AgentActorID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
+const getOwnedActiveAgentForRoomWorkItems = `-- name: GetOwnedActiveAgentForRoomWorkItems :one
+SELECT agent.id
+FROM agent_registrations registration
+JOIN actors agent
+  ON agent.id = registration.actor_id
+ AND agent.tenant_id = registration.tenant_id
+WHERE registration.tenant_id = $1::text
+  AND registration.actor_id = $2::text
+  AND registration.status = 'active'
+  AND registration.created_by_actor_id = $3::text
+  AND agent.kind = 'agent'
+`
+
+type GetOwnedActiveAgentForRoomWorkItemsParams struct {
+	TenantID     string `json:"tenant_id"`
+	AgentActorID string `json:"agent_actor_id"`
+	HumanActorID string `json:"human_actor_id"`
+}
+
+func (q *Queries) GetOwnedActiveAgentForRoomWorkItems(ctx context.Context, arg GetOwnedActiveAgentForRoomWorkItemsParams) (string, error) {
+	row := q.db.QueryRow(ctx, getOwnedActiveAgentForRoomWorkItems, arg.TenantID, arg.AgentActorID, arg.HumanActorID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
 const getWorkItemAccessGrant = `-- name: GetWorkItemAccessGrant :one
 SELECT work_item_id, tenant_id, actor_id, granted_by_actor_id, granted_at
 FROM work_item_access_grants
@@ -577,6 +633,62 @@ func (q *Queries) ListActorsByTenantIDs(ctx context.Context, arg ListActorsByTen
 	return items, nil
 }
 
+const listVisibleRoomDisplayNamesForHuman = `-- name: ListVisibleRoomDisplayNamesForHuman :many
+SELECT r.id,
+       CASE
+           WHEN r.direct_agent_actor_id IS NOT NULL THEN COALESCE(NULLIF(BTRIM(peer.display_name), ''), NULLIF(BTRIM(r.name), ''), '')
+           ELSE COALESCE(NULLIF(BTRIM(r.name), ''), NULLIF(BTRIM(access_room.name), ''), '')
+       END::text AS display_name
+FROM rooms r
+JOIN actors caller
+  ON caller.tenant_id = r.tenant_id
+ AND caller.account_id = $1::text
+ AND caller.kind = 'human'
+JOIN rooms access_room
+  ON access_room.id = COALESCE(r.parent_room_id, r.id)
+ AND access_room.deleted_at IS NULL
+JOIN room_members membership
+  ON membership.room_id = access_room.id
+ AND membership.actor_id = caller.id
+LEFT JOIN actors peer
+  ON peer.id = r.direct_agent_actor_id
+ AND peer.tenant_id = r.tenant_id
+WHERE r.tenant_id = $2::text
+  AND r.deleted_at IS NULL
+  AND r.id = ANY($3::text[])
+`
+
+type ListVisibleRoomDisplayNamesForHumanParams struct {
+	AccountID string   `json:"account_id"`
+	TenantID  string   `json:"tenant_id"`
+	RoomIds   []string `json:"room_ids"`
+}
+
+type ListVisibleRoomDisplayNamesForHumanRow struct {
+	ID          string `json:"id"`
+	DisplayName string `json:"display_name"`
+}
+
+func (q *Queries) ListVisibleRoomDisplayNamesForHuman(ctx context.Context, arg ListVisibleRoomDisplayNamesForHumanParams) ([]ListVisibleRoomDisplayNamesForHumanRow, error) {
+	rows, err := q.db.Query(ctx, listVisibleRoomDisplayNamesForHuman, arg.AccountID, arg.TenantID, arg.RoomIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListVisibleRoomDisplayNamesForHumanRow{}
+	for rows.Next() {
+		var i ListVisibleRoomDisplayNamesForHumanRow
+		if err := rows.Scan(&i.ID, &i.DisplayName); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWorkItemAccessGrantsByItems = `-- name: ListWorkItemAccessGrantsByItems :many
 SELECT work_item_id, tenant_id, actor_id, granted_by_actor_id, granted_at
 FROM work_item_access_grants
@@ -603,6 +715,53 @@ func (q *Queries) ListWorkItemAccessGrantsByItems(ctx context.Context, workItemI
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkItemAssigneeDirectRooms = `-- name: ListWorkItemAssigneeDirectRooms :many
+SELECT DISTINCT direct.id
+FROM work_item_assignments assignment
+JOIN agent_registrations registration
+  ON registration.actor_id = assignment.actor_id
+ AND registration.tenant_id = assignment.tenant_id
+ AND registration.status = 'active'
+JOIN rooms direct
+  ON direct.tenant_id = assignment.tenant_id
+ AND direct.direct_agent_actor_id = assignment.actor_id
+ AND direct.direct_human_actor_id = registration.created_by_actor_id
+ AND direct.deletion_started_at IS NULL
+ AND direct.deleted_at IS NULL
+JOIN active_room_members member
+  ON member.room_id = direct.id
+ AND member.tenant_id = direct.tenant_id
+ AND member.actor_id = direct.direct_agent_actor_id
+WHERE assignment.work_item_id = $1::text
+  AND assignment.tenant_id = $2::text
+ORDER BY direct.id
+`
+
+type ListWorkItemAssigneeDirectRoomsParams struct {
+	WorkItemID string `json:"work_item_id"`
+	TenantID   string `json:"tenant_id"`
+}
+
+func (q *Queries) ListWorkItemAssigneeDirectRooms(ctx context.Context, arg ListWorkItemAssigneeDirectRoomsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listWorkItemAssigneeDirectRooms, arg.WorkItemID, arg.TenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -896,6 +1055,225 @@ func (q *Queries) ListWorkItemsForHuman(ctx context.Context, arg ListWorkItemsFo
 		return nil, err
 	}
 	return items, nil
+}
+
+const listWorkItemsForRoom = `-- name: ListWorkItemsForRoom :many
+SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.priority,
+       wi.state, wi.resolution, wi.version, wi.created_by_actor_id, wi.updated_by_actor_id,
+       wi.archived_at, wi.created_at, wi.updated_at,
+       wi.task_source_key, wi.task_execution_generation, wi.task_execution_status,
+       wi.task_execution_revision, wi.task_execution_reason_code, wi.task_desired_control,
+       wi.task_control_revision, wi.task_control_settled_revision, wi.task_control_outcome,
+       wi.task_control_source_kind, wi.task_control_source_id, wi.task_control_requested_by_actor_id,
+       wi.task_control_requested_at, wi.task_control_payload,
+       wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
+       wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links
+FROM work_items wi
+WHERE wi.tenant_id = $1::text
+  AND ($2::boolean OR wi.archived_at IS NULL)
+  AND EXISTS (
+      SELECT 1 FROM actors caller
+      WHERE caller.tenant_id = wi.tenant_id
+        AND caller.account_id = $3::text
+        AND caller.kind = 'human'
+        AND (
+            EXISTS (
+                SELECT 1 FROM work_item_room_links link
+                WHERE link.work_item_id = wi.id
+                  AND link.tenant_id = wi.tenant_id
+                  AND link.link_type IN ('origin', 'work')
+                  AND link.room_id = $4::text
+            )
+            OR (
+                $5::text <> ''
+                AND EXISTS (
+                    SELECT 1 FROM work_item_assignments assignment
+                    JOIN actors peer
+                      ON peer.id = assignment.actor_id
+                     AND peer.tenant_id = wi.tenant_id
+                     AND peer.kind = 'agent'
+                    JOIN agent_registrations registration
+                      ON registration.actor_id = assignment.actor_id
+                     AND registration.tenant_id = wi.tenant_id
+                     AND registration.status = 'active'
+                     AND registration.created_by_actor_id = caller.id
+                    WHERE assignment.work_item_id = wi.id
+                      AND assignment.tenant_id = wi.tenant_id
+                      AND assignment.actor_id = $5::text
+                )
+            )
+        )
+  )
+  AND (
+      NOT $6::boolean
+      OR (
+          CASE
+              WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+              WHEN wi.state IN ('in_progress', 'waiting') THEN 1
+              WHEN wi.state = 'open' THEN 2
+              ELSE 3
+          END > $7::int
+          OR (
+              CASE
+                  WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+                  WHEN wi.state IN ('in_progress', 'waiting') THEN 1
+                  WHEN wi.state = 'open' THEN 2
+                  ELSE 3
+              END = $7::int
+              AND (wi.updated_at, wi.id) < ($8::timestamptz, $9::text)
+          )
+      )
+  )
+ORDER BY
+  CASE
+      WHEN wi.task_execution_status IN ('running', 'waiting_for_approval') THEN 0
+      WHEN wi.state IN ('in_progress', 'waiting') THEN 1
+      WHEN wi.state = 'open' THEN 2
+      ELSE 3
+  END ASC,
+  wi.updated_at DESC,
+  wi.id DESC
+LIMIT $10::int
+`
+
+type ListWorkItemsForRoomParams struct {
+	TenantID        string             `json:"tenant_id"`
+	IncludeArchived bool               `json:"include_archived"`
+	AccountID       string             `json:"account_id"`
+	RoomID          string             `json:"room_id"`
+	PeerActorID     string             `json:"peer_actor_id"`
+	HasCursor       bool               `json:"has_cursor"`
+	CursorRank      int32              `json:"cursor_rank"`
+	CursorUpdatedAt pgtype.Timestamptz `json:"cursor_updated_at"`
+	CursorID        string             `json:"cursor_id"`
+	PageLimit       int32              `json:"page_limit"`
+}
+
+func (q *Queries) ListWorkItemsForRoom(ctx context.Context, arg ListWorkItemsForRoomParams) ([]WorkItem, error) {
+	rows, err := q.db.Query(ctx, listWorkItemsForRoom,
+		arg.TenantID,
+		arg.IncludeArchived,
+		arg.AccountID,
+		arg.RoomID,
+		arg.PeerActorID,
+		arg.HasCursor,
+		arg.CursorRank,
+		arg.CursorUpdatedAt,
+		arg.CursorID,
+		arg.PageLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []WorkItem{}
+	for rows.Next() {
+		var i WorkItem
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.Number,
+			&i.Kind,
+			&i.Title,
+			&i.Description,
+			&i.Priority,
+			&i.State,
+			&i.Resolution,
+			&i.Version,
+			&i.CreatedByActorID,
+			&i.UpdatedByActorID,
+			&i.ArchivedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.TaskSourceKey,
+			&i.TaskExecutionGeneration,
+			&i.TaskExecutionStatus,
+			&i.TaskExecutionRevision,
+			&i.TaskExecutionReasonCode,
+			&i.TaskDesiredControl,
+			&i.TaskControlRevision,
+			&i.TaskControlSettledRevision,
+			&i.TaskControlOutcome,
+			&i.TaskControlSourceKind,
+			&i.TaskControlSourceID,
+			&i.TaskControlRequestedByActorID,
+			&i.TaskControlRequestedAt,
+			&i.TaskControlPayload,
+			&i.TaskExecutionUpdatedAt,
+			&i.TaskNextReconcileAt,
+			&i.TaskWorkerID,
+			&i.TaskLeaseTokenHash,
+			&i.TaskLeaseGeneration,
+			&i.TaskLeaseExpiresAt,
+			&i.Quiet,
+			&i.WaitReason,
+			&i.WakeSource,
+			&i.SnoozedUntil,
+			&i.ExternalLinks,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockWorkItemDeliveryRoomsWithDirect = `-- name: LockWorkItemDeliveryRoomsWithDirect :exec
+SELECT id FROM rooms
+WHERE tenant_id = $1::text AND (
+  id = $2::text
+  OR id = ANY($3::text[])
+  OR id IN (
+    SELECT room_id FROM message_cards
+    WHERE tenant_id = $1::text
+      AND work_item_id = $4::text
+    UNION
+    SELECT room_id FROM work_item_room_links
+    WHERE tenant_id = $1::text
+      AND work_item_id = $4::text
+    UNION
+    SELECT direct.id
+    FROM work_item_assignments assignment
+    JOIN agent_registrations registration
+      ON registration.actor_id = assignment.actor_id
+     AND registration.tenant_id = assignment.tenant_id
+     AND registration.status = 'active'
+    JOIN rooms direct
+      ON direct.tenant_id = assignment.tenant_id
+     AND direct.direct_agent_actor_id = assignment.actor_id
+     AND direct.direct_human_actor_id = registration.created_by_actor_id
+     AND direct.deletion_started_at IS NULL
+     AND direct.deleted_at IS NULL
+    JOIN active_room_members member
+      ON member.room_id = direct.id
+     AND member.tenant_id = direct.tenant_id
+     AND member.actor_id = direct.direct_agent_actor_id
+    WHERE assignment.work_item_id = $4::text
+      AND assignment.tenant_id = $1::text
+  )
+)
+ORDER BY id FOR NO KEY UPDATE
+`
+
+type LockWorkItemDeliveryRoomsWithDirectParams struct {
+	TenantID     string   `json:"tenant_id"`
+	OriginRoomID string   `json:"origin_room_id"`
+	ExtraRoomIds []string `json:"extra_room_ids"`
+	WorkItemID   string   `json:"work_item_id"`
+}
+
+func (q *Queries) LockWorkItemDeliveryRoomsWithDirect(ctx context.Context, arg LockWorkItemDeliveryRoomsWithDirectParams) error {
+	_, err := q.db.Exec(ctx, lockWorkItemDeliveryRoomsWithDirect,
+		arg.TenantID,
+		arg.OriginRoomID,
+		arg.ExtraRoomIds,
+		arg.WorkItemID,
+	)
+	return err
 }
 
 const setWorkItemArchived = `-- name: SetWorkItemArchived :one

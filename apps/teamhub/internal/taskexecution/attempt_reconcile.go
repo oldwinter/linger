@@ -501,8 +501,8 @@ func settleTaskStatusWithWaiting(
 			return err
 		}
 	}
-	return appendExecutionEvent(ctx, queries, lease.TenantID, snapshot.EventRoomID, input.TaskID,
-		snapshot.ResultAgentActorID, snapshot.Version, nextRevision, status)
+	return appendExecutionEventsForRooms(ctx, queries, lease.TenantID, []string{snapshot.EventRoomID}, input.TaskID,
+		snapshot.ResultAgentActorID, snapshot.Version, nextRevision, status, true)
 }
 
 func cancelStoppedAttemptSubmissions(

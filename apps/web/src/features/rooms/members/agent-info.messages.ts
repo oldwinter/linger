@@ -7,6 +7,7 @@ export const agentInfoMessages = defineMessages("agentInfo", {
   // The panel's tabs and the identity header.
   settingsTabs: "Agent settings",
   tabDetails: "Details",
+  tabTasks: "Tasks",
   tabRoutines: "Routines",
   tabLookAround: "Look Around",
   tabConnectors: "Connectors",

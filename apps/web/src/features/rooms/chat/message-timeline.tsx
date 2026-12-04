@@ -10,7 +10,13 @@ import { pairedAgentAnswers } from "./paired-agent-answers";
 import { Icon } from "@/components/ui/icon";
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";
 import { AgentAvatarStatusContext } from "../members/agent-avatar-status-context";
-import { Fragment, type RefObject, useMemo, useRef } from "react";
+import {
+  Fragment,
+  type ReactNode,
+  type RefObject,
+  useMemo,
+  useRef,
+} from "react";
 import { cn } from "@/lib/cn";
 import { commonMessages } from "@/i18n/common.messages";
 import { useT, useTranslation } from "@/i18n/use-translation";
@@ -96,6 +102,7 @@ interface MessageTimelineProps {
   currentActorId?: string;
   documentTitles?: Readonly<Record<string, string>>;
   documentMetadata?: Readonly<Record<string, DocumentCardMetadata>>;
+  emptyState?: ReactNode;
   loadingOlder: boolean;
   linkedSource?: LinkedSourceMessage;
   messageFilePreview?: "enabled" | "disabled";
@@ -176,6 +183,7 @@ export function MessageTimeline({
   currentActorId,
   documentTitles = EMPTY_LABELS,
   documentMetadata = EMPTY_DOCUMENT_METADATA,
+  emptyState,
   loadingOlder,
   linkedSource,
   messageFilePreview = "enabled",
@@ -662,7 +670,7 @@ export function MessageTimeline({
             ) : null}
           </div>
         ) : messagesArriving ? null : (
-          <MessageTimelineEmptyState />
+          (emptyState ?? <MessageTimelineEmptyState />)
         )}
       </div>
       {filePreviewError ? (

@@ -57,8 +57,15 @@ const AgentLookAroundSection = lazy(() =>
   })),
 );
 
+const DirectRoomWorkItemsPanel = lazy(() =>
+  import("../chat/direct-room-work-items-panel").then((module) => ({
+    default: module.DirectRoomWorkItemsPanel,
+  })),
+);
+
 const AGENT_INFO_TABS = [
   ["basic", agentInfoMessages.tabDetails],
+  ["tasks", agentInfoMessages.tabTasks],
   ["routines", agentInfoMessages.tabRoutines],
   ["look-around", agentInfoMessages.tabLookAround],
   ["connectors", agentInfoMessages.tabConnectors],
@@ -72,6 +79,7 @@ export function AgentInfoContent({
   availability,
   canEditIdentity = false,
   canEditName = false,
+  currentActorId,
   nameBusy = false,
   nameError,
   onSaveName,
@@ -88,6 +96,7 @@ export function AgentInfoContent({
   availability?: TeamHubTenantAgentAvailabilitySnapshot["availability"];
   canEditIdentity?: boolean;
   canEditName?: boolean;
+  currentActorId?: string;
   nameBusy?: boolean;
   nameError?: string;
   onSaveName?: (name: string) => Promise<unknown>;
@@ -219,6 +228,22 @@ export function AgentInfoContent({
         ) : null}
         {detailsActions}
       </div>
+      {tab === "tasks" ? (
+        <div
+          className="agent-settings-column workspace-scrollbar min-h-0 flex-1 overflow-y-auto pb-6 [scrollbar-gutter:stable_both-edges]"
+          role="tabpanel"
+          id={`${tabId}-tasks`}
+          aria-labelledby={`${tabId}-tab-tasks`}
+        >
+          <Suspense fallback={null}>
+            <DirectRoomWorkItemsPanel
+              currentActorId={currentActorId}
+              roomId={roomId}
+              tenantId={tenantId}
+            />
+          </Suspense>
+        </div>
+      ) : null}
       {tab === "routines" ? (
         <div
           className="agent-settings-column flex min-h-0 flex-1 flex-col"

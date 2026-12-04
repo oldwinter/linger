@@ -59,6 +59,32 @@ func (a *App) listWorkItems(c *gin.Context) {
 	c.JSON(http.StatusOK, httpapi.WorkItemPage{Items: items, Page: pageMeta(page.HasMore, page.NextCursor)})
 }
 
+func (a *App) listRoomWorkItems(c *gin.Context) {
+	params := contractParams[httpapi.ListRoomWorkItemsParams](c)
+	filter := workitem.RoomListFilter{Limit: 50}
+	if params.Cursor != nil {
+		filter.Cursor = *params.Cursor
+	}
+	if params.Limit != nil {
+		filter.Limit = int32(*params.Limit)
+	}
+	if params.IncludeAssigned != nil {
+		filter.IncludeAssigned = params.IncludeAssigned
+	}
+	if params.Archived != nil {
+		filter.IncludeArchived = *params.Archived
+	}
+	page, err := a.workItems.ListForRoom(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("roomId"), filter)
+	if a.writeWorkItemError(c, "list Room Work Items", err) {
+		return
+	}
+	items := make([]httpapi.WorkItem, 0, len(page.Items))
+	for _, item := range page.Items {
+		items = append(items, workItemModel(item))
+	}
+	c.JSON(http.StatusOK, httpapi.WorkItemPage{Items: items, Page: pageMeta(page.HasMore, page.NextCursor)})
+}
+
 func (a *App) createWorkItem(c *gin.Context) {
 	key, ok := a.requireIdempotencyKey(c)
 	if !ok {
@@ -304,8 +330,10 @@ func workItemModel(item workitem.Item) httpapi.WorkItem {
 	}
 	model.ExternalLinks = &externalLinks
 	model.OriginRoomId = item.OriginRoomID
+	model.OriginRoomName = item.OriginRoomName
 	model.OriginMessageId = item.OriginMessageID
 	model.WorkRoomId = item.WorkRoomID
+	model.AssignedExternally = item.AssignedExternally
 	if mandate := item.Mandate; mandate != nil {
 		model.Mandate = &httpapi.WorkItemMandate{
 			OwnerActorId: mandate.OwnerActorID, RuleId: mandate.RuleID, RuleText: mandate.RuleText,

@@ -1,10 +1,14 @@
 import { type ComponentProps, useEffect, useMemo, useState } from "react";
 
 import { isRunWorking } from "@/features/teamhub/run-status";
+import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { useT, useTranslation } from "@/i18n/use-translation";
 
 import { chatMessages } from "./chat.messages";
 import { composerMessages } from "./composer.messages";
+import { DirectRoomWorkItemInspector } from "./direct-room-work-item-inspector";
+import { DirectRoomWorkItemsBar } from "./direct-room-work-items-bar";
+import { DirectRoomWorkItemsEmptyState } from "./direct-room-work-items-empty-state";
 
 import { EarlierConversationBar } from "./earlier-conversation-bar";
 import {
@@ -54,6 +58,7 @@ export function RoomChatTimelineSection({
     conversation,
     currentActorId,
     delivery,
+    directRoomWorkItems,
     dock,
     documentMetadata,
     documentTitles,
@@ -70,6 +75,14 @@ export function RoomChatTimelineSection({
     voiceLiveReplies,
   } = state;
   const [asOf, setAsOf] = useState<string>();
+  const [workItemInspection, setWorkItemInspection] = useState<{
+    item: TeamHubWorkItem;
+    roomId: string;
+  } | null>(null);
+  const inspectedWorkItem =
+    workItemInspection?.roomId === room.id ? workItemInspection.item : null;
+  const inspectWorkItem = (item: TeamHubWorkItem) =>
+    setWorkItemInspection({ item, roomId: room.id });
   const earlierEnd = earlierConversationEnd(presentedMessages, asOf);
   const visibleMessages = useMemo(
     () =>
@@ -108,6 +121,28 @@ export function RoomChatTimelineSection({
       : actions.directPeerState.deleted
         ? t(composerMessages.agentDeleted)
         : undefined;
+  const directAgentPeer =
+    room.kind === "direct" && room.direct_peer?.kind === "agent"
+      ? room.direct_peer
+      : undefined;
+  const hasVisibleConversation = Boolean(
+    visibleMessages.length ||
+    conversation.pendingMessages.length ||
+    voiceLiveDraft ||
+    voiceLiveReplies.length ||
+    terminalNotice,
+  );
+  const showDirectEmptyWorkItems = Boolean(
+    directAgentPeer &&
+    !hasVisibleConversation &&
+    (directRoomWorkItems.active.length > 0 ||
+      directRoomWorkItems.recentlyCompleted.length > 0),
+  );
+  const showDirectActiveBar = Boolean(
+    directAgentPeer &&
+    hasVisibleConversation &&
+    directRoomWorkItems.active.length > 0,
+  );
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {asOf !== undefined ? (
@@ -123,11 +158,27 @@ export function RoomChatTimelineSection({
           rewound
         />
       ) : null}
+      {showDirectActiveBar ? (
+        <DirectRoomWorkItemsBar
+          items={directRoomWorkItems.active}
+          onInspect={inspectWorkItem}
+        />
+      ) : null}
       <RoomTimelineViewport
         agentRuntimeUpdatedAtByActorId={dock.agentRuntimeUpdatedAtByActorId}
         agentWorking={conversation.streamingRunStatuses.some(isRunWorking)}
         awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
         bottomClearance={state.timelineBottomClearance}
+        emptyState={
+          showDirectEmptyWorkItems && directAgentPeer ? (
+            <DirectRoomWorkItemsEmptyState
+              activeItems={directRoomWorkItems.active}
+              onInspect={inspectWorkItem}
+              peer={directAgentPeer}
+              recentlyCompletedItems={directRoomWorkItems.recentlyCompleted}
+            />
+          ) : undefined
+        }
         onEarlierConversation={
           asOf === undefined && earlierEnd !== undefined
             ? () => setAsOf(earlierEnd)
@@ -254,6 +305,13 @@ export function RoomChatTimelineSection({
           actions.loadOlderNearTop(event.currentTarget);
         }}
         viewportRef={timeline.timelineRef}
+      />
+      <DirectRoomWorkItemInspector
+        currentActorId={currentActorId}
+        item={inspectedWorkItem}
+        onClose={() => setWorkItemInspection(null)}
+        roomId={room.id}
+        tenantId={tenantId}
       />
     </div>
   );

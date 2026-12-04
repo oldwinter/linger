@@ -431,10 +431,7 @@ func setDelegatedTaskStatus(
 	if updated != 1 {
 		return 0, ErrConflict
 	}
-	if err := appendExecutionEvent(ctx, queries, snapshot.TenantID, snapshot.EventRoomID, snapshot.TaskID,
-		actorID, snapshot.Version, nextRevision, toStatus); err != nil {
-		return 0, err
-	}
+	primaryRoomIDs := []string{snapshot.EventRoomID}
 	// Execution Events go to the Task's work Room. The origin Room, or the
 	// home Room of a Task Live started, lists its running background Tasks and
 	// only polls while that list is non-empty, so a Task resumed after it
@@ -442,10 +439,11 @@ func setDelegatedTaskStatus(
 	origin := snapshot.OriginRoomID
 	if isActiveDelegatedStatus(toStatus) && !isActiveDelegatedStatus(fromStatus) &&
 		origin != "" && origin != snapshot.EventRoomID {
-		if err := appendExecutionEvent(ctx, queries, snapshot.TenantID, origin, snapshot.TaskID,
-			actorID, snapshot.Version, nextRevision, toStatus); err != nil {
-			return 0, err
-		}
+		primaryRoomIDs = append(primaryRoomIDs, origin)
+	}
+	if err := appendExecutionEventsForRooms(ctx, queries, snapshot.TenantID, primaryRoomIDs, snapshot.TaskID,
+		actorID, snapshot.Version, nextRevision, toStatus, true); err != nil {
+		return 0, err
 	}
 	return nextRevision, nil
 }

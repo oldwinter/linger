@@ -348,6 +348,7 @@ export function AgentProfileContent({
       onSaveName={(name) => updateAgent.mutateAsync({ name })}
       key={actor.id}
       onEditIdentity={editProfile}
+      currentActorId={currentActorId}
       roomId={roomId}
       tenantId={tenantId}
       actor={actor}
