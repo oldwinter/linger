@@ -328,3 +328,55 @@ func TestReconnectSyncerDeduplicatesRespectsCooldownAndCancelsOnCloseUnderRace(t
 		t.Fatal("closed syncer must reject new triggers")
 	}
 }
+
+func TestReconnectSyncerPrunesExpiredCooldownEntries(t *testing.T) {
+	t.Parallel()
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 4, 23, 45, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	syncer := NewReconnectSyncer(
+		context.Background(),
+		func(_ context.Context, _, _, _ string) (TokenHealthSnapshot, error) {
+			return TokenHealthSnapshot{Configured: true, Connected: true, TokenHealthy: true}, nil
+		},
+		slog.New(slog.DiscardHandler),
+		WithReconnectSettleDelay(0),
+		WithReconnectCooldowns(time.Minute, 15*time.Second),
+		WithReconnectClock(getNow),
+	)
+	t.Cleanup(syncer.Close)
+
+	for _, id := range []string{"comp_a", "comp_b", "comp_c"} {
+		if !syncer.Trigger(ReconnectSyncRequest{
+			TenantID: "tenant_1", AccountID: "acct_1", ComputerID: id, DaemonVersion: "0.76.0",
+		}) {
+			t.Fatalf("expected trigger for %s", id)
+		}
+	}
+	syncer.Wait()
+
+	advance(2 * time.Minute)
+	if !syncer.Trigger(ReconnectSyncRequest{
+		TenantID: "tenant_1", AccountID: "acct_1", ComputerID: "comp_fresh", DaemonVersion: "0.76.0",
+	}) {
+		t.Fatal("expected trigger for comp_fresh")
+	}
+	syncer.Wait()
+
+	syncer.mu.Lock()
+	remaining := len(syncer.lastRun)
+	syncer.mu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("expired lastRun entries were not pruned: remaining=%d, want 1", remaining)
+	}
+}

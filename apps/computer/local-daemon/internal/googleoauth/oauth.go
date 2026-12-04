@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"time"
 )
+
+const maxOAuthExpiresInSeconds int64 = 365 * 24 * 3600
 
 // ConnectOptions configures a loopback PKCE OAuth 2.0 session.
 type ConnectOptions struct {
@@ -197,7 +200,9 @@ type callbackResult struct {
 // StartLoopbackSession prepares an RFC 7636 S256 PKCE + single-use state
 // authorization URL backed by an ephemeral 127.0.0.1 loopback listener.
 func (m *Manager) StartLoopbackSession(ctx context.Context, opts ConnectOptions) (*LoopbackSession, error) {
+	m.tokenMu.Lock()
 	existing, found, err := m.store.Load(ctx)
+	m.tokenMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -511,7 +516,7 @@ func (m *Manager) requestToken(ctx context.Context, form url.Values) (TokenSet, 
 
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
-		return TokenSet{}, fmt.Errorf("contact Google token endpoint: %w", err)
+		return TokenSet{}, fmt.Errorf("contact Google token endpoint: %w", unwrapURLError(err))
 	}
 	defer resp.Body.Close()
 
@@ -536,20 +541,31 @@ func (m *Manager) requestToken(ctx context.Context, form url.Values) (TokenSet, 
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return TokenSet{}, fmt.Errorf("decode Google token response: %w", err)
 	}
-	if strings.TrimSpace(payload.AccessToken) == "" {
+	accessToken := strings.TrimSpace(payload.AccessToken)
+	if accessToken == "" {
 		return TokenSet{}, errors.New("Google token endpoint returned an empty access token")
+	}
+	if strings.ContainsAny(accessToken, "\r\n\x00") {
+		return TokenSet{}, errors.New("Google token endpoint returned an invalid access token")
+	}
+	refreshToken := strings.TrimSpace(payload.RefreshToken)
+	if strings.ContainsAny(refreshToken, "\r\n\x00") {
+		return TokenSet{}, errors.New("Google token endpoint returned an invalid refresh token")
 	}
 	tokenType := strings.TrimSpace(payload.TokenType)
 	if tokenType == "" {
 		tokenType = "Bearer"
+	} else if strings.ContainsAny(tokenType, "\r\n\x00") {
+		return TokenSet{}, errors.New("Google token endpoint returned an invalid token type")
 	}
 	var expiresAt time.Time
 	if payload.ExpiresIn > 0 {
-		expiresAt = m.now().UTC().Add(time.Duration(payload.ExpiresIn) * time.Second)
+		clamped := min(payload.ExpiresIn, maxOAuthExpiresInSeconds)
+		expiresAt = m.now().UTC().Add(time.Duration(clamped) * time.Second)
 	}
 	return TokenSet{
-		AccessToken:  payload.AccessToken,
-		RefreshToken: payload.RefreshToken,
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
 		TokenType:    tokenType,
 		Scopes:       ParseGrantedScopes(payload.Scope),
 		ExpiresAt:    expiresAt,
@@ -600,7 +616,7 @@ func (m *Manager) revokeToken(ctx context.Context, token string) error {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("contact Google revoke endpoint: %w", err)
+		return fmt.Errorf("contact Google revoke endpoint: %w", unwrapURLError(err))
 	}
 	defer resp.Body.Close()
 	body, err := readBoundedBody(resp.Body, 64*1024)
@@ -701,5 +717,16 @@ func callbackSuccessHTML() string {
 }
 
 func callbackErrorHTML(message string) string {
-	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>LingerX Google OAuth</title></head><body><h1>Authorization incomplete</h1><p>` + message + `</p></body></html>`
+	return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>LingerX Google OAuth</title></head><body><h1>Authorization incomplete</h1><p>` + html.EscapeString(message) + `</p></body></html>`
+}
+
+// unwrapURLError strips nested *url.Error wrappers so request URLs (including
+// sensitive Gmail/Calendar/Drive search query parameters) never leak into error
+// messages, logs, or synced last_error telemetry.
+func unwrapURLError(err error) error {
+	var urlErr *url.Error
+	for errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	return err
 }

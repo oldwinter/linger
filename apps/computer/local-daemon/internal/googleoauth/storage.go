@@ -97,6 +97,14 @@ type KeyProvider interface {
 	DeleteKey(ctx context.Context) error
 }
 
+// existingKeyLoader is implemented by KeyProviders that support reading an
+// already-created master key without generating or overwriting one. FileStore
+// uses it on Load so a transient read failure or cancelled context never
+// creates a mismatched key or overwrites an existing Keychain entry.
+type existingKeyLoader interface {
+	LoadExistingKey(ctx context.Context) ([]byte, string, error)
+}
+
 // PrivateFSKeyProvider stores a random 32-byte AES-256 master key inside an
 // owner-only file protected by privatefs (0600 on Unix, owner-only ACL on
 // Windows).
@@ -109,9 +117,34 @@ func NewPrivateFSKeyProvider(dir string) *PrivateFSKeyProvider {
 	return &PrivateFSKeyProvider{dir: dir}
 }
 
+// LoadExistingKey reads an already-persisted 32-byte master key without
+// creating a new file when absent.
+func (p *PrivateFSKeyProvider) LoadExistingKey(ctx context.Context) ([]byte, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	path := filepath.Join(p.dir, keyFileName)
+	raw, err := privatefs.ReadFile(path, maxKeyFileBytes)
+	if err != nil {
+		return nil, "", fmt.Errorf("read local Google OAuth master key: %w", err)
+	}
+	key, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+	if decErr != nil || len(key) != masterKeySize {
+		return nil, "", errors.New("corrupt local Google OAuth master key file")
+	}
+	return key, keyBackendFS, nil
+}
+
 // LoadOrCreateKey reads an existing 32-byte master key or generates and writes
 // one atomically with owner-only permissions.
-func (p *PrivateFSKeyProvider) LoadOrCreateKey(_ context.Context) ([]byte, string, error) {
+func (p *PrivateFSKeyProvider) LoadOrCreateKey(ctx context.Context) ([]byte, string, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
 	path := filepath.Join(p.dir, keyFileName)
 	raw, err := privatefs.ReadFile(path, maxKeyFileBytes)
 	if err == nil {
@@ -229,7 +262,15 @@ func (s *FileStore) Load(ctx context.Context) (Record, bool, error) {
 	if err != nil {
 		return Record{}, false, fmt.Errorf("read encrypted Google OAuth store: %w", err)
 	}
-	key, backend, err := s.keys.LoadOrCreateKey(ctx)
+	var (
+		key     []byte
+		backend string
+	)
+	if loader, ok := s.keys.(existingKeyLoader); ok {
+		key, backend, err = loader.LoadExistingKey(ctx)
+	} else {
+		key, backend, err = s.keys.LoadOrCreateKey(ctx)
+	}
 	if err != nil {
 		return Record{}, false, err
 	}

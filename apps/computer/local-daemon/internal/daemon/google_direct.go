@@ -110,7 +110,13 @@ func (d *Daemon) handleGoogleDirectCommand(ctx context.Context, stream transport
 	defer cancel()
 
 	result, execErr := d.executeGoogleDirectAction(callCtx, request.Action, request.Arguments)
-	health := d.collectGoogleDirectTokenHealth(callCtx, execErr)
+	// Read local token health using a short bounded context detached from
+	// callCtx's command deadline so a slow upstream Google API timeout never
+	// causes Status() to fail with context.DeadlineExceeded and poison TeamHub
+	// with a false Configured:false/error snapshot.
+	healthCtx, healthCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer healthCancel()
+	health, healthOK := d.collectGoogleDirectTokenHealth(healthCtx, execErr)
 	if execErr != nil {
 		code, message, retryable := classifyGoogleDirectError(execErr)
 		slog.Warn("google_direct.action_failed",
@@ -118,7 +124,11 @@ func (d *Daemon) handleGoogleDirectCommand(ctx context.Context, stream transport
 			"code", code,
 			"retryable", retryable,
 		)
-		return sendFailed(code, message, retryable, &health)
+		var healthPtr *wire.GoogleDirectTokenHealth
+		if healthOK {
+			healthPtr = &health
+		}
+		return sendFailed(code, message, retryable, healthPtr)
 	}
 
 	resultRaw, err := json.Marshal(result)
@@ -447,13 +457,16 @@ func (d *Daemon) executeGoogleDirectAction(ctx context.Context, action string, r
 	}
 }
 
-func (d *Daemon) collectGoogleDirectTokenHealth(ctx context.Context, execErr error) wire.GoogleDirectTokenHealth {
+func (d *Daemon) collectGoogleDirectTokenHealth(ctx context.Context, execErr error) (wire.GoogleDirectTokenHealth, bool) {
 	observedAt := d.now().UTC().Format(time.RFC3339Nano)
 	health := wire.GoogleDirectTokenHealth{
 		ObservedAt: observedAt,
 	}
+	statusReadOK := false
+	statusCanceled := false
 	if d.googleOAuth != nil {
 		if status, err := d.googleOAuth.Status(ctx); err == nil {
+			statusReadOK = true
 			health.Configured = status.Configured
 			health.Connected = status.Connected
 			health.TokenHealthy = status.TokenHealthy
@@ -469,34 +482,44 @@ func (d *Daemon) collectGoogleDirectTokenHealth(ctx context.Context, execErr err
 			if status.TokenExpiresAt != nil && !status.TokenExpiresAt.IsZero() {
 				health.TokenExpiresAt = status.TokenExpiresAt.UTC().Format(time.RFC3339Nano)
 			}
+		} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			statusCanceled = true
 		} else {
 			health.LastError = sanitizeGoogleDirectLastError(err.Error())
 		}
 	}
+	authErrApplied := false
 	if execErr != nil {
 		var apiErr *googleoauth.APIError
 		switch {
 		case errors.Is(execErr, googleoauth.ErrTokenRevoked):
+			authErrApplied = true
 			health.TokenHealthy = false
 			health.NeedsReauth = true
 			health.LastError = "Google OAuth refresh token was revoked or expired"
 		case errors.As(execErr, &apiErr) && apiErr.IsUnauthorized():
+			authErrApplied = true
 			health.TokenHealthy = false
 			health.NeedsReauth = true
 			health.LastError = sanitizeGoogleDirectLastError(apiErr.Error())
 		case errors.Is(execErr, googleoauth.ErrNotConnected):
+			authErrApplied = true
 			health.Connected = false
 			health.TokenHealthy = false
 			health.NeedsReauth = health.Configured
 			health.LastError = sanitizeGoogleDirectLastError(execErr.Error())
 		case errors.Is(execErr, googleoauth.ErrNotConfigured):
+			authErrApplied = true
 			health.Configured = false
 			health.Connected = false
 			health.TokenHealthy = false
 			health.LastError = sanitizeGoogleDirectLastError(execErr.Error())
 		}
 	}
-	return health
+	if statusCanceled && !statusReadOK && !authErrApplied {
+		return wire.GoogleDirectTokenHealth{}, false
+	}
+	return health, true
 }
 
 func classifyGoogleDirectError(err error) (code, message string, retryable bool) {

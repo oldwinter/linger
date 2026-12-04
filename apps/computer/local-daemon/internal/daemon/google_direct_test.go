@@ -369,3 +369,58 @@ func TestHandleGoogleDirectCommandRevokedTokenReportsNeedsReauth(t *testing.T) {
 		t.Fatalf("expected GOOGLE_DIRECT_TOKEN_REVOKED with needs_reauth=true, got %+v", failed)
 	}
 }
+
+func TestHandleGoogleDirectCommandTimeoutPreservesHealthyTokenTelemetry(t *testing.T) {
+	t.Parallel()
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/gmail/v1/users/me/messages", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-unblock:
+		}
+	})
+
+	d, clientSecret, accessToken, refreshToken := newTestGoogleDirectDaemon(t, mux, time.Now)
+	stream := &lockedTestStream{}
+	frame := wire.CapabilityGoogleDirect{
+		ProtocolVersion: wire.ProtocolVersion,
+		CommandID:       "cmd-timeout-health",
+		RunnerID:        "comp-gdirect-1",
+		TenantID:        "tenant-1",
+		OwnerActorID:    "actor-1",
+		ConnectionEpoch: 2,
+		ExpiresAt:       time.Now().Add(80 * time.Millisecond).UTC().Format(time.RFC3339Nano),
+		Type:            wire.TypeExecute,
+		Kind:            wire.KindGoogleDirect,
+		Action:          "gmail_list",
+	}
+	payload, _ := json.Marshal(frame)
+	if err := d.handleGoogleDirectCommand(context.Background(), stream, protocol.Command{
+		Type:            protocol.CommandCapabilityGoogleDirect,
+		ProtocolVersion: protocol.Version,
+		CommandID:       frame.CommandID,
+		RunnerID:        frame.RunnerID,
+		ConnectionEpoch: frame.ConnectionEpoch,
+		Payload:         payload,
+	}); err != nil {
+		t.Fatalf("handleGoogleDirectCommand: %v", err)
+	}
+	events := stream.snapshot()
+	if len(events) != 1 || events[0].Type != protocol.EventCapabilityGoogleDirectFailed {
+		t.Fatalf("expected 1 failed event, got %+v", events)
+	}
+	assertNoGoogleSecretsInPayload(t, events[0].Payload, clientSecret, accessToken, refreshToken)
+	var failed wire.CapabilityGoogleDirectFailed
+	if err := json.Unmarshal(events[0].Payload, &failed); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if failed.Error.Code != "GOOGLE_DIRECT_EXPIRED" || !failed.Error.Retryable {
+		t.Fatalf("expected retryable GOOGLE_DIRECT_EXPIRED, got %+v", failed.Error)
+	}
+	if failed.TokenHealth == nil || !failed.TokenHealth.Configured || !failed.TokenHealth.Connected || !failed.TokenHealth.TokenHealthy || failed.TokenHealth.LastError != "" {
+		t.Fatalf("command timeout must preserve healthy local token telemetry without deadline poisoning, got %+v", failed.TokenHealth)
+	}
+}

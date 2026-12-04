@@ -1,4 +1,9 @@
-import { Add01Icon, ArrowLeft01Icon } from "@hugeicons/core-free-icons";
+import {
+  Add01Icon,
+  ArrowLeft01Icon,
+  Download01Icon,
+  Upload01Icon,
+} from "@hugeicons/core-free-icons";
 import { useQuery } from "@tanstack/react-query";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { Link } from "react-router";
@@ -9,6 +14,7 @@ import { Icon } from "@/components/ui/icon";
 import { ModalDialog } from "@/components/ui/modal-dialog";
 import { SelectItem } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { agentPackageMessages } from "@/features/agents/package/agent-package.messages";
 import {
   appNames,
   runtimeStatusLabels,
@@ -84,9 +90,11 @@ const localRuntimeLabels: Record<TeamHubLocalRuntimeType, string> = {
 };
 
 export function QuickCreateLocalAgentDialog({
+  initialPackageMode,
   tenantId,
   onClose,
 }: {
+  initialPackageMode?: "export" | "import";
   tenantId: string;
   onClose: () => void;
 }) {
@@ -99,7 +107,7 @@ export function QuickCreateLocalAgentDialog({
   const [selectedTemplate, setSelectedTemplate] =
     useState<TeamHubAgentTemplatePackage | null>(null);
   const [packageMode, setPackageMode] = useState<"export" | "import" | null>(
-    null,
+    initialPackageMode ?? null,
   );
   const [target, setTarget] = useState<LocalAgentTarget>();
   const templatesQuery = useQuery(
@@ -420,7 +428,28 @@ export function QuickCreateLocalAgentDialog({
                   templates={templates}
                 />
               </div>
-            ) : null}
+            ) : (
+              <div className="flex flex-wrap items-center justify-end gap-1.5 border-b border-border px-2 pb-2.5 pt-2">
+                <Button
+                  onClick={() => setPackageMode("import")}
+                  size="compact"
+                  tone="secondary"
+                  type="button"
+                >
+                  <Icon icon={Upload01Icon} size={13} />
+                  {t(agentPackageMessages.importPackageButton)}
+                </Button>
+                <Button
+                  onClick={() => setPackageMode("export")}
+                  size="compact"
+                  tone="ghost"
+                  type="button"
+                >
+                  <Icon icon={Download01Icon} size={13} />
+                  {t(agentPackageMessages.exportButton)}
+                </Button>
+              </div>
+            )}
             <SettingSelect
               aria-label={t(createAgentMessages.computer)}
               label={t(createAgentMessages.computer)}

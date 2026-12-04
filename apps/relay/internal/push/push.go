@@ -287,6 +287,9 @@ func New(options Options) (*Service, error) {
 
 	backends := map[Provider]backend{}
 	if options.ExpoAccessToken != "" || strings.TrimSpace(options.ExpoURL) != "" {
+		if strings.ContainsAny(options.ExpoAccessToken, "\r\n\x00") {
+			return nil, errors.New("expo access token contains invalid control characters")
+		}
 		expoURL := strings.TrimSpace(options.ExpoURL)
 		if expoURL == "" {
 			expoURL = DefaultExpoURL
@@ -650,12 +653,12 @@ func disallowRedirects(*http.Request, []*http.Request) error {
 	return errRedirectsDisabled
 }
 
-// unwrapURLError strips *url.Error wrappers so request paths (such as APNs
-// device tokens in /3/device/<token>) never leak into error messages or logs.
+// unwrapURLError strips nested *url.Error wrappers so request paths (such as
+// APNs device tokens in /3/device/<token>) never leak into error messages or logs.
 func unwrapURLError(err error) error {
 	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.Err != nil {
-		return urlErr.Err
+	for errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
 	}
 	return err
 }

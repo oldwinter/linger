@@ -61,13 +61,15 @@ type GmailHeader struct {
 	Value string `json:"value"`
 }
 
-// GmailPayload holds Gmail message headers and body parts.
+// GmailPayload holds Gmail message headers, attachment metadata, and body parts.
 type GmailPayload struct {
 	MimeType string        `json:"mimeType,omitempty"`
+	Filename string        `json:"filename,omitempty"`
 	Headers  []GmailHeader `json:"headers,omitempty"`
 	Body     struct {
-		Size int    `json:"size,omitempty"`
-		Data string `json:"data,omitempty"`
+		AttachmentID string `json:"attachmentId,omitempty"`
+		Size         int    `json:"size,omitempty"`
+		Data         string `json:"data,omitempty"`
 	} `json:"body,omitempty"`
 	Parts []GmailPayload `json:"parts,omitempty"`
 }

@@ -28,6 +28,7 @@ var (
 )
 
 type targetKey struct{}
+type connectedAppKeyContextKey struct{}
 type Target struct{ Kind, ID string }
 
 // Authorization contains current Agent authority and resolved business facts.
@@ -77,6 +78,35 @@ func WithTarget(ctx context.Context, kind, id string) context.Context {
 func TargetFromContext(ctx context.Context) Target {
 	target, _ := ctx.Value(targetKey{}).(Target)
 	return target
+}
+
+// WithConnectedAppKey records an explicit connected app key requested by an
+// Agent search/tool call so per-account fallback checks distinguish non-Google
+// Composio apps from Direct Google OAuth or Feishu Mail.
+func WithConnectedAppKey(ctx context.Context, appKey string) context.Context {
+	trimmed := strings.TrimSpace(appKey)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, connectedAppKeyContextKey{}, trimmed)
+}
+
+// ConnectedAppKeyFromContext returns the explicit connected app key attached
+// by WithConnectedAppKey, or "" when none was specified.
+func ConnectedAppKeyFromContext(ctx context.Context) string {
+	appKey, _ := ctx.Value(connectedAppKeyContextKey{}).(string)
+	return strings.TrimSpace(appKey)
+}
+
+// isNonComposioAppKey reports whether appKey can be served without a Composio
+// API key (Direct Google OAuth services or local Feishu Mail).
+func isNonComposioAppKey(appKey string) bool {
+	switch strings.TrimSpace(appKey) {
+	case "gmail", "google_calendar", "googledrive", "feishu_mail":
+		return true
+	default:
+		return false
+	}
 }
 
 // ConnectedAppAccountChecker reports whether a connected app tool action may
@@ -177,6 +207,9 @@ func (s *Service) checkActionConfiguredForAccount(ctx context.Context, tenantID,
 	}
 	if s.connectedAppAccount == nil || !supportsDirectConnectedAppAction(action) ||
 		strings.TrimSpace(tenantID) == "" || strings.TrimSpace(accountID) == "" {
+		return ErrProviderKeyRequired
+	}
+	if appKey := ConnectedAppKeyFromContext(ctx); appKey != "" && !isNonComposioAppKey(appKey) {
 		return ErrProviderKeyRequired
 	}
 	allowed, err := s.connectedAppAccount(ctx, tenantID, accountID, action)

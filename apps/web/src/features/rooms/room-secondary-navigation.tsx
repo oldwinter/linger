@@ -191,7 +191,9 @@ export function RoomSecondaryNavigation({
   const shadowLine = rules.data
     ? latestShadowLine(rules.data.divergences, Date.now())
     : undefined;
-  const [localAgentOpen, setLocalAgentOpen] = useState(false);
+  const [localAgentDialogMode, setLocalAgentDialogMode] = useState<
+    "create" | "import" | null
+  >(null);
   const [filterMode, setFilterModeState] = useState<RoomFilterMode>(() =>
     readRoomFilterMode(accountId),
   );
@@ -470,10 +472,13 @@ export function RoomSecondaryNavigation({
         </div>
       )}
 
-      {localAgentOpen ? (
+      {localAgentDialogMode ? (
         <Suspense fallback={null}>
           <QuickCreateLocalAgentDialog
-            onClose={() => setLocalAgentOpen(false)}
+            initialPackageMode={
+              localAgentDialogMode === "import" ? "import" : undefined
+            }
+            onClose={() => setLocalAgentDialogMode(null)}
             tenantId={tenant.id}
           />
         </Suspense>
@@ -610,7 +615,11 @@ export function RoomSecondaryNavigation({
                   <AgentCreateMenu
                     onCreateRoom={onCreateRoom}
                     onCreateAgent={() => {
-                      setLocalAgentOpen(true);
+                      setLocalAgentDialogMode("create");
+                      onCloseMobile();
+                    }}
+                    onImportAgentPackage={() => {
+                      setLocalAgentDialogMode("import");
                       onCloseMobile();
                     }}
                   />

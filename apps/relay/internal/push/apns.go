@@ -74,14 +74,14 @@ func NewAPNsBackend(cfg APNsConfig) (*APNsBackend, error) {
 	keyID := strings.TrimSpace(cfg.KeyID)
 	teamID := strings.TrimSpace(cfg.TeamID)
 	bundleID := strings.TrimSpace(cfg.BundleID)
-	if keyID == "" {
-		return nil, errors.New("apns key ID is required")
+	if keyID == "" || strings.ContainsAny(keyID, "\r\n\x00") {
+		return nil, errors.New("apns key ID is required and must not contain control characters")
 	}
-	if teamID == "" {
-		return nil, errors.New("apns team ID is required")
+	if teamID == "" || strings.ContainsAny(teamID, "\r\n\x00") {
+		return nil, errors.New("apns team ID is required and must not contain control characters")
 	}
-	if bundleID == "" {
-		return nil, errors.New("apns bundle ID is required")
+	if bundleID == "" || strings.ContainsAny(bundleID, "\r\n\x00") {
+		return nil, errors.New("apns bundle ID is required and must not contain control characters")
 	}
 	key, err := parseAPNsPrivateKey(cfg.PrivateKeyPEM)
 	if err != nil {
@@ -221,28 +221,43 @@ func parseAPNsPrivateKey(pemBytes []byte) (*ecdsa.PrivateKey, error) {
 	if len(bytes.TrimSpace(pemBytes)) == 0 {
 		return nil, errors.New("apns private key is required")
 	}
-	block, _ := pem.Decode(pemBytes)
-	if block == nil {
+	rest := pemBytes
+	foundPEM := false
+	var lastErr error
+	for blocks := 0; len(bytes.TrimSpace(rest)) > 0 && blocks < 16; blocks++ {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		foundPEM = true
+		var parsed any
+		var err error
+		parsed, err = x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			ecKey, ecErr := x509.ParseECPrivateKey(block.Bytes)
+			if ecErr != nil {
+				lastErr = errors.New("apns private key could not be parsed as PKCS#8 or EC private key")
+				continue
+			}
+			parsed = ecKey
+		}
+		ecKey, ok := parsed.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("apns private key must be an ECDSA key")
+		}
+		if ecKey.Curve != elliptic.P256() {
+			return nil, errors.New("apns private key must use the P-256 curve")
+		}
+		return ecKey, nil
+	}
+	if !foundPEM {
 		return nil, errors.New("apns private key must be PEM encoded")
 	}
-	var parsed any
-	var err error
-	parsed, err = x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		ecKey, ecErr := x509.ParseECPrivateKey(block.Bytes)
-		if ecErr != nil {
-			return nil, errors.New("apns private key could not be parsed as PKCS#8 or EC private key")
-		}
-		parsed = ecKey
+	if lastErr != nil {
+		return nil, lastErr
 	}
-	ecKey, ok := parsed.(*ecdsa.PrivateKey)
-	if !ok {
-		return nil, errors.New("apns private key must be an ECDSA key")
-	}
-	if ecKey.Curve != elliptic.P256() {
-		return nil, errors.New("apns private key must use the P-256 curve")
-	}
-	return ecKey, nil
+	return nil, errors.New("apns private key could not be parsed as PKCS#8 or EC private key")
 }
 
 // signAPNsJWT produces a compact RFC 7515 ES256 JWS accepted by Apple APNs.

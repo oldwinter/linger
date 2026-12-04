@@ -27,11 +27,12 @@ const (
 	// DefaultFCMTokenURL is Google's OAuth2 token endpoint for service account assertions.
 	DefaultFCMTokenURL = "https://oauth2.googleapis.com/token" //nolint:gosec // G101: public Google OAuth2 endpoint URL, not a credential
 
-	fcmMessagingScope    = "https://www.googleapis.com/auth/firebase.messaging"
-	fcmJWTBearerGrant    = "urn:ietf:params:oauth:grant-type:jwt-bearer" //nolint:gosec // G101: RFC 7523 OAuth2 grant type URN, not a credential
-	fcmAssertionLifetime = time.Hour
-	fcmTokenEarlyRefresh = 5 * time.Minute
-	fcmMinRSAKeyBits     = 2048
+	fcmMessagingScope     = "https://www.googleapis.com/auth/firebase.messaging"
+	fcmJWTBearerGrant     = "urn:ietf:params:oauth:grant-type:jwt-bearer" //nolint:gosec // G101: RFC 7523 OAuth2 grant type URN, not a credential
+	fcmAssertionLifetime  = time.Hour
+	fcmTokenEarlyRefresh  = 5 * time.Minute
+	fcmMaxTokenTTLSeconds = int64(24 * 60 * 60)
+	fcmMinRSAKeyBits      = 2048
 )
 
 // FCMConfig configures direct delivery to Firebase Cloud Messaging HTTP v1
@@ -82,11 +83,12 @@ type FCMBackend struct {
 func NewFCMBackend(cfg FCMConfig) (*FCMBackend, error) {
 	projectID := strings.TrimSpace(cfg.ProjectID)
 	clientEmail := strings.TrimSpace(cfg.ClientEmail)
-	if projectID == "" {
-		return nil, errors.New("fcm project ID is required")
+	if projectID == "" || projectID == "." || projectID == ".." ||
+		strings.ContainsAny(projectID, "/\\?#%\r\n\x00") {
+		return nil, errors.New("fcm project ID is required and must be a valid path segment")
 	}
-	if clientEmail == "" {
-		return nil, errors.New("fcm client email is required")
+	if clientEmail == "" || strings.ContainsAny(clientEmail, "\r\n\x00") {
+		return nil, errors.New("fcm client email is required and must not contain control characters")
 	}
 	key, err := parseFCMPrivateKey(cfg.PrivateKeyPEM)
 	if err != nil {
@@ -265,38 +267,61 @@ func (b *FCMBackend) oauthAccessToken(ctx context.Context) (string, error) {
 	b.inflight = flight
 	b.tokenMu.Unlock()
 
-	// Run the exchange under a detached timeout so one cancelled peer does not
-	// fail deduplicated callers waiting on the same token refresh.
+	// Run the exchange in a timeout-bounded goroutine so one cancelled caller
+	// (including the leader) unblocks promptly without failing deduplicated
+	// waiters sharing the same token refresh, and always clear inflight state
+	// via defer even if the exchange aborts unexpectedly.
 	exchangeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), b.client.Timeout)
-	defer cancel()
-	tok, expiresIn, err := b.exchangeOAuthToken(exchangeCtx)
+	go func() {
+		var (
+			tok       string
+			expiresIn int64
+			err       error
+			completed bool
+		)
+		defer func() {
+			cancel()
+			b.tokenMu.Lock()
+			if !completed && err == nil {
+				err = errors.New("fcm oauth token exchange aborted")
+			}
+			if err == nil {
+				ttl := clampFCMTokenTTL(expiresIn)
+				issued := b.now().UTC()
+				b.cachedAccess = tok
+				b.tokenIssuedAt = issued
+				b.tokenRefreshAt = issued.Add(ttl)
+			}
+			flight.token = tok
+			flight.err = err
+			if b.inflight == flight {
+				b.inflight = nil
+			}
+			close(flight.done)
+			b.tokenMu.Unlock()
+		}()
+		tok, expiresIn, err = b.exchangeOAuthToken(exchangeCtx)
+		completed = true
+	}()
 
-	b.tokenMu.Lock()
-	if err == nil {
-		ttl := time.Duration(expiresIn) * time.Second
-		if ttl <= 0 {
-			ttl = fcmAssertionLifetime
-		}
-		if ttl > fcmTokenEarlyRefresh {
-			ttl -= fcmTokenEarlyRefresh
-		} else {
-			ttl /= 2
-		}
-		issued := b.now().UTC()
-		b.cachedAccess = tok
-		b.tokenIssuedAt = issued
-		b.tokenRefreshAt = issued.Add(ttl)
+	select {
+	case <-flight.done:
+		return flight.token, flight.err
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
-	flight.token = tok
-	flight.err = err
-	b.inflight = nil
-	close(flight.done)
-	b.tokenMu.Unlock()
+}
 
-	if err != nil {
-		return "", err
+func clampFCMTokenTTL(expiresIn int64) time.Duration {
+	if expiresIn <= 0 {
+		return fcmAssertionLifetime - fcmTokenEarlyRefresh
 	}
-	return tok, nil
+	clamped := min(expiresIn, fcmMaxTokenTTLSeconds)
+	ttl := time.Duration(clamped) * time.Second
+	if ttl > fcmTokenEarlyRefresh {
+		return ttl - fcmTokenEarlyRefresh
+	}
+	return ttl / 2
 }
 
 func (b *FCMBackend) invalidateAccessToken(used string) {
@@ -356,6 +381,9 @@ func (b *FCMBackend) exchangeOAuthToken(ctx context.Context) (string, int64, err
 	if accessToken == "" {
 		return "", 0, errors.New("fcm oauth returned empty access token")
 	}
+	if strings.ContainsAny(accessToken, "\r\n\x00") {
+		return "", 0, errors.New("fcm oauth returned invalid access token")
+	}
 	return accessToken, tokenResp.ExpiresIn, nil
 }
 
@@ -363,28 +391,43 @@ func parseFCMPrivateKey(pemBytes []byte) (*rsa.PrivateKey, error) {
 	if len(bytes.TrimSpace(pemBytes)) == 0 {
 		return nil, errors.New("fcm private key is required")
 	}
-	block, _ := pem.Decode(pemBytes)
-	if block == nil {
+	rest := pemBytes
+	foundPEM := false
+	var lastErr error
+	for blocks := 0; len(bytes.TrimSpace(rest)) > 0 && blocks < 16; blocks++ {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		foundPEM = true
+		var parsed any
+		var err error
+		parsed, err = x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			rsaKey, pkcs1Err := x509.ParsePKCS1PrivateKey(block.Bytes)
+			if pkcs1Err != nil {
+				lastErr = errors.New("fcm private key could not be parsed as PKCS#8 or PKCS#1 RSA key")
+				continue
+			}
+			parsed = rsaKey
+		}
+		rsaKey, ok := parsed.(*rsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("fcm private key must be an RSA key")
+		}
+		if rsaKey.N == nil || rsaKey.N.BitLen() < fcmMinRSAKeyBits {
+			return nil, fmt.Errorf("fcm private key must be at least %d-bit RSA", fcmMinRSAKeyBits)
+		}
+		return rsaKey, nil
+	}
+	if !foundPEM {
 		return nil, errors.New("fcm private key must be PEM encoded")
 	}
-	var parsed any
-	var err error
-	parsed, err = x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		rsaKey, pkcs1Err := x509.ParsePKCS1PrivateKey(block.Bytes)
-		if pkcs1Err != nil {
-			return nil, errors.New("fcm private key could not be parsed as PKCS#8 or PKCS#1 RSA key")
-		}
-		parsed = rsaKey
+	if lastErr != nil {
+		return nil, lastErr
 	}
-	rsaKey, ok := parsed.(*rsa.PrivateKey)
-	if !ok {
-		return nil, errors.New("fcm private key must be an RSA key")
-	}
-	if rsaKey.N == nil || rsaKey.N.BitLen() < fcmMinRSAKeyBits {
-		return nil, fmt.Errorf("fcm private key must be at least %d-bit RSA", fcmMinRSAKeyBits)
-	}
-	return rsaKey, nil
+	return nil, errors.New("fcm private key could not be parsed as PKCS#8 or PKCS#1 RSA key")
 }
 
 // signFCMAssertion produces a compact RFC 7515 RS256 JWT assertion for Google

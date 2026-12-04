@@ -283,6 +283,7 @@ func (s *ReconnectSyncer) Trigger(req ReconnectSyncRequest) bool {
 		s.mu.Unlock()
 		return false
 	}
+	s.pruneExpiredLastRunLocked(now)
 	if s.inFlight[key] {
 		s.mu.Unlock()
 		return false
@@ -316,9 +317,11 @@ func (s *ReconnectSyncer) Trigger(req ReconnectSyncRequest) bool {
 func (s *ReconnectSyncer) runProbe(key, tenantID, accountID, computerID string) {
 	succeeded := false
 	defer func() {
+		finishedAt := s.now().UTC()
 		s.mu.Lock()
 		delete(s.inFlight, key)
-		s.lastRun[key] = reconnectSyncRecord{at: s.now().UTC(), succeeded: succeeded}
+		s.lastRun[key] = reconnectSyncRecord{at: finishedAt, succeeded: succeeded}
+		s.pruneExpiredLastRunLocked(finishedAt)
 		s.mu.Unlock()
 		<-s.sem
 		s.wg.Done()
@@ -382,6 +385,18 @@ func (s *ReconnectSyncer) Wait() {
 		return
 	}
 	s.wg.Wait()
+}
+
+func (s *ReconnectSyncer) pruneExpiredLastRunLocked(now time.Time) {
+	for k, prev := range s.lastRun {
+		window := s.failureCooldown
+		if prev.succeeded {
+			window = s.successCooldown
+		}
+		if window <= 0 || now.Sub(prev.at) >= window {
+			delete(s.lastRun, k)
+		}
+	}
 }
 
 // Close stops accepting new probes, cancels any in-flight probes, and waits

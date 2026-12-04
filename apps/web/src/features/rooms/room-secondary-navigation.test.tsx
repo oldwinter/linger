@@ -343,6 +343,50 @@ describe("RoomSecondaryNavigation attention", () => {
     expect(screen.queryByText("/t/tenant-a/agents/new?type=local")).toBeNull();
   });
 
+  it("opens lazy-loaded Agent package import directly from the top-level Create menu", async () => {
+    const queryClient = new QueryClient();
+    const onCloseMobile = vi.fn();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={liveRuntime()}>
+          <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-active/chat"]}>
+            <RoomSecondaryNavigation
+              onCloseMobile={onCloseMobile}
+              onCreateRoom={() => undefined}
+              rooms={[room("room-active", 0, 0)]}
+              tenant={{
+                created_at: "2026-07-24T09:00:00Z",
+                id: "tenant-a",
+                name: "Northstar",
+              }}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Create chat" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: "Import Package (.linger-agent.zip)",
+      }),
+    );
+
+    expect(onCloseMobile).toHaveBeenCalledOnce();
+    expect(
+      await screen.findByTestId(
+        "agent-package-import-panel",
+        {},
+        { timeout: 10_000 },
+      ),
+    ).toBeVisible();
+    expect(
+      screen.getByRole("heading", {
+        name: "Import Agent Package (.linger-agent.zip)",
+      }),
+    ).toBeVisible();
+  });
+
   it("uses one compact badge and gives Mentions priority", () => {
     render(
       <TeamHubRuntimeProvider runtime={liveRuntime()}>

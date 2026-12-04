@@ -11,10 +11,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -432,5 +434,50 @@ func TestAPNsBackendSandboxEndpointsAndHardening(t *testing.T) {
 		KeyID: "K1", TeamID: "T1", BundleID: "com.example.app", PrivateKeyPEM: rsaPEM,
 	}); err == nil {
 		t.Fatal("expected RSA key to be rejected by APNs backend")
+	}
+}
+
+func TestAPNsAuditHardeningControlCharsMultiBlockPEMAndNestedURLError(t *testing.T) {
+	key, _ := generateTestAPNsKey(t, elliptic.P256())
+	ecDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey: %v", err)
+	}
+	// Simulate openssl ecparam -genkey output (EC PARAMETERS block followed by EC PRIVATE KEY).
+	multiBlockPEM := append(
+		pem.EncodeToMemory(&pem.Block{Type: "EC PARAMETERS", Bytes: []byte{0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07}}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: ecDER})...,
+	)
+	if _, err := NewAPNsBackend(APNsConfig{
+		KeyID: "KEY1234567", TeamID: "TEAM123456", BundleID: "com.example.linger", PrivateKeyPEM: multiBlockPEM,
+	}); err != nil {
+		t.Fatalf("expected multi-block EC PEM to parse, got %v", err)
+	}
+
+	// Header injection via control characters in KeyID / TeamID / BundleID must fail closed.
+	for name, cfg := range map[string]APNsConfig{
+		"key_crlf":    {KeyID: "K1\r\nX: 1", TeamID: "T1", BundleID: "com.example.app", PrivateKeyPEM: multiBlockPEM},
+		"team_lf":     {KeyID: "K1", TeamID: "T1\nInject", BundleID: "com.example.app", PrivateKeyPEM: multiBlockPEM},
+		"bundle_crlf": {KeyID: "K1", TeamID: "T1", BundleID: "com.example.app\r\napns-priority: 1", PrivateKeyPEM: multiBlockPEM},
+	} {
+		if _, err := NewAPNsBackend(cfg); err == nil {
+			t.Fatalf("%s: expected control-character config to be rejected", name)
+		}
+	}
+
+	// Doubly-nested *url.Error must strip every layer so device token paths never leak.
+	secretDevice := strings.Repeat("9a", 32)
+	nested := &url.Error{
+		Op:  "Post",
+		URL: "https://api.push.apple.com/3/device/" + secretDevice,
+		Err: &url.Error{
+			Op:  "proxyconnect",
+			URL: "https://api.push.apple.com/3/device/" + secretDevice,
+			Err: errors.New("connection refused"),
+		},
+	}
+	unwrapped := unwrapURLError(nested)
+	if strings.Contains(unwrapped.Error(), secretDevice) || unwrapped.Error() != "connection refused" {
+		t.Fatalf("unwrapURLError leaked token or failed to unwrap nested url.Error: %v", unwrapped)
 	}
 }

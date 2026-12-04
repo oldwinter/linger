@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -388,5 +389,180 @@ func TestLoopbackPKCEFlowRefreshDeduplicationAndDisconnect(t *testing.T) {
 	}
 	if postStatus.Configured || postStatus.Connected {
 		t.Fatalf("expected clean state after disconnect, got %+v", postStatus)
+	}
+}
+
+type trackingExistingKeyProvider struct {
+	key           []byte
+	existingErr   error
+	createCalls   atomic.Int32
+	existingCalls atomic.Int32
+}
+
+func (p *trackingExistingKeyProvider) LoadExistingKey(ctx context.Context) ([]byte, string, error) {
+	p.existingCalls.Add(1)
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	if p.existingErr != nil {
+		return nil, "", p.existingErr
+	}
+	return append([]byte(nil), p.key...), keyBackendKeychn, nil
+}
+
+func (p *trackingExistingKeyProvider) LoadOrCreateKey(ctx context.Context) ([]byte, string, error) {
+	p.createCalls.Add(1)
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+	}
+	return append([]byte(nil), p.key...), keyBackendKeychn, nil
+}
+
+func (p *trackingExistingKeyProvider) DeleteKey(_ context.Context) error { return nil }
+
+func TestFileStoreLoadNeverCreatesKeyOrClobbersOnCancelledContext(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "google-oauth-ro")
+	masterKey := make([]byte, masterKeySize)
+	for i := range masterKey {
+		masterKey[i] = byte(i + 7)
+	}
+	provider := &trackingExistingKeyProvider{key: masterKey}
+	store := NewFileStore(dir, WithKeyProvider(provider))
+
+	rec := Record{
+		Credentials: Credentials{
+			ClientID:     "123456789012-ro.apps.googleusercontent.com",
+			ClientSecret: syntheticSecret("sec", "ro", "1"),
+			Scopes:       DefaultScopes(),
+		},
+		Token: TokenSet{
+			AccessToken:  syntheticSecret("acc", "ro", "1"),
+			RefreshToken: syntheticSecret("ref", "ro", "1"),
+		},
+	}
+	if err := store.Save(context.Background(), rec); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if provider.createCalls.Load() != 1 {
+		t.Fatalf("Save createCalls = %d, want 1", provider.createCalls.Load())
+	}
+
+	// Load with a cancelled context must fail fast and MUST NOT invoke LoadOrCreateKey.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := store.Load(cancelledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Load(cancelled) = %v, want context.Canceled", err)
+	}
+	if provider.createCalls.Load() != 1 || provider.existingCalls.Load() != 1 {
+		t.Fatalf("cancelled Load must use LoadExistingKey only: create=%d existing=%d",
+			provider.createCalls.Load(), provider.existingCalls.Load())
+	}
+
+	// PrivateFS-only store: Load when key file is absent must NOT create a new google_oauth.key.
+	privateDir := filepath.Join(t.TempDir(), "google-oauth-privatefs")
+	privateStore := NewFileStore(privateDir, WithPrivateFSOnly())
+	if err := privateStore.Save(context.Background(), rec); err != nil {
+		t.Fatalf("privateStore.Save: %v", err)
+	}
+	if err := os.Remove(filepath.Join(privateDir, keyFileName)); err != nil {
+		t.Fatalf("remove master key: %v", err)
+	}
+	if _, _, err := privateStore.Load(context.Background()); err == nil {
+		t.Fatal("expected Load without master key to fail")
+	}
+	if _, statErr := os.Stat(filepath.Join(privateDir, keyFileName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Load unexpectedly created a new master key file: statErr=%v", statErr)
+	}
+}
+
+func TestOAuthTokenSanitizationExpiresOverflowAndQueryRedaction(t *testing.T) {
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 4, 23, 0, 0, 0, time.UTC)
+
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/token":
+			w.Header().Set("Content-Type", "application/json")
+			switch mode.Load() {
+			case 0:
+				// Malicious CR/LF in access_token must be rejected.
+				_, _ = io.WriteString(w, `{"access_token":"bad\r\nX-Injected: 1","expires_in":3600}`)
+			default:
+				// Extreme expires_in must not overflow time.Duration into the past.
+				_, _ = io.WriteString(w, `{"access_token":"`+syntheticSecret("acc", "clamped", "1")+`","expires_in":9223372036854775807}`)
+			}
+		case "/gmail/v1/users/me/messages":
+			// Redirect fails client.Do with *url.Error carrying sensitive ?q=... query.
+			http.Redirect(w, r, "https://evil.example.test/steal", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	ep, err := TestEndpoints(Endpoints{
+		TokenURL:  srv.URL + "/token",
+		RevokeURL: srv.URL + "/revoke",
+		GmailBase: srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("TestEndpoints: %v", err)
+	}
+	store := NewFileStore(filepath.Join(t.TempDir(), "oauth-hardening"), WithPrivateFSOnly())
+	seedTok := syntheticSecret("acc", "seed", "1")
+	seedRef := syntheticSecret("ref", "seed", "1")
+	if err := store.Save(ctx, Record{
+		Credentials: Credentials{
+			ClientID:     "123456789012-harden.apps.googleusercontent.com",
+			ClientSecret: syntheticSecret("sec", "harden", "1"),
+			Scopes:       DefaultScopes(),
+		},
+		Token: TokenSet{
+			AccessToken:  seedTok,
+			RefreshToken: seedRef,
+			ExpiresAt:    fixedNow.Add(-time.Minute),
+		},
+	}); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	mgr, err := NewManager(store, WithEndpoints(ep), WithClock(func() time.Time { return fixedNow }))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// 1. CR/LF token injection is rejected.
+	mode.Store(0)
+	if _, err := mgr.AccessToken(ctx); err == nil {
+		t.Fatal("expected CR/LF access_token to be rejected")
+	}
+
+	// 2. Extreme expires_in (math.MaxInt64) clamps safely without integer overflow.
+	mode.Store(1)
+	tok, err := mgr.AccessToken(ctx)
+	if err != nil || tok != syntheticSecret("acc", "clamped", "1") {
+		t.Fatalf("AccessToken with huge expires_in = (%q, %v)", tok, err)
+	}
+	status, err := mgr.Status(ctx)
+	if err != nil || status.TokenExpiresAt == nil {
+		t.Fatalf("Status = (%+v, %v)", status, err)
+	}
+	if !status.TokenExpiresAt.After(fixedNow) || status.TokenExpiresAt.Sub(fixedNow) > time.Duration(maxOAuthExpiresInSeconds)*time.Second {
+		t.Fatalf("clamped TokenExpiresAt = %v (now=%v), expected within 365d future", status.TokenExpiresAt, fixedNow)
+	}
+	_ = math.MaxInt64
+
+	// 3. Gmail transport errors must NOT leak sensitive search query parameters (?q=...).
+	sensitiveQuery := "secret-bank-wire-code-991827"
+	_, err = NewGmailClient(mgr).ListMessages(ctx, ListMessagesOptions{Query: sensitiveQuery})
+	if err == nil {
+		t.Fatal("expected redirect error from Gmail ListMessages")
+	}
+	if strings.Contains(err.Error(), sensitiveQuery) {
+		t.Fatalf("Gmail API transport error leaked sensitive query parameter: %v", err)
 	}
 }

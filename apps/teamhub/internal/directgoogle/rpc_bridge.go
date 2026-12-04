@@ -85,14 +85,22 @@ var toolSlugToDaemonAction = map[string]string{
 	"GOOGLEDRIVE_GET_FILE":              ActionDriveGetFile,
 }
 
+// forbiddenSecretResponseKeys uses normalized alphanumeric-lowercase key names
+// so snake_case, camelCase, and hyphenated secret fields are all rejected.
 var forbiddenSecretResponseKeys = map[string]bool{
-	"access_token":  true,
-	"refresh_token": true,
-	"client_secret": true,
-	"id_token":      true,
-	"code_verifier": true,
-	"authorization": true,
+	"accesstoken":     true,
+	"refreshtoken":    true,
+	"clientsecret":    true,
+	"idtoken":         true,
+	"codeverifier":    true,
+	"authorization":   true,
+	"apikey":          true,
+	"bearertoken":     true,
+	"oauthtoken":      true,
+	"clientassertion": true,
 }
+
+var errRPCRedirectsDisabled = errors.New("redirects are disabled for Direct Google OAuth RPC")
 
 // MapToolToAction translates a canonical Google tool slug into the
 // corresponding Local Computer Daemon execute:google_direct action.
@@ -327,9 +335,15 @@ func (b *RPCBridge) ExecuteConfirmedTool(ctx context.Context, req ExecuteConfirm
 		return ExecuteToolResult{Decision: decision}, fmt.Errorf("%w: %s", ErrUnsupportedAction, slug)
 	}
 
+	// Verify the tamper-evident SHA-256 action digest BEFORE issuing any live
+	// draft read RPC so tampered confirmation payloads never probe the host.
+	if err := verifyActionDigest(req.Confirmation); err != nil {
+		return ExecuteToolResult{Decision: decision}, err
+	}
+
 	currentDraft := req.CurrentDraft
 	if currentDraft == nil && (req.Confirmation.DraftDigest != "" || decision.RequiresDraftLock) {
-		draftID := extractStringArg(req.Confirmation.Arguments, "draft_id", "id")
+		draftID := extractStringArg(req.Confirmation.Arguments, "draft_id", "draftId", "id")
 		if draftID != "" {
 			fetched, fetchErr := b.fetchLiveDraftSnapshot(ctx, req.TenantID, req.AccountID, req.ComputerID, draftID)
 			if fetchErr != nil {
@@ -461,33 +475,70 @@ func ExtractDraftSnapshotFromGmailDraft(draftID string, draftObj map[string]any)
 		val, _ := h["value"].(string)
 		switch strings.ToLower(strings.TrimSpace(name)) {
 		case "to":
-			snap.To = splitHeaderAddressList(val)
+			snap.To = append(snap.To, splitHeaderAddressList(val)...)
 		case "cc":
-			snap.Cc = splitHeaderAddressList(val)
+			snap.Cc = append(snap.Cc, splitHeaderAddressList(val)...)
 		case "bcc":
-			snap.Bcc = splitHeaderAddressList(val)
+			snap.Bcc = append(snap.Bcc, splitHeaderAddressList(val)...)
 		case "subject":
 			snap.Subject = val
 		}
 	}
-	extractGmailPayloadBodies(payload, &snap.BodyText, &snap.BodyHTML)
+	extractGmailPayloadBodies(payload, &snap.BodyText, &snap.BodyHTML, &snap.AttachmentDigests)
 	return snap
 }
 
-func extractGmailPayloadBodies(payload map[string]any, bodyText, bodyHTML *string) {
+func extractGmailPayloadBodies(payload map[string]any, bodyText, bodyHTML *string, attachmentDigests *[]string) {
 	if payload == nil {
 		return
 	}
 	mimeType, _ := payload["mimeType"].(string)
 	mimeType = strings.ToLower(strings.TrimSpace(mimeType))
-	if body, ok := payload["body"].(map[string]any); ok {
+	filename, _ := payload["filename"].(string)
+	filename = strings.TrimSpace(filename)
+	body, hasBody := payload["body"].(map[string]any)
+	var attachmentID string
+	var bodySize int64
+	if hasBody {
+		if id, ok := body["attachmentId"].(string); ok {
+			attachmentID = strings.TrimSpace(id)
+		}
+		switch v := body["size"].(type) {
+		case float64:
+			bodySize = int64(v)
+		case json.Number:
+			if n, err := v.Int64(); err == nil {
+				bodySize = n
+			}
+		case int:
+			bodySize = int64(v)
+		case int64:
+			bodySize = v
+		}
+	}
+	if filename != "" || attachmentID != "" {
+		*attachmentDigests = append(*attachmentDigests, digestJSON(map[string]any{
+			"filename":      filename,
+			"mime_type":     mimeType,
+			"attachment_id": attachmentID,
+			"size":          bodySize,
+		}))
+	} else if hasBody {
 		if encoded, ok := body["data"].(string); ok && encoded != "" {
 			if decoded, err := decodeGmailBase64URL(encoded); err == nil {
 				switch {
-				case mimeType == "text/html" && *bodyHTML == "":
-					*bodyHTML = decoded
-				case (mimeType == "" || mimeType == "text/plain") && *bodyText == "":
-					*bodyText = decoded
+				case mimeType == "text/html":
+					if *bodyHTML == "" {
+						*bodyHTML = decoded
+					} else {
+						*bodyHTML += "\n" + decoded
+					}
+				case mimeType == "" || mimeType == "text/plain":
+					if *bodyText == "" {
+						*bodyText = decoded
+					} else {
+						*bodyText += "\n" + decoded
+					}
 				}
 			}
 		}
@@ -495,7 +546,7 @@ func extractGmailPayloadBodies(payload map[string]any, bodyText, bodyHTML *strin
 	if parts, ok := payload["parts"].([]any); ok {
 		for _, rawPart := range parts {
 			if part, ok := rawPart.(map[string]any); ok {
-				extractGmailPayloadBodies(part, bodyText, bodyHTML)
+				extractGmailPayloadBodies(part, bodyText, bodyHTML, attachmentDigests)
 			}
 		}
 	}
@@ -651,7 +702,7 @@ func assertSecretFreeMap(value any) error {
 	switch typed := value.(type) {
 	case map[string]any:
 		for k, v := range typed {
-			if forbiddenSecretResponseKeys[strings.ToLower(strings.TrimSpace(k))] {
+			if forbiddenSecretResponseKeys[normalizeSecretKeyName(k)] {
 				return fmt.Errorf("%w: forbidden key %q", ErrSecretLeakDetected, k)
 			}
 			if err := assertSecretFreeMap(v); err != nil {
@@ -666,6 +717,18 @@ func assertSecretFreeMap(value any) error {
 		}
 	}
 	return nil
+}
+
+func normalizeSecretKeyName(key string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= 'A' && r <= 'Z' {
+			return r + ('a' - 'A')
+		}
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, key)
 }
 
 // PGComputerResolver resolves online Local Computers from PostgreSQL using
@@ -741,19 +804,31 @@ type HTTPTransport struct {
 }
 
 // NewHTTPTransport builds an authenticated HTTPTransport targeting Node Services.
+// Redirects are disabled so the internal bearer token is never forwarded.
 func NewHTTPTransport(nodeServicesURL, internalToken string, httpClient *http.Client, logger *slog.Logger) *HTTPTransport {
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultRPCHTTPTimeout}
-	}
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &HTTPTransport{
 		baseURL:       strings.TrimRight(strings.TrimSpace(nodeServicesURL), "/"),
 		internalToken: strings.TrimSpace(internalToken),
-		httpClient:    httpClient,
+		httpClient:    hardenRPCHTTPClient(httpClient),
 		logger:        logger,
 	}
+}
+
+func hardenRPCHTTPClient(base *http.Client) *http.Client {
+	var client http.Client
+	if base != nil {
+		client = *base
+	}
+	if client.Timeout <= 0 {
+		client.Timeout = defaultRPCHTTPTimeout
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return errRPCRedirectsDisabled
+	}
+	return &client
 }
 
 type nodeServicesGoogleDirectRequest struct {
@@ -810,19 +885,32 @@ func (t *HTTPTransport) Execute(ctx context.Context, req RPCRequest) (RPCRespons
 		return RPCResponse{}, fmt.Errorf("encode Direct Google OAuth RPC request: %w", err)
 	}
 
+	tenantSeg, err := validateRPCPathSegment("tenant_id", req.TenantID)
+	if err != nil {
+		return RPCResponse{}, err
+	}
+	ownerSeg, err := validateRPCPathSegment("owner_actor_id", req.OwnerActorID)
+	if err != nil {
+		return RPCResponse{}, err
+	}
+	computerSeg, err := validateRPCPathSegment("computer_id", req.ComputerID)
+	if err != nil {
+		return RPCResponse{}, err
+	}
+
 	endpoint := fmt.Sprintf(
 		"%s/v1/tenants/%s/owners/%s/local-computers/%s/google-direct:execute",
 		t.baseURL,
-		url.PathEscape(req.TenantID),
-		url.PathEscape(req.OwnerActorID),
-		url.PathEscape(req.ComputerID),
+		tenantSeg,
+		ownerSeg,
+		computerSeg,
 	)
 	callCtx, cancel := context.WithTimeout(ctx, defaultRPCHTTPTimeout)
 	defer cancel()
 
 	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return RPCResponse{}, fmt.Errorf("build Direct Google OAuth RPC request: %w", err)
+		return RPCResponse{}, fmt.Errorf("build Direct Google OAuth RPC request: %w", unwrapURLError(err))
 	}
 	httpReq.Header.Set("Authorization", "Bearer "+t.internalToken)
 	httpReq.Header.Set("Content-Type", "application/json")
@@ -830,10 +918,11 @@ func (t *HTTPTransport) Execute(ctx context.Context, req RPCRequest) (RPCRespons
 
 	resp, err := t.httpClient.Do(httpReq)
 	if err != nil {
+		unwrapped := unwrapURLError(err)
 		if errors.Is(err, context.DeadlineExceeded) {
-			return RPCResponse{}, &RPCError{Code: "GOOGLE_DIRECT_TIMEOUT", Message: err.Error(), Retryable: true, Sentinel: ErrRPCTimeout}
+			return RPCResponse{}, &RPCError{Code: "GOOGLE_DIRECT_TIMEOUT", Message: unwrapped.Error(), Retryable: true, Sentinel: ErrRPCTimeout}
 		}
-		return RPCResponse{}, fmt.Errorf("call Node Services Direct Google OAuth bridge: %w", err)
+		return RPCResponse{}, fmt.Errorf("call Node Services Direct Google OAuth bridge: %w", unwrapped)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -946,4 +1035,21 @@ func parseWireTimestamp(raw string) *time.Time {
 	}
 	utc := ts.UTC()
 	return &utc
+}
+
+func validateRPCPathSegment(name, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 256 || trimmed == "." || trimmed == ".." ||
+		strings.ContainsAny(trimmed, "/\\?#%\r\n\x00") {
+		return "", fmt.Errorf("%w: invalid %s", ErrInvalid, name)
+	}
+	return url.PathEscape(trimmed), nil
+}
+
+func unwrapURLError(err error) error {
+	var urlErr *url.Error
+	for errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+	}
+	return err
 }

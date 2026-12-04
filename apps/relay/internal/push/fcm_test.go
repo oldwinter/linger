@@ -11,8 +11,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -483,5 +485,111 @@ func TestFCMBackendSecurityHardening(t *testing.T) {
 		ProjectID: "p", ClientEmail: "svc@p.iam.gserviceaccount.com", PrivateKeyPEM: weakRSA,
 	}); err == nil {
 		t.Fatal("expected 1024-bit RSA key to be rejected by FCM backend")
+	}
+}
+
+func TestFCMAuditHardeningLeaderCancelOverflowAndPathTraversal(t *testing.T) {
+	_, keyPEM := generateTestRSAKey(t, 2048)
+
+	// 1. Reject path-traversal ProjectID and control chars in ClientEmail.
+	for name, cfg := range map[string]FCMConfig{
+		"dotdot_project": {ProjectID: "..", ClientEmail: "svc@p.iam.gserviceaccount.com", PrivateKeyPEM: keyPEM},
+		"slash_project":  {ProjectID: "proj/evil", ClientEmail: "svc@p.iam.gserviceaccount.com", PrivateKeyPEM: keyPEM},
+		"email_crlf":     {ProjectID: "p", ClientEmail: "svc@p.iam.gserviceaccount.com\r\nX: 1", PrivateKeyPEM: keyPEM},
+	} {
+		if _, err := NewFCMBackend(cfg); err == nil {
+			t.Fatalf("%s: expected invalid FCM config to be rejected", name)
+		}
+	}
+
+	// 2. Reject CR/LF in OAuth2 access_token.
+	badTokOAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"access_token":"bad\r\nX-Injected: 1","expires_in":3600}`)
+	}))
+	t.Cleanup(badTokOAuth.Close)
+	badTokBackend, err := NewFCMBackend(FCMConfig{
+		ProjectID: "p", ClientEmail: "svc@p.iam.gserviceaccount.com", PrivateKeyPEM: keyPEM,
+		Endpoint: badTokOAuth.URL, TokenURL: badTokOAuth.URL, Client: badTokOAuth.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewFCMBackend: %v", err)
+	}
+	if _, err := badTokBackend.oauthAccessToken(context.Background()); err == nil {
+		t.Fatal("expected CR/LF access_token from OAuth2 endpoint to be rejected")
+	}
+
+	// 3. Extreme expires_in clamps safely without int64 overflow.
+	if ttl := clampFCMTokenTTL(math.MaxInt64); ttl <= 0 || ttl > time.Duration(fcmMaxTokenTTLSeconds)*time.Second {
+		t.Fatalf("clampFCMTokenTTL(MaxInt64) = %v, want bounded positive duration", ttl)
+	}
+
+	// 4. Leader cancellation unblocks leader promptly while deduplicated waiter still succeeds.
+	exchangeStarted := make(chan struct{})
+	releaseExchange := make(chan struct{})
+	oauthTokenVal := strings.Join([]string{"ya29", "fcm", "leader", "cancel"}, ".")
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(exchangeStarted)
+		<-releaseExchange
+		_, _ = io.WriteString(w, `{"access_token":"`+oauthTokenVal+`","expires_in":3600}`)
+	}))
+	t.Cleanup(oauthSrv.Close)
+
+	var clockMu sync.Mutex
+	fixedNow := time.Date(2026, 12, 4, 23, 50, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fixedNow
+	}
+
+	backend, err := NewFCMBackend(FCMConfig{
+		ProjectID: "p", ClientEmail: "svc@p.iam.gserviceaccount.com", PrivateKeyPEM: keyPEM,
+		Endpoint: oauthSrv.URL, TokenURL: oauthSrv.URL, Client: oauthSrv.Client(), Now: getNow,
+	})
+	if err != nil {
+		t.Fatalf("NewFCMBackend: %v", err)
+	}
+
+	leaderCtx, leaderCancel := context.WithCancel(context.Background())
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := backend.oauthAccessToken(leaderCtx)
+		leaderDone <- err
+	}()
+	<-exchangeStarted
+
+	waiterDone := make(chan struct {
+		tok string
+		err error
+	}, 1)
+	go func() {
+		tok, err := backend.oauthAccessToken(context.Background())
+		waiterDone <- struct {
+			tok string
+			err error
+		}{tok: tok, err: err}
+	}()
+	time.Sleep(20 * time.Millisecond)
+
+	// Cancel leader BEFORE OAuth server responds: leader must return promptly.
+	leaderCancel()
+	select {
+	case err := <-leaderDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("leader error = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("leader blocked waiting for exchange after ctx cancellation")
+	}
+
+	// Release OAuth server: waiter must receive the exchanged token cleanly.
+	close(releaseExchange)
+	select {
+	case res := <-waiterDone:
+		if res.err != nil || res.tok != oauthTokenVal {
+			t.Fatalf("waiter = (%q, %v), want (%q, nil)", res.tok, res.err, oauthTokenVal)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiter timed out waiting for shared token exchange")
 	}
 }
