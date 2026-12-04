@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -115,5 +117,55 @@ func TestPublicImportResponseOmitsNullSlices(t *testing.T) {
 	}
 	if err := json.Unmarshal(encoded, &roundtrip); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestParsePublicAgentPackageMultipartRejectsOversizedUpload(t *testing.T) {
+	t.Parallel()
+
+	limits := agentpackage.DefaultLimits()
+	limits.MaxArchiveBytes = 128
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("package", "too-big.linger-agent.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(bytes.Repeat([]byte("A"), 512)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	req := httptest.NewRequest(http.MethodPost, "/v0/tenants/t1/agents/import-package?dry_run=true", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	c.Request = req
+
+	if _, _, err := parsePublicAgentPackageMultipart(c, limits, true); !errors.Is(err, agentpackage.ErrArchiveTooLarge) {
+		t.Fatalf("expected ErrArchiveTooLarge, got %v", err)
+	}
+}
+
+func TestImportAgentCliPackageAuthorizesBeforeDecodingBody(t *testing.T) {
+	t.Parallel()
+
+	application := &App{
+		agentAuth: agentauth.New(nil),
+	}
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	// Invalid JSON body paired with an invalid bearer token must fail at
+	// authorization (401/503) BEFORE touching or buffering the body (400).
+	req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/import-package", strings.NewReader("{not-valid-json"))
+	req.Header.Set("Authorization", "Bearer invalid-token")
+	c.Request = req
+
+	application.importAgentCliPackage(c)
+	if rec.Code == http.StatusBadRequest {
+		t.Fatalf("importAgentCliPackage parsed unauthenticated body before authorization: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

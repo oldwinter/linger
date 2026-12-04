@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -301,6 +302,8 @@ func (s *Service) ImportForSponsor(
 	agentName := strings.TrimSpace(opts.NameOverride)
 	if agentName == "" {
 		agentName = parsed.Manifest.Agent.Name
+	} else if !utf8.ValidString(agentName) || utf8.RuneCountInString(agentName) > MaxAgentNameRunes {
+		return ImportOutcome{}, fmt.Errorf("%w: agent name override must be 1 to %d valid UTF-8 characters", ErrInvalidArchive, MaxAgentNameRunes)
 	}
 	description := parsed.Manifest.Agent.Description
 	agentType := httpapi.CreatableAgentTypeGeneral
@@ -517,7 +520,8 @@ func (s *Service) lookupSponsorFallbackPlacement(
 			ActorID:  fallbackActorID,
 			TenantID: tenantID,
 		})
-		if err == nil && reg.Status == "active" && reg.ComputerID.Valid && reg.WorkspaceGrantID.Valid && reg.LocalRuntimeType.Valid && reg.RuntimeModel != "" {
+		if err == nil && reg.Status == "active" && reg.CreatedByActorID == sponsorActorID &&
+			reg.ComputerID.Valid && reg.WorkspaceGrantID.Valid && reg.LocalRuntimeType.Valid && reg.RuntimeModel != "" {
 			return fallbackPlacement{
 				computerID:       reg.ComputerID.String,
 				workspaceGrantID: reg.WorkspaceGrantID.String,
@@ -563,6 +567,8 @@ func (s *Service) loadBoundSkills(ctx context.Context, queries *store.Queries, t
 	if err != nil {
 		return nil, err
 	}
+	limits := DefaultLimits()
+	var totalSkillBytes int64
 	out := make([]SkillEntry, 0, len(bindings))
 	for _, binding := range bindings {
 		if !binding.Enabled {
@@ -594,6 +600,10 @@ func (s *Service) loadBoundSkills(ctx context.Context, queries *store.Queries, t
 		}
 		files := make(map[string][]byte, len(fileRows))
 		for _, row := range fileRows {
+			if row.SizeBytes < 0 || row.SizeBytes > limits.MaxFileBytes || row.SizeBytes > limits.MaxUncompressedBytes-totalSkillBytes {
+				s.logger.Warn("agentpackage.export_skill_object_too_large", "skill", skillName, "path", row.Path, "size_bytes", row.SizeBytes)
+				continue
+			}
 			obj, openErr := s.artifacts.Open(ctx, row.ObjectKey)
 			if openErr != nil {
 				s.logger.Warn("agentpackage.export_skill_object_skipped", "skill", skillName, "path", row.Path, "error", openErr)
@@ -604,6 +614,7 @@ func (s *Service) loadBoundSkills(ctx context.Context, queries *store.Queries, t
 			if readErr != nil || int64(len(data)) != row.SizeBytes {
 				continue
 			}
+			totalSkillBytes += int64(len(data))
 			files[row.Path] = data
 		}
 		if _, ok := files["SKILL.md"]; ok {
@@ -855,9 +866,20 @@ func composeImportedMemory(primary string, extras []MemoryFile) string {
 	}
 	combined := strings.Join(parts, "\n\n")
 	if len(combined) > MaxMemoryBytes {
-		return combined[:MaxMemoryBytes]
+		return truncateUTF8Bytes(combined, MaxMemoryBytes)
 	}
 	return combined
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 func packSkillEntryZIP(entry SkillEntry) ([]byte, error) {

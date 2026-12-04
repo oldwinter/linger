@@ -3,7 +3,9 @@ package herdrcore
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -245,7 +247,7 @@ func TestAnswerTextAndKeysVerifyTurnAndRejectStale(t *testing.T) {
 	}
 
 	// Unavailable socket returns AnswerUnavailable without error.
-	stopped := &Client{Socket: filepath.Join(t.TempDir(), "missing.sock")}
+	stopped := &Client{Socket: filepath.Join(shortSocketDir(t), "missing.sock")}
 	if status, err := stopped.AnswerText(ctx, "vps/t7", 5, "yes"); err != nil || status != AnswerUnavailable {
 		t.Fatalf("stopped AnswerText: status=%q err=%v", status, err)
 	}
@@ -452,6 +454,30 @@ func TestWatchEmitTerminalChangesAndParent(t *testing.T) {
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("Watch ended with %v, want context.Canceled", err)
+	}
+}
+
+func TestShortSocketDirFallsBackUnderLongTMPDIR(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix socket path length bound applies to Unix platforms")
+	}
+	longTmp := filepath.Join(t.TempDir(), strings.Repeat("deep_sandbox_segment_", 6))
+	if err := os.MkdirAll(longTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", longTmp)
+
+	dir := shortSocketDir(t)
+	sockPath := filepath.Join(dir, "d.sock")
+	if len(sockPath) > 90 {
+		t.Fatalf("shortSocketDir returned path too long for macOS sun_path: len=%d path=%q", len(sockPath), sockPath)
+	}
+	srv := newFakeCoreServer(t)
+	if len(srv.socket) > 90 {
+		t.Fatalf("fake server socket path too long: len=%d path=%q", len(srv.socket), srv.socket)
+	}
+	if _, err := (&Client{Socket: srv.socket}).ServerStatus(context.Background()); err != nil {
+		t.Fatalf("ServerStatus under long TMPDIR failed: %v", err)
 	}
 }
 

@@ -62,6 +62,9 @@ const (
 	// maxTunnelWSMessageBytes accommodates a 1 MiB webhook payload plus JSON
 	// envelope framing overhead.
 	maxTunnelWSMessageBytes = MaxInboundBodyBytes + (64 << 10)
+	// maxTunnelPollResponseBytes caps any single HTTP /poll JSON response body
+	// so a misbehaving upstream cannot trigger excessive memory allocation.
+	maxTunnelPollResponseBytes = 16 << 20
 )
 
 var (
@@ -182,6 +185,7 @@ type TunnelClient struct {
 
 	routeSyncCh chan struct{}
 
+	syncMu     sync.Mutex
 	routesMu   sync.Mutex
 	synced     map[string]TunnelRoute
 	syncedOnce bool
@@ -190,11 +194,20 @@ type TunnelClient struct {
 // NewTunnelClient validates cfg and builds a TunnelClient ready for Run.
 func NewTunnelClient(cfg TunnelConfig) (*TunnelClient, error) {
 	baseURL := strings.TrimSpace(cfg.RelayBaseURL)
-	parsed, err := url.Parse(baseURL)
-	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
-		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if baseURL == "" || strings.ContainsAny(baseURL, " \t\r\n") {
 		return nil, fmt.Errorf("invalid connector relay URL %q", cfg.RelayBaseURL)
 	}
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("invalid connector relay URL %q", cfg.RelayBaseURL)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if parsed.Hostname() == "" || (scheme != "http" && scheme != "https") ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" ||
+		hasUnsafeURLPath(parsed.Path) {
+		return nil, fmt.Errorf("invalid connector relay URL %q", cfg.RelayBaseURL)
+	}
+	parsed.Scheme = scheme
 	baseURL = strings.TrimRight(parsed.String(), "/")
 
 	hostID := strings.TrimSpace(cfg.HostID)
@@ -264,6 +277,12 @@ func NewTunnelClient(cfg TunnelConfig) (*TunnelClient, error) {
 	if httpClient == nil {
 		httpClient = &http.Client{
 			Timeout: max(pollWait+10*time.Second, 15*time.Second),
+			// Refuse HTTP 3xx redirects so Authorization bearer tokens and
+			// decrypted webhook signing secrets can never be forwarded to an
+			// unintended origin.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		}
 	}
 	dialer := cfg.Dialer
@@ -435,7 +454,9 @@ func (c *TunnelClient) runWSSession(ctx context.Context, conn *websocket.Conn) (
 	var writeMu sync.Mutex
 	var wg sync.WaitGroup
 
+	afterDone := make(chan struct{})
 	stopCloser := context.AfterFunc(sessionCtx, func() {
+		defer close(afterDone)
 		writeMu.Lock()
 		_ = conn.WriteControl(
 			websocket.CloseMessage,
@@ -447,9 +468,13 @@ func (c *TunnelClient) runWSSession(ctx context.Context, conn *websocket.Conn) (
 	})
 	defer func() {
 		cancelSession()
-		stopCloser()
+		if !stopCloser() {
+			<-afterDone
+		}
 		wg.Wait()
+		writeMu.Lock()
 		_ = conn.Close()
+		writeMu.Unlock()
 	}()
 
 	conn.SetReadLimit(maxTunnelWSMessageBytes)
@@ -534,7 +559,7 @@ func (c *TunnelClient) runWSSession(ctx context.Context, conn *websocket.Conn) (
 		switch frame.Type {
 		case "envelope":
 			env := frame.Envelope
-			if strings.TrimSpace(env.EnvelopeID) == "" {
+			if strings.TrimSpace(env.EnvelopeID) == "" || len(env.Payload) > MaxInboundBodyBytes {
 				continue
 			}
 			// Two-phase ACK: durably ingest BEFORE acknowledging the envelope.
@@ -604,11 +629,20 @@ func (c *TunnelClient) runPollSession(ctx context.Context, until time.Time) erro
 		}
 
 		wait := min(c.pollWait, remaining)
+		pollStart := time.Now()
 		envelopes, err := c.pollHTTP(ctx, wait)
 		if err != nil {
 			return err
 		}
 		if len(envelopes) == 0 {
+			// Guard against a tight CPU/network spin loop if an upstream proxy
+			// returns immediate empty 200 responses without honoring wait_ms.
+			minExpected := min(wait/2, 25*time.Millisecond)
+			if minExpected > 0 && time.Since(pollStart) < minExpected {
+				if !sleepWithJitter(ctx, min(c.initialBackoff, remaining)) {
+					return ctx.Err()
+				}
+			}
 			continue
 		}
 
@@ -651,6 +685,8 @@ func (c *TunnelClient) syncRoutes(ctx context.Context, forceAll bool) error {
 	if c.routes == nil {
 		return nil
 	}
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
 	loaded, err := c.routes(ctx)
 	if err != nil {
 		return fmt.Errorf("load active external channel routes: %w", err)
@@ -800,9 +836,13 @@ func (c *TunnelClient) pollHTTP(ctx context.Context, wait time.Duration) ([]Tunn
 		return nil, fmt.Errorf("poll connector envelopes: relay returned HTTP %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(DefaultTunnelPollLimit)*maxTunnelWSMessageBytes))
+	maxRespBytes := min(int64(c.pollLimit)*maxTunnelWSMessageBytes+(64<<10), maxTunnelPollResponseBytes)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read connector poll response: %w", err)
+	}
+	if int64(len(body)) > maxRespBytes {
+		return nil, fmt.Errorf("poll connector envelopes: response exceeds %d byte limit", maxRespBytes)
 	}
 	var out struct {
 		Envelopes []TunnelEnvelope `json:"envelopes"`
@@ -810,7 +850,27 @@ func (c *TunnelClient) pollHTTP(ctx context.Context, wait time.Duration) ([]Tunn
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("decode connector poll response: %w", err)
 	}
+	if len(out.Envelopes) > c.pollLimit {
+		return nil, fmt.Errorf("poll connector envelopes: relay returned %d envelopes exceeding limit %d", len(out.Envelopes), c.pollLimit)
+	}
+	for _, env := range out.Envelopes {
+		if len(env.Payload) > MaxInboundBodyBytes {
+			return nil, fmt.Errorf("poll connector envelopes: envelope %q payload exceeds %d bytes", env.EnvelopeID, MaxInboundBodyBytes)
+		}
+	}
 	return out.Envelopes, nil
+}
+
+func hasUnsafeURLPath(rawPath string) bool {
+	if strings.Contains(rawPath, `\`) {
+		return true
+	}
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *TunnelClient) ackHTTP(ctx context.Context, envelopeIDs []string) error {

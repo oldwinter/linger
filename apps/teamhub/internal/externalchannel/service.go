@@ -907,6 +907,9 @@ func (s *Service) ReceiveInbound(
 	if s == nil || s.pool == nil {
 		return InboundOutcome{}, ErrNotFound
 	}
+	if len(rawBody) > MaxInboundBodyBytes {
+		return InboundOutcome{}, ErrInvalid
+	}
 	parsedProvider, err := ParseProvider(string(provider))
 	if err != nil {
 		return InboundOutcome{}, ErrInvalid
@@ -948,6 +951,9 @@ func (s *Service) ReceiveRelayEnvelope(
 ) (InboundOutcome, error) {
 	if s == nil || s.pool == nil {
 		return InboundOutcome{}, ErrNotFound
+	}
+	if len(rawBody) > MaxInboundBodyBytes {
+		return InboundOutcome{}, ErrInvalid
 	}
 	parsedProvider, err := ParseProvider(string(provider))
 	if err != nil {

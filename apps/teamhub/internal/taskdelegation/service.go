@@ -201,6 +201,9 @@ func StartForAgentInTx(
 		return "", ErrForbidden
 	}
 	assigneeActorID = resolveTargetAgentID(authorization.AgentActorID, assigneeActorID)
+	if assigneeActorID != authorization.AgentActorID && !actorIDPattern.MatchString(assigneeActorID) {
+		return "", ErrInvalid
+	}
 	queries := store.New(tx)
 	// Count and insert under the executing Agent's lock before locking the room
 	// so concurrent creates follow canonical lock order and respect the cap.

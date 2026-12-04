@@ -788,4 +788,275 @@ func TestTunnelClientValidationAndServiceIngestInboundDefaults(t *testing.T) {
 	if err != nil || len(routes) != 0 {
 		t.Fatalf("ListActiveRelayRoutes with nil pool = (%v, %v), want empty", routes, err)
 	}
+	if _, err := svc.ReceiveRelayEnvelope(context.Background(), ProviderSlack, "ecrt_slack_0001", http.Header{}, bytes.Repeat([]byte("a"), MaxInboundBodyBytes+1)); !errors.Is(err, ErrInvalid) && !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected oversized ReceiveRelayEnvelope rejection, got %v", err)
+	}
+}
+
+func TestTunnelClientURLValidationHardening(t *testing.T) {
+	t.Parallel()
+	secret := bytes.Repeat([]byte{0x22}, 32)
+	noopIngest := func(context.Context, TunnelEnvelope) (InboundOutcome, error) { return InboundOutcome{}, nil }
+
+	badURLs := []string{
+		"",
+		"   ",
+		"ws://relay.example.com",
+		"wss://relay.example.com",
+		"ftp://relay.example.com",
+		"file:///etc/passwd",
+		"http://:8080",
+		"https://user:pass@relay.example.com",
+		"https://relay.example.com?foo=bar",
+		"https://relay.example.com#frag",
+		"https://relay.example.com/base/../escape",
+		"https://relay.example.com/a\\b",
+		"https://relay.example.com\nHost: evil",
+	}
+	for _, raw := range badURLs {
+		if _, err := NewTunnelClient(TunnelConfig{
+			RelayBaseURL:  raw,
+			HostID:        "thost_valid_01",
+			IngressSecret: secret,
+			Ingest:        noopIngest,
+		}); err == nil {
+			t.Errorf("NewTunnelClient accepted invalid RelayBaseURL %q", raw)
+		}
+	}
+}
+
+func TestTunnelClientRefusesHTTPRedirectsWithoutLeakingCredentials(t *testing.T) {
+	t.Parallel()
+	secret := bytes.Repeat([]byte{0x33}, 32)
+	var redirectHits atomic.Int32
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer attacker.Close()
+
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attacker.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer relay.Close()
+
+	client, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:  relay.URL,
+		HostID:        "thost_redir_01",
+		IngressSecret: secret,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Routes: func(context.Context) ([]TunnelRoute, error) {
+			return []TunnelRoute{{
+				RouteID:       "ecrt_redir_route_01",
+				Provider:      ProviderSlack,
+				SigningSecret: "slack_redir_" + "0123456789abcdef",
+			}}, nil
+		},
+		Ingest: func(context.Context, TunnelEnvelope) (InboundOutcome, error) { return InboundOutcome{}, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient: %v", err)
+	}
+	if err := client.syncRoutes(context.Background(), true); err == nil {
+		t.Fatal("expected syncRoutes to fail on HTTP 307 redirect")
+	}
+	if _, err := client.pollHTTP(context.Background(), 10*time.Millisecond); err == nil {
+		t.Fatal("expected pollHTTP to fail on HTTP 307 redirect")
+	}
+	if err := client.ackHTTP(context.Background(), []string{"env_1"}); err == nil {
+		t.Fatal("expected ackHTTP to fail on HTTP 307 redirect")
+	}
+	if hits := redirectHits.Load(); hits != 0 {
+		t.Fatalf("redirect target received %d request(s); credentials/secrets leaked across redirect", hits)
+	}
+}
+
+func TestTunnelClientRejectsOversizedPollResponsesAndEnvelopes(t *testing.T) {
+	t.Parallel()
+	secret := bytes.Repeat([]byte{0x44}, 32)
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch mode.Load() {
+		case 1:
+			// Oversized HTTP body exceeding PollLimit=1 bound (> 1 MiB + 128 KiB).
+			_, _ = w.Write([]byte(`{"envelopes":[{"envelope_id":"e1","payload":"`))
+			_, _ = w.Write(bytes.Repeat([]byte("A"), maxTunnelWSMessageBytes+(128<<10)))
+			_, _ = w.Write([]byte(`"}]}`))
+		case 2:
+			// More envelopes than configured PollLimit=1.
+			_, _ = w.Write([]byte(`{"envelopes":[{"envelope_id":"e1","payload":{}},{"envelope_id":"e2","payload":{}}]}`))
+		case 3:
+			// Single envelope whose Payload exceeds MaxInboundBodyBytes.
+			_, _ = w.Write([]byte(`{"envelopes":[{"envelope_id":"e1","payload":"`))
+			_, _ = w.Write(bytes.Repeat([]byte("B"), MaxInboundBodyBytes+16))
+			_, _ = w.Write([]byte(`"}]}`))
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:  srv.URL,
+		HostID:        "thost_bounds_01",
+		IngressSecret: secret,
+		PollLimit:     1,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ingest:        func(context.Context, TunnelEnvelope) (InboundOutcome, error) { return InboundOutcome{}, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient: %v", err)
+	}
+
+	mode.Store(1)
+	if _, err := client.pollHTTP(context.Background(), 10*time.Millisecond); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("mode 1 (oversized response body): got err=%v, want explicit size limit error", err)
+	}
+	mode.Store(2)
+	if _, err := client.pollHTTP(context.Background(), 10*time.Millisecond); err == nil || !strings.Contains(err.Error(), "exceeding limit") {
+		t.Fatalf("mode 2 (excess envelope count): got err=%v, want count limit error", err)
+	}
+	mode.Store(3)
+	if _, err := client.pollHTTP(context.Background(), 10*time.Millisecond); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("mode 3 (oversized envelope payload): got err=%v, want payload size limit error", err)
+	}
+}
+
+func TestTunnelClientConcurrentTriggerRouteSyncAndStopRace(t *testing.T) {
+	secret := bytes.Repeat([]byte{0x9e}, 32)
+	hostID := "thost_race_01"
+	expectedToken := DeriveHostToken(secret, hostID)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+
+	var routeCounter atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case strings.Contains(r.URL.Path, "/routes"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"registered":1}`))
+		case strings.HasSuffix(r.URL.Path, "/ws"):
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteControl(websocket.PingMessage, []byte("hb"), time.Now().Add(time.Second))
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	beforeGoroutines := runtime.NumGoroutine()
+	for cycle := range 3 {
+		client, err := NewTunnelClient(TunnelConfig{
+			RelayBaseURL:      srv.URL,
+			HostID:            hostID,
+			IngressSecret:     secret,
+			InitialBackoff:    10 * time.Millisecond,
+			MaxBackoff:        30 * time.Millisecond,
+			PingInterval:      15 * time.Millisecond,
+			RouteSyncInterval: 20 * time.Millisecond,
+			Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+			Routes: func(context.Context) ([]TunnelRoute, error) {
+				n := routeCounter.Add(1)
+				return []TunnelRoute{{
+					RouteID:       fmt.Sprintf("ecrt_race_route_%04d", n%3),
+					Provider:      ProviderSlack,
+					SigningSecret: "slack_race_" + "0123456789abcdef",
+				}}, nil
+			},
+			Ingest: func(context.Context, TunnelEnvelope) (InboundOutcome, error) {
+				return InboundOutcome{Status: "routed"}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("cycle %d NewTunnelClient: %v", cycle, err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			client.Run(ctx)
+		}()
+
+		var triggerWG sync.WaitGroup
+		for range 8 {
+			triggerWG.Add(1)
+			go func() {
+				defer triggerWG.Done()
+				for range 25 {
+					client.TriggerRouteSync()
+					time.Sleep(time.Millisecond)
+				}
+			}()
+		}
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+		triggerWG.Wait()
+		select {
+		case <-runDone:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("cycle %d: TunnelClient.Run did not stop promptly", cycle)
+		}
+	}
+
+	srv.CloseClientConnections()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if runtime.NumGoroutine() <= beforeGoroutines+3 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("goroutine count did not settle after race cycles: before=%d after=%d", beforeGoroutines, runtime.NumGoroutine())
+}
+
+func TestTunnelClientImmediateEmptyPollIsPaced(t *testing.T) {
+	t.Parallel()
+	secret := bytes.Repeat([]byte{0xaf}, 32)
+	var polls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/ws"):
+			http.Error(w, "ws disabled", http.StatusUpgradeRequired)
+		case strings.HasSuffix(r.URL.Path, "/poll"):
+			polls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"envelopes":[]}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:      srv.URL,
+		HostID:            "thost_pace_01",
+		IngressSecret:     secret,
+		PollWait:          500 * time.Millisecond,
+		InitialBackoff:    40 * time.Millisecond,
+		MaxBackoff:        80 * time.Millisecond,
+		WSPromoteInterval: 5 * time.Second,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ingest:            func(context.Context, TunnelEnvelope) (InboundOutcome, error) { return InboundOutcome{}, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	client.Run(ctx)
+
+	if count := polls.Load(); count == 0 || count > 15 {
+		t.Fatalf("immediate empty /poll was not bounded/paced: got %d requests in 150ms", count)
+	}
 }

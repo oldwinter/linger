@@ -38,7 +38,22 @@ func (d *herdrDeliveries) recorded() []typedcard.HerdrDelivery {
 // most once, a run that stopped midway included. A decision.run retry is
 // RunDecision again.
 func TestHerdrAnswerReachesAPaneOnlyFromItsOwnersCard(t *testing.T) {
-	allowParallelIntegrationTest(t)
+	serialIntegrationTest(t, serialProcessEnv)
+	// Pin local time to 02:xx (well inside 22:00-08:00 quiet hours and safely
+	// away from midnight) before creating the test App so quiet-hours gating is
+	// deterministic regardless of host TZ or UTC hour. Register cleanup before
+	// newAgentCLIIdentity so LIFO cleanup stops the test server and pool before
+	// time.Local is restored.
+	previousLocal := time.Local
+	offsetHours := 2 - time.Now().UTC().Hour()
+	if offsetHours <= -12 {
+		offsetHours += 24
+	} else if offsetHours > 12 {
+		offsetHours -= 24
+	}
+	time.Local = time.FixedZone("test-quiet", offsetHours*60*60)
+	t.Cleanup(func() { time.Local = previousLocal })
+
 	env, alice, issued, roomID := newAgentCLIIdentity(t)
 	// The decision.run job runs this, as the app's worker would.
 	computers := &herdrDeliveries{}
@@ -176,14 +191,9 @@ func TestHerdrAnswerReachesAPaneOnlyFromItsOwnersCard(t *testing.T) {
 		t.Fatalf("a stopped delivery was sent again: %+v", calls)
 	}
 
-	// A question the daily limit gated gets no card while the limit holds, so
-	// the Agent cannot tell the Human anyway; it is told to follow up later.
-	for i, reminded := range []string{"c", "d", "e"} {
-		if _, err := env.pool.Exec(t.Context(), `INSERT INTO proactive_potential_items(id,tenant_id,owner_actor_id,content,source,source_key,reminded)
- VALUES($1,'tenant_acme','actor_acme_alice','Another reminder','event',$2,true)`, "ppi_"+strings.Repeat(reminded, 32), proactive.SourceKey("event", "gmail\x00thread\x00"+strings.Repeat("x", i+1), proactive.Day(time.Now()))); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// A question quiet hours gated (reminded=false during 22:00-08:00 local)
+	// gets no card while quiet hours hold, so the Agent cannot tell the Human
+	// anyway; it is told to follow up later.
 	if _, err := env.pool.Exec(t.Context(), `INSERT INTO proactive_potential_items(id,tenant_id,owner_actor_id,content,source,source_key,reminded)
  VALUES('ppi_ffffffffffffffffffffffffffffffff','tenant_acme','actor_acme_alice','A coding agent waits','event',$1,false)`,
 		proactive.SourceKey("event", matter(9), proactive.Day(time.Now()))); err != nil {
@@ -194,6 +204,13 @@ func TestHerdrAnswerReachesAPaneOnlyFromItsOwnersCard(t *testing.T) {
 	}
 	if got := countRows(t, env, `SELECT count(*) FROM decisions WHERE request->'herdr'->>'state_change_seq'='9'`); got != 0 {
 		t.Fatal("a gated question got a card")
+	}
+	// Once quiet hours lift on the same local day (12:xx), the same pane state
+	// becomes askable.
+	daytime := proactive.New(env.pool, nil, nil).WithClock(func() time.Time { return time.Now().Add(10 * time.Hour) })
+	askable, err := daytime.HerdrAskable(t.Context(), proactive.Owner{TenantID: "tenant_acme", ActorID: "actor_acme_alice"}, computerID, "w1:p1", 9)
+	if err != nil || askable != proactive.HerdrAskAllowed {
+		t.Fatalf("after quiet hours lift: askable=%v err=%v, want HerdrAskAllowed", askable, err)
 	}
 }
 

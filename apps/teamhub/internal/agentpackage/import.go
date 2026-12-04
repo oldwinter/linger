@@ -69,8 +69,21 @@ var sensitiveArchiveNameSubstrings = []string{
 // archive against zip-slip, symlinks, zip bombs, sensitive filenames, unknown
 // schema versions, secret-bearing JSON fields, and embedded credentials.
 func ParseAndValidateArchive(data []byte, limits Limits) (ParsedPackage, error) {
+	defaults := DefaultLimits()
 	if limits.MaxArchiveBytes <= 0 {
-		limits = DefaultLimits()
+		limits.MaxArchiveBytes = defaults.MaxArchiveBytes
+	}
+	if limits.MaxUncompressedBytes <= 0 {
+		limits.MaxUncompressedBytes = defaults.MaxUncompressedBytes
+	}
+	if limits.MaxFileBytes <= 0 {
+		limits.MaxFileBytes = defaults.MaxFileBytes
+	}
+	if limits.MaxFiles <= 0 {
+		limits.MaxFiles = defaults.MaxFiles
+	}
+	if limits.MaxCompressionRatio == 0 {
+		limits.MaxCompressionRatio = defaults.MaxCompressionRatio
 	}
 	if len(data) == 0 {
 		return ParsedPackage{}, fmt.Errorf("%w: archive is empty", ErrInvalidArchive)
@@ -113,6 +126,12 @@ func ParseAndValidateArchive(data []byte, limits Limits) (ParsedPackage, error) 
 			return ParsedPackage{}, err
 		}
 		if isDir {
+			if entry.UncompressedSize64 > 0 {
+				return ParsedPackage{}, fmt.Errorf("%w: directory entry %q must not carry payload", ErrInvalidArchive, normPath)
+			}
+			if isSensitiveArchivePath(normPath + "/placeholder") {
+				return ParsedPackage{}, fmt.Errorf("%w: sensitive directory %q is blocked", ErrUnsafeArchivePath, normPath)
+			}
 			continue
 		}
 		regularFiles++
@@ -134,13 +153,19 @@ func ParseAndValidateArchive(data []byte, limits Limits) (ParsedPackage, error) 
 		if entry.UncompressedSize64 > uint64(limits.MaxFileBytes) || entry.UncompressedSize64 > uint64(limits.MaxUncompressedBytes) {
 			return ParsedPackage{}, fmt.Errorf("%w: entry %q exceeds maximum file size", ErrArchiveTooLarge, normPath)
 		}
-		if isExcessiveCompressionRatio(entry, limits.MaxCompressionRatio) {
+		if isExcessiveCompressionRatio(entry.CompressedSize64, entry.UncompressedSize64, limits.MaxCompressionRatio) {
 			return ParsedPackage{}, fmt.Errorf("%w: entry %q exceeds compression ratio limit", ErrArchiveTooLarge, normPath)
 		}
 
-		content, err := readBoundedZIPEntry(entry, limits.MaxFileBytes)
+		readLimit := min(limits.MaxFileBytes, limits.MaxUncompressedBytes-totalBytes)
+		content, err := readBoundedZIPEntry(entry, readLimit)
 		if err != nil {
 			return ParsedPackage{}, fmt.Errorf("%w: %w", ErrArchiveTooLarge, err)
+		}
+		// Re-check compression ratio against actual decompressed byte count so
+		// spoofed central-directory UncompressedSize64 headers cannot hide zip bombs.
+		if isExcessiveCompressionRatio(entry.CompressedSize64, uint64(len(content)), limits.MaxCompressionRatio) {
+			return ParsedPackage{}, fmt.Errorf("%w: entry %q exceeds actual compression ratio limit", ErrArchiveTooLarge, normPath)
 		}
 		if int64(len(content)) > limits.MaxUncompressedBytes-totalBytes {
 			return ParsedPackage{}, fmt.Errorf("%w: total uncompressed size exceeds %d bytes", ErrArchiveTooLarge, limits.MaxUncompressedBytes)
@@ -419,17 +444,17 @@ func ParseAndValidateArchive(data []byte, limits Limits) (ParsedPackage, error) 
 
 func looksLikeZIP(content []byte) bool {
 	return len(content) >= 4 && content[0] == 'P' && content[1] == 'K' &&
-		(content[2] == 3 || content[2] == 5) && (content[3] == 4 || content[3] == 6)
+		((content[2] == 3 && content[3] == 4) || (content[2] == 5 && content[3] == 6))
 }
 
-func isExcessiveCompressionRatio(entry *zip.File, maxRatio uint64) bool {
-	if maxRatio == 0 || entry.UncompressedSize64 == 0 {
+func isExcessiveCompressionRatio(compressedBytes, uncompressedBytes, maxRatio uint64) bool {
+	if maxRatio == 0 || uncompressedBytes == 0 {
 		return false
 	}
-	if entry.CompressedSize64 == 0 {
-		return entry.UncompressedSize64 > 1024
+	if compressedBytes == 0 {
+		return uncompressedBytes > 1024
 	}
-	return entry.UncompressedSize64/entry.CompressedSize64 > maxRatio
+	return uncompressedBytes/compressedBytes > maxRatio
 }
 
 func readBoundedZIPEntry(entry *zip.File, maxBytes int64) ([]byte, error) {
@@ -503,8 +528,7 @@ func walkJSONForForbiddenKeys(file string, value any) error {
 	switch node := value.(type) {
 	case map[string]any:
 		for key, child := range node {
-			lower := strings.ToLower(strings.TrimSpace(key))
-			if forbiddenSecretJSONKeys[lower] {
+			if isForbiddenSecretJSONKey(key) {
 				return fmt.Errorf("%w: %s contains forbidden field %q", ErrSecretBearingField, file, key)
 			}
 			if err := walkJSONForForbiddenKeys(file, child); err != nil {
@@ -519,6 +543,20 @@ func walkJSONForForbiddenKeys(file string, value any) error {
 		}
 	}
 	return nil
+}
+
+func isForbiddenSecretJSONKey(key string) bool {
+	lower := strings.ToLower(strings.TrimSpace(key))
+	if forbiddenSecretJSONKeys[lower] {
+		return true
+	}
+	compact := strings.NewReplacer("_", "", "-", "").Replace(lower)
+	for forbidden := range forbiddenSecretJSONKeys {
+		if strings.NewReplacer("_", "", "-", "").Replace(forbidden) == compact {
+			return true
+		}
+	}
+	return false
 }
 
 func decodeStrictJSONObject(raw []byte, dst any) error {

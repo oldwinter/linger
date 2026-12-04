@@ -1,6 +1,7 @@
 package agentpackage
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -133,5 +134,179 @@ func TestScanContentAllowsCleanInstructionsAndPlaceholders(t *testing.T) {
 	findings := ScanContent("SOUL.md", clean)
 	if len(findings) != 0 {
 		t.Fatalf("expected zero findings on clean SOUL.md, got %+v", findings)
+	}
+}
+
+func TestScanContentAdversarialEvasionVectors(t *testing.T) {
+	t.Parallel()
+
+	openAIKey := "sk" + "-proj-" + strings.Repeat("aB3d9Z", 5)
+	anthropicKey := "sk" + "-ant-" + strings.Repeat("kL8m2Q", 4)
+	githubTok := "gh" + "p_" + strings.Repeat("9aBcDe", 6)
+	awsKey := "AK" + "IA" + "0123456789ABCDEF"
+	pemHeader := "-----BEGIN " + "RSA PRIVATE KEY-----"
+	credURL := "wss://svc:" + "p4ssW0rd98765@relay.example.com/ws"
+	querySecret := "real_secret_token_987654321"
+	fragSecret := "frag_oauth_tok_847261950"
+	trueBypassBearer := "aB9cD2eF4gH6true8jK0lM2nO"
+	falseBypassEnv := "prod_98a7b6c5false4d3e2f1"
+	exampleHighEnt := "aB9cD2eF4gH6example8jK0lM2nO7pQ5"
+
+	cases := []struct {
+		name      string
+		file      string
+		content   string
+		rawSecret string
+		wantRule  string
+	}{
+		{
+			name:      "go json escaped ampersand second query secret",
+			file:      MCPServersFilename,
+			content:   `[{"name":"m","transport":"sse","url":"https://mcp.example.com/sse?org=acme\u0026api_key=` + querySecret + `"}]`,
+			rawSecret: querySecret,
+			wantRule:  "url_secret_query_param",
+		},
+		{
+			name:      "json unicode escaped openai key",
+			file:      "skills/demo/config.json",
+			content:   `{"note":"` + `sk\u002dproj\u002d` + strings.Repeat("aB3d9Z", 5) + `"}`,
+			rawSecret: openAIKey,
+			wantRule:  "openai_api_key",
+		},
+		{
+			name:      "json unicode escaped github token",
+			file:      "skills/demo/config.json",
+			content:   `{"auth":"` + `ghp\u005f` + strings.Repeat("9aBcDe", 6) + `"}`,
+			rawSecret: githubTok,
+			wantRule:  "github_token",
+		},
+		{
+			name:      "json backslash escaped credential url",
+			file:      MCPServersFilename,
+			content:   `{"url":"https:\/\/admin:s3cr3tP4ssword99@mcp.example.com\/sse"}`,
+			rawSecret: "s3cr3tP4ssword99",
+			wantRule:  "url_credentials",
+		},
+		{
+			name:      "base64 std encoded pem private key header",
+			file:      SoulFilename,
+			content:   "blob: " + base64.StdEncoding.EncodeToString([]byte(pemHeader)),
+			rawSecret: pemHeader,
+			wantRule:  "encoded_secret",
+		},
+		{
+			name:      "base64 raw url encoded aws key",
+			file:      SoulFilename,
+			content:   "blob: " + base64.RawURLEncoding.EncodeToString([]byte("aws="+awsKey)),
+			rawSecret: awsKey,
+			wantRule:  "encoded_secret",
+		},
+		{
+			name:      "base64 encoded anthropic key",
+			file:      MemoryFilename,
+			content:   "cached " + base64.StdEncoding.EncodeToString([]byte(anthropicKey)),
+			rawSecret: anthropicKey,
+			wantRule:  "encoded_secret",
+		},
+		{
+			name:      "url percent encoded anthropic key",
+			file:      SoulFilename,
+			content:   "encoded=" + strings.ReplaceAll(anthropicKey, "-", "%2D"),
+			rawSecret: anthropicKey,
+			wantRule:  "encoded_secret",
+		},
+		{
+			name:      "url fragment access_token",
+			file:      SoulFilename,
+			content:   "callback https://app.example.com/cb#access_token=" + fragSecret + "&token_type=bearer",
+			rawSecret: fragSecret,
+			wantRule:  "url_secret_query_param",
+		},
+		{
+			name:      "wss url credentials",
+			file:      SoulFilename,
+			content:   "connect " + credURL,
+			rawSecret: "p4ssW0rd98765",
+			wantRule:  "url_credentials",
+		},
+		{
+			name:      "lowercase pem private key header",
+			file:      SoulFilename,
+			content:   "-----begin " + "ec private key-----\nMHcCAQEEI",
+			rawSecret: "ec private key",
+			wantRule:  "pem_private_key",
+		},
+		{
+			name:      "putty private key header",
+			file:      SoulFilename,
+			content:   "PuTTY-User-Key-File-3: ssh-ed25519",
+			rawSecret: "PuTTY-User-Key-File-3",
+			wantRule:  "pem_private_key",
+		},
+		{
+			name:      "bearer token containing true substring not bypassed",
+			file:      SoulFilename,
+			content:   "Authorization: Bearer " + trueBypassBearer,
+			rawSecret: trueBypassBearer,
+			wantRule:  "bearer_token",
+		},
+		{
+			name:      "env secret containing false substring not bypassed",
+			file:      SoulFilename,
+			content:   "CLOUDFLARE_API_TOKEN=" + falseBypassEnv,
+			rawSecret: falseBypassEnv,
+			wantRule:  "env_secret_assignment",
+		},
+		{
+			name:      "high entropy secret containing example substring not bypassed",
+			file:      SoulFilename,
+			content:   "API_SECRET=" + exampleHighEnt,
+			rawSecret: exampleHighEnt,
+			wantRule:  "env_secret_assignment",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			findings := ScanContent(tc.file, tc.content)
+			if len(findings) == 0 {
+				t.Fatalf("expected secret finding for %s, got none", tc.name)
+			}
+			matchedRule := false
+			for _, f := range findings {
+				if f.Rule == tc.wantRule {
+					matchedRule = true
+				}
+				if strings.Contains(f.MaskedLocation, tc.rawSecret) {
+					t.Fatalf("finding masked_location leaked raw secret: %q", f.MaskedLocation)
+				}
+				if f.Line < 1 || f.Column < 1 {
+					t.Fatalf("invalid finding coordinates: %+v", f)
+				}
+			}
+			if !matchedRule {
+				t.Fatalf("expected rule %q, got %+v", tc.wantRule, findings)
+			}
+		})
+	}
+}
+
+func TestScanContentAllowsExactPlaceholdersAndBenignBase64(t *testing.T) {
+	t.Parallel()
+
+	benignB64 := base64.StdEncoding.EncodeToString([]byte("Hello team notes."))
+	clean := strings.Join([]string{
+		"API_KEY=none",
+		"API_TOKEN=null",
+		"API_SECRET=unset",
+		"PASSWORD=false",
+		"OAUTH_SECRET=your_oauth_secret_here",
+		"Encoded note: " + benignB64,
+	}, "\n")
+
+	findings := ScanContent("SOUL.md", clean)
+	if len(findings) != 0 {
+		t.Fatalf("expected zero findings on exact placeholders and benign base64, got %+v", findings)
 	}
 }

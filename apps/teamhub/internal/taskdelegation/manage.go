@@ -16,6 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/tenantmembership"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
 )
@@ -214,6 +215,11 @@ func (s *Service) Send(
 	}
 	return s.change(ctx, token, sendTaskTool, input.InvocationID, input.TaskID, requestHash, true,
 		func(tx pgx.Tx, queries *store.Queries, authorization agentauth.Authorization, task store.GetDelegatedTaskForCoordinatorRow) (ChangeResult, error) {
+			if task.AssigneeAgentID != "" && task.AssigneeAgentID != authorization.AgentActorID {
+				if _, err := resolveSponsorSpecialistInTx(ctx, queries, authorization, task.AssigneeAgentID); err != nil {
+					return ChangeResult{}, err
+				}
+			}
 			status, err := queries.LockTaskExecutionSnapshot(ctx, input.TaskID)
 			if err != nil {
 				return ChangeResult{}, err
@@ -544,8 +550,12 @@ func (s *Service) change(
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
 	if lockedAssigneeActorID != "" {
-		// Take the executing Agent's delegation lock before AuthorizeInTx and
-		// row locks so wakes share the same lock order as Task creation.
+		// Take per-Agent authority locks in sorted order before the delegation
+		// cap lock and row locks so waking a specialist Task serializes cleanly
+		// with Agent deletion/revocation and matches Create/Dispatch lock order.
+		if err := tenantmembership.LockAgents(ctx, queries, lockedCallerActorID, lockedAssigneeActorID); err != nil {
+			return ChangeResult{}, err
+		}
 		if err := queries.AcquireAdvisoryTransactionLock(ctx, "task-delegation|"+lockedAssigneeActorID); err != nil {
 			return ChangeResult{}, err
 		}
