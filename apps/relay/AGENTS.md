@@ -23,6 +23,12 @@ self-host it; see `README.md`.
 - `internal/push`: the Push Service (`/v1/push/grants`, `/v1/push/send`),
   mounted only when `RELAY_PUSH_SEAL_KEY` is set. It seals push grants with
   XChaCha20-Poly1305 and sends content-free alerts through Expo.
+- `internal/connectoringress`: stateless external channel webhook ingress
+  (`/v1/connectors/ingress/{provider}/{routeId}` and host outbound tunnel
+  `/v1/connectors/hosts/{hostId}/{routes,poll,ack,ws}`), mounted only when
+  `RELAY_CONNECTOR_INGRESS_SECRET` is set. Verifies Slack/GitHub/Linear HMAC
+  signatures in constant time and buffers verified envelopes up to 24 hours per
+  host ID.
 
 ## Invariants
 

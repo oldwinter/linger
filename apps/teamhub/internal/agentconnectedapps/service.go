@@ -53,16 +53,43 @@ type ToolProvider interface {
 	GetDiscordChannelGuild(context.Context, string, string) (string, error)
 }
 
+// ExternalAttribution describes whether the executing Agent's current Room or
+// Task was triggered by a non-Owner external channel asker.
+type ExternalAttribution struct {
+	ExternalNonOwner bool
+	AskerDisplayName string
+	AgentDisplayName string
+}
+
+// ExternalAttributionResolver resolves active non-Owner external channel
+// attribution for an Agent execution context and deterministically appends the
+// attribution watermark to outbound write tool arguments.
+type ExternalAttributionResolver interface {
+	ResolveExternalAttribution(ctx context.Context, tenantID, agentActorID, roomID, taskID string) (ExternalAttribution, error)
+	ApplyToolWatermark(toolSlug string, arguments map[string]any, askerName, agentName string) map[string]any
+}
+
 type Service struct {
-	canvasSource CanvasSourceReader
-	pool         *pgxpool.Pool
-	contexts     *agentauth.Service
-	connections  connectionAuthority
-	provider     ToolProvider
-	logger       *slog.Logger
+	canvasSource        CanvasSourceReader
+	externalAttribution ExternalAttributionResolver
+	pool                *pgxpool.Pool
+	contexts            *agentauth.Service
+	connections         connectionAuthority
+	provider            ToolProvider
+	logger              *slog.Logger
 	// pinnedTools keeps fetched tool versions for pinnedToolTTL; every call
 	// otherwise waits on the same Composio lookup before it runs.
 	pinnedTools sync.Map
+}
+
+// SetExternalAttributionResolver installs the resolver used to enforce Sponsor
+// approval and deterministic attribution watermarking on non-Owner external
+// channel triggers.
+func (s *Service) SetExternalAttributionResolver(resolver ExternalAttributionResolver) {
+	if s == nil {
+		return
+	}
+	s.externalAttribution = resolver
 }
 
 type fetchedTool struct {
@@ -325,14 +352,28 @@ func (s *Service) Execute(ctx context.Context, token string, input ExecuteInput)
 	if s == nil || s.pool == nil || s.contexts == nil || s.connections == nil || s.provider == nil {
 		return Result{}, unavailableError(nil)
 	}
-	return s.execute(ctx, input, func(ctx context.Context) (externalsource.AgentToolConnection, error) {
-		return s.authorizeExecution(ctx, token, input.ConnectionID)
+	var attribution ExternalAttribution
+	return s.executeWithAttribution(ctx, input, &attribution, func(ctx context.Context) (externalsource.AgentToolConnection, error) {
+		conn, attr, err := s.authorizeExecutionWithAttribution(ctx, token, input.ConnectionID)
+		if err == nil {
+			attribution = attr
+		}
+		return conn, err
 	})
 }
 
 // execute runs a validated call under the Agent's current authority over the
 // connection, which authorize checks.
-func (s *Service) execute(ctx context.Context, input ExecuteInput, authorize func(context.Context) (externalsource.AgentToolConnection, error)) (result Result, err error) {
+func (s *Service) execute(ctx context.Context, input ExecuteInput, authorize func(context.Context) (externalsource.AgentToolConnection, error)) (Result, error) {
+	return s.executeWithAttribution(ctx, input, nil, authorize)
+}
+
+func (s *Service) executeWithAttribution(
+	ctx context.Context,
+	input ExecuteInput,
+	attribution *ExternalAttribution,
+	authorize func(context.Context) (externalsource.AgentToolConnection, error),
+) (result Result, err error) {
 	connection, err := authorize(ctx)
 	if err != nil {
 		return Result{}, err
@@ -355,6 +396,22 @@ func (s *Service) execute(ctx context.Context, input ExecuteInput, authorize fun
 		}
 		if !inScope {
 			tier = tierConfirmStrict
+		}
+	}
+	// Hard Security Rule (Section 3.3): Trigger vs Approval Separation +
+	// Deterministic Attribution Watermark. Any non-read-only external tool call
+	// triggered by a non-Owner external asker MUST require explicit Sponsor
+	// confirmation (never bypassed by always_allow) and carry the deterministic
+	// "asked by <name> via <agent>" watermark in its outbound text fields.
+	if attribution != nil && attribution.ExternalNonOwner && tier != tierReadOnly {
+		tier = tierConfirmStrict
+		if s.externalAttribution != nil {
+			input.Arguments = s.externalAttribution.ApplyToolWatermark(
+				tool.Slug,
+				input.Arguments,
+				attribution.AskerDisplayName,
+				attribution.AgentDisplayName,
+			)
 		}
 	}
 	writePolicy := connection.WritePolicy
@@ -459,26 +516,45 @@ func versionUnavailableError(slug, version string, cause error) *Error {
 	return &Error{Code: "tool_not_found", Message: message, Issues: []Issue{{Path: "tool_version", Code: "tool_version_unavailable", Message: message}}, cause: cause}
 }
 
+func (s *Service) authorizeExecution(ctx context.Context, token string, connectionID string) (externalsource.AgentToolConnection, error) {
+	conn, _, err := s.authorizeExecutionWithAttribution(ctx, token, connectionID)
+	return conn, err
+}
+
 // Commit is the admission boundary. Revocation blocks later admissions; an
 // admitted external operation may already have effects and must not be replayed.
-func (s *Service) authorizeExecution(ctx context.Context, token string, connectionID string) (externalsource.AgentToolConnection, error) {
+func (s *Service) authorizeExecutionWithAttribution(ctx context.Context, token string, connectionID string) (externalsource.AgentToolConnection, ExternalAttribution, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return externalsource.AgentToolConnection{}, err
+		return externalsource.AgentToolConnection{}, ExternalAttribution{}, err
 	}
 	defer tx.Rollback(ctx)
 	authorization, err := s.contexts.AuthorizeInTx(ctx, tx, token, "execute_app_tool")
 	if err != nil {
-		return externalsource.AgentToolConnection{}, err
+		return externalsource.AgentToolConnection{}, ExternalAttribution{}, err
 	}
 	connection, err := s.connections.LockGrantedAgentToolConnectionInTx(ctx, tx, authorization.AgentActorID, authorization.TenantID, connectionID)
 	if err != nil {
-		return externalsource.AgentToolConnection{}, mapToolError(err, "execute")
+		return externalsource.AgentToolConnection{}, ExternalAttribution{}, mapToolError(err, "execute")
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return externalsource.AgentToolConnection{}, err
+		return externalsource.AgentToolConnection{}, ExternalAttribution{}, err
 	}
-	return connection, nil
+	var attribution ExternalAttribution
+	if s.externalAttribution != nil {
+		resolved, attrErr := s.externalAttribution.ResolveExternalAttribution(
+			ctx,
+			authorization.TenantID,
+			authorization.AgentActorID,
+			authorization.RoomID,
+			authorization.ParticipantTaskID,
+		)
+		if attrErr != nil {
+			return externalsource.AgentToolConnection{}, ExternalAttribution{}, unavailableError(attrErr)
+		}
+		attribution = resolved
+	}
+	return connection, attribution, nil
 }
 
 // searchTools searches once per app, not per toolkit: two apps can share a

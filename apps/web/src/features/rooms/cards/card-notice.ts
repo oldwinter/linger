@@ -172,6 +172,7 @@ export function cardNoticeLines(
       ];
     }
     case "computer_permission":
+    case "external_access_request":
       return [line(cardsMessages.noticeGranted, { title, who })];
     case "profile_setup_apps":
     case "profile_setup_sources":

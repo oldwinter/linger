@@ -1195,18 +1195,19 @@ func (e DecisionApprovalScope) Valid() bool {
 
 // Defines values for DecisionKind.
 const (
-	DecisionKindAgentChange         DecisionKind = "agent_change"
-	DecisionKindBrowserConnection   DecisionKind = "browser_connection"
-	DecisionKindComputerPermission  DecisionKind = "computer_permission"
-	DecisionKindConnectionAuth      DecisionKind = "connection_auth"
-	DecisionKindConnectorWrite      DecisionKind = "connector_write"
-	DecisionKindProfileSetupApps    DecisionKind = "profile_setup_apps"
-	DecisionKindProfileSetupSources DecisionKind = "profile_setup_sources"
-	DecisionKindProviderKey         DecisionKind = "provider_key"
-	DecisionKindQuestion            DecisionKind = "question"
-	DecisionKindRoomCreation        DecisionKind = "room_creation"
-	DecisionKindRuntimePermission   DecisionKind = "runtime_permission"
-	DecisionKindSearchKey           DecisionKind = "search_key"
+	DecisionKindAgentChange           DecisionKind = "agent_change"
+	DecisionKindBrowserConnection     DecisionKind = "browser_connection"
+	DecisionKindComputerPermission    DecisionKind = "computer_permission"
+	DecisionKindConnectionAuth        DecisionKind = "connection_auth"
+	DecisionKindConnectorWrite        DecisionKind = "connector_write"
+	DecisionKindExternalAccessRequest DecisionKind = "external_access_request"
+	DecisionKindProfileSetupApps      DecisionKind = "profile_setup_apps"
+	DecisionKindProfileSetupSources   DecisionKind = "profile_setup_sources"
+	DecisionKindProviderKey           DecisionKind = "provider_key"
+	DecisionKindQuestion              DecisionKind = "question"
+	DecisionKindRoomCreation          DecisionKind = "room_creation"
+	DecisionKindRuntimePermission     DecisionKind = "runtime_permission"
+	DecisionKindSearchKey             DecisionKind = "search_key"
 )
 
 // Valid indicates whether the value is a known member of the DecisionKind enum.
@@ -1221,6 +1222,8 @@ func (e DecisionKind) Valid() bool {
 	case DecisionKindConnectionAuth:
 		return true
 	case DecisionKindConnectorWrite:
+		return true
+	case DecisionKindExternalAccessRequest:
 		return true
 	case DecisionKindProfileSetupApps:
 		return true
@@ -1913,6 +1916,27 @@ func (e DocumentVersionSource) Valid() bool {
 	}
 }
 
+// Defines values for ExternalAccessRequestDecisionViewProvider.
+const (
+	ExternalAccessRequestDecisionViewProviderGithub ExternalAccessRequestDecisionViewProvider = "github"
+	ExternalAccessRequestDecisionViewProviderLinear ExternalAccessRequestDecisionViewProvider = "linear"
+	ExternalAccessRequestDecisionViewProviderSlack  ExternalAccessRequestDecisionViewProvider = "slack"
+)
+
+// Valid indicates whether the value is a known member of the ExternalAccessRequestDecisionViewProvider enum.
+func (e ExternalAccessRequestDecisionViewProvider) Valid() bool {
+	switch e {
+	case ExternalAccessRequestDecisionViewProviderGithub:
+		return true
+	case ExternalAccessRequestDecisionViewProviderLinear:
+		return true
+	case ExternalAccessRequestDecisionViewProviderSlack:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ExternalAppAvailability.
 const (
 	ExternalAppAvailabilityAvailable   ExternalAppAvailability = "available"
@@ -1949,6 +1973,45 @@ func (e ExternalAppCapability) Valid() bool {
 	case PersonalWikiImport:
 		return true
 	case ProactiveReminders:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ExternalAskerStatus.
+const (
+	ExternalAskerStatusActive  ExternalAskerStatus = "active"
+	ExternalAskerStatusRevoked ExternalAskerStatus = "revoked"
+)
+
+// Valid indicates whether the value is a known member of the ExternalAskerStatus enum.
+func (e ExternalAskerStatus) Valid() bool {
+	switch e {
+	case ExternalAskerStatusActive:
+		return true
+	case ExternalAskerStatusRevoked:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ExternalChannelProvider.
+const (
+	ExternalChannelProviderGitHub ExternalChannelProvider = "github"
+	ExternalChannelProviderLinear ExternalChannelProvider = "linear"
+	ExternalChannelProviderSlack  ExternalChannelProvider = "slack"
+)
+
+// Valid indicates whether the value is a known member of the ExternalChannelProvider enum.
+func (e ExternalChannelProvider) Valid() bool {
+	switch e {
+	case ExternalChannelProviderGitHub:
+		return true
+	case ExternalChannelProviderLinear:
+		return true
+	case ExternalChannelProviderSlack:
 		return true
 	default:
 		return false
@@ -8745,7 +8808,10 @@ type DecisionRequestedMessageCard struct {
 
 	// ExpiresAt UTC timestamp in RFC 3339 format with an explicit offset.
 	ExpiresAt *Timestamp `json:"expires_at,omitempty"`
-	Intent    string     `json:"intent"`
+
+	// ExternalAccessRequest An unauthorized external asker who tried to trigger an Agent from Slack, GitHub, or Linear. Only the Agent's Sponsor may grant or decline access.
+	ExternalAccessRequest *ExternalAccessRequestDecisionView `json:"external_access_request,omitempty"`
+	Intent                string                             `json:"intent"`
 
 	// Kind profile_setup_apps and profile_setup_sources are the AnotherMe setup cards; only TeamHub opens them, never an Agent.
 	Kind DecisionKind `json:"kind"`
@@ -9581,6 +9647,26 @@ type ErrorResponse struct {
 	Error Error `json:"error"`
 }
 
+// ExternalAccessRequestDecisionView An unauthorized external asker who tried to trigger an Agent from Slack, GitHub, or Linear. Only the Agent's Sponsor may grant or decline access.
+type ExternalAccessRequestDecisionView struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId        Id                                        `json:"agent_actor_id"`
+	AgentDisplayName    string                                    `json:"agent_display_name"`
+	ChannelId           *string                                   `json:"channel_id,omitempty"`
+	ExternalDisplayName string                                    `json:"external_display_name"`
+	ExternalUrl         *string                                   `json:"external_url,omitempty"`
+	ExternalUserId      string                                    `json:"external_user_id"`
+	MessagePreview      *string                                   `json:"message_preview,omitempty"`
+	Prompt              string                                    `json:"prompt"`
+	Provider            ExternalAccessRequestDecisionViewProvider `json:"provider"`
+	ThreadId            *string                                   `json:"thread_id,omitempty"`
+	WorkspaceId         string                                    `json:"workspace_id"`
+	WorkspaceName       *string                                   `json:"workspace_name,omitempty"`
+}
+
+// ExternalAccessRequestDecisionViewProvider defines model for ExternalAccessRequestDecisionView.Provider.
+type ExternalAccessRequestDecisionViewProvider string
+
 // ExternalApp defines model for ExternalApp.
 type ExternalApp struct {
 	AllowsMultipleConnections bool                    `json:"allows_multiple_connections"`
@@ -9616,6 +9702,175 @@ type ExternalAppList struct {
 	// ProviderKey Where the Composio API key comes from. The key itself is never returned.
 	ProviderKey ExternalProviderKeyStatus `json:"provider_key"`
 }
+
+// ExternalAsker defines model for ExternalAsker.
+type ExternalAsker struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt      Timestamp `json:"created_at"`
+	DisplayName    string    `json:"display_name"`
+	ExternalUserId string    `json:"external_user_id"`
+
+	// GrantedByActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	GrantedByActorId Id `json:"granted_by_actor_id"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider ExternalChannelProvider `json:"provider"`
+
+	// RevokedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	RevokedAt *Timestamp          `json:"revoked_at,omitempty"`
+	Status    ExternalAskerStatus `json:"status"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt   Timestamp `json:"updated_at"`
+	WorkspaceId string    `json:"workspace_id"`
+}
+
+// ExternalAskerAllowRequest defines model for ExternalAskerAllowRequest.
+type ExternalAskerAllowRequest struct {
+	DisplayName    *string `json:"display_name,omitempty"`
+	ExternalUserId string  `json:"external_user_id"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider    ExternalChannelProvider `json:"provider"`
+	WorkspaceId string                  `json:"workspace_id"`
+}
+
+// ExternalAskerListResponse defines model for ExternalAskerListResponse.
+type ExternalAskerListResponse struct {
+	ActiveCount int             `json:"active_count"`
+	Items       []ExternalAsker `json:"items"`
+	MaxActive   int             `json:"max_active"`
+}
+
+// ExternalAskerStatus defines model for ExternalAskerStatus.
+type ExternalAskerStatus string
+
+// ExternalChannelBinding defines model for ExternalChannelBinding.
+type ExternalChannelBinding struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// CreatedByActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CreatedByActorId Id                                `json:"created_by_actor_id"`
+	Credentials      ExternalChannelCredentialMetadata `json:"credentials"`
+
+	// DefaultRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DefaultRoomId     *Id    `json:"default_room_id,omitempty"`
+	Enabled           bool   `json:"enabled"`
+	ExternalBotHandle string `json:"external_bot_handle"`
+	ExternalBotId     string `json:"external_bot_id"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                  Id     `json:"id"`
+	MirrorOwnerReplies  bool   `json:"mirror_owner_replies"`
+	OwnerExternalUserId string `json:"owner_external_user_id"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider     ExternalChannelProvider `json:"provider"`
+	RelayRouteId string                  `json:"relay_route_id"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt     Timestamp `json:"updated_at"`
+	WorkspaceId   string    `json:"workspace_id"`
+	WorkspaceName string    `json:"workspace_name"`
+}
+
+// ExternalChannelBindingCreateRequest defines model for ExternalChannelBindingCreateRequest.
+type ExternalChannelBindingCreateRequest struct {
+	BotToken           *string `json:"bot_token,omitempty"`
+	ConfigRefreshToken *string `json:"config_refresh_token,omitempty"`
+
+	// DefaultRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DefaultRoomId       *Id     `json:"default_room_id,omitempty"`
+	Enabled             *bool   `json:"enabled,omitempty"`
+	ExternalBotHandle   *string `json:"external_bot_handle,omitempty"`
+	ExternalBotId       *string `json:"external_bot_id,omitempty"`
+	MirrorOwnerReplies  *bool   `json:"mirror_owner_replies,omitempty"`
+	OwnerExternalUserId *string `json:"owner_external_user_id,omitempty"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider      ExternalChannelProvider `json:"provider"`
+	SigningSecret *string                 `json:"signing_secret,omitempty"`
+	WorkspaceId   string                  `json:"workspace_id"`
+	WorkspaceName *string                 `json:"workspace_name,omitempty"`
+}
+
+// ExternalChannelBindingListResponse defines model for ExternalChannelBindingListResponse.
+type ExternalChannelBindingListResponse struct {
+	Items []ExternalChannelBinding `json:"items"`
+}
+
+// ExternalChannelBindingUpdateRequest defines model for ExternalChannelBindingUpdateRequest.
+type ExternalChannelBindingUpdateRequest struct {
+	BotToken           *string `json:"bot_token,omitempty"`
+	ConfigRefreshToken *string `json:"config_refresh_token,omitempty"`
+
+	// DefaultRoomId Room ID for new threads; pass an empty string to clear the default Room.
+	DefaultRoomId       *string `json:"default_room_id,omitempty"`
+	Enabled             *bool   `json:"enabled,omitempty"`
+	ExternalBotHandle   *string `json:"external_bot_handle,omitempty"`
+	ExternalBotId       *string `json:"external_bot_id,omitempty"`
+	MirrorOwnerReplies  *bool   `json:"mirror_owner_replies,omitempty"`
+	OwnerExternalUserId *string `json:"owner_external_user_id,omitempty"`
+	SigningSecret       *string `json:"signing_secret,omitempty"`
+	WorkspaceName       *string `json:"workspace_name,omitempty"`
+}
+
+// ExternalChannelCredentialMetadata defines model for ExternalChannelCredentialMetadata.
+type ExternalChannelCredentialMetadata struct {
+	HasBotToken           bool    `json:"has_bot_token"`
+	HasConfigRefreshToken bool    `json:"has_config_refresh_token"`
+	HasSigningSecret      bool    `json:"has_signing_secret"`
+	SigningSecretPreview  *string `json:"signing_secret_preview,omitempty"`
+}
+
+// ExternalChannelDeepLink defines model for ExternalChannelDeepLink.
+type ExternalChannelDeepLink struct {
+	Label string `json:"label"`
+	Url   string `json:"url"`
+}
+
+// ExternalChannelInboundResponse defines model for ExternalChannelInboundResponse.
+type ExternalChannelInboundResponse struct {
+	CanAuthorize bool    `json:"can_authorize"`
+	Challenge    *string `json:"challenge,omitempty"`
+
+	// ContextEntryId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ContextEntryId *Id `json:"context_entry_id,omitempty"`
+
+	// DecisionId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DecisionId *Id  `json:"decision_id,omitempty"`
+	Executed   bool `json:"executed"`
+
+	// LinkId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LinkId *Id `json:"link_id,omitempty"`
+
+	// MessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MessageId *Id `json:"message_id,omitempty"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId           *Id    `json:"room_id,omitempty"`
+	Status           string `json:"status"`
+	TriggeredByOwner bool   `json:"triggered_by_owner"`
+}
+
+// ExternalChannelProvider Supported bidirectional external channel integration provider.
+type ExternalChannelProvider string
 
 // ExternalConnection defines model for ExternalConnection.
 type ExternalConnection struct {
@@ -9707,6 +9962,89 @@ type ExternalConnectionStatusCheckRequest struct {
 
 // ExternalConnectionWritePolicy Controls whether non-destructive workspace writes on this delegated connection ask on a card, run automatically, or always prompt.
 type ExternalConnectionWritePolicy string
+
+// ExternalConversationContextEntry defines model for ExternalConversationContextEntry.
+type ExternalConversationContextEntry struct {
+	Body string `json:"body"`
+
+	// CanAuthorize Always false for non-allowlisted comments stored as untrusted read-only context.
+	CanAuthorize      bool   `json:"can_authorize"`
+	DisplayName       string `json:"display_name"`
+	ExternalMessageId string `json:"external_message_id"`
+	ExternalUserId    string `json:"external_user_id"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// LinkId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LinkId Id `json:"link_id"`
+
+	// ReceivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ReceivedAt Timestamp `json:"received_at"`
+}
+
+// ExternalConversationContextListResponse defines model for ExternalConversationContextListResponse.
+type ExternalConversationContextListResponse struct {
+	Items []ExternalConversationContextEntry `json:"items"`
+}
+
+// ExternalConversationLink defines model for ExternalConversationLink.
+type ExternalConversationLink struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// BindingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	BindingId *Id    `json:"binding_id,omitempty"`
+	ChannelId string `json:"channel_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt   Timestamp               `json:"created_at"`
+	DeepLink    ExternalChannelDeepLink `json:"deep_link"`
+	ExternalUrl string                  `json:"external_url"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// LastInboundAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastInboundAt *Timestamp `json:"last_inbound_at,omitempty"`
+
+	// LastOutboundAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastOutboundAt *Timestamp `json:"last_outbound_at,omitempty"`
+
+	// MutedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	MutedAt *Timestamp `json:"muted_at,omitempty"`
+
+	// MutedByActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MutedByActorId *Id `json:"muted_by_actor_id,omitempty"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider ExternalChannelProvider `json:"provider"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId *Id `json:"task_id,omitempty"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id     `json:"tenant_id"`
+	ThreadId string `json:"thread_id"`
+
+	// ThreadRootMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ThreadRootMessageId   *Id    `json:"thread_root_message_id,omitempty"`
+	TriggerDisplayName    string `json:"trigger_display_name"`
+	TriggerExternalUserId string `json:"trigger_external_user_id"`
+	TriggeredByOwner      bool   `json:"triggered_by_owner"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt   Timestamp `json:"updated_at"`
+	WorkspaceId string    `json:"workspace_id"`
+}
+
+// ExternalConversationLinkListResponse defines model for ExternalConversationLinkListResponse.
+type ExternalConversationLinkListResponse struct {
+	Items []ExternalConversationLink `json:"items"`
+}
 
 // ExternalProviderKeyStatus Where the Composio API key comes from. The key itself is never returned.
 type ExternalProviderKeyStatus struct {
@@ -15823,6 +16161,9 @@ type ListHerdrCoreWorktreeTreeParams struct {
 	Q       *string `form:"q,omitempty" json:"q,omitempty"`
 }
 
+// ReceiveExternalChannelCallbackJSONBody defines parameters for ReceiveExternalChannelCallback.
+type ReceiveExternalChannelCallbackJSONBody map[string]interface{}
+
 // ReceiveInboundWebhookJSONBody defines parameters for ReceiveInboundWebhook.
 type ReceiveInboundWebhookJSONBody map[string]interface{}
 
@@ -16077,6 +16418,22 @@ type GetTenantAgentAvatarImageParams struct {
 	// V Image version from avatar_image_url.
 	V           *string `form:"v,omitempty" json:"v,omitempty"`
 	IfNoneMatch *string `json:"If-None-Match,omitempty"`
+}
+
+// ListAgentExternalAskersParams defines parameters for ListAgentExternalAskers.
+type ListAgentExternalAskersParams struct {
+	IncludeRevoked *bool `form:"include_revoked,omitempty" json:"include_revoked,omitempty"`
+}
+
+// ListAgentExternalConversationLinksParams defines parameters for ListAgentExternalConversationLinks.
+type ListAgentExternalConversationLinksParams struct {
+	IncludeMuted *bool `form:"include_muted,omitempty" json:"include_muted,omitempty"`
+	Limit        *int  `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// ListAgentExternalThreadContextParams defines parameters for ListAgentExternalThreadContext.
+type ListAgentExternalThreadContextParams struct {
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // ListAgentLookAroundSuggestionsParams defines parameters for ListAgentLookAroundSuggestions.
@@ -16381,6 +16738,9 @@ type PruneHerdrCoreWorktreesJSONRequestBody = HerdrCoreWorktreePruneRequest
 // RemoveHerdrCoreWorktreeJSONRequestBody defines body for RemoveHerdrCoreWorktree for application/json ContentType.
 type RemoveHerdrCoreWorktreeJSONRequestBody = HerdrCoreWorktreeRemoveRequest
 
+// ReceiveExternalChannelCallbackJSONRequestBody defines body for ReceiveExternalChannelCallback for application/json ContentType.
+type ReceiveExternalChannelCallbackJSONRequestBody ReceiveExternalChannelCallbackJSONBody
+
 // ReceiveInboundWebhookJSONRequestBody defines body for ReceiveInboundWebhook for application/json ContentType.
 type ReceiveInboundWebhookJSONRequestBody ReceiveInboundWebhookJSONBody
 
@@ -16584,6 +16944,15 @@ type UpdateTenantAgentJSONRequestBody = TenantAgentUpdateRequest
 
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
+
+// AllowAgentExternalAskerJSONRequestBody defines body for AllowAgentExternalAsker for application/json ContentType.
+type AllowAgentExternalAskerJSONRequestBody = ExternalAskerAllowRequest
+
+// CreateAgentExternalChannelBindingJSONRequestBody defines body for CreateAgentExternalChannelBinding for application/json ContentType.
+type CreateAgentExternalChannelBindingJSONRequestBody = ExternalChannelBindingCreateRequest
+
+// UpdateAgentExternalChannelBindingJSONRequestBody defines body for UpdateAgentExternalChannelBinding for application/json ContentType.
+type UpdateAgentExternalChannelBindingJSONRequestBody = ExternalChannelBindingUpdateRequest
 
 // UpdateAgentLookAroundConfigJSONRequestBody defines body for UpdateAgentLookAroundConfig for application/json ContentType.
 type UpdateAgentLookAroundConfigJSONRequestBody = AgentLookAroundConfigUpdateRequest

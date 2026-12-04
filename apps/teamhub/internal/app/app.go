@@ -39,6 +39,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/documenttext"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalchannel"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
@@ -153,6 +154,7 @@ type App struct {
 	permissionReviews              *permissionreview.Service
 	proactive                      *proactive.Service
 	webhooks                       *webhook.Service
+	externalChannels               *externalchannel.Service
 	voiceCaptureAnswerer           voicecaptureqa.Answerer
 	voiceQuickNotes                voicequicknotes.Writer
 	agentRuntimeState              *agentruntimestate.Service
@@ -572,6 +574,9 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	}
 	a.registerVoiceCaptureAnswerer(core.models)
 	a.registerCollaboration(core.runtimeState)
+	if err := a.registerExternalChannels(cfg); err != nil {
+		return err
+	}
 	a.registerAgentTools(cfg, deps, agentAuthorization, core.models)
 	a.registerAccounts(deps)
 	a.registerMobile(cfg.Mobile)

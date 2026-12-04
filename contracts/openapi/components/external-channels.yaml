@@ -1,0 +1,539 @@
+components:
+  schemas:
+    ExternalChannelProvider:
+      type: string
+      enum: [slack, github, linear]
+      x-enum-varnames:
+        [
+          ExternalChannelProviderSlack,
+          ExternalChannelProviderGitHub,
+          ExternalChannelProviderLinear,
+        ]
+      description: Supported bidirectional external channel integration provider.
+
+    ExternalAskerStatus:
+      type: string
+      enum: [active, revoked]
+      x-enum-varnames: [ExternalAskerStatusActive, ExternalAskerStatusRevoked]
+
+    ExternalAsker:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          tenant_id,
+          agent_actor_id,
+          provider,
+          workspace_id,
+          external_user_id,
+          display_name,
+          granted_by_actor_id,
+          status,
+          created_at,
+          updated_at,
+        ]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        provider:
+          $ref: "#/components/schemas/ExternalChannelProvider"
+        workspace_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        external_user_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        display_name:
+          type: string
+          maxLength: 160
+        granted_by_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          $ref: "#/components/schemas/ExternalAskerStatus"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        revoked_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    ExternalAskerListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, active_count, max_active]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExternalAsker"
+        active_count:
+          type: integer
+          minimum: 0
+        max_active:
+          type: integer
+          minimum: 1
+
+    ExternalAskerAllowRequest:
+      type: object
+      additionalProperties: false
+      required: [provider, workspace_id, external_user_id]
+      properties:
+        provider:
+          $ref: "#/components/schemas/ExternalChannelProvider"
+        workspace_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        external_user_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        display_name:
+          type: string
+          maxLength: 160
+
+    AgentExternalAskerListRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        include_revoked:
+          type: boolean
+
+    AgentExternalAskerRevokeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        asker_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        provider:
+          $ref: "#/components/schemas/ExternalChannelProvider"
+        workspace_id:
+          type: string
+          maxLength: 160
+        external_user_id:
+          type: string
+          maxLength: 160
+
+    ExternalChannelCredentialMetadata:
+      type: object
+      additionalProperties: false
+      required: [has_signing_secret, has_bot_token, has_config_refresh_token]
+      properties:
+        has_signing_secret:
+          type: boolean
+        has_bot_token:
+          type: boolean
+        has_config_refresh_token:
+          type: boolean
+        signing_secret_preview:
+          type: string
+          maxLength: 32
+
+    ExternalChannelBinding:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          tenant_id,
+          agent_actor_id,
+          provider,
+          workspace_id,
+          workspace_name,
+          external_bot_id,
+          external_bot_handle,
+          owner_external_user_id,
+          relay_route_id,
+          credentials,
+          mirror_owner_replies,
+          enabled,
+          created_by_actor_id,
+          created_at,
+          updated_at,
+        ]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        provider:
+          $ref: "#/components/schemas/ExternalChannelProvider"
+        workspace_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        workspace_name:
+          type: string
+          maxLength: 160
+        external_bot_id:
+          type: string
+          maxLength: 160
+        external_bot_handle:
+          type: string
+          maxLength: 120
+        owner_external_user_id:
+          type: string
+          maxLength: 160
+        default_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        relay_route_id:
+          type: string
+          minLength: 8
+          maxLength: 64
+        credentials:
+          $ref: "#/components/schemas/ExternalChannelCredentialMetadata"
+        mirror_owner_replies:
+          type: boolean
+        enabled:
+          type: boolean
+        created_by_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    ExternalChannelBindingListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExternalChannelBinding"
+
+    ExternalChannelBindingCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [provider, workspace_id]
+      properties:
+        provider:
+          $ref: "#/components/schemas/ExternalChannelProvider"
+        workspace_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        workspace_name:
+          type: string
+          maxLength: 160
+        external_bot_id:
+          type: string
+          maxLength: 160
+        external_bot_handle:
+          type: string
+          maxLength: 120
+        owner_external_user_id:
+          type: string
+          maxLength: 160
+        default_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        signing_secret:
+          type: string
+          maxLength: 512
+        bot_token:
+          type: string
+          maxLength: 1024
+        config_refresh_token:
+          type: string
+          maxLength: 1024
+        mirror_owner_replies:
+          type: boolean
+        enabled:
+          type: boolean
+
+    ExternalChannelBindingUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        workspace_name:
+          type: string
+          maxLength: 160
+        external_bot_id:
+          type: string
+          maxLength: 160
+        external_bot_handle:
+          type: string
+          maxLength: 120
+        owner_external_user_id:
+          type: string
+          maxLength: 160
+        default_room_id:
+          type: string
+          maxLength: 128
+          description: Room ID for new threads; pass an empty string to clear the default Room.
+        signing_secret:
+          type: string
+          maxLength: 512
+        bot_token:
+          type: string
+          maxLength: 1024
+        config_refresh_token:
+          type: string
+          maxLength: 1024
+        mirror_owner_replies:
+          type: boolean
+        enabled:
+          type: boolean
+
+    AgentExternalChannelBindingDeleteRequest:
+      type: object
+      additionalProperties: false
+      required: [binding_id]
+      properties:
+        binding_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    ExternalChannelDeepLink:
+      type: object
+      additionalProperties: false
+      required: [label, url]
+      properties:
+        label:
+          type: string
+          minLength: 1
+          maxLength: 80
+        url:
+          type: string
+          minLength: 1
+          maxLength: 2048
+
+    ExternalConversationLink:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          tenant_id,
+          agent_actor_id,
+          provider,
+          workspace_id,
+          channel_id,
+          thread_id,
+          room_id,
+          trigger_external_user_id,
+          trigger_display_name,
+          triggered_by_owner,
+          external_url,
+          deep_link,
+          created_at,
+          updated_at,
+        ]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        binding_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        provider:
+          $ref: "#/components/schemas/ExternalChannelProvider"
+        workspace_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        channel_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        thread_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        thread_root_message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        trigger_external_user_id:
+          type: string
+          maxLength: 160
+        trigger_display_name:
+          type: string
+          maxLength: 160
+        triggered_by_owner:
+          type: boolean
+        external_url:
+          type: string
+          maxLength: 2000
+        deep_link:
+          $ref: "#/components/schemas/ExternalChannelDeepLink"
+        muted_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        muted_by_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        last_inbound_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        last_outbound_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    ExternalConversationLinkListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExternalConversationLink"
+
+    ExternalConversationContextEntry:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          id,
+          link_id,
+          external_user_id,
+          display_name,
+          external_message_id,
+          body,
+          can_authorize,
+          received_at,
+        ]
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        link_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        external_user_id:
+          type: string
+          maxLength: 160
+        display_name:
+          type: string
+          maxLength: 160
+        external_message_id:
+          type: string
+          maxLength: 200
+        body:
+          type: string
+          maxLength: 8000
+        can_authorize:
+          type: boolean
+          description: Always false for non-allowlisted comments stored as untrusted read-only context.
+        received_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    ExternalConversationContextListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ExternalConversationContextEntry"
+
+    AgentExternalConversationLinkListRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        include_muted:
+          type: boolean
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 200
+
+    AgentExternalThreadLeaveRequest:
+      type: object
+      additionalProperties: false
+      required: [link_id]
+      properties:
+        link_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    ExternalReplyPrepareRequest:
+      type: object
+      additionalProperties: false
+      required: [link_id, body]
+      properties:
+        link_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        body:
+          type: string
+          minLength: 1
+          maxLength: 16000
+        authored_by_owner:
+          type: boolean
+        include_deep_link:
+          type: boolean
+
+    ExternalReplyPreparedResponse:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          link_id,
+          provider,
+          workspace_id,
+          channel_id,
+          thread_id,
+          body,
+          attribution_applied,
+          deep_link,
+          skipped_mirror_policy,
+        ]
+      properties:
+        link_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        provider:
+          $ref: "#/components/schemas/ExternalChannelProvider"
+        workspace_id:
+          type: string
+        channel_id:
+          type: string
+        thread_id:
+          type: string
+        body:
+          type: string
+        attribution_applied:
+          type: boolean
+        attribution_footer:
+          type: string
+        deep_link:
+          $ref: "#/components/schemas/ExternalChannelDeepLink"
+        skipped_mirror_policy:
+          type: boolean
+
+    ExternalChannelInboundResponse:
+      type: object
+      additionalProperties: false
+      required: [status, can_authorize, executed, triggered_by_owner]
+      properties:
+        status:
+          type: string
+        challenge:
+          type: string
+        link_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        decision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        context_entry_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        can_authorize:
+          type: boolean
+        executed:
+          type: boolean
+        triggered_by_owner:
+          type: boolean

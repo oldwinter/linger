@@ -381,6 +381,108 @@ async function respond(request: Request): Promise<Response> {
     }
     return Response.json(webhookEndpoint);
   }
+  if (endpoint.includes("/external-channels/")) {
+    const asker = {
+      id: "eask_0123456789abcdef0123456789abcdef",
+      tenant_id: "tenant_one",
+      agent_actor_id: "actor_agent",
+      provider: "slack",
+      workspace_id: "T012345",
+      external_user_id: "U99999",
+      display_name: "Alice",
+      granted_by_actor_id: "actor_human",
+      status: endpoint.endsWith("/askers/revoke") ? "revoked" : "active",
+      created_at: "2026-10-27T00:00:00Z",
+      updated_at: "2026-10-27T00:00:00Z",
+    };
+    const binding = {
+      id: "echb_0123456789abcdef0123456789abcdef",
+      tenant_id: "tenant_one",
+      agent_actor_id: "actor_agent",
+      provider: "slack",
+      workspace_id: "T012345",
+      workspace_name: "Acme",
+      external_bot_id: "UBOT01",
+      external_bot_handle: "codebot",
+      owner_external_user_id: "UOWNER01",
+      relay_route_id: "ecrt_0123456789abcdef0123456789abcdef",
+      credentials: {
+        has_signing_secret: true,
+        has_bot_token: false,
+        has_config_refresh_token: false,
+      },
+      mirror_owner_replies: true,
+      enabled: true,
+      created_by_actor_id: "actor_human",
+      created_at: "2026-10-27T00:00:00Z",
+      updated_at: "2026-10-27T00:00:00Z",
+    };
+    const link = {
+      id: "ecl_0123456789abcdef0123456789abcdef",
+      tenant_id: "tenant_one",
+      agent_actor_id: "actor_agent",
+      provider: "slack",
+      workspace_id: "T012345",
+      channel_id: "C001",
+      thread_id: "1750000000.000100",
+      room_id: "room_one",
+      trigger_external_user_id: "U99999",
+      trigger_display_name: "Alice",
+      triggered_by_owner: false,
+      external_url: "https://acme.slack.com/archives/C001/p1750000000000100",
+      deep_link: {
+        label: "Open in Linger",
+        url: "http://localhost:3000/t/tenant_one/rooms/room_one/chat",
+      },
+      ...(endpoint.endsWith("/threads/leave")
+        ? { muted_at: "2026-10-27T00:10:00Z" }
+        : {}),
+      created_at: "2026-10-27T00:00:00Z",
+      updated_at: "2026-10-27T00:00:00Z",
+    };
+    if (endpoint.endsWith("/askers/query")) {
+      return Response.json({
+        items: [asker],
+        active_count: 1,
+        max_active: 200,
+      });
+    }
+    if (endpoint.endsWith("/askers/allow")) {
+      return Response.json(asker, { status: 201 });
+    }
+    if (endpoint.endsWith("/askers/revoke")) {
+      return Response.json(asker);
+    }
+    if (endpoint.endsWith("/bindings/query")) {
+      return Response.json({ items: [binding] });
+    }
+    if (endpoint.endsWith("/bindings")) {
+      return Response.json(binding, { status: 201 });
+    }
+    if (endpoint.endsWith("/bindings/deletion")) {
+      return new Response(null, { status: 204 });
+    }
+    if (endpoint.endsWith("/threads/query")) {
+      return Response.json({ items: [link] });
+    }
+    if (endpoint.endsWith("/threads/leave")) {
+      return Response.json(link);
+    }
+    if (endpoint.endsWith("/replies/prepare")) {
+      return Response.json({
+        link_id: link.id,
+        provider: "slack",
+        workspace_id: "T012345",
+        channel_id: "C001",
+        thread_id: "1750000000.000100",
+        body: "Checks are green.\n\n[Open in Linger](http://localhost:3000/t/tenant_one/rooms/room_one/chat)\n\nasked by Alice via CodeBot",
+        attribution_applied: true,
+        attribution_footer: "asked by Alice via CodeBot",
+        deep_link: link.deep_link,
+        skipped_mirror_policy: false,
+      });
+    }
+  }
   if (endpoint.includes("/routines")) {
     const routine = {
       id: "routine_one",

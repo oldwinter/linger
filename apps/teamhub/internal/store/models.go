@@ -148,6 +148,21 @@ type AgentExecutionContext struct {
 	CompactionState              []byte             `json:"compaction_state"`
 }
 
+type AgentExternalAsker struct {
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	AgentActorID     string             `json:"agent_actor_id"`
+	Provider         string             `json:"provider"`
+	WorkspaceID      string             `json:"workspace_id"`
+	ExternalUserID   string             `json:"external_user_id"`
+	DisplayName      string             `json:"display_name"`
+	GrantedByActorID string             `json:"granted_by_actor_id"`
+	Status           string             `json:"status"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	RevokedAt        pgtype.Timestamptz `json:"revoked_at"`
+}
+
 type AgentHistoryMessage struct {
 	TenantID           string             `json:"tenant_id"`
 	MessageID          string             `json:"message_id"`
@@ -835,6 +850,27 @@ type DocumentWikiUnsettledSource struct {
 	Tries             int16  `json:"tries"`
 }
 
+type ExternalChannelBinding struct {
+	ID                     string             `json:"id"`
+	TenantID               string             `json:"tenant_id"`
+	AgentActorID           string             `json:"agent_actor_id"`
+	Provider               string             `json:"provider"`
+	WorkspaceID            string             `json:"workspace_id"`
+	WorkspaceName          string             `json:"workspace_name"`
+	ExternalBotID          string             `json:"external_bot_id"`
+	ExternalBotHandle      string             `json:"external_bot_handle"`
+	OwnerExternalUserID    string             `json:"owner_external_user_id"`
+	DefaultRoomID          pgtype.Text        `json:"default_room_id"`
+	RelayRouteID           string             `json:"relay_route_id"`
+	CredentialsCiphertext  []byte             `json:"credentials_ciphertext"`
+	CredentialMetadataJson []byte             `json:"credential_metadata_json"`
+	MirrorOwnerReplies     bool               `json:"mirror_owner_replies"`
+	Enabled                bool               `json:"enabled"`
+	CreatedByActorID       string             `json:"created_by_actor_id"`
+	CreatedAt              pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
 type ExternalConnection struct {
 	ID                              string             `json:"id"`
 	AccountID                       string             `json:"account_id"`
@@ -895,6 +931,42 @@ type ExternalConnectionUpstream struct {
 	AuthConfigID      string             `json:"auth_config_id"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 	RevokeRequestedAt pgtype.Timestamptz `json:"revoke_requested_at"`
+}
+
+type ExternalConversationContext struct {
+	ID                string             `json:"id"`
+	LinkID            string             `json:"link_id"`
+	TenantID          string             `json:"tenant_id"`
+	ExternalUserID    string             `json:"external_user_id"`
+	DisplayName       string             `json:"display_name"`
+	ExternalMessageID string             `json:"external_message_id"`
+	Body              string             `json:"body"`
+	CanAuthorize      bool               `json:"can_authorize"`
+	ReceivedAt        pgtype.Timestamptz `json:"received_at"`
+}
+
+type ExternalConversationLink struct {
+	ID                    string             `json:"id"`
+	TenantID              string             `json:"tenant_id"`
+	BindingID             pgtype.Text        `json:"binding_id"`
+	AgentActorID          string             `json:"agent_actor_id"`
+	Provider              string             `json:"provider"`
+	WorkspaceID           string             `json:"workspace_id"`
+	ChannelID             string             `json:"channel_id"`
+	ThreadID              string             `json:"thread_id"`
+	RoomID                string             `json:"room_id"`
+	ThreadRootMessageID   pgtype.Text        `json:"thread_root_message_id"`
+	TaskID                pgtype.Text        `json:"task_id"`
+	TriggerExternalUserID string             `json:"trigger_external_user_id"`
+	TriggerDisplayName    string             `json:"trigger_display_name"`
+	TriggeredByOwner      bool               `json:"triggered_by_owner"`
+	ExternalUrl           string             `json:"external_url"`
+	MutedAt               pgtype.Timestamptz `json:"muted_at"`
+	MutedByActorID        pgtype.Text        `json:"muted_by_actor_id"`
+	LastInboundAt         pgtype.Timestamptz `json:"last_inbound_at"`
+	LastOutboundAt        pgtype.Timestamptz `json:"last_outbound_at"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt             pgtype.Timestamptz `json:"updated_at"`
 }
 
 type ExternalMailImportDocument struct {

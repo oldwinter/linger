@@ -353,6 +353,204 @@ When it posts the card, end your turn. The card result wakes you when the owner 
 {"command":["browser","connect"],"description":"Ask the owner of this Computer to connect their everyday Chrome: posts a browser connection card in this chat unless Chrome is already connected.","read_only":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false},"output_schema":{"type":"object","required":["status"],"properties":{"status":{"enum":["ready","connection_requested"]},"message_id":{"type":"string"},"interaction_id":{"type":"string"}}},"cli":{"usage":["teamhub browser connect"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":["Run this when a browser tool returns BROWSER_CONNECTION_REQUIRED or BROWSER_CONNECTION_INVALID. Never ask for the extension token in a message.","When it posts the card, end your turn. The card result wakes you when the owner connects Chrome or declines."]}}
 ",
   },
+  "channel askers allow": {
+    "help": "exit 0
+teamhub channel askers allow --provider <slack|github|linear> --workspace <id> --user <id> [--name <display-name>]
+Grant an external user permission to ask this Agent (capped at 200 active askers).
+
+Options:
+  --provider <value>  External provider: slack, github, or linear.
+  --workspace <value>  External workspace, org, or repository identifier.
+  --user <value>  External user ID or handle.
+  --name <value>  Optional display name for attribution watermarks.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub channel askers allow --provider slack --workspace T012345 --user U99999 --name "Alice Smith"
+teamhub channel askers allow --provider github --workspace acme/core --user alice
+",
+    "schema": "exit 0
+{"command":["channel","askers","allow"],"description":"Grant an external user permission to ask this Agent (capped at 200 active askers).","read_only":false,"input_schema":{"type":"object","required":["provider","workspace_id","external_user_id"],"properties":{"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string","minLength":1,"maxLength":160},"external_user_id":{"type":"string","minLength":1,"maxLength":160},"display_name":{"type":"string","maxLength":160}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","provider","workspace_id","external_user_id","display_name","status"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"agent_actor_id":{"type":"string"},"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string"},"external_user_id":{"type":"string"},"display_name":{"type":"string"},"granted_by_actor_id":{"type":"string"},"status":{"enum":["active","revoked"]},"created_at":{"type":"string"},"updated_at":{"type":"string"},"revoked_at":{"type":"string"}}},"cli":{"usage":["teamhub channel askers allow --provider <slack|github|linear> --workspace <id> --user <id> [--name <display-name>]"],"arguments":[],"options":{"--provider":{"description":"External provider: slack, github, or linear."},"--workspace":{"description":"External workspace, org, or repository identifier."},"--user":{"description":"External user ID or handle."},"--name":{"description":"Optional display name for attribution watermarks."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "channel askers list": {
+    "help": "exit 0
+teamhub channel askers list [--include-revoked]
+List external users on this Agent's "Who can ask" allowlist.
+
+Options:
+  --include-revoked  Include revoked external asker entries.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub channel askers list
+teamhub channel askers list --include-revoked --json
+",
+    "schema": "exit 0
+{"command":["channel","askers","list"],"description":"List external users on this Agent's \\"Who can ask\\" allowlist.","read_only":true,"input_schema":{"type":"object","properties":{"include_revoked":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["items","active_count","max_active"],"properties":{"items":{"type":"array","items":{"type":"object","required":["id","provider","workspace_id","external_user_id","display_name","status"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"agent_actor_id":{"type":"string"},"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string"},"external_user_id":{"type":"string"},"display_name":{"type":"string"},"granted_by_actor_id":{"type":"string"},"status":{"enum":["active","revoked"]},"created_at":{"type":"string"},"updated_at":{"type":"string"},"revoked_at":{"type":"string"}}}},"active_count":{"type":"integer"},"max_active":{"type":"integer"}}},"cli":{"usage":["teamhub channel askers list [--include-revoked]"],"arguments":[],"options":{"--include-revoked":{"description":"Include revoked external asker entries.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "channel askers revoke": {
+    "help": "exit 0
+teamhub channel askers revoke <asker-id>
+teamhub channel askers revoke --provider <slack|github|linear> --workspace <id> --user <id>
+Revoke an external user from this Agent's "Who can ask" allowlist.
+
+Arguments:
+  <asker-id>  Optional external asker ID (eask_...).
+
+Options:
+  --provider <value>  External provider when revoking by external identity.
+  --workspace <value>  External workspace ID when revoking by external identity.
+  --user <value>  External user ID when revoking by external identity.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub channel askers revoke eask_0123456789abcdef0123456789abcdef
+teamhub channel askers revoke --provider slack --workspace T012345 --user U99999
+",
+    "schema": "exit 0
+{"command":["channel","askers","revoke"],"description":"Revoke an external user from this Agent's \\"Who can ask\\" allowlist.","read_only":false,"input_schema":{"type":"object","properties":{"asker_id":{"type":"string","minLength":1,"maxLength":64},"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string","minLength":1,"maxLength":160},"external_user_id":{"type":"string","minLength":1,"maxLength":160}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","provider","workspace_id","external_user_id","display_name","status"],"properties":{"id":{"type":"string"},"tenant_id":{"type":"string"},"agent_actor_id":{"type":"string"},"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string"},"external_user_id":{"type":"string"},"display_name":{"type":"string"},"granted_by_actor_id":{"type":"string"},"status":{"enum":["active","revoked"]},"created_at":{"type":"string"},"updated_at":{"type":"string"},"revoked_at":{"type":"string"}}},"cli":{"usage":["teamhub channel askers revoke <asker-id>","teamhub channel askers revoke --provider <slack|github|linear> --workspace <id> --user <id>"],"arguments":["<asker-id>  Optional external asker ID (eask_...)."],"options":{"--provider":{"description":"External provider when revoking by external identity."},"--workspace":{"description":"External workspace ID when revoking by external identity."},"--user":{"description":"External user ID when revoking by external identity."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "channel bindings add": {
+    "help": "exit 0
+teamhub channel bindings add --provider <slack|github|linear> --workspace <id> [flags]
+Connect a Slack, GitHub, or Linear channel binding to this Agent (secrets are encrypted at rest).
+
+Options:
+  --provider <value>  External provider: slack, github, or linear.
+  --workspace <value>  Workspace ID, GitHub owner/repo, or Linear org ID.
+  --workspace-name <value>  Human-readable workspace or repository label.
+  --bot-id <value>  External bot user/app ID (e.g., Slack U... ID).
+  --bot-handle <value>  Mention handle used on GitHub or Linear.
+  --owner-user <value>  Sponsor's own external user ID (recognized as Owner without attribution watermark).
+  --default-room <value>  Optional Linger Room ID for newly linked threads.
+  --signing-secret <value>  Provider webhook signing secret (encrypted via secretbox, never returned).
+  --no-mirror-owner  Disable mirroring Owner replies back to the external thread.
+  --disabled  Create the binding in a disabled state.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub channel bindings add --provider slack --workspace T012345 --workspace-name "Acme" --bot-id UBOT01 --owner-user UOWNER01
+teamhub channel bindings add --provider github --workspace acme/core --bot-handle codebot
+",
+    "schema": "exit 0
+{"command":["channel","bindings","add"],"description":"Connect a Slack, GitHub, or Linear channel binding to this Agent (secrets are encrypted at rest).","read_only":false,"input_schema":{"type":"object","required":["provider","workspace_id"],"properties":{"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string","minLength":1,"maxLength":160},"workspace_name":{"type":"string","maxLength":160},"external_bot_id":{"type":"string","maxLength":160},"external_bot_handle":{"type":"string","maxLength":120},"owner_external_user_id":{"type":"string","maxLength":160},"default_room_id":{"type":"string","maxLength":128},"signing_secret":{"type":"string","maxLength":512},"mirror_owner_replies":{"type":"boolean"},"enabled":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","provider","workspace_id","relay_route_id","enabled"],"properties":{"id":{"type":"string"},"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string"},"workspace_name":{"type":"string"},"external_bot_id":{"type":"string"},"external_bot_handle":{"type":"string"},"owner_external_user_id":{"type":"string"},"default_room_id":{"type":"string"},"relay_route_id":{"type":"string"},"mirror_owner_replies":{"type":"boolean"},"enabled":{"type":"boolean"}}},"cli":{"usage":["teamhub channel bindings add --provider <slack|github|linear> --workspace <id> [flags]"],"arguments":[],"options":{"--provider":{"description":"External provider: slack, github, or linear."},"--workspace":{"description":"Workspace ID, GitHub owner/repo, or Linear org ID."},"--workspace-name":{"description":"Human-readable workspace or repository label."},"--bot-id":{"description":"External bot user/app ID (e.g., Slack U... ID)."},"--bot-handle":{"description":"Mention handle used on GitHub or Linear."},"--owner-user":{"description":"Sponsor's own external user ID (recognized as Owner without attribution watermark)."},"--default-room":{"description":"Optional Linger Room ID for newly linked threads."},"--signing-secret":{"description":"Provider webhook signing secret (encrypted via secretbox, never returned)."},"--no-mirror-owner":{"description":"Disable mirroring Owner replies back to the external thread.","boolean":true},"--disabled":{"description":"Create the binding in a disabled state.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "channel bindings list": {
+    "help": "exit 0
+teamhub channel bindings list
+List connected external channel bindings (Slack, GitHub, Linear) for this Agent.
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub channel bindings list
+teamhub channel bindings list --json
+",
+    "schema": "exit 0
+{"command":["channel","bindings","list"],"description":"List connected external channel bindings (Slack, GitHub, Linear) for this Agent.","read_only":true,"input_schema":{"type":"object","properties":{},"additionalProperties":false},"output_schema":{"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","required":["id","provider","workspace_id","relay_route_id","enabled"],"properties":{"id":{"type":"string"},"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string"},"workspace_name":{"type":"string"},"external_bot_id":{"type":"string"},"external_bot_handle":{"type":"string"},"owner_external_user_id":{"type":"string"},"default_room_id":{"type":"string"},"relay_route_id":{"type":"string"},"mirror_owner_replies":{"type":"boolean"},"enabled":{"type":"boolean"}}}}}},"cli":{"usage":["teamhub channel bindings list"],"arguments":[],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "channel bindings remove": {
+    "help": "exit 0
+teamhub channel bindings remove <binding-id>
+Remove an external channel binding from this Agent.
+
+Arguments:
+  <binding-id>  External channel binding ID (echb_...).
+
+Options:
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub channel bindings remove echb_0123456789abcdef0123456789abcdef
+",
+    "schema": "exit 0
+{"command":["channel","bindings","remove"],"description":"Remove an external channel binding from this Agent.","read_only":false,"input_schema":{"type":"object","required":["binding_id"],"properties":{"binding_id":{"type":"string","minLength":1,"maxLength":64}},"additionalProperties":false},"output_schema":{"type":"object","required":["removed","binding_id"],"properties":{"removed":{"type":"boolean"},"binding_id":{"type":"string"}}},"cli":{"usage":["teamhub channel bindings remove <binding-id>"],"arguments":["<binding-id>  External channel binding ID (echb_...)."],"options":{"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "channel reply-prepare": {
+    "help": "exit 0
+teamhub channel reply-prepare <link-id> --body <text> [--owner-reply] [--no-deep-link]
+Format an outbound reply for a linked external thread with Open in Linger deep link and deterministic non-Owner attribution watermark.
+
+Arguments:
+  <link-id>  External conversation link ID (ecl_...).
+
+Options:
+  --body <value>  Reply text to format for the external thread.
+  --owner-reply  Mark the reply as authored by the Owner (honors mirror_owner_replies).
+  --no-deep-link  Omit the Open in Linger deep link footer from the formatted body.
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub channel reply-prepare ecl_0123456789abcdef0123456789abcdef --body "Fixed in PR #42."
+",
+    "schema": "exit 0
+{"command":["channel","reply-prepare"],"description":"Format an outbound reply for a linked external thread with Open in Linger deep link and deterministic non-Owner attribution watermark.","read_only":false,"input_schema":{"type":"object","required":["link_id","body"],"properties":{"link_id":{"type":"string","minLength":1,"maxLength":64},"body":{"type":"string","minLength":1,"maxLength":16000},"authored_by_owner":{"type":"boolean"},"include_deep_link":{"type":"boolean"}},"additionalProperties":false},"output_schema":{"type":"object","required":["link_id","provider","body","attribution_applied"],"properties":{"link_id":{"type":"string"},"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string"},"channel_id":{"type":"string"},"thread_id":{"type":"string"},"body":{"type":"string"},"attribution_applied":{"type":"boolean"},"attribution_footer":{"type":"string"},"skipped_mirror_policy":{"type":"boolean"}}},"cli":{"usage":["teamhub channel reply-prepare <link-id> --body <text> [--owner-reply] [--no-deep-link]"],"arguments":["<link-id>  External conversation link ID (ecl_...)."],"options":{"--body":{"description":"Reply text to format for the external thread."},"--owner-reply":{"description":"Mark the reply as authored by the Owner (honors mirror_owner_replies).","boolean":true},"--no-deep-link":{"description":"Omit the Open in Linger deep link footer from the formatted body.","boolean":true},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "channel threads leave": {
+    "help": "exit 0
+teamhub channel threads leave <link-id>
+teamhub channel threads leave --leave-thread <link-id>
+Mute a linked external thread (--leave-thread) so this Agent stops routing and mirroring it.
+
+Arguments:
+  <link-id>  External conversation link ID (ecl_...).
+
+Options:
+  --leave-thread <value>  External conversation link ID to mute (alternative to positional <link-id>).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub channel threads leave ecl_0123456789abcdef0123456789abcdef
+teamhub channel threads leave --leave-thread ecl_0123456789abcdef0123456789abcdef
+",
+    "schema": "exit 0
+{"command":["channel","threads","leave"],"description":"Mute a linked external thread (--leave-thread) so this Agent stops routing and mirroring it.","read_only":false,"input_schema":{"type":"object","required":["link_id"],"properties":{"link_id":{"type":"string","minLength":1,"maxLength":64}},"additionalProperties":false},"output_schema":{"type":"object","required":["id","provider","workspace_id","channel_id","thread_id","room_id"],"properties":{"id":{"type":"string"},"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string"},"channel_id":{"type":"string"},"thread_id":{"type":"string"},"room_id":{"type":"string"},"trigger_external_user_id":{"type":"string"},"trigger_display_name":{"type":"string"},"triggered_by_owner":{"type":"boolean"},"muted_at":{"type":"string"},"deep_link":{"type":"object","required":["label","url"],"properties":{"label":{"type":"string"},"url":{"type":"string"}}}}},"cli":{"usage":["teamhub channel threads leave <link-id>","teamhub channel threads leave --leave-thread <link-id>"],"arguments":["<link-id>  External conversation link ID (ecl_...)."],"options":{"--leave-thread":{"description":"External conversation link ID to mute (alternative to positional <link-id>)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
+  "channel threads list": {
+    "help": "exit 0
+teamhub channel threads list [--include-muted] [--limit <1-200>]
+List bidirectional external thread links for this Agent, with Open in Linger deep links.
+
+Options:
+  --include-muted  Include threads muted via --leave-thread.
+  --limit <value>  Maximum number of links to return (1-200, default 50).
+  --json  Return machine-readable JSON.
+  --help  Show this offline command reference.
+  -h  Show help.
+  --schema  Show offline input and output schemas.
+Examples:
+teamhub channel threads list
+teamhub channel threads list --include-muted --limit 25
+",
+    "schema": "exit 0
+{"command":["channel","threads","list"],"description":"List bidirectional external thread links for this Agent, with Open in Linger deep links.","read_only":true,"input_schema":{"type":"object","properties":{"include_muted":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":200}},"additionalProperties":false},"output_schema":{"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","required":["id","provider","workspace_id","channel_id","thread_id","room_id"],"properties":{"id":{"type":"string"},"provider":{"enum":["slack","github","linear"]},"workspace_id":{"type":"string"},"channel_id":{"type":"string"},"thread_id":{"type":"string"},"room_id":{"type":"string"},"trigger_external_user_id":{"type":"string"},"trigger_display_name":{"type":"string"},"triggered_by_owner":{"type":"boolean"},"muted_at":{"type":"string"},"deep_link":{"type":"object","required":["label","url"],"properties":{"label":{"type":"string"},"url":{"type":"string"}}}}}}}},"cli":{"usage":["teamhub channel threads list [--include-muted] [--limit <1-200>]"],"arguments":[],"options":{"--include-muted":{"description":"Include threads muted via --leave-thread.","boolean":true},"--limit":{"description":"Maximum number of links to return (1-200, default 50)."},"--json":{"description":"Return machine-readable JSON.","boolean":true},"--help":{"description":"Show this offline command reference.","boolean":true},"-h":{"description":"Show help.","boolean":true},"--schema":{"description":"Show offline input and output schemas.","boolean":true}},"notes":[]}}
+",
+  },
   "computer accounts add": {
     "help": "exit 0
 teamhub computer accounts add --runtime RUNTIME --label LABEL [--home-dir PATH] [--config-ref REF] [--priority N] [--disabled]
@@ -4948,6 +5146,7 @@ Commands:
   agent
   apps
   browser
+  channel
   computer
   docs
   feishu-mail
@@ -5224,6 +5423,24 @@ Options:
   --schema  Show offline input and output schemas.
 Run this when a browser tool returns BROWSER_CONNECTION_REQUIRED or BROWSER_CONNECTION_INVALID. Never ask for the extension token in a message.
 When it posts the card, end your turn. The card result wakes you when the owner connects Chrome or declines.
+",
+  "channel": "exit 0
+channel common operations.
+
+USAGE
+  teamhub channel <command> [flags]
+
+COMMANDS
+  askers             Show help for askers subcommands.
+  bindings           Show help for bindings subcommands.
+  threads            Show help for threads subcommands.
+  reply-prepare      Format an outbound reply for a linked external thread with Open in Linger deep link and deterministic non-Owner attribution watermark.
+
+INHERITED FLAGS
+  -h, --help          Show help
+
+EXAMPLES
+  teamhub channel askers --help
 ",
   "computer": "exit 0
 teamhub computer permissions status

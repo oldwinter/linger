@@ -1,0 +1,801 @@
+import {
+  Cancel01Icon,
+  Delete02Icon,
+  LinkSquare02Icon,
+  PlusSignIcon,
+  Shield01Icon,
+  UserAdd01Icon,
+} from "@hugeicons/core-free-icons";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useId, useState, type FormEvent } from "react";
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import {
+  SettingsGroup,
+  SettingsRow,
+  SettingsRowText,
+} from "@/components/ui/settings-group";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
+import { useT } from "@/i18n/use-translation";
+
+import { externalChannelsMessages as m } from "./external-channels.messages";
+
+type ExternalChannelProvider = components["schemas"]["ExternalChannelProvider"];
+type ExternalAsker = components["schemas"]["ExternalAsker"];
+type ExternalChannelBinding = components["schemas"]["ExternalChannelBinding"];
+type ExternalConversationLink =
+  components["schemas"]["ExternalConversationLink"];
+
+const PROVIDERS: readonly ExternalChannelProvider[] = [
+  "slack",
+  "github",
+  "linear",
+];
+
+export function externalAskersQueryKey(tenantId: string, agentId: string) {
+  return ["agent-external-askers", tenantId, agentId] as const;
+}
+
+export function externalChannelBindingsQueryKey(
+  tenantId: string,
+  agentId: string,
+) {
+  return ["agent-external-channel-bindings", tenantId, agentId] as const;
+}
+
+export function externalConversationLinksQueryKey(
+  tenantId: string,
+  agentId: string,
+) {
+  return ["agent-external-conversation-links", tenantId, agentId] as const;
+}
+
+function providerLabel(
+  provider: ExternalChannelProvider,
+  t: ReturnType<typeof useT>,
+) {
+  switch (provider) {
+    case "slack":
+      return t(m.providerSlack);
+    case "github":
+      return t(m.providerGitHub);
+    case "linear":
+      return t(m.providerLinear);
+  }
+}
+
+/**
+ * Per-Agent External Channels & "Who can ask" management section mounted in
+ * the Agent settings Connectors tab.
+ */
+export function AgentExternalChannelsSection({
+  tenantId,
+  agentId,
+}: {
+  tenantId: string;
+  agentId: string;
+}) {
+  const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
+  const t = useT();
+  const formId = useId();
+
+  // Allowlist form state
+  const [showAddAsker, setShowAddAsker] = useState(false);
+  const [askerProvider, setAskerProvider] =
+    useState<ExternalChannelProvider>("slack");
+  const [askerWorkspace, setAskerWorkspace] = useState("");
+  const [askerUserId, setAskerUserId] = useState("");
+  const [askerDisplayName, setAskerDisplayName] = useState("");
+  const [askerError, setAskerError] = useState<string | null>(null);
+
+  // Binding form state
+  const [showAddBinding, setShowAddBinding] = useState(false);
+  const [bindingProvider, setBindingProvider] =
+    useState<ExternalChannelProvider>("slack");
+  const [bindingWorkspaceId, setBindingWorkspaceId] = useState("");
+  const [bindingWorkspaceName, setBindingWorkspaceName] = useState("");
+  const [bindingBotId, setBindingBotId] = useState("");
+  const [bindingBotHandle, setBindingBotHandle] = useState("");
+  const [bindingOwnerUser, setBindingOwnerUser] = useState("");
+  const [bindingSigningSecret, setBindingSigningSecret] = useState("");
+  const [bindingMirrorOwner, setBindingMirrorOwner] = useState(true);
+  const [bindingError, setBindingError] = useState<string | null>(null);
+
+  const askersKey = externalAskersQueryKey(tenantId, agentId);
+  const bindingsKey = externalChannelBindingsQueryKey(tenantId, agentId);
+  const linksKey = externalConversationLinksQueryKey(tenantId, agentId);
+
+  const askersQuery = useQuery({
+    queryKey: askersKey,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET(
+          "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+          { params: { path: { tenantId, agentId } } },
+        ),
+      ),
+  });
+
+  const bindingsQuery = useQuery({
+    queryKey: bindingsKey,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET(
+          "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+          { params: { path: { tenantId, agentId } } },
+        ),
+      ),
+  });
+
+  const linksQuery = useQuery({
+    queryKey: linksKey,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET(
+          "/v0/tenants/{tenantId}/agents/{agentId}/external-threads",
+          {
+            params: {
+              path: { tenantId, agentId },
+              query: { include_muted: true, limit: 25 },
+            },
+          },
+        ),
+      ),
+  });
+
+  const allowAsker = useMutation({
+    mutationFn: (body: components["schemas"]["ExternalAskerAllowRequest"]) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/agents/{agentId}/external-askers",
+          { params: { path: { tenantId, agentId } }, body },
+        ),
+      ),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: askersKey });
+      setAskerWorkspace("");
+      setAskerUserId("");
+      setAskerDisplayName("");
+      setAskerError(null);
+      setShowAddAsker(false);
+    },
+  });
+
+  const revokeAsker = useMutation({
+    mutationFn: (askerId: string) =>
+      teamHubData(
+        client.api.DELETE(
+          "/v0/tenants/{tenantId}/agents/{agentId}/external-askers/{askerId}",
+          { params: { path: { tenantId, agentId, askerId } } },
+        ),
+      ),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: askersKey }),
+  });
+
+  const createBinding = useMutation({
+    mutationFn: (
+      body: components["schemas"]["ExternalChannelBindingCreateRequest"],
+    ) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/agents/{agentId}/external-channels",
+          { params: { path: { tenantId, agentId } }, body },
+        ),
+      ),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: bindingsKey });
+      setBindingWorkspaceId("");
+      setBindingWorkspaceName("");
+      setBindingBotId("");
+      setBindingBotHandle("");
+      setBindingOwnerUser("");
+      setBindingSigningSecret("");
+      setBindingMirrorOwner(true);
+      setBindingError(null);
+      setShowAddBinding(false);
+    },
+  });
+
+  const toggleBinding = useMutation({
+    mutationFn: ({
+      bindingId,
+      enabled,
+    }: {
+      bindingId: string;
+      enabled: boolean;
+    }) =>
+      teamHubData(
+        client.api.PATCH(
+          "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+          {
+            params: { path: { tenantId, agentId, bindingId } },
+            body: { enabled },
+          },
+        ),
+      ),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: bindingsKey }),
+  });
+
+  const deleteBinding = useMutation({
+    mutationFn: (bindingId: string) =>
+      teamHubData(
+        client.api.DELETE(
+          "/v0/tenants/{tenantId}/agents/{agentId}/external-channels/{bindingId}",
+          { params: { path: { tenantId, agentId, bindingId } } },
+        ),
+      ),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: bindingsKey }),
+  });
+
+  const leaveThread = useMutation({
+    mutationFn: (linkId: string) =>
+      teamHubData(
+        client.api.POST(
+          "/v0/tenants/{tenantId}/agents/{agentId}/external-threads/{linkId}/leave",
+          { params: { path: { tenantId, agentId, linkId } } },
+        ),
+      ),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: linksKey }),
+  });
+
+  function handleAllowAskerSubmit(event: FormEvent) {
+    event.preventDefault();
+    const workspaceId = askerWorkspace.trim();
+    const externalUserId = askerUserId.trim();
+    if (!workspaceId) {
+      setAskerError(t(m.askerWorkspaceRequired));
+      return;
+    }
+    if (!externalUserId) {
+      setAskerError(t(m.askerUserIdRequired));
+      return;
+    }
+    setAskerError(null);
+    allowAsker.mutate({
+      provider: askerProvider,
+      workspace_id: workspaceId,
+      external_user_id: externalUserId,
+      ...(askerDisplayName.trim()
+        ? { display_name: askerDisplayName.trim() }
+        : {}),
+    });
+  }
+
+  function handleCreateBindingSubmit(event: FormEvent) {
+    event.preventDefault();
+    const workspaceId = bindingWorkspaceId.trim();
+    if (!workspaceId) {
+      setBindingError(t(m.bindingWorkspaceRequired));
+      return;
+    }
+    setBindingError(null);
+    createBinding.mutate({
+      provider: bindingProvider,
+      workspace_id: workspaceId,
+      ...(bindingWorkspaceName.trim()
+        ? { workspace_name: bindingWorkspaceName.trim() }
+        : {}),
+      ...(bindingBotId.trim() ? { external_bot_id: bindingBotId.trim() } : {}),
+      ...(bindingBotHandle.trim()
+        ? { external_bot_handle: bindingBotHandle.trim() }
+        : {}),
+      ...(bindingOwnerUser.trim()
+        ? { owner_external_user_id: bindingOwnerUser.trim() }
+        : {}),
+      ...(bindingSigningSecret.trim()
+        ? { signing_secret: bindingSigningSecret.trim() }
+        : {}),
+      mirror_owner_replies: bindingMirrorOwner,
+      enabled: true,
+    });
+  }
+
+  const askers = askersQuery.data?.items ?? [];
+  const activeCount = askersQuery.data?.active_count ?? 0;
+  const maxActive = askersQuery.data?.max_active ?? 200;
+  const bindings = bindingsQuery.data?.items ?? [];
+  const links = linksQuery.data?.items ?? [];
+
+  return (
+    <section aria-label={t(m.sectionTitle)} className="mt-6 space-y-4 px-1.5">
+      <div className="space-y-1 px-1.5">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-app-ink">
+          <Icon icon={Shield01Icon} size={14} />
+          <h3>{t(m.sectionTitle)}</h3>
+        </div>
+        <p className="text-xs text-app-muted">{t(m.sectionDescription)}</p>
+      </div>
+
+      {/* Who can ask allowlist */}
+      <SettingsGroup>
+        <SettingsRow>
+          <SettingsRowText
+            description={t(m.askersCount, {
+              active: activeCount,
+              max: maxActive,
+            })}
+            title={t(m.askersTitle)}
+          />
+          <Button
+            onClick={() => setShowAddAsker((open) => !open)}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={UserAdd01Icon} size={13} />
+            {showAddAsker ? t(m.cancelAddAsker) : t(m.addAsker)}
+          </Button>
+        </SettingsRow>
+
+        {showAddAsker ? (
+          <form
+            className="space-y-2.5 border-t border-border/60 p-3"
+            onSubmit={handleAllowAskerSubmit}
+          >
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label className="space-y-1 text-xs" htmlFor={`${formId}-ap`}>
+                <span className="font-medium text-app-body">
+                  {t(m.askerProviderLabel)}
+                </span>
+                <select
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  id={`${formId}-ap`}
+                  onChange={(e) =>
+                    setAskerProvider(e.target.value as ExternalChannelProvider)
+                  }
+                  value={askerProvider}
+                >
+                  {PROVIDERS.map((p) => (
+                    <option key={p} value={p}>
+                      {providerLabel(p, t)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-1 text-xs" htmlFor={`${formId}-aw`}>
+                <span className="font-medium text-app-body">
+                  {t(m.askerWorkspaceLabel)}
+                </span>
+                <input
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  id={`${formId}-aw`}
+                  onChange={(e) => setAskerWorkspace(e.target.value)}
+                  placeholder={t(m.askerWorkspacePlaceholder)}
+                  type="text"
+                  value={askerWorkspace}
+                />
+              </label>
+
+              <label className="space-y-1 text-xs" htmlFor={`${formId}-au`}>
+                <span className="font-medium text-app-body">
+                  {t(m.askerUserIdLabel)}
+                </span>
+                <input
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  id={`${formId}-au`}
+                  onChange={(e) => setAskerUserId(e.target.value)}
+                  placeholder={t(m.askerUserIdPlaceholder)}
+                  type="text"
+                  value={askerUserId}
+                />
+              </label>
+
+              <label className="space-y-1 text-xs" htmlFor={`${formId}-an`}>
+                <span className="font-medium text-app-body">
+                  {t(m.askerDisplayNameLabel)}
+                </span>
+                <input
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  id={`${formId}-an`}
+                  onChange={(e) => setAskerDisplayName(e.target.value)}
+                  placeholder={t(m.askerDisplayNamePlaceholder)}
+                  type="text"
+                  value={askerDisplayName}
+                />
+              </label>
+            </div>
+            {askerError ? (
+              <p className="text-xs text-destructive" role="alert">
+                {askerError}
+              </p>
+            ) : null}
+            <div className="flex justify-end gap-2">
+              <Button
+                data-voice-risk="confirm"
+                disabled={allowAsker.isPending}
+                size="compact"
+                tone="primary"
+                type="submit"
+              >
+                {allowAsker.isPending ? t(m.savingAsker) : t(m.saveAsker)}
+              </Button>
+            </div>
+          </form>
+        ) : null}
+
+        {askersQuery.isLoading ? (
+          <div className="p-3 text-xs text-app-muted">{t(m.askersLoading)}</div>
+        ) : askers.length === 0 ? (
+          <div className="p-3 text-xs text-app-muted">{t(m.askersEmpty)}</div>
+        ) : (
+          askers.map((asker) => (
+            <AskerRow
+              asker={asker}
+              busy={revokeAsker.isPending}
+              key={asker.id}
+              onRevoke={() => revokeAsker.mutate(asker.id)}
+            />
+          ))
+        )}
+      </SettingsGroup>
+
+      {/* Connected external channels */}
+      <SettingsGroup>
+        <SettingsRow>
+          <SettingsRowText title={t(m.bindingsTitle)} />
+          <Button
+            onClick={() => setShowAddBinding((open) => !open)}
+            size="compact"
+            tone="secondary"
+            type="button"
+          >
+            <Icon icon={PlusSignIcon} size={13} />
+            {showAddBinding ? t(m.cancelAddBinding) : t(m.addBinding)}
+          </Button>
+        </SettingsRow>
+
+        {showAddBinding ? (
+          <form
+            className="space-y-2.5 border-t border-border/60 p-3"
+            onSubmit={handleCreateBindingSubmit}
+          >
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label className="space-y-1 text-xs" htmlFor={`${formId}-bp`}>
+                <span className="font-medium text-app-body">
+                  {t(m.bindingProviderLabel)}
+                </span>
+                <select
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  id={`${formId}-bp`}
+                  onChange={(e) =>
+                    setBindingProvider(
+                      e.target.value as ExternalChannelProvider,
+                    )
+                  }
+                  value={bindingProvider}
+                >
+                  {PROVIDERS.map((p) => (
+                    <option key={p} value={p}>
+                      {providerLabel(p, t)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="space-y-1 text-xs" htmlFor={`${formId}-bw`}>
+                <span className="font-medium text-app-body">
+                  {t(m.bindingWorkspaceIdLabel)}
+                </span>
+                <input
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  id={`${formId}-bw`}
+                  onChange={(e) => setBindingWorkspaceId(e.target.value)}
+                  placeholder={t(m.bindingWorkspaceIdPlaceholder)}
+                  type="text"
+                  value={bindingWorkspaceId}
+                />
+              </label>
+
+              <label className="space-y-1 text-xs" htmlFor={`${formId}-bwn`}>
+                <span className="font-medium text-app-body">
+                  {t(m.bindingWorkspaceNameLabel)}
+                </span>
+                <input
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  id={`${formId}-bwn`}
+                  onChange={(e) => setBindingWorkspaceName(e.target.value)}
+                  placeholder={t(m.bindingWorkspaceNamePlaceholder)}
+                  type="text"
+                  value={bindingWorkspaceName}
+                />
+              </label>
+
+              <label className="space-y-1 text-xs" htmlFor={`${formId}-bbid`}>
+                <span className="font-medium text-app-body">
+                  {t(m.bindingBotIdLabel)}
+                </span>
+                <input
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  id={`${formId}-bbid`}
+                  onChange={(e) => setBindingBotId(e.target.value)}
+                  placeholder={t(m.bindingBotIdPlaceholder)}
+                  type="text"
+                  value={bindingBotId}
+                />
+              </label>
+
+              <label className="space-y-1 text-xs" htmlFor={`${formId}-bh`}>
+                <span className="font-medium text-app-body">
+                  {t(m.bindingBotHandleLabel)}
+                </span>
+                <input
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  id={`${formId}-bh`}
+                  onChange={(e) => setBindingBotHandle(e.target.value)}
+                  placeholder={t(m.bindingBotHandlePlaceholder)}
+                  type="text"
+                  value={bindingBotHandle}
+                />
+              </label>
+
+              <label className="space-y-1 text-xs" htmlFor={`${formId}-bow`}>
+                <span className="font-medium text-app-body">
+                  {t(m.bindingOwnerUserLabel)}
+                </span>
+                <input
+                  className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                  id={`${formId}-bow`}
+                  onChange={(e) => setBindingOwnerUser(e.target.value)}
+                  placeholder={t(m.bindingOwnerUserPlaceholder)}
+                  type="text"
+                  value={bindingOwnerUser}
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1 text-xs" htmlFor={`${formId}-bs`}>
+              <span className="font-medium text-app-body">
+                {t(m.bindingSigningSecretLabel)}
+              </span>
+              <input
+                autoComplete="off"
+                className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-xs"
+                id={`${formId}-bs`}
+                onChange={(e) => setBindingSigningSecret(e.target.value)}
+                placeholder={t(m.bindingSigningSecretPlaceholder)}
+                type="password"
+                value={bindingSigningSecret}
+              />
+            </label>
+
+            <label
+              className="flex items-center gap-2 text-xs text-app-body"
+              htmlFor={`${formId}-bm`}
+            >
+              <input
+                checked={bindingMirrorOwner}
+                id={`${formId}-bm`}
+                onChange={(e) => setBindingMirrorOwner(e.target.checked)}
+                type="checkbox"
+              />
+              <span>{t(m.bindingMirrorOwnerLabel)}</span>
+            </label>
+
+            {bindingError ? (
+              <p className="text-xs text-destructive" role="alert">
+                {bindingError}
+              </p>
+            ) : null}
+
+            <div className="flex justify-end gap-2">
+              <Button
+                disabled={createBinding.isPending}
+                size="compact"
+                tone="primary"
+                type="submit"
+              >
+                {createBinding.isPending
+                  ? t(m.savingBinding)
+                  : t(m.saveBinding)}
+              </Button>
+            </div>
+          </form>
+        ) : null}
+
+        {bindingsQuery.isLoading ? (
+          <div className="p-3 text-xs text-app-muted">
+            {t(m.bindingsLoading)}
+          </div>
+        ) : bindings.length === 0 ? (
+          <div className="p-3 text-xs text-app-muted">{t(m.bindingsEmpty)}</div>
+        ) : (
+          bindings.map((binding) => (
+            <BindingRow
+              binding={binding}
+              busy={toggleBinding.isPending || deleteBinding.isPending}
+              key={binding.id}
+              onDelete={() => deleteBinding.mutate(binding.id)}
+              onToggle={() =>
+                toggleBinding.mutate({
+                  bindingId: binding.id,
+                  enabled: !binding.enabled,
+                })
+              }
+            />
+          ))
+        )}
+      </SettingsGroup>
+
+      {/* Linked external threads */}
+      <SettingsGroup>
+        <SettingsRow>
+          <SettingsRowText title={t(m.threadsTitle)} />
+        </SettingsRow>
+        {linksQuery.isLoading ? (
+          <div className="p-3 text-xs text-app-muted">
+            {t(m.threadsLoading)}
+          </div>
+        ) : links.length === 0 ? (
+          <div className="p-3 text-xs text-app-muted">{t(m.threadsEmpty)}</div>
+        ) : (
+          links.map((link) => (
+            <ThreadLinkRow
+              busy={leaveThread.isPending}
+              key={link.id}
+              link={link}
+              onLeave={() => leaveThread.mutate(link.id)}
+            />
+          ))
+        )}
+      </SettingsGroup>
+    </section>
+  );
+}
+
+function AskerRow({
+  asker,
+  busy,
+  onRevoke,
+}: {
+  asker: ExternalAsker;
+  busy: boolean;
+  onRevoke: () => void;
+}) {
+  const t = useT();
+  const label = asker.display_name || asker.external_user_id;
+  return (
+    <SettingsRow>
+      <SettingsRowText
+        description={`${providerLabel(asker.provider, t)} · ${asker.workspace_id} · ${asker.external_user_id}`}
+        title={label}
+      />
+      <div className="flex shrink-0 items-center gap-2">
+        <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">
+          {asker.status === "active"
+            ? t(m.askerStatusActive)
+            : t(m.askerStatusRevoked)}
+        </span>
+        {asker.status === "active" ? (
+          <Button
+            aria-label={t(m.revokeAskerLabel, { name: label })}
+            data-voice-risk="confirm"
+            disabled={busy}
+            onClick={onRevoke}
+            size="compact"
+            tone="ghost"
+            type="button"
+          >
+            <Icon icon={Cancel01Icon} size={13} />
+            {t(m.revokeAsker)}
+          </Button>
+        ) : null}
+      </div>
+    </SettingsRow>
+  );
+}
+
+function BindingRow({
+  binding,
+  busy,
+  onToggle,
+  onDelete,
+}: {
+  binding: ExternalChannelBinding;
+  busy: boolean;
+  onToggle: () => void;
+  onDelete: () => void;
+}) {
+  const t = useT();
+  const workspaceLabel = binding.workspace_name || binding.workspace_id;
+  const details = [
+    providerLabel(binding.provider, t),
+    binding.workspace_id,
+    t(m.bindingRouteLabel, { routeId: binding.relay_route_id }),
+    binding.credentials.has_signing_secret
+      ? t(m.bindingSecretConfigured)
+      : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  return (
+    <SettingsRow>
+      <SettingsRowText description={details} title={workspaceLabel} />
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button
+          aria-label={
+            binding.enabled
+              ? t(m.bindingDisableAction, { workspace: workspaceLabel })
+              : t(m.bindingEnableAction, { workspace: workspaceLabel })
+          }
+          disabled={busy}
+          onClick={onToggle}
+          size="compact"
+          tone="secondary"
+          type="button"
+        >
+          {binding.enabled ? t(m.bindingEnabled) : t(m.bindingDisabled)}
+        </Button>
+        <Button
+          aria-label={t(m.bindingRemoveAction, { workspace: workspaceLabel })}
+          data-voice-risk="never"
+          disabled={busy}
+          onClick={onDelete}
+          size="compact"
+          tone="ghost"
+          type="button"
+        >
+          <Icon icon={Delete02Icon} size={13} />
+          {t(m.bindingRemove)}
+        </Button>
+      </div>
+    </SettingsRow>
+  );
+}
+
+function ThreadLinkRow({
+  link,
+  busy,
+  onLeave,
+}: {
+  link: ExternalConversationLink;
+  busy: boolean;
+  onLeave: () => void;
+}) {
+  const t = useT();
+  const coords = `${providerLabel(link.provider, t)} · ${link.channel_id} · ${link.thread_id}`;
+  const origin = link.triggered_by_owner
+    ? t(m.threadTriggeredByOwner)
+    : t(m.threadTriggeredByAsker, {
+        name: link.trigger_display_name || link.trigger_external_user_id,
+      });
+
+  return (
+    <SettingsRow>
+      <SettingsRowText description={origin} title={coords} />
+      <div className="flex shrink-0 items-center gap-2">
+        {link.muted_at ? (
+          <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">
+            {t(m.threadMutedBadge)}
+          </span>
+        ) : (
+          <Button
+            aria-label={t(m.threadLeaveAction, { thread: link.thread_id })}
+            data-voice-risk="never"
+            disabled={busy}
+            onClick={onLeave}
+            size="compact"
+            tone="ghost"
+            type="button"
+          >
+            {t(m.threadLeave)}
+          </Button>
+        )}
+        {/^https?:\/\//iu.test(link.deep_link.url) ? (
+          <a
+            className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+            href={link.deep_link.url}
+          >
+            <Icon icon={LinkSquare02Icon} size={12} />
+            {t(m.openInLinger)}
+          </a>
+        ) : null}
+      </div>
+    </SettingsRow>
+  );
+}

@@ -568,6 +568,7 @@ components:
           room_creation,
           computer_permission,
           search_key,
+          external_access_request,
         ]
       x-enum-varnames:
         [
@@ -583,6 +584,7 @@ components:
           DecisionKindRoomCreation,
           DecisionKindComputerPermission,
           DecisionKindSearchKey,
+          DecisionKindExternalAccessRequest,
         ]
       description: >-
         profile_setup_apps and profile_setup_sources are the AnotherMe setup
@@ -814,6 +816,65 @@ components:
           $ref: "#/components/schemas/ComputerPermissionDecisionView"
         search_key:
           $ref: "#/components/schemas/SearchKeyDecisionView"
+        external_access_request:
+          $ref: "#/components/schemas/ExternalAccessRequestDecisionView"
+    ExternalAccessRequestDecisionView:
+      type: object
+      additionalProperties: false
+      required:
+        [
+          prompt,
+          agent_actor_id,
+          agent_display_name,
+          provider,
+          workspace_id,
+          external_user_id,
+          external_display_name,
+        ]
+      description: >-
+        An unauthorized external asker who tried to trigger an Agent from Slack,
+        GitHub, or Linear. Only the Agent's Sponsor may grant or decline access.
+      properties:
+        prompt:
+          type: string
+          minLength: 1
+          maxLength: 500
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        agent_display_name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        provider:
+          type: string
+          enum: [slack, github, linear]
+        workspace_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        workspace_name:
+          type: string
+          maxLength: 160
+        external_user_id:
+          type: string
+          minLength: 1
+          maxLength: 160
+        external_display_name:
+          type: string
+          minLength: 1
+          maxLength: 160
+        channel_id:
+          type: string
+          maxLength: 160
+        thread_id:
+          type: string
+          maxLength: 200
+        external_url:
+          type: string
+          maxLength: 2000
+        message_preview:
+          type: string
+          maxLength: 500
     DecisionRequest:
       type: object
       additionalProperties: false

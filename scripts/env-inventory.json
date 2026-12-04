@@ -212,7 +212,8 @@
         "RELAY_TRUSTED_PROXIES",
         "RELAY_PUSH_SEAL_KEY",
         "RELAY_PUSH_EXPO_ACCESS_TOKEN",
-        "RELAY_PUSH_EXPO_URL"
+        "RELAY_PUSH_EXPO_URL",
+        "RELAY_CONNECTOR_INGRESS_SECRET"
       ]
     }
   }

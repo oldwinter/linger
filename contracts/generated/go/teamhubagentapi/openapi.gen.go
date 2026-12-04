@@ -1196,6 +1196,45 @@ func (e EditNativeDocumentSemanticOperationCommand) Valid() bool {
 	}
 }
 
+// Defines values for ExternalAskerStatus.
+const (
+	ExternalAskerStatusActive  ExternalAskerStatus = "active"
+	ExternalAskerStatusRevoked ExternalAskerStatus = "revoked"
+)
+
+// Valid indicates whether the value is a known member of the ExternalAskerStatus enum.
+func (e ExternalAskerStatus) Valid() bool {
+	switch e {
+	case ExternalAskerStatusActive:
+		return true
+	case ExternalAskerStatusRevoked:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ExternalChannelProvider.
+const (
+	ExternalChannelProviderGitHub ExternalChannelProvider = "github"
+	ExternalChannelProviderLinear ExternalChannelProvider = "linear"
+	ExternalChannelProviderSlack  ExternalChannelProvider = "slack"
+)
+
+// Valid indicates whether the value is a known member of the ExternalChannelProvider enum.
+func (e ExternalChannelProvider) Valid() bool {
+	switch e {
+	case ExternalChannelProviderGitHub:
+		return true
+	case ExternalChannelProviderLinear:
+		return true
+	case ExternalChannelProviderSlack:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for HerdrCoreToolName.
 const (
 	Answer         HerdrCoreToolName = "answer"
@@ -2980,6 +3019,40 @@ type AgentExecuteAppToolResponse struct {
 	union json.RawMessage
 }
 
+// AgentExternalAskerListRequest defines model for AgentExternalAskerListRequest.
+type AgentExternalAskerListRequest struct {
+	IncludeRevoked *bool `json:"include_revoked,omitempty"`
+}
+
+// AgentExternalAskerRevokeRequest defines model for AgentExternalAskerRevokeRequest.
+type AgentExternalAskerRevokeRequest struct {
+	// AskerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AskerId        *Id     `json:"asker_id,omitempty"`
+	ExternalUserId *string `json:"external_user_id,omitempty"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider    *ExternalChannelProvider `json:"provider,omitempty"`
+	WorkspaceId *string                  `json:"workspace_id,omitempty"`
+}
+
+// AgentExternalChannelBindingDeleteRequest defines model for AgentExternalChannelBindingDeleteRequest.
+type AgentExternalChannelBindingDeleteRequest struct {
+	// BindingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	BindingId Id `json:"binding_id"`
+}
+
+// AgentExternalConversationLinkListRequest defines model for AgentExternalConversationLinkListRequest.
+type AgentExternalConversationLinkListRequest struct {
+	IncludeMuted *bool `json:"include_muted,omitempty"`
+	Limit        *int  `json:"limit,omitempty"`
+}
+
+// AgentExternalThreadLeaveRequest defines model for AgentExternalThreadLeaveRequest.
+type AgentExternalThreadLeaveRequest struct {
+	// LinkId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LinkId Id `json:"link_id"`
+}
+
 // AgentGetAgentRequest One General Agent of the calling Agent's Sponsor to read.
 type AgentGetAgentRequest struct {
 	// ActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
@@ -4400,6 +4473,221 @@ type EditNativeDocumentSemanticOperation struct {
 // EditNativeDocumentSemanticOperationCommand defines model for EditNativeDocumentSemanticOperation.Command.
 type EditNativeDocumentSemanticOperationCommand string
 
+// ExternalAsker defines model for ExternalAsker.
+type ExternalAsker struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt      Timestamp `json:"created_at"`
+	DisplayName    string    `json:"display_name"`
+	ExternalUserId string    `json:"external_user_id"`
+
+	// GrantedByActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	GrantedByActorId Id `json:"granted_by_actor_id"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider ExternalChannelProvider `json:"provider"`
+
+	// RevokedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	RevokedAt *Timestamp          `json:"revoked_at,omitempty"`
+	Status    ExternalAskerStatus `json:"status"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt   Timestamp `json:"updated_at"`
+	WorkspaceId string    `json:"workspace_id"`
+}
+
+// ExternalAskerAllowRequest defines model for ExternalAskerAllowRequest.
+type ExternalAskerAllowRequest struct {
+	DisplayName    *string `json:"display_name,omitempty"`
+	ExternalUserId string  `json:"external_user_id"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider    ExternalChannelProvider `json:"provider"`
+	WorkspaceId string                  `json:"workspace_id"`
+}
+
+// ExternalAskerListResponse defines model for ExternalAskerListResponse.
+type ExternalAskerListResponse struct {
+	ActiveCount int             `json:"active_count"`
+	Items       []ExternalAsker `json:"items"`
+	MaxActive   int             `json:"max_active"`
+}
+
+// ExternalAskerStatus defines model for ExternalAskerStatus.
+type ExternalAskerStatus string
+
+// ExternalChannelBinding defines model for ExternalChannelBinding.
+type ExternalChannelBinding struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// CreatedByActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CreatedByActorId Id                                `json:"created_by_actor_id"`
+	Credentials      ExternalChannelCredentialMetadata `json:"credentials"`
+
+	// DefaultRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DefaultRoomId     *Id    `json:"default_room_id,omitempty"`
+	Enabled           bool   `json:"enabled"`
+	ExternalBotHandle string `json:"external_bot_handle"`
+	ExternalBotId     string `json:"external_bot_id"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id                  Id     `json:"id"`
+	MirrorOwnerReplies  bool   `json:"mirror_owner_replies"`
+	OwnerExternalUserId string `json:"owner_external_user_id"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider     ExternalChannelProvider `json:"provider"`
+	RelayRouteId string                  `json:"relay_route_id"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt     Timestamp `json:"updated_at"`
+	WorkspaceId   string    `json:"workspace_id"`
+	WorkspaceName string    `json:"workspace_name"`
+}
+
+// ExternalChannelBindingCreateRequest defines model for ExternalChannelBindingCreateRequest.
+type ExternalChannelBindingCreateRequest struct {
+	BotToken           *string `json:"bot_token,omitempty"`
+	ConfigRefreshToken *string `json:"config_refresh_token,omitempty"`
+
+	// DefaultRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DefaultRoomId       *Id     `json:"default_room_id,omitempty"`
+	Enabled             *bool   `json:"enabled,omitempty"`
+	ExternalBotHandle   *string `json:"external_bot_handle,omitempty"`
+	ExternalBotId       *string `json:"external_bot_id,omitempty"`
+	MirrorOwnerReplies  *bool   `json:"mirror_owner_replies,omitempty"`
+	OwnerExternalUserId *string `json:"owner_external_user_id,omitempty"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider      ExternalChannelProvider `json:"provider"`
+	SigningSecret *string                 `json:"signing_secret,omitempty"`
+	WorkspaceId   string                  `json:"workspace_id"`
+	WorkspaceName *string                 `json:"workspace_name,omitempty"`
+}
+
+// ExternalChannelBindingListResponse defines model for ExternalChannelBindingListResponse.
+type ExternalChannelBindingListResponse struct {
+	Items []ExternalChannelBinding `json:"items"`
+}
+
+// ExternalChannelCredentialMetadata defines model for ExternalChannelCredentialMetadata.
+type ExternalChannelCredentialMetadata struct {
+	HasBotToken           bool    `json:"has_bot_token"`
+	HasConfigRefreshToken bool    `json:"has_config_refresh_token"`
+	HasSigningSecret      bool    `json:"has_signing_secret"`
+	SigningSecretPreview  *string `json:"signing_secret_preview,omitempty"`
+}
+
+// ExternalChannelDeepLink defines model for ExternalChannelDeepLink.
+type ExternalChannelDeepLink struct {
+	Label string `json:"label"`
+	Url   string `json:"url"`
+}
+
+// ExternalChannelProvider Supported bidirectional external channel integration provider.
+type ExternalChannelProvider string
+
+// ExternalConversationLink defines model for ExternalConversationLink.
+type ExternalConversationLink struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId Id `json:"agent_actor_id"`
+
+	// BindingId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	BindingId *Id    `json:"binding_id,omitempty"`
+	ChannelId string `json:"channel_id"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt   Timestamp               `json:"created_at"`
+	DeepLink    ExternalChannelDeepLink `json:"deep_link"`
+	ExternalUrl string                  `json:"external_url"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// LastInboundAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastInboundAt *Timestamp `json:"last_inbound_at,omitempty"`
+
+	// LastOutboundAt UTC timestamp in RFC 3339 format with an explicit offset.
+	LastOutboundAt *Timestamp `json:"last_outbound_at,omitempty"`
+
+	// MutedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	MutedAt *Timestamp `json:"muted_at,omitempty"`
+
+	// MutedByActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	MutedByActorId *Id `json:"muted_by_actor_id,omitempty"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider ExternalChannelProvider `json:"provider"`
+
+	// RoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	RoomId Id `json:"room_id"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId *Id `json:"task_id,omitempty"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id     `json:"tenant_id"`
+	ThreadId string `json:"thread_id"`
+
+	// ThreadRootMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ThreadRootMessageId   *Id    `json:"thread_root_message_id,omitempty"`
+	TriggerDisplayName    string `json:"trigger_display_name"`
+	TriggerExternalUserId string `json:"trigger_external_user_id"`
+	TriggeredByOwner      bool   `json:"triggered_by_owner"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt   Timestamp `json:"updated_at"`
+	WorkspaceId string    `json:"workspace_id"`
+}
+
+// ExternalConversationLinkListResponse defines model for ExternalConversationLinkListResponse.
+type ExternalConversationLinkListResponse struct {
+	Items []ExternalConversationLink `json:"items"`
+}
+
+// ExternalReplyPrepareRequest defines model for ExternalReplyPrepareRequest.
+type ExternalReplyPrepareRequest struct {
+	AuthoredByOwner *bool  `json:"authored_by_owner,omitempty"`
+	Body            string `json:"body"`
+	IncludeDeepLink *bool  `json:"include_deep_link,omitempty"`
+
+	// LinkId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LinkId Id `json:"link_id"`
+}
+
+// ExternalReplyPreparedResponse defines model for ExternalReplyPreparedResponse.
+type ExternalReplyPreparedResponse struct {
+	AttributionApplied bool                    `json:"attribution_applied"`
+	AttributionFooter  *string                 `json:"attribution_footer,omitempty"`
+	Body               string                  `json:"body"`
+	ChannelId          string                  `json:"channel_id"`
+	DeepLink           ExternalChannelDeepLink `json:"deep_link"`
+
+	// LinkId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	LinkId Id `json:"link_id"`
+
+	// Provider Supported bidirectional external channel integration provider.
+	Provider            ExternalChannelProvider `json:"provider"`
+	SkippedMirrorPolicy bool                    `json:"skipped_mirror_policy"`
+	ThreadId            string                  `json:"thread_id"`
+	WorkspaceId         string                  `json:"workspace_id"`
+}
+
 // FileSegment Legacy immutable attachment reference retained for historical Messages.
 type FileSegment struct {
 	Content string `json:"content"`
@@ -5575,6 +5863,30 @@ type CreateAgentDocumentJSONRequestBody = AgentDocumentCreateRequest
 
 // SendAgentEmojiReactionJSONRequestBody defines body for SendAgentEmojiReaction for application/json ContentType.
 type SendAgentEmojiReactionJSONRequestBody = AgentSendEmojiReactionRequest
+
+// AllowAgentCliExternalAskerJSONRequestBody defines body for AllowAgentCliExternalAsker for application/json ContentType.
+type AllowAgentCliExternalAskerJSONRequestBody = ExternalAskerAllowRequest
+
+// ListAgentCliExternalAskersJSONRequestBody defines body for ListAgentCliExternalAskers for application/json ContentType.
+type ListAgentCliExternalAskersJSONRequestBody = AgentExternalAskerListRequest
+
+// RevokeAgentCliExternalAskerJSONRequestBody defines body for RevokeAgentCliExternalAsker for application/json ContentType.
+type RevokeAgentCliExternalAskerJSONRequestBody = AgentExternalAskerRevokeRequest
+
+// CreateAgentCliExternalChannelBindingJSONRequestBody defines body for CreateAgentCliExternalChannelBinding for application/json ContentType.
+type CreateAgentCliExternalChannelBindingJSONRequestBody = ExternalChannelBindingCreateRequest
+
+// DeleteAgentCliExternalChannelBindingJSONRequestBody defines body for DeleteAgentCliExternalChannelBinding for application/json ContentType.
+type DeleteAgentCliExternalChannelBindingJSONRequestBody = AgentExternalChannelBindingDeleteRequest
+
+// PrepareAgentCliExternalReplyJSONRequestBody defines body for PrepareAgentCliExternalReply for application/json ContentType.
+type PrepareAgentCliExternalReplyJSONRequestBody = ExternalReplyPrepareRequest
+
+// LeaveAgentCliExternalThreadJSONRequestBody defines body for LeaveAgentCliExternalThread for application/json ContentType.
+type LeaveAgentCliExternalThreadJSONRequestBody = AgentExternalThreadLeaveRequest
+
+// ListAgentCliExternalThreadsJSONRequestBody defines body for ListAgentCliExternalThreads for application/json ContentType.
+type ListAgentCliExternalThreadsJSONRequestBody = AgentExternalConversationLinkListRequest
 
 // ReadAgentKnowledgeJSONRequestBody defines body for ReadAgentKnowledge for application/json ContentType.
 type ReadAgentKnowledgeJSONRequestBody = AgentKnowledgeReadRequest
