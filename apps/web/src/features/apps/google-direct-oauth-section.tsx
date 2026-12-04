@@ -329,6 +329,7 @@ export function GoogleDirectOAuthSection({
           </Button>
           <Button
             aria-expanded={expanded}
+            data-voice-close
             onClick={() => setExpanded((prev) => !prev)}
             size="compact"
             tone="secondary"
@@ -525,6 +526,7 @@ export function GoogleDirectOAuthSection({
                 </Button>
                 {data.configured ? (
                   <Button
+                    data-voice-risk="confirm"
                     disabled={disconnectMutation.isPending}
                     onClick={() => disconnectMutation.mutate()}
                     size="compact"
