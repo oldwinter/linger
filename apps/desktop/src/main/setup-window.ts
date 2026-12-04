@@ -231,6 +231,7 @@ export class SetupWindowModule implements Module {
   async stop(): Promise<void> {
     this.#stopping = true;
     for (const off of this.#unsubscribe.splice(0)) off();
+    this.#account?.dispose();
     this.#window?.destroy();
     this.#window = undefined;
     this.#windowShown = false;

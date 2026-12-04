@@ -52,6 +52,15 @@ export class SetupAccount {
     this.#shown = undefined;
   }
 
+  // Stops pending clipboard-clear timers and drops any shown password on exit.
+  dispose(): void {
+    this.#shown = undefined;
+    if (this.#clear) {
+      clearTimeout(this.#clear);
+      this.#clear = undefined;
+    }
+  }
+
   // The email is not secret and stays on the clipboard.
   async copyEmail(): Promise<void> {
     const email = (await this.#read())?.email;

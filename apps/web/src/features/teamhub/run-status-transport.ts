@@ -59,6 +59,7 @@ export function createRunStatusTransport({
         return true;
       };
       const load = async () => {
+        if (disposed) return;
         const current = ++loads;
         clearTimeout(retryTimer);
         retryTimer = undefined;
@@ -82,7 +83,10 @@ export function createRunStatusTransport({
             return;
           }
           retryTimer = setTimeout(
-            () => void load(),
+            () => {
+              retryTimer = undefined;
+              void load();
+            },
             Math.min(
               snapshotRetryBaseMs * 2 ** failedLoads,
               snapshotRetryMaxMs,
@@ -98,6 +102,7 @@ export function createRunStatusTransport({
       // hint at or below it changed only the Room summary.
       let seenRoomSeq = 0;
       const unsubscribe = events.subscribeSignals((signal) => {
+        if (disposed) return;
         if (signal.type === "stream.resync") {
           void load();
           return;
@@ -128,7 +133,7 @@ export function createRunStatusTransport({
         if (!apply(run)) return;
         recordTerminalReceipt(run);
         publish();
-        if (run.status !== "active" && rereadTimer === undefined) {
+        if (!disposed && run.status !== "active" && rereadTimer === undefined) {
           rereadTimer = setTimeout(() => {
             rereadTimer = undefined;
             void load();
@@ -137,9 +142,12 @@ export function createRunStatusTransport({
       });
       void load();
       return () => {
+        if (disposed) return;
         disposed = true;
         clearTimeout(retryTimer);
+        retryTimer = undefined;
         clearTimeout(rereadTimer);
+        rereadTimer = undefined;
         unsubscribe();
       };
     },

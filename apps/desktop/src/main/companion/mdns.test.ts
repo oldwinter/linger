@@ -174,4 +174,48 @@ describe("mDNS packet codec and responder", () => {
     expect(responder.active()).toBe(false);
     expect(warn).toHaveBeenCalled();
   });
+
+  it("bounds stop() when goodbye send or socket close stalls", async () => {
+    const stalledSocket = new FakeUdpSocket();
+    stalledSocket.send = () => {
+      // Simulate stalled multicast send that never invokes its callback.
+    };
+    stalledSocket.close = () => {
+      stalledSocket.closed = true;
+      // Simulate close callback never firing.
+    };
+    const responder = new MdnsResponder({
+      log: silentLog,
+      socketFactory: () => stalledSocket as unknown as Socket,
+      stopTimeoutMs: 20,
+    });
+
+    await responder.start(SAMPLE);
+    expect(responder.active()).toBe(true);
+
+    await responder.stop();
+    expect(responder.active()).toBe(false);
+    expect(stalledSocket.closed).toBe(true);
+    expect(stalledSocket.listenerCount("message")).toBe(0);
+  });
+
+  it("closes a socket cleanly if stop() is called while start() is still binding", async () => {
+    let finishBind!: () => void;
+    const delayedSocket = new FakeUdpSocket();
+    delayedSocket.bind = (_port: number, cb?: () => void) => {
+      finishBind = () => cb?.();
+    };
+    const responder = new MdnsResponder({
+      log: silentLog,
+      socketFactory: () => delayedSocket as unknown as Socket,
+    });
+
+    const starting = responder.start(SAMPLE);
+    await responder.stop();
+    finishBind();
+
+    expect(await starting).toBe(false);
+    expect(responder.active()).toBe(false);
+    expect(delayedSocket.closed).toBe(true);
+  });
 });

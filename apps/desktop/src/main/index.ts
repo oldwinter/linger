@@ -317,6 +317,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     resolveProxy: (url) => session.defaultSession.resolveProxy(url),
     loginShellEnv: loginShell,
   });
+  // Start resolving the active local home in parallel with module construction
+  // so cold-start daemon lookup avoids an extra serial disk wait.
+  const activeLocalHomePromise = localServer.activeHome();
   // Until this computer is connected, the setup window comes first.
   const needsSetup = !config.get().computerId;
   // The tray tooltip names the badge count the SPA sends over IPC.
@@ -470,7 +473,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       : undefined;
   const shellVersion =
     (!app.isPackaged && process.env.LINGER_SHELL_VERSION) || VERSION;
-  const activeLocalHome = await localServer.activeHome();
+  const activeLocalHome = await activeLocalHomePromise;
   const initialDaemon = await resolveColdStartDaemonLaunch({
     home: activeLocalHome,
     shellDaemonPath,
@@ -1039,6 +1042,12 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       if (lifecycle.shouldRelaunch()) await relaunchApp();
     },
     exitApp: () => app.exit(0),
+    onShutdownError: (stage, error) => {
+      log.warn("desktop.quit_shutdown_error", {
+        stage,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    },
   });
   requestQuit = () => quitGuard.requestQuit();
   app.on("before-quit", (event) => quitGuard.handleBeforeQuit(event));

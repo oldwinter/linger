@@ -314,6 +314,8 @@ export class WindowManagerModule implements Module {
   #lastLoadReason: WindowLoadReason | undefined;
   #pendingShow = false;
   #revealTimer: NodeJS.Timeout | undefined;
+  #pendingNavigationTimer: NodeJS.Immediate | undefined;
+  #cleanupWindow: (() => void) | undefined;
   #updatingProgress: UpdatingProgressState | undefined;
   #updatingPageLoaded = false;
   // Tracks the active floating voice window, when there is one.
@@ -341,27 +343,36 @@ export class WindowManagerModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
-    this.#secureSession();
+    this.#quitting = false;
+    const releaseSession = this.#secureSession();
     protocol.handle("app", (request) => this.#serveApp(request));
     const onState = (event: IpcMainEvent | Electron.IpcMainInvokeEvent) =>
       this.#fromTitlebar(event);
+    const onCommand = (event: IpcMainEvent, name: unknown): void => {
+      if (!onState(event) || !COMMANDS.has(name as ShellCommand)) return;
+      this.#command(name as ShellCommand);
+    };
     ipcMain.handle(SHELL_IPC.state, (event) => {
       if (!onState(event)) throw new Error("Not allowed");
       return this.#titlebarState();
     });
-    ipcMain.on(SHELL_IPC.command, (event, name: unknown) => {
-      if (!onState(event) || !COMMANDS.has(name as ShellCommand)) return;
-      this.#command(name as ShellCommand);
-    });
+    ipcMain.on(SHELL_IPC.command, onCommand);
     const onDisplayChange = (): void => this.#ensureWindowOnScreen();
     screen?.on?.("display-removed", onDisplayChange);
     screen?.on?.("display-metrics-changed", onDisplayChange);
     this.#unsubscribe.push(
+      releaseSession,
       () => screen?.off?.("display-removed", onDisplayChange),
       () => screen?.off?.("display-metrics-changed", onDisplayChange),
       this.#previews.register(),
       () => ipcMain.removeHandler(SHELL_IPC.state),
-      () => ipcMain.removeAllListeners(SHELL_IPC.command),
+      () => {
+        if (typeof ipcMain.removeListener === "function") {
+          ipcMain.removeListener(SHELL_IPC.command, onCommand);
+        } else {
+          ipcMain.removeAllListeners(SHELL_IPC.command);
+        }
+      },
       onShellThemeChange((colors) => this.#applyThemeColors(colors)),
       // The title bar's button labels are filled in when it loads.
       ctx.bus.on("language.changed", () =>
@@ -374,10 +385,20 @@ export class WindowManagerModule implements Module {
   async stop(): Promise<void> {
     this.#quitting = true;
     this.#clearRevealTimer();
+    if (this.#pendingNavigationTimer !== undefined) {
+      clearImmediate(this.#pendingNavigationTimer);
+      this.#pendingNavigationTimer = undefined;
+    }
     for (const off of this.#unsubscribe.splice(0)) off();
     protocol.unhandle("app");
-    this.#window?.destroy();
+    const win = this.#window;
+    const cleanup = this.#cleanupWindow;
+    win?.destroy();
+    cleanup?.();
     this.#window = undefined;
+    this.#titlebar = undefined;
+    this.#content = undefined;
+    this.#cleanupWindow = undefined;
   }
 
   // Lets the next close really close the window and hides it immediately so
@@ -763,24 +784,32 @@ export class WindowManagerModule implements Module {
           this.#handlingClose = false;
         });
     });
-    window.on("closed", () => {
+    let cleanedUp = false;
+    const cleanupWindow = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       clearLayoutTimers();
+      window.contentView.off?.("bounds-changed", layout);
       this.#voiceWindow?.close();
       this.#previews.closeAll();
-      titlebar?.webContents.close();
-      content.webContents.close();
+      if (titlebar && !titlebar.webContents.isDestroyed())
+        titlebar.webContents.close();
+      if (!content.webContents.isDestroyed()) content.webContents.close();
       if (this.#window === window) {
         this.#clearRevealTimer();
         this.#window = undefined;
         this.#titlebar = undefined;
         this.#content = undefined;
+        this.#cleanupWindow = undefined;
         this.#pendingTargetOrigin = undefined;
         this.#showingShellPage = "none";
         this.#loadFailed = false;
         this.#pendingShow = false;
         this.#handlingClose = false;
       }
-    });
+    };
+    this.#cleanupWindow = cleanupWindow;
+    window.on("closed", cleanupWindow);
 
     void titlebar?.webContents
       .loadURL(`${SHELL_ORIGIN}/titlebar`)
@@ -883,7 +912,12 @@ export class WindowManagerModule implements Module {
     if (serverUrl !== previous) ctx.config.update({ serverUrl });
     if (moved) ctx.bus.emit("server.moved", movedFrom!, serverUrl);
     if (changed) ctx.bus.emit("server.changed", serverUrl);
-    setImmediate(() => {
+    if (this.#pendingNavigationTimer !== undefined) {
+      clearImmediate(this.#pendingNavigationTimer);
+    }
+    this.#pendingNavigationTimer = setImmediate(() => {
+      this.#pendingNavigationTimer = undefined;
+      if (this.#quitting) return;
       this.#navigateToServer(serverUrl, {
         ...(movedFrom !== undefined ? { movedFrom } : {}),
         reason,
@@ -1225,6 +1259,7 @@ export class WindowManagerModule implements Module {
           : Promise.resolve(false);
       void check.then((resumable) => {
         if (
+          this.#quitting ||
           seq !== this.#loadFailureSeq ||
           this.#showingShellPage !== "none" ||
           !this.#loadFailed ||
@@ -1357,7 +1392,7 @@ export class WindowManagerModule implements Module {
     return true;
   }
 
-  #secureSession(): void {
+  #secureSession(): () => void {
     const target = session.defaultSession;
     target.setPermissionRequestHandler(
       (_contents, permission, done, details) => {
@@ -1430,6 +1465,11 @@ export class WindowManagerModule implements Module {
         contents.send(IPC.previewFrameRefused, name, details.url);
       done({});
     });
+    return () => {
+      target.setPermissionRequestHandler(null);
+      target.setPermissionCheckHandler(null);
+      target.webRequest.onHeadersReceived(null);
+    };
   }
 
   #serveApp(request: Request): Response {

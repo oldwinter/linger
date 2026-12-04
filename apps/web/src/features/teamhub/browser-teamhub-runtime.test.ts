@@ -183,3 +183,30 @@ it("does not open lazy event or run-status subscriptions after cleanup", async (
     vi.unstubAllGlobals();
   }
 });
+
+it("aborts a pending lazy voice catchUp when disposed before the transport resolves", async () => {
+  const server = new TeamHubTestServer().on(
+    "GET",
+    "/v0/voice-sessions/{voiceSessionId}/transcript-events",
+    () => new Promise(() => {}),
+  );
+  vi.stubGlobal("fetch", server.fetch);
+  try {
+    const runtime = createBrowserTeamHubRuntime();
+    const feed = runtime.voiceEvents!.subscribe({
+      voiceSessionId: "voice_dispose_catchup",
+      onEvents: vi.fn(),
+      onTranscriptPage: vi.fn(),
+      onMode: vi.fn(),
+      onAccessLost: vi.fn(),
+    });
+    const callerController = new AbortController();
+    const catchingUp = feed.catchUp(callerController.signal);
+    feed();
+    await expect(catchingUp).rejects.toThrow();
+    // Repeated dispose stays idempotent.
+    feed();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

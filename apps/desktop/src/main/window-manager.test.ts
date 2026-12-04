@@ -222,6 +222,7 @@ vi.mock("electron", () => ({
     handle: vi.fn(),
     on: vi.fn(),
     removeHandler: vi.fn(),
+    removeListener: vi.fn(),
     removeAllListeners: vi.fn(),
   },
   nativeImage: {
@@ -2464,6 +2465,48 @@ describe("WindowManagerModule macOS microphone permissions", () => {
       await host.stop("quit");
     } finally {
       Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("clears defaultSession handlers, ipcMain command listener, layout timers, and pending setServer navigation on stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const { host, manager } = setup({ serverUrl: "http://127.0.0.1:3000" });
+      await host.start();
+      const win = state.windows.at(-1)!;
+      const content = contentView();
+      const loadsBefore = content.webContents.loadURL.mock.calls.length;
+
+      // Trigger layout timers and queue a setServer immediate navigation right before stop.
+      win.emit("resize");
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      manager.setServer("http://127.0.0.1:4000");
+
+      await host.stop("quit");
+
+      expect(vi.getTimerCount()).toBe(0);
+      expect(ipcMain.removeListener).toHaveBeenCalledWith(
+        SHELL_IPC.command,
+        expect.any(Function),
+      );
+      expect(
+        session.defaultSession.setPermissionRequestHandler,
+      ).toHaveBeenLastCalledWith(null);
+      expect(
+        session.defaultSession.setPermissionCheckHandler,
+      ).toHaveBeenLastCalledWith(null);
+      expect(
+        session.defaultSession.webRequest.onHeadersReceived,
+      ).toHaveBeenLastCalledWith(null);
+      expect(win.contentView.listenerCount("bounds-changed")).toBe(0);
+      expect(state.theme.listenerCount("updated")).toBe(0);
+      expect(state.screen.listenerCount("display-removed")).toBe(0);
+
+      // Flush timers/immediates to verify no post-stop navigation runs.
+      await vi.runAllTimersAsync();
+      expect(content.webContents.loadURL.mock.calls.length).toBe(loadsBefore);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

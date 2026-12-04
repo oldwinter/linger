@@ -16,6 +16,14 @@ export class FakeXmlHttpRequest {
   };
   url = "";
   withCredentials = false;
+  private resolveSent!: () => void;
+  private readonly sentPromise = new Promise<void>((resolve) => {
+    this.resolveSent = resolve;
+  });
+
+  whenSent() {
+    return this.sentPromise;
+  }
 
   open(method: string, url: string) {
     this.method = method;
@@ -32,6 +40,7 @@ export class FakeXmlHttpRequest {
   }
 
   send(body: Document | XMLHttpRequestBodyInit | null) {
+    this.resolveSent();
     if (this.sendError) {
       throw this.sendError;
     }

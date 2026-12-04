@@ -311,4 +311,66 @@ describe("createQuitGuard", () => {
     expect(f.relaunchIfNeeded).toHaveBeenCalledOnce();
     expect(f.exitApp).toHaveBeenCalledOnce();
   });
+
+  it("still calls relaunchIfNeeded and exitApp without unhandled rejection if stopHost rejects", async () => {
+    const onShutdownError = vi.fn();
+    const exitApp = vi.fn();
+    const relaunchIfNeeded = vi.fn(async () => {
+      throw new Error("relaunch failed");
+    });
+    const guard = createQuitGuard({
+      isBusy: () => false,
+      isAutomaticQuit: () => false,
+      confirmBusyQuit: async () => true,
+      prepareQuit: vi.fn(),
+      stopHost: async () => {
+        throw new Error("host stop failed");
+      },
+      requestAppQuit: vi.fn(),
+      relaunchIfNeeded,
+      exitApp,
+      onShutdownError,
+    });
+
+    guard.handleBeforeQuit({ preventDefault: vi.fn() });
+    await flush();
+
+    expect(relaunchIfNeeded).toHaveBeenCalledOnce();
+    expect(exitApp).toHaveBeenCalledOnce();
+    expect(onShutdownError).toHaveBeenCalledTimes(2);
+    expect(onShutdownError.mock.calls[0]?.[0]).toBe("stop_host");
+    expect(onShutdownError.mock.calls[1]?.[0]).toBe("relaunch");
+  });
+
+  it("exits once shutdownTimeoutMs elapses when stopHost hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      const onShutdownError = vi.fn();
+      const exitApp = vi.fn();
+      const guard = createQuitGuard({
+        isBusy: () => false,
+        isAutomaticQuit: () => false,
+        confirmBusyQuit: async () => true,
+        prepareQuit: vi.fn(),
+        stopHost: () => new Promise<void>(() => {}),
+        requestAppQuit: vi.fn(),
+        relaunchIfNeeded: vi.fn(),
+        exitApp,
+        shutdownTimeoutMs: 250,
+        onShutdownError,
+      });
+
+      guard.handleBeforeQuit({ preventDefault: vi.fn() });
+      expect(exitApp).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(250);
+      expect(exitApp).toHaveBeenCalledOnce();
+      expect(onShutdownError).toHaveBeenCalledWith(
+        "timeout",
+        expect.any(Error),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

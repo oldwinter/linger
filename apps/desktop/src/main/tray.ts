@@ -168,7 +168,13 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("update.changed", () => this.#refresh()),
       ctx.bus.on("bundle.update_changed", () => this.#refresh()),
       ctx.bus.on("language.changed", () => this.#refresh()),
-      () => nativeTheme.off("updated", onThemeUpdated),
+      () => {
+        if (typeof nativeTheme.off === "function") {
+          nativeTheme.off("updated", onThemeUpdated);
+        } else if (typeof nativeTheme.removeListener === "function") {
+          nativeTheme.removeListener("updated", onThemeUpdated);
+        }
+      },
     );
     this.#refresh();
   }
@@ -176,9 +182,15 @@ export class TrayModule implements Module, DesktopTrayHost {
   async stop(): Promise<void> {
     this.#started = false;
     for (const off of this.#unsubscribe.splice(0)) off();
-    clearInterval(this.#animation);
+    if (this.#animation) {
+      clearInterval(this.#animation);
+      this.#animation = undefined;
+    }
+    this.#frame = 0;
     this.#tray?.destroy();
     this.#tray = undefined;
+    this.#icons.clear();
+    this.#computerUseBadge = undefined;
   }
 
   setUnreadCount(count: number): void {
@@ -248,6 +260,7 @@ export class TrayModule implements Module, DesktopTrayHost {
         this.#frame = (this.#frame + 1) % 3;
         this.#tray?.setImage(this.#icon());
       }, BUSY_FRAME_MS);
+      this.#animation.unref?.();
     } else if (!animate && this.#animation) {
       clearInterval(this.#animation);
       this.#animation = undefined;

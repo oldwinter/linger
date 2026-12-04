@@ -5,10 +5,7 @@ import {
   type TeamHubAuthenticationReason,
 } from "./teamhub-authentication";
 import { resolveTeamHubBaseUrl } from "./teamhub-base-url";
-import {
-  createTeamHubDocumentTransferClient,
-  type TeamHubDocumentTransferClient,
-} from "./teamhub-document-transfer-client";
+import type { TeamHubDocumentTransferClient } from "./teamhub-document-transfer-client";
 import type { TeamHubExternalSourceClient } from "./teamhub-external-source-client";
 import type { TeamHubPersonalProfileClient } from "./teamhub-personal-profile-client";
 import type { TeamHubPersonalWikiClient } from "./teamhub-personal-wiki-client";
@@ -78,11 +75,30 @@ export function createHttpTeamHubClient(
     const { createTeamHubAgentClient } = await import("./teamhub-agent-client");
     return createTeamHubAgentClient(api);
   });
+  const documentTransfer = createLazyClient(
+    documentTransferClientMethods,
+    async () => {
+      const { createTeamHubDocumentTransferClient } =
+        await import("./teamhub-document-transfer-client");
+      return createTeamHubDocumentTransferClient({
+        api,
+        baseUrl,
+        fetchRequest,
+        onAuthenticationRequired,
+        xhrFactory: options.xhrFactory,
+      });
+    },
+  );
   let runStatusClientPromise: Promise<TeamHubRunStatusClient> | undefined;
   const loadRunStatusClient = () =>
-    (runStatusClientPromise ??= import("./teamhub-run-status-client").then(
-      ({ createTeamHubRunStatusClient }) => createTeamHubRunStatusClient(api),
-    ));
+    (runStatusClientPromise ??= import("./teamhub-run-status-client")
+      .then(({ createTeamHubRunStatusClient }) =>
+        createTeamHubRunStatusClient(api),
+      )
+      .catch((error: unknown) => {
+        runStatusClientPromise = undefined;
+        throw error;
+      }));
   const runStatuses: TeamHubRunStatusClient = {
     listRoomRunStatuses: (roomId) =>
       loadRunStatusClient().then((resolved) =>
@@ -108,13 +124,7 @@ export function createHttpTeamHubClient(
     ...personalWiki,
     ...agentClient,
     ...runStatuses,
-    ...createTeamHubDocumentTransferClient({
-      api,
-      baseUrl,
-      fetchRequest,
-      onAuthenticationRequired,
-      xhrFactory: options.xhrFactory,
-    }),
+    ...documentTransfer,
   };
 }
 
@@ -164,12 +174,27 @@ const agentClientMethods = [
   "listTenantLocalComputers",
 ] as const satisfies ReadonlyArray<keyof TeamHubAgentClient>;
 
+const documentTransferClientMethods = [
+  "uploadPersonalWikiDocument",
+  "uploadDocumentVersion",
+  "downloadLatestDocument",
+  "downloadDocumentVersion",
+  "downloadDocumentVersionRange",
+  "getDocumentVersionContentLocation",
+  "uploadRoomDocumentAssetContent",
+  "uploadMessageAttachment",
+] as const satisfies ReadonlyArray<keyof TeamHubDocumentTransferClient>;
+
 function createLazyClient<Client extends object>(
   methods: ReadonlyArray<keyof Client>,
   create: () => Promise<Client>,
 ): Client {
   let client: Promise<Client> | undefined;
-  const load = () => (client ??= create());
+  const load = () =>
+    (client ??= create().catch((error: unknown) => {
+      client = undefined;
+      throw error;
+    }));
 
   return Object.fromEntries(
     methods.map((method) => [

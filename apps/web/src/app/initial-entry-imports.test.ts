@@ -148,6 +148,9 @@ describe("Web initial entry static import closure", () => {
       "features/teamhub/run-status-transport.ts",
       "features/teamhub/teamhub-agent-client.ts",
       "features/teamhub/teamhub-artifact-download.ts",
+      "features/teamhub/teamhub-artifact-upload.ts",
+      "features/teamhub/teamhub-document-transfer-client.ts",
+      "features/teamhub/teamhub-file-transfer.messages.ts",
       "features/teamhub/teamhub-personal-wiki-client.ts",
       "features/teamhub/teamhub-room-history.ts",
       "features/teamhub/teamhub-run-status-client.ts",
@@ -165,5 +168,9 @@ describe("Web initial entry static import closure", () => {
       pkg.startsWith("@noble/hashes"),
     );
     expect(leakedCryptoPackages).toEqual([]);
+
+    expect(externalPackages.has("@linger/document-files/media-type")).toBe(
+      false,
+    );
   });
 });

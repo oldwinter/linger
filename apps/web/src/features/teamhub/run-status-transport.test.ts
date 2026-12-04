@@ -288,6 +288,27 @@ describe("Run status transport", () => {
     });
     expect(onError).toHaveBeenCalledOnce();
   });
+
+  it("does not leak the reread timer when unsubscribed synchronously inside onCollection", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const harness = createHarness([run("run-1", 1)]);
+    const unsubscribeRef: { current?: () => void } = {};
+    unsubscribeRef.current = harness.transport.subscribe({
+      onCollection: (items) => {
+        if (items.some((item) => item.status === "completed")) {
+          unsubscribeRef.current?.();
+        }
+      },
+      onSessionExpired: vi.fn(),
+      roomId: "room-1",
+    });
+    await vi.waitFor(() => expect(harness.list).toHaveBeenCalledTimes(1));
+
+    await harness.announce(published("run-1", 4, "completed"));
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(endedRunRereadMs);
+    expect(harness.list).toHaveBeenCalledTimes(1);
+  });
 });
 
 function run(id: string, revision: number): TeamHubRunStatus {

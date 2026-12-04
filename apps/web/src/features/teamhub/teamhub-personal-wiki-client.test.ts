@@ -58,6 +58,7 @@ describe("TeamHub unified Wiki Document client", () => {
       "wiki-document-upload-12345678",
       { onProgress: progress },
     );
+    await request.whenSent();
     request.reportProgress(5, 10);
     request.complete(201, documentFixture());
     await expect(upload).resolves.toEqual(documentFixture());
@@ -90,6 +91,7 @@ describe("TeamHub unified Wiki Document client", () => {
       "wiki-document-upload-cancel",
       { signal: controller.signal },
     );
+    await request.whenSent();
     controller.abort();
     await expect(upload).rejects.toMatchObject({ name: "AbortError" });
     expect(request.aborted).toBe(true);
@@ -111,6 +113,7 @@ describe("TeamHub unified Wiki Document client", () => {
       },
       "wiki-document-upload-expired",
     );
+    await request.whenSent();
     request.complete(401, {
       error: {
         code: "SESSION_EXPIRED",
@@ -167,6 +170,7 @@ describe("TeamHub unified Wiki Document client", () => {
       },
       "document-version-replace-12345678",
     );
+    await request.whenSent();
     request.complete(201, versionFixture());
     await expect(upload).resolves.toEqual(versionFixture());
     expect(request.url).toBe(

@@ -91,7 +91,10 @@ export interface MobileCompanionOptions {
   ) => CompanionGateway;
   readonly mdnsFactory?: (log?: Logger) => MdnsResponder;
   readonly discoverAddresses?: () => DiscoveredAddresses;
+  readonly stopTimeoutMs?: number;
 }
+
+const DEFAULT_STOP_TIMEOUT_MS = 3_000;
 
 const commandSchema = z.discriminatedUnion("op", [
   z.object({
@@ -161,6 +164,8 @@ export class MobileCompanionModule implements Module {
   #lastErrorPort: number | undefined;
   #pairingExpiryTimer: NodeJS.Timeout | undefined;
   #cleanupWindowTheme: (() => void) | undefined;
+  #stopping = false;
+  #reconcileChain: Promise<void> = Promise.resolve();
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: MobileCompanionOptions) {
@@ -171,6 +176,7 @@ export class MobileCompanionModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#stopping = false;
     this.#hostId = ensureHostId(this.#companionDir);
     await this.#refreshLocalEndpoints();
 
@@ -190,6 +196,7 @@ export class MobileCompanionModule implements Module {
         this.#gateway?.revokeDeviceConnections(deviceId);
       },
       onChanged: () => {
+        if (this.#stopping) return;
         this.#syncPairingTimer();
         this.#updateMdnsAnnouncement();
         this.#pushState();
@@ -223,7 +230,9 @@ export class MobileCompanionModule implements Module {
     );
 
     const onLocalChanged = (): void => {
-      void this.#refreshLocalEndpoints().then(() => this.#pushState());
+      void this.#refreshLocalEndpoints().then(() => {
+        if (!this.#stopping) this.#pushState();
+      });
     };
 
     this.#unsubscribe.push(
@@ -246,23 +255,35 @@ export class MobileCompanionModule implements Module {
     );
 
     if (this.#config().enabled) {
-      await this.#startGateway();
+      try {
+        await this.#startGateway();
+      } catch (error) {
+        for (const off of this.#unsubscribe.splice(0)) off();
+        throw error;
+      }
     }
   }
 
   async stop(): Promise<void> {
+    this.#stopping = true;
     for (const off of this.#unsubscribe.splice(0)) off();
     this.#clearPairingTimer();
     this.#pairing?.closePairingWindow();
-    await this.#stopGateway();
-    this.#pairing?.flush();
-    this.#cleanupWindowTheme?.();
-    this.#cleanupWindowTheme = undefined;
-    this.#window?.destroy();
-    this.#window = undefined;
+    try {
+      await this.#reconcileChain.catch(() => undefined);
+      await this.#stopGateway();
+    } finally {
+      this.#clearPairingTimer();
+      this.#pairing?.flush();
+      this.#cleanupWindowTheme?.();
+      this.#cleanupWindowTheme = undefined;
+      this.#window?.destroy();
+      this.#window = undefined;
+    }
   }
 
   show(): void {
+    if (this.#stopping) return;
     if (this.#window && !this.#window.isDestroyed()) {
       this.#window.show();
       this.#window.focus();
@@ -482,21 +503,30 @@ export class MobileCompanionModule implements Module {
     }
   }
 
-  async #reconcileGateway(): Promise<void> {
-    const cfg = this.#config();
-    if (!cfg.enabled) {
-      this.#pairing?.closePairingWindow();
-      await this.#stopGateway();
-      this.#lastError = undefined;
-      this.#lastErrorCode = undefined;
-      this.#lastErrorPort = undefined;
-      return;
-    }
-    await this.#stopGateway();
-    await this.#startGateway();
+  #reconcileGateway(): Promise<void> {
+    const run = this.#reconcileChain
+      .catch(() => undefined)
+      .then(async () => {
+        if (this.#stopping) return;
+        const cfg = this.#config();
+        if (!cfg.enabled) {
+          this.#pairing?.closePairingWindow();
+          await this.#stopGateway();
+          this.#lastError = undefined;
+          this.#lastErrorCode = undefined;
+          this.#lastErrorPort = undefined;
+          return;
+        }
+        await this.#stopGateway();
+        if (this.#stopping) return;
+        await this.#startGateway();
+      });
+    this.#reconcileChain = run;
+    return run;
   }
 
   async #startGateway(): Promise<void> {
+    if (this.#stopping) return;
     const cfg = this.#config();
     this.#lastError = undefined;
     this.#lastErrorCode = undefined;
@@ -543,6 +573,10 @@ export class MobileCompanionModule implements Module {
 
     try {
       await gateway.start();
+      if (this.#stopping) {
+        await gateway.stop().catch(() => undefined);
+        return;
+      }
       this.#gateway = gateway;
     } catch (error) {
       this.#lastError = error instanceof Error ? error.message : String(error);
@@ -562,28 +596,75 @@ export class MobileCompanionModule implements Module {
       return;
     }
 
-    if (cfg.advertiseMdns) {
+    if (cfg.advertiseMdns && !this.#stopping) {
       const mdns = this.#options.mdnsFactory
         ? this.#options.mdnsFactory(this.#ctx?.log)
         : new MdnsResponder({ log: this.#ctx?.log });
       this.#mdns = mdns;
       const announcement = this.#buildMdnsAnnouncement();
       if (announcement) {
-        await mdns.start(announcement);
+        try {
+          await mdns.start(announcement);
+          if (this.#stopping && this.#mdns === mdns) {
+            this.#mdns = undefined;
+            await mdns.stop().catch(() => undefined);
+          }
+        } catch (error) {
+          if (this.#mdns === mdns) this.#mdns = undefined;
+          this.#ctx?.log.warn("companion.mdns_start_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
     }
   }
 
   async #stopGateway(): Promise<void> {
-    if (this.#mdns) {
-      const mdns = this.#mdns;
-      this.#mdns = undefined;
-      await mdns.stop();
+    const mdns = this.#mdns;
+    this.#mdns = undefined;
+    const gw = this.#gateway;
+    this.#gateway = undefined;
+    const tasks: Promise<void>[] = [];
+    if (mdns) {
+      tasks.push(
+        Promise.resolve()
+          .then(() => mdns.stop())
+          .catch((error: unknown) => {
+            this.#ctx?.log.warn("companion.mdns_stop_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }),
+      );
     }
-    if (this.#gateway) {
-      const gw = this.#gateway;
-      this.#gateway = undefined;
-      await gw.stop();
+    if (gw) {
+      tasks.push(
+        Promise.resolve()
+          .then(() => gw.stop())
+          .catch((error: unknown) => {
+            this.#ctx?.log.warn("companion.gateway_stop_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }),
+      );
+    }
+    if (tasks.length === 0) return;
+    const timeoutMs = this.#options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const outcome = await Promise.race([
+        Promise.all(tasks).then(() => "done" as const),
+        new Promise<"timeout">((resolve) => {
+          timer = setTimeout(() => resolve("timeout"), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (outcome === "timeout") {
+        this.#ctx?.log.warn("companion.stop_timeout", {
+          timeout_ms: timeoutMs,
+        });
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   }
 
