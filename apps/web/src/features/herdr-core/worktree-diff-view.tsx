@@ -1,6 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import {
+  Add01Icon,
   Alert01Icon,
+  ArrowDown01Icon,
   ArrowUp01Icon,
   Cancel01Icon,
   CheckmarkCircle02Icon,
@@ -24,6 +26,8 @@ import {
 } from "@hugeicons/core-free-icons";
 import { useMemo, useState, type FormEvent } from "react";
 
+import { desktopPlatform, type DesktopPlatform } from "@/app/desktop-shell";
+import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -54,6 +58,7 @@ export interface WorktreeDiffStepInViewProps {
   readonly terminal: HerdrCoreTerminal;
   readonly isDesktopLocalComputer: boolean;
   readonly desktopApi?: DesktopHerdrCoreApi;
+  readonly platformOverride?: DesktopPlatform;
   readonly onTakeOver?: () => void;
   readonly onSendToRoomChat?: (text: string) => boolean;
   readonly onRefreshWorkbench: () => void;
@@ -67,9 +72,34 @@ interface AnnotationAnchor {
   readonly snippet: readonly string[];
 }
 
+interface SavedDraftEntry {
+  readonly anchor: AnnotationAnchor;
+  readonly text: string;
+}
+
 interface ActionNotice {
   readonly tone: "success" | "warning" | "danger";
   readonly text: string;
+  readonly resumeDraft?: AnnotationAnchor;
+}
+
+/**
+ * Resolves the active desktop operating system so file manager labels show
+ * "Finder" on macOS, "Explorer" on Windows, and "Files" on Linux.
+ */
+function resolveFileManagerPlatform(
+  explicitPlatform?: DesktopPlatform,
+): DesktopPlatform {
+  if (explicitPlatform) return explicitPlatform;
+  const shellPlatform = desktopPlatform();
+  if (shellPlatform) return shellPlatform;
+  if (typeof navigator !== "undefined") {
+    const ua =
+      `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`.toLowerCase();
+    if (ua.includes("mac") || ua.includes("darwin")) return "darwin";
+    if (ua.includes("win")) return "win32";
+  }
+  return "linux";
 }
 
 function diffLineToneClass(kind: UnifiedDiffLine["kind"]): string {
@@ -87,7 +117,15 @@ function diffLineToneClass(kind: UnifiedDiffLine["kind"]): string {
   }
 }
 
-function fileChangeBadge(change: HerdrCoreWorktreeFileChange): string {
+function fileChangeBadge(
+  change: HerdrCoreWorktreeFileChange,
+  stagedOnly: boolean,
+): string {
+  if (stagedOnly) {
+    return change.index_status && change.index_status !== "."
+      ? change.index_status
+      : "M";
+  }
   if (change.untracked) return "?";
   if (change.staged && change.index_status !== ".") return change.index_status;
   if (change.worktree_status !== ".") return change.worktree_status;
@@ -117,17 +155,26 @@ function isSafeHttpUrl(rawUrl: string): boolean {
   }
 }
 
+function formatAnnotationLocation(anchor: AnnotationAnchor): string {
+  return anchor.lineNumber !== null
+    ? `${anchor.filePath}:${anchor.lineNumber}`
+    : anchor.filePath;
+}
+
 /**
  * Lightweight Git worktree Changes / Diff Step-In workbench embedded inside
- * `HerdrCoreWorkbench`. Shows branch/PR metadata, changed files or confined
- * workspace tree, interactive unified diff with line-level review annotations
- * routed back to the terminal or Room chat, and one-click Step-In actions.
+ * `HerdrCoreWorkbench`. Declares its own `@container` so the file list and
+ * diff pane never squish at 720–920px outer workbench widths, keeps diff code
+ * lines selectable and copyable with a dedicated gutter `+` annotation button,
+ * preserves unsent review drafts across line switches, and keeps sub-tab state
+ * consistent.
  */
 export function WorktreeDiffStepInView({
   client,
   terminal,
   isDesktopLocalComputer,
   desktopApi,
+  platformOverride,
   onTakeOver,
   onSendToRoomChat,
   onRefreshWorkbench,
@@ -142,6 +189,14 @@ export function WorktreeDiffStepInView({
   const resolvedFallbackCwd = worktreeLabelPath || terminalCurrentCwd(terminal);
   const supportsWorktreeApi = Boolean(client.getWorktreeStatus);
 
+  const fileManagerPlatform = resolveFileManagerPlatform(platformOverride);
+  const fileManagerLabel =
+    fileManagerPlatform === "darwin"
+      ? t(m.openInFinder)
+      : fileManagerPlatform === "win32"
+        ? t(m.openInExplorer)
+        : t(m.openInFiles);
+
   const [paneTab, setPaneTab] = useState<"changes" | "files">("changes");
   const [selectedDiffPath, setSelectedDiffPath] = useState<string>("");
   const [stagedOnly, setStagedOnly] = useState(false);
@@ -150,6 +205,9 @@ export function WorktreeDiffStepInView({
   const [previewFilePath, setPreviewFilePath] = useState<string | null>(null);
   const [annotation, setAnnotation] = useState<AnnotationAnchor | null>(null);
   const [commentText, setCommentText] = useState("");
+  const [draftsByLineId, setDraftsByLineId] = useState<
+    Readonly<Record<string, SavedDraftEntry>>
+  >({});
   const [sendingAnnotation, setSendingAnnotation] = useState(false);
   const [openingApp, setOpeningApp] = useState<DesktopWorktreeOpenApp | null>(
     null,
@@ -193,6 +251,19 @@ export function WorktreeDiffStepInView({
   const statusData: HerdrCoreWorktreeStatusResponse | undefined =
     statusQuery.data;
   const worktreePath = statusData?.worktree.path || resolvedFallbackCwd;
+
+  // Strictly filter the file list when the Staged sub-filter is active so the
+  // left sidebar always matches the diff pane.
+  const visibleChangedFiles = useMemo(() => {
+    const files = statusData?.files ?? [];
+    return stagedOnly ? files.filter((change) => change.staged) : files;
+  }, [stagedOnly, statusData?.files]);
+
+  const effectiveSelectedDiffPath =
+    selectedDiffPath &&
+    visibleChangedFiles.some((change) => change.path === selectedDiffPath)
+      ? selectedDiffPath
+      : "";
 
   const treeQuery = useQuery({
     queryKey: [
@@ -257,9 +328,9 @@ export function WorktreeDiffStepInView({
     () =>
       parseUnifiedDiff(
         statusData?.diff ?? "",
-        statusData?.diff_path || selectedDiffPath,
+        statusData?.diff_path || effectiveSelectedDiffPath,
       ),
-    [selectedDiffPath, statusData?.diff, statusData?.diff_path],
+    [effectiveSelectedDiffPath, statusData?.diff, statusData?.diff_path],
   );
 
   const canOpenLocally = Boolean(
@@ -277,6 +348,53 @@ export function WorktreeDiffStepInView({
   const prInfo = statusData?.pr ?? statusData?.worktree.pr ?? null;
   const prHref = prInfo && isSafeHttpUrl(prInfo.url) ? prInfo.url : null;
 
+  function persistCurrentDraftIfNonEmpty(
+    currentAnchor: AnnotationAnchor | null,
+    currentText: string,
+  ): boolean {
+    if (!currentAnchor) return false;
+    const hasDraft = currentText.trim().length > 0;
+    setDraftsByLineId((prev) => {
+      if (!hasDraft) {
+        if (!(currentAnchor.lineId in prev)) return prev;
+        const next = { ...prev };
+        delete next[currentAnchor.lineId];
+        return next;
+      }
+      return {
+        ...prev,
+        [currentAnchor.lineId]: { anchor: currentAnchor, text: currentText },
+      };
+    });
+    return hasDraft;
+  }
+
+  function clearLineDraft(lineId: string) {
+    setDraftsByLineId((prev) => {
+      if (!(lineId in prev)) return prev;
+      const next = { ...prev };
+      delete next[lineId];
+      return next;
+    });
+  }
+
+  function updateCommentText(nextText: string) {
+    setCommentText(nextText);
+    if (!annotation) return;
+    setDraftsByLineId((prev) => {
+      if (nextText.trim().length === 0) {
+        if (!(annotation.lineId in prev)) return prev;
+        const next = { ...prev };
+        delete next[annotation.lineId];
+        return next;
+      }
+      return {
+        ...prev,
+        [annotation.lineId]: { anchor: annotation, text: nextText },
+      };
+    });
+  }
+
   function openLineAnnotation(
     file: UnifiedDiffFile,
     line: UnifiedDiffLine,
@@ -284,19 +402,70 @@ export function WorktreeDiffStepInView({
   ) {
     if (line.kind === "meta" || line.kind === "hunk") return;
     if (annotation?.lineId === line.id) {
+      const preserved = persistCurrentDraftIfNonEmpty(annotation, commentText);
       setAnnotation(null);
       setCommentText("");
+      if (preserved) {
+        setNotice({
+          resumeDraft: annotation,
+          text: t(m.annotateDraftSavedNotice, {
+            location: formatAnnotationLocation(annotation),
+          }),
+          tone: "warning",
+        });
+      }
       return;
     }
+
+    const previousAnchor = annotation;
+    const preservedPrevious = persistCurrentDraftIfNonEmpty(
+      previousAnchor,
+      commentText,
+    );
     const side: "old" | "new" = line.kind === "remove" ? "old" : "new";
     const lineNumber = side === "old" ? line.oldLine : line.newLine;
-    setAnnotation({
+    const nextAnchor: AnnotationAnchor = {
       lineId: line.id,
       filePath: file.filePath,
       lineNumber,
       side,
       snippet: collectDiffSnippet(file.lines, lineIdx, 2),
-    });
+    };
+    const existingDraft = draftsByLineId[line.id]?.text ?? "";
+    setAnnotation(nextAnchor);
+    setCommentText(existingDraft);
+    if (preservedPrevious && previousAnchor) {
+      setNotice({
+        resumeDraft: previousAnchor,
+        text: t(m.annotateDraftSavedNotice, {
+          location: formatAnnotationLocation(previousAnchor),
+        }),
+        tone: "warning",
+      });
+    } else {
+      setNotice(null);
+    }
+  }
+
+  function resumeSavedDraft(anchor: AnnotationAnchor) {
+    const saved = draftsByLineId[anchor.lineId];
+    if (!saved) {
+      setNotice(null);
+      return;
+    }
+    if (annotation && annotation.lineId !== anchor.lineId) {
+      persistCurrentDraftIfNonEmpty(annotation, commentText);
+    }
+    setAnnotation(saved.anchor);
+    setCommentText(saved.text);
+    setNotice(null);
+  }
+
+  function discardCurrentDraft() {
+    if (annotation) {
+      clearLineDraft(annotation.lineId);
+    }
+    setAnnotation(null);
     setCommentText("");
     setNotice(null);
   }
@@ -318,7 +487,7 @@ export function WorktreeDiffStepInView({
   ) {
     event?.preventDefault();
     const formatted = buildFormattedAnnotation();
-    if (!formatted || !isLive || sendingAnnotation) return;
+    if (!formatted || !isLive || sendingAnnotation || !annotation) return;
     setSendingAnnotation(true);
     setNotice(null);
     try {
@@ -326,6 +495,7 @@ export function WorktreeDiffStepInView({
         address: terminal.address,
         text: formatted,
       });
+      clearLineDraft(annotation.lineId);
       setAnnotation(null);
       setCommentText("");
       setNotice({
@@ -345,9 +515,10 @@ export function WorktreeDiffStepInView({
 
   function handleSendAnnotationToRoomChat() {
     const formatted = buildFormattedAnnotation();
-    if (!formatted || !onSendToRoomChat) return;
+    if (!formatted || !onSendToRoomChat || !annotation) return;
     const inserted = onSendToRoomChat(formatted);
     if (inserted) {
+      clearLineDraft(annotation.lineId);
       setAnnotation(null);
       setCommentText("");
       setNotice({
@@ -379,7 +550,7 @@ export function WorktreeDiffStepInView({
         ? t(m.openInVsCode)
         : app === "cursor"
           ? t(m.openInCursor)
-          : t(m.openInFinder);
+          : fileManagerLabel;
     try {
       const result = await desktopApi.openWorktreeInApp({
         path: worktreePath,
@@ -412,6 +583,12 @@ export function WorktreeDiffStepInView({
     }
   }
 
+  function handleCopyWorktreePath() {
+    if (!worktreePath) return;
+    clipboard.copy(worktreePath);
+    setNotice({ tone: "success", text: t(m.worktreePathCopied) });
+  }
+
   async function handleRemoveWorktree(force: boolean) {
     if (!client.removeWorktree || !worktreePath || removingWorktree) return;
     setRemovingWorktree(true);
@@ -437,10 +614,42 @@ export function WorktreeDiffStepInView({
     }
   }
 
+  const openInMenuItems: ActionMenuItem[] = [];
+  if (canOpenLocally) {
+    openInMenuItems.push(
+      {
+        disabled: openingApp !== null,
+        icon: <Icon icon={SourceCodeIcon} size={13} />,
+        label: t(m.openInVsCode),
+        onSelect: () => void handleOpenInApp("vscode"),
+      },
+      {
+        disabled: openingApp !== null,
+        icon: <Icon icon={SourceCodeIcon} size={13} />,
+        label: t(m.openInCursor),
+        onSelect: () => void handleOpenInApp("cursor"),
+      },
+      {
+        disabled: openingApp !== null,
+        icon: <Icon icon={FolderOpenIcon} size={13} />,
+        label: fileManagerLabel,
+        onSelect: () => void handleOpenInApp("finder"),
+      },
+    );
+  }
+  if (worktreePath) {
+    openInMenuItems.push({
+      icon: <Icon icon={ClipboardCopyIcon} size={13} />,
+      label: t(m.copyWorktreePath),
+      onSelect: handleCopyWorktreePath,
+      separatorBefore: canOpenLocally,
+    });
+  }
+
   if (isRemoteTerminal) {
     return (
       <div
-        className="flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-border bg-muted/25 px-4 py-8 text-center"
+        className="@container flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-border bg-muted/25 px-4 py-8 text-center"
         data-testid="worktree-diff-remote-unsupported"
       >
         <Icon
@@ -461,7 +670,7 @@ export function WorktreeDiffStepInView({
   if (removedWorktreePath) {
     return (
       <div
-        className="flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-border bg-muted/25 px-4 py-8 text-center"
+        className="@container flex flex-1 flex-col items-center justify-center gap-2 rounded-lg border border-border bg-muted/25 px-4 py-8 text-center"
         data-testid="worktree-removed-state"
       >
         <Icon
@@ -481,7 +690,7 @@ export function WorktreeDiffStepInView({
 
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col gap-2"
+      className="@container flex min-h-0 flex-1 flex-col gap-2"
       data-testid="worktree-diff-stepin"
     >
       {/* Top Step-In action & metadata toolbar */}
@@ -542,7 +751,7 @@ export function WorktreeDiffStepInView({
           ) : null}
         </div>
 
-        {/* One-click Step-In actions */}
+        {/* Consolidated Step-In toolbar */}
         <div className="flex flex-wrap items-center gap-1">
           {isLive && onTakeOver ? (
             <Button
@@ -556,42 +765,23 @@ export function WorktreeDiffStepInView({
             </Button>
           ) : null}
 
-          {canOpenLocally ? (
-            <>
-              <Button
-                data-testid="stepin-open-vscode"
-                disabled={openingApp !== null}
-                loading={openingApp === "vscode"}
-                onClick={() => void handleOpenInApp("vscode")}
-                size="compact"
-                tone="secondary"
-              >
-                <Icon icon={SourceCodeIcon} size={12} />
-                <span>{t(m.openInVsCode)}</span>
-              </Button>
-              <Button
-                data-testid="stepin-open-cursor"
-                disabled={openingApp !== null}
-                loading={openingApp === "cursor"}
-                onClick={() => void handleOpenInApp("cursor")}
-                size="compact"
-                tone="secondary"
-              >
-                <Icon icon={SourceCodeIcon} size={12} />
-                <span>{t(m.openInCursor)}</span>
-              </Button>
-              <Button
-                data-testid="stepin-open-finder"
-                disabled={openingApp !== null}
-                loading={openingApp === "finder"}
-                onClick={() => void handleOpenInApp("finder")}
-                size="compact"
-                tone="secondary"
-              >
-                <Icon icon={FolderOpenIcon} size={12} />
-                <span>{t(m.openInFinder)}</span>
-              </Button>
-            </>
+          {openInMenuItems.length > 0 ? (
+            <ActionMenu
+              buttonClassName="inline-flex h-7 items-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              items={openInMenuItems}
+              label={t(m.openInMenuLabel)}
+              menuClassName="app-popover-card fixed z-[100] w-[210px] p-1"
+              trigger={
+                <span
+                  className="inline-flex items-center gap-1"
+                  data-testid="stepin-open-in-menu"
+                >
+                  <Icon icon={FolderOpenIcon} size={12} />
+                  <span>{t(m.openInMenu)}</span>
+                  <Icon icon={ArrowDown01Icon} size={11} />
+                </span>
+              }
+            />
           ) : null}
 
           <Button
@@ -692,7 +882,7 @@ export function WorktreeDiffStepInView({
         </div>
       ) : null}
 
-      {/* Transient action notice */}
+      {/* Transient action / saved-draft notice */}
       {notice ? (
         <div
           className={cn(
@@ -707,15 +897,28 @@ export function WorktreeDiffStepInView({
           role={notice.tone === "danger" ? "alert" : "status"}
         >
           <span className="min-w-0 flex-1 break-words">{notice.text}</span>
-          <button
-            aria-label={t(m.dismissNotice)}
-            className="shrink-0 rounded p-0.5 opacity-75 hover:opacity-100"
-            data-voice-close
-            onClick={() => setNotice(null)}
-            type="button"
-          >
-            <Icon icon={Cancel01Icon} size={12} />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            {notice.resumeDraft ? (
+              <Button
+                data-testid="worktree-resume-draft-btn"
+                onClick={() => resumeSavedDraft(notice.resumeDraft!)}
+                size="compact"
+                tone="secondary"
+                type="button"
+              >
+                {t(m.annotateDraftResume)}
+              </Button>
+            ) : null}
+            <button
+              aria-label={t(m.dismissNotice)}
+              className="shrink-0 rounded p-0.5 opacity-75 hover:opacity-100"
+              data-voice-close
+              onClick={() => setNotice(null)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          </div>
         </div>
       ) : null}
 
@@ -764,9 +967,12 @@ export function WorktreeDiffStepInView({
           </p>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col gap-2 @[640px]:flex-row">
+        <div
+          className="flex min-h-0 flex-1 flex-col gap-2 @[680px]:flex-row"
+          data-testid="worktree-diff-split"
+        >
           {/* Left pane: Changed files list OR Read-only Workspace Tree */}
-          <div className="flex max-h-56 min-h-0 flex-col gap-1.5 overflow-hidden rounded-lg border border-border bg-muted/20 p-2 @[640px]:max-h-none @[640px]:w-56 @[640px]:shrink-0">
+          <div className="flex max-h-56 min-h-0 flex-col gap-1.5 overflow-hidden rounded-lg border border-border bg-muted/20 p-2 @[680px]:max-h-none @[680px]:w-56 @[680px]:shrink-0">
             <div className="flex items-center gap-1 rounded-md bg-muted/60 p-0.5">
               <button
                 aria-pressed={paneTab === "changes"}
@@ -812,6 +1018,7 @@ export function WorktreeDiffStepInView({
                         ? "border-foreground/40 bg-card text-foreground"
                         : "border-border text-muted-foreground hover:text-foreground",
                     )}
+                    data-testid="worktree-filter-unstaged"
                     onClick={() => setStagedOnly(false)}
                     type="button"
                   >
@@ -825,7 +1032,18 @@ export function WorktreeDiffStepInView({
                         ? "border-foreground/40 bg-card text-foreground"
                         : "border-border text-muted-foreground hover:text-foreground",
                     )}
-                    onClick={() => setStagedOnly(true)}
+                    data-testid="worktree-filter-staged"
+                    onClick={() => {
+                      setStagedOnly(true);
+                      if (
+                        selectedDiffPath &&
+                        !statusData.files.some(
+                          (f) => f.path === selectedDiffPath && f.staged,
+                        )
+                      ) {
+                        setSelectedDiffPath("");
+                      }
+                    }}
                     type="button"
                   >
                     {t(m.worktreeStaged)}
@@ -834,28 +1052,31 @@ export function WorktreeDiffStepInView({
 
                 <div className="workspace-scrollbar flex min-h-0 flex-1 flex-col gap-0.5 overflow-auto">
                   <button
-                    aria-pressed={selectedDiffPath === ""}
+                    aria-pressed={effectiveSelectedDiffPath === ""}
                     className={cn(
                       "flex items-center justify-between gap-1.5 rounded-md px-2 py-1 text-left text-[11px] transition-colors",
-                      selectedDiffPath === ""
+                      effectiveSelectedDiffPath === ""
                         ? "bg-card font-medium text-foreground shadow-outline"
                         : "text-muted-foreground hover:bg-muted/60 hover:text-foreground",
                     )}
+                    data-testid="worktree-all-changes-btn"
                     onClick={() => {
+                      persistCurrentDraftIfNonEmpty(annotation, commentText);
                       setSelectedDiffPath("");
                       setAnnotation(null);
+                      setCommentText("");
                     }}
                     type="button"
                   >
                     <span className="truncate">{t(m.worktreeAllChanges)}</span>
                     <span className="shrink-0 font-mono text-[10px] tabular-nums">
-                      {statusData.files.length}
+                      {visibleChangedFiles.length}
                     </span>
                   </button>
 
-                  {statusData.files.map((change) => {
-                    const code = fileChangeBadge(change);
-                    const active = selectedDiffPath === change.path;
+                  {visibleChangedFiles.map((change) => {
+                    const code = fileChangeBadge(change, stagedOnly);
+                    const active = effectiveSelectedDiffPath === change.path;
                     return (
                       <button
                         aria-pressed={active}
@@ -868,8 +1089,13 @@ export function WorktreeDiffStepInView({
                         data-testid={`worktree-changed-file-${change.path}`}
                         key={change.path}
                         onClick={() => {
+                          persistCurrentDraftIfNonEmpty(
+                            annotation,
+                            commentText,
+                          );
                           setSelectedDiffPath(change.path);
                           setAnnotation(null);
+                          setCommentText("");
                         }}
                         title={change.path}
                         type="button"
@@ -999,51 +1225,94 @@ export function WorktreeDiffStepInView({
             )}
           </div>
 
-          {/* Right pane: Unified Diff with click-to-annotate OR Read-only File Preview */}
+          {/* Right pane: Files preview/empty OR Unified Diff with selectable lines */}
           <div className="flex min-h-[220px] min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-border bg-card">
-            {paneTab === "files" && previewFilePath ? (
-              <div className="flex min-h-0 flex-1 flex-col">
-                <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-1.5 text-xs">
-                  <span className="truncate font-mono font-medium text-foreground">
-                    {previewFilePath}
-                  </span>
+            {paneTab === "files" ? (
+              previewFilePath ? (
+                <div className="flex min-h-0 flex-1 flex-col">
+                  <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/30 px-3 py-1.5 text-xs">
+                    <span className="truncate font-mono font-medium text-foreground">
+                      {previewFilePath}
+                    </span>
+                    <Button
+                      data-testid="worktree-close-file-preview"
+                      data-voice-close
+                      onClick={() => setPreviewFilePath(null)}
+                      size="compact"
+                      tone="ghost"
+                    >
+                      {t(m.worktreeFilesClosePreview)}
+                    </Button>
+                  </div>
+                  {fileQuery.isPending ? (
+                    <div className="flex flex-1 flex-col gap-2 p-3">
+                      <Skeleton className="h-4 w-3/4 rounded" />
+                      <Skeleton className="h-4 w-2/3 rounded" />
+                    </div>
+                  ) : fileQuery.error ? (
+                    <p className="p-3 text-xs text-[var(--app-status-danger-text)]">
+                      {fileQuery.error instanceof Error
+                        ? fileQuery.error.message
+                        : String(fileQuery.error)}
+                    </p>
+                  ) : fileQuery.data?.is_binary ? (
+                    <p className="p-4 text-xs text-muted-foreground">
+                      {t(m.worktreeFileBinary, {
+                        bytes: fileQuery.data.size_bytes,
+                      })}
+                    </p>
+                  ) : (
+                    <div className="workspace-scrollbar flex-1 overflow-auto p-3 font-mono text-xs leading-5 text-foreground">
+                      {fileQuery.data?.truncated ? (
+                        <p className="mb-2 rounded bg-[var(--app-status-warning-surface)] px-2 py-1 text-[11px] text-[var(--app-status-warning-text)]">
+                          {t(m.worktreeFileTruncated)}
+                        </p>
+                      ) : null}
+                      <pre className="m-0 select-text whitespace-pre">
+                        {fileQuery.data?.content ?? ""}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div
+                  className="flex flex-1 flex-col items-center justify-center gap-2 px-4 py-8 text-center"
+                  data-testid="worktree-files-empty-preview"
+                >
+                  <Icon
+                    className="text-muted-foreground"
+                    icon={File01Icon}
+                    size={20}
+                  />
+                  <p className="max-w-xs text-xs text-muted-foreground">
+                    {t(m.worktreeFilesSelectPrompt)}
+                  </p>
                   <Button
-                    onClick={() => setPreviewFilePath(null)}
+                    onClick={() => setPaneTab("changes")}
                     size="compact"
-                    tone="ghost"
+                    tone="secondary"
+                    type="button"
                   >
-                    {t(m.worktreeFileBackToDiff)}
+                    {t(m.worktreeFilesViewChanges)}
                   </Button>
                 </div>
-                {fileQuery.isPending ? (
-                  <div className="flex flex-1 flex-col gap-2 p-3">
-                    <Skeleton className="h-4 w-3/4 rounded" />
-                    <Skeleton className="h-4 w-2/3 rounded" />
-                  </div>
-                ) : fileQuery.error ? (
-                  <p className="p-3 text-xs text-[var(--app-status-danger-text)]">
-                    {fileQuery.error instanceof Error
-                      ? fileQuery.error.message
-                      : String(fileQuery.error)}
-                  </p>
-                ) : fileQuery.data?.is_binary ? (
-                  <p className="p-4 text-xs text-muted-foreground">
-                    {t(m.worktreeFileBinary, {
-                      bytes: fileQuery.data.size_bytes,
-                    })}
-                  </p>
-                ) : (
-                  <div className="workspace-scrollbar flex-1 overflow-auto p-3 font-mono text-xs leading-5 text-foreground">
-                    {fileQuery.data?.truncated ? (
-                      <p className="mb-2 rounded bg-[var(--app-status-warning-surface)] px-2 py-1 text-[11px] text-[var(--app-status-warning-text)]">
-                        {t(m.worktreeFileTruncated)}
-                      </p>
-                    ) : null}
-                    <pre className="m-0 whitespace-pre">
-                      {fileQuery.data?.content ?? ""}
-                    </pre>
-                  </div>
-                )}
+              )
+            ) : stagedOnly && visibleChangedFiles.length === 0 ? (
+              <div
+                className="flex flex-1 flex-col items-center justify-center gap-1.5 px-4 py-8 text-center"
+                data-testid="worktree-staged-empty-state"
+              >
+                <Icon
+                  className="text-muted-foreground"
+                  icon={GitBranchIcon}
+                  size={20}
+                />
+                <h4 className="text-xs font-semibold text-foreground">
+                  {t(m.worktreeNoStagedChangesTitle)}
+                </h4>
+                <p className="max-w-xs text-[11px] text-muted-foreground">
+                  {t(m.worktreeNoStagedChangesBody)}
+                </p>
               </div>
             ) : statusData.files.length === 0 && !statusData.diff.trim() ? (
               <div
@@ -1108,50 +1377,83 @@ export function WorktreeDiffStepInView({
                           const isAnnotatable =
                             line.kind !== "meta" && line.kind !== "hunk";
                           const isSelectedLine = annotation?.lineId === line.id;
+                          const hasSavedDraft = Boolean(
+                            draftsByLineId[line.id]?.text.trim(),
+                          );
                           const displayLineNo =
-                            line.newLine ?? line.oldLine ?? null;
+                            line.newLine ?? line.oldLine ?? lineIdx + 1;
                           return (
                             <div key={line.id}>
                               {isAnnotatable ? (
-                                <button
-                                  aria-expanded={isSelectedLine}
-                                  aria-label={t(m.annotateLineButton, {
-                                    line: displayLineNo ?? lineIdx + 1,
-                                  })}
+                                <div
                                   className={cn(
-                                    "group grid w-full min-w-max grid-cols-[2.5rem_2.5rem_1fr] items-baseline text-left transition-colors hover:brightness-95 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                                    "group grid w-full min-w-max grid-cols-[1.75rem_2.5rem_2.5rem_1fr] items-center transition-colors hover:bg-muted/60",
                                     diffLineToneClass(line.kind),
                                     isSelectedLine &&
                                       "ring-1 ring-inset ring-ring",
                                   )}
                                   data-testid={`diff-line-${line.id}`}
-                                  onClick={() =>
-                                    openLineAnnotation(file, line, lineIdx)
-                                  }
-                                  type="button"
                                 >
+                                  <span className="flex select-none items-center justify-center">
+                                    <button
+                                      aria-expanded={isSelectedLine}
+                                      aria-label={
+                                        hasSavedDraft
+                                          ? t(m.annotateLineHasDraft, {
+                                              line: displayLineNo,
+                                            })
+                                          : t(m.annotateLineButton, {
+                                              line: displayLineNo,
+                                            })
+                                      }
+                                      className={cn(
+                                        "flex size-6 items-center justify-center rounded transition-opacity focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                                        isSelectedLine || hasSavedDraft
+                                          ? "opacity-100"
+                                          : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100",
+                                        hasSavedDraft && !isSelectedLine
+                                          ? "bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]"
+                                          : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                                      )}
+                                      data-testid={`diff-line-annotate-${line.id}`}
+                                      onClick={() =>
+                                        openLineAnnotation(file, line, lineIdx)
+                                      }
+                                      type="button"
+                                    >
+                                      <Icon
+                                        icon={
+                                          hasSavedDraft
+                                            ? Comment01Icon
+                                            : Add01Icon
+                                        }
+                                        size={12}
+                                      />
+                                    </button>
+                                  </span>
                                   <span className="select-none px-1.5 text-right text-[10px] text-muted-foreground/80 tabular-nums">
                                     {line.oldLine ?? ""}
                                   </span>
                                   <span className="select-none border-r border-border/50 px-1.5 text-right text-[10px] text-muted-foreground/80 tabular-nums">
                                     {line.newLine ?? ""}
                                   </span>
-                                  <span className="whitespace-pre px-2.5">
+                                  <code className="select-text whitespace-pre px-2.5 font-mono">
                                     {line.raw || " "}
-                                  </span>
-                                </button>
+                                  </code>
+                                </div>
                               ) : (
                                 <div
                                   className={cn(
-                                    "grid min-w-max grid-cols-[2.5rem_2.5rem_1fr]",
+                                    "grid min-w-max grid-cols-[1.75rem_2.5rem_2.5rem_1fr]",
                                     diffLineToneClass(line.kind),
                                   )}
                                 >
+                                  <span className="select-none" />
                                   <span className="select-none px-1.5" />
                                   <span className="select-none border-r border-border/50 px-1.5" />
-                                  <span className="whitespace-pre px-2.5">
+                                  <code className="select-text whitespace-pre px-2.5 font-mono">
                                     {line.raw || " "}
-                                  </span>
+                                  </code>
                                 </div>
                               )}
 
@@ -1167,9 +1469,7 @@ export function WorktreeDiffStepInView({
                                     <span className="font-mono text-[11px] font-medium text-foreground">
                                       {t(m.annotateLineTitle, {
                                         location:
-                                          annotation.lineNumber !== null
-                                            ? `${annotation.filePath}:${annotation.lineNumber}`
-                                            : annotation.filePath,
+                                          formatAnnotationLocation(annotation),
                                       })}
                                     </span>
                                     <button
@@ -1177,8 +1477,28 @@ export function WorktreeDiffStepInView({
                                       className="rounded p-0.5 text-muted-foreground hover:text-foreground"
                                       data-voice-close
                                       onClick={() => {
+                                        const preserved =
+                                          persistCurrentDraftIfNonEmpty(
+                                            annotation,
+                                            commentText,
+                                          );
                                         setAnnotation(null);
                                         setCommentText("");
+                                        if (preserved) {
+                                          setNotice({
+                                            resumeDraft: annotation,
+                                            text: t(
+                                              m.annotateDraftSavedNotice,
+                                              {
+                                                location:
+                                                  formatAnnotationLocation(
+                                                    annotation,
+                                                  ),
+                                              },
+                                            ),
+                                            tone: "warning",
+                                          });
+                                        }
                                       }}
                                       type="button"
                                     >
@@ -1191,7 +1511,7 @@ export function WorktreeDiffStepInView({
                                     data-testid="diff-annotation-input"
                                     disabled={sendingAnnotation}
                                     onChange={(event) =>
-                                      setCommentText(event.target.value)
+                                      updateCommentText(event.target.value)
                                     }
                                     onKeyDown={(event) => {
                                       if (
@@ -1210,55 +1530,76 @@ export function WorktreeDiffStepInView({
                                     rows={2}
                                     value={commentText}
                                   />
-                                  <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5">
-                                    <Button
-                                      data-testid="diff-annotation-copy"
-                                      disabled={!commentText.trim()}
-                                      onClick={handleCopyAnnotation}
-                                      size="compact"
-                                      tone="ghost"
-                                    >
-                                      <Icon
-                                        icon={
-                                          clipboard.state.status === "copied"
-                                            ? Tick02Icon
-                                            : ClipboardCopyIcon
-                                        }
-                                        size={12}
-                                      />
-                                      <span>{t(m.annotateCopy)}</span>
-                                    </Button>
-                                    {onSendToRoomChat ? (
+                                  <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
+                                    <div>
+                                      {commentText.trim() ? (
+                                        <Button
+                                          data-testid="diff-annotation-discard"
+                                          data-voice-risk="never"
+                                          onClick={discardCurrentDraft}
+                                          size="compact"
+                                          tone="ghost"
+                                          type="button"
+                                        >
+                                          {t(m.annotateDraftDiscard)}
+                                        </Button>
+                                      ) : null}
+                                    </div>
+                                    <div className="flex flex-wrap items-center justify-end gap-1.5">
                                       <Button
-                                        data-testid="diff-annotation-send-room"
-                                        data-voice-risk="never"
+                                        data-testid="diff-annotation-copy"
                                         disabled={!commentText.trim()}
-                                        onClick={handleSendAnnotationToRoomChat}
+                                        onClick={handleCopyAnnotation}
                                         size="compact"
-                                        tone="secondary"
+                                        tone="ghost"
                                       >
-                                        <Icon icon={Message01Icon} size={12} />
-                                        <span>
-                                          {t(m.annotateSendToRoomChat)}
-                                        </span>
+                                        <Icon
+                                          icon={
+                                            clipboard.state.status === "copied"
+                                              ? Tick02Icon
+                                              : ClipboardCopyIcon
+                                          }
+                                          size={12}
+                                        />
+                                        <span>{t(m.annotateCopy)}</span>
                                       </Button>
-                                    ) : null}
-                                    {isLive ? (
-                                      <Button
-                                        data-testid="diff-annotation-send-terminal"
-                                        data-voice-risk="never"
-                                        disabled={!commentText.trim()}
-                                        loading={sendingAnnotation}
-                                        size="compact"
-                                        tone="primary"
-                                        type="submit"
-                                      >
-                                        <Icon icon={SentIcon} size={12} />
-                                        <span>
-                                          {t(m.annotateSendToTerminal)}
-                                        </span>
-                                      </Button>
-                                    ) : null}
+                                      {onSendToRoomChat ? (
+                                        <Button
+                                          data-testid="diff-annotation-send-room"
+                                          data-voice-risk="never"
+                                          disabled={!commentText.trim()}
+                                          onClick={
+                                            handleSendAnnotationToRoomChat
+                                          }
+                                          size="compact"
+                                          tone="secondary"
+                                        >
+                                          <Icon
+                                            icon={Message01Icon}
+                                            size={12}
+                                          />
+                                          <span>
+                                            {t(m.annotateSendToRoomChat)}
+                                          </span>
+                                        </Button>
+                                      ) : null}
+                                      {isLive ? (
+                                        <Button
+                                          data-testid="diff-annotation-send-terminal"
+                                          data-voice-risk="never"
+                                          disabled={!commentText.trim()}
+                                          loading={sendingAnnotation}
+                                          size="compact"
+                                          tone="primary"
+                                          type="submit"
+                                        >
+                                          <Icon icon={SentIcon} size={12} />
+                                          <span>
+                                            {t(m.annotateSendToTerminal)}
+                                          </span>
+                                        </Button>
+                                      ) : null}
+                                    </div>
                                   </div>
                                 </form>
                               ) : null}

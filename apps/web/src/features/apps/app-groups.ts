@@ -36,6 +36,12 @@ export const WEB_SEARCH_FILTER = {
   label: m.filterWebSearch,
 };
 
+/** The Connectors tab for inbound webhooks, beside Web search. */
+export const WEBHOOKS_FILTER = {
+  id: "webhooks",
+  label: m.filterWebhooks,
+};
+
 export const APP_GROUPS: readonly AppGroup[] = [
   {
     id: "mail-calendar",

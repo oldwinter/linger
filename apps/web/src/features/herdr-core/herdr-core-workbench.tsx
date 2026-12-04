@@ -9,6 +9,8 @@ import {
   Folder01Icon,
   GitBranchIcon,
   Layers01Icon,
+  MaximizeScreenIcon,
+  MinimizeScreenIcon,
   RefreshIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
@@ -24,6 +26,7 @@ import {
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import type { TeamHubApi } from "@/features/teamhub/teamhub-api";
 import { commonMessages } from "@/i18n/common.messages";
@@ -74,7 +77,10 @@ export interface HerdrCoreWorkbenchProps {
   readonly computerId: string;
   readonly isDesktopLocalComputer?: boolean;
   readonly embedded?: boolean;
+  readonly fullscreen?: boolean;
+  readonly onToggleFullscreen?: () => void;
   readonly roomId?: string;
+  readonly tenantId?: string;
   readonly defaultWorkItemId?: string;
   readonly initialAddress?: string;
   readonly client?: HerdrCoreClient;
@@ -87,7 +93,10 @@ export function HerdrCoreWorkbench({
   computerId,
   isDesktopLocalComputer = false,
   embedded = false,
+  fullscreen: controlledFullscreen,
+  onToggleFullscreen,
   roomId,
+  tenantId,
   defaultWorkItemId = "",
   initialAddress,
   client: providedClient,
@@ -162,7 +171,18 @@ export function HerdrCoreWorkbench({
     initialAddress ? "detail" : "list",
   );
   const [launchOpen, setLaunchOpen] = useState(false);
+  const [internalFullscreen, setInternalFullscreen] = useState(false);
   const [launching, setLaunching] = useState(false);
+  const isFullscreen = onToggleFullscreen
+    ? Boolean(controlledFullscreen)
+    : internalFullscreen;
+  const handleToggleFullscreen = () => {
+    if (onToggleFullscreen) {
+      onToggleFullscreen();
+    } else {
+      setInternalFullscreen((prev) => !prev);
+    }
+  };
   const [launchError, setLaunchError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [syncingAddress, setSyncingAddress] = useState<string | null>(null);
@@ -456,6 +476,22 @@ export function HerdrCoreWorkbench({
   const selectedCwd = selectedTerminal
     ? terminalCurrentCwd(selectedTerminal)
     : "";
+  const recentCwds = useMemo(() => {
+    const seen = new Set<string>();
+    const dirs: string[] = [];
+    const add = (dir?: string | null) => {
+      const trimmed = dir?.trim();
+      if (!trimmed || seen.has(trimmed)) return;
+      seen.add(trimmed);
+      dirs.push(trimmed);
+    };
+    add(selectedCwd);
+    for (const term of allTerminals) {
+      add(term.labels["linger.worktree"]);
+      add(terminalCurrentCwd(term));
+    }
+    return dirs;
+  }, [allTerminals, selectedCwd]);
   const selectedSpace = selectedTerminal
     ? (selectedTerminal.labels["herdr.space"] ??
       herdrAppDoc.spaces.find((s) =>
@@ -468,12 +504,13 @@ export function HerdrCoreWorkbench({
   const selectedWorktreeBranch =
     selectedTerminal?.labels["linger.worktree_branch"]?.trim();
 
-  return (
+  const workbenchContent = (
     <div
       className={cn(
         "@container flex h-full min-h-0 w-full min-w-0 flex-col bg-card text-foreground",
         className,
       )}
+      data-fullscreen={isFullscreen ? "true" : undefined}
       data-testid="herdr-core-workbench"
       data-transport={client.transportMode}
     >
@@ -538,6 +575,23 @@ export function HerdrCoreWorkbench({
             tone="ghost"
           >
             <Icon icon={RefreshIcon} size={14} />
+          </Button>
+          <Button
+            aria-label={
+              isFullscreen ? t(m.collapseWorkbench) : t(m.expandWorkbench)
+            }
+            aria-pressed={isFullscreen}
+            data-testid="herdr-toggle-fullscreen"
+            data-voice-risk="confirm"
+            onClick={handleToggleFullscreen}
+            size="compactIcon"
+            title={isFullscreen ? t(m.collapseWorkbench) : t(m.expandWorkbench)}
+            tone="ghost"
+          >
+            <Icon
+              icon={isFullscreen ? MinimizeScreenIcon : MaximizeScreenIcon}
+              size={14}
+            />
           </Button>
           {isAvailable ? (
             <Button
@@ -920,9 +974,27 @@ export function HerdrCoreWorkbench({
           onClose={() => setLaunchOpen(false)}
           onLaunch={handleLaunch}
           pending={launching}
+          recentCwds={recentCwds}
+          teamHubApi={teamHubApi}
           templates={templatesQuery.data?.templates ?? []}
+          tenantId={tenantId}
         />
       ) : null}
     </div>
   );
+
+  if (!onToggleFullscreen && internalFullscreen) {
+    return (
+      <ModalDialog
+        ariaLabel={t(m.workbenchTitle)}
+        className="flex h-[calc(100dvh-24px)] !max-h-[calc(100dvh-24px)] w-[calc(100vw-24px)] max-w-none flex-col overflow-hidden p-0"
+        closeOnBackdrop
+        onClose={() => setInternalFullscreen(false)}
+      >
+        {workbenchContent}
+      </ModalDialog>
+    );
+  }
+
+  return workbenchContent;
 }

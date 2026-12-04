@@ -5,12 +5,17 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
 import type { HerdrCoreClient } from "./api";
+import { HerdrCoreComputerDialog } from "./herdr-core-computer-drawer";
 import { HerdrCoreWorkbench } from "./herdr-core-workbench";
+import { LaunchTerminalDialog } from "./launch-terminal-dialog";
 import type {
   DesktopHerdrCoreApi,
   HerdrCoreStatusResponse,
@@ -219,13 +224,42 @@ function makeMockClient(overrides: Partial<HerdrCoreClient> = {}) {
   };
 }
 
+function makeDesktopApi(
+  openWorktreeInApp = vi.fn(async () => ({ ok: true as const })),
+  platform: "darwin" | "win32" | "linux" = "darwin",
+): DesktopHerdrCoreApi {
+  return {
+    getBridge: vi.fn(async () => ({
+      running: true,
+      baseUrl: "http://127.0.0.1:4321/herdr-core",
+      wsBaseUrl: "ws://127.0.0.1:4321/herdr-core",
+      token: "tok",
+      detection: {
+        installed: true,
+        running: true,
+        binaryPath: "/usr/local/bin/hc",
+        socketPath: "/tmp/hc.sock",
+        session: "default",
+        platform,
+        sharedCore: true,
+        version: "0.1.21",
+        installHint: "",
+      },
+    })),
+    detect: vi.fn(),
+    startServer: vi.fn(),
+    openWorktreeInApp,
+  };
+}
+
 afterEach(() => {
   cleanup();
   delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+  vi.restoreAllMocks();
 });
 
 describe("Worktree Diff Step-In workbench", () => {
-  it("renders branch, PR link, changed files, unified diff, and sends line annotations to terminal and Room chat", async () => {
+  it("renders selectable non-button diff lines with a dedicated gutter + trigger, dark-safe hover, and self-scoped @container", async () => {
     const { client, sendPrompt } = makeMockClient();
     const onSendToRoomChat = vi.fn(() => true);
 
@@ -238,14 +272,18 @@ describe("Worktree Diff Step-In workbench", () => {
       />,
     );
 
-    const changesBtn = await screen.findByTestId("herdr-mode-changes");
-    fireEvent.click(changesBtn);
+    fireEvent.click(await screen.findByTestId("herdr-mode-changes"));
 
-    expect(
-      await screen.findByTestId("worktree-branch-badge"),
-    ).toHaveTextContent("linger/9a6d-diff");
-    const prLink = screen.getByTestId("worktree-pr-link");
-    expect(prLink).toHaveAttribute(
+    const stepIn = await screen.findByTestId("worktree-diff-stepin");
+    expect(stepIn).toHaveClass("@container");
+    expect(await screen.findByTestId("worktree-diff-split")).toHaveClass(
+      "@[680px]:flex-row",
+    );
+
+    expect(screen.getByTestId("worktree-branch-badge")).toHaveTextContent(
+      "linger/9a6d-diff",
+    );
+    expect(screen.getByTestId("worktree-pr-link")).toHaveAttribute(
       "href",
       "https://github.com/oldwinter/linger/pull/245",
     );
@@ -253,15 +291,24 @@ describe("Worktree Diff Step-In workbench", () => {
       screen.getByTestId("worktree-changed-file-src/panel.ts"),
     ).toBeInTheDocument();
 
-    // Click an added diff line to open the inline review annotation composer.
-    const findAddedLine2Btn = () => {
-      const match = screen
-        .getAllByRole("button", { name: /Annotate line 2/i })
-        .find((el) => el.textContent?.includes('return "new"'));
-      expect(match).toBeDefined();
-      return match!;
-    };
-    fireEvent.click(findAddedLine2Btn());
+    // Diff code line rows must be non-button containers with selectable <code>,
+    // semantic hover:bg-muted/60 (never hover:brightness-95), and a dedicated gutter + button.
+    const diffContainer = screen.getByTestId("worktree-unified-diff");
+    const addedCodeEl = within(diffContainer).getByText(/return "new";/);
+    expect(addedCodeEl.tagName).toBe("CODE");
+    expect(addedCodeEl.closest("button")).toBeNull();
+    const addedRow = addedCodeEl.closest<HTMLElement>(
+      "[data-testid^='diff-line-']",
+    );
+    expect(addedRow).not.toBeNull();
+    expect(addedRow!.tagName).toBe("DIV");
+    expect(addedRow!.className).toContain("hover:bg-muted/60");
+    expect(addedRow!.className).not.toContain("hover:brightness-95");
+
+    const gutterButton = within(addedRow!).getByRole("button", {
+      name: /Annotate line 2/i,
+    });
+    fireEvent.click(gutterButton);
 
     const input = screen.getByTestId("diff-annotation-input");
     fireEvent.change(input, {
@@ -280,8 +327,8 @@ describe("Worktree Diff Step-In workbench", () => {
       text: expect.stringContaining("Please extract this string constant."),
     });
 
-    // Re-open the annotation on line 2 and send to the Room chat composer.
-    fireEvent.click(findAddedLine2Btn());
+    // Re-open line 2 via its gutter button and send to Room chat.
+    fireEvent.click(gutterButton);
     fireEvent.change(screen.getByTestId("diff-annotation-input"), {
       target: { value: "Discuss this change in Room." },
     });
@@ -291,35 +338,160 @@ describe("Worktree Diff Step-In workbench", () => {
     );
   });
 
-  it("supports Step-In actions: Take Over, Desktop open in VS Code/Cursor/Finder, confined file preview, and confirmed dirty worktree removal", async () => {
-    const openWorktreeInApp = vi.fn(async () => ({ ok: true as const }));
-    const desktopApi: DesktopHerdrCoreApi = {
-      getBridge: vi.fn(async () => ({
-        running: true,
-        baseUrl: "http://127.0.0.1:4321/herdr-core",
-        wsBaseUrl: "ws://127.0.0.1:4321/herdr-core",
-        token: "tok",
-        detection: {
-          installed: true,
-          running: true,
-          binaryPath: "/usr/local/bin/hc",
-          socketPath: "/tmp/hc.sock",
-          session: "default",
-          platform: "darwin",
-          sharedCore: true,
-          version: "0.1.21",
-          installHint: "",
-        },
-      })),
-      detect: vi.fn(),
-      startServer: vi.fn(),
-      openWorktreeInApp,
-    };
-    (
-      window as { lingerDesktop?: { herdrCore: DesktopHerdrCoreApi } }
-    ).lingerDesktop = { herdrCore: desktopApi };
+  it("preserves non-empty annotation drafts across line switches and supports resuming or discarding", async () => {
+    const { client } = makeMockClient();
 
-    const { client, removeWorktree, getWorktreeFile } = makeMockClient();
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        client={client}
+        computerId="comp-1"
+        roomId="room-1"
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId("herdr-mode-changes"));
+    const diffContainer = await screen.findByTestId("worktree-unified-diff");
+
+    const line2Row = within(diffContainer)
+      .getByText(/return "new";/)
+      .closest<HTMLElement>("[data-testid^='diff-line-']")!;
+    const line3Row = within(diffContainer)
+      .getByText(/extra line/)
+      .closest<HTMLElement>("[data-testid^='diff-line-']")!;
+
+    fireEvent.click(
+      within(line2Row).getByRole("button", { name: /Annotate line 2/i }),
+    );
+    fireEvent.change(screen.getByTestId("diff-annotation-input"), {
+      target: { value: "Keep this important review note" },
+    });
+
+    // Clicking another line's + trigger preserves line 2's draft and offers Resume.
+    fireEvent.click(
+      within(line3Row).getByRole("button", { name: /Annotate line 3/i }),
+    );
+    expect(screen.getByTestId("diff-annotation-input")).toHaveValue("");
+    expect(screen.getByTestId("worktree-action-notice")).toHaveTextContent(
+      "Unsent review note saved at src/panel.ts:2",
+    );
+
+    // Resuming restores the exact draft text on line 2.
+    fireEvent.click(screen.getByTestId("worktree-resume-draft-btn"));
+    expect(screen.getByTestId("diff-annotation-input")).toHaveValue(
+      "Keep this important review note",
+    );
+
+    // Explicit Discard clears the draft.
+    fireEvent.click(screen.getByTestId("diff-annotation-discard"));
+    expect(screen.queryByTestId("diff-line-annotation-form")).toBeNull();
+    fireEvent.click(
+      within(line2Row).getByRole("button", { name: /Annotate line 2/i }),
+    );
+    expect(screen.getByTestId("diff-annotation-input")).toHaveValue("");
+  });
+
+  it("filters changed files strictly when Staged is selected and stays on Files when closing a preview", async () => {
+    const { client, getWorktreeFile } = makeMockClient({
+      getWorktreeStatus: vi.fn(async (query) =>
+        makeSampleWorktreeStatus({
+          diff: query?.staged
+            ? [
+                "diff --git a/src/staged.ts b/src/staged.ts",
+                "--- a/src/staged.ts",
+                "+++ b/src/staged.ts",
+                "@@ -1,1 +1,1 @@",
+                "+export const staged = true;",
+              ].join("\n")
+            : SAMPLE_DIFF,
+          files: [
+            {
+              path: "src/panel.ts",
+              index_status: ".",
+              worktree_status: "M",
+              staged: false,
+              untracked: false,
+              additions: 2,
+              deletions: 1,
+            },
+            {
+              path: "src/staged.ts",
+              index_status: "A",
+              worktree_status: ".",
+              staged: true,
+              untracked: false,
+              additions: 1,
+              deletions: 0,
+            },
+          ],
+          staged: Boolean(query?.staged),
+        }),
+      ),
+    });
+
+    renderWithQuery(
+      <HerdrCoreWorkbench
+        client={client}
+        computerId="comp-1"
+        roomId="room-1"
+      />,
+    );
+
+    fireEvent.click(await screen.findByTestId("herdr-mode-changes"));
+    expect(
+      await screen.findByTestId("worktree-changed-file-src/panel.ts"),
+    ).toBeVisible();
+    expect(
+      screen.getByTestId("worktree-changed-file-src/staged.ts"),
+    ).toBeVisible();
+
+    // Switching to Staged filters the left file list strictly to staged files.
+    fireEvent.click(screen.getByTestId("worktree-filter-staged"));
+    expect(
+      await screen.findByTestId("worktree-changed-file-src/staged.ts"),
+    ).toBeVisible();
+    expect(
+      screen.queryByTestId("worktree-changed-file-src/panel.ts"),
+    ).toBeNull();
+    expect(screen.getByTestId("worktree-all-changes-btn")).toHaveTextContent(
+      "1",
+    );
+
+    // Switch to Files sub-tab, preview README.md, then close preview -> stays in Files!
+    fireEvent.click(screen.getByTestId("worktree-subtab-files"));
+    const readmeBtn = await screen.findByRole("button", {
+      name: /README\.md/i,
+    });
+    const envBtn = screen.getByRole("button", { name: /\.env/i });
+    expect(envBtn).toBeDisabled();
+
+    fireEvent.click(readmeBtn);
+    await waitFor(() => expect(getWorktreeFile).toHaveBeenCalled());
+    expect(await screen.findByText("# Hello Docs")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("worktree-close-file-preview"));
+    expect(
+      screen.getByTestId("worktree-files-empty-preview"),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("worktree-subtab-files")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.queryByTestId("worktree-unified-diff")).toBeNull();
+  });
+
+  it("consolidates Step-In actions into Open in… with OS-aware file manager labels and supports dirty worktree removal", async () => {
+    const openWorktreeInApp = vi.fn(async () => ({ ok: true as const }));
+    const desktopApi = makeDesktopApi(openWorktreeInApp, "win32");
+    (
+      window as {
+        lingerDesktop?: {
+          herdrCore: DesktopHerdrCoreApi;
+          platform: "darwin" | "win32" | "linux";
+        };
+      }
+    ).lingerDesktop = { herdrCore: desktopApi, platform: "win32" };
+
+    const { client, removeWorktree } = makeMockClient();
 
     renderWithQuery(
       <HerdrCoreWorkbench
@@ -333,8 +505,13 @@ describe("Worktree Diff Step-In workbench", () => {
     fireEvent.click(await screen.findByTestId("herdr-mode-changes"));
     await screen.findByTestId("worktree-diff-stepin");
 
-    // Open in VS Code & Finder via Desktop IPC allowlist.
-    fireEvent.click(screen.getByTestId("stepin-open-vscode"));
+    // Open the consolidated Open in… dropdown: on Windows it shows Explorer (never Finder).
+    const openMenuTrigger = screen.getByRole("button", {
+      name: "Open worktree or copy path",
+    });
+    fireEvent.click(openMenuTrigger);
+    expect(screen.queryByRole("menuitem", { name: "Finder" })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: "VS Code" }));
     await waitFor(() =>
       expect(openWorktreeInApp).toHaveBeenCalledWith({
         path: "/worktrees/linger-9a6d-diff",
@@ -342,25 +519,14 @@ describe("Worktree Diff Step-In workbench", () => {
       }),
     );
 
-    fireEvent.click(screen.getByTestId("stepin-open-finder"));
+    fireEvent.click(openMenuTrigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Explorer" }));
     await waitFor(() =>
       expect(openWorktreeInApp).toHaveBeenCalledWith({
         path: "/worktrees/linger-9a6d-diff",
         app: "finder",
       }),
     );
-
-    // Browse confined workspace files and verify .env is disabled while README.md previews.
-    fireEvent.click(screen.getByTestId("worktree-subtab-files"));
-    const readmeBtn = await screen.findByRole("button", {
-      name: /README\.md/i,
-    });
-    const envBtn = screen.getByRole("button", { name: /\.env/i });
-    expect(envBtn).toBeDisabled();
-
-    fireEvent.click(readmeBtn);
-    await waitFor(() => expect(getWorktreeFile).toHaveBeenCalled());
-    expect(await screen.findByText("# Hello Docs")).toBeInTheDocument();
 
     // Two-step dirty worktree removal warns about uncommitted changes and passes force=true.
     fireEvent.click(screen.getByTestId("stepin-remove-worktree"));
@@ -380,21 +546,130 @@ describe("Worktree Diff Step-In workbench", () => {
     ).toBeInTheDocument();
   });
 
-  it("submits isolated worktree spec when launching a new terminal from LaunchTerminalDialog", async () => {
-    const { client, launchTerminal } = makeMockClient();
+  it("shows Files label on Linux and toggles fullscreen mode on workbench and computer dialog", async () => {
+    const desktopApi = makeDesktopApi(undefined, "linux");
+    (
+      window as {
+        lingerDesktop?: {
+          herdrCore: DesktopHerdrCoreApi;
+          platform: "linux";
+        };
+      }
+    ).lingerDesktop = { herdrCore: desktopApi, platform: "linux" };
+
+    const { client } = makeMockClient();
 
     renderWithQuery(
-      <HerdrCoreWorkbench
+      <HerdrCoreComputerDialog
         client={client}
         computerId="comp-1"
-        roomId="room-1"
+        computerName="Linux Box"
+        isDesktopLocalComputer
+        onClose={vi.fn()}
       />,
     );
 
+    const dialog = await screen.findByRole("dialog", {
+      name: "Live Terminals",
+    });
+    expect(dialog).toHaveAttribute("data-size", "xl");
+
+    const toggleFullscreen = screen.getByTestId("herdr-toggle-fullscreen");
+    expect(toggleFullscreen).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggleFullscreen);
+    expect(toggleFullscreen).toHaveAttribute("aria-pressed", "true");
+    expect(dialog).not.toHaveAttribute("data-size");
+
+    fireEvent.click(await screen.findByTestId("herdr-mode-changes"));
+    await screen.findByTestId("worktree-diff-stepin");
     fireEvent.click(
-      await screen.findByRole("button", { name: /New terminal/i }),
+      screen.getByRole("button", { name: "Open worktree or copy path" }),
     );
-    fireEvent.click(screen.getByTestId("launch-create-worktree-toggle"));
+    expect(screen.getByRole("menuitem", { name: "Files" })).toBeVisible();
+  });
+
+  it("blocks empty working directory when isolated worktree is checked, disables it on remote machines, and supports searchable Work Item selection", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const onLaunch = vi.fn();
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+      items: [
+        {
+          archived_at: null,
+          assignees: [],
+          created_at: "2026-12-04T09:00:00Z",
+          created_by: runtime.seed.actors[0]!,
+          description: "Fix diff panel layout",
+          id: "workitem_diff_42",
+          kind: "issue",
+          number: 42,
+          priority: "high",
+          referenced_actors: [],
+          state: "in_progress",
+          tenant_id: tenantId,
+          title: "Fix worktree diff squish",
+          updated_at: "2026-12-04T10:00:00Z",
+          version: 1,
+        },
+      ],
+      page: { has_more: false, next_cursor: null },
+    }));
+
+    renderWithQuery(
+      <LaunchTerminalDialog
+        defaultCwd=""
+        defaultRoomId="room-1"
+        machines={[{ connected: true, name: "remote-vps", online: true }]}
+        onClose={vi.fn()}
+        onLaunch={onLaunch}
+        recentCwds={["/repos/linger"]}
+        teamHubApi={runtime.client.api}
+        templates={[]}
+        tenantId={tenantId}
+      />,
+    );
+
+    const worktreeCheckbox = screen.getByTestId(
+      "launch-create-worktree-toggle",
+    );
+    const submitBtn = screen.getByRole("button", { name: /^Launch$/i });
+
+    // Checking isolated worktree with empty cwd shows validation alert and disables Launch.
+    fireEvent.click(worktreeCheckbox);
+    expect(screen.getByTestId("launch-worktree-cwd-error")).toBeVisible();
+    expect(submitBtn).toBeDisabled();
+    fireEvent.submit(document.getElementById("herdr-launch-form")!);
+    expect(onLaunch).not.toHaveBeenCalled();
+
+    // Switching to a remote machine disables isolated worktree with clear explanation.
+    fireEvent.change(screen.getByLabelText("Machine"), {
+      target: { value: "remote-vps" },
+    });
+    expect(worktreeCheckbox).toBeDisabled();
+    expect(worktreeCheckbox).not.toBeChecked();
+    expect(
+      screen.getByText(/Isolated Git worktrees require a local checkout/i),
+    ).toBeVisible();
+
+    // Switch back to local, pick recent directory chip, pick Work Item from searchable list, submit.
+    fireEvent.change(screen.getByLabelText("Machine"), {
+      target: { value: "local" },
+    });
+    fireEvent.click(worktreeCheckbox);
+    fireEvent.click(screen.getByRole("button", { name: "/repos/linger" }));
+    expect(screen.queryByTestId("launch-worktree-cwd-error")).toBeNull();
+    expect(submitBtn).not.toBeDisabled();
+
+    const workItemInput = await screen.findByTestId("launch-work-item-input");
+    await waitFor(() =>
+      expect(workItemInput).toHaveAttribute("role", "combobox"),
+    );
+    fireEvent.focus(workItemInput);
+    fireEvent.change(workItemInput, { target: { value: "squish" } });
+    fireEvent.click(
+      await screen.findByTestId("launch-work-item-option-workitem_diff_42"),
+    );
 
     fireEvent.change(screen.getByLabelText(/Branch slug/i), {
       target: { value: "fix-diff" },
@@ -403,15 +678,19 @@ describe("Worktree Diff Step-In workbench", () => {
       target: { value: "main" },
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /^Launch$/i }));
-
-    await waitFor(() => expect(launchTerminal).toHaveBeenCalledTimes(1));
-    expect(launchTerminal).toHaveBeenCalledWith(
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(onLaunch).toHaveBeenCalledTimes(1));
+    expect(onLaunch).toHaveBeenCalledWith(
       expect.objectContaining({
+        labels: expect.objectContaining({
+          "linger.room": "room-1",
+          "linger.work_item": "workitem_diff_42",
+        }),
         worktree: {
-          repo_path: "/worktrees/linger-9a6d-diff",
           base_ref: "main",
+          repo_path: "/repos/linger",
           slug: "fix-diff",
+          task_id: "workitem_diff_42",
         },
       }),
     );

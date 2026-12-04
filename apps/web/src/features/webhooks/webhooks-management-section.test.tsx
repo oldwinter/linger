@@ -1,0 +1,408 @@
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
+
+import { WebhooksManagementSection } from "./webhooks-management-section";
+
+type WebhookEndpoint = components["schemas"]["WebhookEndpoint"];
+type WebhookDelivery = components["schemas"]["WebhookDelivery"];
+
+function makeEndpoint(
+  overrides: Partial<WebhookEndpoint> = {},
+): WebhookEndpoint {
+  return {
+    adapter: "github",
+    created_at: "2026-12-04T10:00:00Z",
+    created_by_actor_id: "actor-1",
+    enabled: true,
+    filters: {
+      pick: ["action", "pull_request.title"],
+      subject_from: "pull_request.html_url",
+      where: [{ op: "eq", path: "action", value: "opened" }],
+    },
+    id: "wh_0123456789abcdef",
+    ingest_path: "/hooks/v1/wh_0123456789abcdef",
+    name: "GitHub PR reviews",
+    owner_actor_id: "actor-1",
+    rate_limit_per_hour: 200,
+    secret_epoch: 1,
+    target_agent_id: undefined,
+    target_room_id: undefined,
+    tenant_id: "tenant-northstar",
+    updated_at: "2026-12-04T11:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeDelivery(
+  overrides: Partial<WebhookDelivery> = {},
+): WebhookDelivery {
+  return {
+    adapter: "github",
+    error_code: undefined,
+    event_type: "pull_request.opened",
+    http_status: 202,
+    id: "whd_0123456789abcdef0123456789abcdef",
+    payload_summary: { action: "opened", number: 42 },
+    received_at: "2026-12-04T12:00:00Z",
+    status: "routed_room",
+    subject_key: "pr-42",
+    webhook_id: "wh_0123456789abcdef",
+    ...overrides,
+  };
+}
+
+function renderWebhooks(
+  runtime: ReturnType<typeof createTestTeamHubRuntime>,
+  props: { enabledOnly?: boolean; searchQuery?: string } = {},
+) {
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      mutations: { retry: false },
+      queries: { retry: false },
+    },
+  });
+  const tenantId = runtime.seed.tenant.id;
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <TeamHubRuntimeProvider runtime={runtime}>
+        <MemoryRouter initialEntries={[`/t/${tenantId}/apps?tab=webhooks`]}>
+          <Routes>
+            <Route
+              element={
+                <WebhooksManagementSection
+                  enabledOnly={props.enabledOnly}
+                  searchQuery={props.searchQuery}
+                  tenantId={tenantId}
+                />
+              }
+              path="/t/:tenantId/apps"
+            />
+          </Routes>
+        </MemoryRouter>
+      </TeamHubRuntimeProvider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("WebhooksManagementSection", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("lists endpoints, copies callback URL, creates a new webhook with filter rules, and reveals its one-time secret", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const roomId = runtime.seed.rooms[0]!.id;
+    const existing = makeEndpoint({
+      target_room_id: roomId,
+      tenant_id: runtime.seed.tenant.id,
+    });
+    const endpoints: WebhookEndpoint[] = [existing];
+
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [...endpoints],
+    }));
+
+    let capturedCreateBody: unknown = null;
+    runtime.server.on("POST", "/v0/tenants/{tenantId}/webhooks", ({ body }) => {
+      capturedCreateBody = body;
+      const created = makeEndpoint({
+        adapter: "linear",
+        id: "wh_fedcba9876543210",
+        ingest_path: "/hooks/v1/wh_fedcba9876543210",
+        name: "Linear triage",
+        rate_limit_per_hour: 500,
+        target_room_id: roomId,
+        tenant_id: runtime.seed.tenant.id,
+      });
+      endpoints.unshift(created);
+      return {
+        endpoint: created,
+        secret: "whsec_new_created_secret_value_123456",
+      };
+    });
+
+    renderWebhooks(runtime);
+
+    expect(await screen.findByText("GitHub PR reviews")).toBeVisible();
+    expect(screen.getByText(/action = opened/)).toBeVisible();
+
+    // Copy callback URL from existing card.
+    fireEvent.click(screen.getByTestId(`webhook-copy-url-${existing.id}`));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        expect.stringContaining("/hooks/v1/wh_0123456789abcdef"),
+      ),
+    );
+
+    // Open create modal, select Linear, pick target Room, add filter rule, submit.
+    fireEvent.click(screen.getByTestId("webhooks-create-btn"));
+    const dialog = await screen.findByRole("dialog", {
+      name: "Create inbound webhook",
+    });
+
+    fireEvent.change(within(dialog).getByLabelText("Endpoint name"), {
+      target: { value: "Linear triage" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Provider adapter"), {
+      target: { value: "linear" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Target Room (optional)"), {
+      target: { value: roomId },
+    });
+    fireEvent.change(
+      within(dialog).getByLabelText("Rate limit (requests per hour)"),
+      {
+        target: { value: "500" },
+      },
+    );
+
+    // Add a where filter rule.
+    fireEvent.click(within(dialog).getByTestId("webhook-add-rule-btn"));
+    const ruleRow = within(dialog).getByTestId("webhook-rule-row-0");
+    fireEvent.change(within(ruleRow).getByLabelText("JSON path"), {
+      target: { value: "data.priority" },
+    });
+    fireEvent.change(within(ruleRow).getByLabelText("Operator"), {
+      target: { value: "in" },
+    });
+    fireEvent.change(within(ruleRow).getByLabelText("Value"), {
+      target: { value: "1, 2" },
+    });
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Create webhook" }),
+    );
+
+    // Newly created secret banner appears with one-click copy.
+    const banner = await screen.findByTestId("webhook-secret-reveal-banner");
+    expect(banner).toHaveTextContent("whsec_new_created_secret_value_123456");
+    expect(capturedCreateBody).toEqual(
+      expect.objectContaining({
+        adapter: "linear",
+        enabled: true,
+        filters: {
+          where: [{ op: "in", path: "data.priority", values: [1, 2] }],
+        },
+        name: "Linear triage",
+        rate_limit_per_hour: 500,
+        target_room_id: roomId,
+      }),
+    );
+
+    fireEvent.click(within(banner).getByTestId("webhook-copy-secret-btn"));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        "whsec_new_created_secret_value_123456",
+      ),
+    );
+  });
+
+  it("toggles enabled state, confirms secret rotation, and confirms deletion via ConfirmDialog", async () => {
+    const runtime = createTestTeamHubRuntime();
+    let endpoint = makeEndpoint({ tenant_id: runtime.seed.tenant.id });
+    let deleted = false;
+    const rotateCalls = vi.fn();
+    const deleteCalls = vi.fn();
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: deleted ? [] : [endpoint],
+    }));
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}",
+      ({ body }) => {
+        const patch = body as { enabled?: boolean };
+        endpoint = {
+          ...endpoint,
+          ...(typeof patch.enabled === "boolean"
+            ? { enabled: patch.enabled }
+            : {}),
+        };
+        return endpoint;
+      },
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}/rotate-secret",
+      () => {
+        rotateCalls();
+        endpoint = { ...endpoint, secret_epoch: endpoint.secret_epoch + 1 };
+        return {
+          endpoint,
+          secret: "whsec_rotated_secret_epoch_2_abcdef",
+        };
+      },
+    );
+    runtime.server.on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}",
+      () => {
+        deleteCalls();
+        deleted = true;
+        return new Response(null, { status: 204 });
+      },
+    );
+
+    renderWebhooks(runtime);
+    expect(await screen.findByText("GitHub PR reviews")).toBeVisible();
+
+    // Disable endpoint inline.
+    const toggle = screen.getByRole("switch", {
+      name: "Enable webhook GitHub PR reviews",
+    });
+    expect(toggle).toBeChecked();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggle).not.toBeChecked());
+
+    // Rotate secret requires confirmation: cancel does nothing, confirm rotates.
+    fireEvent.click(screen.getByTestId(`webhook-rotate-${endpoint.id}`));
+    const rotateDialog = await screen.findByRole("dialog", {
+      name: "Rotate signing secret?",
+    });
+    fireEvent.click(
+      within(rotateDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(rotateCalls).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId(`webhook-rotate-${endpoint.id}`));
+    const rotateDialog2 = await screen.findByRole("dialog", {
+      name: "Rotate signing secret?",
+    });
+    fireEvent.click(
+      within(rotateDialog2).getByRole("button", { name: "Rotate secret" }),
+    );
+
+    await waitFor(() => expect(rotateCalls).toHaveBeenCalledTimes(1));
+    expect(
+      await screen.findByTestId("webhook-revealed-secret-value"),
+    ).toHaveTextContent("whsec_rotated_secret_epoch_2_abcdef");
+    expect(screen.getByText("Secret v2")).toBeVisible();
+
+    // Delete requires confirmation: cancel preserves endpoint, confirm removes it.
+    fireEvent.click(screen.getByTestId(`webhook-delete-${endpoint.id}`));
+    const deleteDialog = await screen.findByRole("dialog", {
+      name: "Delete webhook?",
+    });
+    fireEvent.click(
+      within(deleteDialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(deleteCalls).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId(`webhook-delete-${endpoint.id}`));
+    const deleteDialog2 = await screen.findByRole("dialog", {
+      name: "Delete webhook?",
+    });
+    fireEvent.click(
+      within(deleteDialog2).getByRole("button", { name: "Delete webhook" }),
+    );
+
+    await waitFor(() => expect(deleteCalls).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("No inbound webhooks yet")).toBeVisible();
+  });
+
+  it("handles list error+Retry and deliveries error+Retry with failure diagnostics", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const endpoint = makeEndpoint({ tenant_id: runtime.seed.tenant.id });
+    let listAttempts = 0;
+    let deliveryAttempts = 0;
+
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => {
+      listAttempts += 1;
+      if (listAttempts === 1) {
+        return Response.json(
+          { error: { code: "INTERNAL", message: "Webhook service offline" } },
+          { status: 503 },
+        );
+      }
+      return { items: [endpoint] };
+    });
+
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/webhooks/{hookId}/deliveries",
+      () => {
+        deliveryAttempts += 1;
+        if (deliveryAttempts === 1) {
+          return Response.json(
+            {
+              error: {
+                code: "INTERNAL",
+                message: "Deliveries temporarily unavailable",
+              },
+            },
+            { status: 503 },
+          );
+        }
+        return {
+          items: [
+            makeDelivery({
+              error_code: "signature_invalid",
+              http_status: 401,
+              id: "whd_11111111111111111111111111111111",
+              status: "signature_failed",
+            }),
+            makeDelivery({
+              id: "whd_22222222222222222222222222222222",
+              status: "routed_room",
+            }),
+          ],
+        };
+      },
+    );
+
+    renderWebhooks(runtime);
+
+    // Initial list fails -> Retry recovers.
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Webhook service offline");
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("GitHub PR reviews")).toBeVisible();
+
+    // Expand deliveries -> fails first -> Retry shows deliveries + error diagnostic.
+    fireEvent.click(
+      screen.getByTestId(`webhook-deliveries-toggle-${endpoint.id}`),
+    );
+    const deliveriesPanel = await screen.findByTestId(
+      `webhook-deliveries-${endpoint.id}`,
+    );
+    const deliveryAlert = await within(deliveriesPanel).findByRole("alert");
+    expect(deliveryAlert).toHaveTextContent(
+      "Deliveries temporarily unavailable",
+    );
+
+    fireEvent.click(
+      within(deliveryAlert).getByRole("button", { name: "Retry" }),
+    );
+    expect(
+      await within(deliveriesPanel).findByText("Signature failed"),
+    ).toBeVisible();
+    expect(
+      within(deliveriesPanel).getByText(/Error: signature_invalid/),
+    ).toBeVisible();
+    expect(
+      within(deliveriesPanel).getByText(/Signature mismatch/),
+    ).toBeVisible();
+    expect(within(deliveriesPanel).getByText("HTTP 401")).toBeVisible();
+    expect(within(deliveriesPanel).getByText("Routed to Room")).toBeVisible();
+  });
+});
