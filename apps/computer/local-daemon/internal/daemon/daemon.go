@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/googleoauth"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/assignment"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/clicredential"
 	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
@@ -103,6 +104,11 @@ type Options struct {
 	// telemetry. When nil and StateDirectory is set, Daemon initializes a
 	// default pool under <StateDirectory>/subscription-accounts.json.
 	SubscriptionPool *provider.SubscriptionPool
+	// GoogleOAuth manages local Direct Google OAuth credentials, token refresh,
+	// and SSRF-locked Gmail/Calendar/Drive REST calls. When nil and
+	// StateDirectory is set, Daemon initializes a default encrypted FileStore
+	// aligned with `linger-computer google connect`.
+	GoogleOAuth *googleoauth.Manager
 }
 
 // HerdrPanes types the owner's answer into a herdr agent pane that is still
@@ -228,6 +234,10 @@ type Daemon struct {
 	subscriptionPool         *provider.SubscriptionPool
 	subscriptionPoolMu       sync.Mutex
 	subscriptionPoolRevision uint64
+	// googleDirect holds whether the current Agent Service declared
+	// serviceFeatureGoogleDirect in its welcome.
+	googleDirect atomic.Bool
+	googleOAuth  *googleoauth.Manager
 	// operationBackgroundWait holds whether the current Agent Service declared
 	// serviceFeatureOperationBackgroundWait in its welcome.
 	operationBackgroundWait atomic.Bool
@@ -414,6 +424,7 @@ func New(options Options) (*Daemon, error) {
 		identityStore:         options.IdentityStore,
 		executor:              executor,
 		subscriptionPool:      subPool,
+		googleOAuth:           resolveGoogleOAuthManager(options.GoogleOAuth, options.StateDirectory),
 		protocolVersion:       protocol.Version,
 		computerID:            options.ComputerID,
 		operationResolver:     options.OperationResolver,

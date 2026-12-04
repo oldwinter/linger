@@ -2,16 +2,21 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/directgoogle"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -98,5 +103,122 @@ func TestGoogleDirectOAuthHandlersRoundTrip(t *testing.T) {
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/v0/tenants/tenant_abc/connectors/google-direct", nil))
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE status = %d, want 204", rec.Code)
+	}
+}
+
+type staticDirectGoogleResolver struct {
+	target directgoogle.ComputerTarget
+	err    error
+}
+
+func (r staticDirectGoogleResolver) ResolveOnlineComputer(_ context.Context, _, _, _ string) (directgoogle.ComputerTarget, error) {
+	if r.err != nil {
+		return directgoogle.ComputerTarget{}, r.err
+	}
+	return r.target, nil
+}
+
+func TestAppGoogleDirectRPCBridgeGuardrailsAndSync(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	fixedNow := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
+
+	repo := directgoogle.NewMemoryRepository()
+	repo.GrantMember("tenant_abc", "acct_owner")
+
+	rawKey := make([]byte, 32)
+	for i := range rawKey {
+		rawKey[i] = byte(i + 11)
+	}
+	box, err := secretbox.New(base64.StdEncoding.EncodeToString(rawKey))
+	if err != nil {
+		t.Fatalf("secretbox.New: %v", err)
+	}
+	svc := directgoogle.NewWithRepository(repo, box, nil, slog.New(slog.DiscardHandler))
+	svc.SetClock(func() time.Time { return fixedNow })
+
+	syntheticSecret := strings.Join([]string{"app", "gdirect", "sec", "42"}, "-")
+	if _, err := svc.SaveConfig(ctx, "tenant_abc", "acct_owner", httpapi.GoogleDirectOAuthConfigPutRequest{
+		ClientId:     "444555666777-app.apps.googleusercontent.com",
+		ClientSecret: &syntheticSecret,
+		Scopes: []httpapi.GoogleDirectOAuthScope{
+			httpapi.GoogleDirectOAuthScopeGmailReadonly,
+			httpapi.GoogleDirectOAuthScopeCalendarEvents,
+		},
+	}); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	internalTok := strings.Join([]string{"node", "internal", "tok", "42"}, "-")
+	rpcCalls := 0
+	mockNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpcCalls++
+		if r.Header.Get("Authorization") != "Bearer "+internalTok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"action": "calendar_create_event",
+			"result": {"id": "evt_confirmed", "summary": "Quarterly Demo"},
+			"token_health": {
+				"configured": true,
+				"connected": true,
+				"token_healthy": true,
+				"needs_reauth": false,
+				"has_refresh_token": true,
+				"account_email": "owner@example.test",
+				"token_expires_at": "2026-12-04T23:30:00Z",
+				"observed_at": "2026-12-04T22:00:00Z"
+			}
+		}`)
+	}))
+	t.Cleanup(mockNode.Close)
+
+	transport := directgoogle.NewHTTPTransport(mockNode.URL, internalTok, mockNode.Client(), slog.New(slog.DiscardHandler))
+	resolver := staticDirectGoogleResolver{
+		target: directgoogle.ComputerTarget{TenantID: "tenant_abc", OwnerActorID: "actor_owner", ComputerID: "comp_1"},
+	}
+	svc.SetRPCBridge(directgoogle.NewRPCBridge(svc, resolver, transport, slog.New(slog.DiscardHandler)))
+
+	application := &App{
+		googleDirect: svc,
+		logger:       slog.New(slog.DiscardHandler),
+	}
+
+	// 1. Calendar mutation MUST be held before any RPC call.
+	held, err := application.ExecuteGoogleDirectTool(ctx, directgoogle.ExecuteToolRequest{
+		TenantID:    "tenant_abc",
+		AccountID:   "acct_owner",
+		ToolSlug:    "GOOGLECALENDAR_CREATE_EVENT",
+		WritePolicy: externalsource.WritePolicyAlwaysAllow,
+		Arguments:   map[string]any{"summary": "Quarterly Demo"},
+	})
+	if err != nil || !held.Held || held.Executed || held.Confirmation == nil || rpcCalls != 0 {
+		t.Fatalf("expected held strict confirmation with 0 RPC calls, got res=%+v err=%v calls=%d", held, err, rpcCalls)
+	}
+
+	// 2. Confirmed execution dispatches once and automatically syncs token health to TeamHub view.
+	confirmedRes, err := application.ExecuteConfirmedGoogleDirectTool(ctx, directgoogle.ExecuteConfirmedRequest{
+		TenantID:     "tenant_abc",
+		AccountID:    "acct_owner",
+		Confirmation: *held.Confirmation,
+	})
+	if err != nil || !confirmedRes.Executed || rpcCalls != 1 {
+		t.Fatalf("confirmed execution failed: res=%+v err=%v calls=%d", confirmedRes, err, rpcCalls)
+	}
+
+	view, err := svc.GetConfig(ctx, "tenant_abc", "acct_owner")
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if !view.Connected || !view.TokenHealthy || view.AccountEmail == nil || *view.AccountEmail != "owner@example.test" || !view.ClientSecretConfigured {
+		t.Fatalf("expected synced connected view preserving sealed secret, got %+v", view)
+	}
+
+	// 3. Offline host reports ErrHostOffline cleanly.
+	svc.SetRPCBridge(directgoogle.NewRPCBridge(svc, staticDirectGoogleResolver{err: directgoogle.ErrHostOffline}, transport, slog.New(slog.DiscardHandler)))
+	if _, err := application.SyncGoogleDirectTokenHealth(ctx, "tenant_abc", "acct_owner", ""); !errors.Is(err, directgoogle.ErrHostOffline) {
+		t.Fatalf("expected ErrHostOffline, got %v", err)
 	}
 }

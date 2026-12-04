@@ -197,6 +197,7 @@ var agentShapes = map[string]func() wire.Shape{
 	"CapabilitySystemTelemetry":           func() wire.Shape { return &wire.CapabilitySystemTelemetry{} },
 	"CapabilityLocalAiControl":            func() wire.Shape { return &wire.CapabilityLocalAiControl{} },
 	"CapabilitySubscriptionPoolSync":      func() wire.Shape { return &wire.CapabilitySubscriptionPoolSync{} },
+	"CapabilityGoogleDirect":              func() wire.Shape { return &wire.CapabilityGoogleDirect{} },
 	"OperationPrepare":                    func() wire.Shape { return &wire.OperationPrepare{} },
 	"ProviderPrepare":                     func() wire.Shape { return &wire.ProviderPrepare{} },
 	"SessionCompact":                      func() wire.Shape { return &wire.SessionCompact{} },
@@ -337,7 +338,8 @@ func decodeGatewayCommand(encoded []byte) (protocol.Command, error) {
 		protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize,
 		protocol.CommandCapabilityLocalTtsStream,
 		protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry,
-		protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilitySubscriptionPoolSync:
+		protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilitySubscriptionPoolSync,
+		protocol.CommandCapabilityGoogleDirect:
 		// Their handlers decode the generated shape from the frame itself.
 		command.Payload = append(json.RawMessage(nil), encoded...)
 	}
@@ -520,6 +522,7 @@ func (s *gatewayStream) Send(ctx context.Context, event protocol.Event) error {
 		event.Type == protocol.EventCapabilitySystemTelemetrySucceeded || event.Type == protocol.EventCapabilitySystemTelemetryFailed ||
 		event.Type == protocol.EventCapabilityLocalAiControlSucceeded || event.Type == protocol.EventCapabilityLocalAiControlFailed ||
 		event.Type == protocol.EventCapabilitySubscriptionPoolSyncSucceeded || event.Type == protocol.EventCapabilitySubscriptionPoolSyncFailed ||
+		event.Type == protocol.EventCapabilityGoogleDirectSucceeded || event.Type == protocol.EventCapabilityGoogleDirectFailed ||
 		event.Type == protocol.EventLocalModels || event.Type == protocol.EventLocalSpeech || event.Type == protocol.EventLocalTts ||
 		event.Type == protocol.EventSubscriptionPool ||
 		event.Type == protocol.EventProviderPrepared || event.Type == protocol.EventSessionCompacted ||

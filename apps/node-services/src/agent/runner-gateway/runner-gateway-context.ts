@@ -63,6 +63,7 @@ import type { ModelQueue } from "./model-queue.js";
 import type { RunnerModelInvocation } from "./runner-model-invocation.js";
 import type { RunnerSessionCompaction } from "./runner-session-compaction.js";
 import type { RunnerSubscriptionPool } from "./runner-subscription-pool.js";
+import type { RunnerGoogleDirect } from "./runner-google-direct.js";
 import type { TeamHubSubscriptionPoolClient } from "./teamhub-subscription-pool-client.js";
 
 export type AgentCliCredentialOutcome =
@@ -432,6 +433,7 @@ export interface RunnerGatewayControllers {
   readonly localSpeech: () => RunnerLocalSpeech;
   readonly localTts: () => RunnerLocalTts;
   readonly subscriptionPool: () => RunnerSubscriptionPool;
+  readonly googleDirect: () => RunnerGoogleDirect;
   readonly contextViewContent: () => ContextViewContent | undefined;
 }
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;

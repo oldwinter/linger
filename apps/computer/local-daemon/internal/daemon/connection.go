@@ -388,6 +388,15 @@ func (d *Daemon) handleConnectionCommand(ctx, connectionCtx context.Context, str
 				slog.Warn("subscription_pool.sync_outcome_not_sent", "error", err)
 			}
 		}()
+	case protocol.CommandCapabilityGoogleDirect:
+		if !d.welcomeSeen || command.ConnectionEpoch != d.connectionEpoch {
+			return errors.New("Direct Google OAuth command uses a stale connection epoch")
+		}
+		go func() {
+			if err := d.handleGoogleDirectCommand(connectionCtx, stream, command); err != nil {
+				slog.Warn("google_direct.outcome_not_sent", "error", err)
+			}
+		}()
 	case protocol.CommandOperationCancel:
 		if !dispatch.followOperation(command, func() error { return d.handleOperationCancel(command) }) {
 			if err := d.handleOperationCancel(command); err != nil {
@@ -442,6 +451,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.quotaLimitMetadata.Store(slices.Contains(command.ServiceFeatures, serviceFeatureQuotaLimitMetadata))
 	subscriptionPoolSync := slices.Contains(command.ServiceFeatures, serviceFeatureSubscriptionPoolSync)
 	d.subscriptionPoolSync.Store(subscriptionPoolSync)
+	d.googleDirect.Store(slices.Contains(command.ServiceFeatures, serviceFeatureGoogleDirect))
 	d.operationBackgroundWait.Store(slices.Contains(command.ServiceFeatures, serviceFeatureOperationBackgroundWait))
 	d.dynamicReasoningEfforts.Store(slices.Contains(command.ServiceFeatures, serviceFeatureDynamicReasoningEfforts))
 	d.herdrCoreV1.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreV1))
@@ -672,6 +682,9 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 	if d.subscriptionPoolStream == stream {
 		d.subscriptionPoolStream = nil
 		d.subscriptionPoolSync.Store(false)
+	}
+	if cleared {
+		d.googleDirect.Store(false)
 	}
 	d.connectionMu.Unlock()
 	if cleared {

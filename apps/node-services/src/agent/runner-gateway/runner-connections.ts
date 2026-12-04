@@ -42,6 +42,7 @@ import {
   FIRST_LOCAL_VOICE_TTS_COMPUTER_VERSION,
   FIRST_LOCAL_AI_CONTROL_COMPUTER_VERSION,
   FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION,
+  FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
   FIRST_SERVICE_FEATURES_COMPUTER_VERSION,
   resolveSupportedReasoningEffort,
   type LocalPlacementRequirement,
@@ -77,6 +78,7 @@ import {
   isLocalTtsSynthesizeOutcome,
 } from "./runner-local-tts.js";
 import { isSubscriptionPoolSyncOutcome } from "./runner-subscription-pool.js";
+import { isGoogleDirectOutcome } from "./runner-google-direct.js";
 import {
   RunnerGatewayError,
   RunnerGatewayProtocolError,
@@ -120,6 +122,7 @@ export class RunnerConnections {
       | "localSpeech"
       | "localTts"
       | "subscriptionPool"
+      | "googleDirect"
       | "operations"
       | "preparation"
       | "queue"
@@ -566,6 +569,12 @@ export class RunnerConnections {
               )
                 ? (["subscription_pool_sync"] as const)
                 : []),
+              ...(isComputerVersionAtLeast(
+                connection.hello.daemon_version,
+                FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
+              )
+                ? (["google_direct"] as const)
+                : []),
               // A Computer ignores a feature it does not know, so these
               // need no release gate.
               "local_model_unavailable",
@@ -943,6 +952,10 @@ export class RunnerConnections {
       this.owners.subscriptionPool().receiveOutcome(connection, envelope);
       return;
     }
+    if (isGoogleDirectOutcome(envelope)) {
+      this.owners.googleDirect().receiveOutcome(connection, envelope);
+      return;
+    }
     if (envelope.type === "prepared" && envelope.target === "provider") {
       // Advisory: a prepare outcome carries no Operation identity or state.
       logAgentEvent("info", "runner.provider.prepared", {
@@ -1305,6 +1318,7 @@ export class RunnerConnections {
     this.owners.localSpeech().disconnected(connection);
     this.owners.localTts().disconnected(connection);
     this.owners.subscriptionPool().disconnected(connection);
+    this.owners.googleDirect().disconnected(connection);
     this.owners.computerTools().disconnected(connection);
     this.owners.herdrCore().disconnected(connection);
     this.owners.debug().rejectWaitersForConnection(connection);

@@ -15,6 +15,7 @@ import type {
 } from "@linger/wire-contracts/runner-gateway/types";
 import { AgentRunnerLifecycle } from "./agent-runner-lifecycle.js";
 import {
+  FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
   FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION,
   isComputerVersionAtLeast,
   LocalComputerCapabilityError,
@@ -25,6 +26,8 @@ import {
   type LocalBrowserConnectionStatus,
   type LocalComputerPermissionCommand,
   type LocalComputerPermissionStatus,
+  type LocalGoogleDirectCommand,
+  type LocalGoogleDirectResult,
   type LocalModelSourceCommand,
   type LocalAiControlCommand,
   type LocalLookAroundSweepCommand,
@@ -126,6 +129,7 @@ import {
 import { RunnerSessionCompaction } from "./runner-session-compaction.js";
 import { RunnerLookAround } from "./runner-look-around.js";
 import { RunnerSubscriptionPool } from "./runner-subscription-pool.js";
+import { RunnerGoogleDirect } from "./runner-google-direct.js";
 export type {
   AgentRunnerIdentity,
   AgentRunnerPlacement,
@@ -196,6 +200,7 @@ export class RunnerGateway
   readonly #localTts: RunnerLocalTts;
   readonly #lookAround: RunnerLookAround;
   readonly #subscriptionPool: RunnerSubscriptionPool;
+  readonly #googleDirect: RunnerGoogleDirect;
   constructor(options: RunnerGatewayOptions) {
     const context = createRunnerGatewayContext(options);
     const owners: RunnerGatewayControllers = {
@@ -215,6 +220,7 @@ export class RunnerGateway
       localSpeech: () => this.#localSpeech,
       localTts: () => this.#localTts,
       subscriptionPool: () => this.#subscriptionPool,
+      googleDirect: () => this.#googleDirect,
       contextViewContent: () => this.contextViewContent,
     };
     this.#connections = new RunnerConnections(context, owners);
@@ -311,6 +317,22 @@ export class RunnerGateway
         isComputerVersionAtLeast(
           daemonVersion,
           FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION,
+        ),
+      createOfflineError: () => new LocalComputerOfflineError(),
+      createNotFoundError: () => new LocalComputerNotFoundError(),
+      createCapabilityError: (message) =>
+        new LocalComputerCapabilityError(message),
+    });
+    this.#googleDirect = new RunnerGoogleDirect({
+      createId: context.createId,
+      getConnection: (computerId) =>
+        this.#connections.getConnection(computerId),
+      sendToCurrentRunner: (envelope) =>
+        this.#connections.sendToCurrentRunner(envelope),
+      supportsGoogleDirect: (daemonVersion) =>
+        isComputerVersionAtLeast(
+          daemonVersion,
+          FIRST_GOOGLE_DIRECT_COMPUTER_VERSION,
         ),
       createOfflineError: () => new LocalComputerOfflineError(),
       createNotFoundError: () => new LocalComputerNotFoundError(),
@@ -540,6 +562,12 @@ export class RunnerGateway
     command: LocalSubscriptionPoolSyncCommand,
   ): Promise<LocalSubscriptionPoolSyncResult> {
     return this.#subscriptionPool.syncConfig(command);
+  }
+
+  async executeGoogleDirect(
+    command: LocalGoogleDirectCommand,
+  ): Promise<LocalGoogleDirectResult> {
+    return this.#googleDirect.execute(command);
   }
 
   async runLookAroundSweep(

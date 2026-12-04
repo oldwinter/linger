@@ -24,6 +24,7 @@ export type AgentToDaemonEnvelope =
   | CapabilitySystemTelemetry
   | CapabilityLocalAiControl
   | CapabilitySubscriptionPoolSync
+  | CapabilityGoogleDirect
   | OperationPrepare
   | ProviderPrepare
   | SessionCompact
@@ -72,7 +73,8 @@ export type ServiceFeature =
   | "local_ai_control"
   | "local_models_catalog_v2"
   | "quota_limit_metadata"
-  | "subscription_pool_sync";
+  | "subscription_pool_sync"
+  | "google_direct";
 export type JsonValue =
   | null
   | boolean
@@ -324,6 +326,38 @@ export type SubscriptionRuntime =
   | "cursor"
   | "opencode"
   | "hermes";
+/**
+ * Runs one authorized Direct Google OAuth read or post-confirmation write action on the owner's Local Computer using locally encrypted credentials.
+ */
+export type CapabilityGoogleDirect = LocalSkillCommandIdentity & {
+  type: "execute";
+  kind: "google_direct";
+  action: GoogleDirectAction;
+  arguments?: {
+    [k: string]: unknown;
+  };
+};
+/**
+ * Direct Google OAuth action executed locally by the Daemon on the owner's Computer.
+ */
+export type GoogleDirectAction =
+  | "status"
+  | "gmail_profile"
+  | "gmail_list"
+  | "gmail_get"
+  | "gmail_get_draft"
+  | "gmail_create_draft"
+  | "gmail_update_draft"
+  | "gmail_send_draft"
+  | "gmail_send_email"
+  | "calendar_list_calendars"
+  | "calendar_list_events"
+  | "calendar_get_event"
+  | "calendar_create_event"
+  | "calendar_update_event"
+  | "calendar_delete_event"
+  | "drive_list_files"
+  | "drive_get_file";
 export type OperationPrepare = OperationIdentity & {
   type: "prepare";
   command_id: Id;
@@ -458,6 +492,8 @@ export type DaemonToAgentEnvelope =
   | CapabilityLocalAiControlFailed
   | CapabilitySubscriptionPoolSyncSucceeded
   | CapabilitySubscriptionPoolSyncFailed
+  | CapabilityGoogleDirectSucceeded
+  | CapabilityGoogleDirectFailed
   | OperationPrepared
   | ProviderPrepared
   | SessionCompacted
@@ -1113,6 +1149,30 @@ export type CapabilitySubscriptionPoolSyncFailed = LocalSkillCommandIdentity & {
   kind: "subscription_pool_sync";
   outcome: "failed";
   error: AgentRunnerError;
+};
+/**
+ * Returns the secret-free Direct Google OAuth execution result and observed token health snapshot.
+ */
+export type CapabilityGoogleDirectSucceeded = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "google_direct";
+  action: GoogleDirectAction;
+  outcome: "succeeded";
+  result: {
+    [k: string]: unknown;
+  };
+  token_health: GoogleDirectTokenHealth;
+};
+/**
+ * Reports why the Daemon could not execute a Direct Google OAuth action, with optional secret-free token health telemetry.
+ */
+export type CapabilityGoogleDirectFailed = LocalSkillCommandIdentity & {
+  type: "executed";
+  kind: "google_direct";
+  action: GoogleDirectAction;
+  outcome: "failed";
+  error: AgentRunnerError;
+  token_health?: GoogleDirectTokenHealth;
 };
 export type OperationPrepared = OperationIdentity & {
   type: "prepared";
@@ -3739,6 +3799,28 @@ export interface SystemTelemetryBottleneck {
   severity: "healthy" | "info" | "warning" | "critical";
   dominant_factor_pct?: number;
   reason_code: string;
+}
+/**
+ * Secret-free Direct Google OAuth token health and expiry snapshot observed on the owner's Local Computer.
+ */
+export interface GoogleDirectTokenHealth {
+  configured: boolean;
+  connected: boolean;
+  token_healthy: boolean;
+  needs_reauth: boolean;
+  has_refresh_token: boolean;
+  account_email?: string;
+  /**
+   * @maxItems 32
+   */
+  scopes?: string[];
+  /**
+   * @maxItems 32
+   */
+  services?: string[];
+  token_expires_at?: Timestamp;
+  observed_at: Timestamp;
+  last_error?: string;
 }
 export interface NativeResumeMeasurement {
   duration_ms: NonNegativeInteger;

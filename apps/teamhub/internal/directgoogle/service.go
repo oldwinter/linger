@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -39,6 +40,39 @@ type StoredConfig struct {
 	UpdatedAt              time.Time
 }
 
+// TelemetryUpdate holds observed secret-free runtime token health fields
+// reported by a Local Computer Daemon.
+type TelemetryUpdate struct {
+	Status         httpapi.GoogleDirectOAuthConnectionStatus
+	AccountEmail   string
+	TokenExpiresAt *time.Time
+	LastError      string
+	UpdatedAt      time.Time
+}
+
+// TokenHealthSnapshot is the secret-free Direct Google OAuth token status and
+// expiry telemetry observed on the user's Local Computer Daemon.
+type TokenHealthSnapshot struct {
+	Configured      bool       `json:"configured"`
+	Connected       bool       `json:"connected"`
+	TokenHealthy    bool       `json:"token_healthy"`
+	NeedsReauth     bool       `json:"needs_reauth"`
+	HasRefreshToken bool       `json:"has_refresh_token"`
+	AccountEmail    string     `json:"account_email,omitempty"`
+	Scopes          []string   `json:"scopes,omitempty"`
+	Services        []string   `json:"services,omitempty"`
+	TokenExpiresAt  *time.Time `json:"token_expires_at,omitempty"`
+	ObservedAt      *time.Time `json:"observed_at,omitempty"`
+	LastError       string     `json:"last_error,omitempty"`
+}
+
+// TelemetryRepository applies observed Daemon token health updates without
+// overwriting user-managed OAuth configuration (auth_mode, client_id, sealed
+// client_secret, or configured scopes).
+type TelemetryRepository interface {
+	UpdateTelemetry(ctx context.Context, tenantID, accountID string, update TelemetryUpdate) (bool, error)
+}
+
 // Repository abstracts persistence and tenant-membership verification for
 // Direct Google OAuth configuration.
 type Repository interface {
@@ -49,13 +83,16 @@ type Repository interface {
 }
 
 // Service manages tenant-scoped Direct Google OAuth configuration, secret
-// sealing, and coexistence status alongside Composio.
+// sealing, coexistence status alongside Composio, and optional live RPC bridge
+// execution through the user's Local Computer Daemon.
 type Service struct {
-	repo     Repository
-	box      *secretbox.Box
-	composio ComposioConnectionLister
-	logger   *slog.Logger
-	now      func() time.Time
+	repo      Repository
+	box       *secretbox.Box
+	composio  ComposioConnectionLister
+	logger    *slog.Logger
+	now       func() time.Time
+	bridgeMu  sync.RWMutex
+	rpcBridge *RPCBridge
 }
 
 // New constructs a PostgreSQL-backed Direct Google OAuth service.
@@ -87,6 +124,127 @@ func (s *Service) SetClock(now func() time.Time) {
 	if now != nil {
 		s.now = now
 	}
+}
+
+// SetRPCBridge attaches the live TeamHub -> Node Services -> Local Daemon RPC
+// bridge used to execute Direct Google OAuth tool calls and sync token health.
+func (s *Service) SetRPCBridge(bridge *RPCBridge) {
+	if s == nil {
+		return
+	}
+	s.bridgeMu.Lock()
+	s.rpcBridge = bridge
+	s.bridgeMu.Unlock()
+}
+
+// RPCBridge returns the attached live Direct Google OAuth RPC bridge, or nil
+// when Node Services bridge configuration is absent.
+func (s *Service) RPCBridge() *RPCBridge {
+	if s == nil {
+		return nil
+	}
+	s.bridgeMu.RLock()
+	defer s.bridgeMu.RUnlock()
+	return s.rpcBridge
+}
+
+// SyncTokenHealth updates observed runtime token status, account email,
+// expiry, and last error for (tenantID, accountID) without overwriting user
+// configuration (auth_mode, client_id, sealed client_secret, or scopes).
+// Returns (false, nil) when no Direct Google OAuth configuration exists yet.
+func (s *Service) SyncTokenHealth(ctx context.Context, tenantID, accountID string, snapshot TokenHealthSnapshot) (bool, error) {
+	if err := s.authorize(ctx, tenantID, accountID); err != nil {
+		return false, err
+	}
+	update := buildTelemetryUpdate(snapshot, s.now().UTC())
+	if tr, ok := s.repo.(TelemetryRepository); ok {
+		updated, err := tr.UpdateTelemetry(ctx, tenantID, accountID, update)
+		if err != nil {
+			return false, err
+		}
+		if updated {
+			s.logger.InfoContext(ctx, "direct_google.token_health_synced",
+				"tenant_id", tenantID,
+				"status", string(update.Status),
+				"has_expiry", update.TokenExpiresAt != nil,
+			)
+		}
+		return updated, nil
+	}
+	existing, found, err := s.repo.Get(ctx, tenantID, accountID)
+	if err != nil || !found {
+		return false, err
+	}
+	applyTelemetryUpdate(&existing, update)
+	if _, err := s.repo.Upsert(ctx, existing); err != nil {
+		return false, err
+	}
+	s.logger.InfoContext(ctx, "direct_google.token_health_synced",
+		"tenant_id", tenantID,
+		"status", string(update.Status),
+		"has_expiry", update.TokenExpiresAt != nil,
+	)
+	return true, nil
+}
+
+func buildTelemetryUpdate(snapshot TokenHealthSnapshot, now time.Time) TelemetryUpdate {
+	status := httpapi.GoogleDirectOAuthStatusNotConfigured
+	switch {
+	case snapshot.NeedsReauth:
+		status = httpapi.GoogleDirectOAuthStatusExpired
+	case snapshot.Connected && snapshot.TokenHealthy:
+		status = httpapi.GoogleDirectOAuthStatusConnected
+	case snapshot.Connected && !snapshot.TokenHealthy:
+		status = httpapi.GoogleDirectOAuthStatusExpired
+	case strings.TrimSpace(snapshot.LastError) != "":
+		status = httpapi.GoogleDirectOAuthStatusError
+	case snapshot.Configured:
+		status = httpapi.GoogleDirectOAuthStatusConfigured
+	}
+
+	email := sanitizeTelemetryString(snapshot.AccountEmail, 320)
+	lastErr := sanitizeTelemetryString(snapshot.LastError, 500)
+	if status == httpapi.GoogleDirectOAuthStatusConnected {
+		lastErr = ""
+	}
+	var exp *time.Time
+	if snapshot.TokenExpiresAt != nil && !snapshot.TokenExpiresAt.IsZero() {
+		utc := snapshot.TokenExpiresAt.UTC()
+		exp = &utc
+	}
+	updatedAt := now
+	if snapshot.ObservedAt != nil && !snapshot.ObservedAt.IsZero() {
+		updatedAt = snapshot.ObservedAt.UTC()
+	}
+	return TelemetryUpdate{
+		Status:         status,
+		AccountEmail:   email,
+		TokenExpiresAt: exp,
+		LastError:      lastErr,
+		UpdatedAt:      updatedAt,
+	}
+}
+
+func applyTelemetryUpdate(cfg *StoredConfig, update TelemetryUpdate) {
+	cfg.Status = update.Status
+	if update.AccountEmail != "" {
+		cfg.AccountEmail = update.AccountEmail
+	}
+	if update.TokenExpiresAt != nil {
+		exp := update.TokenExpiresAt.UTC()
+		cfg.TokenExpiresAt = &exp
+	}
+	cfg.LastError = update.LastError
+	cfg.UpdatedAt = update.UpdatedAt
+}
+
+func sanitizeTelemetryString(raw string, maxRunes int) string {
+	cleaned := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(raw, "\r", " "), "\n", " "), "\x00", ""))
+	if utf8.RuneCountInString(cleaned) <= maxRunes {
+		return cleaned
+	}
+	runes := []rune(cleaned)
+	return string(runes[:maxRunes])
 }
 
 // GetConfig returns the redacted Direct Google OAuth status and Composio
@@ -432,6 +590,22 @@ func (r *pgRepository) Delete(ctx context.Context, tenantID, accountID string) e
 	return err
 }
 
+func (r *pgRepository) UpdateTelemetry(ctx context.Context, tenantID, accountID string, update TelemetryUpdate) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE public.google_direct_oauth_configs
+		SET status = $3,
+		    account_email = CASE WHEN $4 <> '' THEN $4 ELSE account_email END,
+		    token_expires_at = COALESCE($5, token_expires_at),
+		    last_error = $6,
+		    updated_at = clock_timestamp()
+		WHERE tenant_id = $1 AND account_id = $2
+	`, tenantID, accountID, string(update.Status), update.AccountEmail, update.TokenExpiresAt, update.LastError)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 // MemoryRepository is a thread-safe in-memory Repository implementation for
 // isolated unit and handler tests.
 type MemoryRepository struct {
@@ -487,4 +661,19 @@ func (m *MemoryRepository) Delete(_ context.Context, tenantID, accountID string)
 	defer m.mu.Unlock()
 	delete(m.records, tenantID+":"+accountID)
 	return nil
+}
+
+// UpdateTelemetry updates only observed token health telemetry fields without
+// overwriting user-configured auth_mode, client_id, sealed client_secret, or scopes.
+func (m *MemoryRepository) UpdateTelemetry(_ context.Context, tenantID, accountID string, update TelemetryUpdate) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := tenantID + ":" + accountID
+	rec, ok := m.records[key]
+	if !ok {
+		return false, nil
+	}
+	applyTelemetryUpdate(&rec, update)
+	m.records[key] = rec
+	return true, nil
 }

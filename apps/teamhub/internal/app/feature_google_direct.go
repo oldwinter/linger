@@ -1,12 +1,14 @@
 package app
 
 import (
+	"context"
 	"crypto/hkdf"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
@@ -20,15 +22,53 @@ const (
 	directGoogleSecretBoxInfo = "direct-google-oauth-secrets"
 )
 
-// registerGoogleDirect builds the local Direct Google OAuth configuration and
-// coexistence service backed by AES-256-GCM secret sealing.
+// registerGoogleDirect builds the local Direct Google OAuth configuration,
+// coexistence service, and live Node Services -> Local Daemon RPC bridge
+// backed by AES-256-GCM secret sealing.
 func (a *App) registerGoogleDirect(cfg config.Config) error {
 	box, err := directGoogleSecretBox(cfg)
 	if err != nil {
 		return err
 	}
-	a.googleDirect = directgoogle.New(a.pool, box, a.externalSources, a.logger)
+	svc := directgoogle.New(a.pool, box, a.externalSources, a.logger)
+	if strings.TrimSpace(cfg.NodeServicesURL) != "" && strings.TrimSpace(cfg.NodeServicesInternalToken) != "" {
+		transport := directgoogle.NewHTTPTransport(cfg.NodeServicesURL, cfg.NodeServicesInternalToken, nil, a.logger)
+		resolver := directgoogle.NewPGComputerResolver(a.pool)
+		svc.SetRPCBridge(directgoogle.NewRPCBridge(svc, resolver, transport, a.logger))
+	}
+	a.googleDirect = svc
 	return nil
+}
+
+// ExecuteGoogleDirectTool runs a Direct Google OAuth tool call through
+// TeamHub's 4-tier guardrails first, then forwards approved read/preparatory
+// calls to the user's running Local Computer Daemon and syncs observed token
+// health back into TeamHub.
+func (a *App) ExecuteGoogleDirectTool(ctx context.Context, req directgoogle.ExecuteToolRequest) (directgoogle.ExecuteToolResult, error) {
+	if a == nil || a.googleDirect == nil || a.googleDirect.RPCBridge() == nil {
+		return directgoogle.ExecuteToolResult{}, directgoogle.ErrBridgeUnavailable
+	}
+	return a.googleDirect.RPCBridge().ExecuteTool(ctx, req)
+}
+
+// ExecuteConfirmedGoogleDirectTool re-verifies the SHA-256 action and draft
+// locks for a Sponsor-approved write before dispatching it to the bound Local
+// Computer Daemon and syncing observed token health back into TeamHub.
+func (a *App) ExecuteConfirmedGoogleDirectTool(ctx context.Context, req directgoogle.ExecuteConfirmedRequest) (directgoogle.ExecuteToolResult, error) {
+	if a == nil || a.googleDirect == nil || a.googleDirect.RPCBridge() == nil {
+		return directgoogle.ExecuteToolResult{}, directgoogle.ErrBridgeUnavailable
+	}
+	return a.googleDirect.RPCBridge().ExecuteConfirmedTool(ctx, req)
+}
+
+// SyncGoogleDirectTokenHealth probes the user's online Local Computer Daemon
+// for current Direct Google OAuth token health/expiry and updates TeamHub's
+// observed status without overwriting user configuration.
+func (a *App) SyncGoogleDirectTokenHealth(ctx context.Context, tenantID, accountID, computerID string) (directgoogle.TokenHealthSnapshot, error) {
+	if a == nil || a.googleDirect == nil || a.googleDirect.RPCBridge() == nil {
+		return directgoogle.TokenHealthSnapshot{}, directgoogle.ErrBridgeUnavailable
+	}
+	return a.googleDirect.RPCBridge().ProbeTokenHealth(ctx, tenantID, accountID, computerID)
 }
 
 func directGoogleSecretBox(cfg config.Config) (*secretbox.Box, error) {
@@ -87,6 +127,20 @@ func (a *App) writeGoogleDirectError(c *gin.Context, action string, err error) b
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "You do not have access to this Space's connector configuration")
 	case errors.Is(err, directgoogle.ErrStorageMissing):
 		a.writeError(c, http.StatusServiceUnavailable, "SECRET_STORAGE_UNAVAILABLE", "Secret encryption key is not configured on this deployment")
+	case errors.Is(err, directgoogle.ErrHostOffline):
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE", "No online Local Computer is available for Direct Google OAuth")
+	case errors.Is(err, directgoogle.ErrBridgeUnavailable):
+		a.writeError(c, http.StatusServiceUnavailable, "GOOGLE_DIRECT_BRIDGE_UNAVAILABLE", "Direct Google OAuth RPC bridge is unavailable")
+	case errors.Is(err, directgoogle.ErrDaemonUnsupported):
+		a.writeError(c, http.StatusConflict, "GOOGLE_DIRECT_UNSUPPORTED", "Update your Local Computer Daemon to use Direct Google OAuth RPCs")
+	case errors.Is(err, directgoogle.ErrNotConfigured),
+		errors.Is(err, directgoogle.ErrNotConnected),
+		errors.Is(err, directgoogle.ErrTokenRevoked),
+		errors.Is(err, directgoogle.ErrDraftChanged),
+		errors.Is(err, directgoogle.ErrDigestMismatch):
+		a.writeError(c, http.StatusConflict, "GOOGLE_DIRECT_CONFLICT", err.Error())
+	case errors.Is(err, directgoogle.ErrRPCTimeout):
+		a.writeError(c, http.StatusGatewayTimeout, "GOOGLE_DIRECT_TIMEOUT", "Local Computer did not finish the Direct Google OAuth request in time")
 	default:
 		a.internalError(c, action, err)
 	}

@@ -215,3 +215,156 @@ func TestGmailCalendarDriveAdapters(t *testing.T) {
 		t.Fatal("expected redirect refusal error")
 	}
 }
+
+func TestGmailDraftMutationsAndCalendarEventCRUD(t *testing.T) {
+	ctx := context.Background()
+	var deletedCalled bool
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/gmail/v1/users/me/drafts/draft-42", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"draft-42","message":{"id":"msg-42","threadId":"thr-42"}}`)
+		case http.MethodPut:
+			var body struct {
+				ID      string `json:"id"`
+				Message struct {
+					Raw string `json:"raw"`
+				} `json:"message"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID != "draft-42" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			decoded, err := base64.RawURLEncoding.DecodeString(body.Message.Raw)
+			if err != nil || !strings.Contains(string(decoded), "Subject: Revised Plan") {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"draft-42","message":{"id":"msg-42-v2","threadId":"thr-42"}}`)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+	mux.HandleFunc("/gmail/v1/users/me/drafts/send", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var body struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID != "draft-42" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg-sent-42","threadId":"thr-42","labelIds":["SENT"]}`)
+	})
+	mux.HandleFunc("/gmail/v1/users/me/messages/send", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var body struct {
+			Raw string `json:"raw"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Raw == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg-sent-99","threadId":"thr-99","labelIds":["SENT"]}`)
+	})
+	mux.HandleFunc("/calendar/v3/calendars/primary/events", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Query().Get("sendUpdates") != "none" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["summary"] != "Architecture Sync" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"evt-new","summary":"Architecture Sync","location":"Zoom"}`)
+	})
+	mux.HandleFunc("/calendar/v3/calendars/primary/events/evt-new", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPatch:
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["location"] != "Room B" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"evt-new","summary":"Architecture Sync","location":"Room B"}`)
+		case http.MethodDelete:
+			if r.URL.Query().Get("sendUpdates") != "all" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			deletedCalled = true
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	})
+
+	mgr, _ := newTestAdapterManager(t, mux)
+	gmail := NewGmailClient(mgr)
+
+	updated, err := gmail.UpdateDraft(ctx, "draft-42", GmailDraftInput{
+		To:       []string{"lead@example.test"},
+		Subject:  "Revised Plan",
+		BodyText: "Updated body.",
+	})
+	if err != nil || updated.Message.ID != "msg-42-v2" {
+		t.Fatalf("Gmail.UpdateDraft: %+v err=%v", updated, err)
+	}
+	sentDraft, err := gmail.SendDraft(ctx, "draft-42")
+	if err != nil || sentDraft.ID != "msg-sent-42" {
+		t.Fatalf("Gmail.SendDraft: %+v err=%v", sentDraft, err)
+	}
+	sentMsg, err := gmail.SendMessage(ctx, GmailDraftInput{
+		To:       []string{"lead@example.test"},
+		Subject:  "Direct Confirmation",
+		BodyText: "Confirmed send.",
+	})
+	if err != nil || sentMsg.ID != "msg-sent-99" {
+		t.Fatalf("Gmail.SendMessage: %+v err=%v", sentMsg, err)
+	}
+	if _, err := gmail.SendDraft(ctx, "../escape"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput on traversal draft_id, got %v", err)
+	}
+
+	cal := NewCalendarClient(mgr)
+	created, err := cal.CreateEvent(ctx, "", CalendarEventInput{
+		Summary:     "Architecture Sync",
+		Location:    "Zoom",
+		Start:       &EventDateTime{DateTime: "2026-12-05T10:00:00Z"},
+		End:         &EventDateTime{DateTime: "2026-12-05T11:00:00Z"},
+		Attendees:   []EventAttendee{{Email: "alice@example.test", DisplayName: "Alice"}},
+		SendUpdates: "none",
+	})
+	if err != nil || created.ID != "evt-new" {
+		t.Fatalf("Calendar.CreateEvent: %+v err=%v", created, err)
+	}
+	patched, err := cal.UpdateEvent(ctx, "primary", "evt-new", CalendarEventInput{
+		Location: "Room B",
+	})
+	if err != nil || patched.Location != "Room B" {
+		t.Fatalf("Calendar.UpdateEvent: %+v err=%v", patched, err)
+	}
+	if err := cal.DeleteEvent(ctx, "primary", "evt-new", "all"); err != nil || !deletedCalled {
+		t.Fatalf("Calendar.DeleteEvent: err=%v deletedCalled=%t", err, deletedCalled)
+	}
+	if _, err := cal.CreateEvent(ctx, "primary", CalendarEventInput{Summary: "Missing times"}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for missing start/end, got %v", err)
+	}
+	if err := cal.DeleteEvent(ctx, "primary", "evt-new", "invalid_policy"); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for bad sendUpdates, got %v", err)
+	}
+}
