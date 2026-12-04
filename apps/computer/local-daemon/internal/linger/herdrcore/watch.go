@@ -771,20 +771,24 @@ func buildEvent(kind string, terminal Terminal) Event {
 		fgName = terminal.Foreground.Name
 		fgCwd = terminal.Foreground.Cwd
 	}
-	var statusApp, statusTitle string
-	if terminal.Status != nil {
-		statusApp = terminal.Status.App
-		statusTitle = terminal.Status.Title
-	}
 	var statusMS *uint64
 	if terminal.StatusMS != nil {
 		value := *terminal.StatusMS
 		statusMS = &value
 	}
 	status := cloneStatus(terminal.Status)
-	if status != nil && status.Msg != "" {
-		status.Msg = RedactSecrets(status.Msg)
+	var statusApp, statusTitle string
+	if status != nil {
+		if status.Msg != "" {
+			status.Msg = RedactSecrets(status.Msg)
+		}
+		if status.Title != "" {
+			status.Title = RedactSecrets(status.Title)
+		}
+		statusApp = status.App
+		statusTitle = status.Title
 	}
+	redactedTitle := firstNonEmpty(statusTitle, RedactSecrets(terminal.Title))
 	return Event{
 		Kind:     kind,
 		Address:  terminal.Address,
@@ -793,7 +797,7 @@ func buildEvent(kind string, terminal Terminal) Event {
 		Parent:   clip(parent, 256),
 		Agent:    clip(firstNonEmpty(statusApp, template, fgName), 120),
 		Cwd:      clip(firstNonEmpty(fgCwd, terminal.Cwd), 4096),
-		Title:    clip(firstNonEmpty(statusTitle, terminal.Title), 500),
+		Title:    clip(redactedTitle, 500),
 		Status:   status,
 		Turn:     terminal.Turn,
 		StatusMS: statusMS,

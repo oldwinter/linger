@@ -694,3 +694,119 @@ func TestRoutinesCronOnceWaitPrecheckAndModelOverride(t *testing.T) {
 		t.Fatalf("once_wait B enabled=%v last_fire_status=%q want false/deadline_triggered", enabledB, lastStatus)
 	}
 }
+
+func TestWebhookConcurrentDedupeAndRateLimitAtomicity(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	env, pool := newConnectedAnotherMeEnv(t, func(cfg *config.Config) {
+		cfg.ExternalApps.SecretEncryptionKey = webhookTestKey()
+	}, skipping(app.JobQueue), skipping(app.SkillPackageProbe))
+	alice := env.login("alice", alicePassword)
+	roomID := env.createRoom(alice, acmeTenant, "Webhook Concurrency", "webhook-conc-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+
+	status, _, body := env.request(alice, http.MethodPost, "/v0/tenants/"+acmeTenant+"/webhooks", map[string]any{
+		"name":                "Atomic Hook",
+		"adapter":             "standard",
+		"target_room_id":      roomID,
+		"rate_limit_per_hour": 3,
+	}, "")
+	if status != http.StatusCreated {
+		t.Fatalf("create webhook status=%d body=%s", status, body)
+	}
+	var created struct {
+		Endpoint struct {
+			ID string `json:"id"`
+		} `json:"endpoint"`
+		Secret string `json:"secret"`
+	}
+	decode(t, body, &created)
+	hookID := created.Endpoint.ID
+	nowTS := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	payload := []byte(`{"service":"payments","event":"alert"}`)
+
+	// 1. Concurrent duplicate storm: 10 parallel requests with the exact same webhook-id.
+	// Exactly 1 must route to the Room and 9 must be deduplicated cleanly.
+	const dupConcurrency = 10
+	dupStart := make(chan struct{})
+	var dupWG sync.WaitGroup
+	dupCodes := make([]int, dupConcurrency)
+	dupBodies := make([][]byte, dupConcurrency)
+	dupSig := signStandardWebhook(created.Secret, "msg_concurrent_dup", nowTS, payload)
+	for i := range dupConcurrency {
+		dupWG.Add(1)
+		go func(idx int) {
+			defer dupWG.Done()
+			<-dupStart
+			dupCodes[idx], dupBodies[idx] = postRawWebhook(t, env, hookID, payload, map[string]string{
+				"webhook-id":        "msg_concurrent_dup",
+				"webhook-timestamp": nowTS,
+				"webhook-signature": dupSig,
+			})
+		}(i)
+	}
+	close(dupStart)
+	dupWG.Wait()
+
+	var routedCount, duplicateCount int
+	for i := range dupConcurrency {
+		if dupCodes[i] != http.StatusAccepted {
+			t.Fatalf("dup request %d status=%d body=%s", i, dupCodes[i], dupBodies[i])
+		}
+		if strings.Contains(string(dupBodies[i]), `"duplicate":true`) {
+			duplicateCount++
+		} else {
+			routedCount++
+		}
+	}
+	if routedCount != 1 || duplicateCount != dupConcurrency-1 {
+		t.Fatalf("concurrent dedupe raced: routed=%d duplicate=%d, want 1/%d", routedCount, duplicateCount, dupConcurrency-1)
+	}
+	if msgs := countRows(t, env, `SELECT count(*) FROM messages WHERE room_id=$1`, roomID); msgs != 1 {
+		t.Fatalf("expected exactly 1 room message from concurrent duplicates, got %d", msgs)
+	}
+
+	// 2. Concurrent rate-limit burst: 10 distinct webhook-ids racing for the remaining 2 slots
+	// (rate_limit_per_hour=3, 1 slot already consumed above). Exactly 2 must succeed and 8 must hit 429.
+	const burstConcurrency = 10
+	burstStart := make(chan struct{})
+	var burstWG sync.WaitGroup
+	burstCodes := make([]int, burstConcurrency)
+	for i := range burstConcurrency {
+		burstWG.Add(1)
+		msgID := "msg_burst_" + strconv.Itoa(i)
+		sig := signStandardWebhook(created.Secret, msgID, nowTS, payload)
+		go func(idx int, id, signature string) {
+			defer burstWG.Done()
+			<-burstStart
+			burstCodes[idx], _ = postRawWebhook(t, env, hookID, payload, map[string]string{
+				"webhook-id":        id,
+				"webhook-timestamp": nowTS,
+				"webhook-signature": signature,
+			})
+		}(i, msgID, sig)
+	}
+	close(burstStart)
+	burstWG.Wait()
+
+	var acceptedBurst, rateLimitedBurst int
+	for _, code := range burstCodes {
+		switch code {
+		case http.StatusAccepted:
+			acceptedBurst++
+		case http.StatusTooManyRequests:
+			rateLimitedBurst++
+		default:
+			t.Fatalf("unexpected burst status code: %d", code)
+		}
+	}
+	if acceptedBurst != 2 || rateLimitedBurst != burstConcurrency-2 {
+		t.Fatalf("concurrent rate limit raced: accepted=%d rate_limited=%d, want 2/%d", acceptedBurst, rateLimitedBurst, burstConcurrency-2)
+	}
+	var totalRouted int
+	if err := pool.QueryRow(t.Context(), `SELECT count(*) FROM webhook_deliveries WHERE webhook_id=$1 AND status='routed_room'`, hookID).Scan(&totalRouted); err != nil {
+		t.Fatalf("count routed deliveries: %v", err)
+	}
+	if totalRouted != 3 {
+		t.Fatalf("total routed_room deliveries=%d, want 3", totalRouted)
+	}
+}

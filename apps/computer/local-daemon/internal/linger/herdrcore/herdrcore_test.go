@@ -88,6 +88,12 @@ func newFakeCoreServer(t *testing.T) *fakeCoreServer {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(srv.socket, 0o600); err != nil {
+			_ = listener.Close()
+			t.Fatal(err)
+		}
+	}
 	t.Cleanup(func() {
 		_ = listener.Close()
 		srv.mu.Lock()
@@ -1016,15 +1022,39 @@ func TestSocketValidationAndSessionNameSanitization(t *testing.T) {
 		t.Fatal("expected regular file to be rejected as socket")
 	}
 
-	// World-writable Unix socket must be rejected.
-	if err := os.Chmod(srv.socket, 0o666); err != nil {
+	// World-writable and group-accessible Unix sockets must be rejected.
+	for _, perm := range []os.FileMode{0o666, 0o660, 0o644, 0o755} {
+		if err := os.Chmod(srv.socket, perm); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateUnixSocket(srv.socket); err == nil {
+			t.Fatalf("expected socket with perm %04o to be rejected", perm)
+		}
+		if (Installation{Socket: srv.socket, Transport: TransportUnixSocket}).Running() {
+			t.Fatalf("socket with perm %04o must not report Running()", perm)
+		}
+	}
+	if err := os.Chmod(srv.socket, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Group- or world-accessible parent directory must be rejected.
+	parentDir := filepath.Dir(srv.socket)
+	if err := os.Chmod(parentDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := validateUnixSocket(srv.socket); err == nil {
-		t.Fatal("expected world-writable socket to be rejected")
+		t.Fatal("expected socket under 0755 directory to be rejected")
 	}
-	if (Installation{Socket: srv.socket, Transport: TransportUnixSocket}).Running() {
-		t.Fatal("world-writable socket must not report Running()")
+	if err := os.Chmod(parentDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	_ = os.Chmod(srv.socket, 0o600)
+	if err := validateUnixSocket(srv.socket); err != nil {
+		t.Fatalf("expected 0600 socket under 0700 directory to pass, got %v", err)
+	}
+
+	// Live dial verifies peer UID (LOCAL_PEERCRED / SO_PEERCRED) succeeds for same user.
+	if _, err := (&Client{Socket: srv.socket}).ServerStatus(context.Background()); err != nil {
+		t.Fatalf("ServerStatus over verified Unix socket failed: %v", err)
+	}
 }

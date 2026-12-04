@@ -86,4 +86,14 @@ describe("Agent Memory services lifecycle", () => {
     expect(second).toBe(first);
     await first;
   });
+
+  it("wires MemoryTurnGuard into featureDeps and clears tracked state on close", async () => {
+    const services = createAgentMemoryServices(fixture());
+    expect(services.memoryTurnGuard).toBeDefined();
+    expect(services.featureDeps.memoryTurnGuard).toBe(services.memoryTurnGuard);
+    services.memoryTurnGuard.captureBaseline("agent-1", "## Notes\n\n- keep\n");
+    expect(services.memoryTurnGuard.getBaseline("agent-1")).toContain("- keep");
+    await services.close();
+    expect(services.memoryTurnGuard.getBaseline("agent-1")).toBeUndefined();
+  });
 });

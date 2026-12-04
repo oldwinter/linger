@@ -99,6 +99,12 @@ func (s *Service) CreateAgentServer(ctx context.Context, accountID, tenantID, ag
 		return httpapi.AgentMcpServer{}, err
 	}
 
+	if err := queries.LockMCPServerScope(ctx, store.LockMCPServerScopeParams{
+		TenantID: tenantID,
+		ScopeKey: "agent:" + auth.ActorID,
+	}); err != nil {
+		return httpapi.AgentMcpServer{}, err
+	}
 	existing, err := queries.ListAgentOwnedMCPServers(ctx, store.ListAgentOwnedMCPServersParams{
 		TenantID: tenantID, AgentActorID: auth.ActorID,
 	})
@@ -150,10 +156,10 @@ func (s *Service) UpdateAgentServer(ctx context.Context, accountID, tenantID, ag
 		return httpapi.AgentMcpServer{}, err
 	}
 
-	current, err := queries.GetAgentMCPServerByID(ctx, store.GetAgentMCPServerByIDParams{
+	current, err := queries.GetAgentMCPServerByIDForUpdate(ctx, store.GetAgentMCPServerByIDForUpdateParams{
 		McpServerID: mcpServerID, TenantID: tenantID,
 	})
-	if errors.Is(err, pgx.ErrNoRows) || current.Scope != "agent" || current.AgentActorID.String != auth.ActorID {
+	if errors.Is(err, pgx.ErrNoRows) || current.Scope != "agent" || !current.AgentActorID.Valid || current.AgentActorID.String != auth.ActorID {
 		return httpapi.AgentMcpServer{}, ErrNotFound
 	}
 	if err != nil {
@@ -203,10 +209,10 @@ func (s *Service) DeleteAgentServer(ctx context.Context, accountID, tenantID, ag
 		return err
 	}
 
-	current, err := queries.GetAgentMCPServerByID(ctx, store.GetAgentMCPServerByIDParams{
+	current, err := queries.GetAgentMCPServerByIDForUpdate(ctx, store.GetAgentMCPServerByIDForUpdateParams{
 		McpServerID: mcpServerID, TenantID: tenantID,
 	})
-	if errors.Is(err, pgx.ErrNoRows) || current.Scope != "agent" || current.AgentActorID.String != auth.ActorID {
+	if errors.Is(err, pgx.ErrNoRows) || current.Scope != "agent" || !current.AgentActorID.Valid || current.AgentActorID.String != auth.ActorID {
 		return ErrNotFound
 	}
 	if err != nil {
@@ -320,6 +326,12 @@ func (s *Service) CreateTenantSharedServer(ctx context.Context, accountID, tenan
 	if err != nil {
 		return httpapi.AgentMcpServer{}, err
 	}
+	if err := queries.LockMCPServerScope(ctx, store.LockMCPServerScopeParams{
+		TenantID: tenantID,
+		ScopeKey: "tenant_shared",
+	}); err != nil {
+		return httpapi.AgentMcpServer{}, err
+	}
 	existing, err := queries.ListTenantSharedMCPServers(ctx, tenantID)
 	if err != nil {
 		return httpapi.AgentMcpServer{}, err
@@ -350,14 +362,16 @@ func (s *Service) DeleteTenantSharedServer(ctx context.Context, accountID, tenan
 	defer tx.Rollback(ctx)
 	queries := store.New(tx)
 
-	if _, err := queries.AuthorizeTenantSharedMCPServerAccess(ctx, store.AuthorizeTenantSharedMCPServerAccessParams{
+	auth, err := queries.AuthorizeTenantSharedMCPServerAccess(ctx, store.AuthorizeTenantSharedMCPServerAccessParams{
 		TenantID: tenantID, AccountID: accountID,
-	}); errors.Is(err, pgx.ErrNoRows) {
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
-	} else if err != nil {
+	}
+	if err != nil {
 		return err
 	}
-	current, err := queries.GetAgentMCPServerByID(ctx, store.GetAgentMCPServerByIDParams{
+	current, err := queries.GetAgentMCPServerByIDForUpdate(ctx, store.GetAgentMCPServerByIDForUpdateParams{
 		McpServerID: mcpServerID, TenantID: tenantID,
 	})
 	if errors.Is(err, pgx.ErrNoRows) || current.Scope != "tenant_shared" {
@@ -365,6 +379,9 @@ func (s *Service) DeleteTenantSharedServer(ctx context.Context, accountID, tenan
 	}
 	if err != nil {
 		return err
+	}
+	if current.CreatedByActorID != auth.CallerActorID {
+		return ErrForbidden
 	}
 	if _, err := queries.DeleteAgentMCPServer(ctx, store.DeleteAgentMCPServerParams{
 		McpServerID: mcpServerID, TenantID: tenantID,

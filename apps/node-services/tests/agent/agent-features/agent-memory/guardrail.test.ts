@@ -233,4 +233,162 @@ describe("Agent memory anti-silent-delete guardrail", () => {
       unsafeProjection.prepare("agent-1", new AbortController().signal),
     ).rejects.toThrow("Invalid memory journal month key");
   });
+
+  it("scopes explicit forgets per section so forgetting a line in one section cannot silently delete it from another", () => {
+    const sharedBaseline = [
+      "# Agent memory",
+      "",
+      "## Preferences",
+      "",
+      "- Never push to origin.",
+      "- Prefer concise diffs.",
+      "",
+      "## Deployment",
+      "",
+      "- Never push to origin.",
+      "- Tag releases on main.",
+      "",
+    ].join("\n");
+
+    const edits = [
+      {
+        op: "forget",
+        heading: "Preferences",
+        content: "- Never push to origin.",
+      },
+      {
+        op: "replace",
+        heading: "Deployment",
+        content: "- Tag releases on main.",
+      },
+    ];
+    const edited = applyMemoryEdits(sharedBaseline, edits);
+    const explicitForgets = extractExplicitForgetsFromEdits(edits);
+    const guarded = reconcileSilentMemoryDeletions(
+      sharedBaseline,
+      edited,
+      explicitForgets,
+    );
+    expect(guarded.restored).toBe(true);
+    expect(guarded.restoredEntries).toEqual([
+      { section: "Deployment", line: "- Never push to origin." },
+    ]);
+    // Stays forgotten in Preferences, restored in Deployment.
+    const preferencesPart = guarded.markdown.split("## Deployment")[0]!;
+    const deploymentPart = guarded.markdown.split("## Deployment")[1]!;
+    expect(preferencesPart).not.toContain("- Never push to origin.");
+    expect(deploymentPart).toContain("- Never push to origin.");
+
+    // When Deployment keeps its copy and only Preferences forgets it, no duplicate is restored.
+    const keptOther = applyMemoryEdits(sharedBaseline, [
+      {
+        op: "forget",
+        heading: "Preferences",
+        content: "- Never push to origin.",
+      },
+    ]);
+    const clean = reconcileSilentMemoryDeletions(
+      sharedBaseline,
+      keptOther,
+      extractExplicitForgetsFromEdits([
+        {
+          op: "forget",
+          heading: "Preferences",
+          content: "- Never push to origin.",
+        },
+      ]),
+    );
+    expect(clean.restored).toBe(false);
+    expect(clean.markdown.match(/- Never push to origin\./gu)).toHaveLength(1);
+  });
+
+  it("serializes turn-guard reconciliations, isolates store errors, and forgets agent state on context teardown", async () => {
+    const logger = { log: vi.fn() };
+    const guard = new MemoryTurnGuard({ logger });
+    let releaseFirstRead!: () => void;
+    const firstReadGate = new Promise<void>((resolve) => {
+      releaseFirstRead = resolve;
+    });
+    let readCount = 0;
+    let fileContent = baseline;
+    const memoryFileStore = {
+      read: vi.fn(async () => {
+        readCount += 1;
+        if (readCount === 1) {
+          await firstReadGate;
+          throw new Error("transient disk read error");
+        }
+        return fileContent;
+      }),
+      write: vi.fn(async (_agentId: string, next: string) => {
+        fileContent = next;
+      }),
+    };
+    const feature = createAgentMemoryFeature({
+      agentMemory: {
+        recordRun: vi.fn(async () => {}),
+        wake: vi.fn(async () => {}),
+      },
+      agentMemoryProjection: {
+        prepare: vi.fn(async () => ({
+          summary: "index",
+          mapping: {
+            kind: "memory" as const,
+            targetPath: "/workspace/agent-memory",
+            access: "read_only" as const,
+            inlineFiles: Object.freeze({
+              "summary.md": "index",
+              "MEMORY.md": baseline,
+            }),
+          },
+        })),
+      },
+      memoryTurnGuard: guard,
+      memoryFileStore,
+      logger,
+    });
+
+    const { context, scope } = makeTestFeatureContext();
+    const composedContext = composeContextFeatures({
+      context,
+      features: [feature],
+    });
+    const composedActivation = composeActivationFeatures({
+      view: makeTestActivationView({ ref: context.ref }),
+      features: [feature],
+    });
+    await composedContext.bindSources({ bootstrap: "new" });
+    await composedActivation.prepare({
+      newSession: true,
+      signal: new AbortController().signal,
+    });
+    expect(guard.getBaseline(context.ref.agentId)).toBe(baseline);
+
+    // Queue two back-to-back run terminals: first fails read, second reconciles cleanly.
+    fileContent = baseline.replace("- Never push to origin.\n", "");
+    composedContext.onRunTerminal({
+      runId: "run-1",
+      terminal: { type: "succeeded" },
+    });
+    composedContext.onRunTerminal({
+      runId: "run-2",
+      terminal: { type: "succeeded" },
+    });
+    releaseFirstRead();
+    await composedContext.flush();
+
+    expect(logger.log).toHaveBeenCalledWith(
+      "warn",
+      "agent_memory.turn_guard_reconcile_failed",
+      expect.objectContaining({ agentId: context.ref.agentId }),
+    );
+    expect(memoryFileStore.write).toHaveBeenCalledTimes(1);
+    expect(fileContent).toContain("- Never push to origin.");
+
+    // Tearing down the last Context for this Agent calls forgetAgent.
+    scope.abort();
+    await composedActivation.release();
+    await composedContext.release();
+    expect(guard.getBaseline(context.ref.agentId)).toBeUndefined();
+  });
 });

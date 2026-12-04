@@ -5,8 +5,10 @@
  */
 
 import {
+  nextFenceState,
   normalizeMemoryLine,
   type ExplicitForgetOptions,
+  type ScopedForgottenLine,
 } from "./guardrail.js";
 
 /** A model output, or an edit in it, that cannot be published. */
@@ -20,25 +22,25 @@ interface Section {
 }
 
 const HEADING = /^## +(.*\S)\s*$/u;
-const FENCE = /^ {0,3}(`{3,}|~{3,})/u;
 
 // A `## ` line inside a fenced code block is content, not a section.
 function parse(markdown: string): {
   preamble: string[];
   sections: Section[];
+  unclosedFence: boolean;
 } {
   const preamble: string[] = [];
   const sections: { heading: string; lines: string[] }[] = [];
   let fence: string | undefined;
   for (const line of markdown.split("\n")) {
-    const marker = FENCE.exec(line)?.[1];
-    if (marker && (!fence || marker.startsWith(fence)))
-      fence = fence ? undefined : marker;
-    const heading = fence || marker ? undefined : HEADING.exec(line)?.[1];
+    const state = nextFenceState(line, fence);
+    fence = state.fence;
+    const heading =
+      state.fence || state.isFenceLine ? undefined : HEADING.exec(line)?.[1];
     if (heading !== undefined) sections.push({ heading, lines: [line] });
     else (sections.at(-1)?.lines ?? preamble).push(line);
   }
-  return { preamble, sections };
+  return { preamble, sections, unclosedFence: fence !== undefined };
 }
 
 /** Section headings in document order, as the model must name them. */
@@ -89,10 +91,17 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
       );
     touched.add(heading);
     const exists = current.some((section) => section.heading === heading);
-    if (op !== "delete" && parse(content).sections.length)
-      throw new InvalidMemoryOutputError(
-        `Memory section content starts another section: ${heading}`,
-      );
+    if (op !== "delete") {
+      const parsedContent = parse(content);
+      if (parsedContent.sections.length)
+        throw new InvalidMemoryOutputError(
+          `Memory section content starts another section: ${heading}`,
+        );
+      if (op !== "forget" && parsedContent.unclosedFence)
+        throw new InvalidMemoryOutputError(
+          `Memory section content has an unclosed fenced code block: ${heading}`,
+        );
+    }
     if (op === "add") {
       if (exists)
         throw new InvalidMemoryOutputError(
@@ -127,9 +136,20 @@ export function applyMemoryEdits(memory: string, edits: unknown): string {
       current = current.map((section) => {
         if (section.heading !== heading) return section;
         const header = section.lines[0]!;
-        const body = section.lines
-          .slice(1)
-          .filter((line) => !targetKeys.has(normalizeMemoryLine(line)));
+        const body: string[] = [];
+        let fence: string | undefined;
+        for (const line of section.lines.slice(1)) {
+          const state = nextFenceState(line, fence);
+          fence = state.fence;
+          // Preserve fence delimiters and fenced code content deterministically
+          // so `forget` can never split a code block or strip non-fact code lines.
+          if (state.isFenceLine || fence !== undefined) {
+            body.push(line);
+            continue;
+          }
+          if (targetKeys.has(normalizeMemoryLine(line))) continue;
+          body.push(line);
+        }
         return { heading: section.heading, lines: [header, ...body] };
       });
       continue;
@@ -159,7 +179,7 @@ export function extractExplicitForgetsFromEdits(
   edits: unknown,
 ): ExplicitForgetOptions {
   if (!Array.isArray(edits)) return {};
-  const forgottenLines: string[] = [];
+  const forgottenSectionLines: ScopedForgottenLine[] = [];
   const forgottenHeadings: string[] = [];
   for (const edit of edits as unknown[]) {
     const {
@@ -177,15 +197,18 @@ export function extractExplicitForgetsFromEdits(
       .trim()
       .replace(/^#+\s*/u, "")
       .trim();
+    if (!heading) continue;
     const targets = content
       .split("\n")
       .map((line) => line.trim())
       .filter(Boolean);
     if (targets.length === 1 && targets[0] === "*") {
-      if (heading) forgottenHeadings.push(heading);
+      forgottenHeadings.push(heading);
     } else {
-      forgottenLines.push(...targets);
+      for (const line of targets) {
+        forgottenSectionLines.push({ section: heading, line });
+      }
     }
   }
-  return { forgottenLines, forgottenHeadings };
+  return { forgottenSectionLines, forgottenHeadings };
 }

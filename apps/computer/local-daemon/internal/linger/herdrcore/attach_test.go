@@ -686,3 +686,83 @@ func TestFramedConnClosedChannelsClearedOnReuseAndShutdown(t *testing.T) {
 	}
 	<-serverDone
 }
+
+func TestFramedConnEarlyFrameByteBudgetClosedChannelsCapAndSendCloseDeadline(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer serverConn.Close()
+
+	fc := &FramedConn{
+		conn:              clientConn,
+		reader:            bufio.NewReader(clientConn),
+		pending:           make(map[uint64]chan rpcResult),
+		channels:          make(map[uint32]*framedChannel),
+		earlyFrames:       make(map[uint32][]Frame),
+		closedChannels:    make(map[uint32]bool),
+		closeWriteTimeout: 30 * time.Millisecond,
+		closed:            make(chan struct{}),
+	}
+	defer fc.Close()
+
+	// 1. Total earlyFrames byte budget prevents unbounded buffering across channels.
+	chunk := make([]byte, 1<<20) // 1 MiB
+	for ch := uint32(1); ch <= 10; ch++ {
+		fc.dispatchChannel(Frame{Channel: ch, Kind: FrameData, Payload: chunk})
+	}
+	fc.mu.Lock()
+	bufferedBytes := fc.earlyFrameBytes
+	fc.mu.Unlock()
+	if bufferedBytes > maxEarlyFrameBytes || bufferedBytes != maxEarlyFrameBytes {
+		t.Fatalf("earlyFrameBytes=%d, want %d", bufferedBytes, maxEarlyFrameBytes)
+	}
+	// Registering channel 1 releases its early frame bytes back to the budget.
+	_ = fc.registerChannel(1)
+	fc.mu.Lock()
+	afterRegisterBytes := fc.earlyFrameBytes
+	fc.mu.Unlock()
+	if afterRegisterBytes != maxEarlyFrameBytes-len(chunk) {
+		t.Fatalf("after registerChannel earlyFrameBytes=%d, want %d", afterRegisterBytes, maxEarlyFrameBytes-len(chunk))
+	}
+	fc.unregisterChannel(1)
+
+	// 2. closedChannels evicts oldest entries instead of growing unboundedly.
+	for ch := uint32(100); ch < uint32(100+maxClosedChannels+250); ch++ {
+		_ = fc.registerChannel(ch)
+		fc.unregisterChannel(ch)
+	}
+	fc.mu.Lock()
+	closedLen := len(fc.closedChannels)
+	oldestPresent := fc.closedChannels[100]
+	newestPresent := fc.closedChannels[uint32(100+maxClosedChannels+249)]
+	fc.mu.Unlock()
+	if closedLen > maxClosedChannels {
+		t.Fatalf("closedChannels len=%d exceeds maxClosedChannels=%d", closedLen, maxClosedChannels)
+	}
+	if oldestPresent {
+		t.Fatal("expected oldest closed channel 100 to have been evicted")
+	}
+	if !newestPresent {
+		t.Fatal("expected newest closed channel to remain tracked")
+	}
+
+	// 3. Stalled peer (serverConn never reads): AttachSession.Close and SendClose must
+	// not block indefinitely and must still unregister the channel.
+	stalledCh := fc.registerChannel(777)
+	session := &AttachSession{
+		Result:     AttachResult{Channel: 777},
+		conn:       fc,
+		channel:    stalledCh,
+		closedChan: make(chan struct{}),
+	}
+	start := time.Now()
+	_ = session.Close()
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("AttachSession.Close blocked for %v on stalled peer", elapsed)
+	}
+	fc.mu.Lock()
+	_, stillRegistered := fc.channels[777]
+	fc.mu.Unlock()
+	if stillRegistered {
+		t.Fatal("channel 777 was not unregistered on stalled peer close")
+	}
+}

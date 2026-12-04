@@ -112,4 +112,52 @@ describe("Agent memory section edits", () => {
       InvalidMemoryOutputError,
     );
   });
+
+  it("handles fenced code blocks deterministically on replace, add, and forget", () => {
+    // Reject unclosed fenced code blocks that would swallow later sections.
+    expect(() =>
+      applyMemoryEdits(memory, [
+        {
+          op: "replace",
+          heading: "Releases",
+          content: "```sh\n- unclosed fence",
+        },
+      ]),
+    ).toThrow(InvalidMemoryOutputError);
+
+    // A fence line with an info string inside a fenced block must not close the fence.
+    const nestedInfoFence = [
+      "## Notes",
+      "",
+      "```md",
+      "```ts",
+      "## still inside fence",
+      "```",
+      "- Outside line.",
+      "",
+    ].join("\n");
+    expect(memorySectionHeadings(nestedInfoFence)).toEqual(["Notes"]);
+
+    // `forget` must never strip fence delimiters or lines inside a fenced code block.
+    const withCode = [
+      "## Tooling",
+      "",
+      "```sh",
+      "- Run the gate before merging.",
+      "```",
+      "- Run the gate before merging.",
+      "",
+    ].join("\n");
+    const forgotten = applyMemoryEdits(withCode, [
+      {
+        op: "forget",
+        heading: "Tooling",
+        content: "```sh\n- Run the gate before merging.",
+      },
+    ]);
+    expect(forgotten).toContain("```sh\n- Run the gate before merging.\n```");
+    expect(forgotten.match(/- Run the gate before merging\./gu)).toHaveLength(
+      1,
+    );
+  });
 });

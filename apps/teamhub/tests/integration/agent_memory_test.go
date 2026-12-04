@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
@@ -89,5 +90,70 @@ func TestAgentMemoryReadUsesRevisionColumn(t *testing.T) {
 	code, _, _ = taskWorkerJSONRequest(t, env, http.MethodPost, endpoint, teamHubInternalToken, document, nil)
 	if code != http.StatusConflict {
 		t.Fatalf("stale memory revision allowed: %d", code)
+	}
+}
+
+func TestWave2SchemaIndexesAndAgentMemoryDBSizeCaps(t *testing.T) {
+	allowParallelIntegrationTest(t)
+	env, _, business, _ := newAgentCLIIdentity(t)
+	ctx := t.Context()
+
+	// Verify all Wave-2 hot-path PostgreSQL indexes exist.
+	for _, idxName := range []string{
+		"needs_you_inbox_snoozes_herdr_terminal_idx",
+		"webhook_deliveries_dedupe_lookup_idx",
+		"webhook_deliveries_rate_limit_idx",
+		"proactive_pending_wakes_webhook_endpoint_idx",
+		"agent_memory_revisions_agent_revision_idx",
+		"agent_memory_journal_entries_work_item_idx",
+	} {
+		var exists bool
+		if err := env.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'public' AND indexname = $1)`, idxName).Scan(&exists); err != nil {
+			t.Fatalf("query pg_indexes for %s: %v", idxName, err)
+		}
+		if !exists {
+			t.Errorf("expected Wave-2 index %q to exist in public schema", idxName)
+		}
+	}
+
+	// Verify DB-level CHECK constraints enforce JSON object structure and 200KB / 8KB byte caps
+	// even if a caller invokes CommitMemory directly bypassing HTTP validation.
+	service := agentruntimestate.New(env.pool)
+	nonObjectDoc := json.RawMessage(`["not","an","object"]`)
+	if _, err := service.CommitMemory(ctx, business.AgentID, 0, nonObjectDoc); err == nil {
+		t.Fatal("expected CommitMemory to reject non-object JSON payload at DB boundary")
+	}
+
+	oversizedMemory, _ := json.Marshal(map[string]any{
+		"revision": 0,
+		"summary":  "ok",
+		"memory":   strings.Repeat("a", 200001),
+		"sessions": map[string]any{},
+		"cursors":  map[string]any{},
+	})
+	if _, err := service.CommitMemory(ctx, business.AgentID, 0, oversizedMemory); err == nil {
+		t.Fatal("expected CommitMemory to reject >200KB memory payload at DB boundary")
+	}
+
+	oversizedSummary, _ := json.Marshal(map[string]any{
+		"revision": 0,
+		"summary":  strings.Repeat("s", 8001),
+		"memory":   "ok",
+		"sessions": map[string]any{},
+		"cursors":  map[string]any{},
+	})
+	if _, err := service.CommitMemory(ctx, business.AgentID, 0, oversizedSummary); err == nil {
+		t.Fatal("expected CommitMemory to reject >8KB summary payload at DB boundary")
+	}
+
+	validDoc, _ := json.Marshal(map[string]any{
+		"revision": 0,
+		"summary":  strings.Repeat("s", 8000),
+		"memory":   strings.Repeat("a", 200000),
+		"sessions": map[string]any{},
+		"cursors":  map[string]any{},
+	})
+	if _, err := service.CommitMemory(ctx, business.AgentID, 0, validDoc); err != nil {
+		t.Fatalf("expected exact-limit 200KB/8KB memory commit to succeed, got %v", err)
 	}
 }

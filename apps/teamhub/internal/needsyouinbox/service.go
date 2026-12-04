@@ -164,26 +164,41 @@ func (s *Service) GetInbox(
 		return Inbox{}, err
 	}
 
-	decisionRows, err := queries.ListOpenInboxDecisionsForHuman(ctx, store.ListOpenInboxDecisionsForHumanParams{
+	nowTS := pgtype.Timestamptz{Time: now, Valid: true}
+	countsRow, err := queries.CountNeedsYouInboxForHuman(ctx, store.CountNeedsYouInboxForHumanParams{
 		CallerActorID: actor.ID,
 		TenantID:      tenantID,
-		PageLimit:     limit,
+		Now:           nowTS,
+	})
+	if err != nil {
+		return Inbox{}, err
+	}
+	decisionRows, err := queries.ListOpenInboxDecisionsForHuman(ctx, store.ListOpenInboxDecisionsForHumanParams{
+		CallerActorID:  actor.ID,
+		TenantID:       tenantID,
+		Now:            nowTS,
+		IncludeSnoozed: includeSnoozed,
+		PageLimit:      limit,
 	})
 	if err != nil {
 		return Inbox{}, err
 	}
 	workItemRows, err := queries.ListWaitingWorkItemsForHuman(ctx, store.ListWaitingWorkItemsForHumanParams{
-		TenantID:      tenantID,
-		CallerActorID: actor.ID,
-		PageLimit:     limit,
+		CallerActorID:  actor.ID,
+		TenantID:       tenantID,
+		IncludeSnoozed: includeSnoozed,
+		Now:            nowTS,
+		PageLimit:      limit,
 	})
 	if err != nil {
 		return Inbox{}, err
 	}
 	terminalRows, err := queries.ListHerdrCoreTerminalAlertsForHuman(ctx, store.ListHerdrCoreTerminalAlertsForHumanParams{
-		CallerActorID: actor.ID,
-		TenantID:      tenantID,
-		PageLimit:     limit,
+		CallerActorID:  actor.ID,
+		TenantID:       tenantID,
+		IncludeSnoozed: includeSnoozed,
+		Now:            nowTS,
+		PageLimit:      limit,
 	})
 	if err != nil {
 		return Inbox{}, err
@@ -203,7 +218,11 @@ func (s *Service) GetInbox(
 		return Inbox{}, err
 	}
 
-	loadedWorkItems, err := workitem.LoadItems(ctx, queries, workItemRows)
+	storeWorkItems := make([]store.WorkItem, len(workItemRows))
+	for i, row := range workItemRows {
+		storeWorkItems[i] = store.WorkItem(row)
+	}
+	loadedWorkItems, err := workitem.LoadItems(ctx, queries, storeWorkItems)
 	if err != nil {
 		return Inbox{}, err
 	}
@@ -263,7 +282,11 @@ func (s *Service) GetInbox(
 		}
 	}
 
-	counts := Counts{}
+	counts := Counts{
+		NeedsYou: int(countsRow.ActiveDecisions + countsRow.ActiveTerminals),
+		Waiting:  int(countsRow.ActiveWorkItems),
+		Snoozed:  int(countsRow.SnoozedDecisions + countsRow.SnoozedWorkItems + countsRow.SnoozedTerminals),
+	}
 	decisions := make([]DecisionItem, 0, len(decisionRows))
 	for _, row := range decisionRows {
 		cardJSON, ok := cardsByMessage[row.MessageID]
@@ -271,11 +294,6 @@ func (s *Service) GetInbox(
 			continue
 		}
 		snoozedUntil, snoozed := evaluateSnooze(row.SnoozedUntil, now)
-		if snoozed {
-			counts.Snoozed++
-		} else {
-			counts.NeedsYou++
-		}
 		if !includeSnoozed && snoozed {
 			continue
 		}
@@ -308,10 +326,8 @@ func (s *Service) GetInbox(
 	waitingItems := make([]WorkItemEntry, 0, len(loadedWorkItems))
 	for _, item := range loadedWorkItems {
 		snoozed := item.SnoozedUntil != nil && item.SnoozedUntil.After(now)
-		if snoozed {
-			counts.Snoozed++
-		} else {
-			counts.Waiting++
+		if !snoozed {
+			item.SnoozedUntil = nil
 		}
 		if !includeSnoozed && snoozed {
 			continue
@@ -338,11 +354,6 @@ func (s *Service) GetInbox(
 	terminals := make([]HerdrTerminalItem, 0, len(terminalRows))
 	for _, row := range terminalRows {
 		snoozedUntil, snoozed := evaluateSnooze(row.SnoozedUntil, now)
-		if snoozed {
-			counts.Snoozed++
-		} else {
-			counts.NeedsYou++
-		}
 		if !includeSnoozed && snoozed {
 			continue
 		}
@@ -431,28 +442,14 @@ func (s *Service) Snooze(
 	if err := authorizeInboxItem(ctx, queries, tenantID, actor.ID, itemKind, itemID); err != nil {
 		return SnoozeResult{}, err
 	}
-	if itemKind == ItemKindWorkItem {
-		updated, err := queries.SetWorkItemSnoozedUntil(ctx, store.SetWorkItemSnoozedUntilParams{
-			SnoozedUntil: pgtype.Timestamptz{Time: until, Valid: true},
-			ID:           itemID,
-			TenantID:     tenantID,
-		})
-		if err != nil {
-			return SnoozeResult{}, err
-		}
-		if updated == 0 {
-			return SnoozeResult{}, ErrNotFound
-		}
-	} else {
-		if err := queries.UpsertNeedsYouInboxSnooze(ctx, store.UpsertNeedsYouInboxSnoozeParams{
-			TenantID:     tenantID,
-			ActorID:      actor.ID,
-			ItemKind:     itemKind,
-			ItemID:       itemID,
-			SnoozedUntil: pgtype.Timestamptz{Time: until, Valid: true},
-		}); err != nil {
-			return SnoozeResult{}, err
-		}
+	if err := queries.UpsertNeedsYouInboxSnooze(ctx, store.UpsertNeedsYouInboxSnoozeParams{
+		TenantID:     tenantID,
+		ActorID:      actor.ID,
+		ItemKind:     itemKind,
+		ItemID:       itemID,
+		SnoozedUntil: pgtype.Timestamptz{Time: until, Valid: true},
+	}); err != nil {
+		return SnoozeResult{}, err
 	}
 	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
 		TenantID: tenantID,
@@ -503,27 +500,13 @@ func (s *Service) Unsnooze(
 	if err := authorizeInboxItem(ctx, queries, tenantID, actor.ID, itemKind, itemID); err != nil {
 		return SnoozeResult{}, err
 	}
-	if itemKind == ItemKindWorkItem {
-		updated, err := queries.SetWorkItemSnoozedUntil(ctx, store.SetWorkItemSnoozedUntilParams{
-			SnoozedUntil: pgtype.Timestamptz{},
-			ID:           itemID,
-			TenantID:     tenantID,
-		})
-		if err != nil {
-			return SnoozeResult{}, err
-		}
-		if updated == 0 {
-			return SnoozeResult{}, ErrNotFound
-		}
-	} else {
-		if err := queries.DeleteNeedsYouInboxSnooze(ctx, store.DeleteNeedsYouInboxSnoozeParams{
-			TenantID: tenantID,
-			ActorID:  actor.ID,
-			ItemKind: itemKind,
-			ItemID:   itemID,
-		}); err != nil {
-			return SnoozeResult{}, err
-		}
+	if err := queries.DeleteNeedsYouInboxSnooze(ctx, store.DeleteNeedsYouInboxSnoozeParams{
+		TenantID: tenantID,
+		ActorID:  actor.ID,
+		ItemKind: itemKind,
+		ItemID:   itemID,
+	}); err != nil {
+		return SnoozeResult{}, err
 	}
 	if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
 		TenantID: tenantID,
@@ -608,10 +591,15 @@ func authorizeInboxItem(
 		}
 		return err
 	case ItemKindHerdrTerminal:
+		computerID, address, ok := parseHerdrTerminalItemID(itemID)
+		if !ok {
+			return ErrNotFound
+		}
 		_, err := queries.CheckInboxHerdrTerminalAccess(ctx, store.CheckInboxHerdrTerminalAccessParams{
+			ComputerID:    computerID,
+			Address:       address,
 			TenantID:      tenantID,
 			CallerActorID: actorID,
-			ItemID:        itemID,
 		})
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -624,6 +612,16 @@ func authorizeInboxItem(
 
 func validItemKind(kind string) bool {
 	return kind == ItemKindDecision || kind == ItemKindWorkItem || kind == ItemKindHerdrTerminal
+}
+
+func parseHerdrTerminalItemID(itemID string) (computerID, address string, ok bool) {
+	computerID, address, ok = strings.Cut(itemID, "/")
+	if !ok || computerID == "" || address == "" ||
+		strings.TrimSpace(computerID) != computerID ||
+		strings.TrimSpace(address) != address {
+		return "", "", false
+	}
+	return computerID, address, true
 }
 
 func evaluateSnooze(value pgtype.Timestamptz, now time.Time) (*time.Time, bool) {

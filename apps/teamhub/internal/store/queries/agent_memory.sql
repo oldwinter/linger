@@ -54,7 +54,8 @@ SELECT *
 FROM agent_memory_revisions
 WHERE agent_id = sqlc.arg(agent_id)::text
   AND revision > sqlc.arg(after_revision)::bigint
-ORDER BY revision ASC, created_at ASC, id ASC;
+ORDER BY revision ASC, created_at ASC, id ASC
+LIMIT 500;
 
 -- name: DeleteExpiredAgentMemoryRevisionsForAgent :execrows
 DELETE FROM agent_memory_revisions
@@ -84,7 +85,8 @@ ON CONFLICT (agent_id, work_item_id) DO NOTHING;
 SELECT id, agent_id, work_item_id, month_key, entry_line, occurred_at, created_at
 FROM agent_memory_journal_entries
 WHERE agent_id = sqlc.arg(agent_id)::text
-ORDER BY month_key DESC, occurred_at ASC, id ASC;
+ORDER BY month_key DESC, occurred_at ASC, id ASC
+LIMIT 1000;
 
 -- name: ListWorkItemAssociatedAgentManagementIDs :many
 SELECT DISTINCT reg.agent_management_id::text AS agent_management_id

@@ -977,27 +977,6 @@ func (q *Queries) SetWorkItemArchived(ctx context.Context, arg SetWorkItemArchiv
 	return i, err
 }
 
-const setWorkItemSnoozedUntil = `-- name: SetWorkItemSnoozedUntil :execrows
-UPDATE work_items
-SET snoozed_until=$1,
-    updated_at=now()
-WHERE id=$2::text AND tenant_id=$3::text
-`
-
-type SetWorkItemSnoozedUntilParams struct {
-	SnoozedUntil pgtype.Timestamptz `json:"snoozed_until"`
-	ID           string             `json:"id"`
-	TenantID     string             `json:"tenant_id"`
-}
-
-func (q *Queries) SetWorkItemSnoozedUntil(ctx context.Context, arg SetWorkItemSnoozedUntilParams) (int64, error) {
-	result, err := q.db.Exec(ctx, setWorkItemSnoozedUntil, arg.SnoozedUntil, arg.ID, arg.TenantID)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
-}
-
 const touchWorkItem = `-- name: TouchWorkItem :exec
 UPDATE work_items
 SET updated_by_actor_id=$3, updated_at=now()

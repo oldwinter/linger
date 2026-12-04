@@ -22,6 +22,11 @@ WHERE registration.actor_id = $1::text
   AND registration.agent_type IN ('general', 'anotherme')
   AND caller.account_id = $3::text
   AND caller.kind = 'human'
+  AND (
+      registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
+  )
 `
 
 type AuthorizeAgentMCPServerReadParams struct {
@@ -62,7 +67,11 @@ WHERE registration.actor_id = $1::text
   AND registration.agent_type IN ('general', 'anotherme')
   AND caller.account_id = $3::text
   AND caller.kind = 'human'
-  AND registration.created_by_actor_id = caller.id
+  AND (
+      registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+  )
+FOR UPDATE OF registration
 `
 
 type AuthorizeAgentMCPServerWriteParams struct {
@@ -187,6 +196,46 @@ type GetAgentMCPServerByIDParams struct {
 
 func (q *Queries) GetAgentMCPServerByID(ctx context.Context, arg GetAgentMCPServerByIDParams) (AgentMcpServer, error) {
 	row := q.db.QueryRow(ctx, getAgentMCPServerByID, arg.McpServerID, arg.TenantID)
+	var i AgentMcpServer
+	err := row.Scan(
+		&i.McpServerID,
+		&i.TenantID,
+		&i.Scope,
+		&i.AgentActorID,
+		&i.Name,
+		&i.Transport,
+		&i.Url,
+		&i.Command,
+		&i.ArgsJson,
+		&i.HeadersCiphertext,
+		&i.EnvCiphertext,
+		&i.SecretMetadataJson,
+		&i.AllowedToolsJson,
+		&i.Enabled,
+		&i.CreatedByActorID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getAgentMCPServerByIDForUpdate = `-- name: GetAgentMCPServerByIDForUpdate :one
+SELECT mcp_server_id, tenant_id, scope, agent_actor_id, name, transport, url, command,
+       args_json, headers_ciphertext, env_ciphertext, secret_metadata_json,
+       allowed_tools_json, enabled, created_by_actor_id, created_at, updated_at
+FROM agent_mcp_servers
+WHERE mcp_server_id = $1::text
+  AND tenant_id = $2::text
+FOR UPDATE
+`
+
+type GetAgentMCPServerByIDForUpdateParams struct {
+	McpServerID string `json:"mcp_server_id"`
+	TenantID    string `json:"tenant_id"`
+}
+
+func (q *Queries) GetAgentMCPServerByIDForUpdate(ctx context.Context, arg GetAgentMCPServerByIDForUpdateParams) (AgentMcpServer, error) {
+	row := q.db.QueryRow(ctx, getAgentMCPServerByIDForUpdate, arg.McpServerID, arg.TenantID)
 	var i AgentMcpServer
 	err := row.Scan(
 		&i.McpServerID,
@@ -510,6 +559,22 @@ func (q *Queries) ListTenantSharedMCPServers(ctx context.Context, tenantID strin
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockMCPServerScope = `-- name: LockMCPServerScope :exec
+SELECT pg_advisory_xact_lock(
+    hashtextextended('mcp-server-scope:' || $1::text || ':' || $2::text, 0)
+)
+`
+
+type LockMCPServerScopeParams struct {
+	TenantID string `json:"tenant_id"`
+	ScopeKey string `json:"scope_key"`
+}
+
+func (q *Queries) LockMCPServerScope(ctx context.Context, arg LockMCPServerScopeParams) error {
+	_, err := q.db.Exec(ctx, lockMCPServerScope, arg.TenantID, arg.ScopeKey)
+	return err
 }
 
 const setAgentInheritSharedMCPs = `-- name: SetAgentInheritSharedMCPs :execrows

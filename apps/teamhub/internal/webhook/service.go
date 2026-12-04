@@ -491,8 +491,45 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		return ReceiveResult{DeliveryID: deliveryID, Status: "signature_failed"}, sigErr
 	}
 
+	// Serialize per-endpoint rate-limit counting, deduplication, and delivery
+	// reservation in one short advisory-locked transaction so concurrent bursts
+	// and duplicate retries cannot race past the quota or execute twice.
+	admitTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReceiveResult{}, err
+	}
+	admitCommitted := false
+	defer func() {
+		if !admitCommitted {
+			_ = admitTx.Rollback(ctx)
+		}
+	}()
+	admitQueries := store.New(admitTx)
+	if err := admitQueries.LockWebhookReceive(ctx, ep.ID); err != nil {
+		return ReceiveResult{}, err
+	}
+	latestRow, err := admitQueries.GetWebhookEndpointByID(ctx, hookID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReceiveResult{}, ErrNotFound
+	}
+	if err != nil {
+		return ReceiveResult{}, err
+	}
+	ep, err = endpointFromStore(latestRow)
+	if err != nil {
+		return ReceiveResult{}, err
+	}
+	if !ep.Enabled {
+		_ = admitTx.Rollback(ctx)
+		admitCommitted = true
+		if s.shouldRecordRejectedDelivery(ep.ID, "disabled", now) {
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "disabled", http.StatusForbidden, map[string]any{}, "webhook_disabled", now)
+		}
+		return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
+	}
+
 	windowStart := now.Add(-time.Hour)
-	count, err := queries.CountWebhookDeliveriesInWindow(ctx, store.CountWebhookDeliveriesInWindowParams{
+	count, err := admitQueries.CountWebhookDeliveriesInWindow(ctx, store.CountWebhookDeliveriesInWindowParams{
 		WebhookID: ep.ID,
 		Since:     pgtype.Timestamptz{Time: windowStart, Valid: true},
 	})
@@ -500,6 +537,8 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		return ReceiveResult{}, err
 	}
 	if count >= int64(ep.RateLimitPerHour) {
+		_ = admitTx.Rollback(ctx)
+		admitCommitted = true
 		if s.shouldRecordRejectedDelivery(ep.ID, "rate_limited", now) {
 			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "rate_limited", http.StatusTooManyRequests, map[string]any{}, "rate_limit_exceeded", now)
 		}
@@ -508,28 +547,40 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 
 	var doc map[string]any
 	if err := json.Unmarshal(input.RawBody, &doc); err != nil || doc == nil {
-		_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, map[string]any{}, "invalid_json_object", now)
+		if recErr := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, map[string]any{}, "invalid_json_object", now); recErr == nil {
+			if commitErr := admitTx.Commit(ctx); commitErr == nil {
+				admitCommitted = true
+			}
+		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "payload_invalid"}, ErrPayloadInvalid
 	}
 
 	if !MatchWhere(doc, ep.Filters.Where) {
 		summary := ApplyPick(doc, ep.Filters.Pick)
 		subject := ExtractSubject(doc, ep.Filters.SubjectFrom)
-		if err := s.recordDelivery(ctx, queries, ep, deliveryID, "", subject, "", "filtered_out", http.StatusAccepted, summary, "", now); err != nil {
+		if err := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", subject, "", "filtered_out", http.StatusAccepted, summary, "", now); err != nil {
 			return ReceiveResult{}, err
 		}
+		if err := admitTx.Commit(ctx); err != nil {
+			return ReceiveResult{}, err
+		}
+		admitCommitted = true
 		return ReceiveResult{DeliveryID: deliveryID, Status: "filtered_out", SubjectKey: subject}, nil
 	}
 
 	summary := ApplyPick(doc, ep.Filters.Pick)
 	parsed, err := buildEvent(ep, input.Headers, doc, summary, deliveryID)
 	if err != nil {
-		_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, summary, "event_build_failed", now)
+		if recErr := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, summary, "event_build_failed", now); recErr == nil {
+			if commitErr := admitTx.Commit(ctx); commitErr == nil {
+				admitCommitted = true
+			}
+		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "payload_invalid"}, ErrPayloadInvalid
 	}
 
 	if parsed.DedupeKey != "" {
-		dup, err := queries.HasRecentWebhookDeliveryByDedupeKey(ctx, store.HasRecentWebhookDeliveryByDedupeKeyParams{
+		dup, err := admitQueries.HasRecentWebhookDeliveryByDedupeKey(ctx, store.HasRecentWebhookDeliveryByDedupeKeyParams{
 			WebhookID: ep.ID,
 			DedupeKey: parsed.DedupeKey,
 			Since:     pgtype.Timestamptz{Time: now.Add(-DedupeWindow), Valid: true},
@@ -548,17 +599,28 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		}
 	}
 
+	// Reserve the delivery slot atomically before releasing the per-hook lock.
+	// Status "accepted" immediately counts toward both the hourly rate limit and
+	// the dedupe window for any concurrent request racing behind us.
+	if err := s.recordDelivery(ctx, admitQueries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "accepted", http.StatusAccepted, summary, "", now); err != nil {
+		return ReceiveResult{}, err
+	}
+	if err := admitTx.Commit(ctx); err != nil {
+		return ReceiveResult{}, err
+	}
+	admitCommitted = true
+
 	// Fast synchronous path: route into matching once_wait Routines and active
 	// Task Subscriptions (preserving anti-bot-loop boundaries).
 	var fast proactive.FastRouteOutcome
 	if s.proactive != nil {
 		fast, err = s.proactive.RouteEventFast(ctx, parsed.Event)
 		if err != nil {
-			_ = s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "delivery_failed", http.StatusInternalServerError, summary, "routing_error", now)
+			_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "routing_error")
 			return ReceiveResult{}, err
 		}
 		if fast.Revoked {
-			_ = s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "disabled", http.StatusForbidden, summary, "webhook_disabled", now)
+			_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "disabled", http.StatusForbidden, "webhook_disabled")
 			return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
 		}
 	}
@@ -570,7 +632,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 				matched = append(matched, item.TaskID)
 			}
 		}
-		if err := s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "routed_subscription", http.StatusAccepted, summary, "", now); err != nil {
+		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "routed_subscription", http.StatusAccepted, ""); err != nil {
 			return ReceiveResult{}, err
 		}
 		result := ReceiveResult{
@@ -587,7 +649,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	}
 
 	if len(fast.TriggeredOnceWaits) > 0 {
-		if err := s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "routed_once_wait", http.StatusAccepted, summary, "", now); err != nil {
+		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "routed_once_wait", http.StatusAccepted, ""); err != nil {
 			return ReceiveResult{}, err
 		}
 		return ReceiveResult{
@@ -601,7 +663,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	}
 
 	if fast.SkippedNonHumanEnded > 0 {
-		if err := s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "filtered_out", http.StatusAccepted, summary, "subscription_skipped_non_human_ended", now); err != nil {
+		if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "filtered_out", http.StatusAccepted, "subscription_skipped_non_human_ended"); err != nil {
 			return ReceiveResult{}, err
 		}
 		return ReceiveResult{
@@ -615,9 +677,9 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	// Explicit target Room wake path: post a fenced untrusted webhook message
 	// authored by the owner into TargetRoomID, mentioning TargetAgentID when set.
 	if ep.TargetRoomID != nil && strings.TrimSpace(*ep.TargetRoomID) != "" {
-		msgID, err := s.deliverToTargetRoom(ctx, ep, deliveryID, parsed, summary, now)
+		msgID, err := s.deliverToTargetRoom(ctx, ep, deliveryID, parsed)
 		if err != nil {
-			_ = s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "delivery_failed", http.StatusInternalServerError, summary, "room_delivery_failed", now)
+			_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "room_delivery_failed")
 			return ReceiveResult{}, err
 		}
 		return ReceiveResult{
@@ -630,20 +692,23 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	}
 
 	// Default path: enqueue into the proactive River event pipeline inside the
-	// same transaction that records the delivery.
+	// same transaction that finalizes the delivery outcome.
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
+		_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "proactive_enqueue_failed")
 		return ReceiveResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	txQueries := store.New(tx)
 	if err := proactive.EnqueueEventTx(ctx, tx, parsed.Event); err != nil {
+		_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "proactive_enqueue_failed")
 		return ReceiveResult{}, err
 	}
-	if err := s.recordDelivery(ctx, txQueries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "routed_proactive", http.StatusAccepted, summary, "", now); err != nil {
+	if err := s.updateDeliveryOutcome(ctx, txQueries, deliveryID, "routed_proactive", http.StatusAccepted, ""); err != nil {
 		return ReceiveResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
+		_ = s.updateDeliveryOutcome(ctx, queries, deliveryID, "delivery_failed", http.StatusInternalServerError, "proactive_enqueue_failed")
 		return ReceiveResult{}, err
 	}
 	return ReceiveResult{
@@ -654,7 +719,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	}, nil
 }
 
-func (s *Service) deliverToTargetRoom(ctx context.Context, ep Endpoint, deliveryID string, parsed parsedWebhook, summary map[string]any, now time.Time) (string, error) {
+func (s *Service) deliverToTargetRoom(ctx context.Context, ep Endpoint, deliveryID string, parsed parsedWebhook) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return "", err
@@ -713,13 +778,28 @@ func (s *Service) deliverToTargetRoom(ctx context.Context, ep Endpoint, delivery
 	if err != nil {
 		return "", err
 	}
-	if err := s.recordDelivery(ctx, queries, ep, deliveryID, parsed.EventType, parsed.SubjectKey, parsed.DedupeKey, "routed_room", http.StatusAccepted, summary, "", now); err != nil {
+	if err := s.updateDeliveryOutcome(ctx, queries, deliveryID, "routed_room", http.StatusAccepted, ""); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return "", err
 	}
 	return created.Message.ID, nil
+}
+
+func (s *Service) updateDeliveryOutcome(
+	ctx context.Context,
+	queries *store.Queries,
+	deliveryID, status string,
+	httpStatus int,
+	errorCode string,
+) error {
+	return queries.UpdateWebhookDeliveryOutcome(ctx, store.UpdateWebhookDeliveryOutcomeParams{
+		ID:         deliveryID,
+		Status:     status,
+		HttpStatus: int32(httpStatus),
+		ErrorCode:  truncateString(errorCode, 128),
+	})
 }
 
 func (s *Service) recordDelivery(

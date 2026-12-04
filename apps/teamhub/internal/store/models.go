@@ -1453,6 +1453,8 @@ type NeedsYouInboxSnooze struct {
 	SnoozedUntil pgtype.Timestamptz `json:"snoozed_until"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	ComputerID   pgtype.Text        `json:"computer_id"`
+	Address      pgtype.Text        `json:"address"`
 }
 
 type PairedPhone struct {

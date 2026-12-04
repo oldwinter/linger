@@ -88,15 +88,84 @@ func TestTransitionsBlockedFinishedAndError(t *testing.T) {
 		t.Fatalf("vps/t4 event=%+v", events[2])
 	}
 
-	// Secret values in OSC 7501 status.msg are redacted before leaving Watch.
+	// Secret values in OSC 7501 status.msg and Event.Title / Status.Title are redacted before leaving Watch.
+	syntheticKey := "sk-" + "abcdefghijklmnopqrstuvwxyz"
+	syntheticGH := "ghp_" + "abcdefghijklmnopqrstuvwxyz0123"
 	secretEvents := Transitions(
-		map[string]Terminal{"t7": {Address: "t7", State: TerminalStateLive, Turn: 0, Status: &Status{State: StatusWorking}}},
-		map[string]Terminal{"t7": {Address: "t7", State: TerminalStateLive, Turn: 1, Status: &Status{State: StatusBlocked, Kind: strPtr(BlockedKindPermission), Msg: "Approve OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwxyz?"}}},
+		map[string]Terminal{
+			"t7": {Address: "t7", State: TerminalStateLive, Turn: 0, Status: &Status{State: StatusWorking}},
+			"t8": {Address: "t8", State: TerminalStateLive, Turn: 0, Status: &Status{State: StatusWorking}},
+		},
+		map[string]Terminal{
+			"t7": {
+				Address: "t7",
+				State:   TerminalStateLive,
+				Turn:    1,
+				Title:   "fallback title",
+				Status: &Status{
+					State: StatusBlocked,
+					Kind:  strPtr(BlockedKindPermission),
+					Title: "Approve \x1b[32m" + syntheticKey + "\x1b[0m",
+					Msg:   "Approve OPENAI_API_KEY=\x1b[33m" + syntheticKey + "\x1b[0m?",
+				},
+			},
+			"t8": {
+				Address: "t8",
+				State:   TerminalStateLive,
+				Turn:    1,
+				Title:   "curl -H 'Authorization: Bearer " + syntheticGH + "'",
+				Status: &Status{
+					State: StatusBlocked,
+					Kind:  strPtr(BlockedKindPermission),
+					Msg:   "Waiting for approval",
+				},
+			},
+		},
 	)
-	if len(secretEvents) != 1 || secretEvents[0].Status == nil ||
+	if len(secretEvents) != 2 || secretEvents[0].Status == nil ||
 		strings.Contains(secretEvents[0].Status.Msg, "sk-abcdef") ||
-		!strings.Contains(secretEvents[0].Status.Msg, "OPENAI_API_KEY=[REDACTED") {
-		t.Fatalf("secret status.msg was not redacted: %+v", secretEvents)
+		!strings.Contains(secretEvents[0].Status.Msg, "OPENAI_API_KEY=[REDACTED") ||
+		strings.Contains(secretEvents[0].Status.Title, "sk-abcdef") ||
+		strings.Contains(secretEvents[0].Title, "sk-abcdef") ||
+		!strings.Contains(secretEvents[0].Title, "[REDACTED") {
+		t.Fatalf("secret status.msg or status.title was not redacted: %+v", secretEvents[0])
+	}
+	if strings.Contains(secretEvents[1].Title, "ghp_") || !strings.Contains(secretEvents[1].Title, "[REDACTED") {
+		t.Fatalf("secret terminal.Title was not redacted: %+v", secretEvents[1])
+	}
+}
+
+func TestRedactStripsANSIEscapesBeforeSecretDetection(t *testing.T) {
+	openAI := "sk-" + "abcdefghijklmnopqrstuvwxyz"
+	openAISplit := "sk-\x1b[31mabcdefghij\x1b[0mklmnopqrstuvwxyz"
+	ghTok := "ghp_" + "abcdefghijklmnopqrstuvwxyz0123"
+	bearerTok := "secret_" + "bearer_value_123456"
+	pemBody := "b3BlbnNzaC1rZXktc2VjcmV0"
+
+	raw := strings.Join([]string{
+		"\x1b[32m" + openAI + "\x1b[0m",
+		openAISplit,
+		"export \x1b[1;33mOPENAI_API_KEY\x1b[0m=\x1b[32m" + openAI + "\x1b[0m",
+		"Authorization: \x1b[36mBearer\x1b[0m \x1b[33m" + bearerTok + "\x1b[0m",
+		"\x1b]0;Window Title\x07\u009b31m" + ghTok + "\u009b0m",
+		"\x1b[31m-----BEGIN OPENSSH PRIVATE KEY-----\x1b[0m",
+		pemBody,
+		"\x1b[31m-----END OPENSSH PRIVATE KEY-----\x1b[0m",
+		"Safe trailing prompt?",
+	}, "\n")
+
+	for name, got := range map[string]string{
+		"Redact":        Redact(raw),
+		"RedactSecrets": RedactSecrets(raw),
+	} {
+		for _, leaked := range []string{"sk-abc", "abcdefghij", "klmnopqrstuvwxyz", "ghp_", bearerTok, pemBody, "\x1b", "\u009b"} {
+			if strings.Contains(got, leaked) {
+				t.Errorf("%s leaked %q in output:\n%s", name, leaked, got)
+			}
+		}
+		if !strings.HasSuffix(got, "Safe trailing prompt?") {
+			t.Errorf("%s lost trailing prompt: %q", name, got)
+		}
 	}
 }
 

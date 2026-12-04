@@ -4,6 +4,7 @@ package herdrcore
 
 import (
 	"fmt"
+	"net"
 	"os"
 )
 
@@ -18,5 +19,9 @@ func validateUnixSocket(socketPath string) error {
 	if info.Mode()&os.ModeSocket == 0 {
 		return fmt.Errorf("herdr-core socket %q is not a Unix domain socket", socketPath)
 	}
+	return nil
+}
+
+func verifyUnixPeerUID(_ net.Conn) error {
 	return nil
 }
