@@ -1,17 +1,26 @@
 import { type Context, Hono } from "hono";
 import * as AgentManagementRoutes from "@linger/wire-contracts/node-services-internal/server";
-import type { ByokConfigInput } from "@linger/wire-contracts/runner-gateway/types";
+import type {
+  ByokConfigInput,
+  SubscriptionProfileConfig,
+  SubscriptionRuntime,
+} from "@linger/wire-contracts/runner-gateway/types";
+import { RuntimeExecutionError } from "../provider.js";
 import {
+  isSupportedLocalRuntimeType,
   LocalAiControlError,
   LocalComputerBusyError,
   LocalComputerHasAgentsError,
   LocalComputerCapabilityError,
   LocalComputerNotFoundError,
   LocalComputerOfflineError,
+  LocalComputerPlacementError,
   LocalBrowserConnectionError,
   LocalComputerPermissionError,
+  LocalLookAroundSweepError,
   LocalModelSourceError,
   LocalSkillOperationError,
+  LocalSubscriptionPoolSyncError,
   LocalSystemTelemetryError,
   type LocalAiControlActionName,
   type LocalBrowserConnectionCommand,
@@ -44,6 +53,7 @@ import { isLocalModelId } from "@linger/service-kit/local-model-id";
 
 type LocalComputerHttpStatus =
   | 400
+  | 403
   | 404
   | 405
   | 409
@@ -53,6 +63,7 @@ type LocalComputerHttpStatus =
   | 503
   | 504;
 const LOCAL_ASR_MAX_BODY_BYTES = 4 * 1024 * 1024;
+const LOOK_AROUND_MAX_BODY_BYTES = 256 * 1024;
 
 export class LocalComputerHttpError extends Error {
   constructor(
@@ -103,6 +114,10 @@ export interface LocalComputerRouteHandlers {
     context: Context,
   ): Promise<Response> | Response;
   executeLocalComputerAiControl(context: Context): Promise<Response> | Response;
+  syncLocalComputerSubscriptionPool(
+    context: Context,
+  ): Promise<Response> | Response;
+  runLocalComputerLookAround(context: Context): Promise<Response> | Response;
 }
 
 export const createLocalComputerRouteHandlers = (options: {
@@ -756,6 +771,79 @@ export const createLocalComputerRouteHandlers = (options: {
       throw localAiControlRequestError(error);
     }
   },
+  syncLocalComputerSubscriptionPool: async (context) => {
+    const available = requireLocalComputerManagement(
+      options.localComputerManagement,
+    );
+    if (!available.syncSubscriptionPool) {
+      throw new LocalComputerHttpError(
+        503,
+        "SUBSCRIPTION_POOL_SYNC_UNAVAILABLE",
+        "Subscription pool sync is unavailable",
+      );
+    }
+    const body = parseSubscriptionPoolSyncRequest(
+      await options.readJsonBody(context),
+    );
+    try {
+      const result = await available.syncSubscriptionPool({
+        tenantId: options.pathId(context, "tenantId"),
+        ownerActorId: options.pathId(context, "ownerActorId"),
+        computerId: options.pathId(context, "computerId"),
+        profiles: body.profiles,
+        ...(body.reset_profile_ids
+          ? { resetProfileIds: body.reset_profile_ids }
+          : {}),
+        ...(body.expires_at ? { expiresAt: body.expires_at } : {}),
+        signal: context.req.raw.signal,
+      });
+      return writeJson(context, 200, { profiles: result.profiles });
+    } catch (error) {
+      throw subscriptionPoolSyncRequestError(error);
+    }
+  },
+  runLocalComputerLookAround: async (context) => {
+    const available = requireLocalComputerManagement(
+      options.localComputerManagement,
+    );
+    if (!available.runLookAroundSweep) {
+      throw new LocalComputerHttpError(
+        503,
+        "LOOK_AROUND_UNAVAILABLE",
+        "Look Around dispatch is unavailable",
+      );
+    }
+    const body = parseLookAroundSweepRequest(
+      await options.readJsonBody(context, LOOK_AROUND_MAX_BODY_BYTES),
+    );
+    try {
+      const result = await available.runLookAroundSweep({
+        tenantId: options.pathId(context, "tenantId"),
+        ownerActorId: options.pathId(context, "ownerActorId"),
+        computerId: options.pathId(context, "computerId"),
+        agentId: body.agent_id,
+        runId: body.run_id,
+        runtimeType: body.runtime_type,
+        modelId: body.model_id,
+        ...(body.reasoning_effort
+          ? { reasoningEffort: body.reasoning_effort }
+          : {}),
+        workspaceGrantId: body.workspace_grant_id,
+        assignmentRevision: body.assignment_revision,
+        policyMode: body.policy_mode,
+        prompt: body.prompt,
+        maxDurationSec: body.max_duration_sec,
+        signal: context.req.raw.signal,
+      });
+      return writeJson(context, 200, {
+        run_id: result.runId,
+        operation_id: result.operationId,
+        final_response: result.finalResponse,
+      });
+    } catch (error) {
+      throw lookAroundSweepRequestError(error);
+    }
+  },
 });
 
 const requireModelSourceManagement = (
@@ -1123,6 +1211,314 @@ export function registerLocalComputerAiControlRoutes(
   const path =
     "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/local-ai-control";
   app.post(path, handlers.executeLocalComputerAiControl);
+  app.all(path, (context) => methodNotAllowed(context, "POST"));
+}
+
+const VALID_SUBSCRIPTION_RUNTIMES = new Set<SubscriptionRuntime>([
+  "claude",
+  "codex",
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
+  "antigravity",
+]);
+
+const isSubscriptionRuntime = (value: unknown): value is SubscriptionRuntime =>
+  typeof value === "string" &&
+  VALID_SUBSCRIPTION_RUNTIMES.has(value as SubscriptionRuntime);
+
+const parseSubscriptionPoolSyncRequest = (value: unknown) => {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).some(
+      (key) =>
+        key !== "profiles" &&
+        key !== "reset_profile_ids" &&
+        key !== "expires_at",
+    ) ||
+    !Array.isArray(value.profiles) ||
+    value.profiles.length > 64 ||
+    (value.expires_at !== undefined && !isTimestamp(value.expires_at))
+  ) {
+    throw new LocalComputerHttpError(
+      400,
+      "SUBSCRIPTION_POOL_SYNC_INVALID",
+      "Subscription pool sync request is invalid",
+    );
+  }
+  const profiles: SubscriptionProfileConfig[] = [];
+  for (const item of value.profiles) {
+    if (
+      !isRecord(item) ||
+      Object.keys(item).some(
+        (key) =>
+          ![
+            "id",
+            "runtime",
+            "label",
+            "home_dir",
+            "config_ref",
+            "priority",
+            "enabled",
+          ].includes(key),
+      ) ||
+      !isProtocolId(item.id) ||
+      !isSubscriptionRuntime(item.runtime) ||
+      typeof item.label !== "string" ||
+      item.label.trim().length === 0 ||
+      item.label.length > 120 ||
+      (item.home_dir !== undefined &&
+        (typeof item.home_dir !== "string" || item.home_dir.length > 1024)) ||
+      (item.config_ref !== undefined &&
+        (typeof item.config_ref !== "string" ||
+          item.config_ref.length > 256)) ||
+      !Number.isInteger(item.priority) ||
+      (item.priority as number) < 1 ||
+      (item.priority as number) > 1000 ||
+      typeof item.enabled !== "boolean"
+    ) {
+      throw new LocalComputerHttpError(
+        400,
+        "SUBSCRIPTION_POOL_SYNC_INVALID",
+        "Subscription profile entry is invalid",
+      );
+    }
+    profiles.push({
+      id: item.id,
+      runtime: item.runtime,
+      label: item.label,
+      ...(typeof item.home_dir === "string" && item.home_dir.length > 0
+        ? { home_dir: item.home_dir }
+        : {}),
+      ...(typeof item.config_ref === "string" && item.config_ref.length > 0
+        ? { config_ref: item.config_ref }
+        : {}),
+      priority: item.priority as number,
+      enabled: item.enabled,
+    });
+  }
+  let resetProfileIds: string[] | undefined;
+  if (value.reset_profile_ids !== undefined) {
+    if (
+      !Array.isArray(value.reset_profile_ids) ||
+      value.reset_profile_ids.length > 64 ||
+      value.reset_profile_ids.some((id) => !isProtocolId(id))
+    ) {
+      throw new LocalComputerHttpError(
+        400,
+        "SUBSCRIPTION_POOL_SYNC_INVALID",
+        "reset_profile_ids is invalid",
+      );
+    }
+    resetProfileIds = value.reset_profile_ids as string[];
+  }
+  return {
+    profiles,
+    ...(resetProfileIds ? { reset_profile_ids: resetProfileIds } : {}),
+    ...(typeof value.expires_at === "string"
+      ? { expires_at: value.expires_at }
+      : {}),
+  };
+};
+
+const subscriptionPoolSyncRequestError = (error: unknown): Error => {
+  if (error instanceof LocalComputerHttpError) return error;
+  if (error instanceof LocalComputerOfflineError) {
+    return new LocalComputerHttpError(
+      503,
+      "LOCAL_COMPUTER_OFFLINE",
+      "Local Computer is offline",
+    );
+  }
+  if (error instanceof LocalComputerNotFoundError) {
+    return new LocalComputerHttpError(
+      404,
+      "LOCAL_COMPUTER_NOT_FOUND",
+      "Local Computer was not found",
+    );
+  }
+  if (error instanceof LocalComputerCapabilityError) {
+    return new LocalComputerHttpError(
+      409,
+      "SUBSCRIPTION_POOL_SYNC_UNSUPPORTED",
+      error.message,
+    );
+  }
+  if (error instanceof LocalSubscriptionPoolSyncError) {
+    if (error.code === "SUBSCRIPTION_POOL_SYNC_UNSUPPORTED") {
+      return new LocalComputerHttpError(409, error.code, error.message);
+    }
+    if (error.code === "SUBSCRIPTION_POOL_SYNC_FORBIDDEN") {
+      return new LocalComputerHttpError(403, error.code, error.message);
+    }
+    if (error.code === "SUBSCRIPTION_POOL_SYNC_INVALID") {
+      return new LocalComputerHttpError(400, error.code, error.message);
+    }
+    if (
+      error.code === "SUBSCRIPTION_POOL_SYNC_TIMEOUT" ||
+      error.code === "SUBSCRIPTION_POOL_SYNC_EXPIRED"
+    ) {
+      return new LocalComputerHttpError(504, error.code, error.message);
+    }
+    return new LocalComputerHttpError(502, error.code, error.message);
+  }
+  return error instanceof Error
+    ? error
+    : new Error("Subscription pool sync failed");
+};
+
+export function registerLocalComputerSubscriptionPoolRoutes(
+  app: Hono,
+  handlers: Pick<
+    LocalComputerRouteHandlers,
+    "syncLocalComputerSubscriptionPool"
+  >,
+): void {
+  const path =
+    "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/subscription-accounts:sync";
+  app.post(path, handlers.syncLocalComputerSubscriptionPool);
+  app.all(path, (context) => methodNotAllowed(context, "POST"));
+}
+
+const parseLookAroundSweepRequest = (value: unknown) => {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).some(
+      (key) =>
+        ![
+          "run_id",
+          "agent_id",
+          "runtime_type",
+          "model_id",
+          "reasoning_effort",
+          "workspace_grant_id",
+          "assignment_revision",
+          "policy_mode",
+          "prompt",
+          "max_duration_sec",
+        ].includes(key),
+    )
+  ) {
+    throw new LocalComputerHttpError(
+      400,
+      "LOOK_AROUND_INVALID_REQUEST",
+      "Look Around sweep request is invalid",
+    );
+  }
+  if (value.policy_mode !== "read_only_sweep") {
+    throw new LocalComputerHttpError(
+      400,
+      "LOOK_AROUND_POLICY_MODE_INVALID",
+      'Look Around sweeps require policy_mode "read_only_sweep"',
+    );
+  }
+  if (
+    !isProtocolId(value.run_id) ||
+    !isProtocolId(value.agent_id) ||
+    typeof value.runtime_type !== "string" ||
+    !isSupportedLocalRuntimeType(value.runtime_type) ||
+    typeof value.model_id !== "string" ||
+    value.model_id.trim().length === 0 ||
+    value.model_id.length > 256 ||
+    (value.reasoning_effort !== undefined &&
+      (typeof value.reasoning_effort !== "string" ||
+        value.reasoning_effort.length > 64)) ||
+    typeof value.workspace_grant_id !== "string" ||
+    value.workspace_grant_id.trim().length === 0 ||
+    value.workspace_grant_id.length > 128 ||
+    !Number.isInteger(value.assignment_revision) ||
+    (value.assignment_revision as number) < 0 ||
+    typeof value.prompt !== "string" ||
+    value.prompt.trim().length === 0 ||
+    value.prompt.length > 200_000 ||
+    (value.max_duration_sec !== undefined &&
+      (!Number.isInteger(value.max_duration_sec) ||
+        (value.max_duration_sec as number) < 1 ||
+        (value.max_duration_sec as number) > 900))
+  ) {
+    throw new LocalComputerHttpError(
+      400,
+      "LOOK_AROUND_INVALID_REQUEST",
+      "Look Around sweep request fields are invalid",
+    );
+  }
+  return {
+    run_id: value.run_id,
+    agent_id: value.agent_id,
+    runtime_type: value.runtime_type,
+    model_id: value.model_id.trim(),
+    ...(typeof value.reasoning_effort === "string" &&
+    value.reasoning_effort.trim().length > 0
+      ? { reasoning_effort: value.reasoning_effort.trim() }
+      : {}),
+    workspace_grant_id: value.workspace_grant_id.trim(),
+    assignment_revision: value.assignment_revision as number,
+    policy_mode: "read_only_sweep" as const,
+    prompt: value.prompt,
+    max_duration_sec:
+      typeof value.max_duration_sec === "number" ? value.max_duration_sec : 180,
+  };
+};
+
+const lookAroundSweepRequestError = (error: unknown): Error => {
+  if (error instanceof LocalComputerHttpError) return error;
+  if (error instanceof LocalComputerOfflineError) {
+    return new LocalComputerHttpError(
+      503,
+      "LOCAL_COMPUTER_OFFLINE",
+      "Local Computer is offline",
+    );
+  }
+  if (error instanceof LocalComputerNotFoundError) {
+    return new LocalComputerHttpError(
+      404,
+      "LOCAL_COMPUTER_NOT_FOUND",
+      "Local Computer was not found",
+    );
+  }
+  if (error instanceof LocalComputerCapabilityError) {
+    return new LocalComputerHttpError(
+      409,
+      "LOOK_AROUND_UNSUPPORTED",
+      error.message,
+    );
+  }
+  if (error instanceof LocalComputerPlacementError) {
+    return new LocalComputerHttpError(
+      409,
+      "LOCAL_COMPUTER_PLACEMENT_ERROR",
+      error.message,
+    );
+  }
+  if (error instanceof LocalLookAroundSweepError) {
+    if (error.code === "LOOK_AROUND_POLICY_MODE_INVALID") {
+      return new LocalComputerHttpError(400, error.code, error.message);
+    }
+    if (error.code === "LOOK_AROUND_TIMEOUT") {
+      return new LocalComputerHttpError(504, error.code, error.message);
+    }
+    return new LocalComputerHttpError(502, error.code, error.message);
+  }
+  if (error instanceof RuntimeExecutionError) {
+    return new LocalComputerHttpError(
+      502,
+      "LOOK_AROUND_EXECUTION_FAILED",
+      error.message,
+    );
+  }
+  return error instanceof Error
+    ? error
+    : new Error("Look Around sweep execution failed");
+};
+
+export function registerLocalComputerLookAroundRoutes(
+  app: Hono,
+  handlers: Pick<LocalComputerRouteHandlers, "runLocalComputerLookAround">,
+): void {
+  const path =
+    "/v1/tenants/:tenantId/owners/:ownerActorId/local-computers/:computerId/look-around:run";
+  app.post(path, handlers.runLocalComputerLookAround);
   app.all(path, (context) => methodNotAllowed(context, "POST"));
 }
 

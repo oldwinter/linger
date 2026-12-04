@@ -118,7 +118,7 @@ func TestRunnerWireContractFixtures(t *testing.T) {
 		for _, kind := range []string{protocol.CommandRunnerWelcome, protocol.CommandRunnerReconciled, protocol.CommandRegistrationSnapshot,
 			protocol.CommandAgentRunnerEnsure, protocol.CommandAgentRunnerRemove, protocol.CommandAgentCLICredentialPut,
 			protocol.CommandDebugInspect, protocol.CommandCapabilitySkillsScan, protocol.CommandCapabilityBrowserConnect,
-			protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels, protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe, protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize, protocol.CommandCapabilityLocalTtsStream, protocol.CommandLocalTtsStreamCancel, protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl, protocol.CommandOperationPrepare, protocol.CommandOperationStart, protocol.CommandOperationInput,
+			protocol.CommandCapabilityComputerPermission, protocol.CommandCapabilityLocalModels, protocol.CommandCapabilityLocalSpeechAction, protocol.CommandCapabilityLocalAsrTranscribe, protocol.CommandCapabilityLocalTtsAction, protocol.CommandCapabilityLocalTtsSynthesize, protocol.CommandCapabilityLocalTtsStream, protocol.CommandLocalTtsStreamCancel, protocol.CommandCapabilityModelSource, protocol.CommandCapabilitySystemTelemetry, protocol.CommandCapabilityLocalAiControl, protocol.CommandCapabilitySubscriptionPoolSync, protocol.CommandOperationPrepare, protocol.CommandOperationStart, protocol.CommandOperationInput,
 			protocol.CommandOperationCancel, protocol.CommandOperationAck, protocol.CommandProviderPrepare,
 			protocol.CommandSessionCompact, protocol.CommandModelInvoke, protocol.CommandModelInvokeCancel,
 			protocol.CommandComputerToolCall} {
@@ -287,9 +287,23 @@ func runnerWireDaemonEvents(t *testing.T) []protocol.Event {
 	capability(protocol.EventCapabilitySystemTelemetryFailed, "system_telemetry", "failed", map[string]any{"action": "snapshot", "error": failure})
 	capability(protocol.EventCapabilityLocalAiControlSucceeded, "local_ai_control", "succeeded", map[string]any{"action": "mesh_status", "result": map[string]any{"online": true}})
 	capability(protocol.EventCapabilityLocalAiControlFailed, "local_ai_control", "failed", map[string]any{"action": "mesh_status", "error": failure})
+	subscriptionProfileRuntime := map[string]any{
+		"id":      "sub-1",
+		"runtime": "claude",
+		"status":  "ready",
+		"usage": map[string]any{
+			"input_tokens":      1200,
+			"output_tokens":     350,
+			"cache_read_tokens": 100,
+			"requests":          2,
+		},
+	}
+	capability(protocol.EventCapabilitySubscriptionPoolSyncSucceeded, "subscription_pool_sync", "succeeded", map[string]any{"profiles": []any{subscriptionProfileRuntime}})
+	capability(protocol.EventCapabilitySubscriptionPoolSyncFailed, "subscription_pool_sync", "failed", map[string]any{"error": failure})
 	appendEvent(protocol.EventLocalModels, map[string]any{"type": "runner.local_models", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_models": map[string]any{"available": false, "reason": map[string]any{"code": "TOOL_NOT_INSTALLED"}, "observed_at": "2026-10-28T00:00:00Z", "pools": []any{}, "models": []any{}}})
 	appendEvent(protocol.EventLocalSpeech, map[string]any{"type": "runner.local_speech", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_speech": map[string]any{"available": false, "reason": map[string]any{"code": "SPEECH_UNSUPPORTED"}, "observed_at": "2026-10-28T00:00:00Z", "models": []any{}}})
 	appendEvent(protocol.EventLocalTts, map[string]any{"type": "runner.local_tts", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "local_tts": map[string]any{"available": false, "reason": map[string]any{"code": "TTS_UNSUPPORTED"}, "observed_at": "2026-10-28T00:00:00Z", "models": []any{}}})
+	appendEvent(protocol.EventSubscriptionPool, map[string]any{"type": "runner.subscription_pool", "protocol_version": "2", "runner_id": "computer-1", "sent_at": "2026-10-28T00:00:00Z", "revision": 1, "profiles": []any{subscriptionProfileRuntime}})
 	appendEvent(protocol.EventOperationPrepared, map[string]any{"prepare_command_id": "prepare-1", "prepared": true, "outcome": "ready", "duration_ms": 1})
 	appendEvent(protocol.EventOperationAccepted, map[string]any{"runner_pid": 123})
 	appendEvent(protocol.EventOperationEvent, map[string]any{"type": "status.changed", "status": "working"})

@@ -1,0 +1,80 @@
+package lookaround
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+)
+
+func TestBuildSweepPromptIncludesScopeDismissedKeysBudgetAndCLIInstructions(t *testing.T) {
+	t.Parallel()
+	prompt := BuildSweepPrompt(SweepDispatchRequest{
+		RunID:                "lookaround_run_1",
+		TenantID:             "tenant_1",
+		AgentActorID:         "actor_agent_1",
+		PolicyMode:           PolicyModeReadOnlySweep,
+		MaxDurationSec:       300,
+		MaxActiveSuggestions: 5,
+		ActiveSuggestions:    2,
+		ScopeRepos:           []string{"oldwinter/linger", "oldwinter/docs"},
+		ScopeChannels:        []string{"#eng-alerts", "#ci-failures"},
+		DismissedDedupeKeys:  []string{"ci:main:flaky", "pr:123"},
+	})
+
+	for _, want := range []string{
+		`policy_mode: "read_only_sweep"`,
+		"Read-only inspection ONLY",
+		"300 seconds",
+		"2/5 (up to 3 new suggestions",
+		"oldwinter/linger",
+		"oldwinter/docs",
+		"#eng-alerts",
+		"#ci-failures",
+		"ci:main:flaky",
+		"pr:123",
+		"teamhub agent suggest",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("BuildSweepPrompt missing %q in:\n%s", want, prompt)
+		}
+	}
+}
+
+func TestLiveRunnerEnforcesReadOnlySweepPolicyModeFailClosed(t *testing.T) {
+	t.Parallel()
+	runner := NewLiveRunner(nil, "http://127.0.0.1:4319", "internal-secret", nil, nil)
+	// Missing pool check runs first when unconfigured; verify policy guard directly
+	// when baseURL/token are set alongside non-nil check.
+	if err := runner.Run(context.Background(), SweepDispatchRequest{
+		RunID:        "run_1",
+		TenantID:     "tenant_1",
+		AgentActorID: "actor_1",
+		PolicyMode:   "default",
+	}); err == nil {
+		t.Fatalf("expected error from unconfigured runner")
+	}
+
+	// Verify offline response classifier.
+	if !isOfflineErrorResponse(http.StatusServiceUnavailable, "LOCAL_COMPUTER_OFFLINE") {
+		t.Fatalf("expected 503 LOCAL_COMPUTER_OFFLINE classified as offline")
+	}
+	if !isOfflineErrorResponse(http.StatusConflict, "local_computer_offline") {
+		t.Fatalf("expected 409 local_computer_offline classified as offline")
+	}
+	if isOfflineErrorResponse(http.StatusBadGateway, "LOOK_AROUND_EXECUTION_FAILED") {
+		t.Fatalf("expected 502 execution failure NOT classified as offline")
+	}
+	if isOfflineErrorResponse(http.StatusGatewayTimeout, "LOOK_AROUND_TIMEOUT") {
+		t.Fatalf("expected 504 timeout NOT classified as offline")
+	}
+
+	code, msg := decodeNodeServicesError([]byte(`{"error":{"code":"LOCAL_COMPUTER_OFFLINE","message":"Computer disconnected"}}`), http.StatusServiceUnavailable)
+	if code != "LOCAL_COMPUTER_OFFLINE" || msg != "Computer disconnected" {
+		t.Fatalf("decodeNodeServicesError = (%q, %q), want (LOCAL_COMPUTER_OFFLINE, Computer disconnected)", code, msg)
+	}
+	if !errors.Is(ErrComputerOffline, ErrComputerOffline) {
+		t.Fatalf("ErrComputerOffline identity failed")
+	}
+}

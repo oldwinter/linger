@@ -1,0 +1,306 @@
+package lookaround
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+)
+
+const (
+	defaultRunnerHTTPTimeout = 300 * time.Second
+	runnerTimeoutSlack       = 30 * time.Second
+	maxRunnerErrorBodyBytes  = 16 * 1024
+)
+
+// LiveRunner dispatches read-only Look Around sweeps to the live Agent Service
+// / Local Computer runtime with policy_mode="read_only_sweep" strictly enforced.
+type LiveRunner struct {
+	pool          *pgxpool.Pool
+	baseURL       string
+	internalToken string
+	httpClient    *http.Client
+	logger        *slog.Logger
+}
+
+// NewLiveRunner constructs a LiveRunner targeting nodeServicesURL with
+// internalToken bearer authentication.
+func NewLiveRunner(
+	pool *pgxpool.Pool,
+	nodeServicesURL, internalToken string,
+	httpClient *http.Client,
+	logger *slog.Logger,
+) *LiveRunner {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: defaultRunnerHTTPTimeout}
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &LiveRunner{
+		pool:          pool,
+		baseURL:       strings.TrimRight(strings.TrimSpace(nodeServicesURL), "/"),
+		internalToken: strings.TrimSpace(internalToken),
+		httpClient:    httpClient,
+		logger:        logger,
+	}
+}
+
+type nodeServicesLookAroundRequest struct {
+	RunID              string `json:"run_id"`
+	AgentID            string `json:"agent_id"`
+	RuntimeType        string `json:"runtime_type"`
+	ModelID            string `json:"model_id"`
+	ReasoningEffort    string `json:"reasoning_effort,omitempty"`
+	WorkspaceGrantID   string `json:"workspace_grant_id"`
+	AssignmentRevision int64  `json:"assignment_revision"`
+	PolicyMode         string `json:"policy_mode"`
+	Prompt             string `json:"prompt"`
+	MaxDurationSec     int    `json:"max_duration_sec"`
+}
+
+type nodeServicesErrorEnvelope struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// Run resolves the Agent's Local Computer placement and dispatches a single
+// read-only Look Around sweep to Node Services. It returns ErrComputerOffline
+// when the bound Local Computer is offline or unavailable.
+func (r *LiveRunner) Run(ctx context.Context, req SweepDispatchRequest) error {
+	if r == nil || r.pool == nil || r.baseURL == "" || r.internalToken == "" {
+		return fmt.Errorf("look around live runner is not configured")
+	}
+	if req.PolicyMode != PolicyModeReadOnlySweep {
+		return fmt.Errorf("%w: look around sweeps require policy_mode %q", ErrInvalid, PolicyModeReadOnlySweep)
+	}
+	if strings.TrimSpace(req.RunID) == "" || strings.TrimSpace(req.TenantID) == "" || strings.TrimSpace(req.AgentActorID) == "" {
+		return fmt.Errorf("%w: run_id, tenant_id, and agent_actor_id are required", ErrInvalid)
+	}
+
+	queries := store.New(r.pool)
+	reg, err := queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{
+		ActorID:  req.AgentActorID,
+		TenantID: req.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: agent registration not found", ErrNotFound)
+	}
+	if err != nil {
+		return fmt.Errorf("load agent registration: %w", err)
+	}
+	if reg.Status != "active" {
+		return fmt.Errorf("%w: agent status is %q", ErrConflict, reg.Status)
+	}
+	if !reg.AgentManagementID.Valid || strings.TrimSpace(reg.AgentManagementID.String) == "" {
+		return fmt.Errorf("agent is missing runtime management identity")
+	}
+	if !reg.LocalRuntimeType.Valid || strings.TrimSpace(reg.LocalRuntimeType.String) == "" {
+		return fmt.Errorf("%w: agent has no local runtime configured", ErrComputerOffline)
+	}
+	if !reg.WorkspaceGrantID.Valid || strings.TrimSpace(reg.WorkspaceGrantID.String) == "" {
+		return fmt.Errorf("%w: agent has no workspace grant configured", ErrComputerOffline)
+	}
+
+	placement, err := queries.GetAgentLocalComputerPlacement(ctx, store.GetAgentLocalComputerPlacementParams{
+		ActorID:  req.AgentActorID,
+		TenantID: req.TenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) || strings.TrimSpace(placement.ComputerID) == "" {
+		return fmt.Errorf("%w: agent is not placed on an active local computer", ErrComputerOffline)
+	}
+	if err != nil {
+		return fmt.Errorf("load local computer placement: %w", err)
+	}
+
+	computer, err := queries.GetAgentRuntimeLocalComputer(ctx, placement.ComputerID)
+	if errors.Is(err, pgx.ErrNoRows) || computer.RemovedAt.Valid {
+		return fmt.Errorf("%w: local computer %s is unavailable", ErrComputerOffline, placement.ComputerID)
+	}
+	if err != nil {
+		return fmt.Errorf("load local computer runtime state: %w", err)
+	}
+	if computer.OwnerTenantID != req.TenantID || computer.OwnerActorID != placement.OwnerActorID {
+		return fmt.Errorf("%w: local computer ownership mismatch", ErrForbidden)
+	}
+	if computer.Status != "online" {
+		return fmt.Errorf("%w: local computer %s is %s", ErrComputerOffline, placement.ComputerID, computer.Status)
+	}
+
+	runtimeType := strings.TrimSpace(reg.LocalRuntimeType.String)
+	modelID := strings.TrimSpace(reg.RuntimeModel)
+	if modelID == "" {
+		modelID = runtimeType + "-default"
+	}
+	maxDuration := req.MaxDurationSec
+	if maxDuration <= 0 {
+		maxDuration = DefaultMaxDurationSec
+	}
+
+	payload := nodeServicesLookAroundRequest{
+		RunID:              req.RunID,
+		AgentID:            strings.TrimSpace(reg.AgentManagementID.String),
+		RuntimeType:        runtimeType,
+		ModelID:            modelID,
+		ReasoningEffort:    strings.TrimSpace(reg.RuntimeReasoningEffort.String),
+		WorkspaceGrantID:   strings.TrimSpace(reg.WorkspaceGrantID.String),
+		AssignmentRevision: reg.AssignmentRevision,
+		// Strictly enforce read_only_sweep; never downgrade or omit.
+		PolicyMode:     PolicyModeReadOnlySweep,
+		Prompt:         BuildSweepPrompt(req),
+		MaxDurationSec: maxDuration,
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode look around dispatch payload: %w", err)
+	}
+
+	endpoint := fmt.Sprintf(
+		"%s/v1/tenants/%s/owners/%s/local-computers/%s/look-around:run",
+		r.baseURL,
+		url.PathEscape(req.TenantID),
+		url.PathEscape(placement.OwnerActorID),
+		url.PathEscape(placement.ComputerID),
+	)
+
+	callTimeout := time.Duration(maxDuration)*time.Second + runnerTimeoutSlack
+	if callTimeout < 60*time.Second {
+		callTimeout = 60 * time.Second
+	}
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create look around dispatch request: %w", err)
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+r.internalToken)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, err := r.httpClient.Do(httpReq)
+	if err != nil {
+		return fmt.Errorf("dispatch look around sweep to node services: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxRunnerErrorBodyBytes))
+		return nil
+	}
+
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxRunnerErrorBodyBytes))
+	errCode, errMsg := decodeNodeServicesError(rawBody, resp.StatusCode)
+	if isOfflineErrorResponse(resp.StatusCode, errCode) {
+		return fmt.Errorf("%w: %s", ErrComputerOffline, errMsg)
+	}
+	r.logger.Warn(
+		"look_around.dispatch_failed",
+		"tenant_id", req.TenantID,
+		"agent_actor_id", req.AgentActorID,
+		"computer_id", placement.ComputerID,
+		"run_id", req.RunID,
+		"status_code", resp.StatusCode,
+		"error_code", errCode,
+		"error_message", errMsg,
+	)
+	return fmt.Errorf("look around sweep failed (%s): %s", errCode, errMsg)
+}
+
+// BuildSweepPrompt renders the scoped read-only Look Around prompt containing
+// configured repositories and channels, previously dismissed dedupe keys, active
+// suggestion budget, and explicit teamhub agent suggest submission instructions.
+func BuildSweepPrompt(req SweepDispatchRequest) string {
+	var b strings.Builder
+	b.WriteString("You are running an autonomous Look Around sweep under strict `policy_mode: \"read_only_sweep\"`.\n\n")
+	b.WriteString("Hard safety constraints:\n")
+	b.WriteString("- Read-only inspection ONLY. Do not modify files, create commits, push branches, close/edit issues, or send messages to external channels or Rooms.\n")
+	b.WriteString("- Any mutating command or write attempt will be denied automatically by the Local Computer permission policy.\n")
+	if req.MaxDurationSec > 0 {
+		fmt.Fprintf(&b, "- Complete this sweep within %d seconds.\n", req.MaxDurationSec)
+	}
+	if req.MaxActiveSuggestions > 0 {
+		remaining := req.MaxActiveSuggestions - req.ActiveSuggestions
+		if remaining < 0 {
+			remaining = 0
+		}
+		fmt.Fprintf(&b, "- Active suggestion queue: %d/%d (up to %d new suggestions may be queued).\n", req.ActiveSuggestions, req.MaxActiveSuggestions, remaining)
+	}
+	b.WriteString("\nConfigured inspection scope:\n")
+	if len(req.ScopeRepos) > 0 {
+		b.WriteString("- Repositories:\n")
+		for _, repo := range req.ScopeRepos {
+			fmt.Fprintf(&b, "  - %s\n", repo)
+		}
+	} else {
+		b.WriteString("- Repositories: (none explicitly configured; inspect only already-accessible local workspace state if relevant)\n")
+	}
+	if len(req.ScopeChannels) > 0 {
+		b.WriteString("- Channels / Sources:\n")
+		for _, channel := range req.ScopeChannels {
+			fmt.Fprintf(&b, "  - %s\n", channel)
+		}
+	} else {
+		b.WriteString("- Channels / Sources: (none explicitly configured)\n")
+	}
+
+	b.WriteString("\nPreviously dismissed dedupe keys (DO NOT repeat or re-suggest any of these):\n")
+	if len(req.DismissedDedupeKeys) > 0 {
+		for _, key := range req.DismissedDedupeKeys {
+			fmt.Fprintf(&b, "- %s\n", key)
+		}
+	} else {
+		b.WriteString("- (none)\n")
+	}
+
+	b.WriteString("\nHow to report findings:\n")
+	b.WriteString("- Only submit genuinely actionable, high-signal findings (failing CI, stalled PRs, risky TODOs/regressions, urgent unanswered threads).\n")
+	b.WriteString("- For each actionable finding, submit it via the TeamHub CLI:\n")
+	b.WriteString("  `teamhub agent suggest --title \"<short title>\" --summary \"<concise summary>\" --rationale \"<why it matters now>\" --category <bug|ci|pr|tech_debt|docs|other> --priority <low|medium|high|urgent> --dedupe-key \"<stable-key>\" [--source-url \"<https-url>\"]`\n")
+	b.WriteString("- Use a stable, deterministic `--dedupe-key` (for example `repo:pr:123` or `ci:workflow:name`) so dismissed or open suggestions are deduplicated accurately.\n")
+	b.WriteString("- If nothing actionable requires attention, submit zero suggestions and finish concisely.\n")
+	return b.String()
+}
+
+func decodeNodeServicesError(raw []byte, statusCode int) (string, string) {
+	var parsed nodeServicesErrorEnvelope
+	if err := json.Unmarshal(raw, &parsed); err == nil {
+		code := strings.TrimSpace(parsed.Error.Code)
+		msg := strings.TrimSpace(parsed.Error.Message)
+		if code != "" || msg != "" {
+			if code == "" {
+				code = fmt.Sprintf("HTTP_%d", statusCode)
+			}
+			if msg == "" {
+				msg = code
+			}
+			return code, msg
+		}
+	}
+	fallback := strings.TrimSpace(string(raw))
+	if fallback == "" {
+		fallback = http.StatusText(statusCode)
+	}
+	return fmt.Sprintf("HTTP_%d", statusCode), truncateRunes(fallback, 500)
+}
+
+func isOfflineErrorResponse(statusCode int, errorCode string) bool {
+	if statusCode != http.StatusServiceUnavailable && statusCode != http.StatusConflict {
+		return false
+	}
+	normalized := strings.ToUpper(strings.TrimSpace(errorCode))
+	return normalized == "LOCAL_COMPUTER_OFFLINE" || normalized == "COMPUTER_UNAVAILABLE"
+}

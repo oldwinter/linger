@@ -45,6 +45,8 @@ import {
   registerLocalComputerPermissionRoutes,
   registerLocalComputerSpeechRoutes,
   registerLocalComputerAiControlRoutes,
+  registerLocalComputerLookAroundRoutes,
+  registerLocalComputerSubscriptionPoolRoutes,
   registerLocalComputerSystemTelemetryRoutes,
   registerLocalComputerTtsRoutes,
 } from "./local-computer-http.js";
@@ -843,6 +845,8 @@ const createAgentManagerHttpApp = <TRuntimeSettings>(
   registerLocalComputerModelSourceRoutes(app, handlers);
   registerLocalComputerSystemTelemetryRoutes(app, handlers);
   registerLocalComputerAiControlRoutes(app, handlers);
+  registerLocalComputerSubscriptionPoolRoutes(app, handlers);
+  registerLocalComputerLookAroundRoutes(app, handlers);
 
   app.notFound((context) =>
     writeProtocolError(context, 404, "not_found", "Not found"),

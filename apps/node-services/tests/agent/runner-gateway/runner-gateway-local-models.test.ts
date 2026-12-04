@@ -213,6 +213,7 @@ describe("Runner Gateway local models", () => {
         "local_voice_asr",
         "local_voice_tts",
         "local_ai_control",
+        "subscription_pool_sync",
         "local_model_unavailable",
         "model_gateway_unavailable",
         "local_models_external_holders",
@@ -233,6 +234,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -265,6 +267,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -296,6 +299,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -327,6 +331,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -357,6 +362,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -387,6 +393,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -417,6 +424,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -446,6 +454,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -474,6 +483,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -502,6 +512,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -529,6 +540,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -556,6 +568,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -582,6 +595,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     [
@@ -608,6 +622,7 @@ describe("Runner Gateway local models", () => {
         "browser_pairing",
         "direct_pi_model_source",
         "local_models_catalog_v2",
+        "quota_limit_metadata",
       ],
     ],
     ["0.51.0", undefined],

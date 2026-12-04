@@ -13,4 +13,7 @@ var (
 	ErrForbidden = errors.New("look around operation forbidden")
 	// ErrConflict indicates a state transition or concurrent sweep conflict.
 	ErrConflict = errors.New("look around state conflict")
+	// ErrComputerOffline indicates the Agent's bound Local Computer is offline
+	// or unavailable for a Look Around sweep.
+	ErrComputerOffline = errors.New("bound local computer is offline")
 )

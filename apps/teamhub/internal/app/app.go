@@ -237,6 +237,9 @@ type Deps struct {
 	ReminderPrecheckRunner reminder.PrecheckRunner
 	// LookAroundRunner dispatches read-only proactive Look Around sweeps.
 	LookAroundRunner lookaround.SweepRunner
+	// SubscriptionPoolSyncPusher delivers authoritative subscription profile
+	// snapshots from TeamHub to connected Local Computer Daemons.
+	SubscriptionPoolSyncPusher subscriptionpool.SyncPusher
 	// RealtimeBroker lets a test watch committed-event wakes.
 	RealtimeBroker *realtime.Broker
 	// QueryTracer observes TeamHub database queries.
@@ -563,8 +566,8 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	// Feishu Mail listeners read their inbox through the connection service.
 	a.reminders.SetFeishuMailFeed(a.externalSources)
 	a.registerTasks()
-	a.registerLookAround(deps)
-	a.registerSubscriptionAccounts()
+	a.registerLookAround(cfg, deps)
+	a.registerSubscriptionAccounts(cfg, deps)
 	a.registerPersonalData(cfg, deps, core.models)
 	if err := a.registerProactive(cfg, deps); err != nil {
 		return err
@@ -1084,6 +1087,7 @@ func (a *App) routes() *gin.Engine {
 	engine.GET("/readyz", a.readyz)
 	engine.GET("/v0/document-previews/:token/*previewPath", a.serveDocumentPreview)
 	engine.HEAD("/v0/document-previews/:token/*previewPath", a.headDocumentPreview)
+	a.registerInternalSubscriptionSyncRoutes(engine)
 	a.registerContractRoutes(engine)
 	return engine
 }

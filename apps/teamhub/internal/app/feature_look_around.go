@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -18,8 +19,19 @@ const (
 	createLookAroundSuggestionAction = "create_look_around_suggestion"
 )
 
-func (a *App) registerLookAround(deps Deps) {
-	a.lookAround = lookaround.New(a.pool, a.workItems, deps.LookAroundRunner, a.logger)
+func (a *App) registerLookAround(cfg config.Config, deps Deps) {
+	runner := deps.LookAroundRunner
+	if runner == nil && cfg.NodeServicesURL != "" && cfg.NodeServicesInternalToken != "" {
+		liveRunner := lookaround.NewLiveRunner(
+			a.pool,
+			cfg.NodeServicesURL,
+			cfg.NodeServicesInternalToken,
+			nil,
+			a.logger,
+		)
+		runner = liveRunner.Run
+	}
+	a.lookAround = lookaround.New(a.pool, a.workItems, runner, a.logger)
 }
 
 func (a *App) getAgentLookAroundConfig(c *gin.Context) {

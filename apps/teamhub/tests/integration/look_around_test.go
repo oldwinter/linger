@@ -7,9 +7,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
 )
 
@@ -307,5 +311,235 @@ func TestAgentLookAroundConfigQueuePromotionAndAutoDisable(t *testing.T) {
 	decode(t, body, &cfg)
 	if cfg.Enabled || cfg.ConsecutiveFailures != 10 || cfg.LastStatus != "auto_disabled" {
 		t.Fatalf("expected auto_disabled after 10 failures, got %+v", cfg)
+	}
+}
+
+func TestAgentLookAroundLiveRunnerDispatchOfflineAndAutoDisable(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	const internalToken = "test-node-services-lookaround-token"
+
+	type capturedSweep struct {
+		Auth               string
+		Path               string
+		RunID              string `json:"run_id"`
+		AgentID            string `json:"agent_id"`
+		RuntimeType        string `json:"runtime_type"`
+		ModelID            string `json:"model_id"`
+		WorkspaceGrantID   string `json:"workspace_grant_id"`
+		AssignmentRevision int64  `json:"assignment_revision"`
+		PolicyMode         string `json:"policy_mode"`
+		Prompt             string `json:"prompt"`
+		MaxDurationSec     int    `json:"max_duration_sec"`
+	}
+
+	var mu sync.Mutex
+	var sweeps []capturedSweep
+	responseMode := "ok"
+
+	mockNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req capturedSweep
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode look-around dispatch request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		req.Auth = r.Header.Get("Authorization")
+		req.Path = r.URL.Path
+
+		mu.Lock()
+		sweeps = append(sweeps, req)
+		mode := responseMode
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch mode {
+		case "ok":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"run_id":"` + req.RunID + `","operation_id":"op_1","final_response":"ok"}`))
+		case "offline":
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_COMPUTER_OFFLINE","message":"Local Computer is offline"}}`))
+		case "fail":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":{"code":"LOOK_AROUND_EXECUTION_FAILED","message":"runtime crashed"}}`))
+		}
+	}))
+	t.Cleanup(mockNode.Close)
+
+	env, alice, business, _ := newAgentCLIIdentity(t, withConfig(func(cfg *config.Config) {
+		cfg.NodeServicesURL = mockNode.URL
+		cfg.NodeServicesInternalToken = internalToken
+		cfg.TeamHubInternalToken = "test-teamhub-internal-token"
+		cfg.AgentRunTokenSecret = "test-agent-run-token-secret-123456"
+	}))
+
+	var agentActorID, computerID string
+	if err := env.pool.QueryRow(t.Context(), `SELECT actor_id, coalesce(computer_id, '') FROM agent_registrations WHERE agent_management_id = $1`, business.AgentID).Scan(&agentActorID, &computerID); err != nil {
+		t.Fatalf("resolve agent actor_id: %v", err)
+	}
+	if computerID == "" {
+		t.Fatalf("expected seeded agent to have a local computer_id")
+	}
+
+	basePath := "/v0/tenants/" + acmeTenant + "/agents/" + agentActorID + "/look-around"
+
+	// Configure scope repos/channels and enable Look Around.
+	status, _, body := env.request(alice, http.MethodPatch, basePath, map[string]any{
+		"enabled":                true,
+		"cadence_preset":         "weekdays_4h",
+		"timezone":               "UTC",
+		"max_duration_sec":       180,
+		"max_active_suggestions": 4,
+		"scope_repos":            []string{"oldwinter/linger"},
+		"scope_channels":         []string{"#eng-alerts"},
+	}, "")
+	if status != http.StatusOK {
+		t.Fatalf("enable look-around = %d %s", status, body)
+	}
+
+	// Create and dismiss one suggestion so its dedupe_key is injected into live sweep prompts.
+	status, body = doAgentLookAroundReq(t, env, business.AccessToken, http.MethodPost, "look-around/suggestions", map[string]any{
+		"title":      "Old dismissed alert",
+		"summary":    "Already reviewed",
+		"dedupe_key": "pr:dismissed-42",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("create suggestion = %d %s", status, body)
+	}
+	var created struct {
+		Suggestion struct {
+			ID string `json:"id"`
+		} `json:"suggestion"`
+	}
+	decode(t, body, &created)
+	status, _, body = env.request(alice, http.MethodPost, basePath+"/suggestions/"+created.Suggestion.ID+"/dismiss", nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("dismiss suggestion = %d %s", status, body)
+	}
+
+	// 1. Live dispatch succeeds and strictly propagates policy_mode=read_only_sweep + prompt context.
+	status, _, body = env.request(alice, http.MethodPost, basePath+"/run", nil, "")
+	if status != http.StatusAccepted {
+		t.Fatalf("trigger live look-around run = %d %s", status, body)
+	}
+	var runResp struct {
+		RunID      string `json:"run_id"`
+		Status     string `json:"status"`
+		PolicyMode string `json:"policy_mode"`
+		Config     struct {
+			Enabled             bool   `json:"enabled"`
+			ConsecutiveFailures int    `json:"consecutive_failures"`
+			LastStatus          string `json:"last_status"`
+			LastError           string `json:"last_error"`
+		} `json:"config"`
+	}
+	decode(t, body, &runResp)
+	if runResp.Status != "succeeded" || runResp.PolicyMode != lookaround.PolicyModeReadOnlySweep || runResp.Config.ConsecutiveFailures != 0 || runResp.Config.LastError != "" {
+		t.Fatalf("unexpected live run success response: %+v", runResp)
+	}
+
+	mu.Lock()
+	if len(sweeps) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 dispatched sweep, got %d", len(sweeps))
+	}
+	first := sweeps[0]
+	mu.Unlock()
+
+	if first.Auth != "Bearer "+internalToken {
+		t.Fatalf("dispatch auth = %q", first.Auth)
+	}
+	if first.PolicyMode != lookaround.PolicyModeReadOnlySweep {
+		t.Fatalf("dispatched policy_mode = %q, want %q", first.PolicyMode, lookaround.PolicyModeReadOnlySweep)
+	}
+	if first.AgentID != business.AgentID {
+		t.Fatalf("dispatched agent_id = %q, want %q", first.AgentID, business.AgentID)
+	}
+	for _, want := range []string{"oldwinter/linger", "#eng-alerts", "pr:dismissed-42", "teamhub agent suggest"} {
+		if !strings.Contains(first.Prompt, want) {
+			t.Fatalf("dispatched prompt missing %q:\n%s", want, first.Prompt)
+		}
+	}
+
+	// 2. Transient offline state (Node Services 503 LOCAL_COMPUTER_OFFLINE) records last_error
+	// without incrementing consecutive_failures or auto-disabling.
+	mu.Lock()
+	responseMode = "offline"
+	mu.Unlock()
+	status, _, body = env.request(alice, http.MethodPost, basePath+"/run", nil, "")
+	if status != http.StatusAccepted {
+		t.Fatalf("trigger offline run (503) = %d %s", status, body)
+	}
+	decode(t, body, &runResp)
+	if runResp.Status != "failed" || !runResp.Config.Enabled || runResp.Config.ConsecutiveFailures != 0 || !strings.Contains(runResp.Config.LastError, "offline") {
+		t.Fatalf("expected graceful offline degradation preserving consecutive_failures=0, got %+v", runResp)
+	}
+
+	// Also verify offline Computer status directly in PostgreSQL skips Node Services and preserves consecutive_failures.
+	if _, err := env.pool.Exec(t.Context(), `UPDATE local_computers SET status = 'offline' WHERE computer_id = $1`, computerID); err != nil {
+		t.Fatalf("mark computer offline: %v", err)
+	}
+	mu.Lock()
+	beforeOfflineDBCalls := len(sweeps)
+	mu.Unlock()
+	status, _, body = env.request(alice, http.MethodPost, basePath+"/run", nil, "")
+	if status != http.StatusAccepted {
+		t.Fatalf("trigger offline run (db) = %d %s", status, body)
+	}
+	decode(t, body, &runResp)
+	mu.Lock()
+	afterOfflineDBCalls := len(sweeps)
+	mu.Unlock()
+	if afterOfflineDBCalls != beforeOfflineDBCalls {
+		t.Fatalf("expected no Node Services HTTP call when Computer is already offline in DB")
+	}
+	if runResp.Status != "failed" || !runResp.Config.Enabled || runResp.Config.ConsecutiveFailures != 0 {
+		t.Fatalf("expected DB offline check to preserve consecutive_failures=0, got %+v", runResp)
+	}
+
+	// Bring Computer back online and verify hard failures increment consecutive_failures,
+	// reset on success, and auto-disable at 10 consecutive failures.
+	if _, err := env.pool.Exec(t.Context(), `UPDATE local_computers SET status = 'online' WHERE computer_id = $1`, computerID); err != nil {
+		t.Fatalf("mark computer online: %v", err)
+	}
+	mu.Lock()
+	responseMode = "fail"
+	mu.Unlock()
+	status, _, body = env.request(alice, http.MethodPost, basePath+"/run", nil, "")
+	if status != http.StatusAccepted {
+		t.Fatalf("trigger failing run 1 = %d %s", status, body)
+	}
+	decode(t, body, &runResp)
+	if runResp.Config.ConsecutiveFailures != 1 || runResp.Status != "failed" {
+		t.Fatalf("expected consecutive_failures=1 after hard failure, got %+v", runResp)
+	}
+
+	// Recovery resets consecutive_failures back to 0.
+	mu.Lock()
+	responseMode = "ok"
+	mu.Unlock()
+	status, _, body = env.request(alice, http.MethodPost, basePath+"/run", nil, "")
+	if status != http.StatusAccepted {
+		t.Fatalf("trigger recovery run = %d %s", status, body)
+	}
+	decode(t, body, &runResp)
+	if runResp.Config.ConsecutiveFailures != 0 || runResp.Status != "succeeded" {
+		t.Fatalf("expected recovery to reset consecutive_failures=0, got %+v", runResp)
+	}
+
+	// 10 consecutive live failures trigger auto-disable.
+	mu.Lock()
+	responseMode = "fail"
+	mu.Unlock()
+	for i := 1; i <= lookaround.MaxConsecutiveFailures; i++ {
+		status, _, body = env.request(alice, http.MethodPost, basePath+"/run", nil, "")
+		if status != http.StatusAccepted {
+			t.Fatalf("trigger failing run %d = %d %s", i, status, body)
+		}
+		decode(t, body, &runResp)
+	}
+	if runResp.Config.Enabled || runResp.Config.ConsecutiveFailures != 10 || runResp.Status != "auto_disabled" {
+		t.Fatalf("expected auto_disabled after 10 live runner failures, got %+v", runResp)
 	}
 }

@@ -36,8 +36,10 @@ type SweepDispatchRequest struct {
 	PolicyMode           string
 	MaxDurationSec       int
 	MaxActiveSuggestions int
+	ActiveSuggestions    int
 	ScopeRepos           []string
 	ScopeChannels        []string
+	DismissedDedupeKeys  []string
 	TriggeredByActorID   string
 	Manual               bool
 }
@@ -206,6 +208,10 @@ func (s *Service) TriggerRun(ctx context.Context, accountID, tenantID, agentActo
 	if err != nil {
 		return httpapi.AgentLookAroundRunResponse{}, err
 	}
+	dismissedKeys, activeCount, err := loadSweepPromptContext(ctx, queries, tenantID, auth.ActorID)
+	if err != nil {
+		return httpapi.AgentLookAroundRunResponse{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return httpapi.AgentLookAroundRunResponse{}, err
 	}
@@ -218,8 +224,10 @@ func (s *Service) TriggerRun(ctx context.Context, accountID, tenantID, agentActo
 		PolicyMode:           PolicyModeReadOnlySweep,
 		MaxDurationSec:       int(saved.MaxDurationSec),
 		MaxActiveSuggestions: int(saved.MaxActiveSuggestions),
+		ActiveSuggestions:    activeCount,
 		ScopeRepos:           decodeStringSlice(saved.ScopeReposJson),
 		ScopeChannels:        decodeStringSlice(saved.ScopeChannelsJson),
+		DismissedDedupeKeys:  dismissedKeys,
 		TriggeredByActorID:   auth.CallerActorID,
 		Manual:               true,
 	}
@@ -227,8 +235,15 @@ func (s *Service) TriggerRun(ctx context.Context, accountID, tenantID, agentActo
 	finalRow := saved
 	if s.runner != nil {
 		if runErr := s.runner(ctx, dispatchReq); runErr != nil {
-			if rec, err := s.RecordRunFailure(ctx, tenantID, auth.ActorID, runErr.Error()); err == nil {
-				finalRow = rec
+			if errors.Is(runErr, ErrComputerOffline) {
+				s.logger.Info("look_around.computer_offline", "tenant_id", tenantID, "agent_actor_id", auth.ActorID, "run_id", runID, "error", runErr)
+				if rec, err := s.RecordRunOffline(ctx, tenantID, auth.ActorID, runErr.Error()); err == nil {
+					finalRow = rec
+				}
+			} else {
+				if rec, err := s.RecordRunFailure(ctx, tenantID, auth.ActorID, runErr.Error()); err == nil {
+					finalRow = rec
+				}
 			}
 		} else {
 			if rec, err := s.RecordRunSuccess(ctx, tenantID, auth.ActorID); err == nil {
@@ -775,6 +790,10 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 		}); err != nil {
 			return 0, err
 		}
+		dismissedKeys, _, err := loadSweepPromptContext(ctx, queries, row.TenantID, row.AgentActorID)
+		if err != nil {
+			return 0, err
+		}
 		dispatches = append(dispatches, SweepDispatchRequest{
 			RunID:                idgen.New("lookaround_run"),
 			TenantID:             row.TenantID,
@@ -782,8 +801,10 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 			PolicyMode:           PolicyModeReadOnlySweep,
 			MaxDurationSec:       int(row.MaxDurationSec),
 			MaxActiveSuggestions: int(row.MaxActiveSuggestions),
+			ActiveSuggestions:    int(activeCount),
 			ScopeRepos:           decodeStringSlice(row.ScopeReposJson),
 			ScopeChannels:        decodeStringSlice(row.ScopeChannelsJson),
+			DismissedDedupeKeys:  dismissedKeys,
 		})
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -793,7 +814,12 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 	if s.runner != nil {
 		for _, req := range dispatches {
 			if runErr := s.runner(ctx, req); runErr != nil {
-				if _, err := s.RecordRunFailure(ctx, req.TenantID, req.AgentActorID, runErr.Error()); err != nil {
+				if errors.Is(runErr, ErrComputerOffline) {
+					s.logger.Info("look_around.computer_offline", "tenant_id", req.TenantID, "agent_actor_id", req.AgentActorID, "run_id", req.RunID, "error", runErr)
+					if _, err := s.RecordRunOffline(ctx, req.TenantID, req.AgentActorID, runErr.Error()); err != nil {
+						s.logger.Warn("look_around.record_offline_failed", "agent_actor_id", req.AgentActorID, "error", err)
+					}
+				} else if _, err := s.RecordRunFailure(ctx, req.TenantID, req.AgentActorID, runErr.Error()); err != nil {
 					s.logger.Warn("look_around.record_failure_failed", "agent_actor_id", req.AgentActorID, "error", err)
 				}
 			} else if _, err := s.RecordRunSuccess(ctx, req.TenantID, req.AgentActorID); err != nil {
@@ -918,6 +944,102 @@ func (s *Service) RecordRunFailure(ctx context.Context, tenantID, agentActorID, 
 		return store.AgentLookAroundConfig{}, err
 	}
 	return updated, nil
+}
+
+// RecordRunOffline records that a Look Around sweep could not execute because
+// the Agent's bound Local Computer was offline. It updates last_run_at,
+// last_status, last_error, and next_run_at while preserving
+// consecutive_failures so transient offline periods do not auto-disable sweeps.
+func (s *Service) RecordRunOffline(ctx context.Context, tenantID, agentActorID, errMessage string) (store.AgentLookAroundConfig, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return store.AgentLookAroundConfig{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	queries := store.New(tx)
+	now := s.currentTime()
+
+	current, err := loadOrDefaultConfigRowForUpdate(ctx, queries, tenantID, agentActorID)
+	if err != nil {
+		return store.AgentLookAroundConfig{}, err
+	}
+	trimmedErr := truncateRunes(strings.TrimSpace(errMessage), 1000)
+	if trimmedErr == "" {
+		trimmedErr = ErrComputerOffline.Error()
+	}
+	nextRun := current.NextRunAt
+	if current.Enabled {
+		nextRun = pgtype.Timestamptz{Time: ComputeNextRunAt(scheduleSpecFromRow(current), now), Valid: true}
+	}
+
+	updated, err := queries.UpsertAgentLookAroundConfig(ctx, store.UpsertAgentLookAroundConfigParams{
+		AgentActorID:             agentActorID,
+		TenantID:                 tenantID,
+		Enabled:                  current.Enabled,
+		CadencePreset:            current.CadencePreset,
+		IntervalHours:            current.IntervalHours,
+		WeekdaysOnly:             current.WeekdaysOnly,
+		ActiveHoursStart:         current.ActiveHoursStart,
+		ActiveHoursEnd:           current.ActiveHoursEnd,
+		Timezone:                 current.Timezone,
+		MaxDurationSec:           current.MaxDurationSec,
+		MaxActiveSuggestions:     current.MaxActiveSuggestions,
+		FeaturedSuggestionsLimit: current.FeaturedSuggestionsLimit,
+		ConsecutiveFailures:      current.ConsecutiveFailures,
+		AutoDisabledAt:           current.AutoDisabledAt,
+		AutoDisabledReason:       current.AutoDisabledReason,
+		ScopeReposJson:           current.ScopeReposJson,
+		ScopeChannelsJson:        current.ScopeChannelsJson,
+		NextRunAt:                nextRun,
+		LastRunAt:                pgtype.Timestamptz{Time: now, Valid: true},
+		LastStatus:               "failed",
+		LastError:                trimmedErr,
+		UpdatedByActorID:         current.UpdatedByActorID,
+	})
+	if err != nil {
+		return store.AgentLookAroundConfig{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return store.AgentLookAroundConfig{}, err
+	}
+	return updated, nil
+}
+
+func loadSweepPromptContext(
+	ctx context.Context,
+	queries *store.Queries,
+	tenantID, agentActorID string,
+) ([]string, int, error) {
+	activeCount, err := queries.CountActiveAgentSuggestions(ctx, store.CountActiveAgentSuggestionsParams{
+		TenantID:     tenantID,
+		AgentActorID: agentActorID,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	dismissedRows, err := queries.ListAgentSuggestions(ctx, store.ListAgentSuggestionsParams{
+		TenantID:     tenantID,
+		AgentActorID: agentActorID,
+		StatusFilter: "dismissed",
+		MaxRows:      200,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	seen := make(map[string]struct{}, len(dismissedRows))
+	keys := make([]string, 0, len(dismissedRows))
+	for _, row := range dismissedRows {
+		key := strings.TrimSpace(row.DedupeKey)
+		if key == "" {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	return keys, int(activeCount), nil
 }
 
 func authorizeHumanWrite(

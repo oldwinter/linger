@@ -222,7 +222,12 @@ type Daemon struct {
 	// quotaLimitMetadata holds whether the current Agent Service declared
 	// serviceFeatureQuotaLimitMetadata in its welcome.
 	quotaLimitMetadata atomic.Bool
-	subscriptionPool   *provider.SubscriptionPool
+	// subscriptionPoolSync holds whether the current Agent Service declared
+	// serviceFeatureSubscriptionPoolSync in its welcome.
+	subscriptionPoolSync     atomic.Bool
+	subscriptionPool         *provider.SubscriptionPool
+	subscriptionPoolMu       sync.Mutex
+	subscriptionPoolRevision uint64
 	// operationBackgroundWait holds whether the current Agent Service declared
 	// serviceFeatureOperationBackgroundWait in its welcome.
 	operationBackgroundWait atomic.Bool
@@ -335,8 +340,11 @@ type Daemon struct {
 	localSpeechStream transport.Stream
 	// localTtsStream is the live connection when its Agent Service
 	// accepts runner.local_tts; nil otherwise.
-	localTtsStream  transport.Stream
-	operationStream transport.Stream
+	localTtsStream transport.Stream
+	// subscriptionPoolStream is the live connection when its Agent Service
+	// accepts runner.subscription_pool; nil otherwise.
+	subscriptionPoolStream transport.Stream
+	operationStream        transport.Stream
 	// dispatcher is the live connection's command dispatcher. It is atomic so
 	// DrainIfIdle can read it under admissionMu without taking connectionMu.
 	dispatcher           atomic.Pointer[commandDispatcher]
@@ -401,7 +409,7 @@ func New(options Options) (*Daemon, error) {
 	if executor.SubscriptionPool == nil && subPool != nil {
 		executor.SubscriptionPool = subPool
 	}
-	return &Daemon{
+	d := &Daemon{
 		controlPlane:          options.ControlPlane,
 		identityStore:         options.IdentityStore,
 		executor:              executor,
@@ -462,7 +470,13 @@ func New(options Options) (*Daemon, error) {
 		worktrees:             resolveWorktreeManager(options.Worktrees, options.StateDirectory),
 		herdrCoreStreams:      make(map[string]*herdrCoreAttachBridge),
 		modelInvokeUnready:    options.ModelInvokeUnready,
-	}, nil
+	}
+	if subPool != nil {
+		subPool.SetOnChange(func(snapshot []provider.SubscriptionProfile) {
+			go d.PublishSubscriptionPool(snapshot)
+		})
+	}
+	return d, nil
 }
 
 // Run loads or creates the Daemon Identity and keeps the Gateway stream

@@ -1,0 +1,302 @@
+import { sha256Hex } from "@linger/service-kit/node";
+import type { ContextViewRef } from "@linger/wire-contracts/runner-gateway/types";
+import {
+  encodeExecutionContextRef,
+  type ExecutionContextKey,
+  type ExecutionContextRef,
+} from "../executor/context-ref.js";
+import type { LocalRuntimeType } from "../executor/provider.js";
+import type {
+  RunnerOperation,
+  RunnerOperationTarget,
+} from "./runner-operation.js";
+
+const DEFAULT_LOOK_AROUND_MAX_DURATION_SEC = 180;
+const MIN_LOOK_AROUND_MAX_DURATION_SEC = 1;
+const MAX_LOOK_AROUND_MAX_DURATION_SEC = 900;
+
+export interface LocalLookAroundSweepCommand {
+  readonly tenantId: string;
+  readonly ownerActorId: string;
+  readonly computerId: string;
+  readonly agentId: string;
+  readonly runId: string;
+  readonly runtimeType: LocalRuntimeType;
+  readonly modelId: string;
+  readonly reasoningEffort?: string;
+  readonly workspaceGrantId: string;
+  readonly assignmentRevision: number;
+  readonly policyMode: "read_only_sweep";
+  readonly prompt: string;
+  readonly maxDurationSec: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface LocalLookAroundSweepResult {
+  readonly runId: string;
+  readonly operationId: string;
+  readonly finalResponse: string;
+}
+
+/** A Look Around sweep failed during dispatch or execution. */
+export class LocalLookAroundSweepError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message);
+    this.name = "LocalLookAroundSweepError";
+  }
+}
+
+export interface RunnerLookAroundConnectionView {
+  readonly connected: boolean;
+  readonly operationReconciled: boolean;
+  readonly tenantOwners: ReadonlyMap<string, string>;
+}
+
+export interface RunnerLookAroundDependencies {
+  readonly getConnection: (
+    computerId: string,
+  ) => RunnerLookAroundConnectionView | undefined;
+  readonly ensureReadyLocalAgentRunner: (options: {
+    readonly placement: {
+      readonly type: "local";
+      readonly tenantId: string;
+      readonly ownerActorId: string;
+      readonly computerId: string;
+      readonly runtimeType: LocalRuntimeType;
+      readonly workspaceGrantId: string;
+      readonly assignmentRevision: number;
+    };
+    readonly modelId: string;
+    readonly reasoningEffort?: string;
+    readonly agentId: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<number>;
+  readonly ensureAgentCliCredential?: (options: {
+    readonly computerId: string;
+    readonly tenantId: string;
+    readonly agentId: string;
+    readonly runnerRevision: number;
+    readonly workspaceGrantId: string;
+    readonly signal?: AbortSignal;
+  }) => Promise<void>;
+  readonly publishEmptyContextView?: (input: {
+    readonly computerId: string;
+    readonly ref: ExecutionContextRef;
+    readonly contextKey: ExecutionContextKey;
+    readonly runtimeInstanceId: string;
+    readonly signal: AbortSignal;
+  }) => Promise<{ readonly viewDigest: string; release(): void } | undefined>;
+  readonly startOperation: (
+    target: RunnerOperationTarget,
+  ) => Promise<RunnerOperation>;
+  readonly createOfflineError: () => Error;
+  readonly createNotFoundError: () => Error;
+}
+
+/**
+ * Dispatches one autonomous Look Around read-only sweep operation to a
+ * connected Local Computer Daemon with `policy_mode: "read_only_sweep"`
+ * strictly enforced.
+ */
+export class RunnerLookAround {
+  constructor(private readonly deps: RunnerLookAroundDependencies) {}
+
+  async runSweep(
+    command: LocalLookAroundSweepCommand,
+  ): Promise<LocalLookAroundSweepResult> {
+    command.signal?.throwIfAborted();
+    if (command.policyMode !== "read_only_sweep") {
+      throw new LocalLookAroundSweepError(
+        "LOOK_AROUND_POLICY_MODE_INVALID",
+        'Look Around sweeps require policy_mode "read_only_sweep"',
+        false,
+      );
+    }
+
+    const connection = this.deps.getConnection(command.computerId);
+    if (!connection?.connected || !connection.operationReconciled) {
+      throw this.deps.createOfflineError();
+    }
+    if (
+      connection.tenantOwners.get(command.tenantId) !== command.ownerActorId
+    ) {
+      throw this.deps.createNotFoundError();
+    }
+
+    const boundedDurationSec = Math.min(
+      MAX_LOOK_AROUND_MAX_DURATION_SEC,
+      Math.max(
+        MIN_LOOK_AROUND_MAX_DURATION_SEC,
+        Math.trunc(
+          command.maxDurationSec || DEFAULT_LOOK_AROUND_MAX_DURATION_SEC,
+        ),
+      ),
+    );
+    const timeoutController = new AbortController();
+    let timedOut = false;
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      timeoutController.abort(
+        new LocalLookAroundSweepError(
+          "LOOK_AROUND_TIMEOUT",
+          `Look Around sweep timed out after ${boundedDurationSec}s`,
+          true,
+        ),
+      );
+    }, boundedDurationSec * 1_000);
+    timeoutTimer.unref();
+
+    const combinedSignal = command.signal
+      ? AbortSignal.any([command.signal, timeoutController.signal])
+      : timeoutController.signal;
+
+    const placement = {
+      type: "local" as const,
+      tenantId: command.tenantId,
+      ownerActorId: command.ownerActorId,
+      computerId: command.computerId,
+      runtimeType: command.runtimeType,
+      workspaceGrantId: command.workspaceGrantId,
+      assignmentRevision: command.assignmentRevision,
+    };
+
+    const ref = {
+      kind: "alter_ego" as const,
+      agentId: command.agentId,
+      taskId: `look_around_${command.runId}`,
+    };
+    const executionContextKey = encodeExecutionContextRef(ref);
+    const runtimeInstanceId = `look_around:${command.runId}`;
+    let publishedView:
+      | { readonly viewDigest: string; release(): void }
+      | undefined;
+
+    try {
+      const runnerRevision = await this.deps.ensureReadyLocalAgentRunner({
+        placement,
+        modelId: command.modelId,
+        ...(command.reasoningEffort
+          ? { reasoningEffort: command.reasoningEffort }
+          : {}),
+        agentId: command.agentId,
+        signal: combinedSignal,
+      });
+
+      if (this.deps.ensureAgentCliCredential) {
+        await this.deps.ensureAgentCliCredential({
+          computerId: command.computerId,
+          tenantId: command.tenantId,
+          agentId: command.agentId,
+          runnerRevision,
+          workspaceGrantId: command.workspaceGrantId,
+          signal: combinedSignal,
+        });
+      }
+
+      let contextViewRef: ContextViewRef;
+      if (this.deps.publishEmptyContextView) {
+        publishedView = await this.deps.publishEmptyContextView({
+          computerId: command.computerId,
+          ref,
+          contextKey: executionContextKey,
+          runtimeInstanceId,
+          signal: combinedSignal,
+        });
+      }
+      if (publishedView) {
+        contextViewRef = { view_digest: publishedView.viewDigest };
+      } else {
+        contextViewRef = {
+          view_digest: sha256Hex(
+            JSON.stringify({
+              version: 1,
+              execution_context_key: executionContextKey,
+              runtime_instance_id: runtimeInstanceId,
+              mappings: [],
+              skills: [],
+            }),
+          ),
+        };
+      }
+
+      const operation = await this.deps.startOperation({
+        runKind: "proactive",
+        tenantId: command.tenantId,
+        ownerActorId: command.ownerActorId,
+        runnerId: command.computerId,
+        agentId: command.agentId,
+        workspaceGrantId: command.workspaceGrantId,
+        executionContextKey,
+        runtimeInstanceId,
+        contextViewRef,
+        signal: combinedSignal,
+        request: {
+          kind: "run.start",
+          runtime: {
+            type: command.runtimeType,
+            model: command.modelId,
+            ...(command.reasoningEffort
+              ? { reasoning_effort: command.reasoningEffort }
+              : {}),
+          },
+          session_options: {
+            thread_name: "Look Around",
+          },
+          session: command.runtimeType === "codex" ? { threadId: "" } : {},
+          input: {
+            type: "text",
+            text: command.prompt,
+          },
+          run_context: {
+            execution_run_ref: command.runId,
+            source_inbox_ids: [],
+            permission_review: true,
+            policy_mode: "read_only_sweep",
+          },
+          run_resources: {
+            mcp_servers: [],
+          },
+        },
+      });
+
+      const onAbort = () => {
+        void operation
+          .cancel(timedOut ? "look_around_timeout" : "look_around_aborted")
+          .catch(() => undefined);
+      };
+      combinedSignal.addEventListener("abort", onAbort, { once: true });
+      try {
+        const drainEvents = (async () => {
+          for await (const _event of operation.events) {
+            // Drain stream so operation.result settles cleanly.
+          }
+        })();
+        const result = await operation.result;
+        await drainEvents.catch(() => undefined);
+        return {
+          runId: command.runId,
+          operationId: operation.operationId,
+          finalResponse: result.final_response ?? "",
+        };
+      } finally {
+        combinedSignal.removeEventListener("abort", onAbort);
+      }
+    } catch (error) {
+      if (timedOut) {
+        throw new LocalLookAroundSweepError(
+          "LOOK_AROUND_TIMEOUT",
+          `Look Around sweep timed out after ${boundedDurationSec}s`,
+          true,
+        );
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeoutTimer);
+      publishedView?.release();
+    }
+  }
+}
