@@ -4,12 +4,20 @@ import { cn } from "@/lib/cn";
 import antigravityLogo from "./runtime-logos/antigravity.svg";
 import claudeLogo from "./runtime-logos/claude.svg";
 import codexLogo from "./runtime-logos/codex.svg";
+import cursorLogo from "./runtime-logos/cursor.svg";
+import geminiLogo from "./runtime-logos/gemini.svg";
+import hermesLogo from "./runtime-logos/hermes.svg";
+import opencodeLogo from "./runtime-logos/opencode.svg";
 import piLogo from "./runtime-logos/pi.svg";
 
 const logos: Record<TeamHubLocalRuntimeType, string> = {
   antigravity: antigravityLogo,
   claude: claudeLogo,
   codex: codexLogo,
+  cursor: cursorLogo,
+  gemini: geminiLogo,
+  hermes: hermesLogo,
+  opencode: opencodeLogo,
   pi: piLogo,
 };
 
@@ -35,7 +43,11 @@ export function RuntimeLogo({
         !active && "opacity-45 grayscale",
         className,
       )}
-      data-brand-monochrome={type === "pi" ? "true" : undefined}
+      data-brand-monochrome={
+        type === "pi" || type === "cursor" || type === "opencode"
+          ? "true"
+          : undefined
+      }
       height={size}
       src={logos[type]}
       width={size}

@@ -42,9 +42,14 @@ export function LocalRuntimeAuthenticationGuidance({
           {t(computerSetupMessages.piSignIn)}
         </p>
       )}
-      {runtimeType === "antigravity" && (
+      {(runtimeType === "antigravity" || runtimeType === "gemini") && (
         <p className="mt-1 text-muted-foreground">
           {t(computerSetupMessages.antigravitySignIn)}
+        </p>
+      )}
+      {runtimeType === "cursor" && (
+        <p className="mt-1 text-muted-foreground">
+          {t(computerSetupMessages.cursorSignIn)}
         </p>
       )}
     </>

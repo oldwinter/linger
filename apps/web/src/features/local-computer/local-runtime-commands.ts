@@ -13,6 +13,10 @@ export const loginCommands = {
   claude: "claude auth login",
   pi: "pi",
   antigravity: "agy",
+  gemini: "gemini",
+  cursor: "cursor-agent login",
+  opencode: "opencode auth login",
+  hermes: "hermes login",
 } satisfies Record<TeamHubLocalRuntimeType, string>;
 
 // The first Computer CLI with `runtime login`, which opens a Runtime with the
@@ -66,6 +70,12 @@ export function installCommand(
     return platform === "win32"
       ? "irm https://antigravity.google/cli/install.ps1 | iex"
       : "curl -fsSL https://antigravity.google/cli/install.sh | bash";
+  if (runtimeType === "gemini") return "npm install -g @google/gemini-cli";
+  if (runtimeType === "cursor")
+    return "curl -fsSL https://cursor.com/install | bash";
+  if (runtimeType === "opencode")
+    return "curl -fsSL https://opencode.ai/install | bash";
+  if (runtimeType === "hermes") return "pipx install hermes-agent";
   return runtimeType === "codex"
     ? "npm install -g @openai/codex"
     : "npm install -g @earendil-works/pi-coding-agent";

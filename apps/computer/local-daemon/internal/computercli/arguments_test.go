@@ -133,7 +133,7 @@ func TestParsedCommandShapes(t *testing.T) {
 	if parsed.webURL != "https://app.example.test" || parsed.displayName != "Host" || parsed.enabledRuntimes != nil {
 		t.Fatalf("login defaults=%+v", parsed)
 	}
-	for _, args := range [][]string{{"login", "--enabled-runtime", "codex", "--enabled-runtime", "codex"}, {"login", "--enabled-runtime", "gemini"}, {"login", "--enabled-runtime"}} {
+	for _, args := range [][]string{{"login", "--enabled-runtime", "codex", "--enabled-runtime", "codex"}, {"login", "--enabled-runtime", "unknown-runtime"}, {"login", "--enabled-runtime"}} {
 		if _, err := parseArguments(args, options); err == nil {
 			t.Fatalf("%v accepted", args)
 		}

@@ -1596,6 +1596,23 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/mcp-servers": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List the calling Agent's effective external MCP servers with redacted secret previews. */
+    get: operations["listAgentCliMcpServers"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3775,6 +3792,47 @@ export interface components {
       editable: boolean;
       read_only: boolean;
       shared_with_me: boolean;
+    };
+    /**
+     * @description Whether an MCP server belongs to one Agent or is shared across the Tenant.
+     * @enum {string}
+     */
+    AgentMcpServerScope: "agent" | "tenant_shared";
+    /**
+     * @description Transport protocol for an external Agent MCP server.
+     * @enum {string}
+     */
+    AgentMcpTransport: "streamable_http" | "sse" | "stdio";
+    /** @description Redacted summary of one stored secret header or environment variable. Plaintext secret values are never returned by public or Agent APIs. */
+    AgentMcpSecretPreview: {
+      key: string;
+      /** @enum {string} */
+      kind: "header" | "env";
+      masked_preview: string;
+    };
+    /** @description External MCP server configuration returned without plaintext secrets. */
+    AgentMcpServer: {
+      mcp_server_id: components["schemas"]["Id"];
+      scope: components["schemas"]["AgentMcpServerScope"];
+      agent_actor_id?: components["schemas"]["Id"];
+      name: string;
+      transport: components["schemas"]["AgentMcpTransport"];
+      url?: string;
+      command?: string;
+      args: string[];
+      allowed_tools: string[];
+      auth_configured: boolean;
+      secret_previews: components["schemas"]["AgentMcpSecretPreview"][];
+      enabled: boolean;
+      /** Format: date-time */
+      created_at: string;
+      /** Format: date-time */
+      updated_at: string;
+    };
+    /** @description Masked MCP server summary visible to an Agent via the TeamHub CLI. */
+    AgentCliMcpServerListResponse: {
+      inherit_shared_mcps: boolean;
+      servers: components["schemas"]["AgentMcpServer"][];
     };
   };
   responses: {
@@ -6916,6 +6974,28 @@ export interface operations {
         };
       };
       default: components["responses"]["FileError"];
+    };
+  };
+  listAgentCliMcpServers: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Effective masked external MCP servers configured for the calling Agent. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentCliMcpServerListResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
     };
   };
 }

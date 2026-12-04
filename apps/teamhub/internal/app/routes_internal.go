@@ -92,6 +92,7 @@ func (a *App) agentServiceRoutes() []contractRoute {
 func (a *App) mcpContextRoutes() []contractRoute {
 	return []contractRoute{
 		route(http.MethodPost, "/internal/agents/:agentId/mcp-context/actions/resolve", nil, a.resolveMcpContext),
+		route(http.MethodPost, "/internal/agents/:agentId/mcp-servers/resolve-credentials", nil, a.resolveAgentMcpServerCredentials),
 	}
 }
 

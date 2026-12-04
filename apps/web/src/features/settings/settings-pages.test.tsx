@@ -653,7 +653,7 @@ describe("Voice API keys", () => {
     });
     expect(
       within(byokCard).getByRole("link", { name: "Open Models settings" }),
-    ).toHaveAttribute("href", "/t/tenant-northstar/settings/models");
+    ).toHaveAttribute("href", "/t/tenant-northstar/settings/models?tab=byok");
   });
 });
 

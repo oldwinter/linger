@@ -688,6 +688,10 @@ function PanelAgentRuntimeDetails({
     claude: "Claude Code",
     pi: "Pi",
     antigravity: "Antigravity",
+    gemini: "Gemini CLI",
+    cursor: "Cursor CLI",
+    opencode: "OpenCode",
+    hermes: "Hermes",
   }[type];
   const computer =
     localRuntime?.display_name ||

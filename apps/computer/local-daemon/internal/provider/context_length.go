@@ -109,9 +109,8 @@ func newGetModelLink(ctx context.Context, kind string, environment map[string]st
 			endpoint, configured := providers[provider]
 			return gatewayModel{endpoint: endpoint, id: id}, ok && configured
 		}
-	case "antigravity":
-		// Antigravity has no custom gateway API link; each model's
-		// ContextWindow comes from ACP usage_update.size during discovery.
+	case "antigravity", "gemini", "cursor", "opencode", "hermes":
+		// ACP-backed Runtimes use their own subscription/provider session link.
 	}
 	listed := map[gatewayEndpoint]map[string]int{}
 	return func(model RuntimeModel) modelLink {

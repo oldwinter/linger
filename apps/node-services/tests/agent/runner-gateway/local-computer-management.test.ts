@@ -12,7 +12,7 @@ describe("Local placement admission", () => {
     assignmentRevision: 1,
   };
   it.each([
-    { runtimeType: "hermes" },
+    { runtimeType: "retired_acp" },
     { runtimeType: "invalid" },
     { computerId: "../other" },
     { assignmentRevision: 0 },
@@ -21,13 +21,19 @@ describe("Local placement admission", () => {
       "invalid",
     );
   });
-  it.each(["codex", "claude", "pi"])(
-    "keeps %s admission valid",
-    (runtimeType) => {
-      expect(parseLocalPlacement({ ...placement, runtimeType })).toEqual({
-        ...placement,
-        runtimeType,
-      });
-    },
-  );
+  it.each([
+    "codex",
+    "claude",
+    "pi",
+    "antigravity",
+    "gemini",
+    "cursor",
+    "opencode",
+    "hermes",
+  ])("keeps %s admission valid", (runtimeType) => {
+    expect(parseLocalPlacement({ ...placement, runtimeType })).toEqual({
+      ...placement,
+      runtimeType,
+    });
+  });
 });

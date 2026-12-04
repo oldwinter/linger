@@ -1,0 +1,17 @@
+list:
+  get:
+    operationId: listAgentCliMcpServers
+    summary: List the calling Agent's effective external MCP servers with redacted secret previews.
+    security:
+      - agentBearer: []
+    responses:
+      "200":
+        description: Effective masked external MCP servers configured for the calling Agent.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/agent-mcp-servers.yaml#/components/schemas/AgentCliMcpServerListResponse"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"

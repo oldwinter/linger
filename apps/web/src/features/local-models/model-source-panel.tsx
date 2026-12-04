@@ -37,10 +37,7 @@ import {
   switchModelSource,
 } from "./model-source-queries";
 
-// Subscription is not offered: switching to it moves every Agent on the
-// Computer to one Runtime without checking that Runtime is signed in, and
-// unloads local models.
-const modes: readonly ModelSourceMode[] = ["local", "byok"];
+const modes: readonly ModelSourceMode[] = ["local", "subscription", "byok"];
 
 /** What the page says the Computer's Agents run on now. */
 export function activeSourceLabel(status: ModelSourceStatus, t: Translate) {
@@ -69,11 +66,13 @@ export interface ModelSourceSwitcher {
 export function useModelSourceSwitch({
   computerId,
   computerName,
+  currentStatus,
   onSwitched,
   tenantId,
 }: {
   computerId: string;
   computerName: string;
+  currentStatus?: ModelSourceStatus;
   onSwitched?: () => void;
   tenantId: string;
 }) {
@@ -84,6 +83,8 @@ export function useModelSourceSwitch({
     agents: string[];
     body: ModelSourceSwitchRequest;
   } | null>(null);
+  const [leaveSubscription, setLeaveSubscription] =
+    useState<ModelSourceSwitchRequest | null>(null);
   // The answer to the last switch, kept so its notice follows the language.
   const [switched, setSwitched] = useState<ModelSourceView | null>(null);
   const [saveRevision, setSaveRevision] = useState(0);
@@ -146,7 +147,17 @@ export function useModelSourceSwitch({
         ? modelSourceFailureCopy(failureError, t)
         : undefined,
     pending: mutation.isPending ? mutation.variables : undefined,
-    request: (body) => mutation.mutate(body),
+    request: (body) => {
+      if (
+        currentStatus?.mode === "subscription" &&
+        body.mode !== "subscription" &&
+        !body.force_terminate
+      ) {
+        setLeaveSubscription(body);
+        return;
+      }
+      mutation.mutate(body);
+    },
     saveRevision,
   };
   const feedback = (
@@ -157,6 +168,23 @@ export function useModelSourceSwitch({
             {switchedNotice(switched, t)}
           </FormFeedback>
         </div>
+      ) : null}
+      {leaveSubscription && currentStatus ? (
+        <LeaveSubscriptionDialog
+          computerName={computerName}
+          onClose={() => setLeaveSubscription(null)}
+          onConfirm={() => {
+            const body = leaveSubscription;
+            setLeaveSubscription(null);
+            mutation.mutate(body);
+          }}
+          piScoped={isPiScopedSwitch(
+            leaveSubscription.mode,
+            currentStatus.direct_pi,
+          )}
+          runtimeLabel={modelSourceRuntimeLabels[currentStatus.runtime]}
+          targetLabel={t(modelSourceModeLabels[leaveSubscription.mode])}
+        />
       ) : null}
       {busy ? (
         <TerminateTasksDialog
@@ -200,6 +228,54 @@ function switchedNotice(view: ModelSourceView, t: Translate) {
   if (updated) parts.push(t(m.agentsMoved, { count: updated }));
   if (ended) parts.push(t(m.tasksEnded, { count: ended }));
   return parts.reduce((first, second) => t(m.sentences, { first, second }));
+}
+
+function LeaveSubscriptionDialog({
+  computerName,
+  onClose,
+  onConfirm,
+  piScoped,
+  runtimeLabel,
+  targetLabel,
+}: {
+  computerName: string;
+  onClose: () => void;
+  onConfirm: () => void;
+  piScoped: boolean;
+  runtimeLabel: string;
+  targetLabel: string;
+}) {
+  const t = useT();
+  return (
+    <ModalDialog
+      footer={
+        <>
+          <Button onClick={onClose} size="compact" tone="secondary">
+            {t(commonMessages.cancel)}
+          </Button>
+          <Button onClick={onConfirm} size="compact" tone="primary">
+            {t(m.leaveSubscriptionConfirm)}
+          </Button>
+        </>
+      }
+      onClose={onClose}
+      size="sm"
+      title={t(m.leaveSubscriptionTitle)}
+    >
+      <p className="px-5 py-4 text-sm text-muted-foreground">
+        {t(
+          piScoped
+            ? m.leaveSubscriptionDescriptionPi
+            : m.leaveSubscriptionDescription,
+          {
+            computer: computerName,
+            runtime: runtimeLabel,
+            target: targetLabel,
+          },
+        )}
+      </p>
+    </ModalDialog>
+  );
 }
 
 function TerminateTasksDialog({
@@ -257,6 +333,7 @@ export type ModelsVoiceTabStatus = "in-use" | "failed";
 /** The offered model sources as a segmented control; a dot marks the one in use. */
 export function ModelSourceTabs({
   active,
+  activeSummary,
   onChange,
   showVoiceTab = false,
   value,
@@ -264,6 +341,7 @@ export function ModelSourceTabs({
   voiceStatus,
 }: {
   active: ModelSourceMode;
+  activeSummary?: string;
   onChange: (mode: ModelsPageTab) => void;
   showVoiceTab?: boolean;
   value: ModelsPageTab;
@@ -276,7 +354,7 @@ export function ModelSourceTabs({
     : modes;
 
   return (
-    <div className="mt-5 flex">
+    <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
       <SegmentedTabs
         items={visibleTabs.map((mode) => {
           const voiceFailed = mode === "voice" && voiceStatus === "failed";
@@ -322,6 +400,12 @@ export function ModelSourceTabs({
         onChange={onChange}
         value={value}
       />
+      {activeSummary ? (
+        <span className="inline-flex items-center gap-1.5 rounded-full bg-muted/65 px-2.5 py-1 text-xs font-medium text-muted-foreground">
+          <span className="size-1.5 rounded-full bg-app-success" />
+          {t(m.activeSourceSummary, { source: activeSummary })}
+        </span>
+      ) : null}
     </div>
   );
 }

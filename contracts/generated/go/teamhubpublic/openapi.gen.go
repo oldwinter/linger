@@ -74,6 +74,63 @@ func (e AgentChangeDecisionViewAction) Valid() bool {
 	}
 }
 
+// Defines values for AgentMcpSecretPreviewKind.
+const (
+	Env    AgentMcpSecretPreviewKind = "env"
+	Header AgentMcpSecretPreviewKind = "header"
+)
+
+// Valid indicates whether the value is a known member of the AgentMcpSecretPreviewKind enum.
+func (e AgentMcpSecretPreviewKind) Valid() bool {
+	switch e {
+	case Env:
+		return true
+	case Header:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentMcpServerScope.
+const (
+	AgentMcpServerScopeAgent        AgentMcpServerScope = "agent"
+	AgentMcpServerScopeTenantShared AgentMcpServerScope = "tenant_shared"
+)
+
+// Valid indicates whether the value is a known member of the AgentMcpServerScope enum.
+func (e AgentMcpServerScope) Valid() bool {
+	switch e {
+	case AgentMcpServerScopeAgent:
+		return true
+	case AgentMcpServerScopeTenantShared:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentMcpTransport.
+const (
+	AgentMcpTransportSse            AgentMcpTransport = "sse"
+	AgentMcpTransportStdio          AgentMcpTransport = "stdio"
+	AgentMcpTransportStreamableHttp AgentMcpTransport = "streamable_http"
+)
+
+// Valid indicates whether the value is a known member of the AgentMcpTransport enum.
+func (e AgentMcpTransport) Valid() bool {
+	switch e {
+	case AgentMcpTransportSse:
+		return true
+	case AgentMcpTransportStdio:
+		return true
+	case AgentMcpTransportStreamableHttp:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentMemoryRevisionSource.
 const (
 	HumanEdit            AgentMemoryRevisionSource = "human_edit"
@@ -2986,6 +3043,10 @@ const (
 	LocalRuntimeTypeAntigravity LocalRuntimeType = "antigravity"
 	LocalRuntimeTypeClaude      LocalRuntimeType = "claude"
 	LocalRuntimeTypeCodex       LocalRuntimeType = "codex"
+	LocalRuntimeTypeCursor      LocalRuntimeType = "cursor"
+	LocalRuntimeTypeGemini      LocalRuntimeType = "gemini"
+	LocalRuntimeTypeHermes      LocalRuntimeType = "hermes"
+	LocalRuntimeTypeOpencode    LocalRuntimeType = "opencode"
 	LocalRuntimeTypePi          LocalRuntimeType = "pi"
 )
 
@@ -2997,6 +3058,14 @@ func (e LocalRuntimeType) Valid() bool {
 	case LocalRuntimeTypeClaude:
 		return true
 	case LocalRuntimeTypeCodex:
+		return true
+	case LocalRuntimeTypeCursor:
+		return true
+	case LocalRuntimeTypeGemini:
+		return true
+	case LocalRuntimeTypeHermes:
+		return true
+	case LocalRuntimeTypeOpencode:
 		return true
 	case LocalRuntimeTypePi:
 		return true
@@ -3931,17 +4000,32 @@ func (e ModelSourceMode) Valid() bool {
 
 // Defines values for ModelSourceRuntime.
 const (
-	ModelSourceRuntimeClaude ModelSourceRuntime = "claude"
-	ModelSourceRuntimeCodex  ModelSourceRuntime = "codex"
-	ModelSourceRuntimePi     ModelSourceRuntime = "pi"
+	ModelSourceRuntimeAntigravity ModelSourceRuntime = "antigravity"
+	ModelSourceRuntimeClaude      ModelSourceRuntime = "claude"
+	ModelSourceRuntimeCodex       ModelSourceRuntime = "codex"
+	ModelSourceRuntimeCursor      ModelSourceRuntime = "cursor"
+	ModelSourceRuntimeGemini      ModelSourceRuntime = "gemini"
+	ModelSourceRuntimeHermes      ModelSourceRuntime = "hermes"
+	ModelSourceRuntimeOpencode    ModelSourceRuntime = "opencode"
+	ModelSourceRuntimePi          ModelSourceRuntime = "pi"
 )
 
 // Valid indicates whether the value is a known member of the ModelSourceRuntime enum.
 func (e ModelSourceRuntime) Valid() bool {
 	switch e {
+	case ModelSourceRuntimeAntigravity:
+		return true
 	case ModelSourceRuntimeClaude:
 		return true
 	case ModelSourceRuntimeCodex:
+		return true
+	case ModelSourceRuntimeCursor:
+		return true
+	case ModelSourceRuntimeGemini:
+		return true
+	case ModelSourceRuntimeHermes:
+		return true
+	case ModelSourceRuntimeOpencode:
 		return true
 	case ModelSourceRuntimePi:
 		return true
@@ -6855,6 +6939,97 @@ type AgentCreatedNotice struct {
 	ApprovedBy *ActorRef `json:"approved_by,omitempty"`
 	Type       string    `json:"type"`
 }
+
+// AgentMcpSecretPreview Redacted summary of one stored secret header or environment variable. Plaintext secret values are never returned by public or Agent APIs.
+type AgentMcpSecretPreview struct {
+	Key           string                    `json:"key"`
+	Kind          AgentMcpSecretPreviewKind `json:"kind"`
+	MaskedPreview string                    `json:"masked_preview"`
+}
+
+// AgentMcpSecretPreviewKind defines model for AgentMcpSecretPreview.Kind.
+type AgentMcpSecretPreviewKind string
+
+// AgentMcpServer External MCP server configuration returned without plaintext secrets.
+type AgentMcpServer struct {
+	// AgentActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AgentActorId   *Id       `json:"agent_actor_id,omitempty"`
+	AllowedTools   []string  `json:"allowed_tools"`
+	Args           []string  `json:"args"`
+	AuthConfigured bool      `json:"auth_configured"`
+	Command        *string   `json:"command,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	Enabled        bool      `json:"enabled"`
+
+	// McpServerId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	McpServerId Id     `json:"mcp_server_id"`
+	Name        string `json:"name"`
+
+	// Scope Whether an MCP server belongs to one Agent or is shared across the Tenant.
+	Scope          AgentMcpServerScope     `json:"scope"`
+	SecretPreviews []AgentMcpSecretPreview `json:"secret_previews"`
+
+	// Transport Transport protocol for an external Agent MCP server.
+	Transport AgentMcpTransport `json:"transport"`
+	UpdatedAt time.Time         `json:"updated_at"`
+	Url       *string           `json:"url,omitempty"`
+}
+
+// AgentMcpServerCreateRequest Create an external HTTP/SSE or controlled Stdio MCP server. Secret headers and environment values are encrypted at rest and never read back.
+type AgentMcpServerCreateRequest struct {
+	AllowedTools *[]string          `json:"allowed_tools,omitempty"`
+	Args         *[]string          `json:"args,omitempty"`
+	Command      *string            `json:"command,omitempty"`
+	Enabled      *bool              `json:"enabled,omitempty"`
+	Env          *map[string]string `json:"env,omitempty"`
+	Headers      *map[string]string `json:"headers,omitempty"`
+	Name         string             `json:"name"`
+
+	// Transport Transport protocol for an external Agent MCP server.
+	Transport AgentMcpTransport `json:"transport"`
+	Url       *string           `json:"url,omitempty"`
+}
+
+// AgentMcpServerListResponse defines model for AgentMcpServerListResponse.
+type AgentMcpServerListResponse struct {
+	InheritSharedMcps bool             `json:"inherit_shared_mcps"`
+	Servers           []AgentMcpServer `json:"servers"`
+	SharedServers     []AgentMcpServer `json:"shared_servers"`
+}
+
+// AgentMcpServerScope Whether an MCP server belongs to one Agent or is shared across the Tenant.
+type AgentMcpServerScope string
+
+// AgentMcpServerUpdateRequest defines model for AgentMcpServerUpdateRequest.
+type AgentMcpServerUpdateRequest struct {
+	AllowedTools *[]string `json:"allowed_tools,omitempty"`
+	Args         *[]string `json:"args,omitempty"`
+	ClearEnv     *bool     `json:"clear_env,omitempty"`
+	ClearHeaders *bool     `json:"clear_headers,omitempty"`
+	Command      *string   `json:"command,omitempty"`
+	Enabled      *bool     `json:"enabled,omitempty"`
+
+	// Env Replaces stored secret environment variables when supplied; omit to keep existing secrets.
+	Env *map[string]string `json:"env,omitempty"`
+
+	// Headers Replaces stored secret headers when supplied; omit to keep existing secrets.
+	Headers *map[string]string `json:"headers,omitempty"`
+	Name    *string            `json:"name,omitempty"`
+	Url     *string            `json:"url,omitempty"`
+}
+
+// AgentMcpSettingsResponse defines model for AgentMcpSettingsResponse.
+type AgentMcpSettingsResponse struct {
+	InheritSharedMcps bool `json:"inherit_shared_mcps"`
+}
+
+// AgentMcpSettingsUpdateRequest defines model for AgentMcpSettingsUpdateRequest.
+type AgentMcpSettingsUpdateRequest struct {
+	InheritSharedMcps bool `json:"inherit_shared_mcps"`
+}
+
+// AgentMcpTransport Transport protocol for an external Agent MCP server.
+type AgentMcpTransport string
 
 // AgentMemoryHistoryResponse defines model for AgentMemoryHistoryResponse.
 type AgentMemoryHistoryResponse struct {
@@ -13619,6 +13794,11 @@ type TenantRoomActivity struct {
 	RunningRoomIds []string `json:"running_room_ids"`
 }
 
+// TenantSharedMcpServerListResponse defines model for TenantSharedMcpServerListResponse.
+type TenantSharedMcpServerListResponse struct {
+	Servers []AgentMcpServer `json:"servers"`
+}
+
 // TextSegment defines model for TextSegment.
 type TextSegment struct {
 	Content string `json:"content"`
@@ -15687,6 +15867,15 @@ type UpdateTenantAgentJSONRequestBody = TenantAgentUpdateRequest
 // UpdateTenantAgentAvatarJSONRequestBody defines body for UpdateTenantAgentAvatar for application/json ContentType.
 type UpdateTenantAgentAvatarJSONRequestBody = TenantAgentAvatarUpdateRequest
 
+// CreateAgentMcpServerJSONRequestBody defines body for CreateAgentMcpServer for application/json ContentType.
+type CreateAgentMcpServerJSONRequestBody = AgentMcpServerCreateRequest
+
+// UpdateAgentMcpServerJSONRequestBody defines body for UpdateAgentMcpServer for application/json ContentType.
+type UpdateAgentMcpServerJSONRequestBody = AgentMcpServerUpdateRequest
+
+// UpdateAgentMcpSettingsJSONRequestBody defines body for UpdateAgentMcpSettings for application/json ContentType.
+type UpdateAgentMcpSettingsJSONRequestBody = AgentMcpSettingsUpdateRequest
+
 // UpdateTenantAgentMemoryJSONRequestBody defines body for UpdateTenantAgentMemory for application/json ContentType.
 type UpdateTenantAgentMemoryJSONRequestBody = AgentMemoryUpdateRequest
 
@@ -15764,6 +15953,9 @@ type SetSavingsReferenceModelJSONRequestBody = SavingsReferenceModelRequest
 
 // ScanLocalSkillsJSONRequestBody defines body for ScanLocalSkills for application/json ContentType.
 type ScanLocalSkillsJSONRequestBody = LocalSkillScanRequest
+
+// CreateTenantSharedMcpServerJSONRequestBody defines body for CreateTenantSharedMcpServer for application/json ContentType.
+type CreateTenantSharedMcpServerJSONRequestBody = AgentMcpServerCreateRequest
 
 // CreateTenantMyDocumentFolderJSONRequestBody defines body for CreateTenantMyDocumentFolder for application/json ContentType.
 type CreateTenantMyDocumentFolderJSONRequestBody = DocumentFolderCreateRequest

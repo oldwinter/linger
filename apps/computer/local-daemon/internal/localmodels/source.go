@@ -990,7 +990,7 @@ func (m *ModelSource) Apply(ctx context.Context, apply ModelSourceApply) (wire.M
 			Message: "Unsupported model source mode.",
 		}
 	}
-	if apply.Runtime != "" && !slices.Contains([]string{"claude", "codex", "pi"}, apply.Runtime) {
+	if apply.Runtime != "" && !slices.Contains([]string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}, apply.Runtime) {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:    "MODEL_SOURCE_INVALID",
 			Message: "Unsupported AI runtime.",

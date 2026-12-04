@@ -303,8 +303,24 @@ export const localModelsMessages = defineMessages("localModels", {
   modeLocal: "Local model",
   modeSubscription: "Subscription",
   modeVoice: "Voice",
+  activeSourceSummary: "Active: {source}",
   subscriptionNotice:
-    "This computer currently uses Subscription. Switching away from Subscription cannot be reversed from this page.",
+    "This computer currently uses Subscription ({runtime}). You can switch back anytime from the Subscription tab.",
+  subscriptionHeading: "CLI subscription runtimes",
+  subscriptionDescription:
+    "Use an authenticated coding CLI subscription on {computer}. Only runtimes that are signed in and ready can be selected.",
+  subscriptionSwitchTo: "Switch to {runtime}",
+  subscriptionStandbyHint:
+    "Downloaded local models stay cached on disk (only unloaded from memory to standby), so you can switch back anytime without re-downloading.",
+  subscriptionManageHint:
+    "Install, sign in, or re-check runtimes in Computers settings.",
+  subscriptionOpenComputers: "Open Computers settings",
+  leaveSubscriptionTitle: "Switch away from Subscription?",
+  leaveSubscriptionDescription:
+    "Switch {computer} from Subscription ({runtime}) to {target}? You can return to Subscription anytime from the Subscription tab.",
+  leaveSubscriptionDescriptionPi:
+    "Switch Pi Agents on {computer} to {target}? Native subscription runtimes stay installed, and you can switch back anytime from the Subscription tab.",
+  leaveSubscriptionConfirm: "Switch model source",
   sourceByok: "BYOK · {model}",
   sourceSubscription: "Subscription · {runtime}",
   byokExplanation:

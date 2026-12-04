@@ -10,7 +10,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
 
-var allRuntimeTypes = []string{"codex", "claude", "pi", "antigravity"}
+var allRuntimeTypes = []string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
 
 // SelectedRuntimePath returns the executable path selected by LINGER_<TYPE>_PATH
 // in the source environment.
@@ -24,6 +24,14 @@ func SelectedRuntimePath(environment map[string]string, runtimeType string) stri
 		return environment["LINGER_PI_PATH"]
 	case "antigravity":
 		return environment["LINGER_ANTIGRAVITY_PATH"]
+	case "gemini":
+		return environment["LINGER_GEMINI_PATH"]
+	case "cursor":
+		return environment["LINGER_CURSOR_PATH"]
+	case "opencode":
+		return environment["LINGER_OPENCODE_PATH"]
+	case "hermes":
+		return environment["LINGER_HERMES_PATH"]
 	default:
 		return ""
 	}

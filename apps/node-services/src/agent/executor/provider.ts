@@ -136,7 +136,15 @@ export type RuntimeStopHookDecision =
   | { readonly action: "allow" }
   | { readonly action: "block"; readonly reason: string };
 
-export type LocalRuntimeType = "claude" | "codex" | "pi" | "antigravity";
+export type LocalRuntimeType =
+  | "claude"
+  | "codex"
+  | "pi"
+  | "antigravity"
+  | "gemini"
+  | "cursor"
+  | "opencode"
+  | "hermes";
 
 export function isSupportedLocalRuntimeType(
   value: unknown,
@@ -145,7 +153,11 @@ export function isSupportedLocalRuntimeType(
     value === "codex" ||
     value === "claude" ||
     value === "pi" ||
-    value === "antigravity"
+    value === "antigravity" ||
+    value === "gemini" ||
+    value === "cursor" ||
+    value === "opencode" ||
+    value === "hermes"
   );
 }
 
@@ -517,7 +529,7 @@ export interface RuntimeExecutionFailure {
     | "response_too_large"
     | "unclassified";
   /** Absent when the failure was observed without a selected Runtime. */
-  runtime_type?: "codex" | "claude" | "pi" | "antigravity";
+  runtime_type?: LocalRuntimeType;
   runtime_version?: string;
   /** Redacted, single-line diagnostic summary (at most 500 code points). */
   detail?: string;

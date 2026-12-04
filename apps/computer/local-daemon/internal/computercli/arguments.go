@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-var runtimeTypes = []string{"codex", "claude", "pi", "antigravity"}
+var runtimeTypes = []string{"codex", "claude", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
 
 // command is one parsed command line.
 type command struct {
@@ -185,7 +185,7 @@ func parseArguments(rawArgs []string, options parseOptions) (command, error) {
 			}
 			runtime, ok := runtimeAliases[runtimeName]
 			if !ok {
-				return command{}, newError(categoryUsage, fmt.Sprintf("Unknown runtime: %s. Use codex, claude, or pi.", runtimeName))
+				return command{}, newError(categoryUsage, fmt.Sprintf("Unknown runtime: %s. Use codex, claude, pi, antigravity, gemini, cursor, opencode, or hermes.", runtimeName))
 			}
 			parsed.runtime = runtime
 		}
@@ -196,11 +196,11 @@ func parseArguments(rawArgs []string, options parseOptions) (command, error) {
 			return command{}, err
 		}
 		if len(args) != 1 {
-			return command{}, newError(categoryUsage, "runtime login requires one runtime: codex, claude, pi, or antigravity")
+			return command{}, newError(categoryUsage, "runtime login requires one runtime: codex, claude, pi, antigravity, gemini, cursor, opencode, or hermes")
 		}
 		runtime, ok := runtimeAliases[args[0]]
 		if !ok {
-			return command{}, newError(categoryUsage, fmt.Sprintf("Unknown runtime: %s. Use codex, claude, pi, or antigravity.", args[0]))
+			return command{}, newError(categoryUsage, fmt.Sprintf("Unknown runtime: %s. Use codex, claude, pi, antigravity, gemini, cursor, opencode, or hermes.", args[0]))
 		}
 		parsed.name, parsed.runtime = "runtime-login", runtime
 		return parsed, nil
@@ -309,7 +309,14 @@ func parseArguments(rawArgs []string, options parseOptions) (command, error) {
 	return command{}, unknown()
 }
 
-var runtimeAliases = map[string]string{"codex": "codex", "claude": "claude", "claude-code": "claude", "pi": "pi", "antigravity": "antigravity", "agy": "antigravity"}
+var runtimeAliases = map[string]string{
+	"codex": "codex", "claude": "claude", "claude-code": "claude",
+	"pi": "pi", "antigravity": "antigravity", "agy": "antigravity",
+	"gemini": "gemini", "gemini-cli": "gemini",
+	"cursor": "cursor", "cursor-agent": "cursor",
+	"opencode": "opencode",
+	"hermes":   "hermes",
+}
 
 func parseLogin(args []string, configPath string, options parseOptions) (command, error) {
 	parsed := command{name: "login", configPath: configPath}

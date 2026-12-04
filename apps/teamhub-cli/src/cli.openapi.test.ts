@@ -735,6 +735,33 @@ async function respond(request: Request): Promise<Response> {
         },
       ],
     });
+  if (endpoint === "/api/agent/v1/mcp-servers" && request.method === "GET")
+    return Response.json({
+      inherit_shared_mcps: true,
+      servers: [
+        {
+          mcp_server_id: "mcp_srv_one",
+          agent_actor_id: "actor_agent",
+          scope: "agent",
+          name: "github-mcp",
+          transport: "streamable_http",
+          url: "https://mcp.github.example/v1",
+          args: [],
+          allowed_tools: [],
+          enabled: true,
+          auth_configured: true,
+          secret_previews: [
+            {
+              kind: "header",
+              key: "Authorization",
+              masked_preview: "Bear***1234",
+            },
+          ],
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-01T00:00:00Z",
+        },
+      ],
+    });
   if (endpoint.endsWith("/web/connect"))
     return Response.json({
       status: "connection_requested",

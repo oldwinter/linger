@@ -878,6 +878,174 @@ describe("LocalMcpRelay", () => {
     );
     expect(expired.status).toBe(404);
   });
+
+  it("revokes relays by mcpId, aborting in-flight streams and rejecting subsequent calls", async () => {
+    const upstream = createServer((_request, response) => {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      response.write("data: open\n\n");
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    servers.push(upstream);
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("No address");
+
+    const relay = new LocalMcpRelay({
+      publicOrigin: "https://agent.test",
+      authorizer: { authorizeLocalMcpRelay: () => undefined },
+      auditLog: createAuditLog().logger,
+    });
+    const [target, sibling] = relay.register({
+      run: localRun("run-mcp-revoke"),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      servers: [
+        {
+          mcpId: "mcp_revoked",
+          name: "revoked-server",
+          url: `http://127.0.0.1:${address.port}/mcp`,
+          toolNames: [],
+          allowAllTools: true,
+        },
+        {
+          mcpId: "mcp_kept",
+          name: "kept-server",
+          url: `http://127.0.0.1:${address.port}/mcp`,
+          toolNames: [],
+          allowAllTools: true,
+        },
+      ],
+    });
+    if (!target || !sibling) throw new Error("Missing descriptors");
+    const targetId = new URL(target.relay_url).pathname.split("/").at(-1)!;
+    const siblingId = new URL(sibling.relay_url).pathname.split("/").at(-1)!;
+
+    const stream = await relay.handle(
+      targetId,
+      relayTransportRequest(target.relay_token, { method: "GET" }),
+    );
+    expect(stream.status).toBe(200);
+
+    expect(relay.revokeByMcpId("mcp_revoked")).toBe(1);
+    await expect(stream.text()).rejects.toThrow();
+
+    const afterRevoke = await relay.handle(
+      targetId,
+      relayTransportRequest(target.relay_token, { method: "GET" }),
+    );
+    expect(afterRevoke.status).toBe(404);
+
+    // Sibling server with another mcpId remains active.
+    const siblingResp = await relay.handle(
+      siblingId,
+      relayTransportRequest(sibling.relay_token, { method: "GET" }),
+    );
+    expect(siblingResp.status).toBe(200);
+    await siblingResp.body?.cancel();
+    await relay.close();
+  });
+
+  it("blocks non-HTTPS and private/loopback/metadata URLs when enforceSsrf is enabled", async () => {
+    const upstream = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 200 }));
+    const relay = new LocalMcpRelay({
+      publicOrigin: "https://agent.test",
+      authorizer: { authorizeLocalMcpRelay: () => undefined },
+      auditLog: createAuditLog().logger,
+    });
+    const blockedUrls = [
+      "http://example.com/mcp",
+      "https://127.0.0.1/mcp",
+      "https://localhost/mcp",
+      "https://169.254.169.254/latest/meta-data",
+      "https://10.0.0.5/mcp",
+      "https://192.168.1.10/mcp",
+      "https://[::1]/mcp",
+    ];
+    for (const [idx, url] of blockedUrls.entries()) {
+      expect(() =>
+        relay.register({
+          run: localRun(`run-ssrf-${idx}`),
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          servers: [
+            {
+              mcpId: `mcp_ssrf_${idx}`,
+              name: `server-${idx}`,
+              url,
+              toolNames: [],
+              allowAllTools: true,
+              enforceSsrf: true,
+            },
+          ],
+        }),
+      ).toThrow();
+    }
+    expect(upstream).not.toHaveBeenCalled();
+    await relay.close();
+  });
+
+  it("allows arbitrary tools when allowAllTools is enabled while still auditing calls", async () => {
+    const upstream = createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        response.setHeader("content-type", "application/json");
+        response.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { auth: request.headers.authorization },
+          }),
+        );
+      });
+    });
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    servers.push(upstream);
+    const address = upstream.address();
+    if (!address || typeof address === "string") throw new Error("No address");
+
+    const audit = createAuditLog();
+    const relay = new LocalMcpRelay({
+      publicOrigin: "https://agent.test",
+      authorizer: { authorizeLocalMcpRelay: () => undefined },
+      auditLog: audit.logger,
+    });
+    const [descriptor] = relay.register({
+      run: localRun("run-allow-all"),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      servers: [
+        {
+          mcpId: "mcp_external",
+          name: "github-ext",
+          url: `http://127.0.0.1:${address.port}/mcp`,
+          toolNames: [],
+          allowAllTools: true,
+          httpHeaders: { authorization: "Bearer ghp_secret_token_xyz" },
+        },
+      ],
+    });
+    if (!descriptor) throw new Error("No descriptor");
+    const relayId = new URL(descriptor.relay_url).pathname.split("/").at(-1)!;
+    const response = await relay.handle(
+      relayId,
+      relayRequest(descriptor.relay_token, "lease-1", "create_issue"),
+    );
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      result: { auth: "Bearer ghp_secret_token_xyz" },
+    });
+    expect(audit.started()).toEqual([
+      expect.objectContaining({
+        serverName: "github-ext",
+        toolName: "create_issue",
+      }),
+    ]);
+    expect(JSON.stringify(audit.log.mock.calls)).not.toContain(
+      "ghp_secret_token_xyz",
+    );
+    await relay.close();
+  });
 });
 
 const relayRequest = (

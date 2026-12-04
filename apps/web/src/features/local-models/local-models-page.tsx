@@ -102,6 +102,7 @@ import {
   libraryUnavailableCopy,
   loadNoRoomRefusalCopy,
   modelSourceReadErrorCopy,
+  modelSourceRuntimeLabels,
 } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
 import {
@@ -137,11 +138,13 @@ import {
 } from "./local-models-rules";
 import { type ByokDraftState, ByokPanel, isByokDraftDirty } from "./byok-panel";
 import {
+  activeSourceLabel,
   ModelSourceTabs,
   type ModelsVoiceTabStatus,
   type ModelsPageTab,
   useModelSourceSwitch,
 } from "./model-source-panel";
+import { SubscriptionPanel } from "./subscription-panel";
 import { normalizeLocalPiModel } from "@/features/rooms/members/use-agent-model-selection";
 import {
   modelSourceQueryKey,
@@ -190,6 +193,18 @@ type InventoryComputer = TeamHubLocalComputerPage["items"][number];
  * its local model library. Without it the desktop app opens its own Computer
  * and a browser the first one.
  */
+function parseModelsTab(raw: string | null): ModelsPageTab | undefined {
+  if (
+    raw === "local" ||
+    raw === "subscription" ||
+    raw === "byok" ||
+    raw === "voice"
+  ) {
+    return raw;
+  }
+  return undefined;
+}
+
 export function ModelsPage() {
   const t = useT();
   const { client } = useTeamHubRuntime();
@@ -201,6 +216,7 @@ export function ModelsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const computers = inventory.items;
   const linkedId = searchParams.get("computer");
+  const requestedTab = parseModelsTab(searchParams.get("tab"));
   const linkedOwned = linkedId
     ? computers.find((item) => item.computer_id === linkedId)
     : undefined;
@@ -256,6 +272,7 @@ export function ModelsPage() {
           }
           onSelectComputer={select}
           ownedComputers={computers}
+          requestedTab={requestedTab}
           tenantId={tenantId}
         />
       ) : computer ? (
@@ -270,6 +287,7 @@ export function ModelsPage() {
           key={computer.computer_id}
           onSelectComputer={select}
           ownedComputers={computers}
+          requestedTab={requestedTab}
           tenantId={tenantId}
         />
       ) : (
@@ -418,6 +436,7 @@ function ComputerModels({
   onOpenDefaultComputer,
   onSelectComputer,
   ownedComputers,
+  requestedTab,
   tenantId,
 }: {
   computer?: InventoryComputer;
@@ -429,6 +448,7 @@ function ComputerModels({
   onOpenDefaultComputer?: () => void;
   onSelectComputer: (computerId: string) => void;
   ownedComputers: readonly InventoryComputer[];
+  requestedTab?: ModelsPageTab;
   tenantId: string;
 }) {
   const t = useT();
@@ -534,11 +554,22 @@ function ComputerModels({
         ? "in-use"
         : undefined;
   const [tab, setTab] = useState<ModelsPageTab | null>(null);
+  const [lastRequestedTab, setLastRequestedTab] = useState(requestedTab);
+  if (lastRequestedTab !== requestedTab) {
+    setLastRequestedTab(requestedTab);
+    setTab(null);
+  }
   const [byokVisited, setByokVisited] = useState(false);
-  // A Computer on a subscription opens on Local model, which offers the way
-  // off it; the Subscription tab is not offered.
+  const effectiveRequestedTab =
+    requestedTab === "voice" && !localSpeechEnabled ? undefined : requestedTab;
   const shownTab: ModelsPageTab =
-    tab ?? (status?.mode === "byok" ? "byok" : "local");
+    tab ??
+    effectiveRequestedTab ??
+    (status?.mode === "byok"
+      ? "byok"
+      : status?.mode === "subscription"
+        ? "subscription"
+        : "local");
   const piPrewarmedRef = useRef(false);
   const triggerPiPrewarm = useCallback(
     (reason: "byok" | "local") => {
@@ -567,11 +598,13 @@ function ComputerModels({
   const { feedback, switcher } = useModelSourceSwitch({
     computerId,
     computerName,
+    currentStatus: status,
     tenantId,
   });
   const switching = switcher.pending !== undefined;
-  // Preserve BYOK edits across Local model ↔ BYOK ↔ Voice tab switches on this
-  // Computer, resetting automatically after a successful save or mode switch.
+  // Preserve BYOK edits across Local model ↔ Subscription ↔ BYOK ↔ Voice tab
+  // switches on this Computer, resetting automatically after a successful save
+  // or mode switch.
   const byokDraftKey = status ? `${status.mode}:${switcher.saveRevision}` : "";
   const [byokDraftState, setByokDraftState] = useState<{
     draft: ByokDraftState;
@@ -584,12 +617,44 @@ function ComputerModels({
   const hasUnsavedByokChanges = Boolean(
     status && activeByokDraft && isByokDraftDirty(activeByokDraft, status),
   );
+  const [pendingComputerAction, setPendingComputerAction] = useState<
+    (() => void) | null
+  >(null);
+  const allowNavigationRef = useRef(false);
+  const guardComputerSwitch = useCallback(
+    (action: () => void) => {
+      if (hasUnsavedByokChanges && !switching) {
+        setPendingComputerAction(() => action);
+        return;
+      }
+      allowNavigationRef.current = true;
+      action();
+    },
+    [hasUnsavedByokChanges, switching],
+  );
+  useEffect(() => {
+    if (!hasUnsavedByokChanges || switching) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [hasUnsavedByokChanges, switching]);
   const byokNavigationBlocker = useBlocker(
-    ({ currentLocation, nextLocation }) =>
-      hasUnsavedByokChanges &&
-      !switching &&
-      currentLocation.pathname !== nextLocation.pathname &&
-      nextLocation.pathname !== "/login",
+    ({ currentLocation, nextLocation }) => {
+      if (allowNavigationRef.current) {
+        allowNavigationRef.current = false;
+        return false;
+      }
+      if (!hasUnsavedByokChanges || switching) return false;
+      if (nextLocation.pathname === "/login") return false;
+      if (currentLocation.pathname !== nextLocation.pathname) return true;
+      return (
+        new URLSearchParams(currentLocation.search).get("computer") !==
+        new URLSearchParams(nextLocation.search).get("computer")
+      );
+    },
   );
   const refresh = useMutation<
     LocalModelsRefreshAccepted,
@@ -699,7 +764,10 @@ function ComputerModels({
   const computerPicker = showComputerPicker ? (
     <ComputerPicker
       disabled={switching}
-      onSelect={onSelectComputer}
+      onSelect={(nextComputerId) => {
+        if (nextComputerId === computerId) return;
+        guardComputerSwitch(() => onSelectComputer(nextComputerId));
+      }}
       options={computerPickerOptions}
       value={computerId}
     />
@@ -712,18 +780,42 @@ function ComputerModels({
     switcher.clearFeedback();
   }
 
-  const showHeaderUtilities =
-    Boolean(view?.available) && shownTab !== "byok" && shownTab !== "voice";
+  const showHeaderUtilities = Boolean(view?.available) && shownTab === "local";
+
+  const unsavedDialogOpen =
+    byokNavigationBlocker.state === "blocked" || pendingComputerAction !== null;
+
+  function cancelUnsavedNavigation() {
+    if (pendingComputerAction) {
+      setPendingComputerAction(null);
+    }
+    if (byokNavigationBlocker.state === "blocked") {
+      byokNavigationBlocker.reset();
+    }
+  }
+
+  function confirmUnsavedNavigation() {
+    if (pendingComputerAction) {
+      const action = pendingComputerAction;
+      setPendingComputerAction(null);
+      allowNavigationRef.current = true;
+      action();
+      return;
+    }
+    if (byokNavigationBlocker.state === "blocked") {
+      byokNavigationBlocker.proceed();
+    }
+  }
 
   return (
     <>
-      {byokNavigationBlocker.state === "blocked" ? (
+      {unsavedDialogOpen ? (
         <ModalDialog
           description={t(m.byokDiscardUnsavedDescription)}
           footer={
             <>
               <Button
-                onClick={() => byokNavigationBlocker.reset()}
+                onClick={cancelUnsavedNavigation}
                 size="compact"
                 tone="secondary"
               >
@@ -731,7 +823,7 @@ function ComputerModels({
               </Button>
               <Button
                 data-voice-risk="never"
-                onClick={() => byokNavigationBlocker.proceed()}
+                onClick={confirmUnsavedNavigation}
                 size="compact"
                 tone="danger"
               >
@@ -739,7 +831,7 @@ function ComputerModels({
               </Button>
             </>
           }
-          onClose={() => byokNavigationBlocker.reset()}
+          onClose={cancelUnsavedNavigation}
           size="sm"
           title={t(m.byokDiscardUnsavedTitle)}
         >
@@ -782,6 +874,7 @@ function ComputerModels({
       {status ? (
         <ModelSourceTabs
           active={status.mode}
+          activeSummary={activeSourceLabel(status, t)}
           onChange={changeTab}
           showVoiceTab={localSpeechEnabled}
           value={shownTab}
@@ -867,6 +960,29 @@ function ComputerModels({
           />
         </div>
       ) : null}
+      {status && shownTab === "subscription" ? (
+        <>
+          {offline && view ? (
+            <Notice>
+              <OfflineMessage
+                lastSeenAt={view.computer.last_seen_at}
+                messages={[m.offlineByok, m.offlineByokLastSeen]}
+                name={view.computer.display_name}
+                tenantId={tenantId}
+              />
+            </Notice>
+          ) : null}
+          <SubscriptionPanel
+            computer={computer}
+            computerName={computerName}
+            disabled={switching || offline}
+            offline={offline}
+            status={status}
+            switcher={switcher}
+            tenantId={tenantId}
+          />
+        </>
+      ) : null}
       {status && (shownTab === "byok" || byokVisited) ? (
         <div hidden={shownTab !== "byok"}>
           {shownTab === "byok" && offline && view ? (
@@ -881,7 +997,11 @@ function ComputerModels({
           ) : null}
           {shownTab === "byok" && status.mode === "subscription" ? (
             <div className="mt-6">
-              <FormFeedback tone="info">{t(m.subscriptionNotice)}</FormFeedback>
+              <FormFeedback tone="info">
+                {t(m.subscriptionNotice, {
+                  runtime: modelSourceRuntimeLabels[status.runtime],
+                })}
+              </FormFeedback>
             </div>
           ) : null}
           <ByokPanel
@@ -901,12 +1021,19 @@ function ComputerModels({
           />
         </div>
       ) : null}
-      {status && (shownTab === "byok" || shownTab === "voice") ? null : view ? (
+      {status &&
+      (shownTab === "byok" ||
+        shownTab === "voice" ||
+        shownTab === "subscription") ? null : view ? (
         <>
           <ModelStorageSummaryRow isLocalDesktop={isLocalDesktop} view={view} />
           {status?.mode === "subscription" ? (
             <div className="mt-5">
-              <FormFeedback tone="info">{t(m.subscriptionNotice)}</FormFeedback>
+              <FormFeedback tone="info">
+                {t(m.subscriptionNotice, {
+                  runtime: modelSourceRuntimeLabels[status.runtime],
+                })}
+              </FormFeedback>
             </div>
           ) : null}
           <Library
@@ -955,7 +1082,7 @@ function ComputerModels({
               ) : null}
               {onOpenDefaultComputer ? (
                 <Button
-                  onClick={onOpenDefaultComputer}
+                  onClick={() => guardComputerSwitch(onOpenDefaultComputer)}
                   size="compact"
                   tone={status ? "secondary" : "primary"}
                 >

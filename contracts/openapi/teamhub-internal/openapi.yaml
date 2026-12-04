@@ -894,6 +894,30 @@ paths:
           $ref: ../components/mcp-context-internal.yaml#/components/responses/McpContextConflict
         default:
           $ref: ../components/mcp-context-internal.yaml#/components/responses/McpContextInternalError
+  /internal/agents/{agentId}/mcp-servers/resolve-credentials:
+    parameters:
+      - $ref: "#/components/parameters/McpAgentId"
+    post:
+      tags:
+        - MCP Contexts
+      operationId: resolveAgentMcpServerCredentials
+      summary: Service-only decryption of an Agent's enabled external MCP server headers for Local MCP Relay injection.
+      security:
+        - agentServiceToTeamHubBearer: []
+      x-deadline-ms: 5000
+      responses:
+        "200":
+          description: Decrypted upstream MCP server entries for volatile in-memory proxy registration only.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/agent-mcp-servers.yaml#/components/schemas/InternalResolveAgentMcpCredentialsResponse
+        "401":
+          $ref: ../components/mcp-context-internal.yaml#/components/responses/McpContextUnauthenticated
+        "404":
+          $ref: ../components/mcp-context-internal.yaml#/components/responses/McpContextNotFound
+        "503":
+          $ref: ../components/mcp-context-internal.yaml#/components/responses/McpContextInternalError
   /internal/v1/voice/observations:
     post:
       operationId: reportVoiceObservation

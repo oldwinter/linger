@@ -64,7 +64,11 @@ func (s *Service) runtimeConfigSnapshotOnce(ctx context.Context, agentID string,
 	if err := agentruntimestate.EnsurePerRoomMetaContexts(ctx, queries, registration.ActorID); err != nil {
 		return teamhubinternal.AgentRuntimeConfigSnapshot{}, err
 	}
-	response, err := ProjectAgentRuntimeConfigSnapshot(registration)
+	mcpRows, err := queries.ListEffectiveAgentMCPServers(ctx, registration.ActorID)
+	if err != nil {
+		return teamhubinternal.AgentRuntimeConfigSnapshot{}, err
+	}
+	response, err := ProjectAgentRuntimeConfigSnapshotWithMCPServers(registration, mcpRows)
 	if err != nil {
 		return teamhubinternal.AgentRuntimeConfigSnapshot{}, err
 	}
@@ -80,6 +84,16 @@ func (s *Service) runtimeConfigSnapshotOnce(ctx context.Context, agentID string,
 // so the configuration carries no resources of its own.
 func ProjectAgentRuntimeConfigSnapshot(
 	registration store.GetMaterializableAgentRuntimeRegistrationByManagementIDRow,
+) (teamhubinternal.AgentRuntimeConfigSnapshot, error) {
+	return ProjectAgentRuntimeConfigSnapshotWithMCPServers(registration, nil)
+}
+
+// ProjectAgentRuntimeConfigSnapshotWithMCPServers projects an Agent
+// registration together with its effective external MCP server metadata
+// (never plaintext secrets).
+func ProjectAgentRuntimeConfigSnapshotWithMCPServers(
+	registration store.GetMaterializableAgentRuntimeRegistrationByManagementIDRow,
+	mcpRows []store.AgentMcpServer,
 ) (teamhubinternal.AgentRuntimeConfigSnapshot, error) {
 	response := teamhubinternal.AgentRuntimeConfigSnapshot{
 		AgentId: registration.AgentManagementID.String, ActorId: registration.ActorID,
@@ -121,13 +135,68 @@ func ProjectAgentRuntimeConfigSnapshot(
 		SkillId         teamhubinternal.Id     `json:"skill_id"`
 	}, 0)
 	response.Resources.McpServers = make([]struct {
-		AllowedTools    []string           `json:"allowed_tools"`
-		ManifestVersion string             `json:"manifest_version"`
-		McpId           teamhubinternal.Id `json:"mcp_id"`
-		Name            string             `json:"name"`
-		Transport       string             `json:"transport"`
-		Url             string             `json:"url"`
-	}, 0)
+		AllowedTools    []string                                                        `json:"allowed_tools"`
+		Args            *[]string                                                       `json:"args,omitempty"`
+		Command         *string                                                         `json:"command,omitempty"`
+		HasCredentials  *bool                                                           `json:"has_credentials,omitempty"`
+		ManifestVersion string                                                          `json:"manifest_version"`
+		McpId           teamhubinternal.Id                                              `json:"mcp_id"`
+		Name            string                                                          `json:"name"`
+		Transport       teamhubinternal.AgentRuntimeResourceSnapshotMcpServersTransport `json:"transport"`
+		Url             string                                                          `json:"url"`
+	}, 0, len(mcpRows))
+
+	seenNames := make(map[string]bool, len(mcpRows))
+	for _, row := range mcpRows {
+		lowerName := strings.ToLower(row.Name)
+		if seenNames[lowerName] {
+			continue
+		}
+		seenNames[lowerName] = true
+		var allowedTools []string
+		if len(row.AllowedToolsJson) > 0 {
+			_ = json.Unmarshal(row.AllowedToolsJson, &allowedTools)
+		}
+		if allowedTools == nil {
+			allowedTools = []string{}
+		}
+		var args []string
+		if len(row.ArgsJson) > 0 {
+			_ = json.Unmarshal(row.ArgsJson, &args)
+		}
+		var argsPtr *[]string
+		if len(args) > 0 {
+			argsPtr = &args
+		}
+		var cmdPtr *string
+		if row.Command.Valid && row.Command.String != "" {
+			c := row.Command.String
+			cmdPtr = &c
+		}
+		hasCreds := len(row.HeadersCiphertext) > 0 || len(row.EnvCiphertext) > 0
+		entry := struct {
+			AllowedTools    []string                                                        `json:"allowed_tools"`
+			Args            *[]string                                                       `json:"args,omitempty"`
+			Command         *string                                                         `json:"command,omitempty"`
+			HasCredentials  *bool                                                           `json:"has_credentials,omitempty"`
+			ManifestVersion string                                                          `json:"manifest_version"`
+			McpId           teamhubinternal.Id                                              `json:"mcp_id"`
+			Name            string                                                          `json:"name"`
+			Transport       teamhubinternal.AgentRuntimeResourceSnapshotMcpServersTransport `json:"transport"`
+			Url             string                                                          `json:"url"`
+		}{
+			AllowedTools:    allowedTools,
+			Args:            argsPtr,
+			Command:         cmdPtr,
+			HasCredentials:  &hasCreds,
+			ManifestVersion: "1.0.0",
+			McpId:           row.McpServerID,
+			Name:            row.Name,
+			Transport:       teamhubinternal.AgentRuntimeResourceSnapshotMcpServersTransport(row.Transport),
+			Url:             row.Url.String,
+		}
+		response.Resources.McpServers = append(response.Resources.McpServers, entry)
+	}
 
 	encoded, err := json.Marshal(response)
 	if err != nil {

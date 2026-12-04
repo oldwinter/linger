@@ -112,8 +112,10 @@ type Controller struct {
 	scanResult         string
 
 	// Model Source & BYOK form state
-	subRuntime    string
-	byokSheetOpen bool
+	subRuntime      string
+	modelSourceBusy bool
+	modelSourceErr  string
+	byokSheetOpen   bool
 	byokMode      string
 	byokRuntime   string
 	byokBaseURL   string

@@ -444,4 +444,244 @@ describe("Models BYOK draft retention & FeaturedModelSpotlight controls", () => 
       screen.queryByRole("region", { name: "Featured model: Inkling 2 Mini" }),
     ).toBeNull();
   });
+
+  it("guards unsaved BYOK drafts when switching Computers via ComputerPicker", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const template = runtime.seed.localComputers[0]!;
+    const lab = labView();
+    const mac = labView({
+      computer: {
+        ...lab.computer,
+        computer_id: "computer-mac",
+        display_name: "studio-mac",
+      },
+    });
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: lab.computer.computer_id,
+        display_name: lab.computer.display_name,
+        status: "online",
+      },
+      {
+        ...template,
+        computer_id: mac.computer.computer_id,
+        display_name: mac.computer.display_name,
+        status: "online",
+      },
+    ];
+    runtime.server
+      .on("GET", modelSourcePath, ({ params }) =>
+        Response.json({
+          computer_id: params.computerId,
+          online: true,
+          status: {
+            byok: { configured: false, key_saved: false },
+            mode: "local",
+            runtime: "pi",
+            runtime_model: "qwen-local",
+          },
+          viewer_is_owner: true,
+        }),
+      )
+      .on("GET", viewPath, ({ params }) =>
+        params.computerId === mac.computer.computer_id ? mac : lab,
+      )
+      .on("POST", viewPath, ({ params }) =>
+        Response.json(
+          { action: "refresh", computer_id: params.computerId },
+          { status: 202 },
+        ),
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await queryClient.ensureQueryData(
+      localComputersQueryOptions(runtime.client, tenantId),
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <Suspense fallback={<p>Loading</p>}>
+              <ModelsPage />
+            </Suspense>
+          ),
+          path: "/t/:tenantId/settings/models",
+        },
+      ],
+      { initialEntries: [`/t/${tenantId}/settings/models?tab=byok`] },
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // Deep-linked directly to BYOK tab via ?tab=byok!
+    const urlInput = await screen.findByLabelText("API URL");
+    fireEvent.change(urlInput, {
+      target: { value: "https://api.unsaved.test/v1/chat/completions" },
+    });
+
+    // Attempt to switch Computer via ComputerPicker.
+    const picker = screen.getByRole("combobox", { name: "Computer" });
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: /studio-mac/u }));
+
+    const dialog = await screen.findByRole("dialog", {
+      name: "Discard unsaved changes?",
+    });
+    // Cancelling keeps the current computer and preserves the unsaved draft.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.getByLabelText("API URL")).toHaveValue(
+      "https://api.unsaved.test/v1/chat/completions",
+    );
+
+    // Trying again and confirming switches to studio-mac.
+    fireEvent.click(picker);
+    fireEvent.click(await screen.findByRole("option", { name: /studio-mac/u }));
+    const confirmDialog = await screen.findByRole("dialog", {
+      name: "Discard unsaved changes?",
+    });
+    fireEvent.click(
+      within(confirmDialog).getByRole("button", { name: "Discard" }),
+    );
+    await waitFor(() =>
+      expect(router.state.location.search).toContain("computer=computer-mac"),
+    );
+  });
+
+  it("restores Subscription tab with login-status probing, reversible switch-back, and leave confirmation", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const template = runtime.seed.localComputers[0]!;
+    const lab = labView();
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: lab.computer.computer_id,
+        display_name: lab.computer.display_name,
+        runtimes: [
+          {
+            models: [],
+            status: "ready",
+            type: "claude",
+            version: "2.1.300",
+          },
+          {
+            models: [],
+            status: "authentication_required",
+            type: "codex",
+            version: "0.171.0",
+          },
+          {
+            models: [],
+            status: "ready",
+            type: "gemini",
+            version: "0.24.0",
+          },
+        ],
+        status: "online",
+      },
+    ];
+    let currentStatus: ModelSourceStatus = {
+      byok: { configured: false, key_saved: false },
+      mode: "local",
+      runtime: "pi",
+      runtime_model: "qwen-local",
+    };
+    const switchPayloads: unknown[] = [];
+    runtime.server
+      .on("GET", modelSourcePath, ({ params }) =>
+        Response.json({
+          computer_id: params.computerId,
+          online: true,
+          status: currentStatus,
+          viewer_is_owner: true,
+        }),
+      )
+      .on("POST", modelSourcePath, ({ body, params }) => {
+        switchPayloads.push(body);
+        const req = body as {
+          mode: ModelSourceStatus["mode"];
+          runtime?: ModelSourceStatus["runtime"];
+        };
+        currentStatus = {
+          ...currentStatus,
+          mode: req.mode,
+          runtime: req.runtime ?? "pi",
+        };
+        return Response.json({
+          computer_id: params.computerId,
+          online: true,
+          status: currentStatus,
+          viewer_is_owner: true,
+        });
+      })
+      .on("GET", viewPath, () => lab)
+      .on("POST", viewPath, ({ params }) =>
+        Response.json(
+          { action: "refresh", computer_id: params.computerId },
+          { status: 202 },
+        ),
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await queryClient.ensureQueryData(
+      localComputersQueryOptions(runtime.client, tenantId),
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <Suspense fallback={<p>Loading</p>}>
+              <ModelsPage />
+            </Suspense>
+          ),
+          path: "/t/:tenantId/settings/models",
+        },
+      ],
+      { initialEntries: [`/t/${tenantId}/settings/models`] },
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const tabs = await screen.findByRole("tablist", { name: "Model source" });
+    fireEvent.click(within(tabs).getByRole("tab", { name: /Subscription/u }));
+
+    // Ready runtimes (Claude Code, Gemini CLI) offer switching; signed-out Codex guides sign-in.
+    expect(
+      await screen.findByRole("button", { name: "Switch to Claude Code" }),
+    ).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Switch to Gemini CLI" }),
+    ).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Switch to Codex" }),
+    ).toBeNull();
+    expect(screen.getByText(/Codex sign-in required/u)).toBeVisible();
+
+    // Painlessly switch back to Subscription (Gemini CLI).
+    fireEvent.click(
+      screen.getByRole("button", { name: "Switch to Gemini CLI" }),
+    );
+    await waitFor(() =>
+      expect(switchPayloads).toEqual([
+        { mode: "subscription", runtime: "gemini" },
+      ]),
+    );
+    expect(
+      await screen.findByText(/Active: Subscription · Gemini CLI/u),
+    ).toBeVisible();
+  });
 });

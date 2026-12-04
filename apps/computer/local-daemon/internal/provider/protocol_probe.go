@@ -115,6 +115,13 @@ func probeRuntimeProtocol(ctx context.Context, runtimeType, executable string, e
 		defer releaseProbe()
 		args = append([]string{"acp"}, probeArgs...)
 		payload = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}` + "\n"
+	case "gemini", "cursor", "opencode", "hermes":
+		acpArgs, ok := native.BYORACPArgs(runtimeType)
+		if !ok {
+			return errors.New("unsupported Runtime protocol probe")
+		}
+		args = acpArgs
+		payload = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}` + "\n"
 	case "claude":
 		args = []string{
 			"-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose",
@@ -183,7 +190,7 @@ func protocolProbeResponseMatches(runtimeType string, response map[string]any) b
 	case "codex":
 		_, result := response["result"].(map[string]any)
 		return response["id"] == float64(1) && result
-	case "antigravity":
+	case "antigravity", "gemini", "cursor", "opencode", "hermes":
 		result, ok := response["result"].(map[string]any)
 		return ok && response["id"] == float64(1) && result["protocolVersion"] == float64(1)
 

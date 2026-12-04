@@ -1,0 +1,302 @@
+components:
+  schemas:
+    AgentMcpTransport:
+      description: Transport protocol for an external Agent MCP server.
+      type: string
+      enum: [streamable_http, sse, stdio]
+      x-enum-varnames:
+        - AgentMcpTransportStreamableHttp
+        - AgentMcpTransportSse
+        - AgentMcpTransportStdio
+    AgentMcpServerScope:
+      description: Whether an MCP server belongs to one Agent or is shared across the Tenant.
+      type: string
+      enum: [agent, tenant_shared]
+      x-enum-varnames:
+        - AgentMcpServerScopeAgent
+        - AgentMcpServerScopeTenantShared
+    AgentMcpSecretPreview:
+      description: >-
+        Redacted summary of one stored secret header or environment variable.
+        Plaintext secret values are never returned by public or Agent APIs.
+      type: object
+      additionalProperties: false
+      required: [key, kind, masked_preview]
+      properties:
+        key:
+          type: string
+          minLength: 1
+          maxLength: 128
+        kind:
+          type: string
+          enum: [header, env]
+        masked_preview:
+          type: string
+          minLength: 1
+          maxLength: 64
+    AgentMcpServer:
+      description: External MCP server configuration returned without plaintext secrets.
+      type: object
+      additionalProperties: false
+      required:
+        - mcp_server_id
+        - scope
+        - name
+        - transport
+        - args
+        - allowed_tools
+        - auth_configured
+        - secret_previews
+        - enabled
+        - created_at
+        - updated_at
+      properties:
+        mcp_server_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        scope:
+          $ref: "#/components/schemas/AgentMcpServerScope"
+        agent_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        transport:
+          $ref: "#/components/schemas/AgentMcpTransport"
+        url:
+          type: string
+          maxLength: 2048
+        command:
+          type: string
+          maxLength: 128
+        args:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+            maxLength: 1024
+        allowed_tools:
+          type: array
+          maxItems: 100
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        auth_configured:
+          type: boolean
+        secret_previews:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/AgentMcpSecretPreview"
+        enabled:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    AgentMcpServerListResponse:
+      type: object
+      additionalProperties: false
+      required: [inherit_shared_mcps, servers, shared_servers]
+      properties:
+        inherit_shared_mcps:
+          type: boolean
+        servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMcpServer"
+        shared_servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMcpServer"
+    TenantSharedMcpServerListResponse:
+      type: object
+      additionalProperties: false
+      required: [servers]
+      properties:
+        servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMcpServer"
+    AgentMcpServerCreateRequest:
+      description: >-
+        Create an external HTTP/SSE or controlled Stdio MCP server. Secret
+        headers and environment values are encrypted at rest and never read back.
+      type: object
+      additionalProperties: false
+      required: [name, transport]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        transport:
+          $ref: "#/components/schemas/AgentMcpTransport"
+        url:
+          type: string
+          maxLength: 2048
+        headers:
+          type: object
+          writeOnly: true
+          additionalProperties:
+            type: string
+            maxLength: 4096
+        command:
+          type: string
+          maxLength: 128
+        args:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+            maxLength: 1024
+        env:
+          type: object
+          writeOnly: true
+          additionalProperties:
+            type: string
+            maxLength: 4096
+        allowed_tools:
+          type: array
+          maxItems: 100
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        enabled:
+          type: boolean
+    AgentMcpServerUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        url:
+          type: string
+          maxLength: 2048
+        headers:
+          description: Replaces stored secret headers when supplied; omit to keep existing secrets.
+          type: object
+          writeOnly: true
+          additionalProperties:
+            type: string
+            maxLength: 4096
+        clear_headers:
+          type: boolean
+        command:
+          type: string
+          maxLength: 128
+        args:
+          type: array
+          maxItems: 32
+          items:
+            type: string
+            maxLength: 1024
+        env:
+          description: Replaces stored secret environment variables when supplied; omit to keep existing secrets.
+          type: object
+          writeOnly: true
+          additionalProperties:
+            type: string
+            maxLength: 4096
+        clear_env:
+          type: boolean
+        allowed_tools:
+          type: array
+          maxItems: 100
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        enabled:
+          type: boolean
+    AgentMcpSettingsUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [inherit_shared_mcps]
+      properties:
+        inherit_shared_mcps:
+          type: boolean
+    AgentMcpSettingsResponse:
+      type: object
+      additionalProperties: false
+      required: [inherit_shared_mcps]
+      properties:
+        inherit_shared_mcps:
+          type: boolean
+    AgentCliMcpServerListResponse:
+      description: Masked MCP server summary visible to an Agent via the TeamHub CLI.
+      type: object
+      additionalProperties: false
+      required: [inherit_shared_mcps, servers]
+      properties:
+        inherit_shared_mcps:
+          type: boolean
+        servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentMcpServer"
+    InternalAgentMcpServerCredentials:
+      description: >-
+        Service-only resolved upstream MCP server entry used exclusively by
+        Agent Service's Local MCP Relay to inject real headers without ever
+        exposing secrets to Agent processes or prompts.
+      type: object
+      additionalProperties: false
+      required: [mcp_server_id, name, transport, allowed_tools]
+      properties:
+        mcp_server_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        name:
+          type: string
+        transport:
+          $ref: "#/components/schemas/AgentMcpTransport"
+        url:
+          type: string
+        headers:
+          type: object
+          additionalProperties:
+            type: string
+        command:
+          type: string
+        args:
+          type: array
+          items:
+            type: string
+        env:
+          type: object
+          additionalProperties:
+            type: string
+        allowed_tools:
+          type: array
+          items:
+            type: string
+    InternalResolveAgentMcpCredentialsResponse:
+      type: object
+      additionalProperties: false
+      required: [servers]
+      properties:
+        servers:
+          type: array
+          items:
+            $ref: "#/components/schemas/InternalAgentMcpServerCredentials"
+    InternalRevokeLocalMcpRelayRequest:
+      type: object
+      additionalProperties: false
+      required: [mcp_server_id]
+      properties:
+        mcp_server_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+    InternalRevokeLocalMcpRelayResponse:
+      type: object
+      additionalProperties: false
+      required: [revoked_count]
+      properties:
+        revoked_count:
+          type: integer
+          minimum: 0

@@ -42,6 +42,7 @@ export const computerSetupMessages = defineMessages("computerSetup", {
   signInGuidance: "Run <code>{command}</code> on {computer}.",
   piSignIn: "Or enter /login in Pi.",
   antigravitySignIn: "Or set GEMINI_API_KEY.",
+  cursorSignIn: "Or set CURSOR_API_KEY.",
   installRuntime:
     "Install a Runtime on {computer} as the OS user that runs Local Computer. It appears here within a minute.",
   installRuntimePowerShell:

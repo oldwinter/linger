@@ -672,8 +672,129 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     seed.rooms.find((room) => room.id === roomId);
   const currentActor = () => seed.identity.actors[0]!;
   let previewSessions = 0;
+  const mcpServersByAgent = new Map<
+    string,
+    Array<
+      import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentMcpServer"]
+    >
+  >();
+  const inheritSharedByAgent = new Map<string, boolean>();
+  let nextMcpId = 1;
 
   server
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers",
+      ({ params }) => {
+        const agentId = params.agentId!;
+        return {
+          inherit_shared_mcps: inheritSharedByAgent.get(agentId) ?? false,
+          servers: mcpServersByAgent.get(agentId) ?? [],
+          shared_servers: [],
+        };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers",
+      ({ body, params }) => {
+        const agentId = params.agentId!;
+        const input =
+          body as import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentMcpServerCreateRequest"];
+        const now = new Date().toISOString();
+        const previews: Array<
+          import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentMcpSecretPreview"]
+        > = [];
+        for (const [key, value] of Object.entries(input.headers ?? {})) {
+          previews.push({
+            key,
+            kind: "header",
+            masked_preview:
+              value.length > 8
+                ? `${value.slice(0, 4)}***${value.slice(-4)}`
+                : "****",
+          });
+        }
+        for (const [key, value] of Object.entries(input.env ?? {})) {
+          previews.push({
+            key,
+            kind: "env",
+            masked_preview:
+              value.length > 8
+                ? `${value.slice(0, 4)}***${value.slice(-4)}`
+                : "****",
+          });
+        }
+        const created: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentMcpServer"] =
+          {
+            mcp_server_id: `mcp_test_${nextMcpId++}`,
+            scope: "agent",
+            agent_actor_id: agentId,
+            name: input.name,
+            transport: input.transport,
+            ...(input.url ? { url: input.url } : {}),
+            ...(input.command ? { command: input.command } : {}),
+            args: input.args ?? [],
+            allowed_tools: input.allowed_tools ?? [],
+            auth_configured: previews.length > 0,
+            secret_previews: previews,
+            enabled: input.enabled ?? true,
+            created_at: now,
+            updated_at: now,
+          };
+        const current = mcpServersByAgent.get(agentId) ?? [];
+        mcpServersByAgent.set(agentId, [...current, created]);
+        return created;
+      },
+    )
+    .on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}",
+      ({ body, params }) => {
+        const agentId = params.agentId!;
+        const serverId = params.mcpServerId!;
+        const input =
+          body as import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentMcpServerUpdateRequest"];
+        const current = mcpServersByAgent.get(agentId) ?? [];
+        const existing = current.find((s) => s.mcp_server_id === serverId);
+        if (!existing) return teamHubErrorResponse(404, "NOT_FOUND");
+        const updated = {
+          ...existing,
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+          updated_at: new Date().toISOString(),
+        };
+        mcpServersByAgent.set(
+          agentId,
+          current.map((s) => (s.mcp_server_id === serverId ? updated : s)),
+        );
+        return updated;
+      },
+    )
+    .on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}",
+      ({ params }) => {
+        const agentId = params.agentId!;
+        const serverId = params.mcpServerId!;
+        const current = mcpServersByAgent.get(agentId) ?? [];
+        mcpServersByAgent.set(
+          agentId,
+          current.filter((s) => s.mcp_server_id !== serverId),
+        );
+      },
+    )
+    .on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}/mcp-settings",
+      ({ body, params }) => {
+        const agentId = params.agentId!;
+        const input =
+          body as import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["AgentMcpSettingsUpdateRequest"];
+        inheritSharedByAgent.set(agentId, input.inherit_shared_mcps);
+        return { inherit_shared_mcps: input.inherit_shared_mcps };
+      },
+    )
     .on("GET", "/v0/session", () => ({
       account_id: seed.identity.account.id,
       created_at: "2026-10-15T00:00:00Z",

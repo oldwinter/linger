@@ -807,4 +807,152 @@ describe("Local Context Runtime backend", () => {
       await activation.deactivate();
     }
   });
+
+  it("registers external HTTP MCP servers in local MCP relay with resolved headers without exposing secrets to sessionSpec or run target", async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (input) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (
+          url.endsWith(
+            "/internal/agents/agent-1/mcp-servers/resolve-credentials",
+          )
+        ) {
+          return new Response(
+            JSON.stringify({
+              servers: [
+                {
+                  mcp_server_id: "mcp_srv_1",
+                  name: "github-ext",
+                  transport: "streamable_http",
+                  url: "https://mcp.github.example/v1",
+                  headers: {
+                    Authorization: "Bearer super-secret-external-token",
+                  },
+                  allowed_tools: [],
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response("unexpected", { status: 500 });
+      });
+
+    try {
+      const relay = {
+        register: vi.fn((options) =>
+          options.servers.map((server: { name: string }) => ({
+            name: server.name,
+            relay_url: `https://agent.test/v1/local-mcp-relay/${server.name}`,
+            relay_token: "ephemeral-relay-token",
+            tool_names: [],
+            expires_at: options.expiresAt,
+          })),
+        ),
+        rebind: vi.fn(),
+        revoke: vi.fn(),
+      };
+      const targets: RunnerOperationTarget[] = [];
+      const backend = createLocalContextRuntimeBackend({
+        gateway: {
+          requireLocalPlacement: () => ({
+            id: "codex-default",
+            label: "Codex default",
+          }),
+          ensureReadyLocalAgentRunner: async () => 7,
+          readReadyLocalAgentRunnerRevision: () => 7,
+          async startOperation(target) {
+            targets.push(target);
+            return completedOperation(
+              {
+                type: "run",
+                final_response: "done",
+                session: { threadId: "thread-1" },
+              },
+              [
+                {
+                  type: "run.started",
+                  turn_id: "turn-1",
+                  session: { threadId: "thread-1" },
+                },
+                {
+                  type: "message.delta",
+                  message_id: "message-1",
+                  delta: "done",
+                },
+                { type: "run.completed" },
+              ],
+            );
+          },
+        },
+        teamhubFiles: {
+          baseUrl: "http://teamhub.test",
+          serviceToken: "service-token",
+        },
+        contextViewContent: viewContent(FIRST).content,
+        mcpRelay: relay,
+      });
+
+      const req = requestFixture();
+      const activation = await backend.activate({
+        ...req,
+        resources: {
+          skills: [],
+          mcpServers: [
+            {
+              mcpId: "mcp_srv_1",
+              name: "github-ext",
+              transport: "streamable_http",
+              url: "https://mcp.github.example/v1",
+              allowedTools: [],
+              manifestVersion: "1",
+              hasCredentials: true,
+            },
+          ],
+        },
+      });
+      try {
+        expect(JSON.stringify(activation.sessionSpec)).not.toContain(
+          "super-secret-external-token",
+        );
+        await runOnce(activation, "run-ext-mcp");
+        expect(fetchSpy).toHaveBeenCalledTimes(1);
+        expect(relay.register).toHaveBeenCalledWith(
+          expect.objectContaining({
+            servers: [
+              expect.objectContaining({
+                mcpId: "mcp_srv_1",
+                name: "github-ext",
+                url: "https://mcp.github.example/v1",
+                allowAllTools: true,
+                enforceSsrf: true,
+                httpHeaders: {
+                  Authorization: "Bearer super-secret-external-token",
+                },
+              }),
+            ],
+          }),
+        );
+        expect(JSON.stringify(targets)).not.toContain(
+          "super-secret-external-token",
+        );
+        expect(targets[0]?.request.run_resources?.mcp_servers).toEqual([
+          expect.objectContaining({
+            name: "github-ext",
+            relay_url: "https://agent.test/v1/local-mcp-relay/github-ext",
+          }),
+        ]);
+      } finally {
+        await activation.deactivate();
+      }
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

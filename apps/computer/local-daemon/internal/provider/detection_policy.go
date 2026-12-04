@@ -37,4 +37,8 @@ var runtimeDetectionPolicies = map[string]runtimeDetectionPolicy{
 	},
 	"pi":          {authenticationProbe: probePiAuthentication, authenticationRefresh: true},
 	"antigravity": {authenticationProbe: probeAntigravityAuthentication, authenticationRefresh: true},
+	"gemini":      {authenticationProbe: probeBYORAuthentication("gemini"), authenticationRefresh: true},
+	"cursor":      {authenticationProbe: probeBYORAuthentication("cursor"), authenticationRefresh: true},
+	"opencode":    {authenticationProbe: probeBYORAuthentication("opencode"), authenticationRefresh: true},
+	"hermes":      {authenticationProbe: probeBYORAuthentication("hermes"), authenticationRefresh: true},
 }

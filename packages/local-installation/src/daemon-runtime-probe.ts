@@ -6,7 +6,15 @@ import { runProcess } from "./process.js";
 
 export { resolveDaemonExecutable };
 
-export type DaemonProbeRuntimeKind = "codex" | "claude" | "pi" | "antigravity";
+export type DaemonProbeRuntimeKind =
+  | "codex"
+  | "claude"
+  | "pi"
+  | "antigravity"
+  | "gemini"
+  | "cursor"
+  | "opencode"
+  | "hermes";
 export type SetupRuntimeKind = "codex" | "claude" | "pi";
 export type DaemonRuntimeStatus =
   | "ready"
@@ -55,6 +63,10 @@ const VALID_RUNTIME_TYPES = new Set<DaemonProbeRuntimeKind>([
   "claude",
   "pi",
   "antigravity",
+  "gemini",
+  "cursor",
+  "opencode",
+  "hermes",
 ]);
 
 const VALID_STATUSES = new Set<DaemonRuntimeStatus>([
@@ -163,6 +175,10 @@ export async function probeRuntimesWithDaemon(
     ["claude", "--claude-path"],
     ["pi", "--pi-path"],
     ["antigravity", "--antigravity-path"],
+    ["gemini", "--gemini-path"],
+    ["cursor", "--cursor-path"],
+    ["opencode", "--opencode-path"],
+    ["hermes", "--hermes-path"],
   ];
   for (const [kind, flag] of pathFlags) {
     const configured = options.configuredPaths?.[kind]?.trim();

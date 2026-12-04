@@ -341,7 +341,16 @@
       "required": ["type", "status", "protocol", "checked_at", "models"],
       "properties": {
         "type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "status": {
           "enum": [
@@ -559,7 +568,16 @@
           "$ref": "#/$defs/Id"
         },
         "provider_type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "status": {
           "enum": ["online", "offline", "unavailable"]
@@ -939,7 +957,16 @@
           "$ref": "#/$defs/Id"
         },
         "runtime_type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "kind": {
           "const": "run.start"
@@ -1978,7 +2005,16 @@
           "enum": ["local", "subscription", "byok"]
         },
         "runtime": {
-          "enum": ["claude", "codex", "pi"]
+          "enum": [
+            "claude",
+            "codex",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "runtime_model": {
           "description": "After apply, the model the Computer's Agents run: the target model when the active Runtime offers it, else that Runtime's default.",
@@ -2091,7 +2127,16 @@
               "enum": ["local", "subscription", "byok"]
             },
             "runtime": {
-              "enum": ["claude", "codex", "pi"]
+              "enum": [
+                "claude",
+                "codex",
+                "pi",
+                "antigravity",
+                "gemini",
+                "cursor",
+                "opencode",
+                "hermes"
+              ]
             },
             "local_model_id": {
               "$ref": "#/$defs/LocalModelId"
@@ -5650,7 +5695,16 @@
           "minItems": 0,
           "uniqueItems": true,
           "items": {
-            "enum": ["codex", "claude", "pi", "antigravity"]
+            "enum": [
+              "codex",
+              "claude",
+              "pi",
+              "antigravity",
+              "gemini",
+              "cursor",
+              "opencode",
+              "hermes"
+            ]
           }
         },
         "runtime_diagnostics": {
@@ -6139,7 +6193,16 @@
       "required": ["type"],
       "properties": {
         "type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "model": {
           "type": "string",
@@ -6745,7 +6808,16 @@
       "required": ["provider_type", "session_id"],
       "properties": {
         "provider_type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "session_id": {
           "type": "string",
@@ -6882,7 +6954,16 @@
           "$ref": "#/$defs/Id"
         },
         "runtime_type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "host_access": {
           "const": "trusted"
@@ -7018,7 +7099,16 @@
           "$ref": "#/$defs/Id"
         },
         "runtime_type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         }
       }
     },
@@ -7344,7 +7434,16 @@
           "$ref": "#/$defs/Id"
         },
         "runtime_type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "execution_context_key": {
           "$ref": "#/$defs/ExecutionContextKey"
@@ -7426,7 +7525,16 @@
           "$ref": "#/$defs/Id"
         },
         "runtime_type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "execution_context_key": {
           "$ref": "#/$defs/ExecutionContextKey"
@@ -7491,7 +7599,16 @@
           "$ref": "#/$defs/Id"
         },
         "runtime_type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "model": {
           "description": "Explicit provider model to run on this Runtime. Omitted leaves selection to the Runtime's own default; sent only to a Computer release that decodes it.",
@@ -8583,7 +8700,16 @@
           ]
         },
         "runtime_type": {
-          "enum": ["codex", "claude", "pi", "antigravity"]
+          "enum": [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes"
+          ]
         },
         "runtime_version": {
           "type": "string",

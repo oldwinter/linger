@@ -5,7 +5,16 @@ import (
 	"strings"
 )
 
-var runtimeNames = map[string]string{"codex": "Codex", "claude": "Claude Code", "pi": "Pi", "antigravity": "Antigravity"}
+var runtimeNames = map[string]string{
+	"codex":       "Codex",
+	"claude":      "Claude Code",
+	"pi":          "Pi",
+	"antigravity": "Antigravity",
+	"gemini":      "Gemini CLI",
+	"cursor":      "Cursor CLI",
+	"opencode":    "OpenCode",
+	"hermes":      "Hermes",
+}
 
 var runtimeStatuses = map[string]string{
 	"ready":                   "READY",
@@ -43,6 +52,14 @@ func installStep(runtimeType, goos string) string {
 			return "Install: irm https://antigravity.google/cli/install.ps1 | iex"
 		}
 		return "Install: curl -fsSL https://antigravity.google/cli/install.sh | bash"
+	case "gemini":
+		return "Install: npm install -g @google/gemini-cli"
+	case "cursor":
+		return "Install: curl -fsSL https://cursor.com/install | bash"
+	case "opencode":
+		return "Install: curl -fsSL https://opencode.ai/install | bash"
+	case "hermes":
+		return "Install Hermes CLI: https://github.com/NousResearch/hermes-agent"
 	default:
 		return "Install: npm install -g @earendil-works/pi-coding-agent"
 	}
@@ -56,6 +73,10 @@ var signInSteps = map[string]string{
 	"pi":     "Run pi, then /login",
 	// agy signs in on its first interactive start.
 	"antigravity": "Run agy and sign in with Google, or set GEMINI_API_KEY",
+	"gemini":      "Run gemini and sign in with Google, or set GEMINI_API_KEY",
+	"cursor":      "Run cursor-agent login, or set CURSOR_API_KEY",
+	"opencode":    "Run opencode auth login, or configure a provider key in OpenCode",
+	"hermes":      "Run hermes login, or configure your Hermes provider credentials",
 }
 
 // signInStep names the command a user follows to sign a Runtime in. On Windows

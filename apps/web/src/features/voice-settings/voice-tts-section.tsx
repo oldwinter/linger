@@ -1161,7 +1161,7 @@ export function VoiceTtsSection({
               <Link
                 className="text-xs font-medium text-app-link underline-offset-2 hover:underline"
                 onClick={() => setManageOpen(false)}
-                to={`/t/${tenantId}/settings/models`}
+                to={`/t/${tenantId}/settings/models?tab=voice`}
               >
                 {t(m.openModelsSettings)}
               </Link>

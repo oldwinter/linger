@@ -344,7 +344,16 @@ export const runnerGatewayEnvelopeSchema = {
       required: ["type", "status", "protocol", "checked_at", "models"],
       properties: {
         type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         status: {
           enum: [
@@ -566,7 +575,16 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/Id",
         },
         provider_type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         status: {
           enum: ["online", "offline", "unavailable"],
@@ -949,7 +967,16 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/Id",
         },
         runtime_type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         kind: {
           const: "run.start",
@@ -1992,7 +2019,16 @@ export const runnerGatewayEnvelopeSchema = {
           enum: ["local", "subscription", "byok"],
         },
         runtime: {
-          enum: ["claude", "codex", "pi"],
+          enum: [
+            "claude",
+            "codex",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         runtime_model: {
           description:
@@ -2108,7 +2144,16 @@ export const runnerGatewayEnvelopeSchema = {
               enum: ["local", "subscription", "byok"],
             },
             runtime: {
-              enum: ["claude", "codex", "pi"],
+              enum: [
+                "claude",
+                "codex",
+                "pi",
+                "antigravity",
+                "gemini",
+                "cursor",
+                "opencode",
+                "hermes",
+              ],
             },
             local_model_id: {
               $ref: "#/$defs/LocalModelId",
@@ -6133,7 +6178,16 @@ export const runnerGatewayEnvelopeSchema = {
           minItems: 0,
           uniqueItems: true,
           items: {
-            enum: ["codex", "claude", "pi", "antigravity"],
+            enum: [
+              "codex",
+              "claude",
+              "pi",
+              "antigravity",
+              "gemini",
+              "cursor",
+              "opencode",
+              "hermes",
+            ],
           },
         },
         runtime_diagnostics: {
@@ -6631,7 +6685,16 @@ export const runnerGatewayEnvelopeSchema = {
       required: ["type"],
       properties: {
         type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         model: {
           type: "string",
@@ -7243,7 +7306,16 @@ export const runnerGatewayEnvelopeSchema = {
       required: ["provider_type", "session_id"],
       properties: {
         provider_type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         session_id: {
           type: "string",
@@ -7380,7 +7452,16 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/Id",
         },
         runtime_type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         host_access: {
           const: "trusted",
@@ -7516,7 +7597,16 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/Id",
         },
         runtime_type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
       },
     },
@@ -7844,7 +7934,16 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/Id",
         },
         runtime_type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         execution_context_key: {
           $ref: "#/$defs/ExecutionContextKey",
@@ -7927,7 +8026,16 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/Id",
         },
         runtime_type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         execution_context_key: {
           $ref: "#/$defs/ExecutionContextKey",
@@ -7993,7 +8101,16 @@ export const runnerGatewayEnvelopeSchema = {
           $ref: "#/$defs/Id",
         },
         runtime_type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         model: {
           description:
@@ -9099,7 +9216,16 @@ export const runnerGatewayEnvelopeSchema = {
           ],
         },
         runtime_type: {
-          enum: ["codex", "claude", "pi", "antigravity"],
+          enum: [
+            "codex",
+            "claude",
+            "pi",
+            "antigravity",
+            "gemini",
+            "cursor",
+            "opencode",
+            "hermes",
+          ],
         },
         runtime_version: {
           type: "string",

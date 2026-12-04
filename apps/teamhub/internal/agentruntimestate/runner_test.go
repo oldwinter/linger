@@ -13,22 +13,22 @@ import (
 
 func TestLocalComputerReadSkipsRetiredRuntimeInventoryAndDiagnostics(t *testing.T) {
 	row := store.RuntimeLocalComputer{
-		ComputerID: "mixed", RuntimeInventory: []byte(`["hermes","codex","opencode","pi"]`),
-		RuntimeDiagnostics: []byte(`[{"type":"hermes","protocol":"acp"},{"type":"codex","status":"ready"},{"type":"opencode"},{"type":"pi","status":"not_installed"}]`),
+		ComputerID: "mixed", RuntimeInventory: []byte(`["retired_acp","codex","legacy_cli","pi","hermes","opencode"]`),
+		RuntimeDiagnostics: []byte(`[{"type":"retired_acp","protocol":"acp"},{"type":"codex","status":"ready"},{"type":"legacy_cli"},{"type":"pi","status":"not_installed"},{"type":"hermes","status":"ready"}]`),
 		WorkspaceGrants:    []byte(`[]`),
 	}
 	got, err := localComputerFromRow(row)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got.Runtimes) != `["codex","pi"]` || string(got.RuntimeDiagnostics) != `[{"status":"ready","type":"codex"},{"status":"not_installed","type":"pi"}]` {
+	if string(got.Runtimes) != `["codex","pi","hermes","opencode"]` || string(got.RuntimeDiagnostics) != `[{"status":"ready","type":"codex"},{"status":"not_installed","type":"pi"},{"status":"ready","type":"hermes"}]` {
 		t.Fatalf("unfiltered Computer: runtimes=%s diagnostics=%s", got.Runtimes, got.RuntimeDiagnostics)
 	}
-	if !strings.Contains(string(row.RuntimeInventory), "hermes") || !strings.Contains(string(row.RuntimeDiagnostics), "hermes") {
+	if !strings.Contains(string(row.RuntimeInventory), "retired_acp") || !strings.Contains(string(row.RuntimeDiagnostics), "retired_acp") {
 		t.Fatal("read changed the stored row")
 	}
-	row.RuntimeInventory = []byte(`["hermes"]`)
-	row.RuntimeDiagnostics = []byte(`[{"type":"hermes"}]`)
+	row.RuntimeInventory = []byte(`["retired_acp"]`)
+	row.RuntimeDiagnostics = []byte(`[{"type":"retired_acp"}]`)
 	got, err = localComputerFromRow(row)
 	if err != nil || string(got.Runtimes) != `[]` || string(got.RuntimeDiagnostics) != `[]` {
 		t.Fatalf("retired-only Computer: %+v %v", got, err)
@@ -49,14 +49,14 @@ func TestLocalComputerReadPreservesSupportedObservationFormats(t *testing.T) {
 		},
 		{
 			name:        "object inventory with retired runtimes",
-			inventory:   `[{"type":"hermes","protocol":"acp"},{"type":"codex","version":"1"},{"type":"opencode"},{"type":"pi"}]`,
-			diagnostics: `[{"type":"hermes","protocol":"acp","runtime":{"legacy":true}},{"type":"codex","status":"ready"}]`,
+			inventory:   `[{"type":"retired_acp","protocol":"acp"},{"type":"codex","version":"1"},{"type":"legacy_cli"},{"type":"pi"}]`,
+			diagnostics: `[{"type":"retired_acp","protocol":"acp","runtime":{"legacy":true}},{"type":"codex","status":"ready"}]`,
 			wantRuntime: `[{"type":"codex","version":"1"},{"type":"pi"}]`,
 			wantDiag:    `[{"type":"codex","status":"ready"}]`,
 		},
 		{
-			name: "legacy diagnostic runtime field", inventory: `["codex","claude","pi","hermes"]`,
-			diagnostics: `[{"runtime":"hermes","status":"ready"},{"runtime":"codex","status":"ready"},{"runtime":"opencode"},{"runtime":"claude","status":"not_installed"}]`,
+			name: "legacy diagnostic runtime field", inventory: `["codex","claude","pi","retired_acp"]`,
+			diagnostics: `[{"runtime":"retired_acp","status":"ready"},{"runtime":"codex","status":"ready"},{"runtime":"legacy_cli"},{"runtime":"claude","status":"not_installed"}]`,
 			wantRuntime: `["codex","claude","pi"]`,
 			wantDiag:    `[{"runtime":"codex","status":"ready"},{"runtime":"claude","status":"not_installed"}]`,
 		},

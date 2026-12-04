@@ -6121,6 +6121,16 @@ paths:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionCoachQuietMode'
   /v1/voice-companion/meeting-coach/cards/{cardId}/pin:
     $ref: '../paths/teamhub-public-local-ai-lab.yaml#/voiceCompanionCoachCardPin'
+  /v0/tenants/{tenantId}/agents/{agentId}/mcp-servers:
+    $ref: '../paths/teamhub-public-agent-mcp-servers.yaml#/agentMcpServers'
+  /v0/tenants/{tenantId}/agents/{agentId}/mcp-servers/{mcpServerId}:
+    $ref: '../paths/teamhub-public-agent-mcp-servers.yaml#/agentMcpServerById'
+  /v0/tenants/{tenantId}/agents/{agentId}/mcp-settings:
+    $ref: '../paths/teamhub-public-agent-mcp-servers.yaml#/agentMcpSettings'
+  /v0/tenants/{tenantId}/mcp-servers:
+    $ref: '../paths/teamhub-public-agent-mcp-servers.yaml#/tenantSharedMcpServers'
+  /v0/tenants/{tenantId}/mcp-servers/{mcpServerId}:
+    $ref: '../paths/teamhub-public-agent-mcp-servers.yaml#/tenantSharedMcpServerById'
 components:
   schemas:
     VoiceLiveClientEvent:

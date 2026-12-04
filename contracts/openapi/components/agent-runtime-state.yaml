@@ -276,10 +276,21 @@ components:
                 type: string
               transport:
                 type: string
-                const: streamable_http
+                enum: [streamable_http, sse, stdio]
               url:
                 type: string
-                format: uri
+                maxLength: 2048
+              command:
+                type: string
+                maxLength: 128
+              args:
+                type: array
+                maxItems: 32
+                items:
+                  type: string
+                  maxLength: 1024
+              has_credentials:
+                type: boolean
               allowed_tools:
                 type: array
                 items:
@@ -1575,7 +1586,8 @@ components:
           type: array
           items:
             type: string
-            enum: [codex, claude, pi, antigravity]
+            enum:
+              [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
         runtime_diagnostics:
           type: array
           items:
@@ -1651,7 +1663,8 @@ components:
           type: array
           items:
             type: string
-            enum: [codex, claude, pi, antigravity]
+            enum:
+              [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
         runtime_diagnostics:
           type: array
           items:
@@ -1745,7 +1758,8 @@ components:
           type: array
           items:
             type: string
-            enum: [codex, claude, pi, antigravity]
+            enum:
+              [codex, claude, pi, antigravity, gemini, cursor, opencode, hermes]
         runtime_diagnostics:
           type: array
           items:
@@ -1987,7 +2001,21 @@ components:
       additionalProperties: false
       required: [runtime, surface, tool]
       properties:
-        runtime: { type: string, enum: [claude, codex, antigravity, pi] }
+        runtime:
+          {
+            type: string,
+            enum:
+              [
+                claude,
+                codex,
+                antigravity,
+                pi,
+                gemini,
+                cursor,
+                opencode,
+                hermes,
+              ],
+          }
         surface:
           type: string
           enum: [shell, file_edit, connected_app, browser, computer, web, other]

@@ -45,6 +45,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mailcanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpcontext"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/memoryclient"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilegateway"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mobilepush"
@@ -159,6 +160,7 @@ type App struct {
 	typedCards                     *typedcard.Service
 	needsYouInbox                  *needsyouinbox.Service
 	mcpContexts                    mcpContextService
+	mcpServers                     *mcpserver.Service
 	agentAuth                      agentauth.Authorizer
 	agentDirectMessages            agentDirectMessageService
 	agentRoomHandoffs              *agentroomhandoff.Service
@@ -536,6 +538,9 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 		return err
 	}
 	if err := a.registerWebSearch(cfg, deps); err != nil {
+		return err
+	}
+	if err := a.registerMCPServers(cfg); err != nil {
 		return err
 	}
 	a.urlPreview = urlpreview.New()

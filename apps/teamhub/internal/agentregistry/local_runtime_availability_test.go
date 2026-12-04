@@ -82,7 +82,7 @@ func TestPersistedLocalRuntimeObservationSeparatesConnectionFromDiagnostics(t *t
 		{"upgrade required", "upgrade_required", "incompatible", "reconnecting", "unknown", 5 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			observation := store.ListLocalAgentComputerObservationsRow{DisplayName: "Computer", Status: tc.stored, LastSeenAt: pgtype.Timestamptz{Time: now.Add(-tc.age), Valid: true}, RuntimeDiagnostics: []byte(`[{"type":"hermes","status":42,"protocol":"acp","error":false},{"type":"codex","status":"ready","version":"1.0"}]`)}
+			observation := store.ListLocalAgentComputerObservationsRow{DisplayName: "Computer", Status: tc.stored, LastSeenAt: pgtype.Timestamptz{Time: now.Add(-tc.age), Valid: true}, RuntimeDiagnostics: []byte(`[{"type":"retired_legacy","status":42,"protocol":"acp","error":false},{"type":"codex","status":"ready","version":"1.0"}]`)}
 			result := projectLocalRuntimeObservation(agent, observation, now)
 			if result.Status != tc.runtime || result.ConnectionStatus != tc.connection || result.ComputerStatus != tc.computer || !result.ObservedAt.Equal(observation.LastSeenAt.Time) {
 				t.Fatalf("observation=%+v", result)

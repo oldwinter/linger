@@ -229,7 +229,15 @@ export class RemoteRuntimeProvider implements AgentProvider {
    * Context without a parked process cannot be compacted now.
    */
   async #compactSession(
-    runtimeType: "codex" | "claude" | "pi" | "antigravity",
+    runtimeType:
+      | "codex"
+      | "claude"
+      | "pi"
+      | "antigravity"
+      | "gemini"
+      | "cursor"
+      | "opencode"
+      | "hermes",
     session: RuntimeSession,
     options: ProviderCompactOptions,
   ): Promise<ProviderCompactResult> {
@@ -443,7 +451,11 @@ export class RemoteRuntimeProvider implements AgentProvider {
     }
     if (
       this.#runtime.type === "codex" ||
-      this.#runtime.type === "antigravity"
+      this.#runtime.type === "antigravity" ||
+      this.#runtime.type === "gemini" ||
+      this.#runtime.type === "cursor" ||
+      this.#runtime.type === "opencode" ||
+      this.#runtime.type === "hermes"
     ) {
       const retained = requireOpaqueObject(session, "session");
       if (typeof retained.threadId !== "string") {

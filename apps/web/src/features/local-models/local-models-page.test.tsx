@@ -2607,6 +2607,12 @@ describe("Model source", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Save & Switch to BYOK" }),
     );
+    const leaveDialog = await screen.findByRole("dialog", {
+      name: "Switch away from Subscription?",
+    });
+    fireEvent.click(
+      within(leaveDialog).getByRole("button", { name: "Switch model source" }),
+    );
     await waitFor(() => expect(switches).toHaveLength(1));
     expect(switches[0]).toEqual({
       byok: {
@@ -3891,15 +3897,23 @@ describe("Model source", () => {
     await renderPage(fixture);
 
     expect(
+      await screen.findByRole("tab", {
+        name: /Subscription/u,
+        selected: true,
+      }),
+    ).toBeVisible();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Local model/u }));
+    expect(
       await screen.findByText(
-        /Switching away from Subscription cannot be reversed from this page\./u,
+        /This computer currently uses Subscription \(Claude Code\)\. You can switch back anytime from the Subscription tab\./u,
       ),
     ).toBeVisible();
 
     fireEvent.click(screen.getByRole("tab", { name: "BYOK" }));
     expect(
       screen.getByText(
-        /Switching away from Subscription cannot be reversed from this page\./u,
+        /This computer currently uses Subscription \(Claude Code\)\. You can switch back anytime from the Subscription tab\./u,
       ),
     ).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
@@ -5921,6 +5935,12 @@ describe("Featured Inkling 2 Mini spotlight", () => {
 
     localTab.focus();
     fireEvent.keyDown(localTab, { key: "ArrowRight" });
+    const subscriptionTab = await screen.findByRole("tab", {
+      name: /Subscription/u,
+      selected: true,
+    });
+    expect(subscriptionTab).toHaveFocus();
+    fireEvent.keyDown(subscriptionTab, { key: "ArrowRight" });
     const byokTab = await screen.findByRole("tab", {
       name: /BYOK/u,
       selected: true,
@@ -5932,6 +5952,12 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     ).not.toBeInTheDocument();
 
     fireEvent.keyDown(byokTab, { key: "ArrowLeft" });
+    const backToSubscription = await screen.findByRole("tab", {
+      name: /Subscription/u,
+      selected: true,
+    });
+    expect(backToSubscription).toHaveFocus();
+    fireEvent.keyDown(backToSubscription, { key: "ArrowLeft" });
     expect(
       await screen.findByRole("tab", { name: /Local model/u, selected: true }),
     ).toHaveFocus();
@@ -6315,6 +6341,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     await renderPage(fixture);
     const tabs = await screen.findByRole("tablist", { name: "Model source" });
     expect(within(tabs).getByRole("tab", { name: /BYOK/u })).toBeVisible();
+    fireEvent.click(within(tabs).getByRole("tab", { name: /Local model/u }));
     const switchBtn = await screen.findByRole("button", {
       name: "Switch to BYOK",
     });
@@ -7095,7 +7122,6 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     const subFixture = setup([labView()]);
     withSourceMode(subFixture, "subscription", { localSpeechEnabled: true });
     await renderPage(subFixture);
-    await findModels();
     const voiceTab = await screen.findByRole("tab", { name: "Voice" });
     expect(subscriptionPrewarm).not.toHaveBeenCalled();
 
@@ -7103,6 +7129,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     // memory still never prewarms Pi.
     fireEvent.click(voiceTab);
     fireEvent.click(screen.getByRole("tab", { name: "Local model" }));
+    await findModels();
     fireEvent.click(
       within(card("Qwen3 Coder 30B")).getByRole("button", {
         name: "Unload Qwen3 Coder 30B",
@@ -7128,6 +7155,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     const downloadFixture = setup([labView()]);
     withSourceMode(downloadFixture, "subscription");
     await renderPage(downloadFixture);
+    fireEvent.click(await screen.findByRole("tab", { name: /Local model/u }));
     await findModels();
     expect(downloadPrewarm).not.toHaveBeenCalled();
     fireEvent.click(
@@ -7160,6 +7188,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     ]);
     withSourceMode(loadFixture, "subscription");
     await renderPage(loadFixture);
+    fireEvent.click(await screen.findByRole("tab", { name: /Local model/u }));
     await findModels();
     expect(loadPrewarm).not.toHaveBeenCalled();
     fireEvent.click(
@@ -7179,6 +7208,7 @@ describe("Featured Inkling 2 Mini spotlight", () => {
     const switchFixture = setup([labView()]);
     withSourceMode(switchFixture, "subscription");
     await renderPage(switchFixture);
+    fireEvent.click(await screen.findByRole("tab", { name: /Local model/u }));
     await findModels();
     expect(switchPrewarm).not.toHaveBeenCalled();
     fireEvent.click(

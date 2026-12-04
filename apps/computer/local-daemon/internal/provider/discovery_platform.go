@@ -35,6 +35,7 @@ func executableDirectories(pathValue string, environment map[string]string) []st
 		directories = append(directories,
 			filepath.Join(home, ".local", "bin"),
 			filepath.Join(home, ".claude", "local"),
+			filepath.Join(home, ".opencode", "bin"),
 			filepath.Join(home, ".npm-global", "bin"),
 		)
 	}
