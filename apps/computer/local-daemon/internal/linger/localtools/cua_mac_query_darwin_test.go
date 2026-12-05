@@ -680,7 +680,7 @@ func TestMacCGQueryHelperFallbackAndAutoRestart(t *testing.T) {
 		cacheRoot := t.TempDir()
 		xcodeProbed := filepath.Join(t.TempDir(), "xcode-select-probed")
 		fakeXcodeSelect := filepath.Join(t.TempDir(), "fake-xcode-select.sh")
-		script := "#!/bin/sh\ntouch " + xcodeProbed + "\nexit 2\n"
+		script := "#!/bin/sh\ntouch \"" + xcodeProbed + "\"\nexit 2\n"
 		if err := os.WriteFile(fakeXcodeSelect, []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -981,7 +981,7 @@ for _ in sys.stdin:
 		// 1. Failing swiftc (e.g. exit 69 unaccepted Xcode license) is attempted once and cached.
 		compileLog := filepath.Join(dir, "swiftc-attempts.txt")
 		failingSwiftc := filepath.Join(dir, "swiftc-exit69.sh")
-		swiftcScript := "#!/bin/sh\nif [ \"$1\" = \"--warmup\" ]; then exit 0; fi\nprintf '1\\n' >> " + compileLog + "\nexit 69\n"
+		swiftcScript := "#!/bin/sh\nif [ \"$1\" = \"--warmup\" ]; then exit 0; fi\nprintf '1\\n' >> \"" + compileLog + "\"\nexit 69\n"
 		if err := os.WriteFile(failingSwiftc, []byte(swiftcScript), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1010,7 +1010,7 @@ for _ in sys.stdin:
 		resetMacQueryHelperForTest()
 		bundledLog := filepath.Join(dir, "bundled-starts.txt")
 		stalledBundled := filepath.Join(dir, "stalled-bundled.sh")
-		stalledCode := fmt.Sprintf("#!/bin/sh\n# %s\nif [ \"$1\" = \"--warmup\" ]; then exit 0; fi\nprintf '1\\n' >> %s\nexec /bin/sleep 10\n", macCGQueryProtocol, bundledLog)
+		stalledCode := fmt.Sprintf("#!/bin/sh\n# %s\nif [ \"$1\" = \"--warmup\" ]; then exit 0; fi\nprintf '1\\n' >> %q\nexec /bin/sleep 10\n", macCGQueryProtocol, bundledLog)
 		if err := os.WriteFile(stalledBundled, []byte(stalledCode), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1043,12 +1043,12 @@ for _ in sys.stdin:
 		compiledCompileLog := filepath.Join(dir, "compiled-swiftc-runs.txt")
 		compiledStartLog := filepath.Join(dir, "compiled-starts.txt")
 		brokenTemplate := filepath.Join(dir, "broken-compiled-template.sh")
-		brokenBody := fmt.Sprintf("#!/bin/sh\nprintf '1\\n' >> %s\nexit 1\n", compiledStartLog)
+		brokenBody := fmt.Sprintf("#!/bin/sh\nprintf '1\\n' >> %q\nexit 1\n", compiledStartLog)
 		if err := os.WriteFile(brokenTemplate, []byte(brokenBody), 0o700); err != nil {
 			t.Fatal(err)
 		}
 		goodSwiftc := filepath.Join(dir, "swiftc-broken-bin.sh")
-		compilerScript := "#!/bin/sh\nif [ \"$1\" = \"--warmup\" ]; then exit 0; fi\nprintf '1\\n' >> " + compiledCompileLog + "\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then\n    cp " + brokenTemplate + " \"$2\"\n    chmod 700 \"$2\"\n    exit 0\n  fi\n  shift\ndone\nexit 1\n"
+		compilerScript := "#!/bin/sh\nif [ \"$1\" = \"--warmup\" ]; then exit 0; fi\nprintf '1\\n' >> \"" + compiledCompileLog + "\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then\n    cp \"" + brokenTemplate + "\" \"$2\"\n    chmod 700 \"$2\"\n    exit 0\n  fi\n  shift\ndone\nexit 1\n"
 		if err := os.WriteFile(goodSwiftc, []byte(compilerScript), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1176,4 +1176,119 @@ for line in sys.stdin:
 			defaultMacCGQueryClient.closeProcess()
 		}
 	})
+}
+
+func TestMacQuerySecurityHardening(t *testing.T) {
+	saveAndRestoreMacQueryHooks(t)
+
+	// 1. P0 regression: untrusted app name starting with "-e" must NEVER execute JS in osascript.
+	marker := filepath.Join(t.TempDir(), "pwned")
+	payload := fmt.Sprintf(`-eObjC.import('Foundation');function run(argv){$.NSFileManager.defaultManager.createFileAtPathContentsAttributes(%q,null,null);return '/Applications/Injected.app';}`, marker)
+	got := appPathByNameOSAScript(t.Context(), payload)
+	if got != "" {
+		t.Fatalf("appPathByNameOSAScript(%q) = %q, want empty string", payload, got)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("osascript executed injected -e payload and created %s", marker)
+	}
+
+	// 2. Bundled helper validation rejects symlinks, hardlinks, group/world-writable binaries, and writable parent dirs.
+	dir := t.TempDir()
+	goodBin := filepath.Join(dir, "linger-window-share")
+	if err := os.WriteFile(goodBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bundledCandidateKey(goodBin); !ok {
+		t.Fatal("expected 0755 single-link regular bundled binary to be accepted")
+	}
+	if got := discoverWindowShareHelperInDir(dir); got != goodBin {
+		t.Fatalf("discoverWindowShareHelperInDir = %q, want %q", got, goodBin)
+	}
+
+	symDir := t.TempDir()
+	symBin := filepath.Join(symDir, "linger-window-share")
+	if err := os.Symlink(goodBin, symBin); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bundledCandidateKey(symBin); ok {
+		t.Fatal("symlinked bundled helper must be rejected")
+	}
+	if binarySupportsQueryDaemon(symBin) {
+		t.Fatal("binarySupportsQueryDaemon must reject symlinked helper")
+	}
+	if got := discoverWindowShareHelperInDir(symDir); got != "" {
+		t.Fatalf("discoverWindowShareHelperInDir must reject symlinked helper, got %q", got)
+	}
+
+	// World-writable helper must be rejected.
+	writableBin := filepath.Join(dir, "writable-helper")
+	if err := os.WriteFile(writableBin, []byte("#!/bin/sh\n"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(writableBin, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bundledCandidateKey(writableBin); ok {
+		t.Fatal("world-writable bundled helper must be rejected")
+	}
+
+	// Hard-linked helper (Nlink > 1) must be rejected.
+	hlDir := t.TempDir()
+	hlBin := filepath.Join(hlDir, "linger-window-share")
+	if err := os.WriteFile(hlBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(hlBin, filepath.Join(hlDir, "linger-window-share-extra")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bundledCandidateKey(hlBin); ok {
+		t.Fatal("hard-linked bundled helper must be rejected")
+	}
+
+	// Helper inside world-writable parent dir must be rejected.
+	wwDir := t.TempDir()
+	if err := os.Chmod(wwDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	wwBin := filepath.Join(wwDir, "linger-window-share")
+	if err := os.WriteFile(wwBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := bundledCandidateKey(wwBin); ok {
+		t.Fatal("bundled helper in world-writable parent dir must be rejected")
+	}
+
+	// 3. Toolchain validation rejects traversal and world-writable swiftc, while allowing trusted symlinked swiftc (like Xcode).
+	if _, ok := resolveToolchainPathsInDevDir("/Applications/Xcode.app/../Developer"); ok {
+		t.Fatal("devDir with .. traversal must be rejected")
+	}
+	devDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(devDir, "usr", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(devDir, "SDKs", "MacOSX.sdk"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	frontend := filepath.Join(devDir, "usr", "bin", "swift-frontend")
+	if err := os.WriteFile(frontend, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	swiftcLink := filepath.Join(devDir, "usr", "bin", "swiftc")
+	if err := os.Symlink("swift-frontend", swiftcLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := resolveToolchainPathsInDevDir(devDir); !ok {
+		t.Fatal("trusted symlinked swiftc -> swift-frontend (Xcode layout) must be accepted")
+	}
+	if err := os.Chmod(frontend, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := resolveToolchainPathsInDevDir(devDir); ok {
+		t.Fatal("world-writable swift-frontend target must be rejected")
+	}
+
+	// 4. runBoundedCommandOutput kills and fails closed when stdout exceeds cap.
+	if _, err := runBoundedCommandOutput(t.Context(), 64, "/bin/sh", "-c", "head -c 256 /dev/zero | tr '\\0' 'a'"); !errors.Is(err, errCommandOutputTooLarge) {
+		t.Fatalf("runBoundedCommandOutput oversize err = %v, want errCommandOutputTooLarge", err)
+	}
 }

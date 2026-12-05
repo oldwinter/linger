@@ -3,7 +3,9 @@ package localtools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,77 @@ import (
 // macLookupTimeout bounds the short system lookups below, which only add
 // detail to a result and must never hold a call.
 const macLookupTimeout = 3 * time.Second
+
+// macLookupMaxOutputBytes caps stdout collected from macOS metadata helpers so
+// a malformed or adversarial process cannot trigger unbounded memory growth.
+const macLookupMaxOutputBytes = 4 << 20
+
+var errCommandOutputTooLarge = errors.New("command output exceeded size limit")
+
+// runBoundedCommandOutput executes name with args under ctx and reads at most
+// maxBytes from stdout. If stdout exceeds maxBytes, the child is killed and
+// reaped before returning errCommandOutputTooLarge.
+func runBoundedCommandOutput(ctx context.Context, maxBytes int64, name string, args ...string) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = macLookupMaxOutputBytes
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	out, readErr := io.ReadAll(io.LimitReader(stdout, maxBytes+1))
+	if int64(len(out)) > maxBytes {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+		return nil, errCommandOutputTooLarge
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if waitErr != nil {
+		return nil, waitErr
+	}
+	return out, nil
+}
+
+func validMacWindowID(windowID float64) (uint32, bool) {
+	if math.IsNaN(windowID) || math.IsInf(windowID, 0) || windowID < 1 || windowID > math.MaxUint32 {
+		return 0, false
+	}
+	if math.Trunc(windowID) != windowID {
+		return 0, false
+	}
+	return uint32(windowID), true
+}
+
+func sanitizeMacAppBundlePath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || !filepath.IsAbs(trimmed) {
+		return ""
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(trimmed), "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+	cleaned := filepath.Clean(trimmed)
+	if !strings.HasSuffix(strings.ToLower(cleaned), ".app") {
+		return ""
+	}
+	return cleaned
+}
 
 // floatingPanelLayer is NSFloatingWindowLevel. A floating utility panel stays
 // above ordinary windows without holding modal focus over the app's main window.
@@ -120,12 +193,13 @@ type windowDisplayInfo struct {
 }
 
 func lookupWindowDisplayInfoOSAScript(ctx context.Context, pid int, windowID float64) (windowDisplayInfo, bool) {
-	if runtime.GOOS != "darwin" || pid <= 0 || !(windowID > 0) || math.IsInf(windowID, 0) {
+	wid, ok := validMacWindowID(windowID)
+	if runtime.GOOS != "darwin" || pid <= 0 || !ok {
 		return windowDisplayInfo{}, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, macLookupTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", windowDisplayScript, strconv.Itoa(pid), strconv.FormatInt(int64(windowID), 10)).Output()
+	out, err := runBoundedCommandOutput(ctx, macLookupMaxOutputBytes, "/usr/bin/osascript", "-l", "JavaScript", "-e", windowDisplayScript, "--", strconv.Itoa(pid), strconv.FormatUint(uint64(wid), 10))
 	if err != nil {
 		return windowDisplayInfo{}, false
 	}
@@ -139,7 +213,10 @@ func lookupWindowDisplayInfoOSAScript(ctx context.Context, pid int, windowID flo
 // lookupWindowDisplayInfo queries CoreGraphics metadata for a single window of
 // pid to distinguish invisible, tiny, or floating overlays from blocking windows.
 var lookupWindowDisplayInfo = func(ctx context.Context, pid int, windowID float64) (windowDisplayInfo, bool) {
-	if runtime.GOOS != "darwin" || pid <= 0 || !(windowID > 0) || math.IsInf(windowID, 0) {
+	if runtime.GOOS != "darwin" || pid <= 0 {
+		return windowDisplayInfo{}, false
+	}
+	if _, ok := validMacWindowID(windowID); !ok {
 		return windowDisplayInfo{}, false
 	}
 	if info, ok, err := queryMacWindowDisplayInfo(ctx, pid, windowID); err == nil {
@@ -194,7 +271,7 @@ func modalPanelsOSAScript(ctx context.Context, pid int) ([]modalPanel, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, macLookupTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", modalPanelScript, strconv.Itoa(pid), strconv.Itoa(modalPanelLayer), strconv.Itoa(floatingPanelLayer)).Output()
+	out, err := runBoundedCommandOutput(ctx, macLookupMaxOutputBytes, "/usr/bin/osascript", "-l", "JavaScript", "-e", modalPanelScript, "--", strconv.Itoa(pid), strconv.Itoa(modalPanelLayer), strconv.Itoa(floatingPanelLayer))
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +310,7 @@ func allFloatingPanelsOSAScript(ctx context.Context) ([]modalPanel, error) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, macLookupTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", allFloatingPanelScript, strconv.Itoa(floatingPanelLayer)).Output()
+	out, err := runBoundedCommandOutput(ctx, macLookupMaxOutputBytes, "/usr/bin/osascript", "-l", "JavaScript", "-e", allFloatingPanelScript, "--", strconv.Itoa(floatingPanelLayer))
 	if err != nil {
 		return nil, err
 	}
@@ -486,8 +563,8 @@ func modalPanelInfoFrom(panels []modalPanel, window any) (string, []uint32) {
 		if addressedIdx >= 0 && i > addressedIdx && strings.TrimSpace(panel.Title) == "" {
 			continue
 		}
-		if panel.WindowID > 0 {
-			ids = append(ids, uint32(panel.WindowID))
+		if wid, ok := validMacWindowID(panel.WindowID); ok {
+			ids = append(ids, wid)
 		}
 		entry := fmt.Sprintf("window_id %v %q", panel.WindowID, panel.Title)
 		if panel.Width > 0 && panel.Height > 0 {
@@ -692,22 +769,25 @@ function run(argv) {
 }`
 
 func appPathByNameOSAScript(ctx context.Context, name string) string {
-	if runtime.GOOS != "darwin" {
+	if runtime.GOOS != "darwin" || strings.TrimSpace(name) == "" || strings.ContainsRune(name, '\x00') {
 		return ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, macLookupTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", appPathScript, name).Output()
+	// Terminate osascript option parsing with "--" so untrusted app names
+	// beginning with "-" (for example "-e...") are always treated as argv[0]
+	// rather than additional script flags.
+	out, err := runBoundedCommandOutput(ctx, macLookupMaxOutputBytes, "/usr/bin/osascript", "-l", "JavaScript", "-e", appPathScript, "--", name)
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	return sanitizeMacAppBundlePath(string(out))
 }
 
 // appPathByName finds an installed app by the name its bundle declares, for a
 // name open -a does not know. It is empty when no app declares the name.
 var appPathByName = func(ctx context.Context, name string) string {
-	if runtime.GOOS != "darwin" {
+	if runtime.GOOS != "darwin" || strings.TrimSpace(name) == "" || strings.ContainsRune(name, '\x00') {
 		return ""
 	}
 	if path, err := queryMacAppPathByName(ctx, name); err == nil {
@@ -735,7 +815,7 @@ func activateAppPIDOSAScript(ctx context.Context, pid int) {
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, macLookupTimeout)
 	defer cancel()
-	_ = exec.CommandContext(lookupCtx, "/usr/bin/osascript", "-l", "JavaScript", "-e", activatePIDScript, strconv.Itoa(pid)).Run()
+	_ = exec.CommandContext(lookupCtx, "/usr/bin/osascript", "-l", "JavaScript", "-e", activatePIDScript, "--", strconv.Itoa(pid)).Run()
 }
 
 // activateAppPID silently restores focus to a previously frontmost macOS app
@@ -861,8 +941,7 @@ func filterMacListWindows(result json.RawMessage, arguments map[string]any) (jso
 			continue
 		}
 		other := isOtherSpaceWindow(meta)
-		if meta.WindowID > 0 {
-			wid := uint32(meta.WindowID)
+		if wid, ok := validMacWindowID(meta.WindowID); ok {
 			vis.otherSpace[wid] = other
 			vis.offscreen[wid] = !meta.IsOnScreen && !other
 		}

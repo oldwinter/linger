@@ -508,3 +508,126 @@ func TestRejectedKitsStoreAndPruneUnusedKitDirs(t *testing.T) {
 		}
 	}
 }
+
+func TestActiveKitSecurityHardening(t *testing.T) {
+	// 1. safeRelativeKitPath rejects Windows reserved names and DEL characters on all platforms.
+	for _, bad := range []string{"python/CON", "python/NUL.exe", "python/COM1", "python/LPT9.txt", "python/bad\x7fname"} {
+		if safeRelativeKitPath(bad) {
+			t.Fatalf("safeRelativeKitPath(%q) = true, want false", bad)
+		}
+	}
+
+	toolsRoot := filepath.Join(t.TempDir(), "tools", "localmodels")
+	if err := os.MkdirAll(toolsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	signer := newTestKitSigner(t, "active-sec-key", 0x33)
+	shaHex := strings.Repeat("7", 64)
+	commit := strings.Repeat("8", 40)
+	kitDir, pythonPath, _, manifestHash := createFakeKitDir(t, toolsRoot, shaHex, "0.2.0", commit)
+	manifestRaw, sig := buildSignedTestManifest(t, signer, "stable", "0.2.0", shaHex, commit, manifestHash, "0.2.2")
+
+	// Write a record whose `previous` snapshot escapes toolsRoot: ReadVerifiedActiveKit must drop `previous`.
+	validRec := ActiveKitRecord{
+		Schema:      ActiveKitRecordSchema,
+		ManifestRaw: string(manifestRaw),
+		Signature:   sig,
+		Target:      CurrentKitTarget(),
+		KitDir:      kitDir,
+		UpdatedAt:   "2026-12-06T00:00:00Z",
+	}
+	if err := WriteActiveKitRecord(toolsRoot, validRec); err != nil {
+		t.Fatal(err)
+	}
+	tamperedPrev := validRec
+	tamperedPrev.Previous = &ActiveKitSnapshot{
+		ManifestRaw: string(manifestRaw),
+		Signature:   sig,
+		Target:      CurrentKitTarget(),
+		KitDir:      filepath.Join(t.TempDir(), shaHex),
+		UpdatedAt:   "2026-12-05T00:00:00Z",
+	}
+	rawWithBadPrev, err := json.Marshal(tamperedPrev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ActiveKitFilePath(toolsRoot), rawWithBadPrev, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	verified, err := ReadVerifiedActiveKit(toolsRoot, VerifyKitManifestOptions{PublicKeys: signer.publicKeys()})
+	if err != nil {
+		t.Fatalf("ReadVerifiedActiveKit with invalid previous failed unexpectedly: %v", err)
+	}
+	if verified == nil || verified.Record.Previous != nil {
+		t.Fatalf("expected invalid previous snapshot to be dropped, got %+v", verified)
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	// 2. Group/world-writable python binary must be rejected on POSIX.
+	if err := os.Chmod(pythonPath, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadVerifiedActiveKit(toolsRoot, VerifyKitManifestOptions{PublicKeys: signer.publicKeys()}); err == nil {
+		t.Fatal("expected world-writable python executable in active kit to be rejected")
+	}
+	if err := os.Chmod(pythonPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Hard-linked python binary (Nlink > 1) must be rejected on POSIX.
+	hardLink := filepath.Join(t.TempDir(), "python-hardlink")
+	if err := os.Link(pythonPath, hardLink); err == nil {
+		if _, err := ReadVerifiedActiveKit(toolsRoot, VerifyKitManifestOptions{PublicKeys: signer.publicKeys()}); err == nil {
+			t.Fatal("expected hard-linked python executable in active kit to be rejected")
+		}
+		_ = os.Remove(hardLink)
+	}
+
+	// 4. Symlinked toolsRoot must be rejected by ReadVerifiedActiveKit, ClearActiveKitRecord, and PruneUnusedKitDirs.
+	symlinkRoot := filepath.Join(t.TempDir(), "tools-link")
+	if err := os.Symlink(toolsRoot, symlinkRoot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadVerifiedActiveKit(symlinkRoot, VerifyKitManifestOptions{PublicKeys: signer.publicKeys()}); err == nil {
+		t.Fatal("expected symlinked toolsRoot to be rejected by ReadVerifiedActiveKit")
+	}
+	if err := ClearActiveKitRecord(symlinkRoot); err == nil {
+		t.Fatal("expected symlinked toolsRoot to be rejected by ClearActiveKitRecord")
+	}
+	if _, err := PruneUnusedKitDirs(symlinkRoot, PruneKitDirsOptions{}); err == nil {
+		t.Fatal("expected symlinked toolsRoot to be rejected by PruneUnusedKitDirs")
+	}
+
+	// 5. PruneUnusedKitDirs must NOT chmod a hard-linked file pointing outside the stale kit dir.
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "victim.txt")
+	if err := os.WriteFile(outsideFile, []byte("keep-mode"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	staleSha := strings.Repeat("e", 64)
+	staleDir, _, _, _ := createFakeKitDir(t, toolsRoot, staleSha, "0.1.0-dev.99", commit)
+	staleHardLink := filepath.Join(staleDir, "victim-link.txt")
+	if err := os.Link(outsideFile, staleHardLink); err == nil {
+		if err := os.Chmod(staleDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		_ = os.Chtimes(staleDir, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+		if _, err := PruneUnusedKitDirs(toolsRoot, PruneKitDirsOptions{
+			KeepDirs:    []string{kitDir},
+			MinRetained: 1,
+		}); err != nil {
+			t.Fatalf("PruneUnusedKitDirs failed: %v", err)
+		}
+		info, err := os.Stat(outsideFile)
+		if err != nil {
+			t.Fatalf("outside hard-linked file disappeared: %v", err)
+		}
+		if info.Mode().Perm() != 0o400 {
+			t.Fatalf("outside hard-linked file mode mutated to %o, want 0400", info.Mode().Perm())
+		}
+	}
+}

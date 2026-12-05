@@ -41,9 +41,14 @@ import {
   type WindowsProcess,
 } from "./native-process-identity.js";
 import {
+  MAX_TOOL_MANIFEST_BYTES,
   resolveEffectiveToolSource,
   type LocalmodelsToolSource,
 } from "./localmodels-active.js";
+import {
+  readBoundedOwnedRegularFile,
+  readPrivateFile,
+} from "./private-files.js";
 const TOOL_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 
 export type { LocalmodelsToolSource };
@@ -118,17 +123,18 @@ function safeRelative(name: string): boolean {
     !name.startsWith("/") &&
     !name.includes("\\") &&
     !name.includes(":") &&
-    !name
-      .split("/")
-      .some(
-        (p) =>
-          p === ".." ||
-          p === "." ||
-          !p ||
-          [...p].some((c) => c.charCodeAt(0) < 32) ||
-          /[. ]$/.test(p) ||
-          isWindowsReservedName(p),
-      )
+    !name.split("/").some(
+      (p) =>
+        p === ".." ||
+        p === "." ||
+        !p ||
+        [...p].some((c) => {
+          const code = c.charCodeAt(0);
+          return code < 32 || code === 127;
+        }) ||
+        /[. ]$/.test(p) ||
+        isWindowsReservedName(p),
+    )
   );
 }
 async function verifyDirectory(
@@ -137,14 +143,14 @@ async function verifyDirectory(
 ) {
   if (!checkedDirs) {
     const s = await lstat(directory);
-    if (s.isSymbolicLink())
+    if (s.isSymbolicLink() || !s.isDirectory())
       throw new Error("Linked upstream tool paths are forbidden.");
     return;
   }
   let pending = checkedDirs.get(directory);
   if (!pending) {
     pending = lstat(directory).then((s) => {
-      if (s.isSymbolicLink())
+      if (s.isSymbolicLink() || !s.isDirectory())
         throw new Error("Linked upstream tool paths are forbidden.");
     });
     checkedDirs.set(directory, pending);
@@ -176,21 +182,49 @@ async function regular(
 // has ~4.7k files, and hashing them all made every Windows check of this
 // computer take over a minute.
 type Stamps = Record<string, [size: number, mtimeMs: number]>;
+const MAX_STAMPS_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_TOOL_ARCHIVE_ENTRIES = 100_000;
+const MAX_TOOL_EXTRACTED_BYTES = 1024 ** 3;
 const stampsFile = (directory: string) => `${directory}.verified.json`;
 async function readStamps(
   directory: string,
   source: LocalmodelsToolSource,
 ): Promise<Stamps | undefined> {
   try {
-    const value = JSON.parse(await readFile(stampsFile(directory), "utf8")) as {
+    const raw = await readPrivateFile(stampsFile(directory), {
+      maxBytes: MAX_STAMPS_FILE_BYTES,
+      invalidMessage: "Verified stamps must be a private owned regular file.",
+    });
+    const value = JSON.parse(raw) as {
       manifestSha256?: unknown;
-      stamps?: Stamps;
+      stamps?: unknown;
     };
-    return value.manifestSha256 === source.manifestSha256 &&
-      value.stamps &&
-      typeof value.stamps === "object"
-      ? value.stamps
-      : undefined;
+    if (
+      !value ||
+      typeof value !== "object" ||
+      Array.isArray(value) ||
+      value.manifestSha256 !== source.manifestSha256 ||
+      !value.stamps ||
+      typeof value.stamps !== "object" ||
+      Array.isArray(value.stamps)
+    ) {
+      return undefined;
+    }
+    const sanitized: Stamps = Object.create(null);
+    for (const [key, entry] of Object.entries(value.stamps)) {
+      if (
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        typeof entry[0] !== "number" ||
+        typeof entry[1] !== "number" ||
+        !Number.isFinite(entry[0]) ||
+        !Number.isFinite(entry[1])
+      ) {
+        return undefined;
+      }
+      sanitized[key] = [entry[0], entry[1]];
+    }
+    return sanitized;
   } catch {
     return undefined;
   }
@@ -227,37 +261,56 @@ async function verify(
     "tool.json",
     checkedDirs,
   );
-  const body = await readFile(manifestFile);
+  const body = await readBoundedOwnedRegularFile(manifestFile, {
+    maxBytes: MAX_TOOL_MANIFEST_BYTES,
+    invalidMessage: "Upstream tool manifest is invalid or oversized.",
+    forbidGroupWorldWrite: true,
+  });
   if (createHash("sha256").update(body).digest("hex") !== source.manifestSha256)
     throw new Error("Upstream tool manifest checksum mismatch.");
   const m = JSON.parse(body.toString()) as ToolManifest;
   if (
+    !m ||
+    typeof m !== "object" ||
+    Array.isArray(m) ||
     m.schemaVersion !== 1 ||
     m.platform !== process.platform ||
     m.arch !== process.arch ||
     m.sourceCommit !== source.sourceCommit ||
     !m.assets ||
-    !m.assets[m.python] ||
+    typeof m.assets !== "object" ||
+    Array.isArray(m.assets) ||
+    typeof m.python !== "string" ||
+    !Object.prototype.hasOwnProperty.call(m.assets, m.python) ||
+    typeof m.assets[m.python] !== "string" ||
+    typeof m.moduleDir !== "string" ||
     !safeRelative(m.moduleDir)
   )
     throw new Error(
       "Upstream tool distribution target or source does not match.",
     );
+  let moduleCurrent = directory;
+  for (const part of m.moduleDir.split("/")) {
+    moduleCurrent = path.join(moduleCurrent, part);
+    await verifyDirectory(moduleCurrent, checkedDirs);
+  }
   const assets = Object.entries(m.assets);
   const writable: string[] = [];
   if (process.platform === "win32" && manifestInfo.mode & 0o200)
     writable.push(manifestFile);
-  const stamps: Stamps = {};
+  const stamps: Stamps = Object.create(null);
   let hashed = 0;
   // Recovery may move or remove this kit, so wait for all active reads even
   // when one worker has already found a mismatched asset.
   await runBounded(assets, CONCURRENCY, async ([name, expected]) => {
-    if (!/^[a-f0-9]{64}$/.test(expected))
+    if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected))
       throw new Error("Upstream tool payload checksum mismatch.");
     const { file, info } = await regular(directory, name, checkedDirs);
     if (process.platform === "win32" && info.mode & 0o200) writable.push(file);
     const stamp: [number, number] = [info.size, info.mtimeMs];
-    const seen = known[name];
+    const seen = Object.prototype.hasOwnProperty.call(known, name)
+      ? known[name]
+      : undefined;
     if (!seen || seen[0] !== stamp[0] || seen[1] !== stamp[1]) {
       const precomputed = precomputedHashes?.get(name);
       if (precomputed && precomputed.bytes === info.size) {
@@ -292,6 +345,11 @@ async function unpack(
   directory: string,
 ): Promise<Map<string, StreamedToolFileHash>> {
   let size = 0;
+  let streamedBytes = 0;
+  let entryCount = 0;
+  const seenFiles = new Set<string>();
+  const caseInsensitive =
+    process.platform === "win32" || process.platform === "darwin";
   // tar calls the filter from a stream event, so an error thrown there would
   // escape as an uncaught exception and leave extract() pending forever.
   // Record the first refusal, skip every later member, and throw afterwards,
@@ -308,7 +366,7 @@ async function unpack(
     strict: true,
     preservePaths: false,
     noMtime: true,
-    ...(process.platform === "linux" ? { dmode: 0o700 } : {}),
+    ...(process.platform !== "win32" ? { dmode: 0o700 } : {}),
     filter: (name, entry) => {
       const type =
         "type" in entry
@@ -319,16 +377,32 @@ async function unpack(
               ? "File"
               : "Unsupported";
       if (refused) return false;
+      entryCount += 1;
+      if (entryCount > MAX_TOOL_ARCHIVE_ENTRIES)
+        return refuse("Upstream tool archive exceeds its entry limit.");
       const relative = name.replace(/^\.\//, "").replace(/\/$/, "");
       if (!relative) return type === "Directory";
       if (!safeRelative(relative) || !["File", "Directory"].includes(type))
         return refuse("Unsafe upstream tool archive.");
-      if (process.platform === "linux") {
+      if (type === "File") {
+        const dedupeKey = caseInsensitive ? relative.toLowerCase() : relative;
+        if (seenFiles.has(dedupeKey))
+          return refuse("Unsafe duplicate entry in upstream tool archive.");
+        seenFiles.add(dedupeKey);
+      }
+      if (process.platform !== "win32") {
         entry.mode =
           type === "Directory" || (entry.mode ?? 0) & 0o111 ? 0o700 : 0o600;
       }
-      size += entry.size;
-      if (size > 1024 ** 3)
+      const entrySize = entry.size;
+      if (
+        typeof entrySize !== "number" ||
+        !Number.isFinite(entrySize) ||
+        entrySize < 0
+      )
+        return refuse("Unsafe upstream tool archive.");
+      size += entrySize;
+      if (size > MAX_TOOL_EXTRACTED_BYTES)
         return refuse(
           "Upstream tool archive exceeds its extracted size limit.",
         );
@@ -341,6 +415,15 @@ async function unpack(
       const tx = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
           bytes += chunk.length;
+          streamedBytes += chunk.length;
+          if (streamedBytes > MAX_TOOL_EXTRACTED_BYTES) {
+            const err = new Error(
+              "Upstream tool archive exceeds its extracted size limit.",
+            );
+            refused ??= err;
+            callback(err);
+            return;
+          }
           hash.update(chunk);
           callback(null, chunk);
         },
@@ -358,10 +441,13 @@ async function unpack(
 const publishedDirectoryMode = process.platform === "linux" ? 0o700 : 0o500;
 async function setKitMode(directory: string, purpose: "publish" | "remove") {
   if (process.platform === "win32") return;
-  if (process.platform === "linux") {
-    const info = await lstat(directory);
-    if (!info.isDirectory() || info.uid !== process.getuid?.()) return;
-  }
+  const dirInfo = await lstat(directory);
+  if (
+    dirInfo.isSymbolicLink() ||
+    !dirInfo.isDirectory() ||
+    dirInfo.uid !== process.getuid?.()
+  )
+    return;
   if (purpose === "remove") await chmod(directory, 0o700);
   const subdirs: string[] = [];
   const files: string[] = [];
@@ -372,10 +458,15 @@ async function setKitMode(directory: string, purpose: "publish" | "remove") {
   }
   await runBounded(files, CONCURRENCY, async (file) => {
     const info = await lstat(file);
+    // A retained kit may contain user-added links. Never chmod another inode outside it.
+    if (
+      info.isSymbolicLink() ||
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      info.uid !== process.getuid?.()
+    )
+      return;
     if (process.platform === "linux") {
-      // A retained kit may contain user-added links. Never chmod another inode outside it.
-      if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid?.())
-        return;
       const mode = info.mode & 0o111 ? 0o700 : 0o600;
       if ((info.mode & 0o7777) !== mode) await chmod(file, mode);
       if (file.endsWith(".pyc")) await preserveKitBytecode(file);
@@ -1126,22 +1217,20 @@ export function legacyLocalmodelsToolsDirectory(): string {
 // rather than 0600, so this checks for a regular owned file of bounded size.
 async function readOwnedJson(file: string): Promise<object | undefined> {
   try {
-    const info = await lstat(file);
-    if (
-      !info.isFile() ||
-      info.isSymbolicLink() ||
-      info.size > MAX_OWNED_MANIFEST_BYTES ||
-      (process.platform !== "win32" && info.uid !== process.getuid?.())
-    )
-      return undefined;
-    const parsed: unknown = JSON.parse(await readFile(file, "utf8"));
+    const raw = await readBoundedOwnedRegularFile(file, {
+      maxBytes: MAX_OWNED_MANIFEST_BYTES,
+      invalidMessage: "Invalid owned JSON manifest.",
+    });
+    const parsed: unknown = JSON.parse(raw.toString("utf8"));
     return parsed && typeof parsed === "object" ? parsed : undefined;
   } catch {
     return undefined;
   }
 }
 function field(value: unknown, key: string): unknown {
-  return value && typeof value === "object" && key in value
+  return value &&
+    typeof value === "object" &&
+    Object.prototype.hasOwnProperty.call(value, key)
     ? (value as Record<string, unknown>)[key]
     : undefined;
 }

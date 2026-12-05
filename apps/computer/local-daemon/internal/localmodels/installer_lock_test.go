@@ -601,4 +601,24 @@ func TestWaitForExistingInstallerLockReleaseTimeoutCancelAndSafety(t *testing.T)
 			t.Fatal("hard-linked operation.sqlite should not be trusted")
 		}
 	})
+
+	t.Run("unsafe_paths_and_group_writable_parent_are_skipped", func(t *testing.T) {
+		for _, bad := range []string{"", "relative/operation.sqlite", "//server/share/operation.sqlite", "/tmp/bad\x00/operation.sqlite"} {
+			if installerLockFileBusy(context.Background(), bad) {
+				t.Fatalf("installerLockFileBusy(%q) = true, want false", bad)
+			}
+		}
+		if runtime.GOOS == "windows" {
+			return
+		}
+		root := t.TempDir()
+		if err := os.Chmod(root, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(root, "operation.sqlite")
+		holdInstallerLock(t, lockPath)
+		if installerLockFileBusy(context.Background(), lockPath) {
+			t.Fatal("lock file in world-writable parent directory must not be trusted")
+		}
+	})
 }

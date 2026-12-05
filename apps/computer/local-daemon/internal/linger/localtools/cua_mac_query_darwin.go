@@ -319,8 +319,7 @@ func macQueryNativeExpected(ctx context.Context) bool {
 		_, ok := defaultMacCGQueryClient.resolveDeveloperToolchain(ctx)
 		return ok
 	}
-	info, err := os.Stat(swiftc)
-	return err == nil && !info.IsDir() && info.Mode()&0o111 != 0
+	return isTrustedMacToolchainPath(swiftc, false)
 }
 
 func macQueryHelperActive() bool {
@@ -426,12 +425,109 @@ func (c *macCGQueryClient) evictAndClose(proc *macCGQueryProcess) {
 	proc.close()
 }
 
+func isTrustedMacOwner(uid uint32) bool {
+	return uid == 0 || uid == uint32(os.Getuid())
+}
+
+// openValidatedBundledExecutable opens a bundled helper binary without
+// following a trailing symlink and verifies that both the executable and its
+// parent directory are owned by root or the current user, non-group/world-
+// writable, and (for the binary) a single-link executable regular file.
+func openValidatedBundledExecutable(path string) (*os.File, os.FileInfo, error) {
+	if strings.TrimSpace(path) == "" || strings.ContainsRune(path, '\x00') || !filepath.IsAbs(path) {
+		return nil, nil, errMacQueryHelperUnavailable
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(path), "/") {
+		if seg == ".." {
+			return nil, nil, errMacQueryHelperUnavailable
+		}
+	}
+	cleanPath := filepath.Clean(path)
+	parentInfo, err := os.Lstat(filepath.Dir(cleanPath))
+	if err != nil || !parentInfo.IsDir() || parentInfo.Mode().Perm()&0o022 != 0 {
+		return nil, nil, errMacQueryHelperUnavailable
+	}
+	parentStat, ok := parentInfo.Sys().(*syscall.Stat_t)
+	if !ok || !isTrustedMacOwner(parentStat.Uid) {
+		return nil, nil, errMacQueryHelperUnavailable
+	}
+	file, err := os.OpenFile(cleanPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 || info.Mode().Perm()&0o022 != 0 {
+		_ = file.Close()
+		return nil, nil, errMacQueryHelperUnavailable
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !isTrustedMacOwner(stat.Uid) || stat.Nlink != 1 {
+		_ = file.Close()
+		return nil, nil, errMacQueryHelperUnavailable
+	}
+	return file, info, nil
+}
+
+// isTrustedMacToolchainPath validates a compiler or SDK path from xcode-select.
+// Xcode's swiftc is legitimately a symlink (e.g. swiftc -> swift-frontend)
+// owned by root, so symlinks are permitted only when both the link itself, the
+// resolved target, and the target's parent directory are owned by root or the
+// current user and are not group- or world-writable.
+func isTrustedMacToolchainPath(path string, expectDir bool) bool {
+	if strings.TrimSpace(path) == "" || strings.ContainsRune(path, '\x00') || !filepath.IsAbs(path) {
+		return false
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(path), "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	cleanPath := filepath.Clean(path)
+	linfo, err := os.Lstat(cleanPath)
+	if err != nil {
+		return false
+	}
+	lstat, ok := linfo.Sys().(*syscall.Stat_t)
+	if !ok || !isTrustedMacOwner(lstat.Uid) {
+		return false
+	}
+	if linfo.Mode()&os.ModeSymlink == 0 && linfo.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(cleanPath)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(resolved)
+	if err != nil || info.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	if expectDir {
+		if !info.IsDir() {
+			return false
+		}
+	} else if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return false
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !isTrustedMacOwner(stat.Uid) {
+		return false
+	}
+	parentInfo, err := os.Lstat(filepath.Dir(resolved))
+	if err != nil || !parentInfo.IsDir() || parentInfo.Mode().Perm()&0o022 != 0 {
+		return false
+	}
+	parentStat, ok := parentInfo.Sys().(*syscall.Stat_t)
+	return ok && isTrustedMacOwner(parentStat.Uid)
+}
+
 func bundledCandidateKey(path string) (string, bool) {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+	file, info, err := openValidatedBundledExecutable(path)
+	if err != nil {
 		return "", false
 	}
-	return fmt.Sprintf("%s:%d:%d", path, info.Size(), info.ModTime().UnixNano()), true
+	_ = file.Close()
+	return fmt.Sprintf("%s:%d:%d", filepath.Clean(path), info.Size(), info.ModTime().UnixNano()), true
 }
 
 func isMachOBinary(data []byte) bool {
@@ -452,7 +548,7 @@ func isMachOBinary(data []byte) bool {
 // an NSApplication run loop and ignore query commands), while allowing new
 // Mach-O builds and test scripts through to the runtime ready handshake.
 func binarySupportsQueryDaemon(path string) bool {
-	f, err := os.Open(path)
+	f, _, err := openValidatedBundledExecutable(path)
 	if err != nil {
 		return false
 	}
@@ -485,16 +581,23 @@ func validOwnedExecutableFile(path string) bool {
 }
 
 func resolveToolchainPathsInDevDir(devDir string) (macDeveloperToolchain, bool) {
-	if devDir == "" {
+	trimmed := strings.TrimSpace(devDir)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || !filepath.IsAbs(trimmed) {
 		return macDeveloperToolchain{}, false
 	}
+	for _, seg := range strings.Split(filepath.ToSlash(trimmed), "/") {
+		if seg == ".." {
+			return macDeveloperToolchain{}, false
+		}
+	}
+	cleanDevDir := filepath.Clean(trimmed)
 	compilerCandidates := []string{
-		filepath.Join(devDir, "usr", "bin", "swiftc"),
-		filepath.Join(devDir, "Toolchains", "XcodeDefault.xctoolchain", "usr", "bin", "swiftc"),
+		filepath.Join(cleanDevDir, "usr", "bin", "swiftc"),
+		filepath.Join(cleanDevDir, "Toolchains", "XcodeDefault.xctoolchain", "usr", "bin", "swiftc"),
 	}
 	var resolvedSwiftc string
 	for _, candidate := range compilerCandidates {
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+		if isTrustedMacToolchainPath(candidate, false) {
 			resolvedSwiftc = candidate
 			break
 		}
@@ -504,12 +607,12 @@ func resolveToolchainPathsInDevDir(devDir string) (macDeveloperToolchain, bool) 
 	}
 
 	sdkCandidates := []string{
-		filepath.Join(devDir, "SDKs", "MacOSX.sdk"),
-		filepath.Join(devDir, "Platforms", "MacOSX.platform", "Developer", "SDKs", "MacOSX.sdk"),
+		filepath.Join(cleanDevDir, "SDKs", "MacOSX.sdk"),
+		filepath.Join(cleanDevDir, "Platforms", "MacOSX.platform", "Developer", "SDKs", "MacOSX.sdk"),
 	}
 	var resolvedSDK string
 	for _, candidate := range sdkCandidates {
-		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+		if isTrustedMacToolchainPath(candidate, true) {
 			resolvedSDK = candidate
 			break
 		}
@@ -538,7 +641,7 @@ func (c *macCGQueryClient) resolveDeveloperToolchain(bgCtx context.Context) (mac
 	}
 	probeCtx, cancel := context.WithTimeout(bgCtx, macHelperXcodeTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(probeCtx, macQueryXcodeSelectPath, "-p").Output()
+	out, err := runBoundedCommandOutput(probeCtx, 16*1024, macQueryXcodeSelectPath, "-p")
 	if err != nil && (probeCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 		return macDeveloperToolchain{}, false
 	}
@@ -597,10 +700,8 @@ func (c *macCGQueryClient) ensureCompiledHelper(bgCtx context.Context) (string, 
 		}
 		swiftc = tc.swiftcPath
 		compileArgs = append(compileArgs, "-sdk", tc.sdkPath)
-	} else {
-		if info, statErr := os.Stat(swiftc); statErr != nil || info.IsDir() || info.Mode()&0o111 == 0 {
-			return "", errMacQueryHelperUnavailable
-		}
+	} else if !isTrustedMacToolchainPath(swiftc, false) {
+		return "", errMacQueryHelperUnavailable
 	}
 
 	srcFile, err := os.CreateTemp(cacheDir, ".mac-cg-query-src-*.swift")
@@ -807,14 +908,14 @@ func (c *macCGQueryClient) query(ctx context.Context, payload map[string]any) (j
 }
 
 func queryMacWindowDisplayInfo(ctx context.Context, pid int, windowID float64) (windowDisplayInfo, bool, error) {
-	wid := int64(windowID)
-	if wid <= 0 {
+	wid, ok := validMacWindowID(windowID)
+	if pid <= 0 || !ok {
 		return windowDisplayInfo{}, false, nil
 	}
 	raw, err := defaultMacCGQueryClient.query(ctx, map[string]any{
 		"op":        "window_display_info",
 		"pid":       pid,
-		"window_id": wid,
+		"window_id": uint64(wid),
 	})
 	if err != nil {
 		return windowDisplayInfo{}, false, err
@@ -830,6 +931,9 @@ func queryMacWindowDisplayInfo(ctx context.Context, pid int, windowID float64) (
 }
 
 func queryMacModalPanels(ctx context.Context, pid int) ([]modalPanel, error) {
+	if pid <= 0 {
+		return nil, fmt.Errorf("invalid pid %d", pid)
+	}
 	raw, err := defaultMacCGQueryClient.query(ctx, map[string]any{
 		"op":     "modal_panels",
 		"pid":    pid,
@@ -861,6 +965,9 @@ func queryMacAllFloatingPanels(ctx context.Context) ([]modalPanel, error) {
 }
 
 func queryMacAppPathByName(ctx context.Context, name string) (string, error) {
+	if strings.TrimSpace(name) == "" || strings.ContainsRune(name, '\x00') {
+		return "", nil
+	}
 	raw, err := defaultMacCGQueryClient.query(ctx, map[string]any{
 		"op":   "app_path_by_name",
 		"name": name,
@@ -872,10 +979,13 @@ func queryMacAppPathByName(ctx context.Context, name string) (string, error) {
 	if err := json.Unmarshal(raw, &resolved); err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(resolved), nil
+	return sanitizeMacAppBundlePath(resolved), nil
 }
 
 func queryMacActivateAppPID(ctx context.Context, pid int) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid pid %d", pid)
+	}
 	raw, err := defaultMacCGQueryClient.query(ctx, map[string]any{
 		"op":  "activate_pid",
 		"pid": pid,

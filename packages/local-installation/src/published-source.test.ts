@@ -85,6 +85,11 @@ it("keeps the publisher's mirrors and checks them like the primary URL", async (
     "https://mirror.example/release.tgz",
     ["http://mirror.example/release.tgz"],
     ["https://mirror.example/release.tgz?token=x"],
+    ["https://127.0.0.1/release.tgz"],
+    ["https://169.254.169.254/latest/meta-data"],
+    ["https://metadata.google.internal/release.tgz"],
+    ["https://[2002:7f00:0001::1]/release.tgz"],
+    ["https://@downloads.example/release.tgz"],
     [1],
   ])
     await expect(

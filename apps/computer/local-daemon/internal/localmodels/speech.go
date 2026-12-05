@@ -15,7 +15,6 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -211,6 +210,9 @@ func newLoopbackSpeechHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout:   defaultSpeechHTTPTimeout,
 		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 }
 
@@ -1952,19 +1954,26 @@ func (s *SpeechLibrary) postTranscription(
 	audioBytes []byte,
 	req SpeechTranscribeRequest,
 ) (SpeechTranscribeResult, error) {
-	tokenBytes, err := readBounded(keyFile, maxSpeechKeyBytes)
-	if err != nil {
+	validBase := validatedLoopbackURL(baseURL)
+	if validBase == "" {
 		return SpeechTranscribeResult{}, &SpeechTranscribeError{
-			Code:      "SIDECAR_KEY_UNREADABLE",
-			Message:   "failed to read local speech sidecar token",
+			Code:      "SIDECAR_URL_INVALID",
+			Message:   "local speech sidecar URL is not a direct loopback HTTP endpoint",
 			Retryable: true,
 		}
 	}
-	token := strings.TrimSpace(string(tokenBytes))
-	if token == "" {
+	token, err := readSidecarAPIKey(keyFile)
+	if err != nil {
+		if errors.Is(err, errSidecarAPIKeyEmpty) {
+			return SpeechTranscribeResult{}, &SpeechTranscribeError{
+				Code:      "SIDECAR_KEY_EMPTY",
+				Message:   "local speech sidecar token is empty",
+				Retryable: true,
+			}
+		}
 		return SpeechTranscribeResult{}, &SpeechTranscribeError{
-			Code:      "SIDECAR_KEY_EMPTY",
-			Message:   "local speech sidecar token is empty",
+			Code:      "SIDECAR_KEY_UNREADABLE",
+			Message:   "failed to read local speech sidecar token",
 			Retryable: true,
 		}
 	}
@@ -1997,7 +2006,7 @@ func (s *SpeechLibrary) postTranscription(
 		return SpeechTranscribeResult{}, err
 	}
 
-	endpoint := strings.TrimRight(baseURL, "/") + "/v1/audio/transcriptions"
+	endpoint := validBase + "/v1/audio/transcriptions"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &body)
 	if err != nil {
 		return SpeechTranscribeResult{}, err
@@ -2010,12 +2019,19 @@ func (s *SpeechLibrary) postTranscription(
 		return SpeechTranscribeResult{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxSpeechResponseBytes))
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxSpeechResponseBytes+1))
 	if err != nil {
 		return SpeechTranscribeResult{}, &SpeechTranscribeError{
 			Code:      "TRANSCRIBE_READ_FAILED",
 			Message:   err.Error(),
 			Retryable: true,
+		}
+	}
+	if len(respBytes) > maxSpeechResponseBytes {
+		return SpeechTranscribeResult{}, &SpeechTranscribeError{
+			Code:      "TRANSCRIBE_RESPONSE_TOO_LARGE",
+			Message:   "local speech sidecar response exceeded size limit",
+			Retryable: false,
 		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -2336,19 +2352,18 @@ func parseSpeechRuntimeStart(raw string) (baseURL, keyFile string, err error) {
 	if rawKey == "" {
 		return "", "", errors.New("speech sidecar key_file is missing")
 	}
-	return validURL, rawKey, nil
+	if !isSafeAbsolutePath(rawKey) {
+		return "", "", errors.New("speech sidecar key_file path is invalid")
+	}
+	return validURL, filepath.Clean(rawKey), nil
 }
 
 func validateLoopbackSpeechURL(raw string) (string, bool) {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil {
+	valid := validatedLoopbackURL(raw)
+	if valid == "" {
 		return "", false
 	}
-	host := parsed.Hostname()
-	if host != "127.0.0.1" && host != "::1" && host != "localhost" {
-		return "", false
-	}
-	return strings.TrimRight(parsed.String(), "/"), true
+	return valid, true
 }
 
 func (s *SpeechLibrary) setSpeechSupport(gen uint64, state speechSupportState, toolVersion string) {

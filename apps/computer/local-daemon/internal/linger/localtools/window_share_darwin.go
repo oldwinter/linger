@@ -91,8 +91,10 @@ func discoverWindowShareHelperInDir(dir string) string {
 		filepath.Join(dir, "linger-window-share"),
 	}
 	for _, candidate := range candidates {
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return candidate
+		file, _, err := openValidatedBundledExecutable(candidate)
+		if err == nil {
+			_ = file.Close()
+			return filepath.Clean(candidate)
 		}
 	}
 	return ""

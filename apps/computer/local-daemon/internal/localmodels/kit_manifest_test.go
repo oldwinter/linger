@@ -2,10 +2,12 @@ package localmodels
 
 import (
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -199,5 +201,113 @@ func TestKitManifestEdgeCases(t *testing.T) {
 	}
 	if got := AllowedChannelsForBaseline("0.1.0.dev112"); len(got) != 2 || got[0] != KitChannelNext || got[1] != KitChannelStable {
 		t.Fatalf("AllowedChannelsForBaseline(0.1.0.dev112) = %v, want [next stable]", got)
+	}
+}
+
+func TestKitManifestSecurityHardening(t *testing.T) {
+	signer := newTestKitSigner(t, "sec-key-1", 0x55)
+	shaHex := strings.Repeat("b", 64)
+	commit := strings.Repeat("c", 40)
+	manifestHash := strings.Repeat("d", 64)
+	validRaw, validSig := buildSignedTestManifest(t, signer, "stable", "0.2.0", shaHex, commit, manifestHash, "0.2.2")
+
+	// 1. Non-canonical base64 padding bits in a 64-byte Ed25519 signature must be rejected.
+	// A 64-byte value encodes to 88 base64 chars ending in "=="; the 86th char holds 4 unused low bits.
+	if len(validSig) != 88 || !strings.HasSuffix(validSig, "==") {
+		t.Fatalf("unexpected signature length/padding: %q", validSig)
+	}
+	const b64Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	idx := strings.IndexByte(b64Alphabet, validSig[85])
+	if idx < 0 {
+		t.Fatalf("unexpected base64 char %q", validSig[85])
+	}
+	malleatedSig := validSig[:85] + string(b64Alphabet[idx^1]) + validSig[86:]
+	if _, err := VerifyKitManifestV2(validRaw, malleatedSig, VerifyKitManifestOptions{PublicKeys: signer.publicKeys()}); err == nil {
+		t.Fatal("expected non-canonical base64 signature to be rejected")
+	} else {
+		var mErr *KitManifestError
+		if !errors.As(err, &mErr) || mErr.Code != ErrCodeInvalidSignature {
+			t.Fatalf("expected invalid_signature for malleated base64, got %v", err)
+		}
+	}
+
+	// 2. Oversized signature and oversized SPKI inputs must be rejected.
+	oversizedSig := strings.Repeat(" ", 1025) + validSig
+	if _, err := VerifyKitManifestV2(validRaw, oversizedSig, VerifyKitManifestOptions{PublicKeys: signer.publicKeys()}); err == nil {
+		t.Fatal("expected oversized signature string to be rejected")
+	}
+	if _, err := ParseEd25519SPKIBase64(strings.Repeat(" ", 4097) + DefaultKitPublicKeySPKIBase64); err == nil {
+		t.Fatal("expected oversized SPKI input to be rejected")
+	}
+	// Non-canonical SPKI base64 padding bits must also be rejected.
+	spkiBytes, err := base64.StdEncoding.DecodeString(DefaultKitPublicKeySPKIBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spkiCanon := base64.StdEncoding.EncodeToString(spkiBytes)
+	if len(spkiCanon) >= 2 && strings.HasSuffix(spkiCanon, "=") {
+		pos := len(spkiCanon) - 2
+		cidx := strings.IndexByte(b64Alphabet, spkiCanon[pos])
+		malleatedSPKI := spkiCanon[:pos] + string(b64Alphabet[cidx^1]) + spkiCanon[pos+1:]
+		if _, err := ParseEd25519SPKIBase64(malleatedSPKI); err == nil {
+			t.Fatal("expected non-canonical SPKI base64 to be rejected")
+		}
+	}
+
+	// 3. Duplicate keys, case-colliding keys, prototype-pollution keys, and excessive depth must be rejected.
+	badJSONInputs := map[string]string{
+		"duplicate_key":   `{"keyId":"sec-key-1","keyId":"sec-key-1","schema":2}`,
+		"case_collision":  `{"keyId":"sec-key-1","KeyId":"other","schema":2}`,
+		"proto_key":       `{"keyId":"sec-key-1","__proto__":{"admin":true},"schema":2}`,
+		"constructor_key": `{"keyId":"sec-key-1","constructor":{},"schema":2}`,
+		"prototype_key":   `{"keyId":"sec-key-1","prototype":{},"schema":2}`,
+		"deep_nesting":    strings.Repeat(`{"a":`, 40) + `1` + strings.Repeat(`}`, 40),
+	}
+	for name, raw := range badJSONInputs {
+		t.Run("strict_json/"+name, func(t *testing.T) {
+			sig := signer.sign([]byte(raw))
+			_, err := VerifyKitManifestV2([]byte(raw), sig, VerifyKitManifestOptions{PublicKeys: signer.publicKeys()})
+			var mErr *KitManifestError
+			if !errors.As(err, &mErr) || mErr.Code != ErrCodeInvalidJSON {
+				t.Fatalf("expected invalid_json for %s, got %v", name, err)
+			}
+		})
+	}
+
+	// 4. Null compatibility / rollout objects must be rejected as invalid_manifest.
+	for _, field := range []string{"compatibility", "rollout"} {
+		t.Run("null_"+field, func(t *testing.T) {
+			var doc map[string]any
+			if err := json.Unmarshal(validRaw, &doc); err != nil {
+				t.Fatal(err)
+			}
+			doc[field] = nil
+			mutated, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = VerifyKitManifestV2(mutated, signer.sign(mutated), VerifyKitManifestOptions{PublicKeys: signer.publicKeys()})
+			var mErr *KitManifestError
+			if !errors.As(err, &mErr) || mErr.Code != ErrCodeInvalidManifest {
+				t.Fatalf("expected invalid_manifest for null %s, got %v", field, err)
+			}
+		})
+	}
+
+	// 5. IPv6 tunnel/special-use SSRF ranges, backslashes, and control characters must be rejected.
+	badURLs := []string{
+		"https://[2002:7f00:0001::1]/kit.tgz",
+		"https://[2001::1]/kit.tgz",
+		"https://[2001:2::1]/kit.tgz",
+		"https://[2001:10::1]/kit.tgz",
+		"https://[2001:20::1]/kit.tgz",
+		"https://downloads.example.com\\kit.tgz",
+		"https://downloads.example.com/kit\x07.tgz",
+		"https://downloads.example.com/kit\x7f.tgz",
+	}
+	for _, badURL := range badURLs {
+		if err := validatePublicHTTPSURL(badURL); err == nil {
+			t.Fatalf("validatePublicHTTPSURL(%q) unexpectedly succeeded", badURL)
+		}
 	}
 }

@@ -25,7 +25,11 @@ func inspectOSProcessIdentity(pid int) (*diskProcessIdentity, bool) {
 	}
 	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 	if err != nil {
-		if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.ENOENT) {
+		// On Darwin, sysctl(kern.proc.pid) succeeds with 0 bytes when pid does
+		// not exist, which golang.org/x/sys/unix maps to EIO. Confirm absence
+		// with kill(pid, 0) == ESRCH so exited PIDs classify as inactive.
+		if errors.Is(err, syscall.ESRCH) || errors.Is(err, syscall.ENOENT) ||
+			(errors.Is(err, syscall.EIO) && errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)) {
 			return nil, true
 		}
 		return nil, false

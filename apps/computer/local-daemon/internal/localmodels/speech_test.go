@@ -1,6 +1,7 @@
 package localmodels
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1162,5 +1164,78 @@ func TestMapSpeechStatusDeduplicatesAndCapsAt64Models(t *testing.T) {
 	}
 	if snap.Models[1].ID != "speech-model-00" {
 		t.Fatalf("second row should skip duplicate id, got %+v", snap.Models[1])
+	}
+}
+
+func TestSpeechPostTranscriptionSecurityHardening(t *testing.T) {
+	lib := NewSpeech(SpeechOptions{})
+	defer lib.Close()
+
+	keyFile := filepath.Join(t.TempDir(), "api-key")
+	if err := os.WriteFile(keyFile, []byte("secret-speech-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 3xx redirect must NOT be followed and must NEVER leak the Authorization header.
+	var targetHit atomic.Bool
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	_, err := lib.postTranscription(context.Background(), redirector.URL, keyFile, []byte("RIFF"), SpeechTranscribeRequest{})
+	if err == nil {
+		t.Fatal("expected 3xx redirect from speech sidecar to fail")
+	}
+	if targetHit.Load() {
+		t.Fatal("speech HTTP client followed 3xx redirect and leaked bearer token")
+	}
+
+	// 2. Non-loopback or query-bearing baseURL must fail closed.
+	for _, badURL := range []string{"https://example.com:8000", "http://127.0.0.1:8000?leak=1", "http://127.0.0.1"} {
+		_, err := lib.postTranscription(context.Background(), badURL, keyFile, []byte("RIFF"), SpeechTranscribeRequest{})
+		var tErr *SpeechTranscribeError
+		if !errors.As(err, &tErr) || tErr.Code != "SIDECAR_URL_INVALID" {
+			t.Fatalf("postTranscription(%q) err = %v, want SIDECAR_URL_INVALID", badURL, err)
+		}
+	}
+
+	// 3. Oversized response body (> maxSpeechResponseBytes) must fail closed.
+	oversizeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bytes.Repeat([]byte("a"), maxSpeechResponseBytes+32))
+	}))
+	defer oversizeSrv.Close()
+	_, err = lib.postTranscription(context.Background(), oversizeSrv.URL, keyFile, []byte("RIFF"), SpeechTranscribeRequest{})
+	var sizeErr *SpeechTranscribeError
+	if !errors.As(err, &sizeErr) || sizeErr.Code != "TRANSCRIBE_RESPONSE_TOO_LARGE" {
+		t.Fatalf("oversized response err = %v, want TRANSCRIBE_RESPONSE_TOO_LARGE", err)
+	}
+
+	// 4. parseSpeechRuntimeStart rejects relative/NUL key_file and query-string base_url.
+	if _, _, err := parseSpeechRuntimeStart(`{"base_url":"http://127.0.0.1:8080?x=1","key_file":"/tmp/k"}`); err == nil {
+		t.Fatal("expected query-string base_url to be rejected")
+	}
+	if _, _, err := parseSpeechRuntimeStart(`{"base_url":"http://127.0.0.1:8080","key_file":"relative/key"}`); err == nil {
+		t.Fatal("expected relative key_file to be rejected")
+	}
+
+	// 5. Symlinked api-key must be rejected on POSIX.
+	if runtime.GOOS != "windows" {
+		symKey := filepath.Join(t.TempDir(), "sym-key")
+		if err := os.Symlink(keyFile, symKey); err != nil {
+			t.Fatal(err)
+		}
+		_, err := lib.postTranscription(context.Background(), redirector.URL, symKey, []byte("RIFF"), SpeechTranscribeRequest{})
+		var kErr *SpeechTranscribeError
+		if !errors.As(err, &kErr) || kErr.Code != "SIDECAR_KEY_UNREADABLE" {
+			t.Fatalf("symlinked keyFile err = %v, want SIDECAR_KEY_UNREADABLE", err)
+		}
 	}
 }

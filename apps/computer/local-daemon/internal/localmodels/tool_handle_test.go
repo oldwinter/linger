@@ -159,3 +159,30 @@ func TestToolHandleSwapInvalidatesSpeechAndTtsCaches(t *testing.T) {
 		t.Fatalf("tts ResetKitCaches did not reset support: %v", state)
 	}
 }
+
+func TestToolHandleSwapPreservesConcurrentOrigin(t *testing.T) {
+	handle := NewToolHandleWithOrigin(&Tool{Python: "/bundled/python"}, KitOriginBundled)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		handle.SwapWithOrigin(&Tool{Python: "/active/python"}, KitOriginActive)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 500 {
+			handle.Swap(&Tool{Python: "/swapped/python"})
+		}
+	}()
+	close(start)
+	wg.Wait()
+
+	// Once SwapWithOrigin commits KitOriginActive, concurrent Swap calls must
+	// never revert origin back to KitOriginBundled.
+	if got := handle.ActiveOrigin(); got != KitOriginActive {
+		t.Fatalf("ActiveOrigin after concurrent Swap + SwapWithOrigin = %q, want %q", got, KitOriginActive)
+	}
+}
