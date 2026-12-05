@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { lstatSync, realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { constants as fsConstants, lstatSync, realpathSync } from "node:fs";
+import { open } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -76,8 +76,105 @@ export const LIVE_PULSE_COMPLETION_HOLD_MS = 4_000;
 export const DECISION_CONFIRM_HOLD_MS = 1_200;
 export const HANDOFF_GHOST_HIDE_MS = 180;
 export const MAX_DROP_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_DROP_TOTAL_BYTES = 50 * 1024 * 1024;
 export const MAX_DROP_FILES = 5;
+const DROP_READ_CHUNK_BYTES = 64 * 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
+
+const BLOCKED_DROP_BASENAMES = new Set<string>([
+  ".",
+  "..",
+  "credential.json",
+  "credentials.json",
+  ".env",
+  ".envrc",
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+  ".git-credentials",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  "shadow",
+  "master.passwd",
+]);
+
+const BLOCKED_DROP_EXTENSIONS = new Set<string>([
+  ".pem",
+  ".key",
+  ".p8",
+  ".p12",
+  ".pfx",
+  ".kdbx",
+  ".keychain",
+  ".keychain-db",
+]);
+
+function isSensitiveDropFilename(filename: string): boolean {
+  const lower = filename.toLowerCase();
+  if (!lower || BLOCKED_DROP_BASENAMES.has(lower)) return true;
+  if (lower.startsWith(".env.")) return true;
+  const ext = path.extname(lower);
+  if (ext && BLOCKED_DROP_EXTENSIONS.has(ext)) return true;
+  return false;
+}
+
+type ReadValidatedDropResult =
+  | { readonly ok: true; readonly bytes: Buffer }
+  | {
+      readonly ok: false;
+      readonly reason: "unsafe_path" | "too_large" | "unreadable";
+    };
+
+export async function readValidatedDropFile(
+  resolvedPath: string,
+  maxBytes: number,
+): Promise<ReadValidatedDropResult> {
+  const flags =
+    fsConstants.O_RDONLY |
+    (typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(resolvedPath, flags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ELOOP") {
+      return { ok: false, reason: "unsafe_path" };
+    }
+    return { ok: false, reason: "unreadable" };
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      return { ok: false, reason: "unsafe_path" };
+    }
+    if (stat.size > maxBytes) {
+      return { ok: false, reason: "too_large" };
+    }
+    const chunkSize = Math.min(
+      DROP_READ_CHUNK_BYTES,
+      Math.max(1, maxBytes + 1),
+    );
+    const buf = Buffer.allocUnsafe(chunkSize);
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        return { ok: false, reason: "too_large" };
+      }
+      chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
+    }
+    return { ok: true, bytes: Buffer.concat(chunks, total) };
+  } catch {
+    return { ok: false, reason: "unreadable" };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
 
 const setExpandedInput = z.object({
   expanded: z.boolean(),
@@ -335,35 +432,45 @@ export function validateDropFilePath(
 
   const blockedRoots: string[] = [
     path.join(homeDir, ".lingerx"),
+    path.join(homeDir, ".orca"),
     path.join(homeDir, "Library", "Application Support", "LingerX"),
+    path.join(homeDir, "Library", "Keychains"),
     path.join(homeDir, ".ssh"),
     path.join(homeDir, ".aws"),
     path.join(homeDir, ".gnupg"),
     path.join(homeDir, ".kube"),
+    path.join(homeDir, ".docker"),
     path.join(homeDir, ".config", "gcloud"),
     path.join(homeDir, ".netrc"),
+    path.join(homeDir, ".npmrc"),
+    path.join(homeDir, ".pypirc"),
+    path.join(homeDir, ".git-credentials"),
     "/Applications/LingerX.app",
+    "/etc/shadow",
+    "/etc/master.passwd",
   ];
   if (options.userDataDir) {
     blockedRoots.push(options.userDataDir);
   }
 
   for (const root of blockedRoots) {
+    let realRoot: string;
+    try {
+      realRoot = realpathSync(root);
+    } catch {
+      realRoot = root;
+    }
     if (
       isInsideOrEqual(filePath, root, platform) ||
-      isInsideOrEqual(resolvedPath, root, platform)
+      isInsideOrEqual(resolvedPath, root, platform) ||
+      isInsideOrEqual(resolvedPath, realRoot, platform)
     ) {
       return { ok: false, reason: "unsafe_path" };
     }
   }
 
   const filename = path.basename(resolvedPath);
-  if (
-    !filename ||
-    filename === "." ||
-    filename === ".." ||
-    filename === "credential.json"
-  ) {
+  if (isSensitiveDropFilename(filename)) {
     return { ok: false, reason: "unsafe_path" };
   }
 
@@ -385,6 +492,8 @@ export interface HudIslandOptions {
   readonly fetcher?: typeof fetch;
   readonly now?: () => number;
   readonly openInMainWindow?: (target?: HudOpenTarget) => void;
+  readonly maxDropFileBytes?: number;
+  readonly maxDropTotalBytes?: number;
 }
 
 /**
@@ -424,6 +533,8 @@ export class HudIslandModule implements Module {
   #ghostHideTimer: NodeJS.Timeout | undefined;
   #pendingFocus = false;
   #ready = false;
+  #windowShown = false;
+  #lastPushedSnapshotSignature: string | undefined;
 
   readonly #unsubscribe: (() => void)[] = [];
 
@@ -519,7 +630,15 @@ export class HudIslandModule implements Module {
     ipcMain.on(HUD_ISLAND_IPC.openInLinger, onOpenInLinger);
 
     const onDisplayChanged = (): void => {
-      if (!this.#window || this.#window.isDestroyed()) return;
+      if (
+        !this.isEnabled() ||
+        this.#pocketHandoff().isScreenLocked() ||
+        !this.#window ||
+        this.#window.isDestroyed() ||
+        !this.#ready
+      ) {
+        return;
+      }
       this.#applyWindowBounds();
       this.#raiseInactive();
     };
@@ -582,11 +701,7 @@ export class HudIslandModule implements Module {
     this.#stopping = true;
     this.#clearTimers();
     for (const off of this.#unsubscribe.splice(0)) off();
-    if (this.#window && !this.#window.isDestroyed()) {
-      this.#window.destroy();
-    }
-    this.#window = undefined;
-    this.#ready = false;
+    this.#destroyWindow();
     this.#ctx = undefined;
   }
 
@@ -621,10 +736,20 @@ export class HudIslandModule implements Module {
     this.#clearDecisionFeedback();
     this.#clearGhostHideTimer();
     this.#updateHudConfig({ enabled: false });
-    if (this.#window && !this.#window.isDestroyed()) {
-      this.#window.hide();
-    }
+    this.#destroyWindow();
     this.#ctx.bus.emit("hud-island.changed");
+  }
+
+  #destroyWindow(): void {
+    this.#lastPushedSnapshotSignature = undefined;
+    this.#windowShown = false;
+    this.#ready = false;
+    this.#pendingFocus = false;
+    const win = this.#window;
+    this.#window = undefined;
+    if (win && !win.isDestroyed()) {
+      win.destroy();
+    }
   }
 
   toggle(): void {
@@ -814,6 +939,7 @@ export class HudIslandModule implements Module {
             !this.#window.isDestroyed()
           ) {
             this.#window.hide();
+            this.#windowShown = false;
           }
         }, HANDOFF_GHOST_HIDE_MS);
         this.#ghostHideTimer.unref?.();
@@ -879,13 +1005,21 @@ export class HudIslandModule implements Module {
     }
 
     this.#applyWindowBounds();
-    if (this.#window && !this.#window.isDestroyed() && this.#ready) {
+    const signature = JSON.stringify(snap);
+    const snapshotChanged = signature !== this.#lastPushedSnapshotSignature;
+    if (
+      this.#window &&
+      !this.#window.isDestroyed() &&
+      this.#ready &&
+      (!this.#windowShown || snapshotChanged)
+    ) {
       // Strict non-focus-stealing discipline: passive state transitions NEVER
       // call window.show() or window.focus().
       this.#window.showInactive();
       this.#raiseInactive();
+      this.#windowShown = true;
     }
-    this.#pushSnapshot();
+    this.#pushSnapshot(snap);
   }
 
   #ensureWindow(focusOnReady: boolean): void {
@@ -943,12 +1077,13 @@ export class HudIslandModule implements Module {
       if (this.isEnabled() && !this.#pocketHandoff().isScreenLocked()) {
         win.showInactive();
         this.#raiseInactive();
+        this.#windowShown = true;
         if (this.#pendingFocus) {
           this.#pendingFocus = false;
           win.focus();
         }
       }
-      this.#pushSnapshot();
+      this.#pushSnapshot(undefined, true);
     });
 
     win.on("moved", () => {
@@ -965,11 +1100,15 @@ export class HudIslandModule implements Module {
       if (this.#window === win) {
         this.#window = undefined;
         this.#ready = false;
+        this.#windowShown = false;
+        this.#lastPushedSnapshotSignature = undefined;
       }
     });
 
     this.#window = win;
     this.#ready = false;
+    this.#windowShown = false;
+    this.#lastPushedSnapshotSignature = undefined;
     void win.loadURL(HUD_ISLAND_URL).catch(() => undefined);
   }
 
@@ -1042,9 +1181,13 @@ export class HudIslandModule implements Module {
     );
   }
 
-  #pushSnapshot(): void {
+  #pushSnapshot(existing?: HudSnapshot, force = false): void {
     if (!this.#window || this.#window.isDestroyed() || !this.#ctx) return;
-    this.#window.webContents.send(HUD_ISLAND_IPC.stateChanged, this.snapshot());
+    const snap = existing ?? this.snapshot();
+    const signature = JSON.stringify(snap);
+    if (!force && signature === this.#lastPushedSnapshotSignature) return;
+    this.#lastPushedSnapshotSignature = signature;
+    this.#window.webContents.send(HUD_ISLAND_IPC.stateChanged, snap);
   }
 
   async #handleDecide(rawPayload: unknown): Promise<HudDecisionResult> {
@@ -1055,16 +1198,32 @@ export class HudIslandModule implements Module {
     }
     const { decisionId, expectedVersion, decision } = parsed.data;
 
-    // Defense-in-depth: high-risk actions are never approved inline from the
-    // Desktop HUD; users must open LingerX to review the full diff first.
+    // Fail-closed defense-in-depth: only pending decisions currently present in
+    // the main-process inbox cache can be acted upon, and high-risk or
+    // non-inline decisions can never be approved from the compact HUD.
     const pendingItems = this.#pocketHandoff().snapshot().needsYouItems;
     const matching = pendingItems.find(
       (item) => item.decisionId === decisionId,
     );
+    if (!matching) {
+      return {
+        ok: false,
+        message: this.#t(hudIslandMessages.decisionConflict),
+      };
+    }
+    if (!matching.canInlineApprove) {
+      return {
+        ok: false,
+        message: this.#t(hudIslandMessages.highRiskNotice),
+      };
+    }
     if (
-      matching &&
-      (matching.riskTier === "high" || matching.requiresSecondStepConfirm) &&
-      decision === "approve"
+      decision === "approve" &&
+      (matching.riskTier === "high" ||
+        matching.requiresSecondStepConfirm ||
+        matching.kind === "connector_write" ||
+        matching.kind === "external_access_request" ||
+        matching.kind === "computer_permission")
     ) {
       return {
         ok: false,
@@ -1176,25 +1335,31 @@ export class HudIslandModule implements Module {
     }
 
     const targets = await this.#pocketHandoff().ensureDropTargets();
-    const chosenTarget =
-      targets.find((item) => item.roomId === parsed.data.targetRoomId) ??
-      targets.find((item) => item.isDefault) ??
-      targets[0];
-    const targetRoomId = parsed.data.targetRoomId || chosenTarget?.roomId;
-    if (!targetRoomId) {
+    const requestedRoomId = parsed.data.targetRoomId.trim();
+    const chosenTarget = requestedRoomId
+      ? targets.find((item) => item.roomId === requestedRoomId)
+      : (targets.find((item) => item.isDefault) ?? targets[0]);
+    if (!chosenTarget) {
       return { ok: false, message: this.#t(hudIslandMessages.dropFailed) };
     }
-    const targetName = chosenTarget?.label ?? "Another Me";
+    const targetRoomId = chosenTarget.roomId;
+    const targetName = chosenTarget.label;
+
+    const maxFileBytes = this.#options.maxDropFileBytes ?? MAX_DROP_FILE_BYTES;
+    const maxTotalBytes =
+      this.#options.maxDropTotalBytes ?? MAX_DROP_TOTAL_BYTES;
 
     const validatedFiles: {
       resolvedPath: string;
       filename: string;
       mediaType: string;
     }[] = [];
+    let declaredBatchBytes = 0;
     for (const filePath of parsed.data.filePaths) {
       const check = validateDropFilePath(filePath, {
         homeDir: this.#options.homeDir,
         userDataDir: this.#options.userDataDir,
+        maxBytes: maxFileBytes,
         platform: this.#platform,
       });
       if (!check.ok) {
@@ -1206,14 +1371,44 @@ export class HudIslandModule implements Module {
               : hudIslandMessages.dropFailed;
         return { ok: false, message: this.#t(messageKey) };
       }
+      declaredBatchBytes += check.size;
+      if (declaredBatchBytes > maxTotalBytes) {
+        return {
+          ok: false,
+          message: this.#t(hudIslandMessages.dropTooLarge),
+        };
+      }
       validatedFiles.push(check);
     }
 
     const uploadedIds: string[] = [];
+    let readBatchBytes = 0;
     try {
       for (const file of validatedFiles) {
-        const bytes = await readFile(file.resolvedPath);
-        if (bytes.byteLength > MAX_DROP_FILE_BYTES) {
+        const remainingBudget = maxTotalBytes - readBatchBytes;
+        const perFileLimit = Math.min(maxFileBytes, remainingBudget);
+        if (perFileLimit <= 0) {
+          return {
+            ok: false,
+            message: this.#t(hudIslandMessages.dropTooLarge),
+          };
+        }
+        const readResult = await readValidatedDropFile(
+          file.resolvedPath,
+          perFileLimit,
+        );
+        if (!readResult.ok) {
+          const messageKey =
+            readResult.reason === "too_large"
+              ? hudIslandMessages.dropTooLarge
+              : readResult.reason === "unsafe_path"
+                ? hudIslandMessages.dropUnsafePath
+                : hudIslandMessages.dropFailed;
+          return { ok: false, message: this.#t(messageKey) };
+        }
+        const bytes = readResult.bytes;
+        readBatchBytes += bytes.byteLength;
+        if (readBatchBytes > maxTotalBytes) {
           return {
             ok: false,
             message: this.#t(hudIslandMessages.dropTooLarge),
@@ -1224,7 +1419,7 @@ export class HudIslandModule implements Module {
         form.set("media_type", file.mediaType);
         form.set(
           "content",
-          new Blob([bytes], { type: file.mediaType }),
+          new Blob([new Uint8Array(bytes)], { type: file.mediaType }),
           file.filename,
         );
         const uploadResponse = await this.#fetch(

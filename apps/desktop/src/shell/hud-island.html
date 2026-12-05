@@ -1184,6 +1184,28 @@
       let dropConfirmTimer = null;
       let dropErrorTimer = null;
       let decisionFeedbackTimer = null;
+      let lastExpandedIpcKey = "";
+
+      const syncExpandedIpc = (expanded, height, options) => {
+        const collapsedSig =
+          options &&
+          Object.prototype.hasOwnProperty.call(
+            options,
+            "collapsedNeedsYouSignature",
+          )
+            ? options.collapsedNeedsYouSignature
+            : undefined;
+        const key = JSON.stringify([expanded, height ?? null, collapsedSig]);
+        if (key === lastExpandedIpcKey) return;
+        lastExpandedIpcKey = key;
+        if (options !== undefined) {
+          window.lingerHudIsland?.setExpanded(expanded, height, options);
+        } else if (height !== undefined) {
+          window.lingerHudIsland?.setExpanded(expanded, height);
+        } else {
+          window.lingerHudIsland?.setExpanded(expanded);
+        }
+      };
       let userCollapsedNeedsYou = false;
       let collapsedNeedsYouIds = new Set();
       let selectedTargetRoomId = "";
@@ -1500,7 +1522,7 @@
 
         if (state === "needs_you" && item) {
           const expandedHeight = computeNeedsYouHeight(item);
-          window.lingerHudIsland?.setExpanded(
+          syncExpandedIpc(
             showNeedsYouDrawer,
             showNeedsYouDrawer ? expandedHeight : undefined,
             {
@@ -1510,16 +1532,16 @@
             },
           );
         } else if (showDecisionConfirm) {
-          window.lingerHudIsland?.setExpanded(true, 136);
+          syncExpandedIpc(true, 136);
         } else if (state === "drop_hungry") {
           const targetsCount = Math.min(
             MAX_DROP_TARGET_PILLS,
             (snapshot.dropTargets || []).length,
           );
           const dropHeight = targetsCount > 2 ? 292 : 248;
-          window.lingerHudIsland?.setExpanded(true, dropHeight);
+          syncExpandedIpc(true, dropHeight);
         } else {
-          window.lingerHudIsland?.setExpanded(false);
+          syncExpandedIpc(false);
         }
       };
 
@@ -1794,7 +1816,7 @@
             collapseNeedsYou();
             return;
           }
-          window.lingerHudIsland?.setExpanded?.(false);
+          syncExpandedIpc(false);
           return;
         }
         if (snapshot.state !== "needs_you" || !item || userCollapsedNeedsYou) {

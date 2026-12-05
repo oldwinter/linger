@@ -86,8 +86,15 @@ interface FixtureOptions {
     blockedCount: number;
     primaryLabel?: string;
   };
+  readHerdrActivity?: () => Promise<{
+    available: boolean;
+    workingCount: number;
+    blockedCount: number;
+    primaryLabel?: string;
+  }>;
   fetcher?: typeof fetch;
   pollIntervalMs?: number;
+  hudIslandEnabled?: boolean;
   serverUrl?: string | undefined;
   tenantId?: string | undefined;
 }
@@ -167,7 +174,7 @@ async function createFixture(options: FixtureOptions = {}) {
   const module = new PocketHandoffModule({
     screenLock: screenLock.api,
     sessionCookie,
-    readHerdrActivity: async () => herdrState,
+    readHerdrActivity: options.readHerdrActivity ?? (async () => herdrState),
     fetcher: options.fetcher ?? defaultFetcher,
     pollIntervalMs: options.pollIntervalMs ?? 0,
     minRefreshGapMs: 0,
@@ -183,6 +190,9 @@ async function createFixture(options: FixtureOptions = {}) {
       serverUrl: "serverUrl" in options ? options.serverUrl : SERVER,
       tenantId: "tenantId" in options ? options.tenantId : TENANT,
       computerId: COMPUTER,
+      ...(options.hudIslandEnabled
+        ? { hudIsland: { enabled: true, anchor: "top-center" } }
+        : {}),
     },
     bus,
   );
@@ -315,7 +325,75 @@ describe("classifyDecisionRiskTier", () => {
           },
         }),
       ),
-    ).toBe("medium");
+    ).toBe("high");
+
+    // Non-read-only runtime permissions and shell/sensitive payloads stay high risk.
+    for (const perm of [
+      {
+        kind: "code" as const,
+        title: "Execute helper",
+        rationale: "Run command",
+        tool: "run_command",
+        input: "bash -c 'echo hi'",
+      },
+      {
+        kind: "code" as const,
+        title: "Write file",
+        rationale: "Update config",
+        tool: "write_file",
+        input: '{"path":"a.txt"}',
+      },
+      {
+        kind: "gui" as const,
+        title: "Click button",
+        rationale: "Confirm dialog",
+        tool: "gui_click",
+        input: "{}",
+        computer_app: {
+          computer_id: "comp-1",
+          bundle_id: "com.apple.Terminal",
+          app_name: "Terminal",
+          can_remember: true,
+        },
+      },
+      {
+        kind: "code" as const,
+        title: "Read credential",
+        rationale: "Inspect local config",
+        tool: "read_file",
+        input: '{"path":"/Users/alice/.lingerx/credential.json"}',
+      },
+      {
+        kind: "code" as const,
+        title: "Read orca",
+        rationale: "Inspect orca config",
+        tool: "read_file",
+        input: '{"path":"/Users/alice/.orca/config.json"}',
+      },
+      {
+        kind: "code" as const,
+        title: "Chained command",
+        rationale: "Check status",
+        tool: "cat",
+        input: "README.md && python3 -c 'print(1)'",
+      },
+      {
+        kind: "code" as const,
+        title: "Find delete",
+        rationale: "Search files",
+        tool: "find",
+        input: ". -name '*.tmp' -delete",
+      },
+    ]) {
+      expect(
+        classifyDecisionRiskTier(
+          makeCard({
+            kind: "runtime_permission",
+            runtime_permission: perm,
+          }),
+        ),
+      ).toBe("high");
+    }
 
     expect(
       classifyDecisionRiskTier(
@@ -331,7 +409,23 @@ describe("classifyDecisionRiskTier", () => {
     ).toBe("high");
 
     expect(
+      classifyDecisionRiskTier(
+        makeCard({
+          kind: "agent_change",
+          agent_change: {
+            action: "update",
+            agent_name: "Ops",
+            changes: [{ field: "name", after: "Ops 2" }],
+          },
+        }),
+      ),
+    ).toBe("medium");
+
+    expect(
       classifyDecisionRiskTier(makeCard({ kind: "external_access_request" })),
+    ).toBe("high");
+    expect(
+      classifyDecisionRiskTier(makeCard({ kind: "computer_permission" })),
     ).toBe("high");
     expect(classifyDecisionRiskTier(makeCard({ kind: "question" }))).toBe(
       "low",
@@ -510,10 +604,7 @@ describe("PocketHandoffModule", () => {
     });
 
     const f = await createFixture({ fetcher });
-    await vi.waitFor(() =>
-      expect(f.module.snapshot().needsYouItems).toHaveLength(1),
-    );
-
+    // Even with HUD disabled, locking performs a one-shot refresh before handoff.
     f.screenLock.emit("lock-screen");
     await vi.waitFor(() => expect(handoffBodies).toHaveLength(1));
 
@@ -526,21 +617,56 @@ describe("PocketHandoffModule", () => {
       risk_tier: "high",
     });
 
-    // 501 response is tolerated cleanly and unlock still clears locked handoff.
+    // 501 did not trigger a phone Live Activity, so lockedHandoffActive stays
+    // false and unlock sends no redundant unlocked call.
+    expect(f.module.snapshot().lockedHandoffActive).toBe(false);
     f.screenLock.emit("unlock-screen");
-    await vi.waitFor(() => expect(handoffBodies).toHaveLength(2));
-    expect(handoffBodies[1]).toEqual({
-      state: "unlocked",
-      computer_id: COMPUTER,
+    await new Promise((r) => setTimeout(r, 20));
+    expect(handoffBodies).toHaveLength(1);
+    expect(f.module.snapshot().lockedHandoffActive).toBe(false);
+
+    await f.host.stop("quit");
+  });
+
+  it("sets lockedHandoffActive only when handoff_triggered is true and avoids spurious unlock on noop", async () => {
+    const handoffBodies: unknown[] = [];
+    const fetcher: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/inbox/needs-you")) return jsonResponse(emptyInbox());
+      if (url.includes("/v0/me/desktop/handoff-state")) {
+        handoffBodies.push(JSON.parse(requestBodyText(init?.body)));
+        return jsonResponse({
+          handoff_triggered: false,
+          action: "noop",
+          reason: "no_registered_phone",
+        });
+      }
+      return jsonResponse({ items: [], page: { has_more: false } });
     });
+
+    const f = await createFixture({
+      status: { tone: "busy", label: "Running 1 Task", running: 1 },
+      fetcher,
+    });
+
+    f.screenLock.emit("lock-screen");
+    await vi.waitFor(() => expect(handoffBodies).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(f.module.snapshot().lockedHandoffActive).toBe(false);
+
+    f.screenLock.emit("unlock-screen");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(handoffBodies).toHaveLength(1);
 
     await f.host.stop("quit");
   });
 
   it("tolerates network failures on handoff-state without unhandled rejections", async () => {
+    let lockAttempts = 0;
     const fetcher: typeof fetch = vi.fn(async (input) => {
       const url = String(input);
       if (url.includes("/v0/me/desktop/handoff-state")) {
+        lockAttempts += 1;
         throw new Error("network down");
       }
       if (url.includes("/inbox/needs-you")) return jsonResponse(emptyInbox());
@@ -552,13 +678,85 @@ describe("PocketHandoffModule", () => {
     });
 
     f.screenLock.emit("lock-screen");
-    await vi.waitFor(() =>
-      expect(f.module.snapshot().lockedHandoffActive).toBe(true),
-    );
+    await vi.waitFor(() => expect(lockAttempts).toBe(1));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(f.module.snapshot().lockedHandoffActive).toBe(false);
+
     f.screenLock.emit("unlock-screen");
-    await vi.waitFor(() =>
-      expect(f.module.snapshot().lockedHandoffActive).toBe(false),
-    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(lockAttempts).toBe(1);
+    expect(f.module.snapshot().lockedHandoffActive).toBe(false);
+
+    await f.host.stop("quit");
+  });
+
+  it("skips background polling and herdr reads while HUD is disabled and toggles polling on hud-island.changed", async () => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.includes("/inbox/needs-you")) return jsonResponse(emptyInbox());
+      return jsonResponse({ items: [], page: { has_more: false } });
+    });
+    const readHerdrActivity = vi.fn(async () => ({
+      available: false,
+      workingCount: 0,
+      blockedCount: 0,
+    }));
+
+    const f = await createFixture({
+      hudIslandEnabled: false,
+      fetcher,
+      readHerdrActivity,
+      pollIntervalMs: 30,
+    });
+    await new Promise((r) => setTimeout(r, 90));
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(readHerdrActivity).not.toHaveBeenCalled();
+
+    // Enabling HUD starts polling immediately.
+    f.host.ctx.config.update({
+      hudIsland: { enabled: true, anchor: "top-center" },
+    });
+    f.bus.emit("hud-island.changed");
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalled());
+    expect(readHerdrActivity).toHaveBeenCalled();
+
+    // Disabling HUD stops polling cleanly.
+    f.host.ctx.config.update({
+      hudIsland: { enabled: false, anchor: "top-center" },
+    });
+    f.bus.emit("hud-island.changed");
+    await new Promise((r) => setTimeout(r, 30));
+    const fetchCountAfterDisable = fetcher.mock.calls.length;
+    const herdrCountAfterDisable = readHerdrActivity.mock.calls.length;
+    await new Promise((r) => setTimeout(r, 90));
+    expect(fetcher.mock.calls.length).toBe(fetchCountAfterDisable);
+    expect(readHerdrActivity.mock.calls.length).toBe(herdrCountAfterDisable);
+
+    await f.host.stop("quit");
+  });
+
+  it("deduplicates pocket-handoff.updated events when repeated polls return identical state", async () => {
+    const f = await createFixture({ hudIslandEnabled: true });
+    // Let the initial startup sync settle before counting redundant emits.
+    await f.module.refreshNow();
+
+    const updates: number[] = [];
+    f.bus.on("pocket-handoff.updated", () => updates.push(Date.now()));
+
+    await f.module.refreshNow();
+    await f.module.refreshNow();
+    expect(updates).toHaveLength(0);
+
+    // Changing status emits exactly once.
+    f.setStatus({ tone: "busy", label: "Running 1 Task", running: 1 });
+    expect(updates).toHaveLength(1);
+    f.setStatus({ tone: "busy", label: "Running 1 Task", running: 1 });
+    expect(updates).toHaveLength(1);
 
     await f.host.stop("quit");
   });

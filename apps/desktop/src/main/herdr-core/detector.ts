@@ -298,6 +298,43 @@ export function hasExistingHerdrCoreState(options: {
 }
 
 /**
+ * Fast, zero-subprocess readiness probe for background activity polling.
+ * Inspects only the shared Unix socket / Windows pipe without spawning
+ * `hc --version` or `hc server status --json`.
+ */
+export function probeHerdrCoreFast(
+  deps: HerdrCoreDetectorDeps = {},
+  cachedDetection?: HerdrCoreDetection,
+): HerdrCoreDetection {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const homeDir = deps.homeDir ?? os.homedir();
+  const exists = deps.exists ?? existsSync;
+  const isSocket = deps.isSocket ?? defaultIsSocket;
+
+  const session = resolveHerdrCoreSession(env);
+  const socketPath = resolveHerdrCoreSocketPath({ platform, env, homeDir });
+  const running = Boolean(
+    socketPath &&
+    (platform === "win32" ? exists(socketPath) : isSocket(socketPath)),
+  );
+  const binaryPath = cachedDetection?.binaryPath ?? null;
+
+  return {
+    installed:
+      Boolean(binaryPath) || running || Boolean(cachedDetection?.installed),
+    running,
+    binaryPath,
+    socketPath,
+    session,
+    platform,
+    sharedCore: true,
+    version: cachedDetection?.version ?? null,
+    installHint: herdrCoreInstallHint(platform),
+  };
+}
+
+/**
  * Inspects the local machine for a running shared `herdr-core` socket and
  * installed `hc` binary without starting or mutating any daemon state.
  */
