@@ -198,3 +198,40 @@ func TestStorePersistsRoomOrganizationPerHostAndCleansUpOnRemoveHost(t *testing.
 		t.Fatal("expected default organization write to delete persisted scope entry")
 	}
 }
+
+func TestRoomSidebarOrganizationsEqual(t *testing.T) {
+	a := RoomSidebarOrganization{
+		SortMode:    RoomSortModeManual,
+		PinnedOrder: []string{"r_pin"},
+		ManualOrder: []string{"r1", "r2"},
+		CustomSections: []RoomCustomSection{
+			{ID: "sec_1", Name: "Work", RoomIDs: []string{"r3"}},
+		},
+		CollapsedSections: map[string]bool{"custom:sec_1": true, "ignored": false},
+	}
+	b := RoomSidebarOrganization{
+		SortMode:    RoomSortModeManual,
+		PinnedOrder: []string{" r_pin ", "r_pin"},
+		ManualOrder: []string{"r1", "r2"},
+		CustomSections: []RoomCustomSection{
+			{ID: "sec_1", Name: "  Work  ", RoomIDs: []string{"r3", "r3"}},
+		},
+		CollapsedSections: map[string]bool{"custom:sec_1": true},
+	}
+	if !RoomSidebarOrganizationsEqual(a, b) {
+		t.Fatal("expected equivalent normalized organizations to compare equal")
+	}
+	if !RoomSidebarOrganizationsEqual(RoomSidebarOrganization{}, DefaultRoomSidebarOrganization()) {
+		t.Fatal("expected zero-value organization to equal DefaultRoomSidebarOrganization")
+	}
+	c := CloneRoomSidebarOrganization(a)
+	c.ManualOrder = []string{"r2", "r1"}
+	if RoomSidebarOrganizationsEqual(a, c) {
+		t.Fatal("expected different manual order to compare unequal")
+	}
+	d := CloneRoomSidebarOrganization(a)
+	delete(d.CollapsedSections, "custom:sec_1")
+	if RoomSidebarOrganizationsEqual(a, d) {
+		t.Fatal("expected different collapsed state to compare unequal")
+	}
+}

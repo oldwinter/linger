@@ -63,6 +63,7 @@ type FakeServer struct {
 	RoomEventsByRoom   map[string][]api.RoomEventEnvelope
 	RunStatusesByRoom  map[string][]api.RoomRunStatus
 	RunningTasks       []api.TenantRunningTask
+	SidebarOrgByTenant map[string]api.RoomSidebarOrganizationState
 	PresentationByRun  map[string][]json.RawMessage
 	WorkItems          []api.WorkItem
 	RoutinesByRoom     map[string][]api.Routine
@@ -180,20 +181,21 @@ func NewFakeServer(useTLS bool) (*FakeServer, error) {
 	liveEnabled := false
 
 	fs := &FakeServer{
-		TLS:            useTLS,
-		HostID:         "host_studio_mac",
-		HostName:       "Studio Mac",
-		DesktopVersion: "0.9.4",
-		PairingOpen:    true,
-		PairCode:       "pair_code_secret_123",
-		PairPIN:        "482910",
-		ValidToken:     "lmc_test_token_001",
-		ValidCookie:    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-		DeviceID:       "dev_mobile_01",
-		TenantID:       "ten_1",
-		RejectCSRF:     true,
-		sseSubs:        map[chan SSEFrame]struct{}{},
-		voiceSSESubs:   map[chan SSEFrame]struct{}{},
+		TLS:                useTLS,
+		HostID:             "host_studio_mac",
+		HostName:           "Studio Mac",
+		DesktopVersion:     "0.9.4",
+		PairingOpen:        true,
+		PairCode:           "pair_code_secret_123",
+		PairPIN:            "482910",
+		ValidToken:         "lmc_test_token_001",
+		ValidCookie:        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		DeviceID:           "dev_mobile_01",
+		TenantID:           "ten_1",
+		RejectCSRF:         true,
+		sseSubs:            map[chan SSEFrame]struct{}{},
+		voiceSSESubs:       map[chan SSEFrame]struct{}{},
+		SidebarOrgByTenant: map[string]api.RoomSidebarOrganizationState{},
 		Identity: api.CurrentIdentity{
 			Account: api.Account{
 				ID:          "acc_1",
@@ -576,6 +578,8 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case f.serveVNextRoute(w, r):
 		return
 	case f.serveWaveC1Route(w, r):
+		return
+	case f.serveSidebarOrgRoute(w, r):
 		return
 	case path == "/companion/v1/status" && r.Method == http.MethodGet:
 		f.handleCompanionStatus(w)

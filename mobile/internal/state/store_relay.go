@@ -67,6 +67,8 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.mu.Lock()
 	s.connGen++
 	myGen := s.connGen
+	orgCancels := s.resetRoomOrgSyncLocked()
+	s.identityHostID = ""
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
 	prevSessionCancel := s.connSessionCancel
@@ -86,6 +88,7 @@ func (s *AppStore) PairWithRelayURI(ctx context.Context, rawURI string) (config.
 	s.relayPendingCode = ""
 	s.mu.Unlock()
 
+	invokeCancelFuncs(orgCancels)
 	if prevConnectCancel != nil {
 		prevConnectCancel()
 	}

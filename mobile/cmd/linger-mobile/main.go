@@ -125,9 +125,7 @@ func main() {
 			upd.Close()
 		}
 		appShell.Close()
-		appStore.StopPushBridge()
-		appStore.StopDiscovery()
-		appStore.Disconnect()
+		appStore.Close()
 	})
 
 	mygo.App.WhenReady(func() {

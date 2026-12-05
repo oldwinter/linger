@@ -357,9 +357,12 @@ func (s *AppStore) ToggleRoomPin(ctx context.Context, roomID string, pinned bool
 	primary, fallback := s.roomOrgScopeKeysLocked()
 	curOrg := s.loadRoomOrganizationLocked()
 	nextOrg := ApplyRoomPinChange(curOrg, roomID, pinned)
-	if !config.IsDefaultRoomSidebarOrganization(curOrg) || !config.IsDefaultRoomSidebarOrganization(nextOrg) {
-		if err := s.cfg.SetRoomSidebarOrganization(primary, nextOrg); err == nil && fallback != "" && fallback != primary {
-			_ = s.cfg.DeleteRoomSidebarOrganization(fallback)
+	if !config.RoomSidebarOrganizationsEqual(curOrg, nextOrg) {
+		if err := s.cfg.SetRoomSidebarOrganization(primary, nextOrg); err == nil {
+			if fallback != "" && fallback != primary {
+				_ = s.cfg.DeleteRoomSidebarOrganization(fallback)
+			}
+			s.noteLocalRoomOrgMutationLocked()
 		}
 	}
 	s.mu.Unlock()
