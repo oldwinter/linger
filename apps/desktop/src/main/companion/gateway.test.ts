@@ -10,7 +10,11 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import { silentLog, tempDirectory } from "../test-support.js";
-import { CompanionGateway } from "./gateway.js";
+import {
+  buildUpstreamHeaders,
+  CompanionGateway,
+  isAllowedV0Route,
+} from "./gateway.js";
 import { PairingManager, ensureHostId } from "./pairing.js";
 import { computeSpkiFingerprint, ensureTlsMaterial } from "./tls.js";
 
@@ -1239,7 +1243,7 @@ describe("CompanionGateway end-to-end", () => {
       maxSseTotal: 3,
       upstreamHeaderTimeoutMs: 120,
       teamhubHandler: (req, res) => {
-        if (req.url === "/v0/hang") {
+        if (req.url === "/v0/rooms/hang_room") {
           req.on("close", () => {
             hungUpstreamClosed = true;
           });
@@ -1337,7 +1341,7 @@ describe("CompanionGateway end-to-end", () => {
     const timedOut = await requestRaw({
       tls: true,
       port: h.port,
-      path: "/v0/hang",
+      path: "/v0/rooms/hang_room",
       headers: { authorization: `Bearer ${devA.token}` },
     });
     expect(timedOut.status).toBe(504);
@@ -1476,5 +1480,120 @@ describe("CompanionGateway end-to-end", () => {
     expect(gitBody.diff).not.toContain("MAIN_LIVE_SECRET_777");
     expect(gitBody.diff).not.toContain("FEAT_LIVE_SECRET_999");
     expect(gitBody.diff).not.toContain("BASE_VAL");
+  });
+
+  it("enforces strict /v0/* method+path allowlist and strips hop-by-hop and proxy-spoofing headers", async () => {
+    const upstreamHits: string[] = [];
+    let lastUpstreamHeaders: http.IncomingHttpHeaders = {};
+    const h = await createHarness({
+      tls: false,
+      teamhubHandler: (req, res) => {
+        upstreamHits.push(`${req.method ?? "GET"} ${req.url ?? ""}`);
+        lastUpstreamHeaders = { ...req.headers };
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      },
+    });
+    const paired = await pairOne(h);
+
+    // Direct allowlist checks reject traversal and encoded slashes.
+    expect(isAllowedV0Route("GET", "/v0/rooms/../me")).toBe(false);
+    expect(isAllowedV0Route("GET", "/v0/rooms/a%2fb")).toBe(false);
+    expect(isAllowedV0Route("GET", "/v0/rooms/a%5cb")).toBe(false);
+    expect(isAllowedV0Route("GET", "/v0/me")).toBe(true);
+    expect(isAllowedV0Route("DELETE", "/v0/me")).toBe(false);
+
+    // High-risk control-plane endpoints must all be blocked with 403 and never reach TeamHub.
+    const blockedRequests: readonly (readonly [string, string])[] = [
+      ["PUT", "/v0/account/email"],
+      ["POST", "/v0/account/email"],
+      ["GET", "/v0/me/phone-pairings"],
+      ["POST", "/v0/me/phone-pairings"],
+      ["POST", "/v0/me/phones/phone_1/approve"],
+      ["GET", "/v0/mobile/relays"],
+      ["POST", "/v0/mobile/relays"],
+      ["DELETE", "/v0/mobile/relays/relay_1"],
+      ["GET", "/v0/tenants/t1/mcp-servers"],
+      ["POST", "/v0/tenants/t1/mcp-servers"],
+      ["POST", "/v0/agents/ag_1/mcp-servers"],
+      ["GET", "/v0/tenants/t1/external-channels"],
+      ["POST", "/v0/agents/ag_1/external-channels/bindings"],
+      ["POST", "/v0/lora-forge/jobs"],
+      ["DELETE", "/v0/me"],
+    ];
+
+    for (const [method, blockedPath] of blockedRequests) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: blockedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${blockedPath} must return 403`).toBe(403);
+    }
+    expect(upstreamHits).toEqual([]);
+
+    // Allowlisted route strips Connection-nominated hop-by-hop headers, x-real-ip,
+    // x-forwarded-*, forwarded, and x-linger-* headers before proxying upstream.
+    const allowedRes = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "GET",
+      path: "/v0/me",
+      headers: {
+        authorization: `Bearer ${paired.token}`,
+        connection: "x-hop-secret, x-second-hop",
+        "x-hop-secret": "should-be-stripped",
+        "x-second-hop": "also-stripped",
+        "x-real-ip": "203.0.113.9",
+        "x-forwarded-for": "203.0.113.9",
+        "x-forwarded-host": "evil.example",
+        "x-forwarded-proto": "https",
+        "x-forwarded-port": "443",
+        forwarded: "for=203.0.113.9;proto=https",
+        "x-linger-phone-session": "true",
+        "x-linger-privacy-decision": "pseudonymize_and_send",
+        "x-request-id": "req-keep-me",
+      },
+    });
+    expect(allowedRes.status).toBe(200);
+    expect(upstreamHits).toEqual(["GET /v0/me"]);
+    expect(lastUpstreamHeaders["x-hop-secret"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-second-hop"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-real-ip"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-forwarded-for"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-forwarded-host"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-forwarded-proto"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-forwarded-port"]).toBeUndefined();
+    expect(lastUpstreamHeaders.forwarded).toBeUndefined();
+    expect(lastUpstreamHeaders["x-linger-phone-session"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-linger-privacy-decision"]).toBeUndefined();
+    expect(lastUpstreamHeaders["x-request-id"]).toBe("req-keep-me");
+
+    // Direct unit check on buildUpstreamHeaders for hop-by-hop headers.
+    const built = buildUpstreamHeaders(
+      {
+        headers: {
+          connection: "keep-alive, X-Custom-Hop",
+          "keep-alive": "timeout=5",
+          "x-custom-hop": "drop",
+          "proxy-authorization": "Basic abc",
+          "x-forwarded-prefix": "/admin",
+          "x-linger-internal": "1",
+          accept: "application/json",
+        },
+      } as unknown as http.IncomingMessage,
+      "127.0.0.1:8080",
+      { cookie: "teamhub_session=tok" },
+    );
+    expect(built.connection).toBeUndefined();
+    expect(built["keep-alive"]).toBeUndefined();
+    expect(built["x-custom-hop"]).toBeUndefined();
+    expect(built["proxy-authorization"]).toBeUndefined();
+    expect(built["x-forwarded-prefix"]).toBeUndefined();
+    expect(built["x-linger-internal"]).toBeUndefined();
+    expect(built.accept).toBe("application/json");
+    expect(built.cookie).toBe("teamhub_session=tok");
   });
 });
