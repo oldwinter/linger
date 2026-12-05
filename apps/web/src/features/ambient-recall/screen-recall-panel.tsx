@@ -10,6 +10,7 @@ import {
   SecurityCheckIcon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
+import { errorMessage } from "@linger/service-kit";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState, type FormEvent } from "react";
 
@@ -19,7 +20,8 @@ import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale, type Language } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { ambientRecallStrings as m } from "./ambient-recall.messages";
@@ -78,10 +80,10 @@ function computeRangeFromIso(preset: DateRangePreset): string | undefined {
   }
 }
 
-function formatCapturedTime(iso: string): string {
+function formatCapturedTime(iso: string, language: Language): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString([], {
+  return date.toLocaleString(formatLocale(language), {
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -90,7 +92,7 @@ function formatCapturedTime(iso: string): string {
 }
 
 export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
-  const t = useT();
+  const { language, t } = useTranslation();
   const updateConfig = useUpdateScreenRecallConfig(api);
   const pauseRecall = usePauseScreenRecall(api);
   const resumeRecall = useResumeScreenRecall(api);
@@ -108,8 +110,27 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
   const [rangePreset, setRangePreset] = useState<DateRangePreset>("all");
   const [newAppName, setNewAppName] = useState("");
   const [newPattern, setNewPattern] = useState("");
+  const [mutationError, setMutationError] = useState<string | null>(null);
+  const [deletingRecordId, setDeletingRecordId] = useState<string | null>(null);
   const [deletedBanner, setDeletedBanner] =
     useState<DeleteLastHourResult | null>(null);
+
+  function reportMutationError(error: unknown) {
+    setMutationError(errorMessage(error) || t(m.actionFailed));
+  }
+
+  function builtinProtectionLabel(id: string, fallback: string): string {
+    switch (id) {
+      case "password_managers":
+        return t(m.builtinPasswordManagers);
+      case "private_browsing":
+        return t(m.builtinPrivateBrowsing);
+      case "banking_and_auth":
+        return t(m.builtinBankingAndAuth);
+      default:
+        return fallback;
+    }
+  }
 
   const searchQuery = useMemo<RecallSearchQuery>(() => {
     const from = computeRangeFromIso(rangePreset);
@@ -159,7 +180,9 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
     event.preventDefault();
     const value = newAppName.trim();
     if (!value) return;
+    setMutationError(null);
     addBlockedApp.mutate(value, {
+      onError: reportMutationError,
       onSuccess: () => setNewAppName(""),
     });
   }
@@ -168,13 +191,17 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
     event.preventDefault();
     const value = newPattern.trim();
     if (!value) return;
+    setMutationError(null);
     addBlockedPattern.mutate(value, {
+      onError: reportMutationError,
       onSuccess: () => setNewPattern(""),
     });
   }
 
   function handleDeleteLastHour() {
+    setMutationError(null);
     deleteLastHour.mutate(undefined, {
+      onError: reportMutationError,
       onSuccess: (result) => setDeletedBanner(result),
     });
   }
@@ -189,6 +216,10 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
 
   return (
     <div className="space-y-5" data-screen-recall-panel>
+      {mutationError ? (
+        <FormFeedback tone="danger">{mutationError}</FormFeedback>
+      ) : null}
+
       {/* Header + 100% Local Guarantee + Panic Controls */}
       <section className="rounded-xl border border-border bg-card p-4 shadow-outline">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -212,7 +243,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                   : paused
                     ? pausedUntil
                       ? t(m.statusPausedUntil, {
-                          time: formatCapturedTime(pausedUntil),
+                          time: formatCapturedTime(pausedUntil, language),
                         })
                       : t(m.statusPaused)
                     : t(m.statusOff)}
@@ -227,19 +258,29 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
             aria-checked={config.enabled}
             aria-label={t(m.recallMasterLabel)}
             className={cn(
-              "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
-              config.enabled ? "bg-primary" : "bg-muted",
+              "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
+              config.enabled
+                ? "border-transparent bg-primary"
+                : "border-border-hover bg-muted",
             )}
             disabled={updateConfig.isPending}
-            onClick={() => updateConfig.mutate({ enabled: !config.enabled })}
+            onClick={() => {
+              setMutationError(null);
+              updateConfig.mutate(
+                { enabled: !config.enabled },
+                { onError: reportMutationError },
+              );
+            }}
             role="switch"
             type="button"
           >
             <span
               aria-hidden="true"
               className={cn(
-                "inline-block size-4 rounded-full bg-card shadow-sm transition-transform duration-150 motion-reduce:transition-none",
-                config.enabled ? "translate-x-4" : "translate-x-0.5",
+                "inline-block size-3.5 rounded-full shadow-sm transition-transform duration-150 motion-reduce:transition-none",
+                config.enabled
+                  ? "translate-x-4 bg-primary-foreground"
+                  : "translate-x-0.5 bg-foreground/75",
               )}
             />
           </button>
@@ -253,18 +294,26 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-3">
           <div className="flex flex-wrap items-center gap-2">
             <Button
+              aria-pressed={paused}
               loading={pauseRecall.isPending || resumeRecall.isPending}
               onClick={() => {
+                setMutationError(null);
                 if (paused) {
-                  resumeRecall.mutate();
+                  resumeRecall.mutate(undefined, {
+                    onError: reportMutationError,
+                  });
                 } else {
-                  pauseRecall.mutate(THIRTY_MINUTES_MS);
+                  pauseRecall.mutate(THIRTY_MINUTES_MS, {
+                    onError: reportMutationError,
+                  });
                 }
               }}
               size="compact"
               tone="secondary"
             >
-              <Icon icon={paused ? PlayIcon : PauseIcon} size={13} />
+              {pauseRecall.isPending || resumeRecall.isPending ? null : (
+                <Icon icon={paused ? PlayIcon : PauseIcon} size={13} />
+              )}
               {paused ? t(m.recallResume) : t(m.recallPause30m)}
             </Button>
 
@@ -275,24 +324,30 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
               size="compact"
               tone="danger"
             >
-              <Icon icon={Delete02Icon} size={13} />
+              {deleteLastHour.isPending ? null : (
+                <Icon icon={Delete02Icon} size={13} />
+              )}
               {t(m.recallDeleteLastHour)}
             </Button>
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="flex items-center gap-1 text-xs text-muted-foreground">
+          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+            <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
               <Icon icon={Clock01Icon} size={13} />
               {t(m.recallRetentionLabel)}
             </span>
-            <div className="w-60 max-w-full">
+            <div className="w-full sm:w-60">
               <Select
                 aria-label={t(m.recallRetentionLabel)}
                 disabled={updateConfig.isPending}
                 onValueChange={(value) => {
                   const hours = Number(value);
                   if (Number.isFinite(hours) && hours >= 0) {
-                    updateConfig.mutate({ rawFrameRetentionHours: hours });
+                    setMutationError(null);
+                    updateConfig.mutate(
+                      { rawFrameRetentionHours: hours },
+                      { onError: reportMutationError },
+                    );
                   }
                 }}
                 value={String(config.rawFrameRetentionHours)}
@@ -329,7 +384,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
             {t(m.recallSearchHeading)}
           </h3>
           <span className="text-xs tabular-nums text-muted-foreground">
-            {t(m.recallResultCount, { count: String(totalMatches) })}
+            {t(m.recallResultCount, { count: totalMatches })}
           </span>
         </div>
 
@@ -441,8 +496,8 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                       <StatusPill tone="neutral">
                         {reasonLabel(record.capture_reason)}
                       </StatusPill>
-                      <span className="text-xs text-muted-foreground">
-                        {formatCapturedTime(record.captured_at)}
+                      <span className="text-xs tabular-nums text-muted-foreground">
+                        {formatCapturedTime(record.captured_at, language)}
                       </span>
                     </div>
                     <p className="mt-0.5 truncate text-xs font-medium text-app-muted">
@@ -450,7 +505,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                     </p>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex shrink-0 items-center gap-2">
                     <span className="text-[11px] text-muted-foreground">
                       {record.raw_frame_path
                         ? t(m.recallRawRetained)
@@ -460,7 +515,19 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                       aria-label={`${t(m.recallDeleteItem)} ${record.window_title}`}
                       data-voice-risk="never"
                       disabled={deleteRecord.isPending}
-                      onClick={() => deleteRecord.mutate(record.id)}
+                      loading={deletingRecordId === record.id}
+                      onClick={() => {
+                        setMutationError(null);
+                        setDeletingRecordId(record.id);
+                        deleteRecord.mutate(record.id, {
+                          onError: reportMutationError,
+                          onSettled: () => {
+                            setDeletingRecordId((current) =>
+                              current === record.id ? null : current,
+                            );
+                          },
+                        });
+                      }}
                       size="compactIcon"
                       tone="ghost"
                     >
@@ -469,9 +536,11 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                   </div>
                 </div>
 
-                <p className="mt-2 text-sm text-foreground">{record.summary}</p>
+                <p className="mt-2 break-words text-sm text-foreground">
+                  {record.summary}
+                </p>
                 {record.extracted_text ? (
-                  <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">
+                  <p className="mt-1 line-clamp-2 break-words text-xs text-muted-foreground">
                     {record.extracted_text}
                   </p>
                 ) : null}
@@ -499,10 +568,10 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                 ) : null}
 
                 {record.urls.length > 0 ? (
-                  <div className="mt-2 flex flex-wrap gap-2">
+                  <div className="mt-2 flex min-w-0 flex-wrap gap-2">
                     {record.urls.map((url) => (
                       <a
-                        className="truncate text-xs text-app-link underline-offset-2 hover:underline"
+                        className="block max-w-full truncate text-xs text-app-link underline-offset-2 hover:underline"
                         href={url}
                         key={url}
                         rel="noopener noreferrer"
@@ -548,8 +617,8 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                 key={item.id}
               >
                 <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                  <Icon icon={LockIcon} size={13} />
-                  <span>{item.label}</span>
+                  <Icon className="shrink-0" icon={LockIcon} size={13} />
+                  <span>{builtinProtectionLabel(item.id, item.label)}</span>
                 </div>
                 <p className="mt-1 text-[11px] text-muted-foreground">
                   {item.examples.join(", ")}
@@ -565,7 +634,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
             {t(m.privacyBlockedAppsLabel)}
           </p>
           <form className="flex items-center gap-2" onSubmit={handleAddApp}>
-            <div className="ui-field-frame flex-1">
+            <div className="ui-field-frame min-w-0 flex-1">
               <input
                 aria-label={t(m.privacyBlockedAppsLabel)}
                 className={fieldControlClassName}
@@ -575,12 +644,15 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
               />
             </div>
             <Button
+              disabled={!newAppName.trim() || addBlockedApp.isPending}
               loading={addBlockedApp.isPending}
               size="compact"
               tone="secondary"
               type="submit"
             >
-              <Icon icon={PlusSignIcon} size={13} />
+              {addBlockedApp.isPending ? null : (
+                <Icon icon={PlusSignIcon} size={13} />
+              )}
               {t(m.privacyAdd)}
             </Button>
           </form>
@@ -592,15 +664,21 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
             <div className="flex flex-wrap gap-1.5">
               {config.exclusions.blockedApps.map((appName) => (
                 <span
-                  className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 text-xs text-foreground"
+                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 text-xs text-foreground"
                   key={appName}
                 >
-                  {appName}
+                  <span className="truncate">{appName}</span>
                   <button
                     aria-label={t(m.privacyRemove, { item: appName })}
-                    className="rounded-full p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                     data-voice-risk="never"
-                    onClick={() => removeBlockedApp.mutate(appName)}
+                    disabled={removeBlockedApp.isPending}
+                    onClick={() => {
+                      setMutationError(null);
+                      removeBlockedApp.mutate(appName, {
+                        onError: reportMutationError,
+                      });
+                    }}
                     type="button"
                   >
                     <Icon icon={Cancel01Icon} size={12} />
@@ -617,7 +695,7 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
             {t(m.privacyBlockedPatternsLabel)}
           </p>
           <form className="flex items-center gap-2" onSubmit={handleAddPattern}>
-            <div className="ui-field-frame flex-1">
+            <div className="ui-field-frame min-w-0 flex-1">
               <input
                 aria-label={t(m.privacyBlockedPatternsLabel)}
                 className={fieldControlClassName}
@@ -627,12 +705,15 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
               />
             </div>
             <Button
+              disabled={!newPattern.trim() || addBlockedPattern.isPending}
               loading={addBlockedPattern.isPending}
               size="compact"
               tone="secondary"
               type="submit"
             >
-              <Icon icon={PlusSignIcon} size={13} />
+              {addBlockedPattern.isPending ? null : (
+                <Icon icon={PlusSignIcon} size={13} />
+              )}
               {t(m.privacyAdd)}
             </Button>
           </form>
@@ -644,15 +725,21 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
             <div className="flex flex-wrap gap-1.5">
               {config.exclusions.blockedTitlePatterns.map((pattern) => (
                 <span
-                  className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 font-mono text-xs text-foreground"
+                  className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 font-mono text-xs text-foreground"
                   key={pattern}
                 >
-                  {pattern}
+                  <span className="truncate">{pattern}</span>
                   <button
                     aria-label={t(m.privacyRemove, { item: pattern })}
-                    className="rounded-full p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="shrink-0 rounded-full p-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
                     data-voice-risk="never"
-                    onClick={() => removeBlockedPattern.mutate(pattern)}
+                    disabled={removeBlockedPattern.isPending}
+                    onClick={() => {
+                      setMutationError(null);
+                      removeBlockedPattern.mutate(pattern, {
+                        onError: reportMutationError,
+                      });
+                    }}
                     type="button"
                   >
                     <Icon icon={Cancel01Icon} size={12} />

@@ -16,6 +16,7 @@ import {
   SettingsRowText,
 } from "@/components/ui/settings-group";
 import { StatusPill } from "@/components/ui/status-pill";
+import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
 import {
@@ -196,50 +197,53 @@ export function HybridRoutingMatrix({
           return (
             <div data-routing-row={kind} key={kind}>
               <SettingsRow icon={<Icon icon={rowIcon} size={16} />}>
-                <SettingsRowText
-                  description={t(workloadDescMessage(kind))}
-                  title={workloadName}
-                />
+                <div className="flex min-w-0 flex-1 flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+                  <SettingsRowText
+                    description={t(workloadDescMessage(kind))}
+                    title={workloadName}
+                  />
 
-                <div className="flex flex-wrap items-center justify-end gap-2">
-                  {badge}
+                  <div className="flex flex-wrap items-center gap-2 sm:shrink-0 sm:justify-end">
+                    {badge}
 
-                  {policy.tier === "local_first_escalate" ? (
-                    <Button
-                      aria-expanded={isExpanded}
-                      data-routing-thresholds-toggle={kind}
-                      onClick={() => toggleThresholds(kind, policy)}
-                      size="compact"
-                      tone="ghost"
-                    >
-                      <Icon icon={SlidersHorizontalIcon} size={14} />
-                      {t(m.thresholdsToggle)}
-                    </Button>
-                  ) : null}
+                    {policy.tier === "local_first_escalate" ? (
+                      <Button
+                        aria-controls={`routing-thresholds-${kind}`}
+                        aria-expanded={isExpanded}
+                        data-routing-thresholds-toggle={kind}
+                        onClick={() => toggleThresholds(kind, policy)}
+                        size="compact"
+                        tone="ghost"
+                      >
+                        <Icon icon={SlidersHorizontalIcon} size={14} />
+                        {t(m.thresholdsToggle)}
+                      </Button>
+                    ) : null}
 
-                  <div className="w-48">
-                    <Select
-                      aria-label={t(m.routingTierAria, {
-                        workload: workloadName,
-                      })}
-                      disabled={isSaving}
-                      onValueChange={(value) => {
-                        if (isRoutingTier(value)) {
-                          onUpdatePolicy(kind, {
-                            tier: value,
-                            requirePrivacyAirlockOnCloud:
-                              value !== "cloud_direct",
-                          });
-                        }
-                      }}
-                      value={policy.tier}
-                    >
-                      {ROUTING_TIERS.map((tier) => (
-                        <SelectItem key={tier} value={tier}>
-                          {t(tierLabelMessage(tier))}
-                        </SelectItem>
-                      ))}
-                    </Select>
+                    <div className="w-full sm:w-48">
+                      <Select
+                        aria-label={t(m.routingTierAria, {
+                          workload: workloadName,
+                        })}
+                        disabled={isSaving}
+                        onValueChange={(value) => {
+                          if (isRoutingTier(value)) {
+                            onUpdatePolicy(kind, {
+                              tier: value,
+                              requirePrivacyAirlockOnCloud:
+                                value !== "cloud_direct",
+                            });
+                          }
+                        }}
+                        value={policy.tier}
+                      >
+                        {ROUTING_TIERS.map((tier) => (
+                          <SelectItem key={tier} value={tier}>
+                            {t(tierLabelMessage(tier))}
+                          </SelectItem>
+                        ))}
+                      </Select>
+                    </div>
                   </div>
                 </div>
               </SettingsRow>
@@ -248,12 +252,14 @@ export function HybridRoutingMatrix({
                 <div
                   className="border-t border-border/60 bg-muted/40 px-4 py-3"
                   data-routing-thresholds-editor={kind}
+                  id={`routing-thresholds-${kind}`}
                 >
                   <p className="mb-2.5 text-xs font-medium text-app-ink">
                     {t(m.thresholdsHeading)}
                   </p>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                     <Field
+                      className="tabular-nums"
                       inputMode="numeric"
                       label={t(m.latencyBudgetLabel)}
                       min={500}
@@ -270,6 +276,7 @@ export function HybridRoutingMatrix({
                       value={draft.latencyBudgetMs}
                     />
                     <Field
+                      className="tabular-nums"
                       inputMode="numeric"
                       label={t(m.minConfidenceLabel)}
                       max={100}
@@ -287,6 +294,7 @@ export function HybridRoutingMatrix({
                       value={draft.minConfidencePct}
                     />
                     <Field
+                      className="tabular-nums"
                       inputMode="numeric"
                       label={t(m.maxToolErrorsLabel)}
                       min={1}
@@ -303,7 +311,15 @@ export function HybridRoutingMatrix({
                       value={draft.maxConsecutiveToolErrors}
                     />
                   </div>
-                  <div className="mt-3 flex justify-end">
+                  <div className="mt-3 flex flex-wrap justify-end gap-2">
+                    <Button
+                      disabled={isSaving}
+                      onClick={() => setExpandedKind(null)}
+                      size="compact"
+                      tone="ghost"
+                    >
+                      {t(commonMessages.cancel)}
+                    </Button>
                     <Button
                       loading={isSaving}
                       onClick={() => saveThresholds(kind, policy)}

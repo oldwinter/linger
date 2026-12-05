@@ -339,8 +339,9 @@ function MemoryAllocationBar({
           return (
             <button
               aria-label={`${segment.label}: ${formatGiB(segment.bytes, language)}`}
+              aria-pressed={active}
               className={cn(
-                "h-full border-r border-card/80 transition-opacity duration-200 last:border-r-0 focus-visible:outline-none motion-reduce:transition-none",
+                "h-full border-r border-card/80 transition-opacity duration-200 last:border-r-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
                 segment.hatch === "free" && "telemetry-hatch-free",
                 segment.hatch === "compressed" && "telemetry-hatch-compressed",
                 active
@@ -363,9 +364,10 @@ function MemoryAllocationBar({
         })}
         {workingSetPct != null ? (
           <span
-            aria-hidden
-            className="pointer-events-none absolute inset-y-0 z-10 w-0.5 bg-foreground"
+            aria-label={workingSetTooltip}
+            className="absolute inset-y-0 z-10 w-0.5 bg-foreground"
             data-working-set-marker=""
+            role="img"
             style={{ left: `${workingSetPct}%` }}
             title={workingSetTooltip}
           />
@@ -376,8 +378,9 @@ function MemoryAllocationBar({
         <div className="flex flex-wrap gap-1.5">
           {segments.map((segment) => (
             <button
+              aria-pressed={selectedSegment.id === segment.id}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] tabular-nums transition-colors motion-reduce:transition-none",
+                "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                 selectedSegment.id === segment.id
                   ? "border-foreground/30 bg-muted text-foreground"
                   : "border-transparent bg-muted/40 text-muted-foreground hover:text-foreground",
@@ -388,8 +391,18 @@ function MemoryAllocationBar({
             >
               <span
                 aria-hidden
-                className="size-2 rounded-xs border border-border/50"
-                style={{ backgroundColor: segment.colorVar }}
+                className={cn(
+                  "size-2 shrink-0 rounded-xs border",
+                  segment.hatch === "free"
+                    ? "telemetry-hatch-free border-foreground/25"
+                    : "border-border/50",
+                  segment.hatch === "compressed" &&
+                    "telemetry-hatch-compressed",
+                )}
+                style={{
+                  backgroundColor:
+                    segment.hatch === "free" ? "transparent" : segment.colorVar,
+                }}
               />
               <span>{segment.label}</span>
               <span className="font-mono text-foreground">

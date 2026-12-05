@@ -183,10 +183,10 @@ function SlotStripGrid({
             key={`${slot.model_id}-${slot.id}`}
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono font-medium text-foreground">
+              <span className="shrink-0 font-mono font-medium text-foreground">
                 {t(m.slotLabel, { id: slot.id })}
               </span>
-              <span className="truncate text-muted-foreground">
+              <span className="min-w-0 truncate text-muted-foreground">
                 {statusDetail}
               </span>
             </div>
@@ -253,7 +253,7 @@ function RequestLedgerRow({
     <div className="bg-background/40">
       <button
         aria-expanded={isOpen}
-        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none"
+        className="flex w-full flex-col gap-1.5 px-3 py-2 text-left text-xs transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none sm:flex-row sm:items-center sm:justify-between sm:gap-2"
         onClick={onToggle}
         type="button"
       >
@@ -271,14 +271,14 @@ function RequestLedgerRow({
           >
             {stageText}
           </span>
-          <span className="truncate font-medium text-foreground">
+          <span className="min-w-0 truncate font-medium text-foreground">
             {request.client}
           </span>
-          <span className="hidden truncate text-muted-foreground sm:inline">
+          <span className="hidden min-w-0 truncate text-muted-foreground sm:inline">
             {request.model_name}
           </span>
         </div>
-        <div className="flex shrink-0 items-center gap-3 font-mono text-[11px] tabular-nums text-muted-foreground">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-0.5 pl-5 font-mono text-[11px] tabular-nums text-muted-foreground sm:justify-end sm:pl-0">
           <span>
             {t(m.requestTtft, {
               value: formatMs(request.ttft_ms, language),
@@ -287,7 +287,7 @@ function RequestLedgerRow({
           <span>
             {formatInteger(request.decoded_tokens, language)} {t(m.tokensUnit)}
           </span>
-          <span className="w-18 text-right font-semibold text-foreground">
+          <span className="font-semibold text-foreground sm:w-18 sm:text-right">
             {request.live_decode_tok_s != null && request.live_decode_tok_s > 0
               ? `${formatRate(request.live_decode_tok_s, language)} ${t(m.tokPerSec)}`
               : t(m.unavailableValue)}

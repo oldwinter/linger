@@ -7,6 +7,7 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   refreshAction: "Refresh",
   tabRouting: "Hybrid routing",
   tabPrivacy: "Privacy airlock",
+  loading: "Loading privacy router telemetry",
   loadErrorTitle: "Unable to load privacy router telemetry.",
   retryAction: "Try again",
   noComputerTitle: "No local computer connected",
@@ -39,6 +40,10 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   policyModeStrict: "Strict (Block high-risk credentials & keys)",
   policyModePermissive: "Permissive (Pseudonymize all findings)",
   policyModeOff: "Off (Allow direct passthrough)",
+  policyModeBadgeStandard: "Standard",
+  policyModeBadgeStrict: "Strict",
+  policyModeBadgePermissive: "Permissive",
+  policyModeBadgeOff: "Off",
   shieldPendingTitle: "Decision required",
   shieldPendingDescription:
     "Outbound cloud request paused due to high-risk entities.",
@@ -139,4 +144,5 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   savingsColCalls: "Local / Cloud",
   savingsColTokens: "Local tokens",
   savingsColSaved: "Est. saved",
+  tokenUnit: "tokens",
 });

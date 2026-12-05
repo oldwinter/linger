@@ -8,6 +8,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import type {
   GlossaryEntry,
   PendingAirlockDecision,
@@ -16,7 +19,10 @@ import type {
 } from "./api";
 import { PrivacyShieldPopover } from "./privacy-shield-popover";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetLanguageForTest();
+});
 
 function sampleAudit(): SessionAuditSummary {
   return {
@@ -208,5 +214,39 @@ describe("PrivacyShieldPopover", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Abort" }));
     expect(onSubmitDecision).toHaveBeenCalledWith("dec-1", "abort");
+  });
+
+  it("localizes policy badge in zh-CN and provides an accessible close button inside the viewport-safe popover", async () => {
+    await setLanguage("zh-CN");
+    render(
+      <PrivacyShieldPopover
+        glossary={sampleGlossary()}
+        onPolicyModeChange={vi.fn()}
+        onPurgeSession={vi.fn()}
+        onUpdateGlossary={vi.fn()}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    const trigger = screen.getByRole("button", {
+      name: new RegExp(zhCN.privacyRouter.shieldBadgeLabel),
+    });
+    fireEvent.click(trigger);
+
+    const dialog = screen.getByRole("dialog", {
+      name: zhCN.privacyRouter.shieldPopoverTitle,
+    });
+    expect(dialog).toHaveClass("fixed", "inset-x-4", "sm:absolute");
+    expect(
+      within(dialog).getByText(zhCN.privacyRouter.policyModeBadgeStandard),
+    ).toBeVisible();
+    expect(within(dialog).queryByText("STANDARD")).toBeNull();
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: zhCN.common.close }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 });
