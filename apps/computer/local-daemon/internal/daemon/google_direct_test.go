@@ -424,3 +424,14 @@ func TestHandleGoogleDirectCommandTimeoutPreservesHealthyTokenTelemetry(t *testi
 		t.Fatalf("command timeout must preserve healthy local token telemetry without deadline poisoning, got %+v", failed.TokenHealth)
 	}
 }
+
+func TestDecodeGmailDraftArgsFallsBackWhenBodyTextWhitespaceOnly(t *testing.T) {
+	t.Parallel()
+	got, err := decodeGmailDraftArgs(json.RawMessage(`{"to":"bob@example.test","subject":"Hi","body_text":"   ","body":"Watermarked body\n\nasked by Alice via OpsBot"}`))
+	if err != nil {
+		t.Fatalf("decodeGmailDraftArgs: %v", err)
+	}
+	if got.BodyText != "Watermarked body\n\nasked by Alice via OpsBot" {
+		t.Fatalf("BodyText = %q, want fallback to body", got.BodyText)
+	}
+}
