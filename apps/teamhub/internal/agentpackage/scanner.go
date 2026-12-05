@@ -119,7 +119,7 @@ var secretRules = []secretRule{
 	{
 		name:     "linger_credential",
 		severity: "critical",
-		pattern:  regexp.MustCompile(`\b(?:th_agent_|th_sess_|th_svc_)[A-Za-z0-9_-]{16,}\b`),
+		pattern:  regexp.MustCompile(`\b(?:th_agent_|th_run_|th_sess_|th_svc_)[A-Za-z0-9._-]{16,}\b`),
 	},
 	{
 		name:     "jwt_token",
