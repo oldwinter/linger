@@ -9,10 +9,10 @@ import (
 
 const (
 	// startupFirstFrameFallbackDelay ensures deferred services still start if a
-	// platform backend never emits OnReadyToShow, while giving slow software
-	// renderers (e.g. Android Emulator SwiftShader) uninterrupted access to the
-	// main thread and EGL pipeline during cold-launch hydration.
-	startupFirstFrameFallbackDelay = 10 * time.Second
+	// platform backend never emits OnReadyToShow, while staying comfortably
+	// longer than cold SwiftShader GLSL shader compilation (~14s on CI) so
+	// background discovery/update work never races ahead of the first frame.
+	startupFirstFrameFallbackDelay = 25 * time.Second
 
 	// startupUpdaterGraceDelay waits briefly after the first frame is presented
 	// before querying native PackageManager metadata and GitHub Releases so cold
