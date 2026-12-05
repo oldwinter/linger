@@ -112,8 +112,8 @@ func (h *Hub) viewPlainHTTPConfirmSheet(c *ui.Context) {
 		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
 			ui.Column(c).FillWidth().Padding(14, 16, 24, 16).Gap(12).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-					ui.Row(c).Size(36, 36).Radius(10).Background(theme.Extra(t).WarnTint).
-						Border(0.75, t.Warning.Alpha(0.35)).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+					ui.Row(c).Size(36, 36).Radius(18).Background(theme.Extra(t).WarnTint).
+						AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
 						theme.IconBox(c, 18, t.Warning, theme.IconAlert)
 					})
 					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {

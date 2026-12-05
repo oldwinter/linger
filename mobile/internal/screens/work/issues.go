@@ -633,8 +633,8 @@ func (s *Screen) viewWorkItemDetailSheet(c *ui.Context) {
 					ui.Text(c, wi.Description).FontSize(14).TextColor(t.TextMuted)
 				}
 				if wi.State == "waiting" {
-					ui.Column(c).FillWidth().Padding(10, 12).Radius(8).Background(theme.Extra(t).WarnTint).
-						Border(0.75, t.Warning.Alpha(0.32)).Gap(4).Children(func() {
+					ui.Column(c).FillWidth().Padding(12, 14).Radius(14).Background(theme.Extra(t).WarnTint).
+						Gap(4).Children(func() {
 						ui.Text(c, i18n.T("work.issues.waiting_banner_title")).FontSize(12.5).FontWeight(600).TextColor(t.Warning)
 						if wi.WaitReason != nil && strings.TrimSpace(*wi.WaitReason) != "" {
 							ui.Text(c, i18n.Tf("work.issues.wait_reason_line", map[string]any{"reason": strings.TrimSpace(*wi.WaitReason)})).

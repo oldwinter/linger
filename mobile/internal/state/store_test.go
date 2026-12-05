@@ -3,6 +3,7 @@ package state_test
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/oldwinter/linger/mobile/internal/config"
@@ -110,5 +111,22 @@ func TestAppStoreDirectLoginAndOfflineCacheHydration(t *testing.T) {
 	snap2 := store2.Snapshot()
 	if len(snap2.Rooms) != 1 || len(snap2.WorkItems) != 1 {
 		t.Fatalf("expected offline SQLite cache hydration after server closed, got rooms=%d wi=%d", len(snap2.Rooms), len(snap2.WorkItems))
+	}
+}
+
+func TestStartPushBridgeSkipsRedundantNotifyWhenStatusUnchanged(t *testing.T) {
+	var notifyCount atomic.Int32
+	store := state.NewAppStore(state.Options{
+		ConfigStore: config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend()),
+		DataDir:     t.TempDir(),
+		OnNotify: func() {
+			notifyCount.Add(1)
+		},
+	})
+	defer store.StopPushBridge()
+
+	store.StartPushBridge()
+	if got := notifyCount.Load(); got != 0 {
+		t.Fatalf("expected StartPushBridge with unchanged push status to emit 0 redundant notifies, got %d", got)
 	}
 }

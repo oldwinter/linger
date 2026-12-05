@@ -282,6 +282,9 @@ func NewAppStore(opts Options) *AppStore {
 		s.activeTab = TabMore
 		s.Routers[TabMore].Replace("/more/connect")
 	}
+	if s.pushMgr != nil {
+		s.pushStatus = s.pushMgr.Status()
+	}
 	s.browser = discovery.NewBrowser(func(found []discovery.DiscoveredHost) {
 		s.mu.Lock()
 		s.discovered = found

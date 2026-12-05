@@ -216,13 +216,14 @@ ensure_avd_prop "${AVD_DIR}/config.ini" "disk.dataPartition.size" "2048M"
 ensure_avd_prop "${AVD_DIR}/config.ini" "fastboot.forceColdBoot" "yes"
 ensure_avd_prop "${AVD_DIR}/config.ini" "hw.gpu.enabled" "yes"
 ensure_avd_prop "${AVD_DIR}/config.ini" "hw.gpu.mode" "swiftshader_indirect"
-# Use a compact phone display (360x720 dp @ 240dpi = 540x1080 px, ~4.45x fewer
-# pixels than pixel_6's 1080x2400) so CPU-bound SwiftShader renders frames fast
-# enough to avoid FocusEvent ANRs on headless CI runners.
-ensure_avd_prop "${AVD_DIR}/config.ini" "hw.lcd.width" "540"
-ensure_avd_prop "${AVD_DIR}/config.ini" "hw.lcd.height" "1080"
-ensure_avd_prop "${AVD_DIR}/config.ini" "hw.lcd.density" "240"
-ensure_avd_prop "${AVD_DIR}/config.ini" "skin.name" "540x1080"
+# Use a compact phone display (360x720 dp @ 160dpi = 360x720 px, ~10x fewer
+# pixels than pixel_6's 1080x2400 and 2.25x fewer than 540x1080 @ 240dpi) while
+# keeping the exact same 360x720 dp mobile layout geometry so CPU-bound
+# SwiftShader finishes cold-launch frames well inside Android's 5s ANR budget.
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.lcd.width" "360"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.lcd.height" "720"
+ensure_avd_prop "${AVD_DIR}/config.ini" "hw.lcd.density" "160"
+ensure_avd_prop "${AVD_DIR}/config.ini" "skin.name" "360x720"
 ensure_avd_prop "${AVD_DIR}/config.ini" "skin.path" "_no_skin"
 ensure_avd_prop "${AVD_DIR}/config.ini" "skin.dynamic" "yes"
 
@@ -282,17 +283,30 @@ adb shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
 adb shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
 adb shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
 
-# Wait for boot animation to stop and initial first-boot CPU spike (SystemUI,
-# Settings, PackageManager dexopt) to settle before launching the app under test.
-settle_deadline=$((SECONDS + 30))
+# Wait for boot animation to stop and initial first-boot CPU/GPU burst (SystemUI,
+# fakesystemapp, PackageManager dexopt) to truly settle before launching the app.
+# Checking both 1-minute loadavg and instantaneous runnable thread count across two
+# consecutive polls avoids launching right into a post-boot burst when load1 is still
+# ramping up.
+settle_deadline=$((SECONDS + 45))
+quiet_streak=0
 while ((SECONDS < settle_deadline)); do
   bootanim="$(adb shell getprop init.svc.bootanim 2>/dev/null | tr -d '\r\n' || true)"
-  load1="$(adb shell cat /proc/loadavg 2>/dev/null | awk '{print $1}' | tr -d '\r\n' || true)"
+  load_line="$(adb shell cat /proc/loadavg 2>/dev/null | tr -d '\r\n' || true)"
+  load1="$(printf '%s\n' "$load_line" | awk '{print $1}')"
+  runnable="$(printf '%s\n' "$load_line" | awk '{split($4, a, "/"); print a[1]}')"
   if [[ -z "$bootanim" || "$bootanim" == "stopped" ]]; then
-    if [[ -n "$load1" ]] && awk -v l="$load1" 'BEGIN { exit !(l < 2.5) }'; then
-      echo "[ci-android-emulator] post-boot system settled (load1=${load1})"
-      break
+    if [[ -n "$load1" && -n "$runnable" ]] && awk -v l="$load1" -v r="$runnable" 'BEGIN { exit !(l < 1.5 && r <= 3) }'; then
+      quiet_streak=$((quiet_streak + 1))
+      if ((quiet_streak >= 2)); then
+        echo "[ci-android-emulator] post-boot system settled (load1=${load1}, runnable=${runnable})"
+        break
+      fi
+    else
+      quiet_streak=0
     fi
+  else
+    quiet_streak=0
   fi
   sleep 2
 done
