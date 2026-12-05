@@ -113,6 +113,8 @@ describe("runWorkerMain", () => {
       ...agentBaseEnv,
       ...proxyEnv,
       LIVEKIT_URL: "wss://livekit.example.com",
+      LIVEKIT_API_KEY: "remote-livekit-key",
+      LIVEKIT_API_SECRET: "remote-livekit-secret-not-default",
     };
     let envAtLaunch: NodeJS.ProcessEnv | undefined;
     const runApp = vi.fn(() => {
