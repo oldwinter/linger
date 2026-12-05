@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -57,8 +58,11 @@ func TestPrepareCodexHomeReturnsSandboxArgsAndLeavesConfigAlone(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if want := []string{"-c", `sandbox_mode="danger-full-access"`}; !slices.Equal(args, want) {
+				if want := codexSandboxArgs(runtime.GOOS, false); !slices.Equal(args, want) {
 					t.Fatalf("args = %q, want %q", args, want)
+				}
+				if slices.Contains(args, `sandbox_mode="danger-full-access"`) {
+					t.Fatalf("PrepareCodexHome must not emit danger-full-access: %q", args)
 				}
 				data, _ := os.ReadFile(filepath.Join(home, "config.toml"))
 				if run == 0 {
@@ -87,5 +91,38 @@ func TestPrepareCodexHomeReturnsSandboxArgsAndLeavesConfigAlone(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPrepareCodexHomeUsesReadOnlySandboxModeForReadOnlySweep(t *testing.T) {
+	root := t.TempDir()
+	shared, home := filepath.Join(root, ".codex"), filepath.Join(root, "runtime")
+	if err := os.MkdirAll(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	projection, err := PrepareCodexHome(home, CodexHomeOptions{
+		SharedHome:    shared,
+		UserHome:      root,
+		CodexVersion:  "0.166.0",
+		ReadOnlySweep: true,
+	}, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := codexSandboxArgs(runtime.GOOS, true)
+	if !slices.Equal(projection.Args, want) {
+		t.Fatalf("read_only_sweep args = %q, want %q", projection.Args, want)
+	}
+	if !slices.Contains(projection.Args, `sandbox_mode="read-only"`) {
+		t.Fatalf("expected sandbox_mode=read-only in %q", projection.Args)
+	}
+	// Verify Windows includes unelevated override for both modes.
+	winDefault := codexSandboxArgs("windows", false)
+	if !slices.Equal(winDefault, []string{"-c", `sandbox_mode="workspace-write"`, "-c", `windows.sandbox="unelevated"`}) {
+		t.Fatalf("windows default args = %q", winDefault)
+	}
+	winSweep := codexSandboxArgs("windows", true)
+	if !slices.Equal(winSweep, []string{"-c", `sandbox_mode="read-only"`, "-c", `windows.sandbox="unelevated"`}) {
+		t.Fatalf("windows sweep args = %q", winSweep)
 	}
 }

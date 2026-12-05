@@ -23,6 +23,9 @@ import (
 type CodexHomeOptions struct {
 	SharedHome, UserHome, CodexVersion string
 	CodexCustomArgs                    []string
+	// ReadOnlySweep selects sandbox_mode="read-only" for autonomous Look Around
+	// sweeps instead of workspace-write.
+	ReadOnlySweep bool
 	// ModelsCache names the homes a models cache is seeded from; nil seeds
 	// nothing.
 	ModelsCache *CodexModelsCachePeers
@@ -73,10 +76,11 @@ func PrepareCodexHome(home string, opts CodexHomeOptions, logger *slog.Logger) (
 			}
 		}
 	}
-	// Trusted Host Access launches Codex unsandboxed on every platform. A
-	// Windows elevated sandbox would run shell commands as a separate account
-	// that cannot read the TeamHub CLI or the Agent credential.
-	args := []string{"-c", `sandbox_mode="danger-full-access"`}
+	// Enforce least-privilege Codex sandbox policy: read-only during Look Around
+	// sweeps and workspace-write otherwise (never unconditional danger-full-access).
+	// On Windows, keep the unelevated sandbox mode so shell commands retain read
+	// access to the TeamHub CLI and Agent credential without switching accounts.
+	args := codexSandboxArgs(runtime.GOOS, opts.ReadOnlySweep)
 	files := make(map[string][]byte)
 	references := make(map[string][]byte)
 	jsonConfig, err := readProjectionSource(filepath.Join(opts.SharedHome, "config.json"))
@@ -291,6 +295,19 @@ func codexConfigDigest(settings map[string]any, files, references map[string][]b
 	}
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// codexSandboxArgs returns the daemon-owned `-c` sandbox overrides for Codex.
+func codexSandboxArgs(goos string, readOnlySweep bool) []string {
+	mode := "workspace-write"
+	if readOnlySweep {
+		mode = "read-only"
+	}
+	args := []string{"-c", fmt.Sprintf(`sandbox_mode=%q`, mode)}
+	if goos == "windows" {
+		args = append(args, "-c", `windows.sandbox="unelevated"`)
+	}
+	return args
 }
 
 // codexPersonalInstructionFiles are the instruction files Codex reads from its

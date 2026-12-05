@@ -462,7 +462,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	turn.runCtx = runCtx
 	turn.cancel = cancel
 
-	inv := profileInvocation(program, nil, r.profile.Env)
+	inv := profileInvocation(program, nil, r.profile.Env).WithSandbox(r.profile.SandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup)
 	proc, err := startBYORACPProcess(inv, r.spec, spec.Dir, turn.handleFrame, launchArgs)
 	if err != nil {
 		cancel()

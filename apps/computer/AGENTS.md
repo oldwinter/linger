@@ -240,6 +240,34 @@
 - A wire request never supplies a local path, executable, environment, or
   credential. Resolve canonical workspace grants before invoking an
   installed Runtime provider.
+- Runtime isolation and sandboxing enforce defense-in-depth across every local
+  provider:
+  - `provider.RuntimeSecurityCapabilities` (mirrored in TeamHub Look Around and
+    Agent Service `runner-look-around`) gates `PolicyModeReadOnlySweep` fail-closed
+    with `LOOK_AROUND_RUNTIME_UNSUPPORTED` unless the runtime has hard read-only
+    enforcement (`codex`, `claude`, `pi`, `antigravity`). Cursor discovery accepts
+    only `cursor-agent` (never an unverified bare `agent` binary on `PATH`).
+  - BYOR ACP runtimes (`gemini`, `cursor`, `opencode`, `hermes`) run inside
+    hashed per-`(TenantID, OwnerActorID, AgentID, ScopeID, ProviderType)`
+    isolated `RuntimeHome` directories (`internal/workspace/byor_home.go`) that
+    project only minimal auth files without inheriting host ambient MCP servers
+    or auto-approve settings, and launch with managed safety arguments
+    (`internal/provider/native/byor_acp.go`).
+  - Antigravity projects `settings.json` through a strict JSON allowlist
+    (`internal/workspace/antigravity_home.go`), enforces fail-closed `PreToolUse`
+    hooks across macOS, Linux, and Windows (expanding to `"*"` under
+    `PolicyModeReadOnlySweep` and calling `permission.EvaluateReadOnlySweep`),
+    and seals the managed hook directory read-only (POSIX mode bits and Windows
+    protected DACLs).
+  - Subprocess environments use a minimal allowlist
+    (`internal/computerconfig/environment.go`, with optional validated
+    `env_passthrough` in `computer.json` and per-runtime scoped BYOR API keys),
+    and child runs are wrapped by OS-level sandboxing
+    (`internal/process/sandbox`: macOS Seatbelt, Linux Landlock via
+    `linger-computer-daemon sandbox-exec` with `bwrap` fallback, and Windows
+    DACL sealing plus restricted token support), while Codex launches with
+    `sandbox_mode="read-only"` during `read_only_sweep` and
+    `sandbox_mode="workspace-write"` otherwise.
 - The `feishu_mail` Computer tool (`localtools.FeishuMail`) runs the owner's
   own lark-cli for TeamHub's Feishu Mail. It finds lark-cli where Runtime
   discovery looks (`provider.ExecutableCandidates`: PATH, `~/.local/bin`,

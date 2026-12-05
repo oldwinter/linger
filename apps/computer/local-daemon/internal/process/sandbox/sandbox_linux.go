@@ -4,6 +4,8 @@ package sandbox
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -159,38 +161,39 @@ func ApplyCurrentProcess(policy Policy) error {
 	readable := canonicalList(policy.ReadablePaths)
 	writable := canonicalList(policy.WritablePaths)
 
-	systemReadOnly := []string{
-		"/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32",
-		"/etc", "/opt", "/nix", "/run", "/proc", "/sys",
-	}
-	if exe, exeErr := os.Executable(); exeErr == nil && exe != "" {
-		systemReadOnly = append(systemReadOnly, resolvePathPreserveMissing(exe))
-	}
-
-	// Grant read+exec on standard system directories without exposing denied subtrees.
-	for _, sysPath := range systemReadOnly {
-		if err := addAllowedTree(fd, sysPath, denied, readDir, readFile); err != nil {
+	if policy.ReadOnlySweep {
+		// Read-only sweep: allow reading the filesystem (excluding DeniedPaths)
+		// so binaries, libraries, and workspaces stay readable while restricting
+		// writes strictly to WritablePaths and standard character/PTY devices.
+		if err := addAllowedTree(fd, "/", denied, readDir, readFile); err != nil {
 			return err
 		}
-	}
-	// Grant standard character devices.
-	for _, devPath := range []string{"/dev/zero", "/dev/urandom", "/dev/random", "/dev/fd"} {
-		_ = addLandlockPathRule(fd, devPath, readDir, readFile)
-	}
-	_ = addLandlockPathRule(fd, "/dev/null", writeDir, writeFile)
-
-	// Grant read-only access on ReadOnlyPaths and ReadablePaths (excluding DeniedPaths).
-	for _, roPath := range slices.Concat(readOnly, readable) {
-		if err := addAllowedTree(fd, roPath, denied, readDir, readFile); err != nil {
+		for _, roPath := range slices.Concat(readOnly, readable) {
+			if err := addAllowedTree(fd, roPath, denied, readDir, readFile); err != nil {
+				return err
+			}
+		}
+		writeExcluded := slices.Concat(denied, readOnly)
+		for _, wPath := range writable {
+			if err := addAllowedTree(fd, wPath, writeExcluded, writeDir, writeFile); err != nil {
+				return err
+			}
+		}
+		for _, devPath := range []string{"/dev/null", "/dev/tty", "/dev/ptmx", "/dev/pts"} {
+			_ = addLandlockPathRule(fd, devPath, writeDir, writeFile)
+		}
+	} else {
+		// Standard mode: preserve normal host execution (including PTYs, temp,
+		// workspace, and isolated RuntimeHome) while enforcing read-only seals
+		// on ReadOnlyPaths and total read/write denial on DeniedPaths.
+		writeExcluded := slices.Concat(denied, readOnly)
+		if err := addAllowedTree(fd, "/", writeExcluded, writeDir, writeFile); err != nil {
 			return err
 		}
-	}
-
-	// Grant read+write access on WritablePaths (excluding DeniedPaths and ReadOnlyPaths).
-	writeExcluded := slices.Concat(denied, readOnly)
-	for _, wPath := range writable {
-		if err := addAllowedTree(fd, wPath, writeExcluded, writeDir, writeFile); err != nil {
-			return err
+		for _, roPath := range slices.Concat(readOnly, readable) {
+			if err := addAllowedTree(fd, roPath, denied, readDir, readFile); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -239,10 +242,37 @@ func WrapCommand(ctx context.Context, policy Policy, name string, args ...string
 	if err != nil {
 		return nil, err
 	}
-	bwrapArgs := []string{"--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"}
-	for _, p := range canonicalList(policy.WritablePaths) {
-		if _, statErr := os.Stat(p); statErr == nil {
-			bwrapArgs = append(bwrapArgs, "--bind", p, p)
+	bwrapArgs := buildBwrapArgs(policy, resolvedBin, args)
+	return exec.CommandContext(ctx, bwrapPath, bwrapArgs...), nil
+}
+
+func buildBwrapArgs(policy Policy, resolvedBin string, targetArgs []string) []string {
+	bwrapArgs := []string{"--die-with-parent"}
+	if policy.ReadOnlySweep {
+		bwrapArgs = append(bwrapArgs, "--ro-bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc")
+		if _, err := os.Stat("/dev/pts"); err == nil {
+			bwrapArgs = append(bwrapArgs, "--dev-bind", "/dev/pts", "/dev/pts")
+		}
+		if _, err := os.Stat("/sys"); err == nil {
+			bwrapArgs = append(bwrapArgs, "--ro-bind", "/sys", "/sys")
+		}
+		for _, p := range canonicalList(policy.WritablePaths) {
+			if _, statErr := os.Stat(p); statErr == nil {
+				bwrapArgs = append(bwrapArgs, "--bind", p, p)
+			}
+		}
+	} else {
+		bwrapArgs = append(bwrapArgs, "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc")
+		if _, err := os.Stat("/dev/pts"); err == nil {
+			bwrapArgs = append(bwrapArgs, "--dev-bind", "/dev/pts", "/dev/pts")
+		}
+		if _, err := os.Stat("/sys"); err == nil {
+			bwrapArgs = append(bwrapArgs, "--ro-bind", "/sys", "/sys")
+		}
+		for _, mount := range []string{"/tmp", "/run", "/dev/shm"} {
+			if _, err := os.Stat(mount); err == nil {
+				bwrapArgs = append(bwrapArgs, "--bind", mount, mount)
+			}
 		}
 	}
 	for _, p := range canonicalList(policy.ReadOnlyPaths) {
@@ -251,13 +281,101 @@ func WrapCommand(ctx context.Context, policy Policy, name string, args ...string
 		}
 	}
 	for _, p := range canonicalList(policy.DeniedPaths) {
-		if info, statErr := os.Stat(p); statErr == nil && info.IsDir() {
+		info, statErr := os.Stat(p)
+		if statErr != nil {
+			continue
+		}
+		if info.IsDir() {
 			bwrapArgs = append(bwrapArgs, "--tmpfs", p)
+		} else {
+			bwrapArgs = append(bwrapArgs, "--ro-bind", "/dev/null", p)
 		}
 	}
 	bwrapArgs = append(bwrapArgs, "--", resolvedBin)
-	bwrapArgs = append(bwrapArgs, args...)
-	return exec.CommandContext(ctx, bwrapPath, bwrapArgs...), nil
+	bwrapArgs = append(bwrapArgs, targetArgs...)
+	return bwrapArgs
+}
+
+func hasActiveBwrapRules(policy Policy) bool {
+	if policy.ReadOnlySweep {
+		return true
+	}
+	for _, p := range canonicalList(policy.ReadOnlyPaths) {
+		if _, err := os.Lstat(p); err == nil {
+			return true
+		}
+	}
+	for _, p := range canonicalList(policy.DeniedPaths) {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func applyPlatform(cmd *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, error) {
+	caps := Probe()
+	if !caps.Available {
+		return Applied{
+			Enforced:       false,
+			Backend:        BackendNone,
+			FallbackReason: caps.DegradedReason,
+		}, nil
+	}
+	targetPath, targetArgs, err := resolveCommandPath(cmd)
+	if err != nil {
+		return Applied{}, err
+	}
+
+	if caps.Backend == BackendLandlock && strings.TrimSpace(opts.HelperExecutable) != "" {
+		rawJSON, err := json.Marshal(policy)
+		if err != nil {
+			return Applied{}, fmt.Errorf("marshal landlock policy: %w", err)
+		}
+		encoded := base64.RawURLEncoding.EncodeToString(rawJSON)
+		wrappedArgs := make([]string, 0, len(opts.HelperLeadingArgs)+len(targetArgs)+5)
+		wrappedArgs = append(wrappedArgs, opts.HelperExecutable)
+		wrappedArgs = append(wrappedArgs, opts.HelperLeadingArgs...)
+		wrappedArgs = append(wrappedArgs, "--policy-json", encoded, "--", targetPath)
+		wrappedArgs = append(wrappedArgs, targetArgs...)
+		cmd.Path = opts.HelperExecutable
+		cmd.Args = wrappedArgs
+		return Applied{
+			Enforced: true,
+			Backend:  BackendLandlock,
+		}, nil
+	}
+
+	if hasActiveBwrapRules(policy) {
+		if bwrapPath := probeBwrapBinary(); bwrapPath != "" {
+			bwrapArgs := buildBwrapArgs(policy, targetPath, targetArgs)
+			cmd.Path = bwrapPath
+			cmd.Args = append([]string{bwrapPath}, bwrapArgs...)
+			return Applied{
+				Enforced: true,
+				Backend:  BackendBubblewrap,
+			}, nil
+		}
+	}
+
+	reason := caps.DegradedReason
+	if reason == "" {
+		reason = "landlock helper executable is not configured"
+	}
+	return Applied{
+		Enforced:       false,
+		Backend:        BackendNone,
+		FallbackReason: reason,
+	}, nil
+}
+
+func runHelperPlatform(policy Policy, target string, targetArgs []string) int {
+	argv := append([]string{target}, targetArgs...)
+	if err := ExecSandboxed(policy, target, argv, os.Environ()); err != nil {
+		fmt.Fprintf(os.Stderr, "sandbox-exec: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func canonicalList(paths []string) []string {

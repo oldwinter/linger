@@ -128,7 +128,7 @@ func codexLaunch(profile Profile, spec RunSpec, executable, home, key string, at
 			}
 		}
 	}
-	inv := profileInvocation(executable, nil, profile.Env)
+	inv := profileInvocation(executable, nil, profile.Env).WithSandbox(profile.SandboxPolicy, profile.SandboxApplyOptions, profile.OnSandboxCleanup)
 	procCtx, cancel := context.WithCancel(context.Background())
 	cmd := ownedCommand(procCtx, inv, args...)
 	cmd.Dir = spec.Dir

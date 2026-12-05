@@ -137,6 +137,12 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 
 func TestSandboxEnforcesReadOnlyManagedHooksAndBlocksSensitiveSSHRead(t *testing.T) {
 	caps := Probe()
+	if runtime.GOOS == "windows" {
+		if !caps.Available || caps.Backend != BackendWindowsACLJob {
+			t.Fatalf("expected Windows DACL sandbox backend on windows, got %+v", caps)
+		}
+		return
+	}
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		if caps.Available {
 			t.Fatalf("unexpected available sandbox on %s: %+v", runtime.GOOS, caps)
@@ -240,5 +246,70 @@ func TestSandboxEnforcesReadOnlyManagedHooksAndBlocksSensitiveSSHRead(t *testing
 	}
 	if report.WriteOpTempErr != "" {
 		t.Fatalf("writing to OperationTemp must succeed, got err=%s", report.WriteOpTempErr)
+	}
+}
+
+func TestApplyAndRunHelperValidation(t *testing.T) {
+	if _, err := Apply(nil, Policy{}, ApplyOptions{}); err == nil {
+		t.Fatal("expected error for nil command")
+	}
+	if _, err := Apply(exec.Command("echo"), Policy{ReadOnlyPaths: []string{"relative/path"}}, ApplyOptions{}); err == nil {
+		t.Fatal("expected error for relative read-only path")
+	}
+
+	if code := RunHelper(nil); code == 0 {
+		t.Fatal("expected non-zero exit for empty RunHelper args")
+	}
+	if code := RunHelper([]string{"--policy-json", "not-valid-base64!!!", "--", "/bin/true"}); code == 0 {
+		t.Fatal("expected non-zero exit for invalid base64 policy")
+	}
+
+	caps := Probe()
+	if !caps.Available {
+		t.Skipf("OS sandbox unavailable: %s", caps.DegradedReason)
+	}
+
+	root := t.TempDir()
+	hookDir := filepath.Join(root, "hooks")
+	if err := os.MkdirAll(hookDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hookFile := filepath.Join(hookDir, "hooks.json")
+	if err := os.WriteFile(hookFile, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy := StandardPolicy(root, root, root, hookDir)
+
+	switch runtime.GOOS {
+	case "darwin":
+		cmd := exec.Command("/usr/bin/true")
+		applied, err := Apply(cmd, policy, ApplyOptions{RequireEnforcement: true})
+		if err != nil {
+			t.Fatalf("Apply(darwin): %v", err)
+		}
+		if !applied.Enforced || applied.Backend != BackendSeatbelt {
+			t.Fatalf("Apply(darwin) = %+v, want enforced seatbelt", applied)
+		}
+		if cmd.Path != "/usr/bin/sandbox-exec" {
+			t.Fatalf("cmd.Path = %q, want /usr/bin/sandbox-exec", cmd.Path)
+		}
+	case "linux":
+		if caps.Backend == BackendLandlock {
+			cmd := exec.Command("/bin/true")
+			applied, err := Apply(cmd, policy, ApplyOptions{
+				HelperExecutable:   "/usr/local/bin/linger-computer-daemon",
+				HelperLeadingArgs:  []string{"sandbox-exec"},
+				RequireEnforcement: true,
+			})
+			if err != nil {
+				t.Fatalf("Apply(linux/landlock): %v", err)
+			}
+			if !applied.Enforced || applied.Backend != BackendLandlock {
+				t.Fatalf("Apply(linux/landlock) = %+v, want enforced landlock", applied)
+			}
+			if cmd.Path != "/usr/local/bin/linger-computer-daemon" || len(cmd.Args) < 5 || cmd.Args[1] != "sandbox-exec" || cmd.Args[2] != "--policy-json" {
+				t.Fatalf("unexpected landlock helper cmd: path=%q args=%v", cmd.Path, cmd.Args)
+			}
+		}
 	}
 }
