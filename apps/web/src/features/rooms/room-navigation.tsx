@@ -357,7 +357,10 @@ export function RoomNavigation({
               badgeTone={actionCenterBadgeTone}
               count={liveOpsCount}
               expanded={railExpanded}
-              onClick={() => setActionCenterOpen((open) => !open)}
+              onClick={() => {
+                if (!actionCenterOpen) onCloseMobile();
+                setActionCenterOpen((open) => !open);
+              }}
               ref={actionCenterButtonRef}
             />
             <RailSearchButton

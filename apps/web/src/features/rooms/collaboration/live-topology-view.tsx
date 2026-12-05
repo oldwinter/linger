@@ -49,23 +49,23 @@ import {
 import { liveTopologyMessages as m } from "./live-topology.messages";
 
 const STATE_RING_CLASSES: Record<LiveTopologyNodeState, string> = {
-  needs_you: "border-app-danger/80 bg-app-danger/5",
-  working: "border-emerald-500/80 bg-emerald-500/5",
-  waiting: "border-amber-500/80 bg-amber-500/5",
+  needs_you: "border-app-danger/80 bg-(--app-status-danger-surface)",
+  working: "border-app-success/75 bg-(--app-status-success-surface)",
+  waiting: "border-app-warning/75 bg-(--app-status-warning-surface)",
   idle: "border-app-border bg-app-surface",
 };
 
 const STATE_DOT_CLASSES: Record<LiveTopologyNodeState, string> = {
   needs_you: "bg-app-danger",
-  working: "bg-emerald-500 animate-pulse motion-reduce:animate-none",
-  waiting: "bg-amber-500",
+  working: "bg-app-success animate-pulse motion-reduce:animate-none",
+  waiting: "bg-app-warning",
   idle: "bg-app-border-strong",
 };
 
 const STATE_BADGE_CLASSES: Record<LiveTopologyNodeState, string> = {
-  needs_you: "bg-app-danger/15 text-app-danger",
-  working: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300",
-  waiting: "bg-amber-500/15 text-amber-700 dark:text-amber-300",
+  needs_you: "bg-(--app-status-danger-surface) text-(--app-status-danger-text)",
+  working: "bg-(--app-status-success-surface) text-(--app-status-success-text)",
+  waiting: "bg-(--app-status-warning-surface) text-(--app-status-warning-text)",
   idle: "bg-muted text-app-muted",
 };
 
@@ -325,16 +325,16 @@ export function LiveTopologyView({
 
       {/* Live execution telemetry summary strip */}
       <div className="mx-3 mb-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+        <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-success-surface) px-2 py-0.5 font-medium text-(--app-status-success-text)">
           <Icon icon={Activity01Icon} size={11} />
           {t(m.summaryWorking, { count: topology.summary.workingCount })}
         </span>
-        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-2 py-0.5 font-medium text-amber-700 dark:text-amber-300">
+        <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-warning-surface) px-2 py-0.5 font-medium text-(--app-status-warning-text)">
           <Icon icon={Clock01Icon} size={11} />
           {t(m.summaryWaiting, { count: topology.summary.waitingCount })}
         </span>
         {topology.summary.needsYouCount > 0 ? (
-          <span className="inline-flex items-center gap-1 rounded-full bg-app-danger/12 px-2 py-0.5 font-medium text-app-danger">
+          <span className="inline-flex items-center gap-1 rounded-full bg-(--app-status-danger-surface) px-2 py-0.5 font-medium text-(--app-status-danger-text)">
             <Icon icon={Alert02Icon} size={11} />
             {t(m.summaryNeedsYou, { count: topology.summary.needsYouCount })}
           </span>
@@ -607,11 +607,11 @@ export function LiveTopologyView({
           role="group"
         >
           <span className="inline-flex items-center gap-1">
-            <span className="size-2 rounded-full bg-emerald-500" />
+            <span className="size-2 rounded-full bg-app-success" />
             {t(m.statusWorking)}
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="size-2 rounded-full bg-amber-500" />
+            <span className="size-2 rounded-full bg-app-warning" />
             {t(m.statusWaiting)}
           </span>
           <span className="inline-flex items-center gap-1">
@@ -884,7 +884,7 @@ function TaskSummaryRow({ task }: { task: LiveTopologyTaskSummary }) {
         </span>
       </div>
       {task.waitReason ? (
-        <p className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-300">
+        <p className="mt-0.5 text-[11px] text-(--app-status-warning-text)">
           {t(m.waitReasonLabel, { reason: task.waitReason })}
         </p>
       ) : null}

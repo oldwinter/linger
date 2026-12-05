@@ -19,6 +19,7 @@ import { translate } from "@/i18n/language";
 import { roomListMessages } from "./room-list.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
 import type { TenantRunningTask } from "./use-room-activity";
+import { RoomRunningTasksBadge } from "./working-now-strip";
 
 import {
   TeamHubRuntimeProvider,
@@ -3472,5 +3473,77 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
     expect(
       within(dupDialog).getByText("A section with this name already exists."),
     ).toBeVisible();
+  });
+
+  it("portals RoomRunningTasksBadge popover inside an open modal dialog and clamps tall popovers inside the viewport", () => {
+    const tasks: TenantRunningTask[] = Array.from(
+      { length: 5 },
+      (_, index) => ({
+        assignee_agent_id: `agent-${index}`,
+        assignee_name: `Specialist ${index}`,
+        origin_room_id: "room-bottom",
+        started_at: "2026-07-24T10:00:00Z",
+        status: "running",
+        task_id: `task-clamp-${index}`,
+        title: `Long task #${index}`,
+        work_item_id: `wi-clamp-${index}`,
+      }),
+    );
+
+    const originalInnerHeight = window.innerHeight;
+    const originalInnerWidth = window.innerWidth;
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      value: 800,
+    });
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 1280,
+    });
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.dataset.testid === "room-running-tasks-badge") {
+          return new DOMRect(200, 720, 36, 20);
+        }
+        if (this.dataset.testid === "room-running-tasks-popover") {
+          return new DOMRect(0, 0, 288, 520);
+        }
+        return new DOMRect(0, 0, 0, 0);
+      });
+
+    try {
+      renderInDocument(
+        <dialog open data-testid="mobile-drawer-host">
+          <RoomRunningTasksBadge
+            now={Date.parse("2026-07-24T10:05:00Z")}
+            roomName="Bottom Room"
+            tasks={tasks}
+          />
+        </dialog>,
+      );
+
+      const badge = screen.getByTestId("room-running-tasks-badge");
+      fireEvent.mouseEnter(badge);
+
+      const popover = screen.getByTestId("room-running-tasks-popover");
+      const dialog = screen.getByTestId("mobile-drawer-host");
+      // Must stay inside the open top-layer <dialog> so mobile drawers never hide it.
+      expect(dialog.contains(popover)).toBe(true);
+      // 800 viewport - 520 measured height - 12 margin = 268 max top.
+      expect(Number.parseFloat(popover.style.top)).toBeLessThanOrEqual(268);
+      expect(Number.parseFloat(popover.style.top)).toBeGreaterThanOrEqual(12);
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        value: originalInnerHeight,
+      });
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: originalInnerWidth,
+      });
+    }
   });
 });

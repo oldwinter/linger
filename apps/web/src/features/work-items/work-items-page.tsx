@@ -948,7 +948,7 @@ function WorkItemsLoadedView({
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {staleNonRunningTasks.length > 0 && !filtersHideBoard ? (
             <div
-              className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-muted/40 px-4 py-2 text-xs sm:px-5"
+              className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-app-border bg-muted/40 px-5 py-2 text-xs sm:px-8"
               data-testid="stale-tasks-cleanup-banner"
               role="region"
             >
@@ -1201,7 +1201,7 @@ function WorkItemsLoadedView({
             { count: batchConfirm.items.length },
           )}
         >
-          <p className="text-sm text-app-muted">
+          <p className="px-5 py-4 text-sm leading-6 text-app-muted">
             {t(
               batchConfirm.kind === "resolve"
                 ? vm.confirmResolveDescription
@@ -1624,7 +1624,10 @@ function WorkItemSelectionBar({
   return (
     <div
       aria-label={t(m.selectionLabel)}
-      className="flex shrink-0 flex-wrap items-center gap-2 border-b border-app-border px-4 py-2 text-sm sm:px-5"
+      className={cn(
+        "flex shrink-0 flex-wrap items-center gap-2 border-b border-app-border px-5 py-2 text-sm sm:px-8",
+        !hasSelection && selection.outcome ? "bg-app-surface-soft/50" : "",
+      )}
       role="group"
     >
       {hasSelection ? (
@@ -1708,10 +1711,12 @@ function WorkItemSelectionBar({
         </Button>
       ) : null}
       {selection.outcome ? (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2.5">
           <p
             className={
-              selection.outcome.failed ? "text-app-danger" : "text-app-muted"
+              selection.outcome.failed
+                ? "font-medium text-app-danger"
+                : "font-medium text-app-ink"
             }
             role={selection.outcome.failed ? "alert" : "status"}
           >
@@ -1724,7 +1729,7 @@ function WorkItemSelectionBar({
               loading={selection.undoing}
               onClick={() => void selection.undo()}
               size="compact"
-              tone="ghost"
+              tone="secondary"
             >
               {t(selection.undoing ? vm.undoing : vm.undoAction)}
             </Button>

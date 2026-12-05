@@ -3,6 +3,7 @@ import { useT, useTranslation } from "@/i18n/use-translation";
 import { formatDateTime } from "@/lib/date-format";
 import {
   type PropsWithChildren,
+  type ReactNode,
   useEffect,
   useState,
   useSyncExternalStore,
@@ -139,10 +140,12 @@ function DirectPeerAvailability({
 
 export function RoomComposerDock({
   children,
+  floatingHeader,
   onRetry,
   outboxError,
   state,
 }: PropsWithChildren<{
+  floatingHeader?: ReactNode;
   onRetry: () => void;
   outboxError?: string;
   state: ReturnType<typeof projectDirectPeerState>;
@@ -155,6 +158,7 @@ export function RoomComposerDock({
   }
   return (
     <div className="room-composer-dock shrink-0 px-3">
+      {!state.deleted ? floatingHeader : null}
       {outboxError && dismissedOutboxError !== outboxError ? (
         <ChatComposerNotice
           onDismiss={() => setDismissedOutboxError(outboxError)}

@@ -153,6 +153,15 @@ export function RoomChatComposerSection({
 
   return room.participation === "left" ? null : (
     <RoomComposerDock
+      floatingHeader={
+        <BackgroundTasksIndicator
+          client={client}
+          dockVisible={dockVisible || reserveDockSlot}
+          roomId={roomId}
+          tasks={backgroundTasks}
+          tenantId={tenantId}
+        />
+      }
       onRetry={() => void agentDirectory.refetch()}
       outboxError={delivery.outboxError}
       state={directPeerState}
@@ -182,13 +191,6 @@ export function RoomChatComposerSection({
             agentAvailability.refetch(),
           ])
         }
-      />
-      <BackgroundTasksIndicator
-        client={client}
-        dockVisible={dockVisible || reserveDockSlot}
-        roomId={roomId}
-        tasks={backgroundTasks}
-        tenantId={tenantId}
       />
       {reserveDockSlot ? (
         // Keep the status-dock slot steady while dictation runs so starting and

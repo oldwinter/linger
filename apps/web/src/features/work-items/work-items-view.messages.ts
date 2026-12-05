@@ -77,10 +77,16 @@ export const workItemsViewMessages = defineMessages("workItemsView", {
     one: "{count} stopped or failed task is still open.",
     other: "{count} stopped or failed tasks are still open.",
   },
-  confirmResolveTitle: "Mark {count} items complete?",
+  confirmResolveTitle: {
+    one: "Mark {count} item complete?",
+    other: "Mark {count} items complete?",
+  },
   confirmResolveDescription:
     "Non-running items will be marked completed and moved to the Completed tab. You can undo this right away.",
-  confirmArchiveTitle: "Archive {count} items?",
+  confirmArchiveTitle: {
+    one: "Archive {count} item?",
+    other: "Archive {count} items?",
+  },
   confirmArchiveDescription:
     "Archived items leave the default view until the Archived filter is on. You can undo this right away.",
   undoAction: "Undo",

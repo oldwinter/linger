@@ -131,12 +131,19 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
             ceiling: ceilingText,
             total: totalText,
           })}
-          className="flex h-2.5 w-full overflow-hidden rounded-full bg-muted"
+          className="relative flex h-2.5 w-full overflow-hidden rounded-full bg-muted"
           role="img"
         >
+          {budget.hostReservePercent > 0 ? (
+            <span
+              className="pointer-events-none absolute inset-y-0 right-0 bg-muted-foreground/20"
+              style={{ width: `${budget.hostReservePercent}%` }}
+              title={t(m.multimodalLegendReserve, { size: reserveText })}
+            />
+          ) : null}
           {budget.pinnedPercent > 0 ? (
             <span
-              className="h-full border-r border-card bg-lichen-500"
+              className="relative z-10 h-full shrink-0 border-r border-card bg-lichen-500"
               style={{ width: `${budget.pinnedPercent}%` }}
               title={t(m.multimodalLegendPinned, { size: pinnedText })}
             />
@@ -144,24 +151,17 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
           {budget.llmPercent > 0 ? (
             <span
               className={cn(
-                "h-full border-r border-card",
+                "relative z-10 h-full shrink-0 border-r border-card",
                 budget.overSafeCeiling ? "bg-app-warning" : "bg-rain-500",
               )}
               style={{ width: `${budget.llmPercent}%` }}
               title={t(m.multimodalLegendLlm, { size: llmText })}
             />
           ) : null}
-          {budget.hostReservePercent > 0 ? (
-            <span
-              className="ml-auto h-full bg-muted-foreground/20"
-              style={{ width: `${budget.hostReservePercent}%` }}
-              title={t(m.multimodalLegendReserve, { size: reserveText })}
-            />
-          ) : null}
         </div>
         <span
           aria-hidden
-          className="pointer-events-none absolute -top-0.5 h-3.5 w-0.5 -translate-x-1/2 rounded-full bg-app-danger"
+          className="pointer-events-none absolute -top-0.5 z-20 h-3.5 w-0.5 -translate-x-1/2 rounded-full bg-app-danger"
           style={{ left: `${budget.safeCeilingPercent}%` }}
           title={t(m.multimodalLegendCeiling, { ceiling: ceilingText })}
         />
@@ -196,9 +196,9 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
       </div>
 
       <div className="mt-3.5 grid gap-2.5 sm:grid-cols-2">
-        <div className="rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
+        <div className="min-w-0 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-foreground">
+            <span className="min-w-0 truncate text-xs font-medium text-foreground">
               {t(m.multimodalGroupResidentTitle)}
             </span>
             <StrategyPill
@@ -206,7 +206,7 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
               label={strategyLabel("coexist", t)}
             />
           </div>
-          <p className="mt-1 truncate text-[11px] font-medium text-foreground/85">
+          <p className="mt-1 break-words text-[11px] leading-snug font-medium text-foreground/85">
             {t(m.multimodalGroupResidentModels)}
           </p>
           <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
@@ -214,9 +214,9 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
           </p>
         </div>
 
-        <div className="rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
+        <div className="min-w-0 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-foreground">
+            <span className="min-w-0 truncate text-xs font-medium text-foreground">
               {t(m.multimodalGroupLlmTitle)}
             </span>
             <StrategyPill
@@ -235,7 +235,7 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
             />
           </div>
           <p className="mt-1 flex items-center justify-between gap-2 text-[11px] font-medium text-foreground/85">
-            <span className="truncate">{llmSummary}</span>
+            <span className="min-w-0 truncate">{llmSummary}</span>
             <span className="shrink-0 tabular-nums text-muted-foreground">
               {llmText}
             </span>
@@ -247,9 +247,9 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
           </p>
         </div>
 
-        <div className="rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
+        <div className="min-w-0 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-foreground">
+            <span className="min-w-0 truncate text-xs font-medium text-foreground">
               {t(m.multimodalGroupImageTitle)}
             </span>
           </div>
@@ -279,9 +279,9 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
           </p>
         </div>
 
-        <div className="rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
+        <div className="min-w-0 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-foreground">
+            <span className="min-w-0 truncate text-xs font-medium text-foreground">
               {t(m.multimodalGroupVideoTitle)}
             </span>
             <StrategyPill
@@ -290,7 +290,7 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
             />
           </div>
           <p className="mt-1 flex items-center justify-between gap-2 text-[11px] font-medium text-foreground/85">
-            <span className="truncate">{budget.videoPreset.name}</span>
+            <span className="min-w-0 truncate">{budget.videoPreset.name}</span>
             <span className="shrink-0 tabular-nums text-muted-foreground">
               {t(m.multimodalPeakSize, {
                 size: formatGigabytes(budget.videoPreset.peakBytes, t),

@@ -128,7 +128,7 @@ export function SidebarSectionHeader({
       ) : null}
 
       {isCustom && onRename && onDelete ? (
-        <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover/section:opacity-100 group-focus-within/section:opacity-100 has-[[aria-expanded='true']]:opacity-100 max-md:opacity-100">
+        <div className="flex shrink-0 items-center transition-opacity duration-150 md:-ml-1 md:w-0 md:overflow-hidden md:opacity-0 md:group-hover/section:ml-0 md:group-hover/section:w-5 md:group-hover/section:opacity-100 md:group-focus-within/section:ml-0 md:group-focus-within/section:w-5 md:group-focus-within/section:opacity-100 md:has-[[aria-expanded='true']]:ml-0 md:has-[[aria-expanded='true']]:w-5 md:has-[[aria-expanded='true']]:opacity-100">
           <ActionMenu
             buttonClassName="flex size-5 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-foreground/5 hover:text-foreground aria-expanded:bg-foreground/5 aria-expanded:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             items={[

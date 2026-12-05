@@ -129,14 +129,32 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
     expect(standbyBudget?.videoPreset.strategy).toBe("exclusive_lease");
   });
 
-  it("shows over-ceiling status when loaded models exceed the 15.5 GiB safe ceiling", () => {
+  it("shows over-ceiling status when loaded models exceed the 15.5 GiB safe ceiling and anchors system reserve without shrinking usage bars", () => {
     const view = mac24GbView({
       id: "qwen3.6-35b-a3b-oq3e",
       memoryGb: 16.5,
       name: "Qwen3.6-35B-A3B-oQ3e",
     });
-    render(<MultimodalBudgetSection view={view} />);
+    const { container } = render(<MultimodalBudgetSection view={view} />);
     expect(screen.getByText("Above safe ceiling")).toBeVisible();
+
+    const reserveSegment = container.querySelector<HTMLElement>(
+      '[title*="System reserve"]',
+    );
+    const llmSegment = container.querySelector<HTMLElement>(
+      '[title*="Primary LLM"]',
+    );
+    expect(reserveSegment?.className).toContain("right-0");
+    expect(llmSegment?.className).toContain("shrink-0");
+
+    // Every modality grid card must carry min-w-0 so narrow viewports never overflow horizontally.
+    const cards = container.querySelectorAll(
+      "[data-multimodal-budget] .grid > div",
+    );
+    expect(cards.length).toBe(4);
+    for (const card of cards) {
+      expect(card.className).toContain("min-w-0");
+    }
   });
 
   it("renders Simplified Chinese terminology cleanly", async () => {
