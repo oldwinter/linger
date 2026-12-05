@@ -1,6 +1,10 @@
 package mobilegateway
 
-import "testing"
+import (
+	"encoding/json"
+	"net/http"
+	"testing"
+)
 
 func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T) {
 	allowedCases := []struct {
@@ -54,10 +58,89 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"GET", "/v1/voice-companion/voices"},
 		{"DELETE", "/v1/voice-companion/briefings/brief_1/chapters/0/audio"},
 		{"GET", "/v0/tenants/tenant_1/studio/timelapse"},
+		// Path traversal, duplicate slashes, trailing slashes, encoded delimiters, and control chars.
+		{"GET", "///v0/me///"},
+		{"GET", "/v0/me/"},
+		{"GET", "/v0//me"},
+		{"GET", "/v0/rooms/./members"},
+		{"GET", "/v0/rooms/../members"},
+		{"GET", "/v0/rooms/r1..r2/members"},
+		{"GET", "/v0/rooms/%2e%2e/members"},
+		{"GET", "/v0/rooms/r1%2fadmin/members"},
+		{"GET", "/v0/rooms/r1%5cadmin/members"},
+		{"GET", "/v0/rooms/r1\\admin/members"},
+		{"GET", "/v0/rooms/r1%00/members"},
+		{"GET", "/v0/rooms/r1\n/members"},
+		{"GET", "/v0/me?foo=bar"},
 	}
 	for _, tc := range deniedCases {
 		if allowed(tc.method, tc.path) {
 			t.Errorf("expected %s %s to be blocked", tc.method, tc.path)
 		}
+	}
+}
+
+func TestDispatchStripsXLingerHeadersAndRejectsEncodedPathTraversal(t *testing.T) {
+	var seenHeaders http.Header
+	g := newTestGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHeaders = r.Header.Clone()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}), &fakePhones{known: map[string]Phone{}, invites: map[string]bool{"inv": true}})
+
+	phone, _ := startSession(t, g, helloPayload{Type: "pair", Invite: "inv"}, phoneKey(t))
+
+	// 1. Valid route strips X-Linger-* and X-Forwarded-* headers while keeping benign headers.
+	head1, _ := json.Marshal(requestHead{
+		Method: "GET",
+		Path:   "/v0/me",
+		Headers: map[string][]string{
+			"X-Linger-Internal": {"spoofed"},
+			"x-linger-actor-id": {"actor_spoof"},
+			"X-Forwarded-For":   {"1.2.3.4"},
+			"X-Forwarded-User":  {"admin"},
+			"Authorization":     {"Bearer evil"},
+			"Accept":            {"application/json"},
+			"Idempotency-Key":   {"idem_123"},
+		},
+	})
+	phone.write(frameRequest, 1, head1)
+	resp1, body1 := phone.response(1)
+	if resp1.Status != http.StatusOK || body1 != "ok" {
+		t.Fatalf("valid dispatch status=%d body=%q", resp1.Status, body1)
+	}
+	for _, forbidden := range []string{"X-Linger-Internal", "X-Linger-Actor-Id", "X-Forwarded-For", "X-Forwarded-User", "Authorization"} {
+		if got := seenHeaders.Get(forbidden); got != "" {
+			t.Fatalf("header %s leaked to TeamHub handler: %q", forbidden, got)
+		}
+	}
+	if seenHeaders.Get("Idempotency-Key") != "idem_123" {
+		t.Fatalf("expected benign Idempotency-Key preserved, got %q", seenHeaders.Get("Idempotency-Key"))
+	}
+
+	// 2. Percent-encoded traversal in raw path is blocked with 404 before reaching TeamHub.
+	seenHeaders = nil
+	head2, _ := json.Marshal(requestHead{
+		Method: "GET",
+		Path:   "/v0/rooms/%2e%2e/members",
+	})
+	phone.write(frameRequest, 3, head2)
+	resp2, _ := phone.response(3)
+	if resp2.Status != http.StatusNotFound {
+		t.Fatalf("encoded traversal status=%d want 404", resp2.Status)
+	}
+	if seenHeaders != nil {
+		t.Fatalf("encoded traversal reached upstream TeamHub handler")
+	}
+
+	// 3. Duplicate slashes are blocked with 404.
+	head3, _ := json.Marshal(requestHead{
+		Method: "GET",
+		Path:   "///v0/me///",
+	})
+	phone.write(frameRequest, 5, head3)
+	resp3, _ := phone.response(5)
+	if resp3.Status != http.StatusNotFound {
+		t.Fatalf("duplicate slash status=%d want 404", resp3.Status)
 	}
 }

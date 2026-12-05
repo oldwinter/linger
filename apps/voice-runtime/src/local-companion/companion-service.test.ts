@@ -6,6 +6,10 @@ import { requestUrlText } from "@linger/service-kit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  BriefingPodcastProducer,
+  HttpLoopbackLlmClient,
+} from "./briefing-podcast.js";
+import {
   startCompanionHttpServer,
   VOICE_COMPANION_BASE_PATH,
   VoiceCompanionService,
@@ -14,6 +18,8 @@ import {
 import { VoiceCompanionError } from "./loopback.js";
 import {
   encodeMonoWav16,
+  HttpLoopbackTtsAdapter,
+  HttpLoopbackVoiceCloneAdapter,
   type LocalVoiceCloneTtsAdapter,
 } from "./voice-clone.js";
 
@@ -270,6 +276,7 @@ describe("VoiceCompanionService HTTP facade", () => {
     const asrFetch = vi.fn<typeof fetch>(async (url, init) => {
       lastAsrUrl = requestUrlText(url);
       expect(init?.method).toBe("POST");
+      expect(init?.redirect).toBe("error");
       expect(init?.body).toBeInstanceOf(FormData);
       return new Response(
         JSON.stringify({
@@ -573,5 +580,122 @@ describe("VoiceCompanionService HTTP facade", () => {
     expect(djOffline.text).toBeTruthy();
     expect(djOffline.audio_base64).toBeUndefined();
     expect(djOffline.skipped_reason).toBe("tts_unavailable");
+  });
+
+  it("bounds briefing audio cache via LRU + byte cap, strips resident audioBase64, and sets redirect=error on loopback clients", async () => {
+    const storageDir = await makeTempDir();
+    const chapterWav = encodeMonoWav16(
+      Float32Array.from(
+        { length: 1_200 },
+        (_, i) => 0.2 * Math.sin((2 * Math.PI * 220 * i) / 16_000),
+      ),
+      16_000,
+    );
+    const mockTts: LocalVoiceCloneTtsAdapter = {
+      endpointUrl: "http://127.0.0.1:18772/v1/audio/speech",
+      synthesize: vi.fn(async () => ({
+        wavAudio: chapterWav,
+        sampleRateHz: 16_000,
+        durationMs: 1_000,
+        contentType: "audio/wav" as const,
+      })),
+    };
+
+    const service = new VoiceCompanionService({
+      storageDir,
+      asrEndpointUrl: "http://127.0.0.1:18771",
+      ttsAdapter: mockTts,
+      maxCachedBriefings: 2,
+      maxCachedAudioBytes: chapterWav.byteLength * 4,
+    });
+
+    const generateOne = async (label: string): Promise<string> => {
+      const res = await service.handleHttpRequest({
+        method: "POST",
+        path: `${VOICE_COMPANION_BASE_PATH}/briefings/generate`,
+        body: {
+          style: "solo",
+          synthesizeAudio: true,
+          input: {
+            dateLabel: label,
+            awayRecap: [{ roomName: "Core", summary: `Update ${label}` }],
+          },
+        },
+      });
+      expect(res.status).toBe(201);
+      const body = res.body as {
+        manifest: { id: string; chapters: Array<{ audioBase64?: string }> };
+      };
+      // Response includes synthesized audio for caller convenience.
+      expect(body.manifest.chapters[0]?.audioBase64).toBeTruthy();
+      // Stored controller strips duplicate base64 strings from resident memory.
+      const stored = service.getPlaybackController(body.manifest.id);
+      expect(
+        stored.manifest.chapters.every((ch) => ch.audioBase64 === undefined),
+      ).toBe(true);
+      return body.manifest.id;
+    };
+
+    const id1 = await generateOne("2026-12-01");
+    const id2 = await generateOne("2026-12-02");
+    const id3 = await generateOne("2026-12-03");
+
+    // Oldest briefing (id1) was evicted once count exceeded maxCachedBriefings=2.
+    expect(() => service.getChapterAudioBuffer(id1, 0)).toThrow(
+      VoiceCompanionError,
+    );
+    // Retained briefings still stream binary WAV directly from Buffer cache.
+    expect(service.getChapterAudioBuffer(id2, 0).equals(chapterWav)).toBe(true);
+    expect(service.getChapterAudioBuffer(id3, 0).equals(chapterWav)).toBe(true);
+    // Latest briefing hydrates audioBase64 on demand when includeAudio=true.
+    const latestWithAudio = service.getLatestBriefing({ includeAudio: true });
+    expect(latestWithAudio?.manifest.id).toBe(id3);
+    expect(latestWithAudio?.manifest.chapters[0]?.audioBase64).toBe(
+      chapterWav.toString("base64"),
+    );
+
+    // Verify all loopback HTTP adapters pass redirect: "error".
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
+    const ttsFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      seenRedirects.push(init?.redirect);
+      return new Response(new Uint8Array(chapterWav), {
+        status: 200,
+        headers: { "content-type": "audio/wav" },
+      });
+    });
+    const ttsAdapter = new HttpLoopbackTtsAdapter({
+      endpointUrl: "http://127.0.0.1:18772",
+      fetchImpl: ttsFetch,
+    });
+    await ttsAdapter.synthesize({ text: "Status update." });
+
+    const cloneAdapter = new HttpLoopbackVoiceCloneAdapter({
+      endpointUrl: "http://127.0.0.1:18772",
+      fetchImpl: ttsFetch,
+    });
+    await cloneAdapter.synthesize({ text: "Status update." });
+
+    const llmFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      seenRedirects.push(init?.redirect);
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"ok":true}' } }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    });
+    const llmClient = new HttpLoopbackLlmClient({
+      endpointUrl: "http://127.0.0.1:18773",
+      model: "qwen2.5:7b",
+      fetchImpl: llmFetch,
+    });
+    await llmClient.completeJson({
+      systemPrompt: "Return JSON.",
+      userPrompt: "Ping.",
+    });
+
+    expect(seenRedirects).toEqual(["error", "error", "error"]);
+    // Keep BriefingPodcastProducer reference clean without unused import warning.
+    expect(service.briefings).toBeInstanceOf(BriefingPodcastProducer);
   });
 });

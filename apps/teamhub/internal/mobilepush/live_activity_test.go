@@ -51,7 +51,7 @@ func (f *fakeLiveActivityStore) ClearPairedPhonePushGrant(ctx context.Context, a
 }
 
 func TestSanitizeLiveActivityContentStateAndLabel(t *testing.T) {
-	rawLabel := "Build Bot https://secret.internal/pr/99 /Users/alice/repo/main.go C:\\Users\\secret\\key.pem\n\t\x00with extra long suffix beyond thirty two runes"
+	rawLabel := "Build\u202e Bot\u2066 https://secret.internal/pr/99 /Users/alice/repo/main.go C:\\Users\\secret\\key.pem\n\t\x00with extra long suffix beyond thirty two runes"
 	got := SanitizeLiveActivityContentState(LiveActivityContentState{
 		ActiveCount:       150,
 		NeedsYouCount:     -2,
@@ -84,10 +84,13 @@ func TestSanitizeLiveActivityContentStateAndLabel(t *testing.T) {
 	if utf8.RuneCountInString(got.PrimaryAgentLabel) > 32 {
 		t.Fatalf("PrimaryAgentLabel exceeded 32 runes: %q (%d)", got.PrimaryAgentLabel, utf8.RuneCountInString(got.PrimaryAgentLabel))
 	}
-	for _, forbidden := range []string{"https://", "/Users/", "C:\\", "\n", "\t", "\x00"} {
+	for _, forbidden := range []string{"https://", "/Users/", "C:\\", "\n", "\t", "\x00", "\u202e", "\u2066"} {
 		if strings.Contains(got.PrimaryAgentLabel, forbidden) {
 			t.Fatalf("PrimaryAgentLabel leaked %q: %q", forbidden, got.PrimaryAgentLabel)
 		}
+	}
+	if DefaultLiveActivityAttributesType != "PocketHandoffActivityAttributes" {
+		t.Fatalf("DefaultLiveActivityAttributesType=%q want PocketHandoffActivityAttributes", DefaultLiveActivityAttributesType)
 	}
 
 	if avatar := SanitizeLiveActivityAvatarKey(" Fox_Bot-1 "); avatar != "fox_bot-1" {
@@ -137,6 +140,25 @@ func TestSelectLiveActivityGrant(t *testing.T) {
 	}
 	if got := SelectLiveActivityGrant(LiveActivityEventEnd, androidFallback); got.Grant != "fcm_grant" || got.Kind != LiveActivityGrantKindAndroidFallback {
 		t.Fatalf("android end fallback = %+v, want fcm_grant", got)
+	}
+
+	// iOS with only push_to_start_grant NEVER falls back to push_to_start_grant
+	// on update or end (APNs rejects non-start events on push-to-start tokens).
+	iosPushToStartOnly := store.ListLiveActivityTargetsForAccountRow{
+		ID:               "phone_ios_pts_only",
+		Platform:         "ios",
+		PushGrant:        "primary_apns_grant",
+		PushToStartGrant: "pts_only_grant",
+		HandoffEnabled:   true,
+	}
+	if got := SelectLiveActivityGrant(LiveActivityEventStart, iosPushToStartOnly); got.Grant != "pts_only_grant" || got.Kind != LiveActivityGrantKindPushToStart {
+		t.Fatalf("ios pts-only start = %+v, want pts_only_grant", got)
+	}
+	if got := SelectLiveActivityGrant(LiveActivityEventUpdate, iosPushToStartOnly); got.Grant != "" || got.Kind != LiveActivityGrantKindNone {
+		t.Fatalf("ios pts-only update = %+v, want empty (must never fall back to push_to_start_grant)", got)
+	}
+	if got := SelectLiveActivityGrant(LiveActivityEventEnd, iosPushToStartOnly); got.Grant != "" || got.Kind != LiveActivityGrantKindNone {
+		t.Fatalf("ios pts-only end = %+v, want empty (must never fall back to push_to_start_grant)", got)
 	}
 
 	// Disabled handoff returns no grant.
@@ -342,5 +364,50 @@ func TestLiveActivityWorkerWireFormatEvictionAndThrottle(t *testing.T) {
 	}
 	if st.primaryPushGrantClears != 0 {
 		t.Fatalf("primary alert push_grant must NEVER be clobbered on end 410, got %d clears", st.primaryPushGrantClears)
+	}
+}
+
+func TestResolveLiveActivityServiceURLVerifiesConfiguredHost(t *testing.T) {
+	const configured = "https://relay.example.com"
+	if got := ResolveLiveActivityServiceURL("", configured); got != configured {
+		t.Fatalf("empty target fallback=%q want %q", got, configured)
+	}
+	if got := ResolveLiveActivityServiceURL("https://relay.example.com/custom", configured); got != "https://relay.example.com/custom" {
+		t.Fatalf("matching host=%q want https://relay.example.com/custom", got)
+	}
+	for _, bad := range []string{
+		"https://evil.attacker.com",
+		"https://relay.example.com.evil.com",
+		"http://relay.example.com",
+		"https://user:pass@relay.example.com",
+		"https://relay.example.com?foo=bar",
+		"https://relay.example.com#frag",
+	} {
+		if got := ResolveLiveActivityServiceURL(bad, configured); got != "" {
+			t.Fatalf("ResolveLiveActivityServiceURL(%q, %q) = %q, want empty", bad, configured, got)
+		}
+	}
+	if got := ResolveLiveActivityServiceURL("https://relay.example.com", "http://insecure.local"); got != "" {
+		t.Fatalf("invalid defaultURL must fail closed, got %q", got)
+	}
+}
+
+func TestLiveActivityThrottleEnforcesHardCap(t *testing.T) {
+	w := &Worker{}
+	base := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < maxThrottleEntries+128; i++ {
+		w.recordLiveActivitySent(
+			"phone_"+strings.Repeat("x", 4)+time.Duration(i).String(),
+			LiveActivityEventUpdate,
+			"working",
+			"digest",
+			base.Add(time.Duration(i)*time.Millisecond),
+		)
+	}
+	w.throttleMu.Lock()
+	size := len(w.liveActivityThrottle)
+	w.throttleMu.Unlock()
+	if size > maxThrottleEntries {
+		t.Fatalf("liveActivityThrottle size=%d exceeded hard cap %d", size, maxThrottleEntries)
 	}
 }

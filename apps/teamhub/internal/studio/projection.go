@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
@@ -46,6 +47,11 @@ var curatedMascotAvatarKeys = []string{
 }
 
 var (
+	pemBlockPattern      = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]{1,48}-----.*?-----END [A-Z0-9 ]{1,48}-----`)
+	pemHeaderPattern     = regexp.MustCompile(`-----(?:BEGIN|END) [A-Z0-9 ]{1,48}-----`)
+	credentialURLPattern = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s/@,;'"()\[\]]+:[^\s/@,;'"()\[\]]+@[^\s,;'"()\[\]]+`)
+	jwtPattern           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b`)
+	homePathPattern      = regexp.MustCompile(`(^|[\s("'\[])~/[^\s,;'"()\[\]]+`)
 	unixPathPattern      = regexp.MustCompile(`/(?:Users|home|var|tmp|opt|etc|private|Applications|Library)(?:/[^\s,;'"()\[\]]+)+`)
 	windowsPathPattern   = regexp.MustCompile(`\b[A-Za-z]:\\[^\s,;'"()\[\]]+`)
 	secretTokenPattern   = regexp.MustCompile(`(?i)\b(?:bearer\s+[A-Za-z0-9._~+/=-]{8,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})`)
@@ -71,13 +77,47 @@ func ResolveAvatarKey(configuredKey, seed string) string {
 	return curatedMascotAvatarKeys[int(hash%uint32(len(curatedMascotAvatarKeys)))]
 }
 
-// SanitizeText strips raw filesystem paths and secret tokens, collapses
-// whitespace, and truncates safely to maxRunes.
+func isBidiControlRune(r rune) bool {
+	return r == 0x061C ||
+		r == 0x200E ||
+		r == 0x200F ||
+		(r >= 0x202A && r <= 0x202E) ||
+		(r >= 0x2066 && r <= 0x2069)
+}
+
+func stripBidiAndControlRunes(raw string) string {
+	valid := strings.ToValidUTF8(raw, "")
+	var b strings.Builder
+	b.Grow(len(valid))
+	for _, r := range valid {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t' || r == '\u2028' || r == '\u2029':
+			b.WriteByte(' ')
+		case isBidiControlRune(r):
+			continue
+		case r < 0x20 || r == 0x7f || unicode.IsControl(r):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// SanitizeText strips PEM blocks, credential URLs, JWTs, filesystem paths,
+// secret tokens, and Bidi/control characters, collapses whitespace, and
+// truncates safely to maxRunes.
 func SanitizeText(raw string, maxRunes int) string {
 	cleaned := strings.TrimSpace(raw)
 	if cleaned == "" {
 		return ""
 	}
+	cleaned = pemBlockPattern.ReplaceAllString(cleaned, "[redacted]")
+	cleaned = pemHeaderPattern.ReplaceAllString(cleaned, "[redacted]")
+	cleaned = stripBidiAndControlRunes(cleaned)
+	cleaned = credentialURLPattern.ReplaceAllString(cleaned, "[redacted]")
+	cleaned = jwtPattern.ReplaceAllString(cleaned, "[redacted]")
+	cleaned = homePathPattern.ReplaceAllString(cleaned, "${1}[path]")
 	cleaned = unixPathPattern.ReplaceAllString(cleaned, "[path]")
 	cleaned = windowsPathPattern.ReplaceAllString(cleaned, "[path]")
 	cleaned = secretTokenPattern.ReplaceAllString(cleaned, "[redacted]")

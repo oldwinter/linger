@@ -837,6 +837,7 @@ export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter 
     try {
       return await this.#fetchImpl(url, {
         ...init,
+        redirect: "error",
         signal: controller.signal,
       });
     } catch (cause) {
@@ -961,6 +962,7 @@ export class HttpLoopbackTtsAdapter implements LocalVoiceCloneTtsAdapter {
       response = await this.#fetchImpl(this.#speechUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
+        redirect: "error",
         body: JSON.stringify({
           model: this.#modelId,
           input: text,

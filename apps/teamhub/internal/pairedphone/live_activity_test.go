@@ -169,6 +169,7 @@ func TestLiveActivityGrantAndDesktopHandoffPostgres(t *testing.T) {
 		t.Fatalf("point phone to test relay: %v", err)
 	}
 	worker := mobilepush.NewWorker(pool, "0123456789abcdef0123456789abcdef", relaySrv.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	worker.SetDefaultPushServiceURL(relaySrv.URL)
 	if err := worker.DeliverLiveActivity(ctx, enqueuedArgs); err != nil {
 		t.Fatalf("DeliverLiveActivity 410: %v", err)
 	}
@@ -194,6 +195,76 @@ func TestLiveActivityGrantAndDesktopHandoffPostgres(t *testing.T) {
 	}
 	if !endRes.HandoffTriggered || endRes.Action != "end" {
 		t.Fatalf("unexpected unlock result: %+v", endRes)
+	}
+
+	// 6b. Unlocking again while handoff_active is already false must be a noop
+	// and enqueue zero additional end jobs.
+	var jobsBeforeRedundantUnlock int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE kind = 'mobile.push.live_activity' AND args->>'account_id' = $1`, accountID).Scan(&jobsBeforeRedundantUnlock); err != nil {
+		t.Fatalf("count jobs before redundant unlock: %v", err)
+	}
+	noopUnlock, err := svc.RecordAndDispatchDesktopHandoff(ctx, pairedphone.DesktopHandoffDispatchInput{
+		AccountID:             accountID,
+		ComputerID:            "comp_1",
+		LockState:             "unlocked",
+		DefaultPushServiceURL: relaySrv.URL,
+		EventID:               "evt_end_2",
+	})
+	if err != nil {
+		t.Fatalf("redundant unlock: %v", err)
+	}
+	if noopUnlock.HandoffTriggered || noopUnlock.Action != "noop" || noopUnlock.Reason != "not_active" {
+		t.Fatalf("expected noop/not_active on redundant unlock, got %+v", noopUnlock)
+	}
+	var jobsAfterRedundantUnlock int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE kind = 'mobile.push.live_activity' AND args->>'account_id' = $1`, accountID).Scan(&jobsAfterRedundantUnlock); err != nil {
+		t.Fatalf("count jobs after redundant unlock: %v", err)
+	}
+	if jobsAfterRedundantUnlock != jobsBeforeRedundantUnlock {
+		t.Fatalf("redundant unlock enqueued jobs: before=%d after=%d", jobsBeforeRedundantUnlock, jobsAfterRedundantUnlock)
+	}
+
+	// 6c. Quick lock->unlock when iOS only has push_to_start_grant (no active_activity_grant yet)
+	// must NOT enqueue end or evict push_to_start_grant.
+	if err := svc.ClearLiveActivityGrant(ctx, phoneID, pairedphone.LiveActivityTokenKindActivityUpdate); err != nil {
+		t.Fatalf("clear active_activity_grant: %v", err)
+	}
+	if err := svc.SetLiveActivityGrant(ctx, phoneID, pairedphone.LiveActivityGrantInput{
+		TokenKind: pairedphone.LiveActivityTokenKindPushToStart,
+		Grant:     "sealed_pts_keep",
+	}); err != nil {
+		t.Fatalf("re-register push_to_start_grant: %v", err)
+	}
+	quickLock, err := svc.RecordAndDispatchDesktopHandoff(ctx, pairedphone.DesktopHandoffDispatchInput{
+		AccountID:             accountID,
+		ComputerID:            "comp_1",
+		LockState:             "locked",
+		DefaultPushServiceURL: relaySrv.URL,
+		ContentState: mobilepush.LiveActivityContentState{
+			ActiveCount: 1,
+			State:       "working",
+		},
+	})
+	if err != nil || !quickLock.HandoffTriggered || quickLock.Action != "start" {
+		t.Fatalf("quick lock result=%+v err=%v", quickLock, err)
+	}
+	quickUnlock, err := svc.RecordAndDispatchDesktopHandoff(ctx, pairedphone.DesktopHandoffDispatchInput{
+		AccountID:             accountID,
+		ComputerID:            "comp_1",
+		LockState:             "unlocked",
+		DefaultPushServiceURL: relaySrv.URL,
+	})
+	if err != nil {
+		t.Fatalf("quick unlock: %v", err)
+	}
+	if quickUnlock.HandoffTriggered || quickUnlock.Action != "noop" || quickUnlock.Reason != "no_registered_phone" {
+		t.Fatalf("quick unlock without active_activity_grant must be noop/no_registered_phone, got %+v", quickUnlock)
+	}
+	if err := pool.QueryRow(ctx, `SELECT push_to_start_grant FROM paired_phones WHERE id = $1`, phoneID).Scan(&ptsGrant); err != nil {
+		t.Fatalf("check pts grant preserved: %v", err)
+	}
+	if ptsGrant != "sealed_pts_keep" {
+		t.Fatalf("push_to_start_grant must remain preserved after quick unlock, got %q", ptsGrant)
 	}
 
 	// 7. Clear remaining Live Activity grant explicitly.

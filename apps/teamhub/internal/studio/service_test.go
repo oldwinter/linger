@@ -735,3 +735,50 @@ func TestBuildTimelapseDownsamplesLargeEventStreamToCap(t *testing.T) {
 		t.Fatalf("downsampling must preserve last event")
 	}
 }
+
+func TestSanitizeTextRedactsCredentialURLsHomePathsJWTsPEMAndBidi(t *testing.T) {
+	raw := "Push\u202e to https://alice:s3cr3t@git.example.com/org/repo using ~/.lingerx/credential.json " +
+		"jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signature_value_xyz " +
+		"-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtokenbody\n-----END RSA PRIVATE KEY----- " +
+		"and lone -----BEGIN OPENSSH PRIVATE KEY----- ok\u2066"
+	got := SanitizeText(raw, 400)
+
+	for _, forbidden := range []string{
+		"alice:s3cr3t",
+		"git.example.com",
+		"~/.lingerx",
+		"credential.json",
+		"eyJhbGci",
+		"signature_value_xyz",
+		"BEGIN RSA PRIVATE KEY",
+		"MIIEowIBAAKCAQEA",
+		"BEGIN OPENSSH PRIVATE KEY",
+		"\u202e",
+		"\u2066",
+	} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("SanitizeText leaked %q in %q", forbidden, got)
+		}
+	}
+	if !strings.Contains(got, "[path]") || !strings.Contains(got, "[redacted]") {
+		t.Fatalf("expected [path] and [redacted] placeholders in %q", got)
+	}
+}
+
+func TestMonthKeysInRangeSpansMonthAndYearBoundaries(t *testing.T) {
+	// Window crossing Dec 31 -> Jan 1 with +/-24h timezone safety buffer.
+	start := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
+	end := time.Date(2027, 1, 1, 8, 0, 0, 0, time.UTC)
+	keys := monthKeysInRange(start, end)
+	if len(keys) != 2 || keys[0] != "2026-12" || keys[1] != "2027-01" {
+		t.Fatalf("monthKeysInRange cross-year=%v want [2026-12 2027-01]", keys)
+	}
+
+	// Mid-month window returns single month key.
+	midStart := time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC)
+	midEnd := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	midKeys := monthKeysInRange(midStart, midEnd)
+	if len(midKeys) != 1 || midKeys[0] != "2026-06" {
+		t.Fatalf("monthKeysInRange mid-month=%v want [2026-06]", midKeys)
+	}
+}

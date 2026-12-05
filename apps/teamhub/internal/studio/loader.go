@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -62,23 +64,12 @@ func (s *Service) Snapshot(
 		return BuildSnapshot(SnapshotInput{Now: now}), nil
 	}
 
-	agents, err := s.loadVisibleAgents(ctx, accountID, tenantID, humanActorID)
+	agentsRes, err := s.loadVisibleAgents(ctx, accountID, tenantID, humanActorID)
 	if err != nil {
 		return httpapi.LiveStudioSnapshotResponse{}, err
 	}
-	if len(agents) == 0 {
+	if len(agentsRes.agents) == 0 {
 		return BuildSnapshot(SnapshotInput{Now: now}), nil
-	}
-
-	agentIDs := make([]string, 0, len(agents))
-	visibleAgentSet := make(map[string]struct{}, len(agents))
-	computerIDSet := make(map[string]struct{})
-	for _, agent := range agents {
-		agentIDs = append(agentIDs, agent.ActorID)
-		visibleAgentSet[agent.ActorID] = struct{}{}
-		if agent.ComputerID != "" {
-			computerIDSet[agent.ComputerID] = struct{}{}
-		}
 	}
 
 	roomsCtx, err := s.loadVisibleRooms(ctx, tenantID, humanActorID)
@@ -86,61 +77,91 @@ func (s *Service) Snapshot(
 		s.warn("studio.snapshot_rooms_failed", "tenant_id", tenantID, "error", err)
 	}
 
-	workItems, err := s.loadSnapshotWorkItems(ctx, tenantID, humanActorID, roomsCtx.visibleRoomSet, now)
-	if err != nil {
-		s.warn("studio.snapshot_work_items_failed", "tenant_id", tenantID, "error", err)
-	}
-	workItemAgents := make(map[string][]string, len(workItems))
-	for _, wi := range workItems {
-		workItemAgents[wi.ID] = workItemVisibleAgents(wi, visibleAgentSet)
-	}
+	var (
+		workItems         []WorkItemSignal
+		needsYouSignals   []NeedsYouSignal
+		runs              []RunSignal
+		compactions       []CompactionSignal
+		lookAroundSignals []LookAroundSignal
+		quotaSignals      []QuotaWaitSignal
+		handoffs          []HandoffSignal
+		wg                sync.WaitGroup
+	)
 
-	var needsYouSignals []NeedsYouSignal
-	if s.needsYou != nil {
-		inbox, inboxErr := s.needsYou.GetInbox(ctx, accountID, tenantID, false, 100)
-		if inboxErr != nil {
-			if !errors.Is(inboxErr, needsyouinbox.ErrUnavailable) && !errors.Is(inboxErr, needsyouinbox.ErrNotFound) {
-				s.warn("studio.snapshot_needs_you_failed", "tenant_id", tenantID, "error", inboxErr)
-			}
-		} else {
-			needsYouSignals = NeedsYouSignalsFromInbox(
-				inbox,
-				visibleAgentSet,
-				roomsCtx.visibleRoomSet,
-				roomsCtx.directRoomAgents,
-				workItemAgents,
-			)
+	wg.Add(6)
+	go func() {
+		defer wg.Done()
+		var wiErr error
+		workItems, wiErr = s.loadSnapshotWorkItems(ctx, tenantID, humanActorID, agentsRes.lookAroundAgentIDs, roomsCtx.visibleRoomSet, now)
+		if wiErr != nil {
+			s.warn("studio.snapshot_work_items_failed", "tenant_id", tenantID, "error", wiErr)
 		}
-	}
-
-	runs, err := s.loadSnapshotRuns(ctx, tenantID, humanActorID, agentIDs, roomsCtx.visibleRoomIDs, now)
-	if err != nil {
-		s.warn("studio.snapshot_runs_failed", "tenant_id", tenantID, "error", err)
-	}
-
-	compactions, err := s.loadRecentCompactions(ctx, tenantID, humanActorID, agentIDs, roomsCtx.visibleRoomIDs, now)
-	if err != nil {
-		s.warn("studio.snapshot_compactions_failed", "tenant_id", tenantID, "error", err)
-	}
-
-	lookAroundSignals, err := s.loadLookAroundConfigs(ctx, tenantID, agentIDs)
-	if err != nil {
-		s.warn("studio.snapshot_look_around_failed", "tenant_id", tenantID, "error", err)
-	}
-
-	quotaSignals, err := s.loadSubscriptionPoolQuotaWaits(ctx, tenantID, agents, mapKeys(computerIDSet), now)
-	if err != nil {
-		s.warn("studio.snapshot_subscription_pool_failed", "tenant_id", tenantID, "error", err)
-	}
-
-	handoffs, err := s.loadRecentHandoffs(ctx, tenantID, agentIDs, roomsCtx.visibleRoomIDs, roomsCtx.visibleRoomSet, now)
-	if err != nil {
-		s.warn("studio.snapshot_handoffs_failed", "tenant_id", tenantID, "error", err)
-	}
+		workItemAgents := make(map[string][]string, len(workItems))
+		for _, wi := range workItems {
+			workItemAgents[wi.ID] = workItemVisibleAgents(wi, agentsRes.visibleAgentSet)
+		}
+		if s.needsYou != nil {
+			inbox, inboxErr := s.needsYou.GetInbox(ctx, accountID, tenantID, false, 100)
+			if inboxErr != nil {
+				if !errors.Is(inboxErr, needsyouinbox.ErrUnavailable) && !errors.Is(inboxErr, needsyouinbox.ErrNotFound) {
+					s.warn("studio.snapshot_needs_you_failed", "tenant_id", tenantID, "error", inboxErr)
+				}
+			} else {
+				needsYouSignals = NeedsYouSignalsFromInbox(
+					inbox,
+					agentsRes.visibleAgentSet,
+					roomsCtx.visibleRoomSet,
+					roomsCtx.directRoomAgents,
+					workItemAgents,
+				)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var runErr error
+		runs, runErr = s.loadSnapshotRuns(ctx, tenantID, humanActorID, agentsRes.agentIDs, roomsCtx.visibleRoomIDs, agentsRes.lookAroundAgentIDs, now)
+		if runErr != nil {
+			s.warn("studio.snapshot_runs_failed", "tenant_id", tenantID, "error", runErr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var compErr error
+		compactions, compErr = s.loadRecentCompactions(ctx, tenantID, humanActorID, agentsRes.agentIDs, roomsCtx.visibleRoomIDs, agentsRes.lookAroundAgentIDs, now)
+		if compErr != nil {
+			s.warn("studio.snapshot_compactions_failed", "tenant_id", tenantID, "error", compErr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var laErr error
+		lookAroundSignals, laErr = s.loadLookAroundConfigs(ctx, tenantID, agentsRes.lookAroundAgentIDs)
+		if laErr != nil {
+			s.warn("studio.snapshot_look_around_failed", "tenant_id", tenantID, "error", laErr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var quotaErr error
+		quotaSignals, quotaErr = s.loadSubscriptionPoolQuotaWaits(ctx, tenantID, humanActorID, agentsRes.agents, agentsRes.computerIDs, now)
+		if quotaErr != nil {
+			s.warn("studio.snapshot_subscription_pool_failed", "tenant_id", tenantID, "error", quotaErr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var handoffErr error
+		handoffs, handoffErr = s.loadRecentHandoffs(ctx, tenantID, agentsRes.agentIDs, roomsCtx.visibleRoomIDs, roomsCtx.visibleRoomSet, now)
+		if handoffErr != nil {
+			s.warn("studio.snapshot_handoffs_failed", "tenant_id", tenantID, "error", handoffErr)
+		}
+	}()
+	wg.Wait()
 
 	return BuildSnapshot(SnapshotInput{
 		Now:            now,
-		Agents:         agents,
+		Agents:         agentsRes.agents,
 		NeedsYou:       needsYouSignals,
 		Runs:           runs,
 		Compactions:    compactions,
@@ -171,11 +192,11 @@ func (s *Service) Timelapse(
 		}), nil
 	}
 
-	agents, err := s.loadVisibleAgents(ctx, accountID, tenantID, humanActorID)
+	agentsRes, err := s.loadVisibleAgents(ctx, accountID, tenantID, humanActorID)
 	if err != nil {
 		return httpapi.LiveStudioTimelapseResponse{}, err
 	}
-	if len(agents) == 0 {
+	if len(agentsRes.agents) == 0 {
 		return BuildTimelapse(TimelapseInput{
 			WindowStart: windowStart,
 			WindowEnd:   windowEnd,
@@ -184,53 +205,69 @@ func (s *Service) Timelapse(
 		}), nil
 	}
 
-	agentIDs := make([]string, 0, len(agents))
-	agentMgmtIDs := make([]string, 0, len(agents))
-	actorByMgmtID := make(map[string]string, len(agents))
-	for _, agent := range agents {
-		agentIDs = append(agentIDs, agent.ActorID)
-		if agent.AgentManagementID != "" {
-			agentMgmtIDs = append(agentMgmtIDs, agent.AgentManagementID)
-			actorByMgmtID[agent.AgentManagementID] = agent.ActorID
-		}
-	}
-
 	roomsCtx, err := s.loadVisibleRooms(ctx, tenantID, humanActorID)
 	if err != nil {
 		s.warn("studio.timelapse_rooms_failed", "tenant_id", tenantID, "error", err)
 	}
 
-	workItems, err := s.loadTimelapseWorkItems(ctx, tenantID, humanActorID, roomsCtx.visibleRoomSet, windowStart, windowEnd)
-	if err != nil {
-		s.warn("studio.timelapse_work_items_failed", "tenant_id", tenantID, "error", err)
-	}
+	var (
+		workItems        []WorkItemSignal
+		activities       []WorkItemActivitySignal
+		journals         []JournalEntrySignal
+		runs             []RunSignal
+		lookAroundEvents []LookAroundEventSignal
+		wg               sync.WaitGroup
+	)
 
-	activities, err := s.loadTimelapseActivities(ctx, tenantID, humanActorID, windowStart, windowEnd)
-	if err != nil {
-		s.warn("studio.timelapse_activities_failed", "tenant_id", tenantID, "error", err)
-	}
-
-	journals, err := s.loadTimelapseJournals(ctx, tenantID, humanActorID, agentMgmtIDs, actorByMgmtID, windowStart, windowEnd)
-	if err != nil {
-		s.warn("studio.timelapse_journals_failed", "tenant_id", tenantID, "error", err)
-	}
-
-	runs, err := s.loadTimelapseRuns(ctx, tenantID, humanActorID, agentIDs, roomsCtx.visibleRoomIDs, windowStart, windowEnd)
-	if err != nil {
-		s.warn("studio.timelapse_runs_failed", "tenant_id", tenantID, "error", err)
-	}
-
-	lookAroundEvents, err := s.loadTimelapseLookAroundEvents(ctx, tenantID, agentIDs, windowStart, windowEnd)
-	if err != nil {
-		s.warn("studio.timelapse_look_around_failed", "tenant_id", tenantID, "error", err)
-	}
+	wg.Add(5)
+	go func() {
+		defer wg.Done()
+		var wiErr error
+		workItems, wiErr = s.loadTimelapseWorkItems(ctx, tenantID, humanActorID, agentsRes.lookAroundAgentIDs, agentsRes.agentMgmtIDs, roomsCtx.visibleRoomSet, windowStart, windowEnd)
+		if wiErr != nil {
+			s.warn("studio.timelapse_work_items_failed", "tenant_id", tenantID, "error", wiErr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var actErr error
+		activities, actErr = s.loadTimelapseActivities(ctx, tenantID, humanActorID, agentsRes.lookAroundAgentIDs, roomsCtx.visibleRoomIDs, roomsCtx.visibleRoomSet, windowStart, windowEnd)
+		if actErr != nil {
+			s.warn("studio.timelapse_activities_failed", "tenant_id", tenantID, "error", actErr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var jErr error
+		journals, jErr = s.loadTimelapseJournals(ctx, tenantID, humanActorID, agentsRes.lookAroundAgentIDs, agentsRes.agentMgmtIDs, agentsRes.actorByMgmtID, windowStart, windowEnd)
+		if jErr != nil {
+			s.warn("studio.timelapse_journals_failed", "tenant_id", tenantID, "error", jErr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var runErr error
+		runs, runErr = s.loadTimelapseRuns(ctx, tenantID, humanActorID, agentsRes.agentIDs, roomsCtx.visibleRoomIDs, agentsRes.lookAroundAgentIDs, windowStart, windowEnd)
+		if runErr != nil {
+			s.warn("studio.timelapse_runs_failed", "tenant_id", tenantID, "error", runErr)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		var laErr error
+		lookAroundEvents, laErr = s.loadTimelapseLookAroundEvents(ctx, tenantID, agentsRes.lookAroundAgentIDs, windowStart, windowEnd)
+		if laErr != nil {
+			s.warn("studio.timelapse_look_around_failed", "tenant_id", tenantID, "error", laErr)
+		}
+	}()
+	wg.Wait()
 
 	return BuildTimelapse(TimelapseInput{
 		WindowStart:      windowStart,
 		WindowEnd:        windowEnd,
 		Now:              now,
 		Redact:           redact,
-		Agents:           agents,
+		Agents:           agentsRes.agents,
 		WorkItems:        workItems,
 		Activities:       activities,
 		JournalEntries:   journals,
@@ -409,10 +446,106 @@ func (s *Service) warn(msg string, args ...any) {
 	}
 }
 
+type visibleAgentsResult struct {
+	agents             []AgentProfile
+	agentIDs           []string
+	visibleAgentSet    map[string]struct{}
+	lookAroundAgentIDs []string
+	agentMgmtIDs       []string
+	actorByMgmtID      map[string]string
+	computerIDs        []string
+}
+
+// workItemVisibilitySQL returns a SQL predicate enforcing multi-human tenant
+// visibility on work_items alias wiAlias:
+//  1. Never visible if linked to another human's direct room.
+//  2. If linked to an origin room (or thread), caller must be an active member
+//     of the effective room via active_room_members.
+//  3. Else if linked to a work room, caller must be an active member of it.
+//  4. Else (no room links), caller must have created it, be assigned, or own /
+//     be authorized for an assigned or creator agent (matching
+//     AuthorizeAgentLookAroundRead).
+func workItemVisibilitySQL(wiAlias, humanParam, authAgentsParam string) string {
+	return fmt.Sprintf(`
+  NOT EXISTS (
+      SELECT 1
+      FROM work_item_room_links l
+      JOIN rooms r ON r.id = l.room_id
+      WHERE l.work_item_id = %[1]s.id
+        AND r.direct_human_actor_id IS NOT NULL
+        AND r.direct_human_actor_id <> %[2]s
+  )
+  AND (
+      EXISTS (
+          SELECT 1
+          FROM work_item_room_links origin_link
+          JOIN rooms origin_room
+            ON origin_room.id = origin_link.room_id
+           AND origin_room.deleted_at IS NULL
+          LEFT JOIN rooms parent_room
+            ON parent_room.id = origin_room.parent_room_id
+           AND parent_room.deleted_at IS NULL
+          JOIN active_room_members membership
+            ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
+           AND membership.actor_id = %[2]s
+          WHERE origin_link.work_item_id = %[1]s.id
+            AND origin_link.link_type = 'origin'
+      )
+      OR (
+          NOT EXISTS (
+              SELECT 1
+              FROM work_item_room_links origin_link
+              WHERE origin_link.work_item_id = %[1]s.id
+                AND origin_link.link_type = 'origin'
+          )
+          AND (
+              EXISTS (
+                  SELECT 1
+                  FROM work_item_room_links work_link
+                  JOIN rooms work_room
+                    ON work_room.id = work_link.room_id
+                   AND work_room.deleted_at IS NULL
+                  LEFT JOIN rooms parent_room
+                    ON parent_room.id = work_room.parent_room_id
+                   AND parent_room.deleted_at IS NULL
+                  JOIN active_room_members membership
+                    ON membership.room_id = COALESCE(parent_room.id, work_room.id)
+                   AND membership.actor_id = %[2]s
+                  WHERE work_link.work_item_id = %[1]s.id
+                    AND work_link.link_type = 'work'
+              )
+              OR (
+                  NOT EXISTS (
+                      SELECT 1
+                      FROM work_item_room_links any_link
+                      WHERE any_link.work_item_id = %[1]s.id
+                  )
+                  AND (
+                      %[1]s.created_by_actor_id = %[2]s
+                      OR %[1]s.created_by_actor_id = ANY(%[3]s::text[])
+                      OR EXISTS (
+                          SELECT 1
+                          FROM work_item_assignments assignment
+                          WHERE assignment.work_item_id = %[1]s.id
+                            AND (
+                                assignment.actor_id = %[2]s
+                                OR assignment.actor_id = ANY(%[3]s::text[])
+                            )
+                      )
+                  )
+              )
+          )
+      )
+  )`, wiAlias, humanParam, authAgentsParam)
+}
+
 func (s *Service) loadVisibleAgents(
 	ctx context.Context,
 	accountID, tenantID, humanActorID string,
-) ([]AgentProfile, error) {
+) (visibleAgentsResult, error) {
+	// look_around_authorized mirrors AuthorizeAgentLookAroundRead in
+	// internal/store/queries/look_around.sql so shared-room visibility never
+	// exposes another human's private Agent Look Around config or suggestions.
 	const query = `
 SELECT registration.actor_id,
        coalesce(registration.agent_management_id, '')::text AS agent_management_id,
@@ -422,7 +555,16 @@ SELECT registration.actor_id,
        registration.agent_type,
        coalesce(registration.computer_id, '')::text AS computer_id,
        coalesce(registration.local_runtime_type, '')::text AS local_runtime_type,
-       registration.updated_at
+       registration.updated_at,
+       (
+           registration.agent_type IN ('general', 'anotherme')
+           AND (
+               registration.created_by_actor_id = caller.id
+               OR registration.user_artifact_owner_actor_id = caller.id
+               OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+               OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
+           )
+       )::boolean AS look_around_authorized
 FROM agent_registrations registration
 JOIN actors agent
   ON agent.id = registration.actor_id
@@ -452,14 +594,23 @@ LIMIT 200`
 
 	rows, err := s.pool.Query(ctx, query, tenantID, accountID, humanActorID)
 	if err != nil {
-		return nil, err
+		return visibleAgentsResult{}, err
 	}
 	defer rows.Close()
 
-	agents := make([]AgentProfile, 0)
+	res := visibleAgentsResult{
+		agents:             make([]AgentProfile, 0),
+		agentIDs:           make([]string, 0),
+		visibleAgentSet:    make(map[string]struct{}),
+		lookAroundAgentIDs: make([]string, 0),
+		agentMgmtIDs:       make([]string, 0),
+		actorByMgmtID:      make(map[string]string),
+	}
+	computerIDSet := make(map[string]struct{})
 	for rows.Next() {
 		var profile AgentProfile
 		var updatedAt pgtype.Timestamptz
+		var lookAroundAuthorized bool
 		if err := rows.Scan(
 			&profile.ActorID,
 			&profile.AgentManagementID,
@@ -470,15 +621,29 @@ LIMIT 200`
 			&profile.ComputerID,
 			&profile.LocalRuntimeType,
 			&updatedAt,
+			&lookAroundAuthorized,
 		); err != nil {
-			return nil, err
+			return visibleAgentsResult{}, err
 		}
 		if updatedAt.Valid {
 			profile.UpdatedAt = updatedAt.Time.UTC()
 		}
-		agents = append(agents, profile)
+		res.agents = append(res.agents, profile)
+		res.agentIDs = append(res.agentIDs, profile.ActorID)
+		res.visibleAgentSet[profile.ActorID] = struct{}{}
+		if lookAroundAuthorized {
+			res.lookAroundAgentIDs = append(res.lookAroundAgentIDs, profile.ActorID)
+		}
+		if profile.AgentManagementID != "" {
+			res.agentMgmtIDs = append(res.agentMgmtIDs, profile.AgentManagementID)
+			res.actorByMgmtID[profile.AgentManagementID] = profile.ActorID
+		}
+		if profile.ComputerID != "" {
+			computerIDSet[profile.ComputerID] = struct{}{}
+		}
 	}
-	return agents, rows.Err()
+	res.computerIDs = mapKeys(computerIDSet)
+	return res, rows.Err()
 }
 
 func (s *Service) loadVisibleRooms(
@@ -547,11 +712,12 @@ WHERE r.tenant_id = $1
 func (s *Service) loadSnapshotWorkItems(
 	ctx context.Context,
 	tenantID, humanActorID string,
+	authorizedAgentIDs []string,
 	visibleRooms map[string]struct{},
 	now time.Time,
 ) ([]WorkItemSignal, error) {
 	recentResolvedCutoff := now.Add(-2 * time.Minute)
-	const query = `
+	query := `
 SELECT wi.id,
        wi.number,
        wi.title,
@@ -591,18 +757,11 @@ WHERE wi.tenant_id = $1
       wi.state IN ('open', 'in_progress', 'waiting')
       OR (wi.state = 'resolved' AND wi.updated_at >= $3)
   )
-  AND NOT EXISTS (
-      SELECT 1
-      FROM work_item_room_links l
-      JOIN rooms r ON r.id = l.room_id
-      WHERE l.work_item_id = wi.id
-        AND r.direct_human_actor_id IS NOT NULL
-        AND r.direct_human_actor_id <> $2
-  )
+  AND ` + workItemVisibilitySQL("wi", "$2", "$5") + `
 ORDER BY wi.updated_at DESC, wi.id DESC
 LIMIT $4`
 
-	rows, err := s.pool.Query(ctx, query, tenantID, humanActorID, recentResolvedCutoff, snapshotWorkItemsLimit)
+	rows, err := s.pool.Query(ctx, query, tenantID, humanActorID, recentResolvedCutoff, snapshotWorkItemsLimit, nonNilStrings(authorizedAgentIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -614,10 +773,37 @@ LIMIT $4`
 func (s *Service) loadTimelapseWorkItems(
 	ctx context.Context,
 	tenantID, humanActorID string,
+	authorizedAgentIDs, agentMgmtIDs []string,
 	visibleRooms map[string]struct{},
 	windowStart, windowEnd time.Time,
 ) ([]WorkItemSignal, error) {
-	const query = `
+	monthKeys := monthKeysInRange(windowStart, windowEnd)
+	query := `
+WITH candidate_ids AS (
+    SELECT wi.id
+    FROM work_items wi
+    WHERE wi.tenant_id = $1
+      AND wi.archived_at IS NULL
+      AND wi.updated_at >= $3
+      AND (
+          wi.updated_at <= $4
+          OR (wi.created_at >= $3 AND wi.created_at <= $4)
+          OR (wi.task_execution_updated_at IS NOT NULL AND wi.task_execution_updated_at >= $3 AND wi.task_execution_updated_at <= $4)
+      )
+    UNION
+    SELECT act.work_item_id AS id
+    FROM work_item_activities act
+    WHERE act.tenant_id = $1
+      AND act.occurred_at >= $3
+      AND act.occurred_at <= $4
+    UNION
+    SELECT j.work_item_id AS id
+    FROM agent_memory_journal_entries j
+    WHERE j.agent_id = ANY($7::text[])
+      AND j.month_key = ANY($8::text[])
+      AND j.occurred_at >= $3
+      AND j.occurred_at <= $4
+)
 SELECT wi.id,
        wi.number,
        wi.title,
@@ -650,40 +836,26 @@ SELECT wi.id,
             LIMIT 1),
            ''
        )::text AS work_room_id
-FROM work_items wi
+FROM candidate_ids c
+JOIN work_items wi ON wi.id = c.id
 WHERE wi.tenant_id = $1
   AND wi.archived_at IS NULL
-  AND (
-      (wi.updated_at >= $3 AND wi.updated_at <= $4)
-      OR (wi.created_at >= $3 AND wi.created_at <= $4)
-      OR (wi.task_execution_updated_at IS NOT NULL AND wi.task_execution_updated_at >= $3 AND wi.task_execution_updated_at <= $4)
-      OR EXISTS (
-          SELECT 1
-          FROM work_item_activities act
-          WHERE act.work_item_id = wi.id
-            AND act.occurred_at >= $3
-            AND act.occurred_at <= $4
-      )
-      OR EXISTS (
-          SELECT 1
-          FROM agent_memory_journal_entries j
-          WHERE j.work_item_id = wi.id
-            AND j.occurred_at >= $3
-            AND j.occurred_at <= $4
-      )
-  )
-  AND NOT EXISTS (
-      SELECT 1
-      FROM work_item_room_links l
-      JOIN rooms r ON r.id = l.room_id
-      WHERE l.work_item_id = wi.id
-        AND r.direct_human_actor_id IS NOT NULL
-        AND r.direct_human_actor_id <> $2
-  )
+  AND ` + workItemVisibilitySQL("wi", "$2", "$6") + `
 ORDER BY wi.updated_at DESC, wi.id DESC
 LIMIT $5`
 
-	rows, err := s.pool.Query(ctx, query, tenantID, humanActorID, windowStart, windowEnd, timelapseWorkItemsLimit)
+	rows, err := s.pool.Query(
+		ctx,
+		query,
+		tenantID,
+		humanActorID,
+		windowStart,
+		windowEnd,
+		timelapseWorkItemsLimit,
+		nonNilStrings(authorizedAgentIDs),
+		nonNilStrings(agentMgmtIDs),
+		monthKeys,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -747,69 +919,116 @@ func scanWorkItemSignals(rows rowScanner, visibleRooms map[string]struct{}) ([]W
 func (s *Service) loadSnapshotRuns(
 	ctx context.Context,
 	tenantID, humanActorID string,
-	agentIDs, visibleRoomIDs []string,
+	agentIDs, visibleRoomIDs, authorizedAgentIDs []string,
 	now time.Time,
 ) ([]RunSignal, error) {
 	if len(agentIDs) == 0 {
 		return nil, nil
 	}
 	cutoff := now.Add(-ErrorSignalRecencyWindow)
-	const query = `
-WITH ranked_runs AS (
+	query := `
+WITH visible_contexts AS (
+    SELECT context.context_key,
+           context.agent_actor_id,
+           context.room_id,
+           context.task_id
+    FROM agent_execution_contexts context
+    WHERE context.tenant_id = $1
+      AND context.agent_actor_id = ANY($2::text[])
+),
+candidate_runs AS (
     SELECT run.run_id,
            context.agent_actor_id,
            coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS effective_room_id,
            coalesce(context.task_id, '')::text AS task_id,
            run.status,
-           agent_local_run_replied(run.run_id)::boolean AS replied,
            coalesce(run.visibility_title, '')::text AS visibility_title,
            run.terminal,
            run.usage,
            run.started_at,
            run.finished_at,
            run.created_at,
-           run.updated_at,
+           run.updated_at
+    FROM visible_contexts context
+    JOIN agent_local_runs run
+      ON run.context_key = context.context_key
+    WHERE run.status IN ('running', 'queued')
+    UNION ALL
+    SELECT run.run_id,
+           context.agent_actor_id,
+           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS effective_room_id,
+           coalesce(context.task_id, '')::text AS task_id,
+           run.status,
+           coalesce(run.visibility_title, '')::text AS visibility_title,
+           run.terminal,
+           run.usage,
+           run.started_at,
+           run.finished_at,
+           run.created_at,
+           run.updated_at
+    FROM visible_contexts context
+    JOIN agent_local_runs run
+      ON run.context_key = context.context_key
+    WHERE run.finished_at IS NOT NULL
+      AND run.finished_at >= $5
+),
+ranked_runs AS (
+    SELECT c.run_id,
+           c.agent_actor_id,
+           c.effective_room_id,
+           c.task_id,
+           c.status,
+           c.visibility_title,
+           c.terminal,
+           c.usage,
+           c.started_at,
+           c.finished_at,
+           c.created_at,
+           c.updated_at,
            ROW_NUMBER() OVER (
-               PARTITION BY context.agent_actor_id
-               ORDER BY COALESCE(run.finished_at, run.updated_at, run.created_at) DESC, run.run_id DESC
+               PARTITION BY c.agent_actor_id
+               ORDER BY COALESCE(c.finished_at, c.updated_at, c.created_at) DESC, c.run_id DESC
            ) AS rn
-    FROM agent_local_runs run
-    JOIN agent_execution_contexts context
-      ON context.context_key = run.context_key
-    WHERE context.tenant_id = $1
-      AND context.agent_actor_id = ANY($2::text[])
-      AND (
-          run.status IN ('running', 'queued')
-          OR COALESCE(run.finished_at, run.updated_at, run.created_at) >= $5
-      )
-      AND (
-          (
-              coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
-              AND coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = ANY($3::text[])
-          )
-          OR (
-              coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = ''
-              AND (
-                  context.task_id IS NULL
-                  OR NOT EXISTS (
-                      SELECT 1
-                      FROM work_item_room_links l
-                      JOIN rooms r ON r.id = l.room_id
-                      WHERE l.work_item_id = context.task_id
-                        AND r.direct_human_actor_id IS NOT NULL
-                        AND r.direct_human_actor_id <> $4
-                  )
-              )
-          )
-      )
+    FROM candidate_runs c
+    WHERE (
+        (c.effective_room_id <> '' AND c.effective_room_id = ANY($3::text[]))
+        OR (
+            c.effective_room_id = ''
+            AND (
+                (c.task_id = '' AND c.agent_actor_id = ANY($7::text[]))
+                OR (
+                    c.task_id <> ''
+                    AND EXISTS (
+                        SELECT 1
+                        FROM work_items wi
+                        WHERE wi.id = c.task_id
+                          AND wi.tenant_id = $1
+                          AND wi.archived_at IS NULL
+                          AND ` + workItemVisibilitySQL("wi", "$4", "$7") + `
+                    )
+                )
+            )
+        )
+    )
 )
-SELECT run_id, agent_actor_id, effective_room_id, task_id, status, replied,
+SELECT run_id, agent_actor_id, effective_room_id, task_id, status,
+       CASE WHEN status = 'running' THEN agent_local_run_replied(run_id)::boolean ELSE false END AS replied,
        visibility_title, terminal, usage, started_at, finished_at, created_at, updated_at
 FROM ranked_runs
 WHERE rn <= $6
 ORDER BY agent_actor_id ASC, rn ASC`
 
-	rows, err := s.pool.Query(ctx, query, tenantID, agentIDs, visibleRoomIDs, humanActorID, cutoff, snapshotRunsPerAgentLimit)
+	rows, err := s.pool.Query(
+		ctx,
+		query,
+		tenantID,
+		agentIDs,
+		nonNilStrings(visibleRoomIDs),
+		humanActorID,
+		cutoff,
+		snapshotRunsPerAgentLimit,
+		nonNilStrings(authorizedAgentIDs),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -821,57 +1040,116 @@ ORDER BY agent_actor_id ASC, rn ASC`
 func (s *Service) loadTimelapseRuns(
 	ctx context.Context,
 	tenantID, humanActorID string,
-	agentIDs, visibleRoomIDs []string,
+	agentIDs, visibleRoomIDs, authorizedAgentIDs []string,
 	windowStart, windowEnd time.Time,
 ) ([]RunSignal, error) {
 	if len(agentIDs) == 0 {
 		return nil, nil
 	}
-	const query = `
-SELECT run.run_id,
-       context.agent_actor_id,
-       coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS effective_room_id,
-       coalesce(context.task_id, '')::text AS task_id,
-       run.status,
-       agent_local_run_replied(run.run_id)::boolean AS replied,
-       coalesce(run.visibility_title, '')::text AS visibility_title,
-       run.terminal,
-       run.usage,
-       run.started_at,
-       run.finished_at,
-       run.created_at,
-       run.updated_at
-FROM agent_local_runs run
-JOIN agent_execution_contexts context
-  ON context.context_key = run.context_key
-WHERE context.tenant_id = $1
-  AND context.agent_actor_id = ANY($2::text[])
-  AND COALESCE(run.started_at, run.created_at) <= $6
-  AND COALESCE(run.finished_at, run.updated_at, clock_timestamp()) >= $5
-  AND (
-      (
-          coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') <> ''
-          AND coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = ANY($3::text[])
+	query := `
+WITH visible_contexts AS (
+    SELECT context.context_key,
+           context.agent_actor_id,
+           context.room_id,
+           context.task_id
+    FROM agent_execution_contexts context
+    WHERE context.tenant_id = $1
+      AND context.agent_actor_id = ANY($2::text[])
+),
+candidate_runs AS (
+    SELECT run.run_id,
+           context.agent_actor_id,
+           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS effective_room_id,
+           coalesce(context.task_id, '')::text AS task_id,
+           run.status,
+           coalesce(run.visibility_title, '')::text AS visibility_title,
+           run.terminal,
+           run.usage,
+           run.started_at,
+           run.finished_at,
+           run.created_at,
+           run.updated_at
+    FROM visible_contexts context
+    JOIN agent_local_runs run
+      ON run.context_key = context.context_key
+    WHERE run.finished_at IS NOT NULL
+      AND run.finished_at >= $5
+      AND (
+          (run.started_at IS NOT NULL AND run.started_at <= $6)
+          OR (run.started_at IS NULL AND run.created_at <= $6)
       )
-      OR (
-          coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '') = ''
-          AND (
-              context.task_id IS NULL
-              OR NOT EXISTS (
-                  SELECT 1
-                  FROM work_item_room_links l
-                  JOIN rooms r ON r.id = l.room_id
-                  WHERE l.work_item_id = context.task_id
-                    AND r.direct_human_actor_id IS NOT NULL
-                    AND r.direct_human_actor_id <> $4
-              )
-          )
+    UNION ALL
+    SELECT run.run_id,
+           context.agent_actor_id,
+           coalesce(NULLIF(run.status_room_id, ''), NULLIF(context.room_id, ''), '')::text AS effective_room_id,
+           coalesce(context.task_id, '')::text AS task_id,
+           run.status,
+           coalesce(run.visibility_title, '')::text AS visibility_title,
+           run.terminal,
+           run.usage,
+           run.started_at,
+           run.finished_at,
+           run.created_at,
+           run.updated_at
+    FROM visible_contexts context
+    JOIN agent_local_runs run
+      ON run.context_key = context.context_key
+    WHERE run.finished_at IS NULL
+      AND run.updated_at >= $5
+      AND (
+          (run.started_at IS NOT NULL AND run.started_at <= $6)
+          OR (run.started_at IS NULL AND run.created_at <= $6)
       )
-  )
-ORDER BY COALESCE(run.finished_at, run.updated_at, run.created_at) ASC, run.run_id ASC
+)
+SELECT c.run_id,
+       c.agent_actor_id,
+       c.effective_room_id,
+       c.task_id,
+       c.status,
+       false::boolean AS replied,
+       c.visibility_title,
+       c.terminal,
+       c.usage,
+       c.started_at,
+       c.finished_at,
+       c.created_at,
+       c.updated_at
+FROM candidate_runs c
+WHERE (
+    (c.effective_room_id <> '' AND c.effective_room_id = ANY($3::text[]))
+    OR (
+        c.effective_room_id = ''
+        AND (
+            (c.task_id = '' AND c.agent_actor_id = ANY($8::text[]))
+            OR (
+                c.task_id <> ''
+                AND EXISTS (
+                    SELECT 1
+                    FROM work_items wi
+                    WHERE wi.id = c.task_id
+                      AND wi.tenant_id = $1
+                      AND wi.archived_at IS NULL
+                      AND ` + workItemVisibilitySQL("wi", "$4", "$8") + `
+                )
+            )
+        )
+    )
+)
+ORDER BY COALESCE(c.finished_at, c.updated_at, c.created_at) ASC, c.run_id ASC
 LIMIT $7`
 
-	rows, err := s.pool.Query(ctx, query, tenantID, agentIDs, visibleRoomIDs, humanActorID, windowStart, windowEnd, timelapseRunsLimit)
+	rows, err := s.pool.Query(
+		ctx,
+		query,
+		tenantID,
+		agentIDs,
+		nonNilStrings(visibleRoomIDs),
+		humanActorID,
+		windowStart,
+		windowEnd,
+		timelapseRunsLimit,
+		nonNilStrings(authorizedAgentIDs),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -986,14 +1264,14 @@ func parseRunUsageCompactions(raw []byte) int64 {
 func (s *Service) loadRecentCompactions(
 	ctx context.Context,
 	tenantID, humanActorID string,
-	agentIDs, visibleRoomIDs []string,
+	agentIDs, visibleRoomIDs, authorizedAgentIDs []string,
 	now time.Time,
 ) ([]CompactionSignal, error) {
 	if len(agentIDs) == 0 {
 		return nil, nil
 	}
 	cutoff := now.Add(-CompactingTTL * 2)
-	const query = `
+	query := `
 SELECT context.agent_actor_id,
        context.compaction_state,
        context.updated_at
@@ -1008,20 +1286,32 @@ WHERE context.tenant_id = $1
       OR (
           context.room_id IS NULL
           AND (
-              context.task_id IS NULL
-              OR NOT EXISTS (
-                  SELECT 1
-                  FROM work_item_room_links l
-                  JOIN rooms r ON r.id = l.room_id
-                  WHERE l.work_item_id = context.task_id
-                    AND r.direct_human_actor_id IS NOT NULL
-                    AND r.direct_human_actor_id <> $4
+              (context.task_id IS NULL AND context.agent_actor_id = ANY($6::text[]))
+              OR (
+                  context.task_id IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1
+                      FROM work_items wi
+                      WHERE wi.id = context.task_id
+                        AND wi.tenant_id = $1
+                        AND wi.archived_at IS NULL
+                        AND ` + workItemVisibilitySQL("wi", "$4", "$6") + `
+                  )
               )
           )
       )
   )`
 
-	rows, err := s.pool.Query(ctx, query, tenantID, agentIDs, visibleRoomIDs, humanActorID, cutoff)
+	rows, err := s.pool.Query(
+		ctx,
+		query,
+		tenantID,
+		agentIDs,
+		nonNilStrings(visibleRoomIDs),
+		humanActorID,
+		cutoff,
+		nonNilStrings(authorizedAgentIDs),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1096,7 +1386,7 @@ WHERE tenant_id = $1
 
 func (s *Service) loadSubscriptionPoolQuotaWaits(
 	ctx context.Context,
-	tenantID string,
+	tenantID, humanActorID string,
 	agents []AgentProfile,
 	computerIDs []string,
 	now time.Time,
@@ -1105,13 +1395,19 @@ func (s *Service) loadSubscriptionPoolQuotaWaits(
 		return nil, nil
 	}
 	const query = `
-SELECT computer_id, runtime, status, cooldown_until, window_reset_at, updated_at
-FROM local_computer_subscription_accounts
-WHERE tenant_id = $1
-  AND computer_id = ANY($2::text[])
-  AND enabled = true`
+SELECT s.computer_id, s.runtime, s.status, s.cooldown_until, s.window_reset_at, s.updated_at
+FROM local_computer_subscription_accounts s
+JOIN local_computers lc
+  ON lc.computer_id = s.computer_id
+ AND lc.owner_tenant_id = $1
+ AND lc.owner_actor_id = $2
+ AND lc.status <> 'removed'
+WHERE s.tenant_id = $1
+  AND s.owner_actor_id = $2
+  AND s.computer_id = ANY($3::text[])
+  AND s.enabled = true`
 
-	rows, err := s.pool.Query(ctx, query, tenantID, computerIDs)
+	rows, err := s.pool.Query(ctx, query, tenantID, humanActorID, computerIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -1252,9 +1548,11 @@ LIMIT $4`
 func (s *Service) loadTimelapseActivities(
 	ctx context.Context,
 	tenantID, humanActorID string,
+	authorizedAgentIDs, visibleRoomIDs []string,
+	visibleRooms map[string]struct{},
 	windowStart, windowEnd time.Time,
 ) ([]WorkItemActivitySignal, error) {
-	const query = `
+	query := `
 SELECT act.id,
        act.work_item_id,
        wi.title,
@@ -1276,18 +1574,26 @@ WHERE act.tenant_id = $1
   AND act.occurred_at >= $3
   AND act.occurred_at <= $4
   AND act.kind IN ('created', 'state_transitioned', 'assignment_added')
-  AND NOT EXISTS (
-      SELECT 1
-      FROM work_item_room_links l
-      JOIN rooms r ON r.id = l.room_id
-      WHERE l.work_item_id = wi.id
-        AND r.direct_human_actor_id IS NOT NULL
-        AND r.direct_human_actor_id <> $2
+  AND (
+      act.room_id IS NULL
+      OR act.room_id = ''
+      OR act.room_id = ANY($6::text[])
   )
+  AND ` + workItemVisibilitySQL("wi", "$2", "$7") + `
 ORDER BY act.occurred_at ASC, act.id ASC
 LIMIT $5`
 
-	rows, err := s.pool.Query(ctx, query, tenantID, humanActorID, windowStart, windowEnd, timelapseActivitiesLimit)
+	rows, err := s.pool.Query(
+		ctx,
+		query,
+		tenantID,
+		humanActorID,
+		windowStart,
+		windowEnd,
+		timelapseActivitiesLimit,
+		nonNilStrings(visibleRoomIDs),
+		nonNilStrings(authorizedAgentIDs),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1313,6 +1619,7 @@ LIMIT $5`
 		); err != nil {
 			return nil, err
 		}
+		sig.RoomID = visibleRoomOrEmpty(sig.RoomID, visibleRooms)
 		if occurredAt.Valid {
 			sig.OccurredAt = occurredAt.Time.UTC()
 		}
@@ -1324,14 +1631,15 @@ LIMIT $5`
 func (s *Service) loadTimelapseJournals(
 	ctx context.Context,
 	tenantID, humanActorID string,
-	agentMgmtIDs []string,
+	authorizedAgentIDs, agentMgmtIDs []string,
 	actorByMgmtID map[string]string,
 	windowStart, windowEnd time.Time,
 ) ([]JournalEntrySignal, error) {
 	if len(agentMgmtIDs) == 0 {
 		return nil, nil
 	}
-	const query = `
+	monthKeys := monthKeysInRange(windowStart, windowEnd)
+	query := `
 SELECT j.id,
        j.agent_id,
        j.work_item_id,
@@ -1339,6 +1647,7 @@ SELECT j.id,
        j.occurred_at
 FROM agent_memory_journal_entries j
 WHERE j.agent_id = ANY($1::text[])
+  AND j.month_key = ANY($7::text[])
   AND j.occurred_at >= $4
   AND j.occurred_at <= $5
   AND EXISTS (
@@ -1347,19 +1656,23 @@ WHERE j.agent_id = ANY($1::text[])
       WHERE wi.id = j.work_item_id
         AND wi.tenant_id = $2
         AND wi.archived_at IS NULL
-        AND NOT EXISTS (
-            SELECT 1
-            FROM work_item_room_links l
-            JOIN rooms r ON r.id = l.room_id
-            WHERE l.work_item_id = wi.id
-              AND r.direct_human_actor_id IS NOT NULL
-              AND r.direct_human_actor_id <> $3
-        )
+        AND ` + workItemVisibilitySQL("wi", "$3", "$8") + `
   )
 ORDER BY j.occurred_at ASC, j.id ASC
 LIMIT $6`
 
-	rows, err := s.pool.Query(ctx, query, agentMgmtIDs, tenantID, humanActorID, windowStart, windowEnd, timelapseJournalsLimit)
+	rows, err := s.pool.Query(
+		ctx,
+		query,
+		agentMgmtIDs,
+		tenantID,
+		humanActorID,
+		windowStart,
+		windowEnd,
+		timelapseJournalsLimit,
+		monthKeys,
+		nonNilStrings(authorizedAgentIDs),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -1529,6 +1842,32 @@ func mapKeys(set map[string]struct{}) []string {
 	keys := make([]string, 0, len(set))
 	for k := range set {
 		keys = append(keys, k)
+	}
+	return keys
+}
+
+func nonNilStrings(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
+}
+
+// monthKeysInRange returns every YYYY-MM partition key overlapping
+// [windowStart-24h, windowEnd+24h] in UTC so queries can use the leading
+// (agent_id, month_key) composite index safely across timezone boundaries.
+func monthKeysInRange(windowStart, windowEnd time.Time) []string {
+	start := windowStart.UTC().Add(-24 * time.Hour)
+	end := windowEnd.UTC().Add(24 * time.Hour)
+	if end.Before(start) {
+		end = start
+	}
+	cur := time.Date(start.Year(), start.Month(), 1, 0, 0, 0, 0, time.UTC)
+	limit := time.Date(end.Year(), end.Month(), 1, 0, 0, 0, 0, time.UTC)
+	keys := make([]string, 0, 3)
+	for !cur.After(limit) {
+		keys = append(keys, cur.Format("2006-01"))
+		cur = cur.AddDate(0, 1, 0)
 	}
 	return keys
 }

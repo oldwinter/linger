@@ -540,11 +540,21 @@ func (a *App) proxyNodeServicesPath(c *gin.Context, publicPrefix, upstreamPrefix
 		c.Header("Content-Disposition", contentDisposition)
 	}
 	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
 
 	contentType := resp.Header.Get("Content-Type")
 	lowerContentType := strings.ToLower(strings.TrimSpace(contentType))
 	if strings.HasPrefix(lowerContentType, "audio/") || strings.HasPrefix(lowerContentType, "application/octet-stream") {
-		c.DataFromReader(resp.StatusCode, resp.ContentLength, contentType, resp.Body, nil)
+		const maxProxyAudioBytes = 24 << 20 // 24 MiB hard cap on streamed audio responses.
+		if resp.ContentLength > maxProxyAudioBytes {
+			a.writeError(c, http.StatusBadGateway, "UPSTREAM_PAYLOAD_TOO_LARGE", "Local AI audio response exceeds maximum allowed size")
+			return
+		}
+		contentLength := resp.ContentLength
+		if contentLength < 0 {
+			contentLength = -1
+		}
+		c.DataFromReader(resp.StatusCode, contentLength, contentType, io.LimitReader(resp.Body, maxProxyAudioBytes), nil)
 		return
 	}
 

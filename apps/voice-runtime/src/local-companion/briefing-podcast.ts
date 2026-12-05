@@ -292,6 +292,7 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
       const response = await this.#fetchImpl(completionUrl, {
         method: "POST",
         headers: { "content-type": "application/json" },
+        redirect: "error",
         body: JSON.stringify({
           model: this.#model,
           temperature: input.temperature ?? 0.3,

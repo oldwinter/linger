@@ -385,6 +385,7 @@ func TestSubmitTenantQuickAskAnsweredWithAudioAndTimeoutQueuedFallback(t *testin
 		broker: broker,
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
+	stubLocalAiLabAccess(t, nil, "acc_owner")
 	session := localAiTestSessionFor("acc_owner", "actor_human", "ten_1")
 	runID := "run_qa_1"
 
@@ -542,5 +543,39 @@ func TestSubmitTenantQuickAskAnsweredWithAudioAndTimeoutQueuedFallback(t *testin
 	a.submitTenantQuickAsk(cBad)
 	if recBad.Code != http.StatusBadRequest {
 		t.Fatalf("blank utterance status=%d want 400", recBad.Code)
+	}
+
+	// 5. Non-host-owner requesting include_audio=true gets text-only 200 with zero dj/speak calls.
+	replyReady.Store(true)
+	djCalls.Store(0)
+	memberSession := localAiTestSessionFor("acc_member", "actor_member", "ten_1")
+	cMember, recMember := localAiTestContextWithSession(
+		http.MethodPost,
+		"/v0/tenants/ten_1/quick-ask",
+		httpapi.TenantQuickAskRequest{
+			Utterance:    "How are the nightly builds looking?",
+			Source:       &source,
+			IncludeAudio: &includeAudio,
+			TimeoutMs:    &timeoutMs,
+		},
+		gin.Params{{Key: "tenantId", Value: "ten_1"}},
+		memberSession,
+	)
+	a.submitTenantQuickAsk(cMember)
+	if recMember.Code != http.StatusOK {
+		t.Fatalf("non-host quick-ask status=%d want 200 (body=%s)", recMember.Code, recMember.Body.String())
+	}
+	var memberResp httpapi.TenantQuickAskResponse
+	if err := json.Unmarshal(recMember.Body.Bytes(), &memberResp); err != nil {
+		t.Fatalf("decode member resp: %v", err)
+	}
+	if memberResp.Status != httpapi.QuickAskStatusAnswered || memberResp.ReplyText == nil {
+		t.Fatalf("expected answered text-only response for non-host, got %+v", memberResp)
+	}
+	if memberResp.ReplyAudioBase64 != nil || memberResp.ContentType != nil {
+		t.Fatalf("non-host must not receive host cloned audio, got %+v", memberResp)
+	}
+	if djCalls.Load() != 0 {
+		t.Fatalf("non-host triggered %d dj/speak calls, want 0", djCalls.Load())
 	}
 }

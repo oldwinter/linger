@@ -697,3 +697,48 @@ func TestLocalAiLabHostOwnerLookupFailsClosedWithoutSessionsService(t *testing.T
 		t.Fatalf("upstream received %d requests when sessions service is nil, want 0", hits)
 	}
 }
+
+func TestLocalAiLabAudioProxySetsNoSniffAndCapsResponseSize(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/voice-companion/briefings/b1/chapters/0/audio":
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("RIFFmockwav"))
+		case "/v1/voice-companion/briefings/b1/chapters/1/audio":
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("Content-Length", "33554432") // 32 MiB > 24 MiB cap
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	stubLocalAiLabAccess(t, nil, "account_alice")
+
+	// Normal audio stream sets X-Content-Type-Options: nosniff and Cache-Control: no-store.
+	c, rec := localAiTestContext(http.MethodGet, "/v1/voice-companion/briefings/b1/chapters/0/audio", nil, nil)
+	application.proxyVoiceCompanionRoute(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("audio proxy status=%d want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("X-Content-Type-Options=%q want nosniff", rec.Header().Get("X-Content-Type-Options"))
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control=%q want no-store", rec.Header().Get("Cache-Control"))
+	}
+	if rec.Body.String() != "RIFFmockwav" {
+		t.Fatalf("unexpected audio body: %q", rec.Body.String())
+	}
+
+	// Upstream declaring > 24 MiB audio payload is rejected with 502.
+	cHuge, recHuge := localAiTestContext(http.MethodGet, "/v1/voice-companion/briefings/b1/chapters/1/audio", nil, nil)
+	application.proxyVoiceCompanionRoute(cHuge)
+	if recHuge.Code != http.StatusBadGateway {
+		t.Fatalf("oversized audio proxy status=%d want 502 (body=%s)", recHuge.Code, recHuge.Body.String())
+	}
+}

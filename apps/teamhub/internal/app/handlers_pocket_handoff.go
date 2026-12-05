@@ -467,30 +467,37 @@ func (a *App) submitTenantQuickAsk(c *gin.Context) {
 	if req.IncludeAudio != nil && *req.IncludeAudio &&
 		strings.TrimSpace(a.cfg.NodeServicesURL) != "" &&
 		strings.TrimSpace(a.cfg.NodeServicesInternalToken) != "" {
-		locale := selectQuickAskLocale(replyText, utterance)
-		audioPayload, audioErr := a.fetchNodeServicesJSON(
-			ctx,
-			http.MethodPost,
-			"/v1/voice-companion/dj/speak",
-			map[string]any{
-				"event_kind": "briefing_ack",
-				"summary":    truncateBriefingRunes(replyText, quickAskMaxAudioRunes),
-				"locale":     locale,
-			},
-			quickAskAudioBudget,
-		)
-		if audioErr != nil {
-			if a.logger != nil {
-				a.logger.Warn("quick_ask.reply_audio_unavailable", "room_id", roomID, "message_id", commit.MessageID, "error", audioErr)
+		hostOwner, ownerErr := a.isLocalAiLabHostOwner(c)
+		if ownerErr != nil {
+			if !errors.Is(ownerErr, errLocalAiHostOwnerUnavailable) && !errors.Is(ownerErr, pgx.ErrNoRows) && a.logger != nil {
+				a.logger.Warn("quick_ask.host_owner_check_failed", "room_id", roomID, "message_id", commit.MessageID, "error", ownerErr)
 			}
-		} else if audioBase64, ok := audioPayload["audio_base64"].(string); ok && strings.TrimSpace(audioBase64) != "" {
-			encoded := strings.TrimSpace(audioBase64)
-			contentType := "audio/wav"
-			if ct, ok := audioPayload["content_type"].(string); ok && strings.TrimSpace(ct) != "" {
-				contentType = strings.TrimSpace(ct)
+		} else if hostOwner {
+			locale := selectQuickAskLocale(replyText, utterance)
+			audioPayload, audioErr := a.fetchNodeServicesJSON(
+				ctx,
+				http.MethodPost,
+				"/v1/voice-companion/dj/speak",
+				map[string]any{
+					"event_kind": "briefing_ack",
+					"summary":    truncateBriefingRunes(replyText, quickAskMaxAudioRunes),
+					"locale":     locale,
+				},
+				quickAskAudioBudget,
+			)
+			if audioErr != nil {
+				if a.logger != nil {
+					a.logger.Warn("quick_ask.reply_audio_unavailable", "room_id", roomID, "message_id", commit.MessageID, "error", audioErr)
+				}
+			} else if audioBase64, ok := audioPayload["audio_base64"].(string); ok && strings.TrimSpace(audioBase64) != "" {
+				encoded := strings.TrimSpace(audioBase64)
+				contentType := "audio/wav"
+				if ct, ok := audioPayload["content_type"].(string); ok && strings.TrimSpace(ct) != "" {
+					contentType = strings.TrimSpace(ct)
+				}
+				resp.ReplyAudioBase64 = &encoded
+				resp.ContentType = &contentType
 			}
-			resp.ReplyAudioBase64 = &encoded
-			resp.ContentType = &contentType
 		}
 	}
 
