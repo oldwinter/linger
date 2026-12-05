@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -205,15 +206,19 @@ func TestAirlockHandlerBlockAndDecisionCardOverridesAndAnthropic(t *testing.T) {
 		})
 	})
 
+	var resolvedChoice DecisionChoice
 	handler := NewAirlockHandler(upstream, AirlockConfig{
 		Detector:  NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
 		Policy:    NewPolicyEngine(DefaultPolicyConfig()),
 		Vault:     vault,
 		AuditSink: auditStore,
 		Logger:    slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		DecisionResolver: func(_ context.Context, _ string, _ PolicyDecision) DecisionChoice {
+			return resolvedChoice
+		},
 	})
 
-	makeReq := func(decision string) *http.Request {
+	makeReq := func(spoofedHeader string) *http.Request {
 		payload := map[string]any{
 			"model":  "claude-sonnet-4-5",
 			"system": "Review this key",
@@ -225,13 +230,14 @@ func TestAirlockHandlerBlockAndDecisionCardOverridesAndAnthropic(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(HeaderSessionID, "sess-block")
-		if decision != "" {
-			req.Header.Set(HeaderDecisionChoice, decision)
+		if spoofedHeader != "" {
+			req.Header.Set(HeaderDecisionChoice, spoofedHeader)
 		}
 		return req
 	}
 
 	// 1. Default block without decision aborts before reaching upstream.
+	resolvedChoice = ""
 	rec1 := httptest.NewRecorder()
 	handler.ServeHTTP(rec1, makeReq(""))
 	if rec1.Code != http.StatusForbidden || upstreamCalls != 0 {
@@ -241,9 +247,10 @@ func TestAirlockHandlerBlockAndDecisionCardOverridesAndAnthropic(t *testing.T) {
 		t.Fatalf("blocked response body leaked raw secret")
 	}
 
-	// 2. Owner chooses fallback_local -> 428 Precondition Required with fallback code.
+	// 2. Owner chooses fallback_local via authenticated DecisionResolver -> 428 Precondition Required.
+	resolvedChoice = DecisionFallbackLocal
 	rec2 := httptest.NewRecorder()
-	handler.ServeHTTP(rec2, makeReq(string(DecisionFallbackLocal)))
+	handler.ServeHTTP(rec2, makeReq(""))
 	if rec2.Code != http.StatusPreconditionRequired || upstreamCalls != 0 {
 		t.Fatalf("expected 428 fallback_local, got %d (calls=%d)", rec2.Code, upstreamCalls)
 	}
@@ -251,9 +258,10 @@ func TestAirlockHandlerBlockAndDecisionCardOverridesAndAnthropic(t *testing.T) {
 		t.Fatalf("expected fallback code in body: %s", rec2.Body.String())
 	}
 
-	// 3. Owner chooses pseudonymize_and_send -> masks PEM key, calls upstream, re-hydrates Anthropic response!
+	// 3. Owner chooses pseudonymize_and_send via authenticated DecisionResolver -> masks PEM key, calls upstream, re-hydrates Anthropic response.
+	resolvedChoice = DecisionPseudonymizeAndSend
 	rec3 := httptest.NewRecorder()
-	handler.ServeHTTP(rec3, makeReq(string(DecisionPseudonymizeAndSend)))
+	handler.ServeHTTP(rec3, makeReq(""))
 	if rec3.Code != http.StatusOK || upstreamCalls != 1 {
 		t.Fatalf("expected 200 after pseudonymize_and_send, got %d (calls=%d)", rec3.Code, upstreamCalls)
 	}
@@ -300,5 +308,83 @@ func TestAirlockHandlerBlockAndDecisionCardOverridesAndAnthropic(t *testing.T) {
 	sseHandler.ServeHTTP(rec5, sseReq)
 	if !strings.Contains(rec5.Body.String(), "ops@private.local") {
 		t.Fatalf("expected handler SSE re-hydration, got %s", rec5.Body.String())
+	}
+}
+
+func TestAirlockIgnoresSpoofedClientDecisionHeader(t *testing.T) {
+	t.Parallel()
+
+	pemKey := strings.Join([]string{
+		"-----BEGIN " + "PRIVATE KEY-----",
+		"TESTFIXTURE123456",
+		"-----END " + "PRIVATE KEY-----",
+	}, "\n")
+	payload, _ := json.Marshal(map[string]any{
+		"model":    "gpt-5",
+		"messages": []map[string]any{{"role": "user", "content": pemKey}},
+	})
+
+	var handlerUpstreamCalls int
+	handler := NewAirlockHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlerUpstreamCalls++
+		w.WriteHeader(http.StatusOK)
+	}), AirlockConfig{
+		Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+		Policy:   NewPolicyEngine(DefaultPolicyConfig()),
+		Vault:    NewVault(VaultConfig{}),
+		Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+
+	for _, spoofed := range []DecisionChoice{
+		DecisionPseudonymizeAndSend,
+		DecisionFallbackLocal,
+		DecisionAbort,
+		"send_as_is",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderSessionID, "sess-spoof")
+		req.Header.Set(HeaderDecisionChoice, string(spoofed))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("handler with spoofed header %q returned status %d, want 403", spoofed, rec.Code)
+		}
+		if rec.Header().Get(HeaderAirlockAction) != string(ActionBlock) {
+			t.Fatalf("handler with spoofed header %q action = %q, want %q", spoofed, rec.Header().Get(HeaderAirlockAction), ActionBlock)
+		}
+	}
+	if handlerUpstreamCalls != 0 {
+		t.Fatalf("handler upstream called %d times on spoofed decision headers, want 0", handlerUpstreamCalls)
+	}
+
+	var rtUpstreamCalls int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rtUpstreamCalls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	rt := NewAirlockRoundTripper(upstream.Client().Transport, AirlockConfig{
+		Detector: NewHybridDetector(DetectorConfig{EnableHighEntropy: true}),
+		Policy:   NewPolicyEngine(DefaultPolicyConfig()),
+		Vault:    NewVault(VaultConfig{}),
+		Logger:   slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	})
+	client := &http.Client{Transport: rt}
+	req, _ := http.NewRequest(http.MethodPost, upstream.URL+"/v1/chat/completions", bytes.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(HeaderSessionID, "sess-rt-spoof")
+	req.Header.Set(HeaderDecisionChoice, string(DecisionPseudonymizeAndSend))
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("round trip failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("round tripper with spoofed header returned %d, want 403", resp.StatusCode)
+	}
+	if rtUpstreamCalls != 0 {
+		t.Fatalf("round tripper upstream called %d times on spoofed header, want 0", rtUpstreamCalls)
 	}
 }
