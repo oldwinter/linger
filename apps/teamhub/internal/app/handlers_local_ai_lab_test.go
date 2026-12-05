@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -575,5 +576,28 @@ func TestLocalAiLabProxyBlocksPathInjectionAndRedirects(t *testing.T) {
 	}
 	if hits := redirectTargetHits.Load(); hits != 0 {
 		t.Fatalf("redirect target received %d requests, want 0", hits)
+	}
+}
+
+func TestLocalAiLabHostOwnerLookupFailsClosedWithoutSessionsService(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	if _, err := lookupLocalAiHostOwnerAccount(context.Background(), application); !errors.Is(err, errLocalAiHostOwnerUnavailable) {
+		t.Fatalf("lookupLocalAiHostOwnerAccount err=%v want %v", err, errLocalAiHostOwnerUnavailable)
+	}
+
+	c, rec := localAiTestContext(http.MethodPost, "/v0/local-arena/debates", map[string]any{"prompt": "hi"}, nil)
+	application.proxyLocalArenaRoute(c)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("proxy without sessions service status=%d want 403 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("upstream received %d requests when sessions service is nil, want 0", hits)
 	}
 }
