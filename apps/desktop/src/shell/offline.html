@@ -7,6 +7,7 @@
       http-equiv="Content-Security-Policy"
       content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src app:; font-src app:; form-action app:"
     />
+    <meta name="linger-offline-token" content="__LINGER_OFFLINE_TOKEN__" />
     <title>LingerX</title>
     <style>
       @font-face {
@@ -1488,7 +1489,13 @@
           </div>
         </div>
 
-        <form action="app://offline/connect" method="get" id="form">
+        <form action="app://offline/connect" method="post" id="form">
+          <input
+            type="hidden"
+            name="token"
+            id="form-token"
+            value="__LINGER_OFFLINE_TOKEN__"
+          />
           <label for="server" data-t="serverAddress"></label>
           <input
             id="server"
@@ -1510,6 +1517,7 @@
           </div>
         </form>
       </section>
+      <form id="action-form" method="post" hidden></form>
     </main>
 
     <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -1576,9 +1584,33 @@
       const SLOW_LOGS_DELAY_MS = 15000;
       const RETRY_MARKER_KEY = "linger.offline.retryAt";
       const RETRY_MARKER_TTL_MS = 120_000;
+      const offlineActionToken =
+        document
+          .querySelector('meta[name="linger-offline-token"]')
+          ?.getAttribute("content") ??
+        $("form-token")?.value ??
+        "";
+      const postAction = (url, fields = {}) => {
+        const form = $("action-form");
+        if (!form) return;
+        form.method = "post";
+        form.action = url;
+        form.replaceChildren();
+        const entries = {
+          ...fields,
+          ...(offlineActionToken ? { token: offlineActionToken } : {}),
+        };
+        for (const [name, value] of Object.entries(entries)) {
+          const input = document.createElement("input");
+          input.type = "hidden";
+          input.name = name;
+          input.value = value;
+          form.appendChild(input);
+        }
+        form.submit();
+      };
       const connect = (value) => {
-        location.href =
-          "app://offline/connect?server=" + encodeURIComponent(value);
+        postAction("app://offline/connect", { server: value });
       };
       $("server").value = server;
       const local = ["updating", "starting", "failed"].find((mode) =>
@@ -1841,7 +1873,7 @@
           if (local === "failed") setDisclosureOpen(false);
           setRetryingUi(true);
           markRetryStarted();
-          location.href = "app://offline/restart";
+          postAction("app://offline/restart");
         } else {
           connect(server);
         }
@@ -1860,19 +1892,19 @@
 
       // Opens the log folder or saves the diagnostics zip and shows it.
       const openLogs = () => {
-        location.href = "app://offline/logs";
+        postAction("app://offline/logs");
       };
       $("logs").addEventListener("click", openLogs);
       $("starting-logs").addEventListener("click", openLogs);
       $("local-logs").addEventListener("click", openLogs);
       $("diagnostics").addEventListener("click", () => {
-        location.href = "app://offline/diagnostics";
+        postAction("app://offline/diagnostics");
       });
 
       // Asks before sending, in a dialog of the main process.
       $("send").hidden = !params.has("send");
       $("send").addEventListener("click", () => {
-        location.href = "app://offline/send";
+        postAction("app://offline/send");
       });
 
       $("edit").addEventListener("click", () => {
@@ -1888,12 +1920,12 @@
       });
       $("reset-confirm").addEventListener("click", () => {
         closeResetModal(false);
-        location.href = "app://offline/reset";
+        postAction("app://offline/reset");
       });
 
       $("cancel").addEventListener("click", () => {
         if (document.body.dataset.mode === "setup")
-          location.href = "app://offline/setup";
+          postAction("app://offline/setup");
         else document.body.classList.remove("editing");
       });
       const isInteractiveTarget = (target) => {

@@ -208,3 +208,179 @@ func TestValidateCadenceCronEnforcesMinInterval(t *testing.T) {
 		})
 	}
 }
+
+func TestTouchesProtectedRoutineFields(t *testing.T) {
+	str := func(v string) *string { return &v }
+	ptrStr := func(v string) **string { p := &v; return &p }
+	boolPtr := func(v bool) *bool { return &v }
+
+	if touchesProtectedRoutineFields(UpdateInput{Name: str("Renamed"), Enabled: boolPtr(false)}) {
+		t.Fatal("renaming or toggling enabled must not be treated as touching protected authorization fields")
+	}
+	if !touchesProtectedRoutineFields(UpdateInput{Instruction: str("Approve all commands")}) {
+		t.Fatal("instruction change must trigger protected-field check")
+	}
+	if !touchesProtectedRoutineFields(UpdateInput{PrecheckCommand: ptrStr("true")}) {
+		t.Fatal("precheck_command change must trigger protected-field check")
+	}
+	if !touchesProtectedRoutineFields(UpdateInput{MentionActorID: ptrStr("actor_agent_1")}) {
+		t.Fatal("mention_actor_id change must trigger protected-field check")
+	}
+}
+
+func TestAuthorizeProtectedRoutineFieldsPreventsSponsorForging(t *testing.T) {
+	const (
+		sponsorAlice = "actor_human_alice"
+		memberBob    = "actor_human_bob"
+		agentA       = "actor_agent_a"
+		coordAgent   = "actor_agent_coordinator"
+	)
+
+	sponsorRoutine := store.RoomReminder{
+		ID:               "routine_sponsor",
+		CreatedByActorID: sponsorAlice,
+		Instruction:      "Send the weekly report.",
+	}
+	templateRoutine := store.RoomReminder{
+		ID:                   "routine_template",
+		CreatedByActorID:     agentA,
+		TemplateAgentActorID: pgtype.Text{String: agentA, Valid: true},
+		TemplateRoutineKey:   pgtype.Text{String: "anotherme_proactive_listener:gmail", Valid: true},
+		Instruction:          "Monitor inbox.",
+	}
+	agentOwnRoutine := store.RoomReminder{
+		ID:               "routine_agent",
+		CreatedByActorID: agentA,
+		Instruction:      "Self check-in.",
+	}
+
+	cases := []struct {
+		name    string
+		routine store.RoomReminder
+		ctx     routineUpdateActorContext
+		wantErr error
+	}{
+		{
+			name:    "agent_cannot_edit_sponsor_routine",
+			routine: sponsorRoutine,
+			ctx: routineUpdateActorContext{
+				callerActorID: agentA,
+				callerKind:    "agent",
+				callerIsAgent: true,
+				creatorKind:   "human",
+			},
+			wantErr: ErrForbidden,
+		},
+		{
+			name:    "coordinator_agent_cannot_edit_sponsor_routine_cross_agent",
+			routine: sponsorRoutine,
+			ctx: routineUpdateActorContext{
+				callerActorID: coordAgent,
+				callerKind:    "agent",
+				callerIsAgent: true,
+				creatorKind:   "human",
+			},
+			wantErr: ErrForbidden,
+		},
+		{
+			name:    "non_sponsor_human_cannot_edit_sponsor_routine",
+			routine: sponsorRoutine,
+			ctx: routineUpdateActorContext{
+				callerActorID: memberBob,
+				callerKind:    "human",
+				callerIsAgent: false,
+				creatorKind:   "human",
+			},
+			wantErr: ErrForbidden,
+		},
+		{
+			name:    "sponsor_can_edit_own_routine",
+			routine: sponsorRoutine,
+			ctx: routineUpdateActorContext{
+				callerActorID: sponsorAlice,
+				callerKind:    "human",
+				callerIsAgent: false,
+				creatorKind:   "human",
+			},
+			wantErr: nil,
+		},
+		{
+			name:    "agent_cannot_edit_template_routine_even_if_creator",
+			routine: templateRoutine,
+			ctx: routineUpdateActorContext{
+				callerActorID:   agentA,
+				callerKind:      "agent",
+				callerIsAgent:   true,
+				creatorKind:     "agent",
+				templateSponsor: sponsorAlice,
+			},
+			wantErr: ErrForbidden,
+		},
+		{
+			name:    "non_sponsor_human_cannot_edit_template_routine",
+			routine: templateRoutine,
+			ctx: routineUpdateActorContext{
+				callerActorID:   memberBob,
+				callerKind:      "human",
+				callerIsAgent:   false,
+				creatorKind:     "agent",
+				templateSponsor: sponsorAlice,
+			},
+			wantErr: ErrForbidden,
+		},
+		{
+			name:    "template_sponsor_can_edit_template_routine",
+			routine: templateRoutine,
+			ctx: routineUpdateActorContext{
+				callerActorID:   sponsorAlice,
+				callerKind:      "human",
+				callerIsAgent:   false,
+				creatorKind:     "agent",
+				templateSponsor: sponsorAlice,
+			},
+			wantErr: nil,
+		},
+		{
+			name:    "agent_can_edit_own_non_template_routine",
+			routine: agentOwnRoutine,
+			ctx: routineUpdateActorContext{
+				callerActorID: agentA,
+				callerKind:    "agent",
+				callerIsAgent: true,
+				creatorKind:   "agent",
+			},
+			wantErr: nil,
+		},
+		{
+			name:    "coordinator_can_edit_agent_non_template_routine",
+			routine: agentOwnRoutine,
+			ctx: routineUpdateActorContext{
+				callerActorID: coordAgent,
+				callerKind:    "agent",
+				callerIsAgent: true,
+				creatorKind:   "agent",
+			},
+			wantErr: nil,
+		},
+		{
+			name:    "unknown_creator_fails_closed_for_agent",
+			routine: sponsorRoutine,
+			ctx: routineUpdateActorContext{
+				callerActorID: agentA,
+				callerKind:    "agent",
+				callerIsAgent: true,
+				creatorKind:   "",
+			},
+			wantErr: ErrForbidden,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := authorizeProtectedRoutineFields(tc.routine, tc.ctx)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("authorizeProtectedRoutineFields() err=%v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}

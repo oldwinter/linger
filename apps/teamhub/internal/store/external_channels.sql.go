@@ -165,7 +165,6 @@ JOIN actors agent
 WHERE link.tenant_id = $1::text
   AND link.agent_actor_id = $2::text
   AND link.triggered_by_owner = false
-  AND link.muted_at IS NULL
   AND (
       ($3::text <> '' AND link.task_id = $3::text)
       OR ($4::text <> '' AND link.room_id = $4::text)

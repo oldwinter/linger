@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 func claudeQuietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -455,5 +457,55 @@ func TestClaudeWriteMCPConfigUsesOperationTempBaseAndCleansUp(t *testing.T) {
 	cleanup()
 	if _, err := os.Stat(opTempDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("mcp operation temp dir survived cleanup: %v", err)
+	}
+}
+
+func TestClaudeReadOnlySweepArgvAndManagedSettings(t *testing.T) {
+	logger := claudeQuietLogger()
+	policy := &ClaudeToolPolicy{
+		ReadOnlySweep:     true,
+		ReviewPermissions: true,
+		AllowRules:        []string{"Bash(teamhub message read:*)"},
+		SkillNames:        []string{"bound-skill"},
+		MCPToolNames:      []string{"mcp__a__b"},
+	}
+	_, argv := claudeBuildArgv(logger, RunSpec{ClaudePolicy: policy, Model: "m"})
+	if mode := claudeFlagValue(argv, "--permission-mode"); len(mode) != 1 || mode[0] != "default" {
+		t.Fatalf("read_only_sweep --permission-mode = %v, want [default]", mode)
+	}
+	if tools := claudeFlagValue(argv, "--tools"); len(tools) != 1 || tools[0] != "Read,Glob,Grep,Bash" {
+		t.Fatalf("read_only_sweep --tools = %v, want [Read,Glob,Grep,Bash]", tools)
+	}
+	wantDisallowed := strings.Join(permission.ClaudeReadOnlySweepDisallowedTools(), ",")
+	if disallowed := claudeFlagValue(argv, "--disallowedTools"); len(disallowed) != 1 || disallowed[0] != wantDisallowed {
+		t.Fatalf("read_only_sweep --disallowedTools = %v, want [%s]", disallowed, wantDisallowed)
+	}
+	var managed map[string]any
+	if err := json.Unmarshal([]byte(claudeFlagValue(argv, "--managed-settings")[0]), &managed); err != nil {
+		t.Fatal(err)
+	}
+	perms, _ := managed["permissions"].(map[string]any)
+	if _, hasAllow := perms["allow"]; hasAllow {
+		t.Fatalf("read_only_sweep --managed-settings must omit allow rules: %+v", managed)
+	}
+
+	// Even with WithoutNativeWebTools=false or true, read_only_sweep never exposes WebSearch/WebFetch.
+	_, argvNoWeb := claudeBuildArgv(logger, RunSpec{ClaudePolicy: policy, WithoutNativeWebTools: true})
+	if tools := claudeFlagValue(argvNoWeb, "--tools"); len(tools) != 1 || tools[0] != "Read,Glob,Grep,Bash" {
+		t.Fatalf("read_only_sweep without web --tools = %v", tools)
+	}
+
+	// Initialize frame omits all skills in read_only_sweep.
+	frame := claudeInitializeFrame(RunSpec{ClaudePolicy: policy, Dir: "/work/context"})
+	var decoded struct {
+		Request struct {
+			Skills json.RawMessage `json:"skills"`
+		} `json:"request"`
+	}
+	if err := json.Unmarshal(frame, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if string(decoded.Request.Skills) != "[]" {
+		t.Fatalf("read_only_sweep initialize skills = %s, want []", decoded.Request.Skills)
 	}
 }

@@ -233,6 +233,9 @@ func (op *codexOperation) openThread(ctx context.Context) error {
 		if hook.ReviewPermissions {
 			params["approvalPolicy"], params["approvalsReviewer"] = "untrusted", "user"
 		}
+		if hook.ReadOnlySweep {
+			params["sandbox"] = "read-only"
+		}
 		maps.Copy(hooks, hook.Config)
 	}
 	if len(hooks) > 0 {

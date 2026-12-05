@@ -1,6 +1,7 @@
 package permission
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -129,21 +130,72 @@ var herdrCoreMutatingPattern = func() *regexp.Regexp {
 	)
 }()
 
+// isMutatingTeamHubHerdrCorePath reports whether a TeamHub CLI command path is
+// a mutating `teamhub computer hc <subcommand>` call that must always go to
+// permission review (never auto-allowed).
+func isMutatingTeamHubHerdrCorePath(path []string) bool {
+	if len(path) < 3 || path[0] != "computer" || path[1] != "hc" {
+		return false
+	}
+	switch path[2] {
+	case "run", "send", "keys", "interrupt", "kill", "rm", "exec", "file-edit", "file-write":
+		return true
+	}
+	return false
+}
+
+// teamHubHerdrCoreMutatingPattern matches an unreadable shell command invoking
+// `teamhub computer hc <mutating-subcommand>` (bare, full-path, or quoted, with
+// optional leading teamhub flags such as --json or --operation-id).
+var teamHubHerdrCoreMutatingPattern = func() *regexp.Regexp {
+	ws := `(?:[ \t]|\\\n)+`
+	shellArg := `(?:(?:'[^']*'|"[^"]*"|[^\s;|&<>'"])+)`
+	optTeamHubFlags := `(?:(?:` +
+		herdrShellWord("--operation-id") + ws + shellArg + `|` +
+		`--[A-Za-z0-9_-]+(?:=(?:` + shellArg + `)?)?|` +
+		`'--[A-Za-z0-9_-]+(?:=[^']*)?'|` +
+		`"--[A-Za-z0-9_-]+(?:=[^"]*)?"` +
+		`)` + ws + `)*`
+
+	return regexp.MustCompile(
+		`(^|[^A-Za-z0-9_.-])` + herdrShellWord("teamhub") + ws + optTeamHubFlags +
+			herdrShellWord("computer") + ws +
+			herdrShellWord("hc") + ws +
+			`(?:` +
+			herdrShellWord("run") + `|` +
+			herdrShellWord("send") + `|` +
+			herdrShellWord("keys") + `|` +
+			herdrShellWord("interrupt") + `|` +
+			herdrShellWord("kill") + `|` +
+			herdrShellWord("rm") + `|` +
+			herdrShellWord("exec") + `|` +
+			herdrShellWord("file-edit") + `|` +
+			herdrShellWord("file-write") +
+			`)([^A-Za-z0-9_.-]|$)`,
+	)
+}()
+
 // HerdrCoreDelegations returns structured Delegation entries for each mutating
-// or delegating hc / herdr-core step in a shell command. unread is true when
-// parseShell cannot read the command's shell syntax and the raw text invokes
-// hc / herdr-core with a mutating or delegating subcommand.
+// or delegating hc / herdr-core (or `teamhub computer hc`) step in a shell
+// command. unread is true when parseShell cannot read the command's shell
+// syntax and the raw text invokes hc / herdr-core / `teamhub computer hc` with
+// a mutating or delegating subcommand.
 func HerdrCoreDelegations(command string) (delegations []Delegation, unread bool) {
 	steps, ok := parseShell(command)
 	if !ok {
-		return nil, herdrCoreMutatingPattern.MatchString(command)
+		return nil, herdrCoreMutatingPattern.MatchString(command) || teamHubHerdrCoreMutatingPattern.MatchString(command)
 	}
 	for _, step := range steps {
-		if !isHerdrCoreBinary(step.words[0]) {
+		if isHerdrCoreBinary(step.words[0]) {
+			if delegation, matched := herdrCoreDelegation(step.words[1:]); matched {
+				delegations = append(delegations, delegation)
+			}
 			continue
 		}
-		if delegation, matched := herdrCoreDelegation(step.words[1:]); matched {
-			delegations = append(delegations, delegation)
+		if args, ok := teamHubHerdrCoreArgs(step.words); ok {
+			if delegation, matched := teamHubHerdrCoreDelegation(args); matched {
+				delegations = append(delegations, delegation)
+			}
 		}
 	}
 	return delegations, false
@@ -152,6 +204,220 @@ func HerdrCoreDelegations(command string) (delegations []Delegation, unread bool
 func isHerdrCoreBinary(word string) bool {
 	base := strings.ToLower(strings.TrimSuffix(filepath.Base(word), ".exe"))
 	return base == "hc" || base == "herdr-core"
+}
+
+func isTeamHubBinary(word string) bool {
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(word), ".exe"))
+	return base == "teamhub"
+}
+
+// teamHubHerdrCoreArgs extracts the subcommand arguments after
+// `teamhub [global flags] computer hc`, or reports false when words do not
+// invoke `teamhub computer hc`.
+func teamHubHerdrCoreArgs(words []string) ([]string, bool) {
+	if len(words) < 4 || !isTeamHubBinary(words[0]) {
+		return nil, false
+	}
+	args := words[1:]
+	for len(args) > 0 {
+		arg := args[0]
+		switch {
+		case arg == "--json":
+			args = args[1:]
+		case arg == "--operation-id" && len(args) >= 2:
+			args = args[2:]
+		case strings.HasPrefix(arg, "--operation-id="):
+			args = args[1:]
+		default:
+			goto matchSubcommand
+		}
+	}
+matchSubcommand:
+	if len(args) < 3 || args[0] != "computer" || args[1] != "hc" {
+		return nil, false
+	}
+	return args[2:], true
+}
+
+func decodeTeamHubArgvJSON(raw string) string {
+	var parts []string
+	if err := json.Unmarshal([]byte(raw), &parts); err == nil && len(parts) > 0 {
+		return strings.Join(parts, " ")
+	}
+	return raw
+}
+
+func teamHubHerdrCoreDelegation(args []string) (Delegation, bool) {
+	if len(args) == 0 {
+		return Delegation{}, false
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "run":
+		_, options, _ := hcParseArgs(rest, []string{
+			"--line", "--argv", "--template", "--prompt", "--name", "--cwd", "--on",
+			"--label", "--parent", "--size", "--operation-id", "--timeout",
+		}, false)
+		target := hcRunTarget(options["--on"], options["--name"])
+		var parts []string
+		if line := strings.TrimSpace(options["--line"]); line != "" {
+			parts = append(parts, line)
+		}
+		if argvRaw := strings.TrimSpace(options["--argv"]); argvRaw != "" {
+			parts = append(parts, decodeTeamHubArgvJSON(argvRaw))
+		}
+		if tmpl := strings.TrimSpace(options["--template"]); tmpl != "" {
+			parts = append(parts, "template "+tmpl)
+		}
+		if prompt := strings.TrimSpace(options["--prompt"]); prompt != "" {
+			parts = append(parts, prompt)
+		}
+		text := strings.Join(parts, " ")
+		if text == "" {
+			text = "shell"
+		}
+		return Delegation{Kind: DelegationShellCommand, Target: target, Text: text}, true
+
+	case "exec":
+		_, options, _ := hcParseArgs(rest, []string{
+			"--line", "--argv", "--cwd", "--on", "--timeout", "--operation-id",
+		}, false)
+		target := hcMachineTarget(options["--on"])
+		text := strings.TrimSpace(options["--line"])
+		if text == "" {
+			if argvRaw := strings.TrimSpace(options["--argv"]); argvRaw != "" {
+				text = decodeTeamHubArgvJSON(argvRaw)
+			}
+		}
+		return Delegation{Kind: DelegationShellCommand, Target: target, Text: text}, true
+
+	case "send":
+		operands, options, trailing := hcParseArgs(rest, []string{
+			"--text", "--file", "--if", "--timeout", "--operation-id",
+		}, false)
+		all := slices.Concat(operands, trailing)
+		if len(all) == 0 {
+			return Delegation{}, false
+		}
+		text := options["--text"]
+		if text == "" && options["--file"] != "" {
+			text = "--file " + options["--file"]
+		}
+		return Delegation{Kind: DelegationTerminalInput, Target: all[0], Text: text}, true
+
+	case "keys":
+		operands, keys := hcParseTeamHubKeysArgs(rest)
+		if len(operands) == 0 {
+			return Delegation{}, false
+		}
+		return Delegation{Kind: DelegationTerminalInput, Target: operands[0], Text: strings.Join(keys, " ")}, true
+
+	case "interrupt":
+		operands, _, trailing := hcParseArgs(rest, []string{"--timeout", "--operation-id"}, false)
+		all := slices.Concat(operands, trailing)
+		return Delegation{Kind: DelegationTerminalInput, Target: hcTerminalTarget(all), Text: "interrupt"}, true
+
+	case "kill", "rm":
+		operands, _, trailing := hcParseArgs(rest, []string{"--operation-id"}, false)
+		all := slices.Concat(operands, trailing)
+		return Delegation{Kind: DelegationTerminalInput, Target: hcTerminalTarget(all), Text: sub}, true
+
+	case "file-write":
+		operands, options, trailing := hcParseArgs(rest, []string{
+			"--content", "--file", "--on", "--operation-id",
+		}, false)
+		all := slices.Concat(operands, trailing)
+		filePath := ""
+		if len(all) > 0 {
+			filePath = all[0]
+		}
+		target := hcFileTarget(options["--on"], filePath)
+		text := strings.TrimSpace("file write " + filePath)
+		return Delegation{Kind: DelegationShellCommand, Target: target, Text: text}, true
+
+	case "file-edit":
+		operands, options, olds, news := hcParseTeamHubFileEditArgs(rest)
+		filePath := ""
+		if len(operands) > 0 {
+			filePath = operands[0]
+		}
+		target := hcFileTarget(options["--on"], filePath)
+		parts := []string{"file edit"}
+		if filePath != "" {
+			parts = append(parts, filePath)
+		}
+		for index := 0; index < len(olds) || index < len(news); index++ {
+			if index < len(olds) {
+				parts = append(parts, "--old", olds[index])
+			}
+			if index < len(news) {
+				parts = append(parts, "--new", news[index])
+			}
+		}
+		return Delegation{Kind: DelegationShellCommand, Target: target, Text: strings.Join(parts, " ")}, true
+	}
+	return Delegation{}, false
+}
+
+func hcParseTeamHubKeysArgs(args []string) (operands, keys []string) {
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		switch {
+		case arg == "--":
+			return append(operands, args[index+1:]...), keys
+		case arg == "--key" && index+1 < len(args):
+			keys = append(keys, args[index+1])
+			index++
+		case strings.HasPrefix(arg, "--key="):
+			keys = append(keys, strings.TrimPrefix(arg, "--key="))
+		case arg == "--operation-id" && index+1 < len(args):
+			index++
+		case strings.HasPrefix(arg, "-"):
+		default:
+			operands = append(operands, arg)
+		}
+	}
+	return operands, keys
+}
+
+func hcParseTeamHubFileEditArgs(args []string) (operands []string, options map[string]string, olds, news []string) {
+	options = map[string]string{}
+	for index := 0; index < len(args); index++ {
+		arg := args[index]
+		switch {
+		case arg == "--":
+			return append(operands, args[index+1:]...), options, olds, news
+		case (arg == "--old" || arg == "--old-file") && index+1 < len(args):
+			olds = append(olds, args[index+1])
+			index++
+		case strings.HasPrefix(arg, "--old="):
+			olds = append(olds, strings.TrimPrefix(arg, "--old="))
+		case strings.HasPrefix(arg, "--old-file="):
+			olds = append(olds, strings.TrimPrefix(arg, "--old-file="))
+		case (arg == "--new" || arg == "--new-file") && index+1 < len(args):
+			news = append(news, args[index+1])
+			index++
+		case strings.HasPrefix(arg, "--new="):
+			news = append(news, strings.TrimPrefix(arg, "--new="))
+		case strings.HasPrefix(arg, "--new-file="):
+			news = append(news, strings.TrimPrefix(arg, "--new-file="))
+		case (arg == "--on" || arg == "--operation-id") && index+1 < len(args):
+			options[arg] = args[index+1]
+			index++
+		case strings.HasPrefix(arg, "--"):
+			if name, value, found := strings.Cut(arg, "="); found {
+				options[name] = value
+			} else {
+				options[arg] = ""
+			}
+		case strings.HasPrefix(arg, "-") && len(arg) > 1:
+			options[arg] = ""
+		default:
+			operands = append(operands, arg)
+		}
+	}
+	return operands, options, olds, news
 }
 
 // stripHerdrCoreGlobalFlags skips leading hc/herdr-core global options so

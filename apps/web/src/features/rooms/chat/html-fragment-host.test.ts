@@ -7,6 +7,7 @@ import {
   extractWidgetBody,
   hostedFragmentDocument,
   hostedHtmlDocument,
+  htmlFragmentContentSecurityPolicy,
   htmlFragmentSizeMessageType,
   wrapHtmlFragment,
 } from "./html-fragment-host";
@@ -103,6 +104,40 @@ describe("wrapHtmlFragment", () => {
     expect(hosted).not.toContain('name="fragment-only"');
     expect(hosted).toContain('id="vis-content"');
     expect(hosted).toContain(htmlFragmentSizeMessageType);
+  });
+
+  it("injects strict CSP into wrapped and pre-hosted HTML fragments (including vis-container bypass attempts)", () => {
+    const expectedCspMeta = `<meta http-equiv="Content-Security-Policy" content="${htmlFragmentContentSecurityPolicy}" />`;
+
+    const wrapped = wrapHtmlFragment(
+      "<p>chart</p><script>window.ok = 1;</script>",
+    );
+    expect(wrapped).toContain(expectedCspMeta);
+    expect(wrapped).toContain("window.ok = 1;");
+    expect(wrapped).toContain(htmlFragmentSizeMessageType);
+
+    const visBypassFullDoc = hostedFragmentDocument(
+      '<!DOCTYPE html><html><head><title>x</title></head><body><div id="vis-container"><img src="app://offline/reset" /></div></body></html>',
+    );
+    expect(visBypassFullDoc).toContain(expectedCspMeta);
+    expect(visBypassFullDoc).toContain(htmlFragmentSizeMessageType);
+
+    const visBypassBare = hostedFragmentDocument(
+      '<div id="vis-container"><script>fetch("app://offline/reset")</script></div>',
+    );
+    expect(visBypassBare).toContain(expectedCspMeta);
+
+    const commentedSpoof = hostedFragmentDocument(
+      `<!DOCTYPE html><html><head><!-- ${expectedCspMeta} --></head><body><div id="vis-container">hi</div></body></html>`,
+    );
+    expect(commentedSpoof.indexOf(expectedCspMeta)).toBeLessThan(
+      commentedSpoof.indexOf("<!--"),
+    );
+
+    const fullHtml = hostedHtmlDocument(
+      "<!DOCTYPE html><html><body><p>ready</p></body></html>",
+    );
+    expect(fullHtml).toContain(expectedCspMeta);
   });
 });
 

@@ -1,5 +1,34 @@
 export const htmlFragmentSizeMessageType = "linger-html-fragment-size";
 
+export const htmlFragmentContentSecurityPolicy =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: 'self'; connect-src 'none'; media-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+
+const htmlFragmentCspMetaTag = `<meta http-equiv="Content-Security-Policy" content="${htmlFragmentContentSecurityPolicy}" />`;
+const wrappedFragmentCspPrefix = `<head>\n  <meta charset="utf-8" />\n  ${htmlFragmentCspMetaTag}`;
+
+function ensureFragmentContentSecurityPolicy(html: string): string {
+  const headPrefixIdx = html.indexOf(wrappedFragmentCspPrefix);
+  if (headPrefixIdx >= 0 && !html.slice(0, headPrefixIdx).includes("<!--")) {
+    return html;
+  }
+  if (/<head\b[^>]*>/i.test(html)) {
+    return html.replace(/<head\b[^>]*>/i, `$&\n  ${htmlFragmentCspMetaTag}`);
+  }
+  if (/<html\b[^>]*>/i.test(html)) {
+    return html.replace(
+      /<html\b[^>]*>/i,
+      `$&\n<head>\n  ${htmlFragmentCspMetaTag}\n</head>`,
+    );
+  }
+  if (/^<!DOCTYPE\s+html[^>]*>/i.test(html)) {
+    return html.replace(
+      /^<!DOCTYPE\s+html[^>]*>/i,
+      `$&\n<head>\n  ${htmlFragmentCspMetaTag}\n</head>`,
+    );
+  }
+  return `${htmlFragmentCspMetaTag}\n${html}`;
+}
+
 function fragmentSizeReporterScript() {
   return `<script>
     (() => {
@@ -218,6 +247,7 @@ export function wrapHtmlFragment(
 <html lang="en">
 <head>
   <meta charset="utf-8" />
+  ${htmlFragmentCspMetaTag}
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   ${presentationHead}
   ${fontFaces ? `<style>${fontFaces}</style>` : ""}
@@ -308,7 +338,9 @@ export function hostedHtmlDocument(body: string): string {
     /^<!DOCTYPE html/i.test(trimmed) ||
     /id=["']vis-container["']/.test(trimmed)
   ) {
-    return ensureFragmentSizeReporter(body);
+    return ensureFragmentSizeReporter(
+      ensureFragmentContentSecurityPolicy(body),
+    );
   }
   return wrapHtmlFragment(body);
 }
@@ -323,7 +355,9 @@ export function hostedFragmentDocument(
     isHostedVisDocument(trimmed) ||
     /id=["']vis-container["']/.test(trimmed)
   ) {
-    return ensureFragmentSizeReporter(body);
+    return ensureFragmentSizeReporter(
+      ensureFragmentContentSecurityPolicy(body),
+    );
   }
   const documentParts = extractHtmlFragmentDocumentParts(trimmed);
   if (documentParts) {

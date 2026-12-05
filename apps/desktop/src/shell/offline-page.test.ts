@@ -22,8 +22,15 @@ let stopPage = () => {};
 
 interface OpenedOfflinePage {
   readonly navigations: string[];
+  readonly submissions: ReadonlyArray<{
+    readonly action: string;
+    readonly method: string;
+    readonly fields: Record<string, string>;
+  }>;
   readonly flushTimers: () => void;
 }
+
+const TEST_OFFLINE_TOKEN = "a".repeat(64);
 
 const openOfflinePage = (
   search = "",
@@ -37,6 +44,11 @@ const openOfflinePage = (
     listener: EventListenerOrEventListenerObject;
     options?: boolean | AddEventListenerOptions;
   }> = [];
+  const submissions: Array<{
+    action: string;
+    method: string;
+    fields: Record<string, string>;
+  }> = [];
 
   const originalAdd = window.addEventListener.bind(window);
   window.addEventListener = ((
@@ -48,7 +60,23 @@ const openOfflinePage = (
     originalAdd(type, listener, options);
   }) as typeof window.addEventListener;
 
+  const originalSubmit = HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit = function (this: HTMLFormElement) {
+    const fields: Record<string, string> = {};
+    for (const el of this.querySelectorAll("input")) {
+      if (el.name) fields[el.name] = el.value;
+    }
+    const action = this.getAttribute("action") ?? this.action;
+    const method = (this.getAttribute("method") ?? this.method).toLowerCase();
+    submissions.push({ action, method, fields });
+    const query = fields.server
+      ? `?server=${encodeURIComponent(fields.server)}`
+      : "";
+    navigations.push(`${action}${query}`);
+  };
+
   stopPage = () => {
+    HTMLFormElement.prototype.submit = originalSubmit;
     intervals.forEach(clearInterval);
     timeouts.forEach(clearTimeout);
     for (const entry of windowListeners) {
@@ -62,7 +90,12 @@ const openOfflinePage = (
     messagesRuntime,
     offlineMessages,
     language,
-  );
+  ).replaceAll("__LINGER_OFFLINE_TOKEN__", TEST_OFFLINE_TOKEN);
+  const [, headContent] = /<head>([\s\S]*)<\/head>/u.exec(page)!;
+  const tokenMeta = headContent!.match(
+    /<meta name="linger-offline-token"[^>]*>/u,
+  )?.[0];
+  document.head.innerHTML = tokenMeta ?? "";
   const [, bodyTag, bodyContent] = /<body([^>]*)>([\s\S]*)<\/body>/u.exec(
     page,
   )!;
@@ -114,6 +147,7 @@ const openOfflinePage = (
 
   return {
     navigations,
+    submissions,
     flushTimers: () => {
       intervals.forEach(clearInterval);
       timeouts.forEach(clearTimeout);
@@ -621,6 +655,31 @@ describe("offline.html", () => {
     expect(navigations).toEqual([
       "app://offline/restart",
       "app://offline/logs",
+    ]);
+  });
+
+  it("submits offline actions via POST forms carrying the embedded per-render CSRF token", () => {
+    const { submissions } = openOfflinePage(
+      "?server=https%3A%2F%2Fteam.example.com&error=ERR_CONNECTION_REFUSED",
+      "en",
+    );
+
+    const form = document.getElementById("form") as HTMLFormElement;
+    expect(form.method.toLowerCase()).toBe("post");
+    expect(
+      (document.getElementById("form-token") as HTMLInputElement).value,
+    ).toBe(TEST_OFFLINE_TOKEN);
+
+    document.getElementById("retry")!.click();
+    expect(submissions).toEqual([
+      {
+        action: "app://offline/connect",
+        method: "post",
+        fields: {
+          server: "https://team.example.com",
+          token: TEST_OFFLINE_TOKEN,
+        },
+      },
     ]);
   });
 });
