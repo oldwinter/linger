@@ -3,10 +3,15 @@ import { describe, expect, it } from "vitest";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
 import {
+  buildRoomDisplayNameMap,
+  formatTaskElapsed,
+  nextRecentlyCompletedTasks,
+  RECENTLY_COMPLETED_TTL_MS,
   trackRunsYouStarted,
   workingNowRooms,
   workingPhaseLabel,
 } from "./working-now";
+import type { TenantRunningTask } from "./use-room-activity";
 
 function room(
   id: string,
@@ -226,5 +231,109 @@ describe("trackRunsYouStarted", () => {
         started,
       }).finished,
     ).toEqual([]);
+  });
+});
+
+describe("recently completed tasks & task elapsed formatting", () => {
+  const sampleTask: TenantRunningTask = {
+    assignee_agent_id: "actor-codex",
+    assignee_name: "Codex",
+    origin_room_id: "room-origin",
+    started_at: "2026-07-24T10:00:00Z",
+    status: "running",
+    task_id: "task-1",
+    title: "Generate sidebar audit",
+    work_item_id: "task-1",
+  };
+
+  it("tracks completed tasks for 60 seconds, skips dismissed tasks, and drops expired or restarted ones", () => {
+    const startMs = Date.parse("2026-07-24T10:05:00Z");
+    const completed = nextRecentlyCompletedTasks({
+      currentTasks: [],
+      dismissedIds: new Set(),
+      now: startMs,
+      previousCompleted: [],
+      previousTasks: [sampleTask],
+    });
+    expect(completed).toEqual([
+      {
+        assigneeName: "Codex",
+        completedAt: startMs,
+        originRoomId: "room-origin",
+        taskId: "task-1",
+        title: "Generate sidebar audit",
+        workItemId: "task-1",
+      },
+    ]);
+
+    expect(
+      nextRecentlyCompletedTasks({
+        currentTasks: [],
+        dismissedIds: new Set(),
+        now: startMs + RECENTLY_COMPLETED_TTL_MS - 1_000,
+        previousCompleted: completed,
+        previousTasks: [],
+      }),
+    ).toHaveLength(1);
+
+    expect(
+      nextRecentlyCompletedTasks({
+        currentTasks: [],
+        dismissedIds: new Set(),
+        now: startMs + RECENTLY_COMPLETED_TTL_MS,
+        previousCompleted: completed,
+        previousTasks: [],
+      }),
+    ).toEqual([]);
+
+    expect(
+      nextRecentlyCompletedTasks({
+        currentTasks: [],
+        dismissedIds: new Set(["task-1"]),
+        now: startMs + 5_000,
+        previousCompleted: completed,
+        previousTasks: [],
+      }),
+    ).toEqual([]);
+
+    expect(
+      nextRecentlyCompletedTasks({
+        currentTasks: [sampleTask],
+        dismissedIds: new Set(),
+        now: startMs + 5_000,
+        previousCompleted: completed,
+        previousTasks: [],
+      }),
+    ).toEqual([]);
+  });
+
+  it("formats sub-minute and multi-minute elapsed durations and resolves room display names", () => {
+    const base = Date.parse("2026-07-24T10:00:00Z");
+    expect(formatTaskElapsed("2026-07-24T10:00:00Z", base + 20_000)).toBe(
+      "<1m",
+    );
+    expect(formatTaskElapsed("2026-07-24T10:00:00Z", base + 4 * 60_000)).toBe(
+      "4m",
+    );
+    expect(formatTaskElapsed("2026-07-24T10:00:00Z", base + 65 * 60_000)).toBe(
+      "1h 5m",
+    );
+    expect(formatTaskElapsed("not-a-date", base)).toBe("");
+
+    const names = buildRoomDisplayNameMap([
+      room("room-group", { name: "Release Desk" }),
+      room("room-dm", {
+        direct_peer: {
+          display_name: "Codex",
+          id: "actor-codex",
+          kind: "agent",
+          tenant_id: "tenant-a",
+        },
+        kind: "direct",
+        name: "dm",
+      }),
+    ]);
+    expect(names.get("room-group")).toBe("Release Desk");
+    expect(names.get("room-dm")).toBe("Codex");
   });
 });

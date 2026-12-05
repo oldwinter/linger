@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,6 +68,35 @@ func (p *runContextProbe) Start(context.Context, string, native.RunSpec) (*nativ
 
 const cliRunTestToken = "th_agent_" + "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
 
+func fakeDaemonRunToken(tag string) string {
+	return clicredential.RunTokenPrefix +
+		base64.RawURLEncoding.EncodeToString([]byte(tag)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte("sig-"+tag))
+}
+
+func attachTestRunTokenExchanger(store *clicredential.Store) *[]string {
+	var mu sync.Mutex
+	var usedBootstraps []string
+	var seq int
+	store.SetRunTokenExchanger(func(_ context.Context, profile clicredential.Profile, bootstrapToken string, req clicredential.RunTokenRequest) (clicredential.IssuedRunToken, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		seq++
+		usedBootstraps = append(usedBootstraps, bootstrapToken)
+		tag := fmt.Sprintf("seq%d:%s:%s:%s", seq, req.RunID, req.ContextKind, req.ContextID)
+		return clicredential.IssuedRunToken{
+			AccessToken: fakeDaemonRunToken(tag),
+			RunID:       req.RunID,
+			ContextKind: req.ContextKind,
+			ContextID:   req.ContextID,
+			PolicyMode:  req.PolicyMode,
+			ExpiresAt:   time.Now().UTC().Add(15 * time.Minute),
+			Profile:     profile,
+		}, nil
+	})
+	return &usedBootstraps
+}
+
 // seededCLICredentials stores the Agent's credential for tenant-1 and agent-1.
 func seededCLICredentials(t *testing.T) *clicredential.Store {
 	t.Helper()
@@ -74,6 +104,7 @@ func seededCLICredentials(t *testing.T) *clicredential.Store {
 	if err != nil {
 		t.Fatal(err)
 	}
+	attachTestRunTokenExchanger(store)
 	putCLICredential(t, store, cliRunTestToken)
 	return store
 }
@@ -188,15 +219,18 @@ func TestRunStartWithoutScopeRemovesStaleCLIFiles(t *testing.T) {
 	if err := os.WriteFile(probe.path, []byte(`{"run_id":"stale"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(root, ".teamhub", "cli", "token"), []byte("th_run_old.sig\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	startOperation(t, root, `{"kind":"run.start","runtime":{"type":"codex"}}`, probe)
-	for _, name := range []string{"config.json", "run.json"} {
+	for _, name := range []string{"config.json", "run.json", "token"} {
 		if _, err := os.Stat(filepath.Join(root, ".teamhub", "cli", name)); !os.IsNotExist(err) {
 			t.Fatalf("%s survived a Run without scope: %v", name, err)
 		}
 	}
 }
 
-func TestRunStartWritesConfigPointingAtAgentCredential(t *testing.T) {
+func TestRunStartWritesConfigPointingAtIsolatedRunToken(t *testing.T) {
 	root, probe := cliWorkspace(t, false)
 	store := seededCLICredentials(t)
 	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_id":"run_one","scope":{"kind":"task","id":"task-1"}}}`
@@ -224,12 +258,35 @@ func TestRunStartWritesConfigPointingAtAgentCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if profile.TokenFile != installation.CredentialPath || profile.Scope.Kind != "task" || profile.Scope.ID != "task-1" {
+	if profile.TokenFile != "token" || profile.Scope.Kind != "task" || profile.Scope.ID != "task-1" {
 		t.Fatalf("config profile = %+v", profile)
 	}
-	token, err := os.ReadFile(profile.TokenFile)
-	if err != nil || string(token) != cliRunTestToken+"\n" {
-		t.Fatalf("token_file content = %q, %v", token, err)
+	if strings.Contains(string(data), installation.CredentialPath) || strings.Contains(string(data), cliRunTestToken) {
+		t.Fatalf("config.json leaked private bootstrap credential path or token")
+	}
+	token, err := os.ReadFile(filepath.Join(root, ".teamhub", "cli", profile.TokenFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trimmed := strings.TrimSpace(string(token))
+	if !clicredential.ValidRunToken(trimmed) || strings.HasPrefix(trimmed, "th_agent_") {
+		t.Fatalf("isolated token_file content = %q, want valid th_run_*", trimmed)
+	}
+}
+
+func TestRunStartLookAroundReadOnlySweepWritesIsolatedRunToken(t *testing.T) {
+	root, probe := cliWorkspace(t, false)
+	store := seededCLICredentials(t)
+	payload := `{"kind":"run.start","runtime":{"type":"codex"},"run_context":{"execution_run_ref":"la_run_7","policy_mode":"read_only_sweep"}}`
+	if got := startOperationWith(t, root, payload, probe, store); got != protocol.EventOperationCompleted {
+		t.Fatalf("terminal = %s", got)
+	}
+	token, err := os.ReadFile(filepath.Join(root, ".teamhub", "cli", "token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !clicredential.ValidRunToken(strings.TrimSpace(string(token))) {
+		t.Fatalf("look around token = %q, want valid th_run_*", token)
 	}
 }
 
@@ -239,6 +296,7 @@ func TestRunStartWithoutInstalledCredentialFailsBeforeProviderStart(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
+	attachTestRunTokenExchanger(empty)
 	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"scope":{"kind":"room","id":"room-1"}}}`
 	if got := startOperationWith(t, root, payload, probe, empty); got != protocol.EventOperationFailed {
 		t.Fatalf("terminal = %s", got)
@@ -246,28 +304,70 @@ func TestRunStartWithoutInstalledCredentialFailsBeforeProviderStart(t *testing.T
 	if probe.started != 0 {
 		t.Fatal("provider started without the TeamHub CLI credential")
 	}
-	if _, err := os.Stat(filepath.Join(root, ".teamhub", "cli", "config.json")); !os.IsNotExist(err) {
-		t.Fatalf("config written without a credential: %v", err)
+	for _, name := range []string{"config.json", "token"} {
+		if _, err := os.Stat(filepath.Join(root, ".teamhub", "cli", name)); !os.IsNotExist(err) {
+			t.Fatalf("%s written without a credential: %v", name, err)
+		}
 	}
 }
 
-func TestRunStartRotationKeepsTokenFileAndServesNewToken(t *testing.T) {
+func TestRunStartExchangeFailureFailsClosedBeforeProviderStart(t *testing.T) {
 	root, probe := cliWorkspace(t, false)
 	store := seededCLICredentials(t)
-	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"scope":{"kind":"room","id":"room-1"}}}`
-	startOperationWith(t, root, payload, probe, store)
-	installation, err := store.Lookup("tenant-1", "agent-1")
+	store.SetRunTokenExchanger(func(context.Context, clicredential.Profile, string, clicredential.RunTokenRequest) (clicredential.IssuedRunToken, error) {
+		return clicredential.IssuedRunToken{}, clicredential.ErrRunTokenExchangeFailed
+	})
+	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_id":"run_err","scope":{"kind":"room","id":"room-1"}}}`
+	if got := startOperationWith(t, root, payload, probe, store); got != protocol.EventOperationFailed {
+		t.Fatalf("terminal = %s", got)
+	}
+	if probe.started != 0 {
+		t.Fatal("provider started after Run Token exchange failure")
+	}
+	for _, name := range []string{"config.json", "token", "run.json"} {
+		if _, err := os.Stat(filepath.Join(root, ".teamhub", "cli", name)); !os.IsNotExist(err) {
+			t.Fatalf("%s written after exchange failure: %v", name, err)
+		}
+	}
+}
+
+func TestRunStartRotationKeepsIsolatedTokenFileAndExchangesWithNewBootstrap(t *testing.T) {
+	root, probe := cliWorkspace(t, false)
+	store, err := clicredential.Open(filepath.Join(t.TempDir(), "agent-cli-credentials"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	used := attachTestRunTokenExchanger(store)
+	putCLICredential(t, store, cliRunTestToken)
+
+	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_id":"run_rot","scope":{"kind":"room","id":"room-1"}}}`
+	if got := startOperationWith(t, root, payload, probe, store); got != protocol.EventOperationCompleted {
+		t.Fatalf("first terminal = %s", got)
+	}
+	firstRunToken, err := os.ReadFile(filepath.Join(root, ".teamhub", "cli", "token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	rotated := "th_agent_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg"
 	if _, err := store.Put("tenant-1", "agent-1", clicredential.Profile{URL: "https://teamhub.example", TenantID: "tenant-1", AgentID: "agent-1"}, rotated, 2); err != nil {
 		t.Fatal(err)
 	}
-	startOperationWith(t, root, payload, probe, store)
-	data, err := os.ReadFile(installation.CredentialPath)
-	if err != nil || string(data) != rotated+"\n" {
-		t.Fatalf("token file after rotation = %q, %v", data, err)
+	if got := startOperationWith(t, root, payload, probe, store); got != protocol.EventOperationCompleted {
+		t.Fatalf("second terminal = %s", got)
+	}
+	secondRunToken, err := os.ReadFile(filepath.Join(root, ".teamhub", "cli", "token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(firstRunToken) == string(secondRunToken) {
+		t.Fatalf("expected rotated exchange to write a fresh th_run_* token")
+	}
+	if len(*used) != 2 || (*used)[0] != cliRunTestToken || (*used)[1] != rotated {
+		t.Fatalf("bootstrap tokens used = %v", *used)
+	}
+	if strings.Contains(string(secondRunToken), rotated) {
+		t.Fatalf("isolated token file leaked rotated bootstrap token")
 	}
 }
 

@@ -208,6 +208,10 @@ type AgentLocalRun struct {
 	VisibilityKind             pgtype.Text        `json:"visibility_kind"`
 	QueueAhead                 pgtype.Int4        `json:"queue_ahead"`
 	VisibilityTitle            pgtype.Text        `json:"visibility_title"`
+	ContextKind                pgtype.Text        `json:"context_kind"`
+	ContextID                  pgtype.Text        `json:"context_id"`
+	PolicyMode                 string             `json:"policy_mode"`
+	ExternalTaint              []byte             `json:"external_taint"`
 }
 
 type AgentLocalRunInput struct {
@@ -347,6 +351,23 @@ type AgentRegistration struct {
 	ReceivesAllMessages          bool               `json:"receives_all_messages"`
 	FollowsAnotherMeRuntime      bool               `json:"follows_another_me_runtime"`
 	InheritSharedMcps            bool               `json:"inherit_shared_mcps"`
+}
+
+type AgentRunToken struct {
+	Jti                string             `json:"jti"`
+	TenantID           string             `json:"tenant_id"`
+	AgentActorID       string             `json:"agent_actor_id"`
+	AgentManagementID  string             `json:"agent_management_id"`
+	RunID              string             `json:"run_id"`
+	ContextKind        string             `json:"context_kind"`
+	ContextID          string             `json:"context_id"`
+	ParticipantTaskID  string             `json:"participant_task_id"`
+	PolicyMode         string             `json:"policy_mode"`
+	ExternalTaint      []byte             `json:"external_taint"`
+	AssignmentRevision int64              `json:"assignment_revision"`
+	IssuedAt           pgtype.Timestamptz `json:"issued_at"`
+	ExpiresAt          pgtype.Timestamptz `json:"expires_at"`
+	RevokedAt          pgtype.Timestamptz `json:"revoked_at"`
 }
 
 type AgentRuntimeInput struct {
@@ -869,6 +890,12 @@ type ExternalChannelBinding struct {
 	CreatedByActorID       string             `json:"created_by_actor_id"`
 	CreatedAt              pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
+}
+
+type ExternalChannelInboundDedupe struct {
+	BindingID  string             `json:"binding_id"`
+	DedupeKey  string             `json:"dedupe_key"`
+	ReceivedAt pgtype.Timestamptz `json:"received_at"`
 }
 
 type ExternalConnection struct {
@@ -2574,6 +2601,7 @@ type WorkItem struct {
 	WakeSource                    pgtype.Text        `json:"wake_source"`
 	SnoozedUntil                  pgtype.Timestamptz `json:"snoozed_until"`
 	ExternalLinks                 []byte             `json:"external_links"`
+	ExternalTaint                 []byte             `json:"external_taint"`
 }
 
 type WorkItemAccessGrant struct {

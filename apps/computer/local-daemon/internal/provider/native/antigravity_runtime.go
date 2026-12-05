@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/runtimehistory"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	localworkspace "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/workspace"
 )
 
@@ -219,7 +221,29 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 		}
 	}
 	runCtx, cancel := budgetContext(ctx, spec.Budget)
-	proc, err := startACP(profileInvocation(program, nil, r.profile.Env), spec.Dir, r.profile.Logger, nil, launchArgs...)
+	var sandboxPolicy *sandbox.Policy
+	if r.profile.SandboxPolicy != nil {
+		cloned := *r.profile.SandboxPolicy
+		readOnlyPaths := slices.Clone(cloned.ReadOnlyPaths)
+		if hookDir != "" && filepath.IsAbs(hookDir) {
+			readOnlyPaths = append(readOnlyPaths, hookDir)
+		}
+		if cleanHome := cleanAntigravityRuntimeHome(spec.RuntimeHome); cleanHome != "" {
+			settingsPath := filepath.Join(antigravityAppDataDir(spec.RuntimeHome, r.profile.Env), "settings.json")
+			if filepath.IsAbs(settingsPath) {
+				if _, statErr := os.Lstat(settingsPath); statErr == nil {
+					readOnlyPaths = append(readOnlyPaths, settingsPath)
+				}
+			}
+			logPath := localworkspace.AntigravityACPLogPath(cleanHome)
+			if filepath.IsAbs(logPath) {
+				cloned.WritablePaths = append(slices.Clone(cloned.WritablePaths), logPath)
+			}
+		}
+		cloned.ReadOnlyPaths = readOnlyPaths
+		sandboxPolicy = &cloned
+	}
+	proc, err := startACP(profileInvocation(program, nil, r.profile.Env).WithSandbox(sandboxPolicy, r.profile.SandboxApplyOptions, r.profile.OnSandboxCleanup), spec.Dir, r.profile.Logger, nil, launchArgs...)
 	if err != nil {
 		cancel()
 		front.Close()

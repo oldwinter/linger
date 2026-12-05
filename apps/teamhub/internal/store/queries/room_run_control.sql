@@ -95,3 +95,132 @@ WHERE run.room_id=sqlc.arg(room_id)::text
   AND run.context_room_id=collaboration_membership_room_id(sqlc.arg(room_id)::text)
   AND run.tenant_id=sqlc.arg(tenant_id)::text
   AND run.run_id=sqlc.arg(run_id)::text;
+
+-- name: ListTenantRunningTasks :many
+-- Non-quiet background Tasks currently running (or waiting for approval) for
+-- Rooms visible to the caller in this Tenant, oldest first. Mirrors
+-- RoomBackgroundTasks (origin links and Live home Rooms) and resolves the
+-- executing Agent's live Direct Room with the caller plus the newest public
+-- progress summary in a single query.
+SELECT item.id AS task_id,
+       item.id AS work_item_id,
+       item.title,
+       origin_room.id AS origin_room_id,
+       coalesce(generation.result_agent_actor_id, '')::text AS assignee_agent_id,
+       coalesce(assignee.display_name, '')::text AS assignee_name,
+       coalesce(assignee_room.id, '')::text AS assignee_room_id,
+       COALESCE(generation.created_at, item.created_at)::timestamptz AS started_at,
+       coalesce(latest_event.summary, '')::text AS latest_summary,
+       coalesce(item.task_execution_status, 'running')::text AS status,
+       item.quiet
+FROM work_items item
+JOIN actors caller
+  ON caller.tenant_id=item.tenant_id
+ AND caller.account_id=sqlc.arg(account_id)::text
+ AND caller.kind='human'
+LEFT JOIN work_item_room_links origin_link
+  ON origin_link.work_item_id=item.id
+ AND origin_link.tenant_id=item.tenant_id
+ AND origin_link.link_type='origin'
+LEFT JOIN voice_live_tasks voice_task
+  ON voice_task.work_item_id=item.id
+JOIN rooms origin_room
+  ON origin_room.id=COALESCE(origin_link.room_id, voice_task.home_room_id)
+ AND origin_room.tenant_id=item.tenant_id
+ AND origin_room.deleted_at IS NULL
+ AND origin_room.deletion_started_at IS NULL
+JOIN rooms access_room
+  ON access_room.id=COALESCE(origin_room.parent_room_id, origin_room.id)
+ AND access_room.tenant_id=item.tenant_id
+ AND access_room.deleted_at IS NULL
+ AND access_room.deletion_started_at IS NULL
+JOIN active_room_members membership
+  ON membership.room_id=access_room.id
+ AND membership.actor_id=caller.id
+LEFT JOIN task_execution_generations generation
+  ON generation.task_id=item.id
+ AND generation.tenant_id=item.tenant_id
+ AND generation.generation=item.task_execution_generation
+LEFT JOIN actors assignee
+  ON assignee.id=generation.result_agent_actor_id
+ AND assignee.tenant_id=item.tenant_id
+LEFT JOIN rooms assignee_room
+  ON assignee_room.tenant_id=item.tenant_id
+ AND assignee_room.direct_human_actor_id=caller.id
+ AND assignee_room.direct_agent_actor_id=generation.result_agent_actor_id
+ AND assignee_room.deleted_at IS NULL
+ AND assignee_room.deletion_started_at IS NULL
+ AND EXISTS (
+   SELECT 1
+   FROM active_room_members direct_member
+   WHERE direct_member.room_id=assignee_room.id
+     AND direct_member.tenant_id=assignee_room.tenant_id
+     AND direct_member.actor_id=caller.id
+ )
+ AND room_actor_participating(assignee_room.id, caller.id)
+LEFT JOIN LATERAL (
+  SELECT task_run.run_id
+  FROM agent_execution_contexts task_ctx
+  JOIN agent_local_runs task_run
+    ON task_run.context_key=task_ctx.context_key
+   AND task_run.status<>'queued'
+  WHERE task_ctx.context_kind='alter_ego'
+    AND task_ctx.agent_actor_id=generation.result_agent_actor_id
+    AND task_ctx.task_id=item.id
+  ORDER BY task_run.created_at DESC, task_run.run_id DESC
+  LIMIT 1
+) latest_run ON true
+LEFT JOIN LATERAL (
+  SELECT left(
+           btrim(
+             CASE
+               WHEN event.event_type IN ('status.changed', 'activity.started')
+                 THEN COALESCE(event.payload->>'title', '')
+               WHEN event.event_type='plan.updated'
+                 THEN COALESCE(
+                   (SELECT step->>'content'
+                    FROM jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(event.payload->'steps')='array'
+                           THEN event.payload->'steps' ELSE '[]'::jsonb END
+                    ) step
+                    WHERE step->>'status'='in_progress'
+                    LIMIT 1),
+                   ''
+                 )
+               ELSE ''
+             END
+           ),
+           300
+         )::text AS summary
+  FROM agent_runtime_status_events event
+  WHERE event.local_run_id=latest_run.run_id
+    AND event.event_type IN ('activity.started', 'status.changed', 'plan.updated')
+    AND btrim(
+          CASE
+            WHEN event.event_type IN ('status.changed', 'activity.started')
+              THEN COALESCE(event.payload->>'title', '')
+            WHEN event.event_type='plan.updated'
+              THEN COALESCE(
+                (SELECT step->>'content'
+                 FROM jsonb_array_elements(
+                   CASE WHEN jsonb_typeof(event.payload->'steps')='array'
+                        THEN event.payload->'steps' ELSE '[]'::jsonb END
+                 ) step
+                 WHERE step->>'status'='in_progress'
+                 LIMIT 1),
+                ''
+              )
+            ELSE ''
+          END
+        )<>''
+  ORDER BY event.event_ordinal DESC
+  LIMIT 1
+) latest_event ON true
+WHERE item.tenant_id=sqlc.arg(tenant_id)::text
+  AND item.kind='task'
+  AND item.archived_at IS NULL
+  AND NOT item.quiet
+  AND item.task_execution_status IN ('running', 'waiting_for_approval')
+  AND room_actor_participating(origin_room.id, caller.id)
+ORDER BY item.created_at, item.id
+LIMIT 100;

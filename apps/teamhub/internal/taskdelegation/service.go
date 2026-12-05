@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -249,7 +250,14 @@ func StartForAgentInTx(
 	}
 	assignee := coordinator
 	assigneeManagementID := authorization.AgentID
+	inheritedTaint, err := resolveExternalTaintInTx(ctx, queries, authorization, coordinator.DisplayName)
+	if err != nil {
+		return "", err
+	}
 	if assigneeActorID != authorization.AgentActorID {
+		if inheritedTaint.Tainted {
+			return "", fmt.Errorf("%w: cross-Agent delegation is forbidden in an external non-Owner context", ErrForbidden)
+		}
 		resolved, resolveErr := resolveSponsorSpecialistInTx(ctx, queries, authorization, assigneeActorID)
 		if resolveErr != nil {
 			return "", resolveErr
@@ -289,7 +297,74 @@ func StartForAgentInTx(
 	if err != nil {
 		return "", err
 	}
+	if inheritedTaint.Tainted {
+		taintJSON, marshalErr := json.Marshal(inheritedTaint)
+		if marshalErr != nil {
+			return "", marshalErr
+		}
+		if err := queries.SetWorkItemExternalTaint(ctx, store.SetWorkItemExternalTaintParams{
+			ID:            created.TaskID,
+			TenantID:      authorization.TenantID,
+			ExternalTaint: taintJSON,
+		}); err != nil {
+			return "", err
+		}
+	}
 	return created.TaskID, nil
+}
+
+func resolveExternalTaintInTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authorization agentauth.Authorization,
+	fallbackAgentDisplayName string,
+) (agentcredential.ExternalTaint, error) {
+	if authorization.ExternalAttribution.ExternalNonOwner {
+		agentName := strings.TrimSpace(authorization.ExternalAttribution.AgentDisplayName)
+		if agentName == "" {
+			agentName = strings.TrimSpace(fallbackAgentDisplayName)
+		}
+		return agentcredential.ExternalTaint{
+			Tainted:            true,
+			Provider:           strings.TrimSpace(authorization.ExternalAttribution.Provider),
+			LinkID:             strings.TrimSpace(authorization.ExternalAttribution.LinkID),
+			AskerDisplayName:   strings.TrimSpace(authorization.ExternalAttribution.AskerDisplayName),
+			AgentDisplayName:   agentName,
+			InheritedFromRunID: strings.TrimSpace(authorization.RunID),
+		}, nil
+	}
+	if authorization.RoomID == "" && authorization.ParticipantTaskID == "" {
+		return agentcredential.ExternalTaint{}, nil
+	}
+	row, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+		TenantID:     authorization.TenantID,
+		AgentActorID: authorization.AgentActorID,
+		TaskID:       authorization.ParticipantTaskID,
+		RoomID:       authorization.RoomID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return agentcredential.ExternalTaint{}, nil
+	}
+	if err != nil {
+		return agentcredential.ExternalTaint{}, err
+	}
+	asker := strings.TrimSpace(row.TriggerDisplayName)
+	if asker == "" {
+		asker = row.TriggerExternalUserID
+	}
+	agentName := strings.TrimSpace(row.AgentDisplayName)
+	if agentName == "" {
+		agentName = strings.TrimSpace(fallbackAgentDisplayName)
+	}
+	return agentcredential.ExternalTaint{
+		Tainted:             true,
+		Provider:            row.Provider,
+		LinkID:              row.ID,
+		AskerExternalUserID: row.TriggerExternalUserID,
+		AskerDisplayName:    asker,
+		AgentDisplayName:    agentName,
+		InheritedFromRunID:  strings.TrimSpace(authorization.RunID),
+	}, nil
 }
 
 type resolvedSpecialist struct {

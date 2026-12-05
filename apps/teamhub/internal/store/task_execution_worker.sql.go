@@ -496,7 +496,7 @@ func (q *Queries) GetTaskExecutionWorkerLease(ctx context.Context, arg GetTaskEx
 }
 
 const lockTaskExecutionWorkerLease = `-- name: LockTaskExecutionWorkerLease :one
-SELECT id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links
+SELECT id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links, external_taint
 FROM work_items
 WHERE id=$1::text
   AND task_worker_id=$2::text
@@ -562,6 +562,7 @@ func (q *Queries) LockTaskExecutionWorkerLease(ctx context.Context, arg LockTask
 		&i.WakeSource,
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
+		&i.ExternalTaint,
 	)
 	return i, err
 }
@@ -726,7 +727,7 @@ WHERE id=$2::text
   AND task_lease_generation=$8::bigint
   AND task_lease_token_hash=$9::bytea
   AND task_lease_expires_at>clock_timestamp()
-RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links
+RETURNING id, tenant_id, number, kind, title, description, priority, state, resolution, version, created_by_actor_id, updated_by_actor_id, archived_at, created_at, updated_at, task_source_key, task_execution_generation, task_execution_status, task_execution_revision, task_execution_reason_code, task_desired_control, task_control_revision, task_control_settled_revision, task_control_outcome, task_control_source_kind, task_control_source_id, task_control_requested_by_actor_id, task_control_requested_at, task_control_payload, task_execution_updated_at, task_next_reconcile_at, task_worker_id, task_lease_token_hash, task_lease_generation, task_lease_expires_at, quiet, wait_reason, wake_source, snoozed_until, external_links, external_taint
 `
 
 type ScheduleTaskExecutionReconcileParams struct {
@@ -801,6 +802,7 @@ func (q *Queries) ScheduleTaskExecutionReconcile(ctx context.Context, arg Schedu
 		&i.WakeSource,
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
+		&i.ExternalTaint,
 	)
 	return i, err
 }

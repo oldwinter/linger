@@ -3,12 +3,18 @@ package config
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -61,6 +67,19 @@ type Config struct {
 	// when set (32 bytes in base64). Self-hosted deployments may set it to
 	// receive Slack/GitHub/Linear webhooks over outbound tunnels.
 	ConnectorIngressKey []byte
+	// TLSCertFile and TLSKeyFile enable native TLS termination (TLS >= 1.2)
+	// on HTTPAddress when both are set.
+	TLSCertFile string
+	TLSKeyFile  string
+	// IdentityPrivateKey is the optional persistent Ed25519 private key loaded
+	// from RELAY_IDENTITY_KEY_FILE (mode 0600 or 0400) used to sign host
+	// control-link challenges.
+	IdentityPrivateKey ed25519.PrivateKey
+}
+
+// TLSEnabled reports whether native TLS termination is configured.
+func (c Config) TLSEnabled() bool {
+	return c.TLSCertFile != "" && c.TLSKeyFile != ""
 }
 
 const (
@@ -112,7 +131,95 @@ func Load() (Config, error) {
 		}
 		cfg.ConnectorIngressKey = key
 	}
+	certFile := strings.TrimSpace(os.Getenv("RELAY_TLS_CERT_FILE"))
+	keyFile := strings.TrimSpace(os.Getenv("RELAY_TLS_KEY_FILE"))
+	if (certFile == "") != (keyFile == "") {
+		return Config{}, fmt.Errorf("RELAY_TLS_CERT_FILE and RELAY_TLS_KEY_FILE must both be set")
+	}
+	if certFile != "" {
+		cleanCert := filepath.Clean(certFile)
+		cleanKey := filepath.Clean(keyFile)
+		if _, err := tls.LoadX509KeyPair(cleanCert, cleanKey); err != nil {
+			return Config{}, fmt.Errorf("load RELAY_TLS_CERT_FILE/RELAY_TLS_KEY_FILE: %w", err)
+		}
+		cfg.TLSCertFile = cleanCert
+		cfg.TLSKeyFile = cleanKey
+	}
+	if idKeyFile := strings.TrimSpace(os.Getenv("RELAY_IDENTITY_KEY_FILE")); idKeyFile != "" {
+		idKey, err := loadIdentityKeyFile(idKeyFile)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.IdentityPrivateKey = idKey
+	}
 	return cfg, nil
+}
+
+func loadIdentityKeyFile(path string) (ed25519.PrivateKey, error) {
+	cleanPath := filepath.Clean(path)
+	f, err := os.Open(cleanPath) //nolint:gosec // operator-configured identity key file path from environment
+	if err != nil {
+		return nil, fmt.Errorf("open RELAY_IDENTITY_KEY_FILE: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat RELAY_IDENTITY_KEY_FILE: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("RELAY_IDENTITY_KEY_FILE %q must be a regular file", cleanPath)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("RELAY_IDENTITY_KEY_FILE %q has insecure permissions %04o; require 0600 or 0400", cleanPath, info.Mode().Perm())
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxPrivateKeyFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read RELAY_IDENTITY_KEY_FILE: %w", err)
+	}
+	if len(raw) > maxPrivateKeyFileBytes {
+		return nil, fmt.Errorf("RELAY_IDENTITY_KEY_FILE exceeds %d bytes", maxPrivateKeyFileBytes)
+	}
+	key, err := parseEd25519PrivateKey(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse RELAY_IDENTITY_KEY_FILE: %w", err)
+	}
+	return key, nil
+}
+
+func parseEd25519PrivateKey(raw []byte) (ed25519.PrivateKey, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("key file is empty")
+	}
+	if block, _ := pem.Decode(trimmed); block != nil {
+		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse PKCS#8 private key: %w", err)
+		}
+		key, ok := parsed.(ed25519.PrivateKey)
+		if !ok || len(key) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("PKCS#8 private key is not Ed25519")
+		}
+		return append(ed25519.PrivateKey(nil), key...), nil
+	}
+	text := string(trimmed)
+	for _, decode := range []func(string) ([]byte, error){
+		base64.RawURLEncoding.DecodeString,
+		base64.StdEncoding.DecodeString,
+		hex.DecodeString,
+	} {
+		decoded, err := decode(text)
+		if err != nil {
+			continue
+		}
+		switch len(decoded) {
+		case ed25519.SeedSize:
+			return ed25519.NewKeyFromSeed(decoded), nil
+		case ed25519.PrivateKeySize:
+			return append(ed25519.PrivateKey(nil), decoded...), nil
+		}
+	}
+	return nil, fmt.Errorf("unsupported Ed25519 private key format (expected PKCS#8 PEM, base64url/base64, or hex)")
 }
 
 func loadAPNsConfig() (*APNsConfig, error) {

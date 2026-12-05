@@ -3,16 +3,21 @@ package config
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/pem"
+	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func clearRelayEnv(t *testing.T) {
@@ -34,6 +39,9 @@ func clearRelayEnv(t *testing.T) {
 		"RELAY_FCM_PRIVATE_KEY_PEM",
 		"RELAY_FCM_PRIVATE_KEY_FILE",
 		"RELAY_CONNECTOR_INGRESS_SECRET",
+		"RELAY_TLS_CERT_FILE",
+		"RELAY_TLS_KEY_FILE",
+		"RELAY_IDENTITY_KEY_FILE",
 	} {
 		t.Setenv(name, "")
 	}
@@ -236,4 +244,134 @@ func TestLoadValidationErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testSelfSignedCertPair(t *testing.T) (certPath, keyPath string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certPath = filepath.Join(dir, "tls.crt")
+	keyPath = filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
+}
+
+func TestLoadTLSAndIdentityKeyConfig(t *testing.T) {
+	certPath, keyPath := testSelfSignedCertPair(t)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: idDER})
+
+	t.Run("valid_tls_and_pkcs8_identity_key", func(t *testing.T) {
+		clearRelayEnv(t)
+		idPath := filepath.Join(t.TempDir(), "identity.key")
+		if err := os.WriteFile(idPath, idPEM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("RELAY_TLS_CERT_FILE", certPath)
+		t.Setenv("RELAY_TLS_KEY_FILE", keyPath)
+		t.Setenv("RELAY_IDENTITY_KEY_FILE", idPath)
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !cfg.TLSEnabled() || cfg.TLSCertFile != certPath || cfg.TLSKeyFile != keyPath {
+			t.Fatalf("expected TLS enabled, got %+v", cfg)
+		}
+		gotPub, ok := cfg.IdentityPrivateKey.Public().(ed25519.PublicKey)
+		if !ok || !bytes.Equal(gotPub, pub) {
+			t.Fatalf("loaded identity public key mismatch")
+		}
+	})
+
+	t.Run("valid_raw_base64url_seed_with_0400", func(t *testing.T) {
+		clearRelayEnv(t)
+		idPath := filepath.Join(t.TempDir(), "identity-seed.key")
+		seedB64 := base64.RawURLEncoding.EncodeToString(priv.Seed())
+		if err := os.WriteFile(idPath, []byte(seedB64+"\n"), 0o400); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("RELAY_IDENTITY_KEY_FILE", idPath)
+
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if !bytes.Equal(cfg.IdentityPrivateKey, priv) {
+			t.Fatal("loaded identity key from seed does not match original key")
+		}
+	})
+
+	t.Run("rejects_half_configured_tls", func(t *testing.T) {
+		clearRelayEnv(t)
+		t.Setenv("RELAY_TLS_CERT_FILE", certPath)
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error when only RELAY_TLS_CERT_FILE is set")
+		}
+		clearRelayEnv(t)
+		t.Setenv("RELAY_TLS_KEY_FILE", keyPath)
+		if _, err := Load(); err == nil {
+			t.Fatal("expected error when only RELAY_TLS_KEY_FILE is set")
+		}
+	})
+
+	t.Run("rejects_world_readable_identity_key", func(t *testing.T) {
+		clearRelayEnv(t)
+		idPath := filepath.Join(t.TempDir(), "insecure.key")
+		if err := os.WriteFile(idPath, idPEM, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Ensure umask did not strip 0644 down to 0600.
+		if err := os.Chmod(idPath, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("RELAY_IDENTITY_KEY_FILE", idPath)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "insecure permissions") {
+			t.Fatalf("expected insecure permissions error, got %v", err)
+		}
+	})
+
+	t.Run("rejects_non_ed25519_identity_key", func(t *testing.T) {
+		clearRelayEnv(t)
+		idPath := filepath.Join(t.TempDir(), "ec.key")
+		if err := os.WriteFile(idPath, testECPEM(t), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("RELAY_IDENTITY_KEY_FILE", idPath)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "Ed25519") {
+			t.Fatalf("expected non-Ed25519 rejection, got %v", err)
+		}
+	})
 }

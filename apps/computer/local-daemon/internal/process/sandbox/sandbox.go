@@ -4,8 +4,13 @@
 package sandbox
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -24,7 +29,114 @@ const (
 	BackendLandlock Backend = "landlock"
 	// BackendBubblewrap uses Linux bwrap mount namespaces when available.
 	BackendBubblewrap Backend = "bubblewrap"
+	// BackendWindowsACLJob uses Windows protected read-only DACLs, restricted
+	// child tokens, and Job Object ownership.
+	BackendWindowsACLJob Backend = "windows-dacl-job"
 )
+
+// ApplyOptions configures how Apply wraps a child exec.Cmd for OS sandboxing.
+type ApplyOptions struct {
+	// HelperExecutable is the Daemon binary path invoked as the Linux Landlock
+	// re-exec helper (`linger-computer-daemon sandbox-exec`).
+	HelperExecutable string
+	// HelperLeadingArgs are subcommand arguments inserted before `--policy-json`
+	// (typically `[]string{"sandbox-exec"}`).
+	HelperLeadingArgs []string
+	// RequireEnforcement causes Apply to return ErrSandboxUnavailable instead of
+	// degrading gracefully when the host lacks OS sandbox enforcement.
+	RequireEnforcement bool
+	// Logger receives structured fallback telemetry when enforcement degrades.
+	Logger *slog.Logger
+}
+
+// Applied describes the outcome of Apply on a child exec.Cmd.
+type Applied struct {
+	Enforced       bool
+	Backend        Backend
+	FallbackReason string
+	// Cleanup releases host-side sandbox resources (such as temporary Windows
+	// read-only DACL seals) once the child process exits.
+	Cleanup func()
+}
+
+// Apply wraps cmd in-place with the active OS-level sandbox enforcing policy.
+// When the host lacks a usable sandbox backend, Apply degrades safely (logging
+// structured fallback telemetry) unless opts.RequireEnforcement is set.
+func Apply(cmd *exec.Cmd, policy Policy, opts ApplyOptions) (Applied, error) {
+	if cmd == nil {
+		return Applied{}, errors.New("sandbox command is nil")
+	}
+	if err := policy.Validate(); err != nil {
+		return Applied{}, err
+	}
+	applied, err := applyPlatform(cmd, policy, opts)
+	if err != nil {
+		return Applied{}, err
+	}
+	if !applied.Enforced {
+		if opts.Logger != nil {
+			opts.Logger.Warn("process.sandbox.fallback",
+				"os", runtime.GOOS,
+				"read_only_sweep", policy.ReadOnlySweep,
+				"reason", applied.FallbackReason,
+			)
+		}
+		if opts.RequireEnforcement {
+			return Applied{}, fmt.Errorf("%w: %s", ErrSandboxUnavailable, applied.FallbackReason)
+		}
+	}
+	return applied, nil
+}
+
+// RunHelper executes the `linger-computer-daemon sandbox-exec` re-exec helper
+// on Linux (`--policy-json <base64-json> -- <target> [args...]`), enforcing the
+// decoded Landlock policy before replacing the process image with <target>.
+func RunHelper(args []string) int {
+	var encoded string
+	var target string
+	var targetArgs []string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--policy-json":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "sandbox-exec: missing --policy-json value")
+				return 2
+			}
+			i++
+			encoded = args[i]
+		case "--":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "sandbox-exec: missing target command after --")
+				return 2
+			}
+			target = args[i+1]
+			targetArgs = args[i+2:]
+			i = len(args)
+		default:
+			fmt.Fprintf(os.Stderr, "sandbox-exec: unknown argument %q\n", args[i])
+			return 2
+		}
+	}
+	if encoded == "" || target == "" {
+		fmt.Fprintln(os.Stderr, "sandbox-exec: --policy-json and -- <target> are required")
+		return 2
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sandbox-exec: decode policy: %v\n", err)
+		return 2
+	}
+	var policy Policy
+	if err := json.Unmarshal(raw, &policy); err != nil {
+		fmt.Fprintf(os.Stderr, "sandbox-exec: parse policy: %v\n", err)
+		return 2
+	}
+	if err := policy.Validate(); err != nil {
+		fmt.Fprintf(os.Stderr, "sandbox-exec: invalid policy: %v\n", err)
+		return 2
+	}
+	return runHelperPlatform(policy, target, targetArgs)
+}
 
 var (
 	// ErrSandboxUnavailable indicates the host OS or environment cannot activate

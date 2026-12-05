@@ -14,6 +14,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/fence"
 )
 
 // Event is one outside change that may deserve a reminder: a meeting about to
@@ -480,7 +481,7 @@ func eventText(label string, event Event, accountLabel string, receivedAt time.T
 		lines = append(lines, "Priority: urgent")
 	}
 	lines = append(lines, strings.TrimSpace(event.Summary))
-	inner := neutralizeEventFenceTags(strings.Join(lines, "\n"))
+	inner := fence.NeutralizeTags(strings.Join(lines, "\n"))
 	text := label + "\n<event>\n" + inner + "\n</event>\n" + reminder.Prompt(reminder.EventData, nil)
 	if event.Herdr != nil && event.Kind == HerdrAgentBlocked {
 		text += "\n" + reminder.Prompt(reminder.HerdrBlocked, map[string]string{

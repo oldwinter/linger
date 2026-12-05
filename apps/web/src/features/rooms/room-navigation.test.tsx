@@ -799,6 +799,59 @@ describe("Room navigation", () => {
     const calmBadge = calmTrigger.querySelector(".room-rail-badge");
     expect(calmBadge?.className).toContain("bg-app-info");
   });
+
+  it("reflects background running_tasks on the rail badge with calm green tone and surfaces them in Action Center", async () => {
+    const fixture = await navigationFixture();
+    const originRoom = fixture.rooms[0]!;
+    fixture.rooms = fixture.rooms.map((room) => ({
+      ...room,
+      unread_mention_count: 0,
+      unread_message_count: 0,
+    }));
+    fixture.runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+        failed_room_ids: [],
+        running_room_ids: [],
+        running_tasks: [
+          {
+            assignee_agent_id: "actor-specialist",
+            assignee_name: "UX Reviewer",
+            latest_summary: "Inspecting layout tokens",
+            origin_room_id: originRoom.id,
+            started_at: "2026-12-04T10:00:00Z",
+            status: "running",
+            task_id: "task-bg-1",
+            title: "Audit sidebar hierarchy",
+            work_item_id: "task-bg-1",
+          },
+        ],
+      }))
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-04T10:01:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }));
+
+    renderNavigation(fixture, new QueryClient());
+
+    const primary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+    const trigger = await within(primary).findByRole("button", {
+      name: "Action center (1)",
+    });
+    const badge = trigger.querySelector(".room-rail-badge");
+    expect(badge?.className).toContain("bg-app-success");
+    expect(badge?.className).toContain("motion-safe:animate-pulse");
+    expect(badge?.className).not.toContain("bg-(--app-unread)");
+
+    fireEvent.click(trigger);
+    const drawer = await screen.findByRole("dialog", { name: "Action center" });
+    fireEvent.click(within(drawer).getByRole("tab", { name: /Running/ }));
+    expect(within(drawer).getByText("Audit sidebar hierarchy")).toBeVisible();
+  });
 });
 
 async function navigationFixture() {

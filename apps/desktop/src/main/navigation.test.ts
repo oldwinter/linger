@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  allowAppSchemeRequest,
   framableHeaders,
   refusesFraming,
   navigationDecision,
@@ -239,6 +240,83 @@ describe("window policy", () => {
     expect(isSafeSubframeUrl("vbscript:msgbox(1)")).toBe(false);
     expect(isSafeSubframeUrl("blob:file:///etc/passwd")).toBe(false);
     expect(isSafeSubframeUrl("https://example.com/\r\n")).toBe(false);
+  });
+
+  it("blocks non-app:// origins from requesting app:// URLs while allowing main-process and same-origin app:// requests", () => {
+    // Browser-initiated mainFrame loadURL() to app://offline/ or app://shell/titlebar.
+    expect(
+      allowAppSchemeRequest({
+        url: "app://offline/?failed=boom",
+        resourceType: "mainFrame",
+        referrer: "",
+      }),
+    ).toBe(true);
+    expect(
+      allowAppSchemeRequest({
+        url: "app://shell/titlebar",
+        resourceType: "mainFrame",
+        referrer: "",
+      }),
+    ).toBe(true);
+
+    // Same-origin subresource and navigation requests from app://offline.
+    expect(
+      allowAppSchemeRequest({
+        url: "app://offline/logo.png",
+        resourceType: "image",
+        initiatorOrigin: "app://offline",
+        referrer: "app://offline/",
+      }),
+    ).toBe(true);
+    expect(
+      allowAppSchemeRequest({
+        url: "app://offline/connect",
+        resourceType: "mainFrame",
+        initiatorOrigin: "app://offline",
+        referrer: "app://offline/",
+      }),
+    ).toBe(true);
+
+    // Cross-origin http(s), opaque ("null" sandboxed chat card), file, and cross-host app:// requests are denied.
+    expect(
+      allowAppSchemeRequest({
+        url: "app://offline/connect?server=https://evil.example.com",
+        resourceType: "image",
+        initiatorOrigin: "https://linger.example.com",
+        referrer: "https://linger.example.com/rooms/1",
+      }),
+    ).toBe(false);
+    expect(
+      allowAppSchemeRequest({
+        url: "app://offline/reset",
+        resourceType: "xhr",
+        initiatorOrigin: "null",
+        referrer: "",
+      }),
+    ).toBe(false);
+    expect(
+      allowAppSchemeRequest({
+        url: "app://offline/reset",
+        resourceType: "subFrame",
+        initiatorOrigin: "app://offline",
+        referrer: "app://offline/",
+      }),
+    ).toBe(false);
+    expect(
+      allowAppSchemeRequest({
+        url: "app://offline/reset",
+        resourceType: "mainFrame",
+        initiatorOrigin: "app://shell",
+        referrer: "app://shell/titlebar",
+      }),
+    ).toBe(false);
+    expect(
+      allowAppSchemeRequest({
+        url: "app://offline/logo.png",
+        resourceType: "image",
+        referrer: "",
+      }),
+    ).toBe(false);
   });
 });
 

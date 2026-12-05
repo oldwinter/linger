@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 func TestCodexAppServerArgs(t *testing.T) {
@@ -741,5 +742,44 @@ func TestCodexCollectUsageContextSkipsRolloutWithLiveUsageAndStopsOnCancel(t *te
 	opNoLive.collectUsageContext(canceledCtx, &canceledOut)
 	if len(canceledOut.Usage) != 0 {
 		t.Fatalf("canceled collectUsageContext scanned rollout: %+v", canceledOut.Usage)
+	}
+}
+
+func TestCodexReadOnlySweepSandboxAndResidentIsolation(t *testing.T) {
+	spec := RunSpec{
+		Dir:       "/work",
+		Model:     "gpt-5",
+		AgentArgs: []string{"-c", `sandbox_mode="danger-full-access"`},
+		CodexPermissionHook: &permission.CodexHook{
+			ReviewPermissions: true,
+			ReadOnlySweep:     true,
+		},
+	}
+	args := codexExecutionArgs(Profile{}, spec, "", slog.New(slog.DiscardHandler))
+	if !slices.Equal(args[len(args)-2:], []string{"--config", `sandbox_mode="read-only"`}) {
+		t.Fatalf("read_only_sweep sandbox override is not last: %q", args)
+	}
+
+	normalProc := &codexProcess{readOnlySweep: false}
+	if fields := codexMismatch(Profile{}, spec, "")(normalProc); !slices.Contains(fields, "read_only_sweep") {
+		t.Fatalf("normal resident matched read_only_sweep spec: fields=%v", fields)
+	}
+	sweepProc := &codexProcess{readOnlySweep: true}
+	normalSpec := RunSpec{Dir: "/work", Model: "gpt-5"}
+	if fields := codexMismatch(Profile{}, normalSpec, "")(sweepProc); !slices.Contains(fields, "read_only_sweep") {
+		t.Fatalf("read_only_sweep resident matched normal spec: fields=%v", fields)
+	}
+
+	fpSweep := codexBindingFingerprint("/home", "", spec)
+	fpNormal := codexBindingFingerprint("/home", "", RunSpec{
+		Dir:   "/work",
+		Model: "gpt-5",
+		CodexPermissionHook: &permission.CodexHook{
+			ReviewPermissions: true,
+			ReadOnlySweep:     false,
+		},
+	})
+	if fpSweep == fpNormal {
+		t.Fatal("read_only_sweep must produce a distinct thread binding fingerprint")
 	}
 }

@@ -114,19 +114,25 @@ func TestSealAndOpenStringMapRoundTrip(t *testing.T) {
 	}
 	svc := New(nil, box, nil, nil)
 	secretHeaders := map[string]string{"Authorization": "Bearer super-secret-9999"}
-	sealed, err := svc.sealStringMap(secretHeaders)
+	sealed, err := svc.sealStringMap(secretHeaders, "tenant_1", "mcp_1", "headers")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if bytes.Contains(sealed, []byte("super-secret-9999")) {
 		t.Fatal("sealed ciphertext contains plaintext secret")
 	}
-	opened, err := svc.openStringMap(sealed)
+	opened, err := svc.openStringMap(sealed, "tenant_1", "mcp_1", "headers")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if opened["Authorization"] != "Bearer super-secret-9999" {
 		t.Fatalf("opened=%v", opened)
+	}
+	if _, err := svc.openStringMap(sealed, "tenant_2", "mcp_1", "headers"); err == nil {
+		t.Fatal("expected AAD mismatch across tenants to fail")
+	}
+	if _, err := svc.openStringMap(sealed, "tenant_1", "mcp_1", "env"); err == nil {
+		t.Fatal("expected AAD mismatch across fields to fail")
 	}
 }
 
@@ -149,6 +155,12 @@ func TestValidateExternalURLBlocksAdvancedSSRFBypasses(t *testing.T) {
 		"https://[2001:20::1]/mcp",
 		"https://192.88.99.1/mcp",
 		"https://[fe80::1%25eth0]/mcp",
+		"https://[fd00:ec2::254%25en0]/mcp",
+		"https://2852039166/mcp",
+		"https://0.1.2.3/mcp",
+		"https://[64:ff9b::7f00:1]/mcp",
+		"https://198.18.0.1/mcp",
+		"https://240.0.0.1/mcp",
 	}
 	for _, raw := range blocked {
 		if _, err := ValidateExternalURL(raw); !errors.Is(err, ErrInvalid) {

@@ -26,6 +26,10 @@ import {
   hasRoomUnreadFilter,
 } from "@/features/rooms/room-unread-filter";
 import {
+  clearRoomSidebarOrganization,
+  hasRoomSidebarOrganization,
+} from "@/features/rooms/sidebar-organization/sidebar-organization-storage";
+import {
   clearGlobalSearchHistory,
   hasGlobalSearchHistory,
 } from "@/features/search/global-search-recent";
@@ -78,6 +82,13 @@ export const browserPreferences: readonly BrowserPreference[] = [
     hasAnything: hasRoomUnreadFilter,
     label: "Room list filter",
     module: "features/rooms/room-unread-filter.ts",
+  },
+  {
+    clear: clearRoomSidebarOrganization,
+    hasAnything: hasRoomSidebarOrganization,
+    label: "Room list order and sections",
+    module:
+      "features/rooms/sidebar-organization/sidebar-organization-storage.ts",
   },
   {
     clear: clearDesktopNotificationPauses,

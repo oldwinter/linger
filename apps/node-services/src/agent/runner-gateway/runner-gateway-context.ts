@@ -109,8 +109,18 @@ export interface AgentCliCredentialEnsure {
   readonly signal?: AbortSignal;
 }
 
+/** Identifies the Agent and Run whose short-lived th_run_* tokens should be revoked. */
+export interface AgentCliRunTokenRevoke {
+  readonly tenantId: string;
+  readonly agentId: string;
+  readonly runId?: string;
+  readonly jti?: string;
+  readonly signal?: AbortSignal;
+}
+
 export interface RunnerAgentCliCredentialController {
   ensureAgentCliCredential(options: AgentCliCredentialEnsure): Promise<void>;
+  revokeAgentRunTokens?(options: AgentCliRunTokenRevoke): Promise<void>;
 }
 
 export interface DetachedLocalHistoryRequest {

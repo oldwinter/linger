@@ -161,6 +161,10 @@ func (a *App) updateAgentCliLookAroundConfig(c *gin.Context) {
 	if a.writeAgentAuthError(c, "authorize update Look Around config", err) {
 		return
 	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Updating Look Around configuration is forbidden in an external non-Owner context")
+		return
+	}
 	var request api.AgentLookAroundConfigUpdateRequest
 	if decodeJSON(c, &request) != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Look Around configuration update is invalid")
@@ -181,6 +185,10 @@ func (a *App) triggerAgentCliLookAroundRun(c *gin.Context) {
 	}
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, triggerLookAroundRunAction)
 	if a.writeAgentAuthError(c, "authorize trigger Look Around sweep", err) {
+		return
+	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Triggering Look Around sweeps is forbidden in an external non-Owner context")
 		return
 	}
 	receipt, err := a.lookAround.TriggerRunForAgent(c.Request.Context(), auth, c.Query("agent_id"))

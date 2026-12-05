@@ -1,4 +1,4 @@
-//go:build !darwin && !linux
+//go:build !darwin && !linux && !windows
 
 package sandbox
 
@@ -36,6 +36,19 @@ func ApplyCurrentProcess(policy Policy) error {
 		return err
 	}
 	return ErrApplySelfUnsupported
+}
+
+func applyPlatform(_ *exec.Cmd, _ Policy, _ ApplyOptions) (Applied, error) {
+	caps := Probe()
+	return Applied{
+		Enforced:       false,
+		Backend:        BackendNone,
+		FallbackReason: caps.DegradedReason,
+	}, nil
+}
+
+func runHelperPlatform(_ Policy, _ string, _ []string) int {
+	return 2
 }
 
 // ExecSandboxed returns ErrSandboxUnavailable on platforms without in-process

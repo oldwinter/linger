@@ -83,9 +83,9 @@ describe("Room list copy", () => {
       [
         "# Messages",
         `- [Launch](${origin}/t/tenant-a/rooms/room-launch/chat)`,
-        `- [Codex](${origin}/t/tenant-a/rooms/room-codex/chat) (1 unread mention)`,
         `- [Design](${origin}/t/tenant-a/rooms/room-design/chat) (2 unread messages)`,
         `- [Quiet](${origin}/t/tenant-a/rooms/room-quiet/chat)`,
+        `- [Codex](${origin}/t/tenant-a/rooms/room-codex/chat) (1 unread mention)`,
       ].join("\n"),
     );
   });

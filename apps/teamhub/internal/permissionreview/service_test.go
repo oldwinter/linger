@@ -154,3 +154,31 @@ func TestClassifyAuthorizationMessageBlocksUntrustedExternalEvents(t *testing.T)
 		t.Fatalf("stripUntrustedEventPreamble failed: got %q", cleaned)
 	}
 }
+
+func TestRoutineRecordAuthorizesScoping(t *testing.T) {
+	t.Parallel()
+	const (
+		sponsorAlice = "actor_human_alice"
+		memberBob    = "actor_human_bob"
+		agentA       = "actor_agent_a"
+		agentB       = "actor_agent_b"
+	)
+	if !routineRecordAuthorizes(sponsorAlice, false, "", sponsorAlice, agentA) {
+		t.Fatal("sponsor-created routine should authorize the sponsor's agent")
+	}
+	if routineRecordAuthorizes(memberBob, false, "", sponsorAlice, agentA) {
+		t.Fatal("non-sponsor human routine must not authorize another sponsor's agent")
+	}
+	if routineRecordAuthorizes(agentA, false, "", sponsorAlice, agentA) {
+		t.Fatal("agent-created non-template routine must never authorize")
+	}
+	if !routineRecordAuthorizes(agentA, true, agentA, sponsorAlice, agentA) {
+		t.Fatal("template routine provisioned for agentA should authorize agentA")
+	}
+	if routineRecordAuthorizes(agentB, true, agentB, sponsorAlice, agentA) {
+		t.Fatal("template routine provisioned for another agent must not authorize agentA")
+	}
+	if routineRecordAuthorizes(agentA, true, "", sponsorAlice, agentA) {
+		t.Fatal("template routine missing template_agent_actor_id must not authorize")
+	}
+}

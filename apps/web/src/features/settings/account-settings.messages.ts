@@ -190,6 +190,7 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   prefRoomMentionPreferences: "Room mention snoozes and mutes",
   prefSnoozedRooms: "Snoozed Rooms",
   prefRoomListFilter: "Room list filter",
+  prefRoomSidebarOrganization: "Room list order and sections",
   prefDesktopNotificationPause: "Desktop notification pause",
   prefRecentSearches: "Recent searches",
   prefRecentDocuments: "Recently opened documents",

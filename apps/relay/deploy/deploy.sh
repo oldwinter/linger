@@ -63,9 +63,22 @@ systemctl enable --quiet linger-relay
 mv relay.new relay
 systemctl restart linger-relay
 address=\$(sed -n 's/^RELAY_HTTP_ADDRESS=//p' /etc/linger-relay/env)
-health="http://127.0.0.1:\${address##*:}/healthz"
+port="\${address##*:}"
+tls_enabled=0
+if grep -q '^RELAY_TLS_CERT_FILE=' /etc/linger-relay/env 2>/dev/null || \
+   grep -q 'RELAY_TLS_CERT_FILE=' /etc/systemd/system/linger-relay.service.d/*.conf 2>/dev/null; then
+  tls_enabled=1
+fi
+if [ "\$tls_enabled" -eq 1 ]; then
+  health="https://127.0.0.1:\${port}/healthz"
+  curl_flags="--tlsv1.2 --insecure"
+else
+  health="http://127.0.0.1:\${port}/healthz"
+  curl_flags=""
+fi
 for _ in \$(seq 20); do
-  if curl -fsS --max-time 2 "\$health" >/dev/null 2>&1; then
+  # shellcheck disable=SC2086
+  if curl -fsS --max-time 2 \$curl_flags "\$health" >/dev/null 2>&1; then
     if [ -f /etc/systemd/system/cloudflared.service ]; then systemctl enable --now --quiet cloudflared; fi
     echo "linger-relay healthy"
     exit 0

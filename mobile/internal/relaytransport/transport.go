@@ -35,13 +35,16 @@ type TransportConfig struct {
 	LANEndpoints       []string
 	TailscaleEndpoints []string
 	RelayEndpoints     []string
-	PreferredRoute     string
-	DialTimeout        time.Duration
-	KeepaliveInterval  time.Duration
-	Dialer             *websocket.Dialer
-	OnRouteChanged     func(tier, endpoint string)
-	OnWelcome          func(WelcomePayload)
-	OnApproved         func()
+	// RelaySPKIPins maps Relay endpoint URLs to accepted leaf certificate DER
+	// SubjectPublicKeyInfo SHA-256 digests (primary + backup for rotation).
+	RelaySPKIPins     map[string][]string
+	PreferredRoute    string
+	DialTimeout       time.Duration
+	KeepaliveInterval time.Duration
+	Dialer            *websocket.Dialer
+	OnRouteChanged    func(tier, endpoint string)
+	OnWelcome         func(WelcomePayload)
+	OnApproved        func()
 }
 
 // Transport maintains a live Noise_XK Session and automatically dials or fails
@@ -65,6 +68,7 @@ type Transport struct {
 	lanEndpoints       []string
 	tailscaleEndpoints []string
 	relayEndpoints     []string
+	relaySPKIPins      map[string][]string
 	preferredRoute     string
 	session            *Session
 	activeTier         string
@@ -80,6 +84,17 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 	}
 	if len(cfg.PhoneKey.Private) != 32 || len(cfg.PhoneKey.Public) != 32 {
 		return nil, errors.New("phone key pair must be 32 bytes")
+	}
+	relayPins := make(map[string][]string, len(cfg.RelaySPKIPins))
+	for rawURL, pins := range cfg.RelaySPKIPins {
+		key := NormalizeRelayEndpointKey(rawURL)
+		if key == "" || len(pins) == 0 {
+			continue
+		}
+		if _, err := parseSPKIPins(pins); err != nil {
+			return nil, fmt.Errorf("invalid relay SPKI pin for %q: %w", rawURL, err)
+		}
+		relayPins[key] = append([]string(nil), pins...)
 	}
 	dialTimeout := cfg.DialTimeout
 	if dialTimeout <= 0 {
@@ -100,6 +115,7 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 		lanEndpoints:       dedupeStrings(cfg.LANEndpoints),
 		tailscaleEndpoints: dedupeStrings(cfg.TailscaleEndpoints),
 		relayEndpoints:     dedupeStrings(cfg.RelayEndpoints),
+		relaySPKIPins:      relayPins,
 		preferredRoute:     NormalizePreferredRoute(cfg.PreferredRoute),
 	}, nil
 }
@@ -159,6 +175,47 @@ func (t *Transport) SetPreferredRoute(route string) {
 	t.mu.Lock()
 	t.preferredRoute = NormalizePreferredRoute(route)
 	t.mu.Unlock()
+}
+
+// SetRelaySPKIPins updates the accepted leaf SPKI SHA-256 pins (primary +
+// backup for rotation) for a Relay endpoint URL. Passing an empty slice clears
+// the pins for that endpoint.
+func (t *Transport) SetRelaySPKIPins(endpointURL string, pins []string) error {
+	key := NormalizeRelayEndpointKey(endpointURL)
+	if key == "" {
+		return errors.New("relaytransport: relay endpoint URL is empty")
+	}
+	if len(pins) > 0 {
+		if _, err := parseSPKIPins(pins); err != nil {
+			return err
+		}
+	}
+	t.mu.Lock()
+	if t.relaySPKIPins == nil {
+		t.relaySPKIPins = map[string][]string{}
+	}
+	if len(pins) == 0 {
+		delete(t.relaySPKIPins, key)
+	} else {
+		t.relaySPKIPins[key] = append([]string(nil), pins...)
+	}
+	t.mu.Unlock()
+	return nil
+}
+
+func (t *Transport) spkiPinsFor(endpointURL string) []string {
+	key := NormalizeRelayEndpointKey(endpointURL)
+	if key == "" {
+		return nil
+	}
+	t.mu.RLock()
+	pins := t.relaySPKIPins[key]
+	var out []string
+	if len(pins) > 0 {
+		out = append([]string(nil), pins...)
+	}
+	t.mu.RUnlock()
+	return out
 }
 
 // UpdateEndpoints replaces the configured LAN, Tailscale, and Relay candidate
@@ -303,12 +360,17 @@ func (t *Transport) dialCandidates(ctx context.Context, hello HelloPayload, forc
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, timeout)
 		stopClose := context.AfterFunc(t.closeCtx, cancel)
+		var pins []string
+		if cand.Tier == RouteRelay {
+			pins = t.spkiPinsFor(cand.URL)
+		}
 		sess, err := Dial(attemptCtx, DialConfig{
 			EndpointURL:       cand.URL,
 			HostPublicKey:     t.hostPublicKey,
 			PhoneKey:          phoneKey,
 			Hello:             hello,
 			Dialer:            t.dialer,
+			SPKIPins:          pins,
 			HandshakeTimeout:  timeout,
 			KeepaliveInterval: t.keepaliveInterval,
 			RouteLabel:        cand.Tier,
@@ -366,6 +428,16 @@ func (t *Transport) installSession(sess *Session, tier, endpoint string) bool {
 	for _, r := range welcome.Relays {
 		if strings.TrimSpace(r.URL) != "" {
 			advertisedRelays = append(advertisedRelays, r.URL)
+			if len(r.SPKIPins) > 0 {
+				if _, err := parseSPKIPins(r.SPKIPins); err == nil {
+					if key := NormalizeRelayEndpointKey(r.URL); key != "" {
+						if t.relaySPKIPins == nil {
+							t.relaySPKIPins = map[string][]string{}
+						}
+						t.relaySPKIPins[key] = append([]string(nil), r.SPKIPins...)
+					}
+				}
+			}
 		}
 	}
 	if strings.TrimSpace(welcome.Relay) != "" {

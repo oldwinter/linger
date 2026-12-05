@@ -6,11 +6,16 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import {
+  Add01Icon,
   AlarmClockIcon,
+  ArrowDown01Icon,
+  ArrowUp01Icon,
   BellIcon,
   BellOffIcon,
+  Cancel01Icon,
   Clock01Icon,
   Delete02Icon,
+  Folder01Icon,
   Link01Icon,
   Moon02Icon,
   PinIcon,
@@ -60,6 +65,18 @@ import {
   setRoomSnooze,
   type RoomSnoozeChoice,
 } from "./room-snooze";
+import type { RoomSidebarCustomSection } from "./sidebar-organization/sidebar-organization-storage";
+
+export interface RoomOrganizationMenuActions {
+  canMoveDown: boolean;
+  canMoveUp: boolean;
+  currentCustomSectionId: string | null;
+  customSections: readonly RoomSidebarCustomSection[];
+  onCreateSectionForRoom: () => void;
+  onMoveDown: () => void;
+  onMoveToSection: (sectionId: string | null) => void;
+  onMoveUp: () => void;
+}
 
 const AgentDeleteDialog = lazy(async () => ({
   default: (await import("./room-nav-agent-delete-dialog"))
@@ -243,6 +260,65 @@ function roomMarkReadItems(
   ];
 }
 
+/** Accessible keyboard/menu fallbacks for drag-and-drop ordering and sections. */
+function roomOrganizationItems(
+  organization: RoomOrganizationMenuActions | undefined,
+  t: Translate,
+  separatorBefore: boolean,
+): ActionMenuItem[] {
+  if (!organization) return [];
+  const sectionChildren: ActionMenuItem[] = [
+    ...organization.customSections.map((section) => {
+      const assigned = organization.currentCustomSectionId === section.id;
+      return {
+        disabled: assigned,
+        icon: <Icon icon={assigned ? Tick02Icon : Folder01Icon} size={14} />,
+        label: section.name,
+        onSelect: () => organization.onMoveToSection(section.id),
+      };
+    }),
+    ...(organization.currentCustomSectionId !== null
+      ? [
+          {
+            icon: <Icon icon={Cancel01Icon} size={14} />,
+            label: t(roomListMessages.removeFromSection),
+            onSelect: () => organization.onMoveToSection(null),
+            separatorBefore: organization.customSections.length > 0,
+            voiceRisk: "never" as const,
+          },
+        ]
+      : []),
+    {
+      icon: <Icon icon={Add01Icon} size={14} />,
+      label: t(roomListMessages.newSectionEllipsis),
+      onSelect: organization.onCreateSectionForRoom,
+      separatorBefore:
+        organization.customSections.length > 0 ||
+        organization.currentCustomSectionId !== null,
+    },
+  ];
+  return [
+    {
+      disabled: !organization.canMoveUp,
+      icon: <Icon icon={ArrowUp01Icon} size={14} />,
+      label: t(roomListMessages.moveUp),
+      onSelect: organization.onMoveUp,
+      separatorBefore,
+    },
+    {
+      disabled: !organization.canMoveDown,
+      icon: <Icon icon={ArrowDown01Icon} size={14} />,
+      label: t(roomListMessages.moveDown),
+      onSelect: organization.onMoveDown,
+    },
+    {
+      children: sectionChildren,
+      icon: <Icon icon={Folder01Icon} size={14} />,
+      label: t(roomListMessages.moveToSection),
+    },
+  ];
+}
+
 function RoomMarkReadStatus({ failed }: { failed: boolean }) {
   const t = useT();
   if (!failed) return null;
@@ -294,6 +370,7 @@ export function RoomMentionMenu({
   markReadThrough,
   muted,
   name,
+  organization,
   roomId,
   roomSnoozed,
   snoozed,
@@ -303,6 +380,7 @@ export function RoomMentionMenu({
   markReadThrough?: number;
   muted: boolean;
   name: string;
+  organization?: RoomOrganizationMenuActions;
   roomId: string;
   roomSnoozed: boolean;
   snoozed: boolean;
@@ -337,6 +415,7 @@ export function RoomMentionMenu({
           icon: <Icon icon={Clock01Icon} size={14} />,
           label: t(roomListMessages.snoozeMentionsFor1Hour),
           onSelect: () => snooze("hour"),
+          separatorBefore: Boolean(organization),
         },
         {
           icon: <Icon icon={AlarmClockIcon} size={14} />,
@@ -379,6 +458,7 @@ export function RoomMentionMenu({
       ];
   const items: ActionMenuItem[] = [
     ...roomMarkReadItems(markRead, roomId, markReadThrough, t),
+    ...roomOrganizationItems(organization, t, markReadThrough !== undefined),
     ...mentionItems,
     ...roomItems,
     ...(muted
@@ -411,6 +491,7 @@ export function AgentRowMenu({
   markReadThrough,
   name,
   onTogglePin,
+  organization,
   pinned,
   roomId,
   tenantId,
@@ -419,6 +500,7 @@ export function AgentRowMenu({
   markReadThrough?: number;
   name: string;
   onTogglePin: () => void;
+  organization?: RoomOrganizationMenuActions;
   pinned: boolean;
   roomId: string;
   tenantId: string;
@@ -462,6 +544,7 @@ export function AgentRowMenu({
             onSelect: link.copy,
           },
           ...roomMarkReadItems(markRead, roomId, markReadThrough, t),
+          ...roomOrganizationItems(organization, t, true),
           {
             danger: true,
             disabled: !canDelete,

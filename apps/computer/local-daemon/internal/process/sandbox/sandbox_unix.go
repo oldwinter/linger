@@ -2,7 +2,32 @@
 
 package sandbox
 
-import "path/filepath"
+import (
+	"errors"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+func resolveCommandPath(cmd *exec.Cmd) (string, []string, error) {
+	program := strings.TrimSpace(cmd.Path)
+	if program == "" && len(cmd.Args) > 0 {
+		program = strings.TrimSpace(cmd.Args[0])
+	}
+	if program == "" {
+		return "", nil, errors.New("sandbox command has empty executable path")
+	}
+	if !filepath.IsAbs(program) {
+		if lookedUp, err := exec.LookPath(program); err == nil {
+			program = lookedUp
+		}
+	}
+	var tail []string
+	if len(cmd.Args) > 1 {
+		tail = append([]string(nil), cmd.Args[1:]...)
+	}
+	return program, tail, nil
+}
 
 // resolvePathPreserveMissing canonicalizes the deepest existing ancestor of
 // path via filepath.EvalSymlinks while preserving any not-yet-created suffix.

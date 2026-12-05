@@ -13,6 +13,7 @@ type CodexHook struct {
 	Config            map[string]any
 	ReviewPermissions bool
 	StopHook          bool
+	ReadOnlySweep     bool
 }
 
 // CodexReview judges one PermissionRequest of a Codex thread. A patch that only

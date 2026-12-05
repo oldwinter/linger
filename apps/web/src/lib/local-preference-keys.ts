@@ -6,6 +6,7 @@ export const ACCOUNT_PREFERENCE_KEY_PREFIXES = {
   meetingResume: "meeting-resume.v1:",
   roomMentionMute: "room-mention-mute.v1:",
   roomMentionSnooze: "room-mention-snooze.v1:",
+  roomSidebarOrganization: "room-sidebar-organization.v1:",
   roomSnooze: "room-snooze.v1:",
   roomUnreadFilter: "room-unread-filter.v1:",
 } as const;

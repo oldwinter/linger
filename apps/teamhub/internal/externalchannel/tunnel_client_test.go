@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -812,6 +813,11 @@ func TestTunnelClientURLValidationHardening(t *testing.T) {
 		"https://relay.example.com/base/../escape",
 		"https://relay.example.com/a\\b",
 		"https://relay.example.com\nHost: evil",
+		"http://relay.example.com",
+		"http://10.0.0.5:8090",
+		"http://120.26.232.218:7787",
+		"http://localhost.evil.com:8090",
+		"http://0.0.0.0:8090",
 	}
 	for _, raw := range badURLs {
 		if _, err := NewTunnelClient(TunnelConfig{
@@ -822,6 +828,172 @@ func TestTunnelClientURLValidationHardening(t *testing.T) {
 		}); err == nil {
 			t.Errorf("NewTunnelClient accepted invalid RelayBaseURL %q", raw)
 		}
+	}
+
+	// Loopback http:// remains allowed for local development and unit tests.
+	for _, okURL := range []string{
+		"http://127.0.0.1:8090",
+		"http://localhost:8090",
+		"http://[::1]:8090",
+	} {
+		client, err := NewTunnelClient(TunnelConfig{
+			RelayBaseURL:  okURL,
+			HostID:        "thost_valid_01",
+			IngressSecret: secret,
+			Ingest:        noopIngest,
+		})
+		if err != nil {
+			t.Fatalf("NewTunnelClient(%q) unexpected error: %v", okURL, err)
+		}
+		if !strings.HasPrefix(client.relayWSURL, "ws://") {
+			t.Fatalf("RelayBaseURL %q derived WS URL %q, want ws://", okURL, client.relayWSURL)
+		}
+	}
+
+	// https:// derives wss:// and enforces TLS >= 1.2 on both HTTP transport and WS dialer.
+	httpsClient, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:  "https://relay.example.com/",
+		HostID:        "thost_valid_01",
+		IngressSecret: secret,
+		Ingest:        noopIngest,
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient(https): %v", err)
+	}
+	if httpsClient.relayWSURL != "wss://relay.example.com/v1/connectors/hosts/thost_valid_01/ws" {
+		t.Fatalf("relayWSURL = %q", httpsClient.relayWSURL)
+	}
+	tr, ok := httpsClient.httpClient.Transport.(*http.Transport)
+	if !ok || tr == nil || tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("HTTP transport TLSClientConfig.MinVersion = %#v, want >= TLS 1.2", tr)
+	}
+	if httpsClient.dialer == nil || httpsClient.dialer.TLSClientConfig == nil || httpsClient.dialer.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("WS dialer TLSClientConfig.MinVersion = %#v, want >= TLS 1.2", httpsClient.dialer)
+	}
+	if httpsClient.httpClient.CheckRedirect == nil {
+		t.Fatal("expected CheckRedirect to remain configured")
+	}
+}
+
+func TestTunnelClientPinnedSPKISHA256AndTLSMinVersion(t *testing.T) {
+	t.Parallel()
+	secret := bytes.Repeat([]byte{0x66}, 32)
+	noopIngest := func(context.Context, TunnelEnvelope) (InboundOutcome, error) { return InboundOutcome{}, nil }
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var wsHits atomic.Int32
+	var pollHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/ws"):
+			wsHits.Add(1)
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		case strings.HasSuffix(r.URL.Path, "/poll"):
+			pollHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"envelopes":[]}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	leafSPKI := sha256.Sum256(srv.Certificate().RawSubjectPublicKeyInfo)
+	goodPin := base64.RawURLEncoding.EncodeToString(leafSPKI[:])
+	backupPin := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xaa}, 32))
+	wrongPin := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xbb}, 32))
+
+	// Plain http:// even on loopback is rejected when SPKI pins are configured.
+	if _, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:     "http://127.0.0.1:8090",
+		HostID:           "thost_pin_01",
+		IngressSecret:    secret,
+		PinnedSPKISHA256: []string{goodPin},
+		Ingest:           noopIngest,
+	}); err == nil {
+		t.Fatal("expected error when PinnedSPKISHA256 is set with http:// URL")
+	}
+
+	// Matching pin (with backup pin present) succeeds for both HTTP and WSS without trusting system CAs.
+	goodClient, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:     srv.URL,
+		HostID:           "thost_pin_01",
+		IngressSecret:    secret,
+		PinnedSPKISHA256: []string{backupPin, goodPin},
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ingest:           noopIngest,
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient with valid pin: %v", err)
+	}
+	if _, err := goodClient.pollHTTP(context.Background(), 5*time.Millisecond); err != nil {
+		t.Fatalf("pollHTTP with matching SPKI pin failed: %v", err)
+	}
+	if conn, resp, err := goodClient.dialer.DialContext(context.Background(), goodClient.relayWSURL, nil); err != nil {
+		t.Fatalf("WSS dial with matching SPKI pin failed: %v", err)
+	} else {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		_ = conn.Close()
+	}
+	if pollHits.Load() == 0 || wsHits.Load() == 0 {
+		t.Fatalf("expected both HTTPS poll and WSS dial to reach pinned server, poll=%d ws=%d", pollHits.Load(), wsHits.Load())
+	}
+
+	// Mismatched SPKI pin fails closed on both HTTP and WSS.
+	badClient, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:     srv.URL,
+		HostID:           "thost_pin_01",
+		IngressSecret:    secret,
+		PinnedSPKISHA256: []string{wrongPin},
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ingest:           noopIngest,
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient with wrong pin: %v", err)
+	}
+	if _, err := badClient.pollHTTP(context.Background(), 5*time.Millisecond); !errors.Is(err, ErrTunnelSPKIPinMismatch) {
+		t.Fatalf("pollHTTP with wrong SPKI pin = %v, want ErrTunnelSPKIPinMismatch", err)
+	}
+	if conn, resp, err := badClient.dialer.DialContext(context.Background(), badClient.relayWSURL, nil); !errors.Is(err, ErrTunnelSPKIPinMismatch) {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		t.Fatalf("WSS dial with wrong SPKI pin = %v, want ErrTunnelSPKIPinMismatch", err)
+	}
+
+	// TLS downgrade below 1.2 fails closed.
+	downgradeSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	downgradeSrv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS10,
+		MaxVersion: tls.VersionTLS11,
+	}
+	downgradeSrv.StartTLS()
+	defer downgradeSrv.Close()
+	downgradeSPKI := sha256.Sum256(downgradeSrv.Certificate().RawSubjectPublicKeyInfo)
+	downgradeClient, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:     downgradeSrv.URL,
+		HostID:           "thost_pin_01",
+		IngressSecret:    secret,
+		PinnedSPKISHA256: []string{base64.RawURLEncoding.EncodeToString(downgradeSPKI[:])},
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ingest:           noopIngest,
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient downgrade: %v", err)
+	}
+	if _, err := downgradeClient.pollHTTP(context.Background(), 5*time.Millisecond); err == nil {
+		t.Fatal("expected TLS 1.1 server to be rejected by MinVersion TLS 1.2")
 	}
 }
 

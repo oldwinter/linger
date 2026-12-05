@@ -267,7 +267,8 @@ func codexBindingFingerprint(home, configDigest string, spec RunSpec) string {
 	field(spec.Title)
 	reviewHook := spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReviewPermissions
 	stopHook := spec.CodexPermissionHook != nil && spec.CodexPermissionHook.StopHook
-	field(fmt.Sprintf("%t:%t", reviewHook, stopHook))
+	readOnlySweep := spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReadOnlySweep
+	field(fmt.Sprintf("%t:%t:%t", reviewHook, stopHook, readOnlySweep))
 	field(spec.ShellTextHook)
 	field(configDigest)
 	return hex.EncodeToString(hash.Sum(nil))

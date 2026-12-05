@@ -1,7 +1,102 @@
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
 
+import type { TenantRunningTask } from "./use-room-activity";
+import { workingDuration } from "./working-duration";
+
 const previewLimit = 80;
+
+/** How long a freshly completed background Task stays pinned as a quick jump. */
+export const RECENTLY_COMPLETED_TTL_MS = 60_000;
+
+/** A background Task that just transitioned out of the running set. */
+export interface RecentlyCompletedTask {
+  assigneeName?: string;
+  completedAt: number;
+  originRoomId: string;
+  taskId: string;
+  title: string;
+  workItemId: string;
+}
+
+/**
+ * Computes background Tasks that leave `currentTasks` after previously running,
+ * keeping each entry for `RECENTLY_COMPLETED_TTL_MS` unless dismissed or
+ * manually canceled.
+ */
+export function nextRecentlyCompletedTasks({
+  currentTasks,
+  dismissedIds,
+  now,
+  previousCompleted,
+  previousTasks,
+}: {
+  currentTasks: readonly TenantRunningTask[];
+  dismissedIds: ReadonlySet<string>;
+  now: number;
+  previousCompleted: readonly RecentlyCompletedTask[];
+  previousTasks: readonly TenantRunningTask[];
+}): RecentlyCompletedTask[] {
+  const activeIds = new Set(currentTasks.map((task) => task.task_id));
+  const next: RecentlyCompletedTask[] = [];
+  const seen = new Set<string>();
+
+  for (const item of previousCompleted) {
+    if (
+      activeIds.has(item.taskId) ||
+      dismissedIds.has(item.taskId) ||
+      now - item.completedAt >= RECENTLY_COMPLETED_TTL_MS
+    ) {
+      continue;
+    }
+    next.push(item);
+    seen.add(item.taskId);
+  }
+
+  for (const task of previousTasks) {
+    if (
+      activeIds.has(task.task_id) ||
+      dismissedIds.has(task.task_id) ||
+      seen.has(task.task_id)
+    ) {
+      continue;
+    }
+    next.push({
+      assigneeName: task.assignee_name,
+      completedAt: now,
+      originRoomId: task.origin_room_id,
+      taskId: task.task_id,
+      title: task.title,
+      workItemId: task.work_item_id,
+    });
+    seen.add(task.task_id);
+  }
+
+  return next;
+}
+
+/** Formats elapsed time for a running background Task, including sub-minute runs. */
+export function formatTaskElapsed(startedAt: string, now: number): string {
+  const since = Date.parse(startedAt);
+  if (!Number.isFinite(since) || now < since) return "";
+  return workingDuration(since, now)?.short ?? "<1m";
+}
+
+/** Maps each Room ID to its display name (preferring the direct peer's name). */
+export function buildRoomDisplayNameMap(
+  rooms: readonly TeamHubRoomListItem[],
+): ReadonlyMap<string, string> {
+  const names = new Map<string, string>();
+  for (const room of rooms) {
+    names.set(
+      room.id,
+      room.kind === "direct" && room.direct_peer
+        ? room.direct_peer.display_name
+        : room.name,
+    );
+  }
+  return names;
+}
 
 /** What the room list can say about a room that is still working. */
 export type WorkingPhase = "on-your-message" | "replying" | "working";

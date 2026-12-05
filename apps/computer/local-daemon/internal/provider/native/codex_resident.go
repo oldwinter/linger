@@ -54,6 +54,8 @@ func codexMismatch(profile Profile, spec RunSpec, executable string) func(*codex
 		add(p.authPrint != codexAuthFingerprint(home), "auth")
 		add(p.skillPrint != profile.ResidentSkillDigest, "skills")
 		add(p.withoutWebTools != spec.WithoutNativeWebTools, "web_tools")
+		readOnlySweep := spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReadOnlySweep
+		add(p.readOnlySweep != readOnlySweep, "read_only_sweep")
 		return fields
 	}
 }

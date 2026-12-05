@@ -1215,6 +1215,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 		FallbackURL:     profile.TailscaleURL,
 		RelayURL:        profile.RelayURL,
 		RelayURLs:       profile.RelayURLs,
+		RelaySPKIPins:   profile.RelaySPKIPins,
 		LANNoiseURLs:    profile.LANNoiseURLs,
 		HostPublicKey:   profile.HostPublicKey,
 		PhonePrivateKey: noisePriv,

@@ -10,7 +10,7 @@ self-host it; see `README.md`.
 
 - `make -C apps/relay check`: gofmt check, `go vet`, and `go test -race`.
 - `make -C apps/relay build`: build `bin/relay`.
-- `docker build apps/relay`: build the container image.
+- `docker build -f apps/relay/Dockerfile .`: build the container image from the repository root.
 
 ## Structure
 
@@ -37,7 +37,10 @@ self-host it; see `README.md`.
 - Forwarded messages are opaque end-to-end encrypted bytes. Never parse,
   inspect, or transform them.
 - Store nothing beyond memory: online hosts, pending links, rate-limit
-  buckets. No database, no files.
+  buckets. No database, no runtime state files (optional operator-staged TLS
+  certificate/key files via `RELAY_TLS_CERT_FILE`/`RELAY_TLS_KEY_FILE` and a
+  `0600`/`0400` persistent Ed25519 identity key via `RELAY_IDENTITY_KEY_FILE`
+  are read-only startup inputs).
 - Never log payload bytes, tickets, proofs, keys, or client addresses. Log
   `relay.*` events with `host_id`, `conn`, and byte counters only.
 - Each socket has one reader goroutine handing messages over an unbuffered

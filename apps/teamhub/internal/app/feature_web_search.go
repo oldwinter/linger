@@ -121,12 +121,9 @@ func searchKeyReplay(decisionID string, replay websearch.Replay) *typedcard.Sear
 		code, _ := webSearchFailureStatus(replay.Failure)
 		result.ErrorCode = string(code)
 	case replay.Outcome.Page != nil:
-		result.Page, _ = json.Marshal(replay.Outcome.Page)
+		result.Page, _ = json.Marshal(fenceWebPage(replay.Outcome.Page))
 	default:
-		results := replay.Outcome.Results
-		if results == nil {
-			results = []websearch.Result{}
-		}
+		results := fenceWebSearchResults(replay.Outcome.Results)
 		for {
 			encoded, _ := json.Marshal(results)
 			if len(encoded) <= maxReplayResultBytes || len(results) == 0 {

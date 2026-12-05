@@ -324,6 +324,64 @@ func TestCodexReviewBlocksApplyPatchInReadOnlySweepMode(t *testing.T) {
 	}
 }
 
+func TestCodexReviewBlocksApplyPatchAndWriteTeamHubInReadOnlySweep(t *testing.T) {
+	workspace := t.TempDir()
+	home := t.TempDir()
+	reviewer := &Reviewer{
+		Requester:   failingRequester{t},
+		Mode:        PolicyModeReadOnlySweep,
+		Environment: Environment{Workspace: workspace, PolicyMode: PolicyModeReadOnlySweep},
+	}
+
+	patchEvent := CodexHookEvent{
+		ToolName:  "apply_patch",
+		Cwd:       workspace,
+		SessionID: "thread",
+		ToolInput: map[string]any{"command": "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\n"},
+	}
+	if verdict := CodexReview(context.Background(), reviewer, patchEvent, workspace, home, CodexTaskLink{}); verdict.Decision != Deny || !strings.HasPrefix(verdict.Message, ReadOnlySweepBlockedPrefix) {
+		t.Fatalf("apply_patch in read_only_sweep = %+v, want Deny with %q", verdict, ReadOnlySweepBlockedPrefix)
+	}
+
+	for _, cmd := range []string{
+		"teamhub message send --content hi",
+		"teamhub computer hc exec -- touch /tmp/x",
+		"rm -f a.txt",
+	} {
+		ev := CodexHookEvent{
+			ToolName:  "Bash",
+			Cwd:       workspace,
+			SessionID: "thread",
+			ToolInput: map[string]any{"command": cmd},
+		}
+		if verdict := CodexReview(context.Background(), reviewer, ev, workspace, home, CodexTaskLink{}); verdict.Decision != Deny || !strings.HasPrefix(verdict.Message, ReadOnlySweepBlockedPrefix) {
+			t.Fatalf("write command %q in read_only_sweep = %+v, want Deny", cmd, verdict)
+		}
+	}
+
+	for _, cmd := range []string{"git status", "teamhub docs list"} {
+		ev := CodexHookEvent{
+			ToolName:  "Bash",
+			Cwd:       workspace,
+			SessionID: "thread",
+			ToolInput: map[string]any{"command": cmd},
+		}
+		if verdict := CodexReview(context.Background(), reviewer, ev, workspace, home, CodexTaskLink{}); verdict.Decision != Allow {
+			t.Fatalf("read-only command %q in read_only_sweep = %+v, want Allow", cmd, verdict)
+		}
+	}
+
+	mcpEvent := CodexHookEvent{
+		ToolName:  "mcp__browser__browser_click",
+		Cwd:       workspace,
+		SessionID: "thread",
+		ToolInput: map[string]any{"ref": "e1"},
+	}
+	if verdict := CodexReview(context.Background(), reviewer, mcpEvent, workspace, home, CodexTaskLink{}); verdict.Decision != Deny || !strings.HasPrefix(verdict.Message, ReadOnlySweepBlockedPrefix) {
+		t.Fatalf("MCP tool in read_only_sweep = %+v, want Deny", verdict)
+	}
+}
+
 type failingRequester struct{ t *testing.T }
 
 func (r failingRequester) Request(string, map[string]any, func(json.RawMessage) error) error {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
@@ -140,6 +141,9 @@ type Executor struct {
 	// ShellTextHook is the Daemon's own executable, which Runs start as
 	// shell-text-hook before a shell command; empty runs no hook.
 	ShellTextHook string
+	// SandboxHelper is the Daemon's own executable invoked as `sandbox-exec`
+	// on Linux to apply Landlock LSM confinement before execing a Runtime.
+	SandboxHelper string
 	// SubscriptionPool manages multi-subscription account failover and usage
 	// telemetry when configured; nil keeps single-account behavior.
 	SubscriptionPool *SubscriptionPool
@@ -582,7 +586,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		authorization.OperationKind = "run.start"
 	}
 	var teamhubCommands []permission.TeamHubCommand
-	if authorization.ReviewsPermissions() {
+	if authorization.ReviewsPermissions() && !readOnlySweep {
 		// An unreadable manifest allows no TeamHub command: each is judged.
 		var err error
 		if teamhubCommands, err = permission.TeamHubAllowedCommands(spec.TeamHubCLIBin); err != nil {
@@ -593,11 +597,13 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if spec.Provider == "claude" {
 		claudePolicy = &native.ClaudeToolPolicy{
 			Workspace:     spec.WorkingDirectory,
-			SkillNames:    append([]string{}, spec.ClaudeSkillNames...),
 			ReadOnlySweep: readOnlySweep,
 		}
-		claudePolicy.MCPToolNames = append([]string(nil), spec.TrustedLocalMCPTools...)
-		if authorization.ReviewsPermissions() {
+		if !readOnlySweep {
+			claudePolicy.SkillNames = append([]string{}, spec.ClaudeSkillNames...)
+			claudePolicy.MCPToolNames = append([]string(nil), spec.TrustedLocalMCPTools...)
+		}
+		if authorization.ReviewsPermissions() || readOnlySweep {
 			claudePolicy.ReviewPermissions = true
 			if !readOnlySweep {
 				claudePolicy.AllowRules = permission.ClaudeAllowRules(teamhubCommands)
@@ -623,6 +629,10 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		newBackend = native.Open
 	}
 	environment := cloneEnvironment(spec.Environment)
+	hostHome := localworkspace.EnvLookup(environment, "HOME")
+	if hostHome == "" {
+		hostHome = localworkspace.EnvLookup(environment, "USERPROFILE")
+	}
 
 	var operationTemp *localworkspace.OperationTemp
 	if e.TempBase != "" {
@@ -647,10 +657,10 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			}
 			return nil, err
 		}
-		runtimeHome, err = localworkspace.PrepareCodexRuntimeHome(ctx, e.RuntimeHomeRoot, sharedHome, localworkspace.RuntimeHomeIdentity{
+		runtimeHome, err = localworkspace.PrepareCodexRuntimeHomeForMode(ctx, e.RuntimeHomeRoot, sharedHome, localworkspace.RuntimeHomeIdentity{
 			TenantID: spec.TenantID, OwnerActorID: spec.OwnerActorID, AgentID: spec.AgentID,
 			ScopeID: spec.ScopeID, ProviderType: spec.Provider,
-		}, spec.CodexVersion, logger, environment["HOME"], e.CodexModelSessionHome)
+		}, spec.CodexVersion, readOnlySweep, logger, environment["HOME"], e.CodexModelSessionHome)
 		if err != nil {
 			if operationTemp != nil {
 				_ = operationTemp.Close()
@@ -750,8 +760,8 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			// A prepare binds the thread its Run reuses, so it carries the same
 			// managed hooks as that Run; the binding fingerprint covers them. The
 			// Run's MCP servers are attached when it adopts the process.
-			if capabilityErr == nil && (authorization.ReviewsPermissions() || authorization.UsesStopHook()) {
-				codexHook, mcpConfig, capabilityErr = prepareCodexHooks(runtimeHome.Path, teamhubCommands, mcpConfig, authorization.ReviewsPermissions(), authorization.UsesStopHook(), readOnlySweep)
+			if capabilityErr == nil && (authorization.ReviewsPermissions() || readOnlySweep || authorization.UsesStopHook()) {
+				codexHook, mcpConfig, capabilityErr = prepareCodexHooks(runtimeHome.Path, teamhubCommands, mcpConfig, authorization.ReviewsPermissions() || readOnlySweep, authorization.UsesStopHook(), readOnlySweep)
 			}
 
 		case "claude":
@@ -763,7 +773,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			// discovered here, after the Context's authorized Snapshot has
 			// already filled the policy, so they are added from the projection
 			// that actually created them rather than discovered twice.
-			if capabilityErr == nil && claudePolicy != nil {
+			// Under read_only_sweep, Skill execution is disabled so inherited
+			// Skills are never merged.
+			if capabilityErr == nil && claudePolicy != nil && !readOnlySweep {
 				claudePolicy.SkillNames = append(claudePolicy.SkillNames, inherited...)
 			}
 		}
@@ -780,9 +792,35 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	logger.Info("runtime.operation.start", "operation_id", spec.TaskID, "kind", spec.OperationKind)
 	var retainProcessTemp func() (func() error, error)
+	operationTempPath := ""
 	if operationTemp != nil {
 		retainProcessTemp = operationTemp.Retain
+		operationTempPath = operationTemp.Path
 	}
+	runtimeHomePathForProfile := ""
+	if runtimeHome != nil {
+		runtimeHomePathForProfile = runtimeHome.Path
+	}
+	var sandboxCleanupsMu sync.Mutex
+	var sandboxCleanups []func()
+	registerSandboxCleanup := func(fn func()) {
+		if fn == nil {
+			return
+		}
+		sandboxCleanupsMu.Lock()
+		sandboxCleanups = append(sandboxCleanups, fn)
+		sandboxCleanupsMu.Unlock()
+	}
+	runSandboxCleanups := func() {
+		sandboxCleanupsMu.Lock()
+		cleanups := sandboxCleanups
+		sandboxCleanups = nil
+		sandboxCleanupsMu.Unlock()
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}
+	sandboxPolicy, sandboxOpts := buildOperationSandboxPolicy(spec, readOnlySweep, hostHome, runtimeHomePathForProfile, operationTempPath, e.SandboxHelper, logger)
 	backend, err := newBackend(spec.Provider, native.Profile{
 		Program:             spec.ExecutablePath,
 		ManagedMCPExtension: e.PiMCPExtension,
@@ -799,8 +837,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		CodexConfigDigest:   codexConfigDigest,
 		PiConfigDigest:      piConfigDigest,
 		ResidentSkillDigest: residentSkillDigest,
+		SandboxPolicy:       sandboxPolicy,
+		SandboxApplyOptions: sandboxOpts,
+		OnSandboxCleanup:    registerSandboxCleanup,
 	})
 	if err != nil {
+		runSandboxCleanups()
 		if runtimeHome != nil {
 			_ = runtimeHome.Close()
 		}
@@ -817,6 +859,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		executionCtx, cancelExecution := context.WithCancel(ctx)
 		defer cancelExecution()
 		finish := func(result Result) {
+			runSandboxCleanups()
 			logger.Info("runtime.readiness", append([]any{"kind", spec.OperationKind}, readiness.LogAttrs()...)...)
 			if result.Error != "" {
 				logger.Error("runtime.operation.failed", "error", result.Error)
@@ -857,7 +900,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			questions = bridge
 		}
 		var reviewer *permission.Reviewer
-		if spec.ReviewsPermissions() {
+		if spec.ReviewsPermissions() || readOnlySweep {
 			reviewer = &permission.Reviewer{Requester: bridge, TeamHubCommands: teamhubCommands, ScriptScope: permission.ScriptScope(spec.AgentID, spec.ScopeID), LocalEvidence: spec.LocalEvidence, LocalAllowed: spec.LocalAllowed, ResolveComputerTarget: spec.ResolveComputerTarget, Environment: permission.Environment{
 				RuntimeVersion: spec.CodexVersion, Platform: runtime.GOOS, Workspace: spec.WorkingDirectory,
 			}}
@@ -1236,7 +1279,7 @@ func codexDirectLocalTools(mcpConfig json.RawMessage, localTools []string) (json
 // when review is enabled, execpolicy rules and MCP prompt overrides; for either
 // review or stop hooks, the loopback Daemon hook endpoint and config.
 func prepareCodexHooks(codexHome string, teamhubCommands []permission.TeamHubCommand, mcpConfig json.RawMessage, review, stop, readOnlySweep bool) (*permission.CodexHook, json.RawMessage, error) {
-	if review {
+	if review || readOnlySweep {
 		rules := permission.CodexRules(teamhubCommands)
 		if readOnlySweep {
 			rules = permission.CodexReadOnlySweepRules()
@@ -1260,9 +1303,10 @@ func prepareCodexHooks(codexHome string, teamhubCommands []permission.TeamHubCom
 	}
 	return &permission.CodexHook{
 		Endpoint:          endpoint,
-		Config:            endpoint.HooksConfigFor(executable, review, stop),
-		ReviewPermissions: review,
+		Config:            endpoint.HooksConfigFor(executable, review || readOnlySweep, stop),
+		ReviewPermissions: review || readOnlySweep,
 		StopHook:          stop,
+		ReadOnlySweep:     readOnlySweep,
 	}, mcpConfig, nil
 }
 
@@ -1321,6 +1365,83 @@ func scrubBYORUnrelatedSecrets(providerType string, vars map[string]string) map[
 		out[k] = v
 	}
 	return out
+}
+
+func buildOperationSandboxPolicy(
+	spec OperationSpec,
+	readOnlySweep bool,
+	hostHome, runtimeHomePath, operationTempPath, sandboxHelper string,
+	logger *slog.Logger,
+) (*sandbox.Policy, sandbox.ApplyOptions) {
+	if spec.OperationKind != "run.start" {
+		return nil, sandbox.ApplyOptions{}
+	}
+	var readOnlyPaths []string
+	if spec.WorkingDirectory != "" && filepath.IsAbs(spec.WorkingDirectory) {
+		if readOnlySweep {
+			readOnlyPaths = append(readOnlyPaths, spec.WorkingDirectory)
+		}
+		teamhubCLIDir := filepath.Join(spec.WorkingDirectory, ".teamhub", "cli")
+		if _, err := os.Lstat(teamhubCLIDir); err == nil {
+			readOnlyPaths = append(readOnlyPaths, teamhubCLIDir)
+		}
+	}
+	if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
+		switch spec.Provider {
+		case "codex":
+			if readOnlySweep {
+				readOnlyPaths = append(readOnlyPaths, runtimeHomePath)
+			} else {
+				for _, rel := range []string{"config.toml", "hooks.json", "rules"} {
+					candidate := filepath.Join(runtimeHomePath, rel)
+					if _, err := os.Lstat(candidate); err == nil {
+						readOnlyPaths = append(readOnlyPaths, candidate)
+					}
+				}
+			}
+		case "claude":
+			if readOnlySweep {
+				readOnlyPaths = append(readOnlyPaths, runtimeHomePath)
+			} else if settings := filepath.Join(runtimeHomePath, "settings.json"); pathExists(settings) {
+				readOnlyPaths = append(readOnlyPaths, settings)
+			}
+		case "gemini", "cursor", "opencode", "hermes":
+			readOnlyPaths = append(readOnlyPaths, localworkspace.BYORManagedReadOnlyPaths(spec.Provider, runtimeHomePath)...)
+		}
+	}
+	var writablePaths []string
+	if operationTempPath != "" && filepath.IsAbs(operationTempPath) {
+		writablePaths = append(writablePaths, operationTempPath)
+	}
+	if !readOnlySweep {
+		if spec.WorkingDirectory != "" && filepath.IsAbs(spec.WorkingDirectory) {
+			writablePaths = append(writablePaths, spec.WorkingDirectory)
+		}
+		if runtimeHomePath != "" && filepath.IsAbs(runtimeHomePath) {
+			writablePaths = append(writablePaths, runtimeHomePath)
+		}
+	}
+	var helperArgs []string
+	if sandboxHelper != "" {
+		helperArgs = []string{"sandbox-exec"}
+	}
+	policy := &sandbox.Policy{
+		ReadOnlySweep: readOnlySweep,
+		ReadOnlyPaths: readOnlyPaths,
+		WritablePaths: writablePaths,
+		DeniedPaths:   sandbox.DefaultSensitivePaths(hostHome),
+	}
+	opts := sandbox.ApplyOptions{
+		HelperExecutable:  sandboxHelper,
+		HelperLeadingArgs: helperArgs,
+		Logger:            logger,
+	}
+	return policy, opts
+}
+
+func pathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
 }
 
 // ReviewsPermissions reports whether this Operation answers the Runtime's own

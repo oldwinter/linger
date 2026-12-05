@@ -463,14 +463,14 @@ func (s *Service) ResolveInternalCredentials(ctx context.Context, agentManagemen
 			item.Args = &args
 		}
 		if len(row.HeadersCiphertext) > 0 {
-			hdrs, err := s.openStringMap(row.HeadersCiphertext)
+			hdrs, err := s.openStringMap(row.HeadersCiphertext, row.TenantID, row.McpServerID, "headers")
 			if err != nil {
 				return teamhubinternal.InternalResolveAgentMcpCredentialsResponse{}, err
 			}
 			item.Headers = &hdrs
 		}
 		if len(row.EnvCiphertext) > 0 {
-			env, err := s.openStringMap(row.EnvCiphertext)
+			env, err := s.openStringMap(row.EnvCiphertext, row.TenantID, row.McpServerID, "env")
 			if err != nil {
 				return teamhubinternal.InternalResolveAgentMcpCredentialsResponse{}, err
 			}
@@ -502,6 +502,7 @@ func (s *Service) insertServerTx(
 		enabled = *req.Enabled
 	}
 
+	mcpServerID := idgen.New("mcp")
 	var urlVal, cmdVal pgtype.Text
 	var args []string
 	var headersCiphertext, envCiphertext []byte
@@ -530,7 +531,7 @@ func (s *Service) insertServerTx(
 			if err != nil {
 				return store.AgentMcpServer{}, err
 			}
-			sealed, err := s.sealStringMap(cleanHeaders)
+			sealed, err := s.sealStringMap(cleanHeaders, tenantID, mcpServerID, "headers")
 			if err != nil {
 				return store.AgentMcpServer{}, err
 			}
@@ -559,7 +560,7 @@ func (s *Service) insertServerTx(
 			if err != nil {
 				return store.AgentMcpServer{}, err
 			}
-			sealed, err := s.sealStringMap(cleanEnv)
+			sealed, err := s.sealStringMap(cleanEnv, tenantID, mcpServerID, "env")
 			if err != nil {
 				return store.AgentMcpServer{}, err
 			}
@@ -578,7 +579,7 @@ func (s *Service) insertServerTx(
 	toolsJSON, _ := json.Marshal(allowedTools)
 
 	row, err := queries.InsertAgentMCPServer(ctx, store.InsertAgentMCPServerParams{
-		McpServerID:        idgen.New("mcp"),
+		McpServerID:        mcpServerID,
 		TenantID:           tenantID,
 		Scope:              scope,
 		AgentActorID:       agentActorID,
@@ -657,7 +658,7 @@ func (s *Service) updateServerTx(
 			if len(cleanHeaders) == 0 {
 				headersCiphertext = nil
 			} else {
-				sealed, err := s.sealStringMap(cleanHeaders)
+				sealed, err := s.sealStringMap(cleanHeaders, current.TenantID, current.McpServerID, "headers")
 				if err != nil {
 					return store.AgentMcpServer{}, false, err
 				}
@@ -696,7 +697,7 @@ func (s *Service) updateServerTx(
 			if len(cleanEnv) == 0 {
 				envCiphertext = nil
 			} else {
-				sealed, err := s.sealStringMap(cleanEnv)
+				sealed, err := s.sealStringMap(cleanEnv, current.TenantID, current.McpServerID, "env")
 				if err != nil {
 					return store.AgentMcpServer{}, false, err
 				}
@@ -728,22 +729,34 @@ func (s *Service) updateServerTx(
 	return row, shouldRevoke, err
 }
 
-func (s *Service) sealStringMap(values map[string]string) ([]byte, error) {
+func mcpServerSecretAAD(tenantID, mcpServerID, field string) ([]byte, error) {
+	return secretbox.BuildAAD("agent_mcp_servers", tenantID, mcpServerID, field)
+}
+
+func (s *Service) sealStringMap(values map[string]string, tenantID, mcpServerID, field string) ([]byte, error) {
 	if s.box == nil {
 		return nil, ErrStorageMissing
+	}
+	aad, err := mcpServerSecretAAD(tenantID, mcpServerID, field)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := json.Marshal(values)
 	if err != nil {
 		return nil, err
 	}
-	return s.box.Seal(raw)
+	return s.box.SealWithAAD(raw, aad)
 }
 
-func (s *Service) openStringMap(sealed []byte) (map[string]string, error) {
+func (s *Service) openStringMap(sealed []byte, tenantID, mcpServerID, field string) (map[string]string, error) {
 	if s.box == nil {
 		return nil, ErrStorageMissing
 	}
-	plain, err := s.box.Open(sealed)
+	aad, err := mcpServerSecretAAD(tenantID, mcpServerID, field)
+	if err != nil {
+		return nil, fmt.Errorf("build MCP server credential AAD: %w", err)
+	}
+	plain, _, err := s.box.OpenWithAADOrLegacy(sealed, aad)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt MCP server credentials: %w", err)
 	}

@@ -205,5 +205,18 @@ describe("command manifest", () => {
         `expected read-only "${cmd.join(" ")}" to be "allow"`,
       ).toBe("allow");
     }
+
+    // Exhaustive invariant: no non-read-only `computer hc` command may ever be "allow".
+    for (const def of commandDefinitions) {
+      if (
+        def.command[0] === "computer" &&
+        def.command[1] === "hc" &&
+        !def.readOnly
+      ) {
+        expect(find(...def.command)?.approval, def.command.join(" ")).toBe(
+          "judge",
+        );
+      }
+    }
   });
 });

@@ -1,0 +1,462 @@
+{
+  "version": 1,
+  "description": "Shared cross-language SSRF IP and host syntax contract vectors consumed by Go (packages/secguard-go/netaddr) and TypeScript (@linger/service-kit/netaddr).",
+  "ip_vectors": [
+    {
+      "input": "93.184.216.34",
+      "public": true,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "1.1.1.1",
+      "public": true,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "120.26.232.218",
+      "public": true,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "2606:4700:4700::1111",
+      "public": true,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "2001:4860:4860::8888",
+      "public": true,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "::ffff:93.184.216.34",
+      "public": true,
+      "private": false,
+      "disallowed": false
+    },
+
+    {
+      "input": "127.0.0.1",
+      "public": false,
+      "private": true,
+      "disallowed": false
+    },
+    { "input": "::1", "public": false, "private": true, "disallowed": false },
+    {
+      "input": "::ffff:127.0.0.1",
+      "public": false,
+      "private": true,
+      "disallowed": false
+    },
+    {
+      "input": "10.0.0.1",
+      "public": false,
+      "private": true,
+      "disallowed": false
+    },
+    {
+      "input": "172.16.5.2",
+      "public": false,
+      "private": true,
+      "disallowed": false
+    },
+    {
+      "input": "192.168.1.42",
+      "public": false,
+      "private": true,
+      "disallowed": false
+    },
+    {
+      "input": "100.64.0.1",
+      "public": false,
+      "private": true,
+      "disallowed": false
+    },
+    {
+      "input": "100.88.1.5",
+      "public": false,
+      "private": true,
+      "disallowed": false
+    },
+    {
+      "input": "::ffff:100.101.2.3",
+      "public": false,
+      "private": true,
+      "disallowed": false
+    },
+    {
+      "input": "fd12:3456:789a::1",
+      "public": false,
+      "private": true,
+      "disallowed": false
+    },
+    {
+      "input": "fc00::1",
+      "public": false,
+      "private": true,
+      "disallowed": false
+    },
+
+    {
+      "input": "fd00:ec2::254",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "fd00:ec2::254%en0",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "fe80::1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "fe80::1%en0",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "2606:4700::1111%en0",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "fec0::1%en0",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "169.254.169.254",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "::ffff:169.254.169.254",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "100.100.100.200",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "0.0.0.0",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "0.1.2.3",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "255.255.255.255",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "224.0.0.1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "ff02::1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "192.0.0.1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "192.0.2.1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "192.88.99.1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "198.18.0.1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "198.51.100.1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "203.0.113.1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "240.0.0.1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    { "input": "::", "public": false, "private": false, "disallowed": true },
+    {
+      "input": "::127.0.0.1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "::ffff:0:127.0.0.1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "64:ff9b::7f00:1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "64:ff9b:1::1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "100::1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "2001::1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "2001:2::1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "2001:10::1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "2001:20::1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "2001:db8::1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "2002:7f00:1::",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "2002:a9fe:a9fe::",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    },
+    {
+      "input": "3fff::1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "5f00::1",
+      "public": false,
+      "private": false,
+      "disallowed": false
+    },
+    {
+      "input": "fec0::1",
+      "public": false,
+      "private": false,
+      "disallowed": true
+    }
+  ],
+  "host_vectors": [
+    {
+      "input": "api.anthropic.com",
+      "syntax_valid": true,
+      "public_host_valid": true
+    },
+    {
+      "input": "mcp.sentry.dev",
+      "syntax_valid": true,
+      "public_host_valid": true
+    },
+    {
+      "input": "93.184.216.34",
+      "syntax_valid": true,
+      "public_host_valid": true
+    },
+    {
+      "input": "2606:4700:4700::1111",
+      "syntax_valid": true,
+      "public_host_valid": true
+    },
+
+    { "input": "localhost", "syntax_valid": true, "public_host_valid": false },
+    {
+      "input": "api.localhost",
+      "syntax_valid": true,
+      "public_host_valid": false
+    },
+    {
+      "input": "mac-studio.local",
+      "syntax_valid": true,
+      "public_host_valid": false
+    },
+    {
+      "input": "service.internal",
+      "syntax_valid": true,
+      "public_host_valid": false
+    },
+    {
+      "input": "router.home.arpa",
+      "syntax_valid": true,
+      "public_host_valid": false
+    },
+    { "input": "127.0.0.1", "syntax_valid": true, "public_host_valid": false },
+    { "input": "10.0.0.1", "syntax_valid": true, "public_host_valid": false },
+    { "input": "100.64.0.1", "syntax_valid": true, "public_host_valid": false },
+    { "input": "::1", "syntax_valid": true, "public_host_valid": false },
+    {
+      "input": "fd12:3456:789a::1",
+      "syntax_valid": true,
+      "public_host_valid": false
+    },
+
+    { "input": "", "syntax_valid": false, "public_host_valid": false },
+    { "input": "   ", "syntax_valid": false, "public_host_valid": false },
+    {
+      "input": "metadata.google.internal",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "metadata.goog.",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "instance-data.ec2.internal",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "fd00:ec2::254%en0",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "fe80::1%en0",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "2852039166",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "2130706433",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "0x7f000001",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "0xa9fea9fe",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "0177.0.0.1",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    { "input": "127.1", "syntax_valid": false, "public_host_valid": false },
+    { "input": "0.1.2.3", "syntax_valid": false, "public_host_valid": false },
+    {
+      "input": "64:ff9b::7f00:1",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "2002:7f00:1::",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    { "input": "2001::1", "syntax_valid": false, "public_host_valid": false },
+    {
+      "input": "198.18.0.1",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    { "input": "240.0.0.1", "syntax_valid": false, "public_host_valid": false },
+    {
+      "input": "169.254.169.254",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "100.100.100.200",
+      "syntax_valid": false,
+      "public_host_valid": false
+    },
+    {
+      "input": "fd00:ec2::254",
+      "syntax_valid": false,
+      "public_host_valid": false
+    }
+  ]
+}

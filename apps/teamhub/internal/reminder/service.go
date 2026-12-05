@@ -304,6 +304,11 @@ func (s *Service) applyUpdateTx(
 	if listener && (input.Name != nil || input.Instruction != nil || input.Cadence != nil || input.MentionActorID != nil || input.ModelOverride != nil || input.PrecheckCommand != nil) {
 		return Result{}, ErrAppListener
 	}
+	if touchesProtectedRoutineFields(input) {
+		if err := authorizeProtectedRoutineUpdateTx(ctx, queries, authority, current); err != nil {
+			return Result{}, err
+		}
+	}
 	value := reminderFromRecord(current)
 	if input.Name != nil {
 		value.Name = normalized.name
@@ -558,6 +563,96 @@ func scheduleTx(ctx context.Context, tx pgx.Tx, routineID string, next *time.Tim
 		return nil
 	}
 	return enqueueFireTx(ctx, tx, routineID, *next)
+}
+
+func touchesProtectedRoutineFields(input UpdateInput) bool {
+	return input.Instruction != nil || input.PrecheckCommand != nil || input.MentionActorID != nil
+}
+
+type routineUpdateActorContext struct {
+	callerActorID   string
+	callerKind      string
+	callerIsAgent   bool
+	creatorKind     string
+	templateSponsor string
+}
+
+// authorizeProtectedRoutineUpdateTx prevents privilege escalation where an Agent
+// or non-Sponsor Room member rewrites the instruction, precheck command, or
+// target mention of a high-trust Routine (a Human/Sponsor-created Routine or a
+// product-provisioned template Routine that grants can_authorize="true" during
+// runtime permission review).
+func authorizeProtectedRoutineUpdateTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authority Authority,
+	current store.RoomReminder,
+) error {
+	actorCtx := routineUpdateActorContext{
+		callerActorID: authority.ActorID,
+		callerIsAgent: authority.Principal != nil,
+	}
+	if caller, err := queries.GetActor(ctx, store.GetActorParams{
+		ID: authority.ActorID, TenantID: authority.TenantID,
+	}); err == nil {
+		actorCtx.callerKind = caller.Kind
+		if caller.Kind == "agent" {
+			actorCtx.callerIsAgent = true
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if creator, err := queries.GetActor(ctx, store.GetActorParams{
+		ID: current.CreatedByActorID, TenantID: authority.TenantID,
+	}); err == nil {
+		actorCtx.creatorKind = creator.Kind
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if current.TemplateRoutineKey.Valid && current.TemplateAgentActorID.Valid {
+		if reg, err := queries.GetAgentRegistrationByActor(ctx, store.GetAgentRegistrationByActorParams{
+			ActorID: current.TemplateAgentActorID.String, TenantID: authority.TenantID,
+		}); err == nil {
+			actorCtx.templateSponsor = reg.CreatedByActorID
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	return authorizeProtectedRoutineFields(current, actorCtx)
+}
+
+func authorizeProtectedRoutineFields(current store.RoomReminder, actorCtx routineUpdateActorContext) error {
+	if current.TemplateRoutineKey.Valid {
+		if actorCtx.callerIsAgent || actorCtx.callerKind != "human" {
+			return ErrForbidden
+		}
+		if actorCtx.templateSponsor != "" {
+			if actorCtx.callerActorID != actorCtx.templateSponsor {
+				return ErrForbidden
+			}
+			return nil
+		}
+		if actorCtx.creatorKind != "human" || actorCtx.callerActorID != current.CreatedByActorID {
+			return ErrForbidden
+		}
+		return nil
+	}
+	if actorCtx.creatorKind == "human" {
+		if actorCtx.callerIsAgent || actorCtx.callerKind != "human" || actorCtx.callerActorID != current.CreatedByActorID {
+			return ErrForbidden
+		}
+		return nil
+	}
+	if actorCtx.creatorKind == "agent" {
+		// Non-template Agent-created Routines never gain can_authorize="true" in
+		// permissionreview, so Agents and Humans may continue managing them.
+		return nil
+	}
+	// Fail closed when the Routine creator actor cannot be resolved.
+	if actorCtx.callerIsAgent || actorCtx.callerKind != "human" || actorCtx.callerActorID != current.CreatedByActorID {
+		return ErrForbidden
+	}
+	return nil
 }
 
 func lockMention(ctx context.Context, queries *store.Queries, roomID string, mentionActorID *string) error {

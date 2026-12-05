@@ -183,6 +183,9 @@ func TeamHubAllowedCommands(cliDirectory string) ([]TeamHubCommand, error) {
 		}
 		switch entry.Approval {
 		case "allow", "confirm":
+			if isMutatingTeamHubHerdrCorePath(entry.Command) {
+				continue
+			}
 			allowed = append(allowed, TeamHubCommand{Path: entry.Command, Confirm: entry.Approval == "confirm"})
 		case "judge":
 		default:

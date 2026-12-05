@@ -1779,6 +1779,9 @@ const lookAroundSweepRequestError = (error: unknown): Error => {
     if (error.code === "LOOK_AROUND_POLICY_MODE_INVALID") {
       return new LocalComputerHttpError(400, error.code, error.message);
     }
+    if (error.code === "LOOK_AROUND_RUNTIME_UNSUPPORTED") {
+      return new LocalComputerHttpError(409, error.code, error.message);
+    }
     if (error.code === "LOOK_AROUND_TIMEOUT") {
       return new LocalComputerHttpError(504, error.code, error.message);
     }

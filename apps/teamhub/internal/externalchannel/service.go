@@ -17,11 +17,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
+	"github.com/simplexai-labs/linger/secguard-go/webhookverify"
 )
 
 // Service owns external channel bindings, per-agent "Who can ask" external
@@ -29,6 +31,7 @@ import (
 // deterministic outbound attribution watermarking.
 type Service struct {
 	pool          *pgxpool.Pool
+	db            store.DBTX // optional test override; defaults to pool
 	box           *secretbox.Box
 	typedCards    *typedcard.Service
 	publicBaseURL string
@@ -85,17 +88,60 @@ func (s *Service) notifyBindingsChanged() {
 	}
 }
 
+func (s *Service) hasDB() bool {
+	return s != nil && (s.db != nil || s.pool != nil)
+}
+
+func (s *Service) queries() *store.Queries {
+	if s.db != nil {
+		return store.New(s.db)
+	}
+	return store.New(s.pool)
+}
+
 // ResolveExternalAttribution reports whether the executing Agent's current
-// Room or Task is linked to an active non-Owner external channel thread. It
-// implements agentconnectedapps.ExternalAttributionResolver.
+// Room or Task is linked to a non-Owner external channel thread (even if the
+// thread was subsequently muted) or carries persisted work_items.external_taint
+// inherited from a tainted parent Run. It implements
+// agentconnectedapps.ExternalAttributionResolver.
 func (s *Service) ResolveExternalAttribution(
 	ctx context.Context,
 	tenantID, agentActorID, roomID, taskID string,
 ) (agentconnectedapps.ExternalAttribution, error) {
-	if s == nil || s.pool == nil || tenantID == "" || agentActorID == "" || (roomID == "" && taskID == "") {
+	if !s.hasDB() || tenantID == "" || agentActorID == "" || (roomID == "" && taskID == "") {
 		return agentconnectedapps.ExternalAttribution{}, nil
 	}
-	row, err := store.New(s.pool).FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+	queries := s.queries()
+	if taskID != "" {
+		rawTaint, err := queries.GetWorkItemExternalTaint(ctx, store.GetWorkItemExternalTaintParams{
+			ID:       taskID,
+			TenantID: tenantID,
+		})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return agentconnectedapps.ExternalAttribution{}, err
+		}
+		if taint := agentcredential.ParseExternalTaintJSON(rawTaint); taint.Tainted {
+			asker := strings.TrimSpace(taint.AskerDisplayName)
+			if asker == "" {
+				asker = strings.TrimSpace(taint.AskerExternalUserID)
+			}
+			agentName := strings.TrimSpace(taint.AgentDisplayName)
+			if agentName == "" {
+				if info, infoErr := queries.GetExternalChannelAgentInfo(ctx, store.GetExternalChannelAgentInfoParams{
+					AgentActorID: agentActorID,
+					TenantID:     tenantID,
+				}); infoErr == nil {
+					agentName = info.AgentDisplayName
+				}
+			}
+			return agentconnectedapps.ExternalAttribution{
+				ExternalNonOwner: true,
+				AskerDisplayName: asker,
+				AgentDisplayName: agentName,
+			}, nil
+		}
+	}
+	row, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
 		TenantID:     tenantID,
 		AgentActorID: agentActorID,
 		TaskID:       taskID,
@@ -504,12 +550,13 @@ func (s *Service) createBinding(
 		defaultRoom = pgtype.Text{String: roomID, Valid: true}
 	}
 
+	bindingID := idgen.New("echb")
 	creds := BindingCredentials{
 		SigningSecret:      strings.TrimSpace(input.SigningSecret),
 		BotToken:           strings.TrimSpace(input.BotToken),
 		ConfigRefreshToken: strings.TrimSpace(input.ConfigRefreshToken),
 	}
-	ciphertext, metaJSON, err := s.sealCredentials(creds)
+	ciphertext, metaJSON, err := s.sealCredentials(tenantID, bindingID, creds)
 	if err != nil {
 		return Binding{}, err
 	}
@@ -524,7 +571,7 @@ func (s *Service) createBinding(
 	}
 
 	row, err := queries.InsertExternalChannelBinding(ctx, store.InsertExternalChannelBindingParams{
-		ID:                     idgen.New("echb"),
+		ID:                     bindingID,
 		TenantID:               tenantID,
 		AgentActorID:           agentActorID,
 		Provider:               string(provider),
@@ -631,7 +678,7 @@ func (s *Service) updateBinding(
 	ciphertext := existing.CredentialsCiphertext
 	metaJSON := existing.CredentialMetadataJson
 	if input.SigningSecret != nil || input.BotToken != nil || input.ConfigRefreshToken != nil {
-		creds, openErr := s.openCredentials(existing.CredentialsCiphertext)
+		creds, openErr := s.openCredentials(existing.TenantID, existing.ID, existing.CredentialsCiphertext)
 		if openErr != nil {
 			return Binding{}, openErr
 		}
@@ -644,7 +691,7 @@ func (s *Service) updateBinding(
 		if input.ConfigRefreshToken != nil {
 			creds.ConfigRefreshToken = strings.TrimSpace(*input.ConfigRefreshToken)
 		}
-		ciphertext, metaJSON, err = s.sealCredentials(creds)
+		ciphertext, metaJSON, err = s.sealCredentials(existing.TenantID, existing.ID, creds)
 		if err != nil {
 			return Binding{}, err
 		}
@@ -818,7 +865,9 @@ func (s *Service) LeaveThread(
 	return s.linkFromRow(row), nil
 }
 
-// LeaveThreadForAgent mutes a linked external thread via Agent CLI.
+// LeaveThreadForAgent mutes a linked external thread via Agent CLI, refusing
+// calls from an external non-Owner context so an untrusted prompt cannot mute
+// its own thread to clear attribution checks.
 func (s *Service) LeaveThreadForAgent(
 	ctx context.Context,
 	authz agentauth.Authorizer,
@@ -828,7 +877,13 @@ func (s *Service) LeaveThreadForAgent(
 	if err != nil {
 		return ConversationLink{}, err
 	}
-	row, err := store.New(s.pool).MuteExternalConversationLink(ctx, store.MuteExternalConversationLinkParams{
+	if err := s.rejectIfExternalNonOwnerContext(ctx, auth); err != nil {
+		return ConversationLink{}, err
+	}
+	if !s.hasDB() {
+		return ConversationLink{}, ErrNotFound
+	}
+	row, err := s.queries().MuteExternalConversationLink(ctx, store.MuteExternalConversationLinkParams{
 		ID:             strings.TrimSpace(linkID),
 		TenantID:       auth.TenantID,
 		AgentActorID:   auth.AgentActorID,
@@ -936,7 +991,7 @@ func (s *Service) ReceiveInbound(
 		return InboundOutcome{Status: "disabled"}, ErrBindingDisabled
 	}
 
-	creds, err := s.openCredentials(bindingRow.CredentialsCiphertext)
+	creds, err := s.openCredentials(bindingRow.TenantID, bindingRow.ID, bindingRow.CredentialsCiphertext)
 	if err != nil {
 		return InboundOutcome{}, err
 	}
@@ -1000,7 +1055,7 @@ func (s *Service) ListActiveRelayRoutes(ctx context.Context) ([]TunnelRoute, err
 		return nil, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT relay_route_id, provider, credentials_ciphertext
+		SELECT id, tenant_id, relay_route_id, provider, credentials_ciphertext
 		FROM external_channel_bindings
 		WHERE enabled = true
 		  AND credentials_ciphertext IS NOT NULL
@@ -1012,16 +1067,16 @@ func (s *Service) ListActiveRelayRoutes(ctx context.Context) ([]TunnelRoute, err
 
 	var out []TunnelRoute
 	for rows.Next() {
-		var routeID, providerRaw string
+		var bindingID, tenantID, routeID, providerRaw string
 		var ciphertext []byte
-		if err := rows.Scan(&routeID, &providerRaw, &ciphertext); err != nil {
+		if err := rows.Scan(&bindingID, &tenantID, &routeID, &providerRaw, &ciphertext); err != nil {
 			return nil, err
 		}
 		provider, pErr := ParseProvider(providerRaw)
 		if pErr != nil {
 			continue
 		}
-		creds, openErr := s.openCredentials(ciphertext)
+		creds, openErr := s.openCredentials(tenantID, bindingID, ciphertext)
 		if openErr != nil {
 			continue
 		}
@@ -1070,6 +1125,20 @@ func (s *Service) routeVerifiedPayload(
 	safeExternalURL := sanitizeExternalURL(parsed.ExternalURL)
 
 	queries := store.New(s.pool)
+	dedupeKey := webhookverify.SignedDedupeKey(webhookverify.Provider(binding.Provider), headers, rawBody)
+	if dedupeKey != "" {
+		claimed, dedupeErr := queries.ClaimExternalChannelInboundDedupe(ctx, store.ClaimExternalChannelInboundDedupeParams{
+			BindingID:  binding.ID,
+			DedupeKey:  dedupeKey,
+			ReceivedAt: pgtype.Timestamptz{Time: s.now().UTC(), Valid: true},
+		})
+		if dedupeErr != nil {
+			return InboundOutcome{}, dedupeErr
+		}
+		if claimed == 0 {
+			return InboundOutcome{Status: "duplicate"}, nil
+		}
+	}
 	agentInfo, err := queries.GetExternalChannelAgentInfo(ctx, store.GetExternalChannelAgentInfoParams{
 		AgentActorID: binding.AgentActorID,
 		TenantID:     binding.TenantID,
@@ -1399,7 +1468,21 @@ func (s *Service) PrepareOutboundReplyForAgent(
 	if err != nil {
 		return OutboundReply{}, err
 	}
-	return s.PrepareOutboundReply(ctx, auth.TenantID, auth.AgentActorID, input)
+	reply, err := s.PrepareOutboundReply(ctx, auth.TenantID, auth.AgentActorID, input)
+	if err != nil {
+		return OutboundReply{}, err
+	}
+	if auth.ExternalAttribution.ExternalNonOwner && !reply.AttributionApplied && !reply.SkippedMirrorPolicy {
+		askerName := strings.TrimSpace(auth.ExternalAttribution.AskerDisplayName)
+		agentName := strings.TrimSpace(auth.ExternalAttribution.AgentDisplayName)
+		if askerName == "" {
+			askerName = "external user"
+		}
+		reply.AttributionFooter = FormatAttributionWatermark(askerName, agentName)
+		reply.Body = AppendAttributionWatermark(reply.Body, askerName, agentName)
+		reply.AttributionApplied = true
+	}
+	return reply, nil
 }
 
 const maxRoutedInboundBodyRunes = 16000
@@ -1491,6 +1574,11 @@ func (s *Service) resolveSponsorRoom(ctx context.Context, binding store.External
 }
 
 func (s *Service) rejectIfExternalNonOwnerContext(ctx context.Context, auth agentauth.Authorization) error {
+	// Immutable Run Token or Run-level external non-Owner taint takes precedence
+	// and cannot be cleared by muting external_conversation_links.
+	if auth.ExternalAttribution.ExternalNonOwner {
+		return ErrForbidden
+	}
 	attr, err := s.ResolveExternalAttribution(ctx, auth.TenantID, auth.AgentActorID, auth.RoomID, auth.ParticipantTaskID)
 	if err != nil {
 		return err
@@ -1501,7 +1589,11 @@ func (s *Service) rejectIfExternalNonOwnerContext(ctx context.Context, auth agen
 	return nil
 }
 
-func (s *Service) sealCredentials(creds BindingCredentials) ([]byte, []byte, error) {
+func externalChannelCredentialsAAD(tenantID, bindingID string) ([]byte, error) {
+	return secretbox.BuildAAD("external_channel_bindings", tenantID, bindingID, "credentials")
+}
+
+func (s *Service) sealCredentials(tenantID, bindingID string, creds BindingCredentials) ([]byte, []byte, error) {
 	meta := CredentialMetadata{
 		HasSigningSecret:      creds.SigningSecret != "",
 		HasBotToken:           creds.BotToken != "",
@@ -1522,21 +1614,29 @@ func (s *Service) sealCredentials(creds BindingCredentials) ([]byte, []byte, err
 	if err != nil {
 		return nil, nil, err
 	}
-	sealed, err := s.box.Seal(raw)
+	aad, err := externalChannelCredentialsAAD(tenantID, bindingID)
+	if err != nil {
+		return nil, nil, err
+	}
+	sealed, err := s.box.SealWithAAD(raw, aad)
 	if err != nil {
 		return nil, nil, err
 	}
 	return sealed, metaJSON, nil
 }
 
-func (s *Service) openCredentials(sealed []byte) (BindingCredentials, error) {
+func (s *Service) openCredentials(tenantID, bindingID string, sealed []byte) (BindingCredentials, error) {
 	if len(sealed) == 0 {
 		return BindingCredentials{}, nil
 	}
 	if s.box == nil {
 		return BindingCredentials{}, ErrStorageUnavailable
 	}
-	plain, err := s.box.Open(sealed)
+	aad, err := externalChannelCredentialsAAD(tenantID, bindingID)
+	if err != nil {
+		return BindingCredentials{}, err
+	}
+	plain, _, err := s.box.OpenWithAADOrLegacy(sealed, aad)
 	if err != nil {
 		return BindingCredentials{}, err
 	}

@@ -634,8 +634,57 @@ VALUES(
 ON CONFLICT(run_id,input_id) DO NOTHING;
 
 -- name: CreateAgentLocalRun :one
-INSERT INTO agent_local_runs(run_id,context_key,status)
-VALUES(sqlc.arg(run_id)::text,sqlc.arg(context_key)::text,'queued')
+INSERT INTO agent_local_runs(run_id, context_key, status, context_kind, context_id, policy_mode, external_taint)
+SELECT
+    sqlc.arg(run_id)::text,
+    ctx.context_key,
+    'queued',
+    CASE ctx.context_kind
+        WHEN 'meta' THEN 'room'
+        WHEN 'alter_ego' THEN 'task'
+        WHEN 'document' THEN 'document'
+        ELSE NULL
+    END,
+    CASE ctx.context_kind
+        WHEN 'meta' THEN ctx.room_id
+        WHEN 'alter_ego' THEN ctx.task_id
+        WHEN 'document' THEN ctx.document_id
+        ELSE NULL
+    END,
+    'default',
+    COALESCE(
+        CASE WHEN ctx.context_kind = 'alter_ego' AND ctx.task_id IS NOT NULL THEN
+            (SELECT wi.external_taint
+             FROM work_items wi
+             WHERE wi.id = ctx.task_id
+               AND wi.tenant_id = ctx.tenant_id
+               AND wi.external_taint IS NOT NULL
+               AND (wi.external_taint->>'tainted')::boolean IS TRUE
+             LIMIT 1)
+        END,
+        (SELECT jsonb_build_object(
+                'tainted', true,
+                'provider', link.provider,
+                'link_id', link.id,
+                'asker_external_user_id', link.trigger_external_user_id,
+                'asker_display_name', CASE WHEN btrim(link.trigger_display_name) <> '' THEN link.trigger_display_name ELSE link.trigger_external_user_id END,
+                'agent_display_name', COALESCE(agent.display_name, '')
+            )
+         FROM external_conversation_links link
+         JOIN actors agent ON agent.id = link.agent_actor_id AND agent.tenant_id = link.tenant_id
+         WHERE link.tenant_id = ctx.tenant_id
+           AND link.agent_actor_id = ctx.agent_actor_id
+           AND link.triggered_by_owner = false
+           AND link.muted_at IS NULL
+           AND (
+               (ctx.context_kind = 'alter_ego' AND ctx.task_id IS NOT NULL AND link.task_id = ctx.task_id)
+               OR (ctx.context_kind = 'meta' AND ctx.room_id IS NOT NULL AND link.room_id = ctx.room_id)
+           )
+         ORDER BY link.updated_at DESC, link.id DESC
+         LIMIT 1)
+    )
+FROM agent_execution_contexts ctx
+WHERE ctx.context_key = sqlc.arg(context_key)::text
 RETURNING *;
 
 -- name: InsertAgentLocalRunInput :exec

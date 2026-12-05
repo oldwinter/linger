@@ -42,6 +42,11 @@
       "linger-production": "./dist/messages.js",
       "default": "./src/messages.ts"
     },
+    "./netaddr": {
+      "types": "./src/netaddr.ts",
+      "linger-production": "./dist/netaddr.js",
+      "default": "./src/netaddr.ts"
+    },
     "./nvidia-driver": {
       "types": "./src/nvidia-driver.ts",
       "linger-production": "./dist/nvidia-driver.js",
@@ -51,6 +56,11 @@
       "types": "./src/node.ts",
       "linger-production": "./dist/node.js",
       "default": "./src/node.ts"
+    },
+    "./prompt-fence": {
+      "types": "./src/prompt-fence.ts",
+      "linger-production": "./dist/prompt-fence.js",
+      "default": "./src/prompt-fence.ts"
     },
     "./windows-private": {
       "types": "./src/windows-private.ts",

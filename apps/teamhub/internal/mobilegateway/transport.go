@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"golang.org/x/crypto/curve25519"
 )
 
@@ -306,14 +307,16 @@ func classifyDirectAddresses(endpoints []string) ([]string, []string) {
 }
 
 type relayMessage struct {
-	Type     string `json:"type"`
-	RelayKey string `json:"relay_key,omitempty"`
-	Nonce    string `json:"nonce,omitempty"`
-	HostKey  string `json:"host_key,omitempty"`
-	Proof    string `json:"proof,omitempty"`
-	Conn     string `json:"conn,omitempty"`
-	Ticket   string `json:"ticket,omitempty"`
-	Code     string `json:"code,omitempty"`
+	Type             string `json:"type"`
+	RelayKey         string `json:"relay_key,omitempty"`
+	Nonce            string `json:"nonce,omitempty"`
+	RelayIdentityKey string `json:"relay_identity_key,omitempty"`
+	ChallengeSig     string `json:"challenge_sig,omitempty"`
+	HostKey          string `json:"host_key,omitempty"`
+	Proof            string `json:"proof,omitempty"`
+	Conn             string `json:"conn,omitempty"`
+	Ticket           string `json:"ticket,omitempty"`
+	Code             string `json:"code,omitempty"`
 	// Spares in the hello offers to hold a spare data socket, which a Relay
 	// that knows it then requests with "spare" messages.
 	Spares bool `json:"spares,omitempty"`
@@ -382,7 +385,10 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	if err != nil {
 		return err
 	}
-	dialer := relayDialer(link.publicOnly)
+	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint)
+	if err != nil {
+		return err
+	}
 	conn, response, err := dialer.DialContext(ctx, endpoint, nil)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close()
@@ -451,6 +457,12 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 			if err1 != nil || err2 != nil || len(relayKey) != 32 || len(nonce) < 16 {
 				return errors.New("relay sent a malformed challenge")
 			}
+			// Verify the Relay's static Ed25519 identity signature BEFORE
+			// computing or sending the host proof so an unauthenticated MITM
+			// cannot harvest a valid host proof or hijack this host's slot.
+			if err := verifyRelayChallenge(endpoint, link.staticPublicKey, relayKey, nonce, message.RelayIdentityKey, message.ChallengeSig); err != nil {
+				return err
+			}
 			proof, err := relayProof(g.key.pair.Private, relayKey, nonce, g.key.pair.Public)
 			if err != nil {
 				return err
@@ -467,13 +479,13 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 			link.ready.Store(true)
 			g.logger.Info("mobile.relay_connected", "relay", base, "host_id", g.HostID())
 		case "open":
-			_ = withSlot(func() { g.dialRelayData(ctx, base, link.publicOnly, message.Conn, message.Ticket) })
+			_ = withSlot(func() { g.dialRelayData(ctx, link, message.Conn, message.Ticket) })
 		case "spare":
 			// One spare at a time; a Relay asking for more is ignored.
 			if !spareHeld.CompareAndSwap(false, true) {
 				continue
 			}
-			if !withSlot(func() { g.holdRelaySpare(ctx, base, link.publicOnly, message.Conn, message.Ticket, &spareHeld) }) {
+			if !withSlot(func() { g.holdRelaySpare(ctx, link, message.Conn, message.Ticket, &spareHeld) }) {
 				spareHeld.Store(false)
 			}
 		case "error":
@@ -482,8 +494,8 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	}
 }
 
-func (g *Gateway) dialRelayData(ctx context.Context, base string, publicOnly bool, connID, ticket string) {
-	wire := g.dialRelaySocket(ctx, base, publicOnly, connID, ticket)
+func (g *Gateway) dialRelayData(ctx context.Context, link *relayLink, connID, ticket string) {
+	wire := g.dialRelaySocket(ctx, link, connID, ticket)
 	if wire == nil {
 		return
 	}
@@ -493,8 +505,8 @@ func (g *Gateway) dialRelayData(ctx context.Context, base string, publicOnly boo
 // holdRelaySpare dials a data socket before any phone needs it and waits,
 // without a deadline, for the Relay to splice a phone onto it; the handshake
 // clock starts with the phone's first message. The Relay pings it while idle.
-func (g *Gateway) holdRelaySpare(ctx context.Context, base string, publicOnly bool, connID, ticket string, held *atomic.Bool) {
-	wire := g.dialRelaySocket(ctx, base, publicOnly, connID, ticket)
+func (g *Gateway) holdRelaySpare(ctx context.Context, link *relayLink, connID, ticket string, held *atomic.Bool) {
+	wire := g.dialRelaySocket(ctx, link, connID, ticket)
 	if wire == nil {
 		held.Store(false)
 		return
@@ -508,21 +520,25 @@ func (g *Gateway) holdRelaySpare(ctx context.Context, base string, publicOnly bo
 	g.serve(ctx, &primedWire{wire: wire, first: first}, "relay")
 }
 
-func (g *Gateway) dialRelaySocket(ctx context.Context, base string, publicOnly bool, connID, ticket string) *wsWire {
+func (g *Gateway) dialRelaySocket(ctx context.Context, link *relayLink, connID, ticket string) *wsWire {
 	if connID == "" || ticket == "" || strings.ContainsAny(connID, "/?#") {
 		return nil
 	}
-	endpoint, err := relayEndpoint(base, "/v1/host/data/"+url.PathEscape(connID)+"?ticket="+url.QueryEscape(ticket))
+	endpoint, err := relayEndpoint(link.url, "/v1/host/data/"+url.PathEscape(connID)+"?ticket="+url.QueryEscape(ticket))
 	if err != nil {
 		return nil
 	}
-	dialer := relayDialer(publicOnly)
+	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint)
+	if err != nil {
+		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
+		return nil
+	}
 	conn, response, err := dialer.DialContext(ctx, endpoint, nil)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close()
 	}
 	if err != nil {
-		g.logger.Warn("mobile.relay_data_dial_failed", "relay", base, "error", err)
+		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
 		return nil
 	}
 	return newWSWire(conn)
@@ -535,46 +551,6 @@ const maxRelayDataSockets = 32
 // errRelayAddress refuses a Relay that resolves to an address disallowed for
 // its policy.
 var errRelayAddress = errors.New("relay resolves to a disallowed address")
-
-var (
-	relaySharedAddressPrefix  = netip.MustParsePrefix("100.64.0.0/10") // RFC 6598 CGNAT / Tailscale
-	relayIPv4CompatiblePrefix = netip.MustParsePrefix("::/96")         // deprecated IPv4-compatible IPv6 (excluding ::1)
-	relayAlibabaIMDSAddr      = netip.MustParseAddr("100.100.100.200")
-	relayAWSIPv6IMDSAddr      = netip.MustParseAddr("fd00:ec2::254")
-
-	// relayDisallowedPrefixes lists special-use, translated, tunneled,
-	// benchmarking, and reserved ranges that are never valid Relay targets,
-	// even when publicOnly is false.
-	// Note: ::/96 is checked separately so ::1 loopback remains allowed when publicOnly is false.
-	relayDisallowedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
-		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
-		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / broadcast
-		netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 IPv4-translated
-		netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known prefix
-		netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use prefix
-		netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
-		netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo tunneling
-		netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4 tunneling
-		netip.MustParsePrefix("fec0::/10"),       // deprecated IPv6 site-local
-	}
-
-	// relayNonPublicOnlyPrefixes lists additional non-globally-routable ranges
-	// (documentation, IETF protocol assignments, etc.) refused when publicOnly is true.
-	relayNonPublicOnlyPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("192.0.0.0/24"),
-		netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("192.88.99.0/24"),
-		netip.MustParsePrefix("198.51.100.0/24"),
-		netip.MustParsePrefix("203.0.113.0/24"),
-		netip.MustParsePrefix("2001:2::/48"),
-		netip.MustParsePrefix("2001:10::/28"),
-		netip.MustParsePrefix("2001:20::/28"),
-		netip.MustParsePrefix("2001:db8::/32"),
-		netip.MustParsePrefix("3fff::/20"),
-		netip.MustParsePrefix("5f00::/16"),
-	}
-)
 
 // relayDialer dials Relay nodes and checks the address actually dialed, after
 // DNS, so a node URL cannot aim the computer at cloud metadata or a link-local
@@ -608,27 +584,11 @@ func checkRelayDialAddress(address string, publicOnly bool) error {
 	if parseErr != nil || !addr.IsValid() || addr.Zone() != "" {
 		return errRelayAddress
 	}
-	ip := addr.Unmap()
-	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() ||
-		ip == relayAlibabaIMDSAddr || ip == relayAWSIPv6IMDSAddr ||
-		(relayIPv4CompatiblePrefix.Contains(ip) && !ip.IsLoopback()) {
+	if netaddr.IsDisallowedMetadataOrSpecial(addr) {
 		return errRelayAddress
 	}
-	for _, prefix := range relayDisallowedPrefixes {
-		if prefix.Contains(ip) {
-			return errRelayAddress
-		}
-	}
-	if publicOnly {
-		if !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsPrivate() || relaySharedAddressPrefix.Contains(ip) {
-			return errRelayAddress
-		}
-		for _, prefix := range relayNonPublicOnlyPrefixes {
-			if prefix.Contains(ip) {
-				return errRelayAddress
-			}
-		}
+	if publicOnly && !netaddr.IsPublicIP(addr) {
+		return errRelayAddress
 	}
 	return nil
 }

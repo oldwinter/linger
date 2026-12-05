@@ -242,7 +242,7 @@ vi.mock("electron", () => ({
     defaultSession: {
       setPermissionRequestHandler: vi.fn(),
       setPermissionCheckHandler: vi.fn(),
-      webRequest: { onHeadersReceived: vi.fn() },
+      webRequest: { onBeforeRequest: vi.fn(), onHeadersReceived: vi.fn() },
     },
   },
   shell: {
@@ -2496,6 +2496,9 @@ describe("WindowManagerModule macOS microphone permissions", () => {
         session.defaultSession.setPermissionCheckHandler,
       ).toHaveBeenLastCalledWith(null);
       expect(
+        session.defaultSession.webRequest.onBeforeRequest,
+      ).toHaveBeenLastCalledWith(null);
+      expect(
         session.defaultSession.webRequest.onHeadersReceived,
       ).toHaveBeenLastCalledWith(null);
       expect(win.contentView.listenerCount("bounds-changed")).toBe(0);
@@ -2512,7 +2515,7 @@ describe("WindowManagerModule macOS microphone permissions", () => {
 
   it("blocks untrusted app://offline side-effect requests, unsafe subframe navigations, and credentialed external links", async () => {
     const server = "https://linger.example.com";
-    const { host, manager, config } = setup({ serverUrl: server });
+    const { host, manager, config, bus } = setup({ serverUrl: server });
     await host.start();
     const content = contentView().webContents;
     const appHandler = vi
@@ -2520,6 +2523,63 @@ describe("WindowManagerModule macOS microphone permissions", () => {
       .mock.calls.filter(([scheme]) => scheme === "app")
       .at(-1)?.[1];
     expect(appHandler).toBeDefined();
+
+    // 0. onBeforeRequest is registered for app://*/* and cancels requests from non-app:// origins (including opaque "null").
+    const onBeforeRequestCall = (
+      vi.mocked(session.defaultSession.webRequest.onBeforeRequest).mock
+        .calls as unknown as Array<readonly unknown[]>
+    )
+      .filter(([arg]) => arg !== null)
+      .at(-1);
+    expect(onBeforeRequestCall?.[0]).toEqual({ urls: ["app://*/*"] });
+    const beforeRequestHandler = onBeforeRequestCall![1] as (
+      details: Record<string, unknown>,
+      done: (response: { cancel?: boolean }) => void,
+    ) => void;
+    const checkBeforeRequest = (details: Record<string, unknown>) => {
+      const done = vi.fn();
+      beforeRequestHandler(details, done);
+      return done.mock.calls[0]?.[0];
+    };
+    expect(
+      checkBeforeRequest({
+        url: "app://offline/connect?server=https://evil.example.com",
+        resourceType: "image",
+        initiatorOrigin: server,
+        referrer: `${server}/rooms/1`,
+      }),
+    ).toEqual({ cancel: true });
+    expect(
+      checkBeforeRequest({
+        url: "app://offline/reset",
+        resourceType: "xhr",
+        initiatorOrigin: "null",
+        referrer: "",
+      }),
+    ).toEqual({ cancel: true });
+    expect(
+      checkBeforeRequest({
+        url: "app://offline/reset",
+        resourceType: "subFrame",
+        initiatorOrigin: "app://offline",
+        referrer: "app://offline/",
+      }),
+    ).toEqual({ cancel: true });
+    expect(
+      checkBeforeRequest({
+        url: "app://offline/?failed=offline",
+        resourceType: "mainFrame",
+        referrer: "",
+      }),
+    ).toEqual({});
+    expect(
+      checkBeforeRequest({
+        url: "app://offline/connect",
+        resourceType: "mainFrame",
+        initiatorOrigin: "app://offline",
+        referrer: "app://offline/",
+      }),
+    ).toEqual({});
 
     // 1. While showing the remote server page (not app://offline), /connect and /reset are refused with 403.
     const attackConnect = new Request(
@@ -2536,19 +2596,22 @@ describe("WindowManagerModule macOS microphone permissions", () => {
     expect(blockedRes.status).toBe(403);
     expect(config.get().serverUrl).toBe(server);
 
-    // 2. Even after entering the offline shell page, subresource/fetch requests to /reset are refused.
+    // 2. Enter the offline shell page and render offline.html to obtain the per-render CSRF token.
     manager.showStartFailed("offline");
-    const subresourceReset = new Request("app://offline/reset", {
-      headers: {
-        "sec-fetch-dest": "image",
-        "sec-fetch-mode": "no-cors",
-      },
-    });
-    expect((await appHandler!(subresourceReset)).status).toBe(403);
+    const offlinePageRes = await appHandler!(
+      new Request("app://offline/?failed=offline"),
+    );
+    expect(offlinePageRes.status).toBe(200);
+    const offlinePageHtml = await offlinePageRes.text();
+    const tokenMatch = offlinePageHtml.match(
+      /name="linger-offline-token" content="([0-9a-f]{64})"/,
+    );
+    expect(tokenMatch).not.toBeNull();
+    const actionToken = tokenMatch![1]!;
 
-    // Legitimate top-level navigation from app://offline/ to /connect succeeds.
-    const trustedConnect = new Request(
-      "app://offline/connect?server=https://next.example.com",
+    // GET requests to side-effect endpoints are ALWAYS rejected (403), even with navigation headers and offline referer.
+    const getConnect = new Request(
+      "app://offline/connect?server=https://evil.example.com",
       {
         headers: {
           "sec-fetch-dest": "document",
@@ -2557,9 +2620,104 @@ describe("WindowManagerModule macOS microphone permissions", () => {
         },
       },
     );
+    expect((await appHandler!(getConnect)).status).toBe(403);
+    expect(config.get().serverUrl).toBe(server);
+
+    // Subresource GET/POST requests or POST with missing/wrong token or opaque Origin are refused (403).
+    const subresourceReset = new Request("app://offline/reset", {
+      headers: {
+        "sec-fetch-dest": "image",
+        "sec-fetch-mode": "no-cors",
+      },
+    });
+    expect((await appHandler!(subresourceReset)).status).toBe(403);
+
+    const missingTokenPost = new Request("app://offline/restart", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        origin: "app://offline",
+        referer: "app://offline/?failed=offline",
+      },
+      body: "",
+    });
+    expect((await appHandler!(missingTokenPost)).status).toBe(403);
+
+    const wrongTokenPost = new Request("app://offline/restart", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        origin: "app://offline",
+        referer: "app://offline/?failed=offline",
+      },
+      body: new URLSearchParams({ token: "0".repeat(64) }).toString(),
+    });
+    expect((await appHandler!(wrongTokenPost)).status).toBe(403);
+
+    const opaqueOriginPost = new Request("app://offline/restart", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        origin: "null",
+      },
+      body: new URLSearchParams({ token: actionToken }).toString(),
+    });
+    expect((await appHandler!(opaqueOriginPost)).status).toBe(403);
+
+    // Legitimate POST from app://offline/ with the valid per-render token succeeds for non-terminal actions (/restart) and keeps token usable for subsequent actions (/connect).
+    const retryListener = vi.fn();
+    bus.on("local-server.retry", retryListener);
+    const trustedRestart = new Request("app://offline/restart", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        origin: "app://offline",
+        referer: "app://offline/?failed=offline",
+      },
+      body: new URLSearchParams({ token: actionToken }).toString(),
+    });
+    expect((await appHandler!(trustedRestart)).status).toBe(204);
+    expect(retryListener).toHaveBeenCalledOnce();
+
+    const trustedConnect = new Request("app://offline/connect", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        origin: "app://offline",
+        referer: "app://offline/?failed=offline",
+      },
+      body: new URLSearchParams({
+        token: actionToken,
+        server: "https://next.example.com",
+      }).toString(),
+    });
     const allowedRes = await appHandler!(trustedConnect);
     expect(allowedRes.status).toBe(204);
     expect(config.get().serverUrl).toBe("https://next.example.com");
+
+    // Replaying the consumed/invalidated token after /connect is refused (403).
+    const replayReset = new Request("app://offline/reset", {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        origin: "app://offline",
+        referer: "app://offline/?failed=offline",
+      },
+      body: new URLSearchParams({ token: actionToken }).toString(),
+    });
+    expect((await appHandler!(replayReset)).status).toBe(403);
 
     // 3. Subframe navigation/redirect to app:// or file:// is prevented.
     const frameAppEvent = {

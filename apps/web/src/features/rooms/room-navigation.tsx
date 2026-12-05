@@ -166,18 +166,24 @@ export function RoomNavigation({
       effectivePathname.startsWith(`${tenantPrefix}/documents/`));
   // Stay subscribed across every signed-in route so the primary rail badge
   // never goes blind outside /rooms, throttling slightly while off /rooms.
-  const { failedRoomIds, runningRoomIds } = useRoomActivity(
-    tenant.id,
-    Boolean(tenant.id) && rooms.length > 0,
-    {
-      intervalMs: roomNavigationVisible || actionCenterOpen ? 5_000 : 15_000,
-    },
-  );
+  const {
+    failedRoomIds,
+    isHealthy: activityHealthy,
+    runningRoomIds,
+    runningTasks,
+    runningTasksByRoom,
+  } = useRoomActivity(tenant.id, Boolean(tenant.id) && rooms.length > 0, {
+    intervalMs: roomNavigationVisible || actionCenterOpen ? 5_000 : 15_000,
+  });
   const needsYouInbox = useNeedsYouInbox(tenant.id, Boolean(tenant.id));
   const inboxRoomIds = new Set<string>();
+  const decisionTaskIds = new Set<string>();
   for (const decision of needsYouInbox.data.decisions) {
     if (!decision.snoozed && decision.room_id) {
       inboxRoomIds.add(decision.room_id);
+    }
+    if (!decision.snoozed && decision.alter_ego_task_id) {
+      decisionTaskIds.add(decision.alter_ego_task_id);
     }
   }
   for (const terminal of needsYouInbox.data.herdr_terminals) {
@@ -185,13 +191,31 @@ export function RoomNavigation({
       inboxRoomIds.add(terminal.room_id);
     }
   }
+  const activeBackgroundTaskCount = runningTasks.filter(
+    (task) => !decisionTaskIds.has(task.task_id),
+  ).length;
+  const waitingApprovalTaskCount = runningTasks.filter(
+    (task) =>
+      task.status === "waiting_for_approval" &&
+      !decisionTaskIds.has(task.task_id),
+  ).length;
+  const pendingConfirmCount =
+    needsYouInbox.data.counts.needs_you + waitingApprovalTaskCount;
   const liveOpsCount =
     countLiveOpsRooms(rooms, runningRoomIds, failedRoomIds, inboxRoomIds) +
-    needsYouInbox.data.counts.needs_you;
+    needsYouInbox.data.counts.needs_you +
+    activeBackgroundTaskCount;
   const hasUrgentAttention =
-    needsYouInbox.data.counts.needs_you > 0 ||
+    pendingConfirmCount > 0 ||
     failedRoomIds.length > 0 ||
     rooms.some((room) => room.unread_mention_count > 0);
+  const actionCenterBadgeTone: ActionCenterBadgeTone = hasUrgentAttention
+    ? "urgent"
+    : runningTasks.length > 0 && runningRoomIds.length === 0
+      ? "background-task"
+      : runningRoomIds.length > 0
+        ? "running"
+        : "urgent";
   return (
     <NavigationDrawer
       ariaLabel={t(navigationMessages.roomNavigation)}
@@ -330,9 +354,9 @@ export function RoomNavigation({
             />
             <RailActionCenterButton
               active={actionCenterOpen}
+              badgeTone={actionCenterBadgeTone}
               count={liveOpsCount}
               expanded={railExpanded}
-              hasRunning={runningRoomIds.length > 0 && !hasUrgentAttention}
               onClick={() => setActionCenterOpen((open) => !open)}
               ref={actionCenterButtonRef}
             />
@@ -355,6 +379,7 @@ export function RoomNavigation({
                 returnFocusTo={actionCenterButtonRef}
                 rooms={rooms}
                 runningRoomIds={runningRoomIds}
+                runningTasks={runningTasks}
                 tenantId={tenant.id}
               />
             </Suspense>
@@ -369,14 +394,18 @@ export function RoomNavigation({
             <RoomSecondaryNavigation
               accountId={accountId}
               activeRoomId={effectiveRoomId}
+              activityHealthy={activityHealthy}
               actorId={actorId}
               onCloseMobile={onCloseMobile}
               onCreateRoom={onCreateRoom}
               onOpenJump={onOpenJump}
               onOpenSearch={onOpenSearch}
+              pendingConfirmCount={pendingConfirmCount}
               rooms={rooms}
               failedRoomIds={failedRoomIds}
               runningRoomIds={runningRoomIds}
+              runningTasks={runningTasks}
+              runningTasksByRoom={runningTasksByRoom}
               anotherMeRoomId={anotherMeRoomId}
               navigationStatus={navigationStatus}
               onCollapse={
@@ -436,18 +465,20 @@ function RailLink({
   );
 }
 
+type ActionCenterBadgeTone = "background-task" | "running" | "urgent";
+
 function RailActionCenterButton({
   active,
+  badgeTone,
   count,
   expanded,
-  hasRunning,
   onClick,
   ref,
 }: {
   active: boolean;
+  badgeTone: ActionCenterBadgeTone;
   count: number;
   expanded: boolean;
-  hasRunning: boolean;
   onClick: () => void;
   ref?: Ref<HTMLButtonElement>;
 }) {
@@ -456,6 +487,18 @@ function RailActionCenterButton({
   const ariaLabel =
     count > 0 ? t(navigationMessages.actionCenterWithCount, { count }) : label;
   const badgeText = count > 99 ? "99+" : String(count);
+  const expandedToneClass =
+    badgeTone === "background-task"
+      ? "bg-app-success text-primary-foreground"
+      : badgeTone === "running"
+        ? "bg-app-info text-primary-foreground"
+        : "bg-(--app-unread) text-(--app-unread-foreground)";
+  const collapsedToneClass =
+    badgeTone === "background-task"
+      ? "bg-app-success text-primary-foreground motion-safe:animate-pulse"
+      : badgeTone === "running"
+        ? "bg-app-info text-primary-foreground motion-safe:animate-pulse"
+        : "bg-(--app-unread) text-(--app-unread-foreground)";
   return (
     <button
       aria-expanded={active}
@@ -476,16 +519,8 @@ function RailActionCenterButton({
           aria-hidden="true"
           className={
             expanded
-              ? `ml-auto mr-2 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-2xs leading-none font-medium tabular-nums ${
-                  hasRunning
-                    ? "bg-app-info text-primary-foreground"
-                    : "bg-(--app-unread) text-(--app-unread-foreground)"
-                }`
-              : `room-rail-badge pointer-events-none absolute top-0.5 right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-2xs leading-none font-semibold tabular-nums ${
-                  hasRunning
-                    ? "bg-app-info text-primary-foreground motion-safe:animate-pulse"
-                    : "bg-(--app-unread) text-(--app-unread-foreground)"
-                }`
+              ? `ml-auto mr-2 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-2xs leading-none font-medium tabular-nums ${expandedToneClass}`
+              : `room-rail-badge pointer-events-none absolute top-0.5 right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-2xs leading-none font-semibold tabular-nums ${collapsedToneClass}`
           }
         >
           {badgeText}

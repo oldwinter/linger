@@ -318,7 +318,7 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 		}
 	}
 	procCtx, procCancel := context.WithCancel(context.Background())
-	cmd := ownedCommand(procCtx, profileInvocation(plan.program, nil, env), args...)
+	cmd := ownedCommand(procCtx, profileInvocation(plan.program, nil, env).WithSandbox(p.profile.SandboxPolicy, p.profile.SandboxApplyOptions, p.profile.OnSandboxCleanup), args...)
 	cmd.Dir = spec.Dir
 	cmd.WaitDelay = piChildPipeDrain
 	proc, err := piLaunch(p.profile, cmd)

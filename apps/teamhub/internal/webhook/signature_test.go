@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/webhookverify"
 )
 
 func signHex(secret string, data []byte) string {
@@ -36,7 +38,7 @@ func TestVerifySignatureAllSixAdapters(t *testing.T) {
 		ts := strconv.FormatInt(now.Unix(), 10)
 		msgID := "msg_12345"
 		sigInput := []byte(msgID + "." + ts + "." + string(body))
-		sig := "v1," + signBase64(standardSigningKey(secret), sigInput)
+		sig := "v1," + signBase64(webhookverify.StandardSigningKey(secret), sigInput)
 
 		hdr := http.Header{}
 		hdr.Set("webhook-id", msgID)
@@ -58,7 +60,7 @@ func TestVerifySignatureAllSixAdapters(t *testing.T) {
 		expiredHdr := http.Header{}
 		expiredHdr.Set("webhook-id", msgID)
 		expiredHdr.Set("webhook-timestamp", expiredTS)
-		expiredHdr.Set("webhook-signature", "v1,"+signBase64(standardSigningKey(secret), []byte(msgID+"."+expiredTS+"."+string(body))))
+		expiredHdr.Set("webhook-signature", "v1,"+signBase64(webhookverify.StandardSigningKey(secret), []byte(msgID+"."+expiredTS+"."+string(body))))
 		if err := VerifySignature(AdapterStandard, secret, expiredHdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrTimestampReplay) {
 			t.Fatalf("expected ErrTimestampReplay on expired timestamp, got %v", err)
 		}
@@ -68,7 +70,7 @@ func TestVerifySignatureAllSixAdapters(t *testing.T) {
 		futureHdr := http.Header{}
 		futureHdr.Set("webhook-id", msgID)
 		futureHdr.Set("webhook-timestamp", futureTS)
-		futureHdr.Set("webhook-signature", "v1,"+signBase64(standardSigningKey(secret), []byte(msgID+"."+futureTS+"."+string(body))))
+		futureHdr.Set("webhook-signature", "v1,"+signBase64(webhookverify.StandardSigningKey(secret), []byte(msgID+"."+futureTS+"."+string(body))))
 		if err := VerifySignature(AdapterStandard, secret, futureHdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrTimestampReplay) {
 			t.Fatalf("expected ErrTimestampReplay on future timestamp, got %v", err)
 		}
@@ -211,7 +213,7 @@ func TestVerifySignatureAdversarialHardening(t *testing.T) {
 		body := []byte(`{"ok":true}`)
 		ts := strconv.FormatInt(now.Unix(), 10)
 		manySigs := ""
-		for range maxSignatureHeaderParts + 1 {
+		for range webhookverify.MaxSignatureHeaderParts + 1 {
 			if manySigs != "" {
 				manySigs += " "
 			}
@@ -226,7 +228,7 @@ func TestVerifySignatureAdversarialHardening(t *testing.T) {
 		}
 
 		pdMany := ""
-		for range maxSignatureHeaderParts + 1 {
+		for range webhookverify.MaxSignatureHeaderParts + 1 {
 			if pdMany != "" {
 				pdMany += ","
 			}

@@ -93,6 +93,10 @@ func codexExecutionArgs(profile Profile, spec RunSpec, home string, logger *slog
 		// After every user override, which cannot turn it back on.
 		args = append(args, "--config", `web_search="disabled"`)
 	}
+	if spec.CodexPermissionHook != nil && spec.CodexPermissionHook.ReadOnlySweep {
+		// Enforce read-only sandbox after every user override during Look Around sweeps.
+		args = append(args, "--config", `sandbox_mode="read-only"`)
+	}
 	if codexUnloadsImmediately(home) {
 		args = append(args, "-c", "thread_unload_delay_secs=0")
 	}

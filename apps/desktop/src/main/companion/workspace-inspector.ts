@@ -451,9 +451,24 @@ function truncateUtf8(
   return { text: buf.subarray(0, end).toString("utf8"), truncated: true };
 }
 
+const STRIPPED_GIT_ENV_KEYS: ReadonlySet<string> = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_INDEX_FILE",
+  "GIT_SSH_COMMAND",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+]);
+
 const HARDENED_GIT_PREFIX_ARGS = [
   "--no-pager",
   "--literal-pathspecs",
+  "-c",
+  `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+  "-c",
+  "protocol.ext.allow=never",
   "-c",
   "core.quotepath=false",
   "-c",
@@ -469,11 +484,16 @@ const HARDENED_GIT_PREFIX_ARGS = [
 ] as const;
 
 function hardenedGitEnv(): NodeJS.ProcessEnv {
-  return {
-    ...process.env,
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_LITERAL_PATHSPECS: "1",
-  };
+  const cleaned: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (STRIPPED_GIT_ENV_KEYS.has(key.toUpperCase())) {
+      continue;
+    }
+    cleaned[key] = value;
+  }
+  cleaned.GIT_TERMINAL_PROMPT = "0";
+  cleaned.GIT_LITERAL_PATHSPECS = "1";
+  return cleaned;
 }
 
 async function runGit(

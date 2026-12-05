@@ -194,6 +194,9 @@ func (d *Daemon) startAcceptedOperation(ctx context.Context, command protocol.Co
 			startedAt := time.Now()
 			execution, err = d.executor.Start(ctx, spec, emit)
 			startMs = time.Since(startedAt).Milliseconds()
+			if errors.Is(err, provider.ErrReadOnlySweepRuntimeUnsupported) {
+				failureCode = provider.ErrCodeReadOnlySweepRuntimeUnsupported
+			}
 		}
 		if err == nil {
 			d.activeMu.Lock()

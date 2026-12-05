@@ -260,6 +260,32 @@ describe("direct TeamHub HTTP client", () => {
     );
     expect(authenticated.get("x-teamhub-run-id")).toBe("run_one");
   });
+  it("omits untrusted context and run headers when authenticating with a signed th_run_* Run Token", async () => {
+    const fetcher = vi
+      .fn<typeof fetch>()
+      .mockImplementation(async () => Response.json({ accepted: true }));
+    const runToken = "th_run_eyJqdGkiOiJydG9rXzEifQ.c2lnbmF0dXJl";
+    const client = createTeamHubClient(
+      {
+        ...config,
+        token: runToken,
+        identity: { tenantId: "tenant_one", agentId: "agent_one" },
+        scope: { kind: "room", id: "room_one" },
+        runId: "run_one",
+      },
+      { fetch: fetcher },
+    );
+    await client.api.POST("/api/agent/v1/direct-messages", {
+      body: {} as never,
+    });
+    const headers = new Headers(fetcher.mock.calls[0]![1]!.headers);
+    expect(headers.get("authorization")).toBe(`Bearer ${runToken}`);
+    expect(headers.get("x-teamhub-expected-tenant-id")).toBe("tenant_one");
+    expect(headers.get("x-teamhub-expected-agent-id")).toBe("agent_one");
+    expect(headers.get("x-teamhub-context-kind")).toBeNull();
+    expect(headers.get("x-teamhub-context-id")).toBeNull();
+    expect(headers.get("x-teamhub-run-id")).toBeNull();
+  });
   it("retries 503 service_upgrading honoring Retry-After and succeeds once unfenced even with operationId", async () => {
     const sleeps: number[] = [];
     const fetcher = vi

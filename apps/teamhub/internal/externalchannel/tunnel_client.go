@@ -6,6 +6,9 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -70,6 +74,12 @@ const (
 var (
 	tunnelHostIDPattern  = regexp.MustCompile(`^[a-zA-Z0-9_-]{4,128}$`)
 	tunnelRouteIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{8,128}$`)
+
+	// ErrTunnelSPKIPinMismatch is returned when the Relay leaf certificate's
+	// SubjectPublicKeyInfo SHA-256 digest does not match any pinned digest.
+	ErrTunnelSPKIPinMismatch = errors.New("externalchannel: relay TLS SPKI pin mismatch")
+	// ErrTunnelTLSDowngrade is returned when a TLS handshake completes below TLS 1.2.
+	ErrTunnelTLSDowngrade = errors.New("externalchannel: relay TLS version below 1.2")
 )
 
 // TunnelRoute describes one active external channel webhook route registered
@@ -119,6 +129,11 @@ type TunnelConfig struct {
 	HTTPClient *http.Client
 	// Dialer overrides the WebSocket dialer used for /ws.
 	Dialer *websocket.Dialer
+	// PinnedSPKISHA256 optionally pins one or more SHA-256 digests of the
+	// Relay leaf certificate's DER SubjectPublicKeyInfo (unpadded base64url,
+	// standard base64, or hex, with optional "sha256/" prefix) for private
+	// Relays. When non-empty, plain http:// URLs are rejected even on loopback.
+	PinnedSPKISHA256 []string
 	// PollWait overrides DefaultTunnelPollWait for HTTP poll fallback.
 	PollWait time.Duration
 	// PollLimit overrides DefaultTunnelPollLimit (1..50).
@@ -207,6 +222,16 @@ func NewTunnelClient(cfg TunnelConfig) (*TunnelClient, error) {
 		hasUnsafeURLPath(parsed.Path) {
 		return nil, fmt.Errorf("invalid connector relay URL %q", cfg.RelayBaseURL)
 	}
+	if scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
+		return nil, fmt.Errorf("connector relay URL %q must use https for non-loopback hosts", cfg.RelayBaseURL)
+	}
+	parsedPins, err := parseTunnelSPKIPins(cfg.PinnedSPKISHA256)
+	if err != nil {
+		return nil, fmt.Errorf("invalid connector relay SPKI pin: %w", err)
+	}
+	if len(parsedPins) > 0 && scheme != "https" {
+		return nil, fmt.Errorf("connector relay URL %q must use https when PinnedSPKISHA256 is set", cfg.RelayBaseURL)
+	}
 	parsed.Scheme = scheme
 	baseURL = strings.TrimRight(parsed.String(), "/")
 
@@ -273,22 +298,47 @@ func NewTunnelClient(cfg TunnelConfig) (*TunnelClient, error) {
 		writeTimeout = DefaultTunnelWriteTimeout
 	}
 
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
+	tlsCfg := buildTunnelTLSConfig(parsedPins)
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	var httpClient *http.Client
+	if cfg.HTTPClient == nil {
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.TLSClientConfig = tlsCfg.Clone()
 		httpClient = &http.Client{
-			Timeout: max(pollWait+10*time.Second, 15*time.Second),
+			Transport: tr,
+			Timeout:   max(pollWait+10*time.Second, 15*time.Second),
 			// Refuse HTTP 3xx redirects so Authorization bearer tokens and
 			// decrypted webhook signing secrets can never be forwarded to an
 			// unintended origin.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+			CheckRedirect: noRedirect,
 		}
+	} else {
+		cloned := *cfg.HTTPClient
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = noRedirect
+		}
+		if cloned.Transport == nil {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.TLSClientConfig = tlsCfg.Clone()
+			cloned.Transport = tr
+		} else if tr, ok := cloned.Transport.(*http.Transport); ok && tr != nil {
+			trCopy := tr.Clone()
+			trCopy.TLSClientConfig = mergeTunnelTLSConfig(trCopy.TLSClientConfig, parsedPins)
+			cloned.Transport = trCopy
+		}
+		httpClient = &cloned
 	}
-	dialer := cfg.Dialer
-	if dialer == nil {
+	var dialer *websocket.Dialer
+	if cfg.Dialer == nil {
 		d := *websocket.DefaultDialer
 		d.HandshakeTimeout = 10 * time.Second
+		d.TLSClientConfig = tlsCfg.Clone()
+		dialer = &d
+	} else {
+		d := *cfg.Dialer
+		d.TLSClientConfig = mergeTunnelTLSConfig(d.TLSClientConfig, parsedPins)
 		dialer = &d
 	}
 
@@ -913,6 +963,112 @@ func hasUnsafeURLPath(rawPath string) bool {
 		}
 	}
 	return false
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func parseTunnelSPKIPins(rawPins []string) ([][]byte, error) {
+	if len(rawPins) == 0 {
+		return nil, nil
+	}
+	parsed := make([][]byte, 0, len(rawPins))
+	for _, raw := range rawPins {
+		trimmed := strings.TrimSpace(raw)
+		trimmed = strings.TrimPrefix(trimmed, "sha256//")
+		trimmed = strings.TrimPrefix(trimmed, "sha256/")
+		trimmed = strings.TrimPrefix(trimmed, "sha256:")
+		if trimmed == "" {
+			return nil, errors.New("SPKI pin must not be empty")
+		}
+		var digest []byte
+		var err error
+		switch len(trimmed) {
+		case 43:
+			digest, err = base64.RawURLEncoding.DecodeString(trimmed)
+		case 44:
+			digest, err = base64.StdEncoding.DecodeString(trimmed)
+		case 64:
+			digest, err = hex.DecodeString(trimmed)
+		default:
+			return nil, fmt.Errorf("invalid SPKI SHA-256 pin length %d", len(trimmed))
+		}
+		if err != nil || len(digest) != sha256.Size {
+			return nil, errors.New("invalid SPKI SHA-256 pin encoding")
+		}
+		parsed = append(parsed, digest)
+	}
+	return parsed, nil
+}
+
+func verifyTunnelSPKIPins(parsedPins [][]byte) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		if cs.Version < tls.VersionTLS12 {
+			return fmt.Errorf("%w: negotiated 0x%04x", ErrTunnelTLSDowngrade, cs.Version)
+		}
+		if len(cs.PeerCertificates) == 0 {
+			return fmt.Errorf("%w: peer presented no certificate", ErrTunnelSPKIPinMismatch)
+		}
+		sum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
+		matched := 0
+		for _, pin := range parsedPins {
+			matched |= subtle.ConstantTimeCompare(sum[:], pin)
+		}
+		if matched != 1 {
+			got := base64.RawURLEncoding.EncodeToString(sum[:])
+			return fmt.Errorf("%w: leaf SPKI %s did not match any configured pin", ErrTunnelSPKIPinMismatch, got)
+		}
+		return nil
+	}
+}
+
+func buildTunnelTLSConfig(parsedPins [][]byte) *tls.Config {
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if len(parsedPins) > 0 {
+		// InsecureSkipVerify disables default CA chain validation so private
+		// Relays with self-signed or IP-SAN certificates can authenticate
+		// directly against constant-time leaf SPKI pins on fresh and resumed
+		// TLS sessions.
+		cfg.InsecureSkipVerify = true
+		cfg.VerifyConnection = verifyTunnelSPKIPins(parsedPins)
+	}
+	return cfg
+}
+
+func mergeTunnelTLSConfig(existing *tls.Config, parsedPins [][]byte) *tls.Config {
+	var cfg *tls.Config
+	if existing != nil {
+		cfg = existing.Clone()
+	} else {
+		cfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	if cfg.MinVersion < tls.VersionTLS12 {
+		cfg.MinVersion = tls.VersionTLS12
+	}
+	if len(parsedPins) > 0 {
+		pinCheck := verifyTunnelSPKIPins(parsedPins)
+		prevVerify := cfg.VerifyConnection
+		if cfg.RootCAs == nil {
+			cfg.InsecureSkipVerify = true
+		}
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if prevVerify != nil {
+				if err := prevVerify(cs); err != nil {
+					return err
+				}
+			}
+			return pinCheck(cs)
+		}
+	}
+	return cfg
 }
 
 func (c *TunnelClient) ackHTTP(ctx context.Context, envelopeIDs []string) error {

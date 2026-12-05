@@ -224,6 +224,7 @@ type ClientConfig struct {
 	FallbackURL     string
 	RelayURL        string
 	RelayURLs       []string
+	RelaySPKIPins   map[string][]string
 	LANNoiseURLs    []string
 	HostPublicKey   string
 	PhonePrivateKey []byte

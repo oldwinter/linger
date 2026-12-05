@@ -151,6 +151,10 @@ func (a *App) exportAgentCliPackage(c *gin.Context) {
 	if a.writeAgentAuthError(c, "authorize export Agent package", err) {
 		return
 	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Agent package export is forbidden in an external non-Owner context")
+		return
+	}
 	var req api.AgentPackageCliExportRequest
 	if !a.decodeAgentRequest(c, &req) {
 		return
@@ -205,6 +209,10 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 	// unauthenticated requests cannot amplify memory or CPU usage.
 	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, importAgentPackageAction)
 	if a.writeAgentAuthError(c, "authorize import Agent package", err) {
+		return
+	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Agent package import is forbidden in an external non-Owner context")
 		return
 	}
 	var req api.AgentPackageCliImportRequest
