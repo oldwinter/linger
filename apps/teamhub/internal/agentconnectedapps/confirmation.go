@@ -232,13 +232,20 @@ func (s *Service) grantedConnection(ctx context.Context, tenantID, agentActorID,
 	defer tx.Rollback(ctx)
 	connection, err := s.connections.LockGrantedAgentToolConnectionInTx(ctx, tx, agentActorID, tenantID, connectionID)
 	resolveVirtual := false
-	var sponsorAccountID string
+	var sponsorAccountID, agentType string
+	var grantStates map[string]virtualAppGrantState
 	if errors.Is(err, externalsource.ErrNotFound) && len(s.nativeSelectors) > 0 {
-		sponsorAccountID, err = s.lookupAgentSponsorAccountInTx(ctx, tx, tenantID, agentActorID)
+		sponsorAccountID, agentType, err = s.lookupAgentSponsorAccountInTx(ctx, tx, tenantID, agentActorID)
 		if err != nil {
 			return externalsource.AgentToolConnection{}, err
 		}
-		resolveVirtual = sponsorAccountID != ""
+		if sponsorAccountID != "" && virtualNativeEligibleForAgent(agentType) {
+			grantStates, err = lookupVirtualAppGrantStatesInTx(ctx, tx, tenantID, agentActorID)
+			if err != nil {
+				return externalsource.AgentToolConnection{}, err
+			}
+			resolveVirtual = true
+		}
 	} else if err != nil {
 		return externalsource.AgentToolConnection{}, err
 	}
@@ -253,6 +260,11 @@ func (s *Service) grantedConnection(ctx context.Context, tenantID, agentActorID,
 		if !ok {
 			return externalsource.AgentToolConnection{}, externalsource.ErrNotFound
 		}
+		allowed, policy := resolveVirtualNativeGrantPolicy(agentType, grantStates[virtualConn.AppKey])
+		if !allowed {
+			return externalsource.AgentToolConnection{}, externalsource.ErrNotFound
+		}
+		virtualConn.WritePolicy = policy
 		return virtualConn, nil
 	}
 	return connection, nil
@@ -299,7 +311,7 @@ func (s *Service) readTool(ctx context.Context, connection externalsource.AgentT
 	var execution composio.ToolExecution
 	var err error
 	if selection != nil {
-		execution, err = selection.ExecuteTool(ctx, connection.UpstreamConnectionID, slug, version, arguments)
+		execution, err = selection.ExecuteTool(withRouteWritePolicy(ctx, connection.WritePolicy), connection.UpstreamConnectionID, slug, version, arguments)
 	} else {
 		if s.provider == nil {
 			return nil, unavailableError(nil)
