@@ -164,7 +164,6 @@ SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, prior
 FROM agent_suggestions
 WHERE tenant_id = sqlc.arg(tenant_id)::text
   AND agent_actor_id = sqlc.arg(agent_actor_id)::text
-  AND (sqlc.arg(status_filter)::text = '' OR status = sqlc.arg(status_filter)::text)
 ORDER BY
     CASE status
         WHEN 'open' THEN 0
@@ -180,6 +179,36 @@ ORDER BY
     END,
     created_at DESC,
     id DESC
+LIMIT sqlc.arg(max_rows)::integer;
+
+-- name: ListAgentSuggestionsByStatus :many
+-- Uses idx_agent_suggestions_agent_status directly under generic cached plans.
+SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+       dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+       created_at, updated_at
+FROM agent_suggestions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND status = sqlc.arg(status)::text
+ORDER BY
+    CASE priority
+        WHEN 'urgent' THEN 0
+        WHEN 'high' THEN 1
+        WHEN 'medium' THEN 2
+        ELSE 3
+    END,
+    created_at DESC,
+    id DESC
+LIMIT sqlc.arg(max_rows)::integer;
+
+-- name: ListDismissedAgentSuggestionDedupeKeys :many
+-- Lightweight index-backed lookup for Look Around sweep prompt deduplication.
+SELECT dedupe_key
+FROM agent_suggestions
+WHERE tenant_id = sqlc.arg(tenant_id)::text
+  AND agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND status = 'dismissed'
+ORDER BY created_at DESC, id DESC
 LIMIT sqlc.arg(max_rows)::integer;
 
 -- name: CountActiveAgentSuggestions :one

@@ -715,6 +715,222 @@ func (q *Queries) ListActiveTaskSubscriptionsBySource(ctx context.Context, arg L
 	return items, nil
 }
 
+const listActiveTaskSubscriptionsForOwner = `-- name: ListActiveTaskSubscriptionsForOwner :many
+SELECT id, tenant_id, owner_actor_id, task_id, source_type, normalized_source_key,
+       display_label, rule_id, status, created_by_actor_id, created_at,
+       dropped_at, dropped_by_kind, dropped_by_actor_id, drop_reason
+FROM task_subscriptions
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+  AND status = 'active'
+ORDER BY created_at DESC, id DESC
+LIMIT 100
+`
+
+type ListActiveTaskSubscriptionsForOwnerParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+func (q *Queries) ListActiveTaskSubscriptionsForOwner(ctx context.Context, arg ListActiveTaskSubscriptionsForOwnerParams) ([]TaskSubscription, error) {
+	rows, err := q.db.Query(ctx, listActiveTaskSubscriptionsForOwner, arg.TenantID, arg.OwnerActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TaskSubscription{}
+	for rows.Next() {
+		var i TaskSubscription
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.OwnerActorID,
+			&i.TaskID,
+			&i.SourceType,
+			&i.NormalizedSourceKey,
+			&i.DisplayLabel,
+			&i.RuleID,
+			&i.Status,
+			&i.CreatedByActorID,
+			&i.CreatedAt,
+			&i.DroppedAt,
+			&i.DroppedByKind,
+			&i.DroppedByActorID,
+			&i.DropReason,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveTaskSubscriptionsForOwnerTask = `-- name: ListActiveTaskSubscriptionsForOwnerTask :many
+SELECT id, tenant_id, owner_actor_id, task_id, source_type, normalized_source_key,
+       display_label, rule_id, status, created_by_actor_id, created_at,
+       dropped_at, dropped_by_kind, dropped_by_actor_id, drop_reason
+FROM task_subscriptions
+WHERE tenant_id = $1::text
+  AND task_id = $2::text
+  AND owner_actor_id = $3::text
+  AND status = 'active'
+ORDER BY created_at DESC, id DESC
+LIMIT 100
+`
+
+type ListActiveTaskSubscriptionsForOwnerTaskParams struct {
+	TenantID     string `json:"tenant_id"`
+	TaskID       string `json:"task_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+func (q *Queries) ListActiveTaskSubscriptionsForOwnerTask(ctx context.Context, arg ListActiveTaskSubscriptionsForOwnerTaskParams) ([]TaskSubscription, error) {
+	rows, err := q.db.Query(ctx, listActiveTaskSubscriptionsForOwnerTask, arg.TenantID, arg.TaskID, arg.OwnerActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TaskSubscription{}
+	for rows.Next() {
+		var i TaskSubscription
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.OwnerActorID,
+			&i.TaskID,
+			&i.SourceType,
+			&i.NormalizedSourceKey,
+			&i.DisplayLabel,
+			&i.RuleID,
+			&i.Status,
+			&i.CreatedByActorID,
+			&i.CreatedAt,
+			&i.DroppedAt,
+			&i.DroppedByKind,
+			&i.DroppedByActorID,
+			&i.DropReason,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAllTaskSubscriptionsForOwner = `-- name: ListAllTaskSubscriptionsForOwner :many
+SELECT id, tenant_id, owner_actor_id, task_id, source_type, normalized_source_key,
+       display_label, rule_id, status, created_by_actor_id, created_at,
+       dropped_at, dropped_by_kind, dropped_by_actor_id, drop_reason
+FROM task_subscriptions
+WHERE tenant_id = $1::text
+  AND owner_actor_id = $2::text
+ORDER BY status ASC, created_at DESC, id DESC
+LIMIT 100
+`
+
+type ListAllTaskSubscriptionsForOwnerParams struct {
+	TenantID     string `json:"tenant_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+// Relies on task_subscriptions_owner_status_created_idx ('active' < 'dropped')
+// to return active subscriptions first without sorting.
+func (q *Queries) ListAllTaskSubscriptionsForOwner(ctx context.Context, arg ListAllTaskSubscriptionsForOwnerParams) ([]TaskSubscription, error) {
+	rows, err := q.db.Query(ctx, listAllTaskSubscriptionsForOwner, arg.TenantID, arg.OwnerActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TaskSubscription{}
+	for rows.Next() {
+		var i TaskSubscription
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.OwnerActorID,
+			&i.TaskID,
+			&i.SourceType,
+			&i.NormalizedSourceKey,
+			&i.DisplayLabel,
+			&i.RuleID,
+			&i.Status,
+			&i.CreatedByActorID,
+			&i.CreatedAt,
+			&i.DroppedAt,
+			&i.DroppedByKind,
+			&i.DroppedByActorID,
+			&i.DropReason,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAllTaskSubscriptionsForOwnerTask = `-- name: ListAllTaskSubscriptionsForOwnerTask :many
+SELECT id, tenant_id, owner_actor_id, task_id, source_type, normalized_source_key,
+       display_label, rule_id, status, created_by_actor_id, created_at,
+       dropped_at, dropped_by_kind, dropped_by_actor_id, drop_reason
+FROM task_subscriptions
+WHERE tenant_id = $1::text
+  AND task_id = $2::text
+  AND owner_actor_id = $3::text
+ORDER BY status ASC, created_at DESC, id DESC
+LIMIT 100
+`
+
+type ListAllTaskSubscriptionsForOwnerTaskParams struct {
+	TenantID     string `json:"tenant_id"`
+	TaskID       string `json:"task_id"`
+	OwnerActorID string `json:"owner_actor_id"`
+}
+
+func (q *Queries) ListAllTaskSubscriptionsForOwnerTask(ctx context.Context, arg ListAllTaskSubscriptionsForOwnerTaskParams) ([]TaskSubscription, error) {
+	rows, err := q.db.Query(ctx, listAllTaskSubscriptionsForOwnerTask, arg.TenantID, arg.TaskID, arg.OwnerActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []TaskSubscription{}
+	for rows.Next() {
+		var i TaskSubscription
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.OwnerActorID,
+			&i.TaskID,
+			&i.SourceType,
+			&i.NormalizedSourceKey,
+			&i.DisplayLabel,
+			&i.RuleID,
+			&i.Status,
+			&i.CreatedByActorID,
+			&i.CreatedAt,
+			&i.DroppedAt,
+			&i.DroppedByKind,
+			&i.DroppedByActorID,
+			&i.DropReason,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAnotherMeConnectionsWithoutListener = `-- name: ListAnotherMeConnectionsWithoutListener :many
 SELECT registration.tenant_id, registration.represented_human_actor_id::text AS represented_human_actor_id,
        registration.actor_id AS agent_actor_id, room.id AS room_id,
@@ -929,67 +1145,6 @@ func (q *Queries) ListProactiveTrackingItems(ctx context.Context, arg ListProact
 			&i.Kind,
 			&i.Content,
 			&i.DueAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listTaskSubscriptionsForOwner = `-- name: ListTaskSubscriptionsForOwner :many
-SELECT id, tenant_id, owner_actor_id, task_id, source_type, normalized_source_key,
-       display_label, rule_id, status, created_by_actor_id, created_at,
-       dropped_at, dropped_by_kind, dropped_by_actor_id, drop_reason
-FROM task_subscriptions
-WHERE tenant_id = $1::text
-  AND owner_actor_id = $2::text
-  AND ($3::text = '' OR task_id = $3::text)
-  AND ($4::boolean OR status = 'active')
-ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, created_at DESC, id DESC
-LIMIT 100
-`
-
-type ListTaskSubscriptionsForOwnerParams struct {
-	TenantID       string `json:"tenant_id"`
-	OwnerActorID   string `json:"owner_actor_id"`
-	TaskID         string `json:"task_id"`
-	IncludeDropped bool   `json:"include_dropped"`
-}
-
-func (q *Queries) ListTaskSubscriptionsForOwner(ctx context.Context, arg ListTaskSubscriptionsForOwnerParams) ([]TaskSubscription, error) {
-	rows, err := q.db.Query(ctx, listTaskSubscriptionsForOwner,
-		arg.TenantID,
-		arg.OwnerActorID,
-		arg.TaskID,
-		arg.IncludeDropped,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []TaskSubscription{}
-	for rows.Next() {
-		var i TaskSubscription
-		if err := rows.Scan(
-			&i.ID,
-			&i.TenantID,
-			&i.OwnerActorID,
-			&i.TaskID,
-			&i.SourceType,
-			&i.NormalizedSourceKey,
-			&i.DisplayLabel,
-			&i.RuleID,
-			&i.Status,
-			&i.CreatedByActorID,
-			&i.CreatedAt,
-			&i.DroppedAt,
-			&i.DroppedByKind,
-			&i.DroppedByActorID,
-			&i.DropReason,
 		); err != nil {
 			return nil, err
 		}

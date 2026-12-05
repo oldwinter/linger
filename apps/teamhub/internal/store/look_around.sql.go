@@ -400,7 +400,6 @@ SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, prior
 FROM agent_suggestions
 WHERE tenant_id = $1::text
   AND agent_actor_id = $2::text
-  AND ($3::text = '' OR status = $3::text)
 ORDER BY
     CASE status
         WHEN 'open' THEN 0
@@ -416,21 +415,84 @@ ORDER BY
     END,
     created_at DESC,
     id DESC
-LIMIT $4::integer
+LIMIT $3::integer
 `
 
 type ListAgentSuggestionsParams struct {
 	TenantID     string `json:"tenant_id"`
 	AgentActorID string `json:"agent_actor_id"`
-	StatusFilter string `json:"status_filter"`
 	MaxRows      int32  `json:"max_rows"`
 }
 
 func (q *Queries) ListAgentSuggestions(ctx context.Context, arg ListAgentSuggestionsParams) ([]AgentSuggestion, error) {
-	rows, err := q.db.Query(ctx, listAgentSuggestions,
+	rows, err := q.db.Query(ctx, listAgentSuggestions, arg.TenantID, arg.AgentActorID, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []AgentSuggestion{}
+	for rows.Next() {
+		var i AgentSuggestion
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.AgentActorID,
+			&i.Title,
+			&i.Summary,
+			&i.Rationale,
+			&i.Category,
+			&i.Priority,
+			&i.DedupeKey,
+			&i.SourceUrl,
+			&i.Status,
+			&i.SnoozedUntil,
+			&i.PromotedWorkItemID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAgentSuggestionsByStatus = `-- name: ListAgentSuggestionsByStatus :many
+SELECT id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
+       dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
+       created_at, updated_at
+FROM agent_suggestions
+WHERE tenant_id = $1::text
+  AND agent_actor_id = $2::text
+  AND status = $3::text
+ORDER BY
+    CASE priority
+        WHEN 'urgent' THEN 0
+        WHEN 'high' THEN 1
+        WHEN 'medium' THEN 2
+        ELSE 3
+    END,
+    created_at DESC,
+    id DESC
+LIMIT $4::integer
+`
+
+type ListAgentSuggestionsByStatusParams struct {
+	TenantID     string `json:"tenant_id"`
+	AgentActorID string `json:"agent_actor_id"`
+	Status       string `json:"status"`
+	MaxRows      int32  `json:"max_rows"`
+}
+
+// Uses idx_agent_suggestions_agent_status directly under generic cached plans.
+func (q *Queries) ListAgentSuggestionsByStatus(ctx context.Context, arg ListAgentSuggestionsByStatusParams) ([]AgentSuggestion, error) {
+	rows, err := q.db.Query(ctx, listAgentSuggestionsByStatus,
 		arg.TenantID,
 		arg.AgentActorID,
-		arg.StatusFilter,
+		arg.Status,
 		arg.MaxRows,
 	)
 	if err != nil {
@@ -460,6 +522,43 @@ func (q *Queries) ListAgentSuggestions(ctx context.Context, arg ListAgentSuggest
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDismissedAgentSuggestionDedupeKeys = `-- name: ListDismissedAgentSuggestionDedupeKeys :many
+SELECT dedupe_key
+FROM agent_suggestions
+WHERE tenant_id = $1::text
+  AND agent_actor_id = $2::text
+  AND status = 'dismissed'
+ORDER BY created_at DESC, id DESC
+LIMIT $3::integer
+`
+
+type ListDismissedAgentSuggestionDedupeKeysParams struct {
+	TenantID     string `json:"tenant_id"`
+	AgentActorID string `json:"agent_actor_id"`
+	MaxRows      int32  `json:"max_rows"`
+}
+
+// Lightweight index-backed lookup for Look Around sweep prompt deduplication.
+func (q *Queries) ListDismissedAgentSuggestionDedupeKeys(ctx context.Context, arg ListDismissedAgentSuggestionDedupeKeysParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listDismissedAgentSuggestionDedupeKeys, arg.TenantID, arg.AgentActorID, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var dedupe_key string
+		if err := rows.Scan(&dedupe_key); err != nil {
+			return nil, err
+		}
+		items = append(items, dedupe_key)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

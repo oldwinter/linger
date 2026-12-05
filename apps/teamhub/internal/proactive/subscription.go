@@ -302,12 +302,32 @@ func (s *Service) ListSubscriptionsForAgent(
 	if auth.Principal == nil || auth.UserArtifactOwnerActorID == "" {
 		return nil, agentauth.ErrForbidden
 	}
-	rows, err := store.New(s.pool).ListTaskSubscriptionsForOwner(ctx, store.ListTaskSubscriptionsForOwnerParams{
-		TenantID:       auth.TenantID,
-		OwnerActorID:   auth.UserArtifactOwnerActorID,
-		TaskID:         taskID,
-		IncludeDropped: input.IncludeDropped,
-	})
+	queries := store.New(s.pool)
+	var rows []store.TaskSubscription
+	switch {
+	case taskID != "" && input.IncludeDropped:
+		rows, err = queries.ListAllTaskSubscriptionsForOwnerTask(ctx, store.ListAllTaskSubscriptionsForOwnerTaskParams{
+			TenantID:     auth.TenantID,
+			TaskID:       taskID,
+			OwnerActorID: auth.UserArtifactOwnerActorID,
+		})
+	case taskID != "":
+		rows, err = queries.ListActiveTaskSubscriptionsForOwnerTask(ctx, store.ListActiveTaskSubscriptionsForOwnerTaskParams{
+			TenantID:     auth.TenantID,
+			TaskID:       taskID,
+			OwnerActorID: auth.UserArtifactOwnerActorID,
+		})
+	case input.IncludeDropped:
+		rows, err = queries.ListAllTaskSubscriptionsForOwner(ctx, store.ListAllTaskSubscriptionsForOwnerParams{
+			TenantID:     auth.TenantID,
+			OwnerActorID: auth.UserArtifactOwnerActorID,
+		})
+	default:
+		rows, err = queries.ListActiveTaskSubscriptionsForOwner(ctx, store.ListActiveTaskSubscriptionsForOwnerParams{
+			TenantID:     auth.TenantID,
+			OwnerActorID: auth.UserArtifactOwnerActorID,
+		})
+	}
 	if err != nil {
 		return nil, err
 	}

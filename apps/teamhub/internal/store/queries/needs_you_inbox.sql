@@ -38,8 +38,11 @@ JOIN rooms room
  AND room.tenant_id = decision.tenant_id
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
+LEFT JOIN rooms parent_room
+  ON parent_room.id = room.parent_room_id
+ AND parent_room.deleted_at IS NULL
 JOIN active_room_members membership
-  ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+  ON membership.room_id = COALESCE(parent_room.id, room.id)
  AND membership.actor_id = sqlc.arg(caller_actor_id)::text
 LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
@@ -128,8 +131,13 @@ WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
       OR EXISTS (
           SELECT 1
           FROM work_item_room_links origin_link
+          JOIN rooms origin_room
+            ON origin_room.id = origin_link.room_id
+          LEFT JOIN rooms parent_room
+            ON parent_room.id = origin_room.parent_room_id
+           AND parent_room.deleted_at IS NULL
           JOIN active_room_members membership
-            ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
+            ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
            AND membership.actor_id = sqlc.arg(caller_actor_id)::text
           WHERE origin_link.work_item_id = wi.id
             AND origin_link.link_type = 'origin'
@@ -161,8 +169,11 @@ JOIN rooms room
  AND room.tenant_id = decision.tenant_id
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
+LEFT JOIN rooms parent_room
+  ON parent_room.id = room.parent_room_id
+ AND parent_room.deleted_at IS NULL
 JOIN active_room_members membership
-  ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+  ON membership.room_id = COALESCE(parent_room.id, room.id)
  AND membership.actor_id = sqlc.arg(caller_actor_id)::text
 LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
@@ -170,7 +181,7 @@ LEFT JOIN agent_registrations registration
 WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
   AND decision.alter_ego_task_id = ANY(sqlc.arg(task_ids)::text[])
   AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
-  AND (decision.expires_at IS NULL OR decision.expires_at > clock_timestamp())
+  AND (decision.expires_at IS NULL OR decision.expires_at > sqlc.arg(now)::timestamptz)
   AND (
       decision.decider_actor_id = sqlc.arg(caller_actor_id)::text
       OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
@@ -293,238 +304,142 @@ LIMIT sqlc.arg(page_limit)::int;
 
 -- name: CountNeedsYouInboxForHuman :one
 -- Counts active and snoozed inbox items for one Human in one Tenant without
--- truncating counts at the SQL page limit.
+-- truncating counts at the SQL page limit. Uses single-pass conditional
+-- aggregation (FILTER) per category instead of duplicate active/snoozed scans.
+WITH decision_counts AS (
+    SELECT
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= sqlc.arg(now)::timestamptz)::bigint AS active_decisions,
+        count(*) FILTER (WHERE snooze.snoozed_until > sqlc.arg(now)::timestamptz)::bigint AS snoozed_decisions
+    FROM decisions decision
+    JOIN message_cards mc
+      ON mc.message_id = decision.message_id
+     AND mc.tenant_id = decision.tenant_id
+     AND mc.intent = 'decision_requested'
+    JOIN rooms room
+      ON room.id = decision.room_id
+     AND room.tenant_id = decision.tenant_id
+     AND room.deleted_at IS NULL
+     AND room.deletion_started_at IS NULL
+    LEFT JOIN rooms parent_room
+      ON parent_room.id = room.parent_room_id
+     AND parent_room.deleted_at IS NULL
+    JOIN active_room_members membership
+      ON membership.room_id = COALESCE(parent_room.id, room.id)
+     AND membership.actor_id = sqlc.arg(caller_actor_id)::text
+    LEFT JOIN agent_registrations registration
+      ON registration.actor_id = decision.requested_by_actor_id
+     AND registration.tenant_id = decision.tenant_id
+    LEFT JOIN needs_you_inbox_snoozes snooze
+      ON snooze.tenant_id = decision.tenant_id
+     AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
+     AND snooze.item_kind = 'decision'
+     AND snooze.item_id = decision.id
+    WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
+      AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
+      AND (decision.expires_at IS NULL OR decision.expires_at > sqlc.arg(now)::timestamptz)
+      AND decision.kind = ANY (ARRAY[
+          'connector_write'::text,
+          'agent_change'::text,
+          'question'::text,
+          'runtime_permission'::text,
+          'profile_setup_apps'::text,
+          'profile_setup_sources'::text,
+          'connection_auth'::text,
+          'provider_key'::text,
+          'browser_connection'::text,
+          'room_creation'::text,
+          'computer_permission'::text,
+          'search_key'::text,
+          'external_access_request'::text
+      ])
+      AND (
+          decision.decider_actor_id = sqlc.arg(caller_actor_id)::text
+          OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
+      )
+),
+work_item_counts AS (
+    SELECT
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= sqlc.arg(now)::timestamptz)::bigint AS active_work_items,
+        count(*) FILTER (WHERE snooze.snoozed_until > sqlc.arg(now)::timestamptz)::bigint AS snoozed_work_items
+    FROM work_items wi
+    LEFT JOIN needs_you_inbox_snoozes snooze
+      ON snooze.tenant_id = wi.tenant_id
+     AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
+     AND snooze.item_kind = 'work_item'
+     AND snooze.item_id = wi.id
+    WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
+      AND wi.archived_at IS NULL
+      AND wi.state <> 'resolved'
+      AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
+      AND (
+          wi.created_by_actor_id = sqlc.arg(caller_actor_id)::text
+          OR EXISTS (
+              SELECT 1 FROM work_item_assignments assignment
+              WHERE assignment.work_item_id = wi.id
+                AND assignment.actor_id = sqlc.arg(caller_actor_id)::text
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM work_item_assignments sponsored_assignment
+              JOIN agent_registrations registration
+                ON registration.actor_id = sponsored_assignment.actor_id
+               AND registration.tenant_id = wi.tenant_id
+              WHERE sponsored_assignment.work_item_id = wi.id
+                AND registration.created_by_actor_id = sqlc.arg(caller_actor_id)::text
+          )
+          OR EXISTS (
+              SELECT 1 FROM message_cards card
+              WHERE card.work_item_id = wi.id
+                AND card.decision_owner_actor_id = sqlc.arg(caller_actor_id)::text
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM work_item_room_links origin_link
+              JOIN rooms origin_room
+                ON origin_room.id = origin_link.room_id
+              LEFT JOIN rooms parent_room
+                ON parent_room.id = origin_room.parent_room_id
+               AND parent_room.deleted_at IS NULL
+              JOIN active_room_members membership
+                ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
+               AND membership.actor_id = sqlc.arg(caller_actor_id)::text
+              WHERE origin_link.work_item_id = wi.id
+                AND origin_link.link_type = 'origin'
+          )
+          OR NOT EXISTS (
+              SELECT 1 FROM work_item_room_links origin_link
+              WHERE origin_link.work_item_id = wi.id
+                AND origin_link.link_type = 'origin'
+          )
+      )
+),
+terminal_counts AS (
+    SELECT
+        count(*) FILTER (WHERE snooze.snoozed_until IS NULL OR snooze.snoozed_until <= sqlc.arg(now)::timestamptz)::bigint AS active_terminals,
+        count(*) FILTER (WHERE snooze.snoozed_until > sqlc.arg(now)::timestamptz)::bigint AS snoozed_terminals
+    FROM herdr_core_terminal_alerts alert
+    JOIN local_computers computer
+      ON computer.computer_id = alert.computer_id
+     AND computer.removed_at IS NULL
+     AND computer.owner_tenant_id = alert.tenant_id
+     AND computer.owner_actor_id = alert.owner_actor_id
+    LEFT JOIN needs_you_inbox_snoozes snooze
+      ON snooze.tenant_id = alert.tenant_id
+     AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
+     AND snooze.item_kind = 'herdr_terminal'
+     AND snooze.computer_id = alert.computer_id
+     AND snooze.address = alert.address
+    WHERE alert.tenant_id = sqlc.arg(tenant_id)::text
+      AND alert.owner_actor_id = sqlc.arg(caller_actor_id)::text
+)
 SELECT
-    (
-        SELECT count(*)::bigint
-        FROM decisions decision
-        JOIN message_cards mc
-          ON mc.message_id = decision.message_id
-         AND mc.tenant_id = decision.tenant_id
-         AND mc.intent = 'decision_requested'
-        JOIN rooms room
-          ON room.id = decision.room_id
-         AND room.tenant_id = decision.tenant_id
-         AND room.deleted_at IS NULL
-         AND room.deletion_started_at IS NULL
-        JOIN active_room_members membership
-          ON membership.room_id = collaboration_membership_room_id(decision.room_id)
-         AND membership.actor_id = sqlc.arg(caller_actor_id)::text
-        LEFT JOIN agent_registrations registration
-          ON registration.actor_id = decision.requested_by_actor_id
-         AND registration.tenant_id = decision.tenant_id
-        LEFT JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = decision.tenant_id
-         AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
-         AND snooze.item_kind = 'decision'
-         AND snooze.item_id = decision.id
-        WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
-          AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
-          AND (decision.expires_at IS NULL OR decision.expires_at > sqlc.arg(now)::timestamptz)
-          AND decision.kind = ANY (ARRAY[
-              'connector_write'::text,
-              'agent_change'::text,
-              'question'::text,
-              'runtime_permission'::text,
-              'profile_setup_apps'::text,
-              'profile_setup_sources'::text,
-              'connection_auth'::text,
-              'provider_key'::text,
-              'browser_connection'::text,
-              'room_creation'::text,
-              'computer_permission'::text,
-              'search_key'::text,
-              'external_access_request'::text
-          ])
-          AND (
-              decision.decider_actor_id = sqlc.arg(caller_actor_id)::text
-              OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
-          )
-          AND (snooze.snoozed_until IS NULL OR snooze.snoozed_until <= sqlc.arg(now)::timestamptz)
-    ) AS active_decisions,
-    (
-        SELECT count(*)::bigint
-        FROM decisions decision
-        JOIN message_cards mc
-          ON mc.message_id = decision.message_id
-         AND mc.tenant_id = decision.tenant_id
-         AND mc.intent = 'decision_requested'
-        JOIN rooms room
-          ON room.id = decision.room_id
-         AND room.tenant_id = decision.tenant_id
-         AND room.deleted_at IS NULL
-         AND room.deletion_started_at IS NULL
-        JOIN active_room_members membership
-          ON membership.room_id = collaboration_membership_room_id(decision.room_id)
-         AND membership.actor_id = sqlc.arg(caller_actor_id)::text
-        LEFT JOIN agent_registrations registration
-          ON registration.actor_id = decision.requested_by_actor_id
-         AND registration.tenant_id = decision.tenant_id
-        JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = decision.tenant_id
-         AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
-         AND snooze.item_kind = 'decision'
-         AND snooze.item_id = decision.id
-        WHERE decision.tenant_id = sqlc.arg(tenant_id)::text
-          AND (decision.status = 'pending' OR (decision.kind = 'connection_auth' AND decision.status = 'authorizing'))
-          AND (decision.expires_at IS NULL OR decision.expires_at > sqlc.arg(now)::timestamptz)
-          AND decision.kind = ANY (ARRAY[
-              'connector_write'::text,
-              'agent_change'::text,
-              'question'::text,
-              'runtime_permission'::text,
-              'profile_setup_apps'::text,
-              'profile_setup_sources'::text,
-              'connection_auth'::text,
-              'provider_key'::text,
-              'browser_connection'::text,
-              'room_creation'::text,
-              'computer_permission'::text,
-              'search_key'::text,
-              'external_access_request'::text
-          ])
-          AND (
-              decision.decider_actor_id = sqlc.arg(caller_actor_id)::text
-              OR (decision.kind = 'room_creation' AND coalesce(registration.visibility_scope, '') = 'workspace')
-          )
-          AND snooze.snoozed_until > sqlc.arg(now)::timestamptz
-    ) AS snoozed_decisions,
-    (
-        SELECT count(*)::bigint
-        FROM work_items wi
-        LEFT JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = wi.tenant_id
-         AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
-         AND snooze.item_kind = 'work_item'
-         AND snooze.item_id = wi.id
-        WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
-          AND wi.archived_at IS NULL
-          AND wi.state <> 'resolved'
-          AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
-          AND (
-              wi.created_by_actor_id = sqlc.arg(caller_actor_id)::text
-              OR EXISTS (
-                  SELECT 1 FROM work_item_assignments assignment
-                  WHERE assignment.work_item_id = wi.id
-                    AND assignment.actor_id = sqlc.arg(caller_actor_id)::text
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM work_item_assignments sponsored_assignment
-                  JOIN agent_registrations registration
-                    ON registration.actor_id = sponsored_assignment.actor_id
-                   AND registration.tenant_id = wi.tenant_id
-                  WHERE sponsored_assignment.work_item_id = wi.id
-                    AND registration.created_by_actor_id = sqlc.arg(caller_actor_id)::text
-              )
-              OR EXISTS (
-                  SELECT 1 FROM message_cards card
-                  WHERE card.work_item_id = wi.id
-                    AND card.decision_owner_actor_id = sqlc.arg(caller_actor_id)::text
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM work_item_room_links origin_link
-                  JOIN active_room_members membership
-                    ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
-                   AND membership.actor_id = sqlc.arg(caller_actor_id)::text
-                  WHERE origin_link.work_item_id = wi.id
-                    AND origin_link.link_type = 'origin'
-              )
-              OR NOT EXISTS (
-                  SELECT 1 FROM work_item_room_links origin_link
-                  WHERE origin_link.work_item_id = wi.id
-                    AND origin_link.link_type = 'origin'
-              )
-          )
-          AND (snooze.snoozed_until IS NULL OR snooze.snoozed_until <= sqlc.arg(now)::timestamptz)
-    ) AS active_work_items,
-    (
-        SELECT count(*)::bigint
-        FROM work_items wi
-        JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = wi.tenant_id
-         AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
-         AND snooze.item_kind = 'work_item'
-         AND snooze.item_id = wi.id
-        WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
-          AND wi.archived_at IS NULL
-          AND wi.state <> 'resolved'
-          AND (wi.state = 'waiting' OR wi.task_execution_status = 'waiting_for_approval')
-          AND (
-              wi.created_by_actor_id = sqlc.arg(caller_actor_id)::text
-              OR EXISTS (
-                  SELECT 1 FROM work_item_assignments assignment
-                  WHERE assignment.work_item_id = wi.id
-                    AND assignment.actor_id = sqlc.arg(caller_actor_id)::text
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM work_item_assignments sponsored_assignment
-                  JOIN agent_registrations registration
-                    ON registration.actor_id = sponsored_assignment.actor_id
-                   AND registration.tenant_id = wi.tenant_id
-                  WHERE sponsored_assignment.work_item_id = wi.id
-                    AND registration.created_by_actor_id = sqlc.arg(caller_actor_id)::text
-              )
-              OR EXISTS (
-                  SELECT 1 FROM message_cards card
-                  WHERE card.work_item_id = wi.id
-                    AND card.decision_owner_actor_id = sqlc.arg(caller_actor_id)::text
-              )
-              OR EXISTS (
-                  SELECT 1
-                  FROM work_item_room_links origin_link
-                  JOIN active_room_members membership
-                    ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
-                   AND membership.actor_id = sqlc.arg(caller_actor_id)::text
-                  WHERE origin_link.work_item_id = wi.id
-                    AND origin_link.link_type = 'origin'
-              )
-              OR NOT EXISTS (
-                  SELECT 1 FROM work_item_room_links origin_link
-                  WHERE origin_link.work_item_id = wi.id
-                    AND origin_link.link_type = 'origin'
-              )
-          )
-          AND snooze.snoozed_until > sqlc.arg(now)::timestamptz
-    ) AS snoozed_work_items,
-    (
-        SELECT count(*)::bigint
-        FROM herdr_core_terminal_alerts alert
-        JOIN local_computers computer
-          ON computer.computer_id = alert.computer_id
-         AND computer.removed_at IS NULL
-         AND computer.owner_tenant_id = alert.tenant_id
-         AND computer.owner_actor_id = alert.owner_actor_id
-        LEFT JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = alert.tenant_id
-         AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
-         AND snooze.item_kind = 'herdr_terminal'
-         AND snooze.computer_id = alert.computer_id
-         AND snooze.address = alert.address
-        WHERE alert.tenant_id = sqlc.arg(tenant_id)::text
-          AND alert.owner_actor_id = sqlc.arg(caller_actor_id)::text
-          AND (snooze.snoozed_until IS NULL OR snooze.snoozed_until <= sqlc.arg(now)::timestamptz)
-    ) AS active_terminals,
-    (
-        SELECT count(*)::bigint
-        FROM herdr_core_terminal_alerts alert
-        JOIN local_computers computer
-          ON computer.computer_id = alert.computer_id
-         AND computer.removed_at IS NULL
-         AND computer.owner_tenant_id = alert.tenant_id
-         AND computer.owner_actor_id = alert.owner_actor_id
-        JOIN needs_you_inbox_snoozes snooze
-          ON snooze.tenant_id = alert.tenant_id
-         AND snooze.actor_id = sqlc.arg(caller_actor_id)::text
-         AND snooze.item_kind = 'herdr_terminal'
-         AND snooze.computer_id = alert.computer_id
-         AND snooze.address = alert.address
-        WHERE alert.tenant_id = sqlc.arg(tenant_id)::text
-          AND alert.owner_actor_id = sqlc.arg(caller_actor_id)::text
-          AND snooze.snoozed_until > sqlc.arg(now)::timestamptz
-    ) AS snoozed_terminals;
+    decision_counts.active_decisions,
+    decision_counts.snoozed_decisions,
+    work_item_counts.active_work_items,
+    work_item_counts.snoozed_work_items,
+    terminal_counts.active_terminals,
+    terminal_counts.snoozed_terminals
+FROM decision_counts, work_item_counts, terminal_counts;
 
 -- name: GetInboxDecisionAccess :one
 SELECT decision.id,
@@ -542,8 +457,11 @@ JOIN rooms room
  AND room.tenant_id = decision.tenant_id
  AND room.deleted_at IS NULL
  AND room.deletion_started_at IS NULL
+LEFT JOIN rooms parent_room
+  ON parent_room.id = room.parent_room_id
+ AND parent_room.deleted_at IS NULL
 JOIN active_room_members membership
-  ON membership.room_id = collaboration_membership_room_id(decision.room_id)
+  ON membership.room_id = COALESCE(parent_room.id, room.id)
  AND membership.actor_id = sqlc.arg(caller_actor_id)::text
 LEFT JOIN agent_registrations registration
   ON registration.actor_id = decision.requested_by_actor_id
@@ -581,8 +499,13 @@ WHERE wi.tenant_id = sqlc.arg(tenant_id)::text
       OR EXISTS (
           SELECT 1
           FROM work_item_room_links origin_link
+          JOIN rooms origin_room
+            ON origin_room.id = origin_link.room_id
+          LEFT JOIN rooms parent_room
+            ON parent_room.id = origin_room.parent_room_id
+           AND parent_room.deleted_at IS NULL
           JOIN active_room_members membership
-            ON membership.room_id = collaboration_membership_room_id(origin_link.room_id)
+            ON membership.room_id = COALESCE(parent_room.id, origin_room.id)
            AND membership.actor_id = sqlc.arg(caller_actor_id)::text
           WHERE origin_link.work_item_id = wi.id
             AND origin_link.link_type = 'origin'

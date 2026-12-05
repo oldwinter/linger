@@ -213,18 +213,24 @@ func (s *Service) GetInbox(
 		seenMessages[row.MessageID] = struct{}{}
 		messageIDs = append(messageIDs, row.MessageID)
 	}
-	cardsByMessage, err := s.typedCards.HydrateCards(ctx, messageIDs)
-	if err != nil {
-		return Inbox{}, err
+	var cardsByMessage map[string]json.RawMessage
+	if len(messageIDs) > 0 {
+		cardsByMessage, err = s.typedCards.HydrateCards(ctx, messageIDs)
+		if err != nil {
+			return Inbox{}, err
+		}
 	}
 
-	storeWorkItems := make([]store.WorkItem, len(workItemRows))
-	for i, row := range workItemRows {
-		storeWorkItems[i] = store.WorkItem(row)
-	}
-	loadedWorkItems, err := workitem.LoadItems(ctx, queries, storeWorkItems)
-	if err != nil {
-		return Inbox{}, err
+	var loadedWorkItems []workitem.Item
+	if len(workItemRows) > 0 {
+		storeWorkItems := make([]store.WorkItem, len(workItemRows))
+		for i, row := range workItemRows {
+			storeWorkItems[i] = store.WorkItem(row)
+		}
+		loadedWorkItems, err = workitem.LoadItems(ctx, queries, storeWorkItems)
+		if err != nil {
+			return Inbox{}, err
+		}
 	}
 
 	taskIDs := make([]string, 0, len(loadedWorkItems))
@@ -256,6 +262,7 @@ func (s *Service) GetInbox(
 			CallerActorID: actor.ID,
 			TenantID:      tenantID,
 			TaskIds:       taskIDs,
+			Now:           nowTS,
 		})
 		if listErr != nil {
 			return Inbox{}, listErr
