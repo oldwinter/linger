@@ -214,20 +214,18 @@ describe("Live Studio & Timelapse QA polish regressions", () => {
     const { ctx } = createMeasuringCanvasMock();
     const trackStop = vi.fn();
     const fakeStream = { getTracks: () => [{ stop: trackStop }] };
-    const originalCreateElement = document.createElement.bind(document);
-    const createElementSpy = vi
-      .spyOn(document, "createElement")
-      .mockImplementation((tagName: string) => {
-        if (tagName === "canvas") {
-          return {
-            captureStream: vi.fn(() => fakeStream),
-            getContext: vi.fn(() => ctx),
-            height: 0,
-            width: 0,
-          } as unknown as HTMLCanvasElement;
-        }
-        return originalCreateElement(tagName);
-      });
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue(ctx);
+    const originalCaptureStream = Object.getOwnPropertyDescriptor(
+      HTMLCanvasElement.prototype,
+      "captureStream",
+    );
+    Object.defineProperty(HTMLCanvasElement.prototype, "captureStream", {
+      configurable: true,
+      value: vi.fn(() => fakeStream),
+      writable: true,
+    });
 
     class FakeMediaRecorder {
       static isTypeSupported = vi.fn((mime: string) => mime === "video/webm");
@@ -278,7 +276,16 @@ describe("Live Studio & Timelapse QA polish regressions", () => {
       expect(trackStop).toHaveBeenCalledTimes(1);
     } finally {
       vi.unstubAllGlobals();
-      createElementSpy.mockRestore();
+      getContextSpy.mockRestore();
+      if (originalCaptureStream) {
+        Object.defineProperty(
+          HTMLCanvasElement.prototype,
+          "captureStream",
+          originalCaptureStream,
+        );
+      } else {
+        Reflect.deleteProperty(HTMLCanvasElement.prototype, "captureStream");
+      }
     }
   });
 
