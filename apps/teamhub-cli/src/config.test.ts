@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { loadConfig, withScope } from "./config.js";
+import { isRunToken, loadConfig, withScope } from "./config.js";
 
 const directories: string[] = [];
 async function fixture() {
@@ -318,5 +318,44 @@ describe("run.json", () => {
     await expect(
       loadConfig({ TEAMHUB_CONFIG: f.config }),
     ).rejects.toMatchObject({ code: "configuration_error" });
+  });
+});
+
+describe("signed Run Token configuration", () => {
+  it("identifies th_run_* tokens separately from legacy th_agent_* credentials", () => {
+    expect(isRunToken("th_run_payload.signature")).toBe(true);
+    expect(isRunToken("th_agent_legacy")).toBe(false);
+  });
+
+  it("loads a th_run_* token and look_around scope from config.json", async () => {
+    const f = await fixture();
+    await writeFile(
+      path.join(f.directory, "private", "token"),
+      "th_run_eyJqdGkiOiJydG9rXzEifQ.c2ln\n",
+      { mode: 0o600 },
+    );
+    await writeFile(
+      f.config,
+      JSON.stringify({
+        version: 1,
+        default_profile: "runtime",
+        profiles: {
+          runtime: {
+            url: "https://teamhub.example",
+            token_file: "private/token",
+            tenant_id: "tenant_one",
+            agent_id: "agent_one",
+            scope: { kind: "look_around", id: "la_run_1" },
+          },
+        },
+      }),
+    );
+    const loaded = await loadConfig({ TEAMHUB_CONFIG: f.config });
+    expect(isRunToken(loaded.token)).toBe(true);
+    expect(loaded.scope).toEqual({ kind: "look_around", id: "la_run_1" });
+    expect(loaded.identity).toEqual({
+      tenantId: "tenant_one",
+      agentId: "agent_one",
+    });
   });
 });

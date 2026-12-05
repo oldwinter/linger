@@ -572,6 +572,9 @@ processTest(
     const threadId = "thread-history-canary";
     const token = runnerToken(computerId, tenantId, ownerActorId);
     const managedToken = `th_agent_${"h".repeat(43)}`;
+    const exchangedRunToken =
+      "th_run_eyJqdGkiOiJydG9rX2hpc3RvcnkifQ.c2lnX2hpc3Rvcnk";
+    const runTokenExchanges: unknown[] = [];
     const requests: Array<{ endpoint: string; body: unknown }> = [];
     const errors: unknown[] = [];
     const message = {
@@ -646,13 +649,51 @@ processTest(
             );
             return;
           }
-          expect(request.headers.authorization).toBe(`Bearer ${managedToken}`);
+          if (url.pathname === "/internal/v1/agent-run-tokens/exchange") {
+            expect(request.headers.authorization).toBe(
+              `Bearer ${managedToken}`,
+            );
+            expect(request.headers["x-teamhub-expected-tenant-id"]).toBe(
+              tenantId,
+            );
+            expect(request.headers["x-teamhub-expected-agent-id"]).toBe(
+              agentId,
+            );
+            runTokenExchanges.push(input);
+            response.writeHead(201, { "content-type": "application/json" });
+            response.end(
+              JSON.stringify({
+                jti: "rtok_history",
+                access_token: exchangedRunToken,
+                run_id: "run-history-canary",
+                tenant_id: tenantId,
+                agent_id: agentId,
+                context_kind: "room",
+                context_id: roomId,
+                policy_mode: "default",
+                external_non_owner: false,
+                assignment_revision: 1,
+                expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+              }),
+            );
+            return;
+          }
+          if (
+            url.pathname === `/internal/agents/${agentId}/run-tokens/revoke`
+          ) {
+            response.writeHead(204).end();
+            return;
+          }
+          expect(request.headers.authorization).toBe(
+            `Bearer ${exchangedRunToken}`,
+          );
           expect(request.headers["x-teamhub-expected-tenant-id"]).toBe(
             tenantId,
           );
           expect(request.headers["x-teamhub-expected-agent-id"]).toBe(agentId);
-          expect(request.headers["x-teamhub-context-kind"]).toBe("room");
-          expect(request.headers["x-teamhub-context-id"]).toBe(roomId);
+          expect(request.headers["x-teamhub-context-kind"]).toBeUndefined();
+          expect(request.headers["x-teamhub-context-id"]).toBeUndefined();
+          expect(request.headers["x-teamhub-run-id"]).toBeUndefined();
           expect(request.headers["x-teamhub-operation-id"]).toBeUndefined();
           const responses: Record<string, unknown> = {
             "/api/agent/v1/messages/read":
@@ -947,6 +988,7 @@ console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: {
         url: origin,
         tenant_id: tenantId,
         agent_id: agentId,
+        token_file: "token",
         scope: { kind: "room", id: roomId },
       });
       expect(
@@ -954,7 +996,14 @@ console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: {
           path.resolve(cliDirectory, cliConfig.profiles.runtime.token_file),
           "utf8",
         ),
-      ).toBe(`${managedToken}\n`);
+      ).toBe(`${exchangedRunToken}\n`);
+      expect(runTokenExchanges).toEqual([
+        expect.objectContaining({
+          run_id: "run-history-canary",
+          context_kind: "room",
+          context_id: roomId,
+        }),
+      ]);
       expect(
         JSON.parse(await readFile(path.join(cliDirectory, "run.json"), "utf8")),
       ).toMatchObject({ run_id: "run-history-canary" });
@@ -1872,6 +1921,7 @@ processTest(
     const config = path.join(root, "computer.json");
     const agentId = "agent-same-connection";
     const issuedCredentials: string[] = [];
+    const exchangedRunTokens: string[] = [];
     const cliIssuer = fixtureAgentCliCredentialIssuer();
     const gateway: RunnerGateway = createPlacingGateway({
       contextContent: await serveContextContent(() => gateway),
@@ -1902,6 +1952,47 @@ processTest(
               ).toISOString(),
             }),
           );
+          return;
+        }
+        if (
+          request.method === "POST" &&
+          request.url === "/internal/v1/agent-run-tokens/exchange"
+        ) {
+          let rawBody = "";
+          for await (const chunk of request) rawBody += chunk;
+          const reqBody = JSON.parse(rawBody) as {
+            run_id?: string;
+            context_kind?: string;
+            context_id?: string;
+          };
+          const runToken = `th_run_eyJqdGkiOiJydG9rX3NjXyR7ZXhjaGFuZ2VkUnVuVG9rZW5zLmxlbmd0aH0ifQ.sig_${exchangedRunTokens.length + 1}`;
+          exchangedRunTokens.push(runToken);
+          response.writeHead(201, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              jti: `rtok_sc_${exchangedRunTokens.length}`,
+              access_token: runToken,
+              run_id: reqBody.run_id ?? "run_1",
+              tenant_id: tenantId,
+              agent_id: agentId,
+              context_kind: reqBody.context_kind ?? "room",
+              context_id: reqBody.context_id ?? "room-1",
+              policy_mode: "default",
+              external_non_owner: false,
+              assignment_revision: 1,
+              expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+            }),
+          );
+          return;
+        }
+        if (
+          request.method === "POST" &&
+          request.url === `/internal/agents/${agentId}/run-tokens/revoke`
+        ) {
+          for await (const _chunk of request) {
+            // Drain revocation payload.
+          }
+          response.writeHead(204).end();
           return;
         }
         response.writeHead(404).end();
@@ -2165,6 +2256,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(codexFixture)} --persi
         url: origin,
         tenant_id: tenantId,
         agent_id: agentId,
+        token_file: "token",
         scope: { kind: "room", id: "room-1" },
       });
       expect(
@@ -2172,7 +2264,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(codexFixture)} --persi
           path.resolve(cliDirectory, cliConfig.profiles.runtime.token_file),
           "utf8",
         ),
-      ).toBe(`${issuedCredentials[0]}\n`);
+      ).toBe(`${exchangedRunTokens[0]}\n`);
       expect(sessionErrors).toEqual([]);
 
       await expect(shell.trySuspendAfterIdle(0)).resolves.toEqual({
@@ -2346,6 +2438,44 @@ const openPresenceHarness = async (options: PresenceHarnessOptions) => {
             expires_at: new Date(Date.now() + 48 * 3600_000).toISOString(),
           }),
         );
+        return;
+      }
+      if (
+        request.method === "POST" &&
+        request.url === "/internal/v1/agent-run-tokens/exchange"
+      ) {
+        let rawBody = "";
+        for await (const chunk of request) rawBody += chunk;
+        const reqBody = JSON.parse(rawBody) as {
+          run_id?: string;
+          context_kind?: string;
+          context_id?: string;
+        };
+        response.writeHead(201, { "content-type": "application/json" }).end(
+          JSON.stringify({
+            jti: `rtok_presence_${options.runtimeType}`,
+            access_token: `th_run_eyJqdGkiOiJydG9rX3ByZXNlbmNlIn0.sig_${options.runtimeType}`,
+            run_id: reqBody.run_id ?? "run_presence",
+            tenant_id: tenantId,
+            agent_id: agentId,
+            context_kind: reqBody.context_kind ?? "room",
+            context_id: reqBody.context_id ?? "room-presence",
+            policy_mode: "default",
+            external_non_owner: false,
+            assignment_revision: 1,
+            expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+          }),
+        );
+        return;
+      }
+      if (
+        request.method === "POST" &&
+        request.url === `/internal/agents/${agentId}/run-tokens/revoke`
+      ) {
+        for await (const _chunk of request) {
+          // Drain revocation payload.
+        }
+        response.writeHead(204).end();
         return;
       }
       if (await options.onHttpRequest?.(request, response)) return;

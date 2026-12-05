@@ -529,6 +529,25 @@ func (q *Queries) GetExternalConversationLinkByThread(ctx context.Context, arg G
 	return i, err
 }
 
+const getWorkItemExternalTaint = `-- name: GetWorkItemExternalTaint :one
+SELECT external_taint
+FROM work_items
+WHERE id = $1::text
+  AND tenant_id = $2::text
+`
+
+type GetWorkItemExternalTaintParams struct {
+	ID       string `json:"id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) GetWorkItemExternalTaint(ctx context.Context, arg GetWorkItemExternalTaintParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getWorkItemExternalTaint, arg.ID, arg.TenantID)
+	var external_taint []byte
+	err := row.Scan(&external_taint)
+	return external_taint, err
+}
+
 const insertExternalChannelBinding = `-- name: InsertExternalChannelBinding :one
 INSERT INTO external_channel_bindings (
     id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
@@ -1038,6 +1057,24 @@ func (q *Queries) RevokeExternalAskerByIdentity(ctx context.Context, arg RevokeE
 	return i, err
 }
 
+const setWorkItemExternalTaint = `-- name: SetWorkItemExternalTaint :exec
+UPDATE work_items
+SET external_taint = $1::jsonb
+WHERE id = $2::text
+  AND tenant_id = $3::text
+`
+
+type SetWorkItemExternalTaintParams struct {
+	ExternalTaint []byte `json:"external_taint"`
+	ID            string `json:"id"`
+	TenantID      string `json:"tenant_id"`
+}
+
+func (q *Queries) SetWorkItemExternalTaint(ctx context.Context, arg SetWorkItemExternalTaintParams) error {
+	_, err := q.db.Exec(ctx, setWorkItemExternalTaint, arg.ExternalTaint, arg.ID, arg.TenantID)
+	return err
+}
+
 const touchExternalConversationLinkOutbound = `-- name: TouchExternalConversationLinkOutbound :exec
 UPDATE external_conversation_links
 SET last_outbound_at = now(),
@@ -1232,6 +1269,9 @@ DO UPDATE SET
     binding_id = COALESCE(EXCLUDED.binding_id, external_conversation_links.binding_id),
     thread_root_message_id = COALESCE(external_conversation_links.thread_root_message_id, EXCLUDED.thread_root_message_id),
     task_id = COALESCE(EXCLUDED.task_id, external_conversation_links.task_id),
+    trigger_external_user_id = EXCLUDED.trigger_external_user_id,
+    trigger_display_name = EXCLUDED.trigger_display_name,
+    triggered_by_owner = EXCLUDED.triggered_by_owner,
     external_url = CASE
         WHEN EXCLUDED.external_url <> '' THEN EXCLUDED.external_url
         ELSE external_conversation_links.external_url

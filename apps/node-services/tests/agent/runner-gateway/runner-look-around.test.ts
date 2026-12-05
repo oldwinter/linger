@@ -428,4 +428,167 @@ describe("RunnerLookAround live sweep dispatch", () => {
     };
     expect(offlineJson.error.code).toBe("LOCAL_COMPUTER_OFFLINE");
   });
+
+  it("revokes Look Around Run Tokens when a sweep completes", async () => {
+    const computerRegistry = createTestLocalComputerRegistry();
+    computerRegistry.enroll({
+      computerId: target.computerId,
+      tenantId: target.tenantId,
+      ownerActorId: target.ownerActorId,
+    });
+    const revokeRunTokens = vi.fn(async () => undefined);
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 60_000,
+      computerRegistry,
+      agentCliCredentialIssuer: {
+        profile: (id) => ({
+          url: "https://teamhub.example",
+          tenantId: id.tenantId,
+          agentId: id.agentId,
+        }),
+        issue: async () => "current",
+        revokeRunTokens,
+      },
+    });
+    const sent: AgentToDaemonEnvelope[] = [];
+    const connection = await gateway.acceptConnection(
+      {
+        runnerId: target.computerId,
+        credentialGeneration: 0,
+        tenantOwners: [
+          { tenantId: target.tenantId, ownerActorId: target.ownerActorId },
+        ],
+      },
+      {
+        type: "runner.hello",
+        platform: "darwin",
+        protocol_version: "2",
+        daemon_version: "dev",
+        ...currentRunnerIdentity(),
+        capabilities: [...CURRENT_RUNNER_CAPABILITIES],
+        runner_id: target.computerId,
+        display_name: "Look Around Mac",
+        connection_nonce: "nonce-look-revoke",
+        sent_at: new Date().toISOString(),
+        runtimes: ["codex"],
+        runtime_diagnostics: runtimeDiagnostics(),
+        workspace_grants: [
+          {
+            grant_id: target.workspaceGrantId,
+            tenant_id: target.tenantId,
+            label: "Owner workspace",
+            mode: "workspace-write",
+            scope: "owner",
+          },
+        ],
+        agent_runners: [],
+        active_operations: [],
+      },
+      {
+        send: vi.fn(async (envelope: AgentToDaemonEnvelope) => {
+          sent.push(envelope);
+          if (envelope.type === "agent_runner.ensure") {
+            queueMicrotask(() => {
+              void connection.receive({
+                type: "agent_runner.state",
+                state: "ready",
+                protocol_version: "2",
+                command_id: envelope.command_id,
+                tenant_id: envelope.tenant_id,
+                registration_id: envelope.registration_id,
+                assignment_revision: envelope.assignment_revision,
+                runner_id: envelope.runner_id,
+                agent_id: envelope.agent_id,
+                connection_epoch: envelope.connection_epoch,
+                runner_revision: envelope.runner_revision,
+                runner_pid: 100,
+                cli_credential: {
+                  assignment_revision: envelope.assignment_revision,
+                  profile: {
+                    url: "https://teamhub.example",
+                    tenant_id: target.tenantId,
+                    agent_id: target.agentId,
+                  },
+                  sha256: "a".repeat(64),
+                },
+              });
+            });
+          }
+        }),
+        close: vi.fn(),
+      },
+    );
+    connections.push(connection);
+
+    const runPromise = gateway.runLookAroundSweep({
+      tenantId: target.tenantId,
+      ownerActorId: target.ownerActorId,
+      computerId: target.computerId,
+      agentId: target.agentId,
+      runId: "look-run-revoke-1",
+      runtimeType: "codex",
+      modelId: "codex-default",
+      workspaceGrantId: target.workspaceGrantId,
+      assignmentRevision: 1,
+      policyMode: "read_only_sweep",
+      prompt: "Inspect repo",
+      maxDurationSec: 60,
+    });
+    const start = await waitForOperationStart(sent);
+    await connection.receive({
+      type: "operation.accepted",
+      protocol_version: start.protocol_version,
+      host_access: start.host_access,
+      tenant_id: start.tenant_id,
+      registration_id: start.registration_id,
+      assignment_revision: start.assignment_revision,
+      runner_id: start.runner_id,
+      agent_id: start.agent_id,
+      operation_id: start.operation_id,
+      connection_epoch: start.connection_epoch,
+      runner_revision: start.runner_revision,
+      generation: start.generation,
+      execution_lease_id: start.execution_lease_id,
+      workspace_grant_id: start.workspace_grant_id,
+      runtime_type: start.runtime_type,
+      execution_context_key: start.execution_context_key,
+      runtime_instance_id: start.runtime_instance_id,
+      context_view_ref: start.context_view_ref,
+      seq: 1,
+      command_id: start.command_id,
+      runner_pid: 4242,
+    });
+    await connection.receive({
+      type: "operation.completed",
+      protocol_version: start.protocol_version,
+      host_access: start.host_access,
+      tenant_id: start.tenant_id,
+      registration_id: start.registration_id,
+      assignment_revision: start.assignment_revision,
+      runner_id: start.runner_id,
+      agent_id: start.agent_id,
+      operation_id: start.operation_id,
+      connection_epoch: start.connection_epoch,
+      runner_revision: start.runner_revision,
+      generation: start.generation,
+      execution_lease_id: start.execution_lease_id,
+      workspace_grant_id: start.workspace_grant_id,
+      runtime_type: start.runtime_type,
+      execution_context_key: start.execution_context_key,
+      runtime_instance_id: start.runtime_instance_id,
+      context_view_ref: start.context_view_ref,
+      seq: 2,
+      result: {
+        type: "run",
+        final_response: "Done",
+        session: { threadId: "thread-look-revoke" },
+      },
+    });
+    await runPromise;
+    expect(revokeRunTokens).toHaveBeenCalledWith(
+      { tenantId: target.tenantId, agentId: target.agentId },
+      { runId: "look-run-revoke-1" },
+      undefined,
+    );
+  });
 });

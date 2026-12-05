@@ -19,6 +19,10 @@ func (a *App) publicUploadAgentCLIDocumentAsset(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if p.IsReadOnlySweep() {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Document asset uploads are forbidden under read_only_sweep policy")
+		return
+	}
 	result, err := a.documents.CreateAgentAsset(c.Request.Context(), document.CreateAgentAssetInput{
 		TenantID: p.TenantID, AgentID: p.AgentID, DocumentID: documentID,
 		Filename: params.Filename, OperationID: params.OperationId,

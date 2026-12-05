@@ -13,9 +13,32 @@ func (s *Service) DeleteExpired(ctx context.Context) (int64, error) {
 		deleted, err := s.deleteExpiredBatch(ctx)
 		total += deleted
 		if err != nil || deleted < 100 {
+			if err != nil {
+				return total, err
+			}
+			break
+		}
+	}
+	for {
+		deleted, err := s.deleteExpiredRunTokensBatch(ctx)
+		total += deleted
+		if err != nil || deleted < 100 {
 			return total, err
 		}
 	}
+}
+
+func (s *Service) deleteExpiredRunTokensBatch(ctx context.Context) (int64, error) {
+	result, err := s.pool.Exec(ctx, `DELETE FROM agent_run_tokens WHERE jti IN (
+ SELECT rt.jti FROM agent_run_tokens rt
+ WHERE (rt.expires_at<=clock_timestamp() OR rt.revoked_at IS NOT NULL)
+   AND NOT EXISTS(SELECT 1 FROM command_replays receipt WHERE receipt.credential_id=rt.jti)
+ ORDER BY rt.issued_at LIMIT 100 FOR UPDATE OF rt SKIP LOCKED
+ )`)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 func (s *Service) deleteExpiredBatch(ctx context.Context) (int64, error) {

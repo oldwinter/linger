@@ -3,10 +3,13 @@ package agentconnectedapps
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"maps"
 	"strings"
 	"testing"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 )
@@ -109,5 +112,61 @@ func TestExternalNonOwnerForcesSponsorConfirmationAndWatermark(t *testing.T) {
 	}
 	if res.Confirmation.Card.Message == nil || !strings.Contains(res.Confirmation.Card.Message.Body, "asked by Alice via CodeBot") {
 		t.Fatalf("expected watermarked body visible on Sponsor confirmation card, got %+v", res.Confirmation.Card.Message)
+	}
+}
+
+type trackingAttributionResolver struct {
+	stubAttributionResolver
+	called bool
+}
+
+func (r *trackingAttributionResolver) ResolveExternalAttribution(context.Context, string, string, string, string) (ExternalAttribution, error) {
+	r.called = true
+	// Simulate a muted external thread where live DB lookup no longer sees taint.
+	return ExternalAttribution{ExternalNonOwner: false}, nil
+}
+
+func TestImmutableRunTokenExternalTaintPersistsAfterThreadMute(t *testing.T) {
+	resolver := &trackingAttributionResolver{}
+	svc := &Service{
+		externalAttribution: resolver,
+	}
+	auth := agentauth.Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_acme",
+			AgentActorID:   "actor_bot",
+			AgentID:        "agent_bot",
+			AgentType:      "general",
+			SponsorActorID: "actor_owner",
+		},
+		RoomID: "room_ext_1",
+		ExternalAttribution: agentauth.ExternalAttribution{
+			ExternalNonOwner: true,
+			AskerDisplayName: "External Charlie",
+			AgentDisplayName: "CodeBot",
+		},
+	}
+
+	attr, err := svc.resolveExecutionAttribution(t.Context(), auth)
+	if err != nil {
+		t.Fatalf("resolveExecutionAttribution() error = %v", err)
+	}
+	if !attr.ExternalNonOwner || attr.AskerDisplayName != "External Charlie" || attr.AgentDisplayName != "CodeBot" {
+		t.Fatalf("resolved attribution = %+v, want immutable Run Token taint", attr)
+	}
+	if resolver.called {
+		t.Fatal("immutable Run Token taint must not be downgraded by mutable DB lookup")
+	}
+
+	// Direct mail draft saves must remain blocked under immutable Run Token taint
+	// even on an always_allow connection.
+	conn := externalsource.AgentToolConnection{
+		ID:          "conn_gmail_1",
+		AppKey:      "gmail",
+		ToolkitSlug: "gmail",
+		WritePolicy: externalsource.WritePolicyAlwaysAllow,
+	}
+	if err := canDirectlySaveMailDraft(conn, attr); !errors.Is(err, agentauth.ErrForbidden) {
+		t.Fatalf("canDirectlySaveMailDraft under immutable external taint = %v, want ErrForbidden", err)
 	}
 }

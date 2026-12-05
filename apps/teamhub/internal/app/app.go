@@ -613,6 +613,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 
 func (a *App) registerAgentAuthorization() *agentauth.Service {
 	agentAuthorization := agentauth.New(a.pool)
+	agentAuthorization.SetSigningKey(a.signingKey)
 	agentAuthorization.SetConnectedApps(a.connectionProvidersConfigured)
 	agentAuthorization.SetConnectedAppAccountChecker(a.directGoogleActionConfigured)
 	a.agentAuth = agentAuthorization
@@ -749,7 +750,7 @@ func (a *App) registerAccounts(deps Deps) {
 	a.accounts = account.NewLifecycle(a.pool)
 	a.sessions = account.NewSessionsWithMaxLifetime(a.pool, a.cfg.EffectiveSessionMaxLifetime())
 	a.agentMessages = agentmessages.New(a.pool)
-	a.agentCredentials = agentcredential.New(a.pool)
+	a.agentCredentials = agentcredential.NewWithSigningKey(a.pool, a.signingKey)
 	a.tracking = reminder.NewTrackingService(a.pool)
 	a.canvas = agentconnectedapps.NewCanvas(a.documents, a.artifacts)
 	a.agentConnectedApps.SetCanvasReader(a.canvas)
@@ -1131,6 +1132,7 @@ func (a *App) routes() *gin.Engine {
 	engine.GET("/v0/document-previews/:token/*previewPath", a.serveDocumentPreview)
 	engine.HEAD("/v0/document-previews/:token/*previewPath", a.headDocumentPreview)
 	a.registerInternalSubscriptionSyncRoutes(engine)
+	a.registerInternalRunTokenRoutes(engine)
 	a.registerLocalMediaRoutes(engine)
 	a.registerContractRoutes(engine)
 	return engine

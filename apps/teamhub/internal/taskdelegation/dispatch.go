@@ -128,6 +128,13 @@ func (s *Service) Dispatch(
 		authorization.AgentActorID != preflight.AgentActorID {
 		return DispatchResult{}, ErrForbidden
 	}
+	taint, err := resolveExternalTaintInTx(ctx, queries, authorization, "")
+	if err != nil {
+		return DispatchResult{}, err
+	}
+	if taint.Tainted {
+		return DispatchResult{}, fmt.Errorf("%w: cross-Agent dispatch is forbidden in an external non-Owner context", ErrForbidden)
+	}
 	receipt, replay, err := agentauth.LookupReceipt(ctx, tx, authorization.Principal, dispatchAgentTool, input.InvocationID, requestHash)
 	if errors.Is(err, agentauth.ErrReceiptConflict) {
 		return DispatchResult{}, ErrIdempotencyConflict
