@@ -108,8 +108,9 @@ func TestRoomsBackgroundTaskBadgesAndRunningFilterBilingual(t *testing.T) {
 
 			// Verify 390px touch targets >= 44pt and accessible running-task announcement on rows.
 			foundRunningRow := false
+			rowActionsLabel := i18n.Tf("rooms.org.row_actions_a11y", map[string]any{"name": "Release Ops"})
 			for _, info := range tt.AccessAll() {
-				if info.Role == ui.RoleButton && strings.Contains(info.Name, "Release Ops") {
+				if info.Role == ui.RoleButton && strings.Contains(info.Name, "Release Ops") && info.Name != rowActionsLabel {
 					foundRunningRow = true
 					if !strings.Contains(info.Name, langCase.wantRowA1) {
 						t.Fatalf("expected Release Ops row a11y label to announce %q, got %q", langCase.wantRowA1, info.Name)

@@ -261,7 +261,7 @@ func SegmentedControl(c *ui.Context, selected *int, labels ...string) bool {
 				AlignItems(ui.Center).Justify(ui.Center).
 				Role(ui.RoleTab).Label(label).Checked(on)
 			seg.Children(func() {
-				inner := ui.Row(c).FillWidth().Height(36).PaddingX(padX).Radius(999).
+				inner := ui.Row(c).FillWidth().Height(36).PaddingX(padX).Radius(999).Clip().
 					Background(bg).AlignItems(ui.Center).Justify(ui.Center)
 				if on {
 					if t.Dark {
@@ -291,11 +291,23 @@ func SegmentedControl(c *ui.Context, selected *int, labels ...string) bool {
 // FilterPillBar renders a borderless horizontal pill filter strip: quiet ghost inactive
 // labels and a high-contrast monochrome active pill, wrapped in >=44pt touch targets.
 func FilterPillBar(c *ui.Context, selected *int, labels ...string) bool {
+	return filterPillBarStyled(c, selected, 6, 13, 13, labels...)
+}
+
+// CompactFilterPillBar renders a tighter horizontal pill filter strip tuned for
+// 4-tab bars with live counts (such as Live > Approvals inbox) so all labels fit
+// cleanly within 390px viewports without clipping the trailing pill while preserving
+// >=44pt touch targets and horizontal scrolling on narrower screens.
+func CompactFilterPillBar(c *ui.Context, selected *int, labels ...string) bool {
+	return filterPillBarStyled(c, selected, 4, 9, 12.5, labels...)
+}
+
+func filterPillBarStyled(c *ui.Context, selected *int, gap, padX, fontSize float32, labels ...string) bool {
 	t := c.Theme()
 	ex := theme.Extra(t)
 	changed := false
 	ui.ScrollHorizontal(c).FillWidth().Shrink(0).Children(func() {
-		ui.Row(c).Gap(6).Role(ui.RoleTabList).Children(func() {
+		ui.Row(c).Gap(gap).Role(ui.RoleTabList).Children(func() {
 			for i, label := range labels {
 				on := i == *selected
 				bg := ui.Transparent
@@ -308,7 +320,7 @@ func FilterPillBar(c *ui.Context, selected *int, labels ...string) bool {
 					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 					Role(ui.RoleTab).Label(label).Checked(on)
 				pill.Children(func() {
-					chip := ui.Row(c).Height(32).Padding(0, 13).Radius(999).
+					chip := ui.Row(c).Height(32).Padding(0, padX).Radius(999).
 						Background(bg).AlignItems(ui.Center).Justify(ui.Center)
 					if !on {
 						if pill.Pressed() {
@@ -316,7 +328,7 @@ func FilterPillBar(c *ui.Context, selected *int, labels ...string) bool {
 						}
 					}
 					chip.Children(func() {
-						txt := ui.Text(c, label).FontSize(13).TextColor(fg).NoWrap()
+						txt := ui.Text(c, label).FontSize(fontSize).TextColor(fg).NoWrap()
 						if on {
 							txt.FontWeight(600)
 						} else {

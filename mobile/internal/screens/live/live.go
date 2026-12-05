@@ -612,7 +612,7 @@ func (ctl *Controller) renderBackgroundTaskCard(c *ui.Context, task api.TenantRu
 	card.Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			components.AvatarBadge(c, agentName, 36)
-			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+			ui.Column(c).Grow(1).Basis(0).Clip().Gap(2).Children(func() {
 				ui.Text(c, agentName).FontSize(13.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
 				ui.Text(c, metaLine).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
 			})
@@ -642,7 +642,7 @@ func (ctl *Controller) renderBackgroundTaskCard(c *ui.Context, task api.TenantRu
 			}
 			canStop := !stopping && strings.TrimSpace(task.OriginRoomID) != "" && strings.TrimSpace(task.TaskID) != ""
 			stopBtn := components.DangerTouchButton(c, stopLbl, !canStop)
-			stopBtn.Label(i18n.Tf("live.bg_tasks.stop_a11y", map[string]any{"title": title}))
+			stopBtn.Shrink(0).Label(i18n.Tf("live.bg_tasks.stop_a11y", map[string]any{"title": title}))
 			if stopBtn.Clicked() && canStop {
 				ctl.mu.Lock()
 				ctl.stopBgTaskTarget = task
@@ -712,7 +712,7 @@ func (ctl *Controller) renderRunCard(c *ui.Context, run api.RoomRunStatus, roomN
 	card.Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(11).Children(func() {
 			components.AvatarBadge(c, run.Agent.DisplayName, 40)
-			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+			ui.Column(c).Grow(1).Basis(0).Clip().Gap(2).Children(func() {
 				ui.Text(c, run.Agent.DisplayName).FontSize(15.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(1)
 				ui.Text(c, i18n.Tf("live.run_meta", map[string]any{"room": rName, "elapsed": elapsed})).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
 			})
@@ -723,7 +723,7 @@ func (ctl *Controller) renderRunCard(c *ui.Context, run api.RoomRunStatus, roomN
 				renderDelegatedTaskBadge(c, delegatedTask, *specialist)
 			}
 		}
-		ui.Text(c, i18n.Tf("live.run_ordinal", map[string]any{"ordinal": run.EventOrdinal, "id": run.RunID})).FontSize(12).TextColor(theme.Extra(t).TextSubtle)
+		ui.Text(c, i18n.Tf("live.run_ordinal", map[string]any{"ordinal": run.EventOrdinal, "id": run.RunID})).FontSize(12).TextColor(theme.Extra(t).TextSubtle).MaxLines(1)
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
 			watchLabel := i18n.T("chat.view_run")
 			if run.Status == "active" {

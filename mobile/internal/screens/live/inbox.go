@@ -60,7 +60,7 @@ func (ctl *Controller) viewApprovalsInbox(c *ui.Context, snap state.Snapshot) {
 		snoozedLbl = i18n.Tf("live.inbox.snoozed_count", map[string]any{"count": snoozedCount})
 	}
 
-	if components.FilterPillBar(c, &filter, needsYouLbl, waitingLbl, runningLbl, snoozedLbl) {
+	if components.CompactFilterPillBar(c, &filter, needsYouLbl, waitingLbl, runningLbl, snoozedLbl) {
 		ctl.SelectInboxFilter(filter)
 	}
 
@@ -270,14 +270,14 @@ func (ctl *Controller) viewWaitingBucket(c *ui.Context, snap state.Snapshot, ite
 		components.ApplyCardElevation(card, t)
 		card.Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Row(c).Grow(1).Basis(0).Clip().AlignItems(ui.Center).Gap(6).Children(func() {
 					theme.IconBox(c, 14, t.Warning, theme.IconIssueWaiting)
-					ui.Text(c, fmt.Sprintf("#%d", wi.Number)).Font("monospace").FontSize(12).FontWeight(600).TextColor(ex.TextSubtle)
+					ui.Text(c, fmt.Sprintf("#%d", wi.Number)).Font("monospace").FontSize(12).FontWeight(600).TextColor(ex.TextSubtle).NoWrap().Shrink(0)
 					if entry.OriginRoomName != nil && strings.TrimSpace(*entry.OriginRoomName) != "" {
-						ui.Text(c, "\u00b7 "+strings.TrimSpace(*entry.OriginRoomName)).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+						ui.Text(c, "\u00b7 "+strings.TrimSpace(*entry.OriginRoomName)).FontSize(12).TextColor(t.TextMuted).Grow(1).Basis(0).MaxLines(1)
 					}
 				})
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 					if entry.NeedsApproval {
 						components.StatusPill(c, i18n.T("live.inbox.needs_approval_pill"), components.ToneDanger)
 					}
@@ -421,7 +421,7 @@ func (ctl *Controller) viewSnoozedCard(
 	card := ui.Column(c.Key("snoozed_"+key)).FillWidth().Background(t.Surface).Radius(18).Padding(16, 16).Gap(10)
 	components.ApplyCardElevation(card, t)
 	card.Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+		ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
 			components.StatusPill(c, kindBadge, components.ToneNeutral)
 			if snoozedUntil != nil && !snoozedUntil.IsZero() {
 				components.StatusPill(c, i18n.Tf("live.inbox.snoozed_until", map[string]any{
