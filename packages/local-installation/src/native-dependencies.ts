@@ -245,6 +245,10 @@ function safePath(name: string) {
       )
   );
 }
+function isAppleDoubleFile(relative: string): boolean {
+  const name = path.posix.basename(relative);
+  return name.startsWith("._") && name.length > 2;
+}
 const COMPONENT_HASH_CONCURRENCY = 32;
 const componentStampsFile = (directory: string) => `${directory}.verified.json`;
 
@@ -406,7 +410,9 @@ async function extractBundledTarVerified(options: {
               : "Unsupported";
       const relative = name.replace(/^\.\//, "").replace(/\/$/, "");
       if (!relative && type === "Directory") return true;
-      return options.admit(relative, type, entry.size);
+      if (!options.admit(relative, type, entry.size)) return false;
+      if (type === "File" && isAppleDoubleFile(relative)) return false;
+      return true;
     },
     transform: createTarFileHashTransform(streamedHashes),
   });
@@ -503,7 +509,10 @@ async function verifyCachedTree(
   directory: string,
   manifestFile: string,
   signal: AbortSignal,
-): Promise<void> {
+): Promise<{
+  hashes: Record<string, string>;
+  stamps: SettledStamps;
+}> {
   const manifestInfo = await lstat(manifestFile);
   if (!manifestInfo.isFile() || manifestInfo.isSymbolicLink())
     throw new Error("Unsafe native dependency cache manifest.");
@@ -558,6 +567,61 @@ async function verifyCachedTree(
   });
   if (hashed > 0 || !known)
     await writeSettledStamps(stampPath, manifestDigest, nextStamps);
+  return {
+    hashes: expected as Record<string, string>,
+    stamps: nextStamps,
+  };
+}
+
+/**
+ * Self-heals previously extracted macOS native components whose verified tarballs
+ * included AppleDouble `._*` sidecar files (for example `share/extension/._plpgsql.control`,
+ * which causes PostgreSQL's `pg_available_extensions` scan to fail with SQLSTATE 42601).
+ * Only called after `verifyCachedTree` confirms the existing cache is untampered.
+ */
+async function pruneVerifiedAppleDoubleFiles(
+  directory: string,
+  manifestFile: string,
+  verified: { hashes: Record<string, string>; stamps: SettledStamps },
+  signal: AbortSignal,
+): Promise<void> {
+  const keys = Object.keys(verified.hashes);
+  const stale = keys.filter((name) => isAppleDoubleFile(name));
+  if (stale.length === 0) return;
+
+  const nextHashes: Record<string, string> = {};
+  const nextStamps: SettledStamps = {};
+  for (const key of keys) {
+    if (isAppleDoubleFile(key)) continue;
+    nextHashes[key] = verified.hashes[key]!;
+    const stamp = verified.stamps[key];
+    if (stamp) nextStamps[key] = stamp;
+  }
+
+  const nextManifestBody = JSON.stringify(nextHashes);
+  const tempManifest = `${manifestFile}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tempManifest, nextManifestBody, {
+      mode: 0o600,
+      flag: "wx",
+    });
+    await runBounded(stale, COMPONENT_HASH_CONCURRENCY, async (name) => {
+      signal.throwIfAborted();
+      await rm(path.join(directory, name), { force: true });
+    });
+    signal.throwIfAborted();
+    await renameRetrying(tempManifest, manifestFile, { signal });
+    const nextManifestDigest = createHash("sha256")
+      .update(nextManifestBody)
+      .digest("hex");
+    await writeSettledStamps(
+      componentStampsFile(directory),
+      nextManifestDigest,
+      nextStamps,
+    );
+  } finally {
+    await rm(tempManifest, { force: true }).catch(() => undefined);
+  }
 }
 type Artifact = (
   | {
@@ -708,7 +772,17 @@ export async function acquireNativeArtifact(
         if (exists) {
           await privateDirectory(directory);
           const manifestFile = path.join(directory, ".simplex-files.json");
-          await verifyCachedTree(directory, manifestFile, signal);
+          const verified = await verifyCachedTree(
+            directory,
+            manifestFile,
+            signal,
+          );
+          await pruneVerifiedAppleDoubleFiles(
+            directory,
+            manifestFile,
+            verified,
+            signal,
+          );
           return directory;
         }
         const stage = path.join(base, `pending-${randomUUID()}`),
@@ -798,7 +872,10 @@ export async function acquireNativeArtifact(
                           : "Unsupported";
                   const relative = name.replace(/^\.\//, "").replace(/\/$/, "");
                   if (!relative && type === "Directory") return true;
-                  return admit(relative, type, entry.size);
+                  if (!admit(relative, type, entry.size)) return false;
+                  if (type === "File" && isAppleDoubleFile(relative))
+                    return false;
+                  return true;
                 },
               });
             }

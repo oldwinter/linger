@@ -119,13 +119,34 @@ const tar = () =>
   process.platform === "win32"
     ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe")
     : "tar";
+async function stripAppleDoubleFiles(directory) {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const full = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      await stripAppleDoubleFiles(full);
+    } else if (entry.name.startsWith("._") && entry.name.length > 2) {
+      await rm(full, { force: true });
+    }
+  }
+}
 export async function createRuntimeArchive(prefix, archive) {
   // cp gives every file a new inode and dereferences library/timezone aliases.
   // tar -h alone still emits hardlink entries, which secure clients reject.
+  // Strip AppleDouble sidecars and disable macOS xattr serialization so
+  // PostgreSQL's share/extension/*.control scans never fail on ._*.control.
   const staging = await mkdtemp(path.join(path.dirname(archive), ".archive-"));
   try {
     await cp(prefix, staging, { recursive: true, dereference: true });
-    run(tar(), ["-czf", archive, "-C", staging, "."], staging);
+    await stripAppleDoubleFiles(staging);
+    const args = [
+      ...(process.platform === "darwin" ? ["--no-mac-metadata"] : []),
+      "-czf",
+      archive,
+      "-C",
+      staging,
+      ".",
+    ];
+    run(tar(), args, staging, { COPYFILE_DISABLE: "1" });
   } finally {
     await rm(staging, { recursive: true, force: true });
   }

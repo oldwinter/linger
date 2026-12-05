@@ -127,3 +127,44 @@ it("publishes only regular files even when PostgreSQL installs hardlinked timezo
     rmSync(temporary, { recursive: true, force: true });
   }
 });
+
+it("excludes macOS AppleDouble metadata entries from published runtime archives", async () => {
+  const temporary = mkdtempSync(
+    path.join(os.tmpdir(), "postgres-appledouble-test-"),
+  );
+  try {
+    const prefix = path.join(temporary, "prefix");
+    const extDir = path.join(prefix, "share", "extension");
+    mkdirSync(extDir, { recursive: true });
+    const controlPath = path.join(extDir, "plpgsql.control");
+    writeFileSync(controlPath, "default_version = '1.0'\n");
+    writeFileSync(
+      path.join(extDir, "._plpgsql.control"),
+      Buffer.from([0x00, 0x05, 0x16, 0x07, 0x00, 0x02, 0x00, 0x00]),
+    );
+    if (process.platform === "darwin") {
+      const attr = spawnSync(
+        "xattr",
+        ["-w", "com.linger.appledouble.test", "1", controlPath],
+        { encoding: "utf8" },
+      );
+      expect(attr.status).toBe(0);
+    }
+    const archive = path.join(temporary, "runtime.tar.gz");
+    await createRuntimeArchive(prefix, archive);
+    const listing = spawnSync("tar", ["-tzf", archive], { encoding: "utf8" });
+    expect(listing.status).toBe(0);
+    const entries = listing.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    expect(entries.some((entry) => entry.endsWith("/plpgsql.control"))).toBe(
+      true,
+    );
+    expect(
+      entries.filter((entry) => path.posix.basename(entry).startsWith("._")),
+    ).toEqual([]);
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
+  }
+});
