@@ -100,4 +100,19 @@ func TestNavTabBadgeUrgencySemanticsAndNonAndroidMoreGate(t *testing.T) {
 	if specsPassive[state.TabMore].Badge != "1" {
 		t.Fatalf("TabMore Android update badge = %q, want '1'", specsPassive[state.TabMore].Badge)
 	}
+
+	// Case 3: Zero blocking Needs You items + zero active Meta runs + RunningTasks > 0 -> subtle dot only.
+	specsBgTasks := captureSpecs(state.Snapshot{
+		RunningTasks: []api.TenantRunningTask{
+			{TaskID: "bg_1", OriginRoomID: "r1", Status: api.TenantRunningTaskStatusRunning},
+		},
+	})
+	liveBgTasks := specsBgTasks[state.TabLive]
+	if liveBgTasks.Badge != "" || !liveBgTasks.BadgeDot {
+		t.Fatalf("TabLive running background tasks should render subtle dot only (Badge='', BadgeDot=true), got Badge=%q BadgeDot=%v",
+			liveBgTasks.Badge, liveBgTasks.BadgeDot)
+	}
+	if liveBgTasks.BadgeColor != ex.Brand {
+		t.Fatalf("TabLive background tasks dot color = %v, want Brand %v", liveBgTasks.BadgeColor, ex.Brand)
+	}
 }

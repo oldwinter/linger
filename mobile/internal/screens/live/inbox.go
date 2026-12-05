@@ -11,7 +11,6 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
-	"github.com/oldwinter/linger/mobile/internal/layout"
 	"github.com/oldwinter/linger/mobile/internal/state"
 	"github.com/oldwinter/linger/mobile/internal/theme"
 )
@@ -41,7 +40,7 @@ func (ctl *Controller) viewApprovalsInbox(c *ui.Context, snap state.Snapshot) {
 
 	needsYouCount := len(snap.PendingDecisions) + len(snap.BlockedTerminals) + len(failedRuns)
 	waitingCount := len(waitingItems)
-	runningCount := len(activeRuns)
+	runningCount := len(activeRuns) + len(snap.RunningTasks)
 	snoozedCount := len(snap.SnoozedDecisions) + len(snap.SnoozedWorkItems) + len(snap.SnoozedTerminals)
 
 	needsYouLbl := i18n.T("live.inbox.needs_you")
@@ -69,7 +68,7 @@ func (ctl *Controller) viewApprovalsInbox(c *ui.Context, snap state.Snapshot) {
 	case InboxFilterWaiting:
 		ctl.viewWaitingBucket(c, snap, waitingItems)
 	case InboxFilterRunning:
-		ctl.viewRunningBucket(c, activeRuns, roomNames, delegatedByRoom)
+		ctl.viewRunningBucket(c, snap.RunningTasks, activeRuns, roomNames, delegatedByRoom)
 	case InboxFilterSnoozed:
 		ctl.viewSnoozedBucket(c, snap)
 	default:
@@ -332,11 +331,12 @@ func (ctl *Controller) viewWaitingBucket(c *ui.Context, snap state.Snapshot, ite
 
 func (ctl *Controller) viewRunningBucket(
 	c *ui.Context,
+	runningTasks []api.TenantRunningTask,
 	activeRuns []api.RoomRunStatus,
 	roomNames map[string]string,
 	delegatedByRoom map[string]api.WorkItem,
 ) {
-	if len(activeRuns) == 0 {
+	if len(runningTasks) == 0 && len(activeRuns) == 0 {
 		components.EmptyState(c, theme.IconLive, i18n.T("live.runs_idle_title"),
 			i18n.T("live.runs_idle_body"),
 			i18n.T("common.refresh"), func() {
@@ -344,13 +344,7 @@ func (ctl *Controller) viewRunningBucket(
 			})
 		return
 	}
-	cols := 1
-	if layout.Of(c).Class == layout.ClassExpanded {
-		cols = 2
-	}
-	layout.TwoColumnCards(c, cols, 10, len(activeRuns), func(i int) {
-		ctl.renderRunCard(c, activeRuns[i], roomNames, delegatedByRoom)
-	})
+	ctl.renderRunsAndBackgroundTasks(c, runningTasks, activeRuns, roomNames, delegatedByRoom)
 }
 
 func (ctl *Controller) viewSnoozedBucket(c *ui.Context, snap state.Snapshot) {

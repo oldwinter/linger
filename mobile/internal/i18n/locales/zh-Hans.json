@@ -1964,5 +1964,21 @@
   "work.issues.assignees_optional": "负责人（可选）",
   "work.issues.source_room_optional": "来源房间（可选）",
   "work.issues.room_none": "不关联",
-  "switcher.diagnostics_toggle": "连接诊断"
+  "switcher.diagnostics_toggle": "连接诊断",
+  "state.toast.bg_task_cancel_requested": "已请求停止后台任务",
+  "rooms.a11y_row_running_tasks": "房间 {name}，{unread} 条未读，{tasks} 个任务运行中",
+  "rooms.bg_tasks_running": "{count} 任务运行中",
+  "rooms.bg_tasks_running_elapsed": "{count} 任务运行中 · {elapsed}",
+  "rooms.bg_tasks_waiting": "{count} 任务待批准",
+  "rooms.bg_tasks_waiting_elapsed": "{count} 任务待批准 · {elapsed}",
+  "live.bg_tasks.section_title": "后台任务 ({count})",
+  "live.runs.section_title": "活跃对话 ({count})",
+  "live.bg_tasks.origin_room": "来自 {room}",
+  "live.bg_tasks.meta": "来自 {room} · {elapsed}",
+  "live.bg_tasks.running_status": "运行中",
+  "live.bg_tasks.waiting_approval": "待批准",
+  "live.bg_tasks.stopping_btn": "停止中…",
+  "live.bg_tasks.stop_a11y": "停止任务 {title}",
+  "live.bg_tasks.open_room_a11y": "进入房间 {room}",
+  "live.bg_tasks.stop_confirm_body": "确定停止来自 {room} 的后台任务“{title}”？正在执行的后台工作将被中止。"
 }

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -421,11 +422,11 @@ func (ctl *Controller) resolveDefaultRoomID(snap state.Snapshot) string {
 			}
 		}
 	}
-	filtered := filterRooms(snap.Rooms, snap.WorkingRoomIDs, filter)
+	filtered := filterRooms(snap.Rooms, snap, filter)
 	if len(filtered) > 0 {
 		return filtered[0].ID
 	}
-	all := filterRooms(snap.Rooms, snap.WorkingRoomIDs, 0)
+	all := filterRooms(snap.Rooms, snap, 0)
 	if len(all) > 0 {
 		return all[0].ID
 	}
@@ -578,7 +579,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 				ctl.SetFilter(filter)
 			}
 
-			filtered := filterRoomsByQuery(filterRooms(snap.Rooms, snap.WorkingRoomIDs, filter), ctl.roomSearchQuery)
+			filtered := filterRoomsByQuery(filterRooms(snap.Rooms, snap, filter), ctl.roomSearchQuery)
 			if len(filtered) == 0 {
 				components.EmptyState(c, theme.IconRooms, i18n.T("rooms.empty_filtered_title"),
 					i18n.T("rooms.empty_filtered_body"), i18n.T("rooms.show_all"), func() {
@@ -596,6 +597,7 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 						components.InsetDivider(c, 64)
 					}
 					working := snap.WorkingRoomIDs[rm.ID]
+					bgTasks := snap.RunningTasksForRoom(rm.ID)
 					pinned := rm.PinnedAt != nil
 					left := rm.Participation != nil && *rm.Participation == "left"
 					pinLabel := i18n.T("rooms.action.pin")
@@ -647,14 +649,22 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 						if inSplitPane {
 							rowPadH = 8
 						}
+						rowLabel := i18n.Tf("rooms.a11y_row", map[string]any{"name": rm.Name, "unread": rm.UnreadMessageCount})
+						if len(bgTasks) > 0 {
+							rowLabel = i18n.Tf("rooms.a11y_row_running_tasks", map[string]any{
+								"name":   rm.Name,
+								"unread": rm.UnreadMessageCount,
+								"tasks":  len(bgTasks),
+							})
+						}
 						row := ui.Row(c).FillWidth().MinHeight(70).Padding(12, rowPadH).Gap(13).
 							Radius(14).Background(rowBg).AlignItems(ui.Center).
-							Role(ui.RoleButton).Label(i18n.Tf("rooms.a11y_row", map[string]any{"name": rm.Name, "unread": rm.UnreadMessageCount}))
+							Role(ui.RoleButton).Label(rowLabel)
 						if row.Pressed() {
 							row.Background(t.SurfaceHover)
 						}
 						row.Children(func() {
-							renderRoomAvatarMosaic(c, rm, working, rowBg)
+							renderRoomAvatarMosaic(c, rm, working, bgTasks, rowBg)
 							ui.Column(c).Grow(1).Basis(0).Gap(4).Children(func() {
 								ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 									ui.Row(c).Grow(1).Basis(0).AlignItems(ui.Center).Gap(5).Children(func() {
@@ -684,11 +694,15 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 										})
 									}
 								})
-								if working || left {
+								if working || len(bgTasks) > 0 || left {
 									ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Gap(6).Padding(1, 0, 0, 0).Children(func() {
 										if working {
 											workLbl := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(i18n.T("rooms.working_dot")), "●"))
 											components.StatusDotPill(c, workLbl, components.ToneBrand)
+										}
+										if len(bgTasks) > 0 {
+											pillLbl, pillTone := roomRunningTasksBadge(bgTasks)
+											components.StatusDotPill(c, pillLbl, pillTone)
 										}
 										if left {
 											components.StatusDotPill(c, i18n.T("rooms.snoozed"), components.ToneNeutral)
@@ -707,17 +721,24 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 	})
 }
 
-func renderRoomAvatarMosaic(c *ui.Context, rm api.RoomListItem, working bool, haloBg ui.Color) {
+func renderRoomAvatarMosaic(c *ui.Context, rm api.RoomListItem, working bool, bgTasks []api.TenantRunningTask, haloBg ui.Color) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 	wrap := ui.Box(c).Size(46, 46).Shrink(0)
-	if working {
+	if working || len(bgTasks) > 0 {
+		dotCol := ex.Brand
+		if !working {
+			dotCol = t.Success
+			if allTasksWaitingApproval(bgTasks) {
+				dotCol = t.Warning
+			}
+		}
 		wrap.DrawOver(func(p *ui.Painter, r ui.Rect) {
 			dot := float32(9.5)
 			cx := r.X + r.W - 4
 			cy := r.Y + r.H - 4
 			p.Fill(ui.Rect{X: cx - dot/2 - 2.2, Y: cy - dot/2 - 2.2, W: dot + 4.4, H: dot + 4.4}, haloBg, (dot+4.4)/2)
-			p.Fill(ui.Rect{X: cx - dot/2, Y: cy - dot/2, W: dot, H: dot}, ex.Brand, dot/2)
+			p.Fill(ui.Rect{X: cx - dot/2, Y: cy - dot/2, W: dot, H: dot}, dotCol, dot/2)
 		})
 	}
 	wrap.Children(func() {
@@ -971,7 +992,49 @@ func (ctl *Controller) decisionStateFor(decisionID string) *components.DecisionC
 	return st
 }
 
-func filterRooms(rooms []api.RoomListItem, working map[string]bool, filter int) []api.RoomListItem {
+func allTasksWaitingApproval(tasks []api.TenantRunningTask) bool {
+	if len(tasks) == 0 {
+		return false
+	}
+	for _, task := range tasks {
+		if !task.IsWaitingForApproval() {
+			return false
+		}
+	}
+	return true
+}
+
+func roomRunningTasksBadge(tasks []api.TenantRunningTask) (string, components.Tone) {
+	allWaiting := allTasksWaitingApproval(tasks)
+	var earliest time.Time
+	for _, task := range tasks {
+		if !task.StartedAt.IsZero() && (earliest.IsZero() || task.StartedAt.Before(earliest)) {
+			earliest = task.StartedAt
+		}
+	}
+	tone := components.ToneSuccess
+	if allWaiting {
+		tone = components.ToneWarning
+	}
+	args := map[string]any{"count": len(tasks)}
+	if !earliest.IsZero() {
+		sec := int64(time.Since(earliest).Seconds())
+		if sec < 0 {
+			sec = 0
+		}
+		args["elapsed"] = i18n.FormatElapsed(sec)
+		if allWaiting {
+			return i18n.Tf("rooms.bg_tasks_waiting_elapsed", args), tone
+		}
+		return i18n.Tf("rooms.bg_tasks_running_elapsed", args), tone
+	}
+	if allWaiting {
+		return i18n.Tf("rooms.bg_tasks_waiting", args), tone
+	}
+	return i18n.Tf("rooms.bg_tasks_running", args), tone
+}
+
+func filterRooms(rooms []api.RoomListItem, snap state.Snapshot, filter int) []api.RoomListItem {
 	out := make([]api.RoomListItem, 0, len(rooms))
 	for _, rm := range rooms {
 		if rm.Kind == "thread" {
@@ -983,7 +1046,7 @@ func filterRooms(rooms []api.RoomListItem, working map[string]bool, filter int) 
 				continue
 			}
 		case 2:
-			if !working[rm.ID] {
+			if !snap.HasRoomRunningActivity(rm.ID) {
 				continue
 			}
 		case 3:

@@ -146,6 +146,8 @@ func StatusLabel(raw string) string {
 		return T("status.pending")
 	case "waiting":
 		return T("status.waiting")
+	case "waiting_for_approval":
+		return T("live.bg_tasks.waiting_approval")
 	case "requested":
 		return T("status.requested")
 	case "approved":
