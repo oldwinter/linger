@@ -247,6 +247,7 @@ func TestSubmitVoiceCompanionBargeInCommitsMessageAndOptionalAudio(t *testing.T)
 		},
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
+	stubLocalAiLabAccess(t, nil, "acc_owner")
 	session := localAiTestSessionFor("acc_owner", "actor_human", "ten_1")
 
 	var capturedTargetActor string
@@ -318,6 +319,38 @@ func TestSubmitVoiceCompanionBargeInCommitsMessageAndOptionalAudio(t *testing.T)
 	}
 	if djSpeakCalls != 1 || lastDjPayload["event_kind"] != "briefing_ack" || lastDjPayload["locale"] != "en" {
 		t.Fatalf("unexpected dj/speak call count=%d payload=%+v", djSpeakCalls, lastDjPayload)
+	}
+
+	// 1b. Non-host-owner with include_audio=true degrades to text-only and never calls dj/speak.
+	memberSession := localAiTestSessionFor("acc_member", "actor_member", "ten_1")
+	cMember, recMember := localAiTestContextWithSession(
+		http.MethodPost,
+		"/v0/tenants/ten_1/voice-companion/barge-in",
+		httpapi.VoiceCompanionBargeInRequest{
+			BriefingId:   "brief_1",
+			ChapterTitle: "Opening & While You Were Away",
+			Utterance:    "Draft a follow-up asking Sam about the benchmark.",
+			IncludeAudio: &includeAudio,
+		},
+		gin.Params{{Key: "tenantId", Value: "ten_1"}},
+		memberSession,
+	)
+	a.submitVoiceCompanionBargeIn(cMember)
+	if recMember.Code != http.StatusOK {
+		t.Fatalf("non-host barge-in status=%d want 200 (body=%s)", recMember.Code, recMember.Body.String())
+	}
+	var memberResp httpapi.VoiceCompanionBargeInResponse
+	if err := json.Unmarshal(recMember.Body.Bytes(), &memberResp); err != nil {
+		t.Fatalf("decode non-host response: %v", err)
+	}
+	if memberResp.AcknowledgementText != voiceCompanionBargeInAckEN {
+		t.Fatalf("non-host ack=%q want %q", memberResp.AcknowledgementText, voiceCompanionBargeInAckEN)
+	}
+	if memberResp.AcknowledgementAudioBase64 != nil || memberResp.ContentType != nil {
+		t.Fatalf("non-host must not receive host voice audio, got %+v", memberResp)
+	}
+	if djSpeakCalls != 1 {
+		t.Fatalf("non-host triggered extra dj/speak calls: got %d want 1", djSpeakCalls)
 	}
 
 	// 2. Chinese barge-in to an explicit target_actor_id, with local TTS offline -> still returns 200 without audio.

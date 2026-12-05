@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -31,7 +32,7 @@ const (
 
 	// DefaultLiveActivityAttributesType is the iOS ActivityAttributes Swift
 	// type name sent on Live Activity start.
-	DefaultLiveActivityAttributesType = "PocketHandoffAttributes"
+	DefaultLiveActivityAttributesType = "PocketHandoffActivityAttributes"
 
 	// DefaultLiveActivityMinUpdateGap bounds routine Live Activity progress
 	// updates per phone so rapid state ticks stay well within Relay's rate
@@ -201,6 +202,8 @@ func SanitizeLiveActivityLabel(raw string) string {
 		switch {
 		case r == '\n' || r == '\r' || r == '\t' || r == '\u2028' || r == '\u2029':
 			b.WriteByte(' ')
+		case r == 0x061C || r == 0x200E || r == 0x200F || (r >= 0x202A && r <= 0x202E) || (r >= 0x2066 && r <= 0x2069):
+			continue
 		case r < 0x20 || r == 0x7f || unicode.IsControl(r):
 			continue
 		default:
@@ -268,8 +271,9 @@ func SanitizeLiveActivityContentState(in LiveActivityContentState) LiveActivityC
 
 // SelectLiveActivityGrant picks the appropriate sealed grant for event:
 //   - "start" prefers push_to_start_grant, falling back to Android FCM push_grant.
-//   - "update" and "end" prefer active_activity_grant, falling back to
-//     push_to_start_grant and then Android FCM push_grant.
+//   - "update" and "end" use active_activity_grant on iOS (never falling back to
+//     push_to_start_grant, which APNs rejects with BadDeviceToken and would
+//     evict a valid push-to-start grant), falling back to Android FCM push_grant.
 func SelectLiveActivityGrant(event string, target store.ListLiveActivityTargetsForAccountRow) SelectedLiveActivityGrant {
 	if !target.HandoffEnabled {
 		return SelectedLiveActivityGrant{}
@@ -289,9 +293,6 @@ func SelectLiveActivityGrant(event string, target store.ListLiveActivityTargetsF
 		if g := strings.TrimSpace(target.ActiveActivityGrant); g != "" {
 			return SelectedLiveActivityGrant{Grant: g, Kind: LiveActivityGrantKindActivityUpdate}
 		}
-		if g := strings.TrimSpace(target.PushToStartGrant); g != "" {
-			return SelectedLiveActivityGrant{Grant: g, Kind: LiveActivityGrantKindPushToStart}
-		}
 		if isAndroid {
 			if g := strings.TrimSpace(target.PushGrant); g != "" {
 				return SelectedLiveActivityGrant{Grant: g, Kind: LiveActivityGrantKindAndroidFallback}
@@ -301,14 +302,47 @@ func SelectLiveActivityGrant(event string, target store.ListLiveActivityTargetsF
 	return SelectedLiveActivityGrant{}
 }
 
-// ResolveLiveActivityServiceURL returns targetURL when it is a valid https URL,
-// otherwise falling back to defaultURL when it is a valid https URL.
-func ResolveLiveActivityServiceURL(targetURL, defaultURL string) string {
-	if u := strings.TrimSpace(targetURL); strings.HasPrefix(u, "https://") {
-		return u
+func parseHTTPSPushServiceURL(raw string) (*url.URL, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false
 	}
-	if u := strings.TrimSpace(defaultURL); strings.HasPrefix(u, "https://") {
-		return u
+	parsed, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, false
+	}
+	return parsed, true
+}
+
+// ResolveLiveActivityServiceURL validates targetURL and defaultURL as HTTPS
+// push service URLs without credentials/query/fragments. When defaultURL is
+// configured, a non-empty targetURL must match defaultURL's scheme and host
+// before Live Activity delivery is permitted.
+func ResolveLiveActivityServiceURL(targetURL, defaultURL string) string {
+	trimmedDefault := strings.TrimSpace(defaultURL)
+	trimmedTarget := strings.TrimSpace(targetURL)
+	parsedDefault, hasDefault := parseHTTPSPushServiceURL(trimmedDefault)
+	parsedTarget, hasTarget := parseHTTPSPushServiceURL(trimmedTarget)
+
+	if trimmedDefault != "" {
+		if !hasDefault {
+			return ""
+		}
+		if trimmedTarget == "" {
+			return parsedDefault.String()
+		}
+		if !hasTarget {
+			return ""
+		}
+		if !strings.EqualFold(parsedTarget.Scheme, parsedDefault.Scheme) ||
+			!strings.EqualFold(parsedTarget.Host, parsedDefault.Host) {
+			return ""
+		}
+		return parsedTarget.String()
+	}
+	if hasTarget {
+		return parsedTarget.String()
 	}
 	return ""
 }
@@ -497,11 +531,28 @@ func (w *Worker) recordLiveActivitySent(phoneID, event, state, digest string, no
 		delete(w.liveActivityThrottle, phoneID)
 		return
 	}
-	if len(w.liveActivityThrottle) >= maxThrottleEntries {
+	if _, exists := w.liveActivityThrottle[phoneID]; !exists && len(w.liveActivityThrottle) >= maxThrottleEntries {
 		for k, v := range w.liveActivityThrottle {
 			if now.Sub(v.lastSentAt) > throttleSweepRetention {
 				delete(w.liveActivityThrottle, k)
 			}
+		}
+		// Enforce a strict cap even under rapid bursts within the retention window.
+		for len(w.liveActivityThrottle) >= maxThrottleEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, v := range w.liveActivityThrottle {
+				if first || v.lastSentAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.lastSentAt
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(w.liveActivityThrottle, oldestKey)
 		}
 	}
 	w.liveActivityThrottle[phoneID] = liveActivityThrottleEntry{

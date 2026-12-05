@@ -53,6 +53,8 @@ const MAX_HTTP_BODY_BYTES = Math.ceil(MAX_REFERENCE_AUDIO_BYTES * 1.4) + 65_536;
 export const MAX_TRANSCRIBE_AUDIO_BYTES = 12 * 1024 * 1024;
 export const MAX_TRANSCRIBE_AUDIO_DURATION_SEC = 60;
 export const DEFAULT_BOT_FM_DJ_COOLDOWN_MS = 90_000;
+export const DEFAULT_MAX_CACHED_BRIEFINGS = 3;
+export const DEFAULT_MAX_CACHED_AUDIO_BYTES = 64 * 1024 * 1024;
 const DEFAULT_ASR_TRANSCRIBE_TIMEOUT_MS = 30_000;
 
 export interface CompanionHttpRequest {
@@ -96,6 +98,8 @@ export interface VoiceCompanionServiceOptions {
   readonly fetchImpl?: typeof fetch;
   readonly djCooldownMs?: number;
   readonly asrTimeoutMs?: number;
+  readonly maxCachedBriefings?: number;
+  readonly maxCachedAudioBytes?: number;
   readonly meetingCoachOptions?: Omit<
     MeetingCoachOptions,
     "asrEndpointUrl" | "llmClient" | "logger"
@@ -375,11 +379,15 @@ export class VoiceCompanionService {
   readonly #fetchImpl: typeof fetch;
   readonly #djCooldownMs: number;
   readonly #asrTimeoutMs: number;
+  readonly #maxCachedBriefings: number;
+  readonly #maxCachedAudioBytes: number;
   readonly #authToken?: string;
   readonly #now: () => Date;
   readonly #logger: JsonLogger;
   readonly #playbackByBriefingId = new Map<string, CommutePlaybackController>();
   readonly #chapterAudioByBriefingId = new Map<string, Map<number, Buffer>>();
+  readonly #audioBytesByBriefingId = new Map<string, number>();
+  #totalCachedAudioBytes = 0;
   #latestBriefingId: string | null = null;
   #lastDjDropAtMs: number | null = null;
 
@@ -397,6 +405,14 @@ export class VoiceCompanionService {
     this.#djCooldownMs = options.djCooldownMs ?? DEFAULT_BOT_FM_DJ_COOLDOWN_MS;
     this.#asrTimeoutMs =
       options.asrTimeoutMs ?? DEFAULT_ASR_TRANSCRIBE_TIMEOUT_MS;
+    this.#maxCachedBriefings = Math.max(
+      1,
+      Math.floor(options.maxCachedBriefings ?? DEFAULT_MAX_CACHED_BRIEFINGS),
+    );
+    this.#maxCachedAudioBytes = Math.max(
+      1,
+      Math.floor(options.maxCachedAudioBytes ?? DEFAULT_MAX_CACHED_AUDIO_BYTES),
+    );
     this.#now = options.now ?? (() => new Date());
     this.#logger =
       options.logger ?? createVoiceCompanionLogger("voice-companion-service");
@@ -446,13 +462,29 @@ export class VoiceCompanionService {
     options: { readonly includeAudio?: boolean } = {},
   ): BriefingSessionView | null {
     if (!this.#latestBriefingId) return null;
-    const controller = this.#playbackByBriefingId.get(this.#latestBriefingId);
+    const briefingId = this.#latestBriefingId;
+    const controller = this.#playbackByBriefingId.get(briefingId);
     if (!controller) return null;
+    this.#touchBriefingCache(briefingId);
     const includeAudio = options.includeAudio ?? true;
+    const audioByChapter = includeAudio
+      ? this.#chapterAudioByBriefingId.get(briefingId)
+      : undefined;
+    const manifest: BriefingPodcastManifest = includeAudio
+      ? {
+          ...controller.manifest,
+          chapters: controller.manifest.chapters.map((chapter) => {
+            const buf = audioByChapter?.get(chapter.index);
+            if (!buf || buf.byteLength === 0) return chapter;
+            return {
+              ...chapter,
+              audioBase64: buf.toString("base64"),
+            };
+          }),
+        }
+      : controller.manifest;
     return {
-      manifest: includeAudio
-        ? controller.manifest
-        : stripBriefingAudio(controller.manifest),
+      manifest,
       playback: controller.getState(),
     };
   }
@@ -480,34 +512,125 @@ export class VoiceCompanionService {
       });
     }
 
-    let audioByChapter = this.#chapterAudioByBriefingId.get(resolvedId);
+    const audioByChapter = this.#chapterAudioByBriefingId.get(resolvedId);
     const cached = audioByChapter?.get(chapterIndex);
     if (cached && cached.byteLength > 0) {
       return cached;
     }
 
-    const chapter = controller.manifest.chapters[chapterIndex];
-    if (!chapter?.audioBase64) {
-      throw new VoiceCompanionError({
-        code: "not_found",
-        message: `Chapter ${chapterIndex} in briefing "${resolvedId}" has no synthesized audio.`,
-        details: { briefing_id: resolvedId, chapter_index: chapterIndex },
-      });
+    throw new VoiceCompanionError({
+      code: "not_found",
+      message: `Chapter ${chapterIndex} in briefing "${resolvedId}" has no synthesized audio.`,
+      details: { briefing_id: resolvedId, chapter_index: chapterIndex },
+    });
+  }
+
+  #touchBriefingCache(briefingId: string): void {
+    const controller = this.#playbackByBriefingId.get(briefingId);
+    if (controller) {
+      this.#playbackByBriefingId.delete(briefingId);
+      this.#playbackByBriefingId.set(briefingId, controller);
     }
-    const decoded = Buffer.from(chapter.audioBase64, "base64");
-    if (decoded.byteLength === 0) {
-      throw new VoiceCompanionError({
-        code: "not_found",
-        message: `Chapter ${chapterIndex} in briefing "${resolvedId}" has empty audio.`,
-        details: { briefing_id: resolvedId, chapter_index: chapterIndex },
-      });
+    const audio = this.#chapterAudioByBriefingId.get(briefingId);
+    if (audio) {
+      this.#chapterAudioByBriefingId.delete(briefingId);
+      this.#chapterAudioByBriefingId.set(briefingId, audio);
     }
-    if (!audioByChapter) {
-      audioByChapter = new Map<number, Buffer>();
-      this.#chapterAudioByBriefingId.set(resolvedId, audioByChapter);
+    const bytes = this.#audioBytesByBriefingId.get(briefingId);
+    if (bytes !== undefined) {
+      this.#audioBytesByBriefingId.delete(briefingId);
+      this.#audioBytesByBriefingId.set(briefingId, bytes);
     }
-    audioByChapter.set(chapterIndex, decoded);
-    return decoded;
+  }
+
+  #deleteBriefingCacheEntry(briefingId: string): void {
+    this.#playbackByBriefingId.delete(briefingId);
+    this.#chapterAudioByBriefingId.delete(briefingId);
+    const bytes = this.#audioBytesByBriefingId.get(briefingId) ?? 0;
+    this.#audioBytesByBriefingId.delete(briefingId);
+    this.#totalCachedAudioBytes = Math.max(
+      0,
+      this.#totalCachedAudioBytes - bytes,
+    );
+    if (this.#latestBriefingId === briefingId) {
+      let newest: string | null = null;
+      for (const id of this.#playbackByBriefingId.keys()) {
+        newest = id;
+      }
+      this.#latestBriefingId = newest;
+    }
+  }
+
+  #storeBriefingCache(
+    manifest: BriefingPodcastManifest,
+  ): CommutePlaybackController {
+    if (this.#playbackByBriefingId.has(manifest.id)) {
+      this.#deleteBriefingCacheEntry(manifest.id);
+    }
+
+    // Store decoded chapter WAV buffers once and strip redundant audioBase64
+    // strings from the long-lived playback controller manifest.
+    const chapterAudio = new Map<number, Buffer>();
+    let briefingBytes = 0;
+    for (const chapter of manifest.chapters) {
+      if (chapter.audioBase64) {
+        const wavBuffer = Buffer.from(chapter.audioBase64, "base64");
+        if (wavBuffer.byteLength > 0) {
+          chapterAudio.set(chapter.index, wavBuffer);
+          briefingBytes += wavBuffer.byteLength;
+        }
+      }
+    }
+
+    const strippedManifest = stripBriefingAudio(manifest);
+    const controller = new CommutePlaybackController(strippedManifest, {
+      nowMs: () => this.#now().getTime(),
+    });
+
+    this.#playbackByBriefingId.set(manifest.id, controller);
+    this.#chapterAudioByBriefingId.set(manifest.id, chapterAudio);
+    this.#audioBytesByBriefingId.set(manifest.id, briefingBytes);
+    this.#totalCachedAudioBytes += briefingBytes;
+    this.#latestBriefingId = manifest.id;
+
+    // Enforce bounded LRU entry count and total cached audio byte budget.
+    for (const candidateId of Array.from(this.#playbackByBriefingId.keys())) {
+      if (candidateId === manifest.id) {
+        break;
+      }
+      if (
+        this.#playbackByBriefingId.size <= this.#maxCachedBriefings &&
+        this.#totalCachedAudioBytes <= this.#maxCachedAudioBytes
+      ) {
+        break;
+      }
+      this.#deleteBriefingCacheEntry(candidateId);
+    }
+
+    // If a single briefing exceeds the byte budget on its own, trim excess
+    // chapter buffers from the tail so total resident audio never exceeds cap.
+    if (this.#totalCachedAudioBytes > this.#maxCachedAudioBytes) {
+      const chaptersDesc = Array.from(chapterAudio.keys()).sort(
+        (a, b) => b - a,
+      );
+      for (const chapterIdx of chaptersDesc) {
+        if (this.#totalCachedAudioBytes <= this.#maxCachedAudioBytes) {
+          break;
+        }
+        const removed = chapterAudio.get(chapterIdx);
+        if (removed) {
+          chapterAudio.delete(chapterIdx);
+          briefingBytes = Math.max(0, briefingBytes - removed.byteLength);
+          this.#totalCachedAudioBytes = Math.max(
+            0,
+            this.#totalCachedAudioBytes - removed.byteLength,
+          );
+        }
+      }
+      this.#audioBytesByBriefingId.set(manifest.id, briefingBytes);
+    }
+
+    return controller;
   }
 
   async transcribeAudioClip(input: {
@@ -577,6 +700,7 @@ export class VoiceCompanionService {
       response = await this.#fetchImpl(targetUrl, {
         method: "POST",
         body: form,
+        redirect: "error",
         signal: controller.signal,
       });
     } catch (cause) {
@@ -743,6 +867,7 @@ export class VoiceCompanionService {
         details: { briefing_id: briefingId },
       });
     }
+    this.#touchBriefingCache(briefingId);
     return controller;
   }
 
@@ -861,21 +986,7 @@ export class VoiceCompanionService {
           anotherMeProfileId: body.anotherMeProfileId,
           synthesizeAudio: body.synthesizeAudio,
         });
-        const controller = new CommutePlaybackController(manifest, {
-          nowMs: () => this.#now().getTime(),
-        });
-        this.#playbackByBriefingId.set(manifest.id, controller);
-        const chapterAudio = new Map<number, Buffer>();
-        for (const chapter of manifest.chapters) {
-          if (chapter.audioBase64) {
-            chapterAudio.set(
-              chapter.index,
-              Buffer.from(chapter.audioBase64, "base64"),
-            );
-          }
-        }
-        this.#chapterAudioByBriefingId.set(manifest.id, chapterAudio);
-        this.#latestBriefingId = manifest.id;
+        const controller = this.#storeBriefingCache(manifest);
         return jsonResponse(201, {
           manifest,
           playback: controller.getState(),
@@ -1209,6 +1320,9 @@ export function createCompanionHttpHandler(
           requestId,
           authorization: request.headers.authorization,
         });
+        if (response.destroyed || response.writableEnded) {
+          return;
+        }
         response.writeHead(result.status, result.headers);
         if (Buffer.isBuffer(result.body) || result.body instanceof Uint8Array) {
           response.end(result.body);
@@ -1218,6 +1332,13 @@ export function createCompanionHttpHandler(
           response.end(JSON.stringify(result.body));
         }
       } catch (error) {
+        if (response.destroyed || response.writableEnded) {
+          return;
+        }
+        if (response.headersSent) {
+          response.end();
+          return;
+        }
         const fallback =
           error instanceof VoiceCompanionError
             ? errorResponse(

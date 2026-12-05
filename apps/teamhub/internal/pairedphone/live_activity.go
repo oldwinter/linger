@@ -2,6 +2,7 @@ package pairedphone
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -120,8 +121,8 @@ func (s *Service) ClearLiveActivityGrant(ctx context.Context, phoneID, tokenKind
 //   - "locked" with active_count == 0 && needs_you_count == 0 never enqueues a push.
 //   - "locked" with active_count > 0 || needs_you_count > 0 enqueues "start" when
 //     at least one approved paired phone holds an eligible grant.
-//   - "unlocked" enqueues "end" to immediately dismiss active Live Activities on
-//     eligible paired phones.
+//   - "unlocked" checks prior handoff_active before enqueuing "end" to
+//     immediately dismiss active Live Activities on eligible paired phones.
 func (s *Service) RecordAndDispatchDesktopHandoff(
 	ctx context.Context,
 	input DesktopHandoffDispatchInput,
@@ -209,11 +210,15 @@ func (s *Service) RecordAndDispatchDesktopHandoff(
 		}, nil
 
 	case "unlocked":
-		targets, err := q.ListLiveActivityTargetsForAccount(ctx, input.AccountID)
-		if err != nil {
-			return DesktopHandoffDispatchResult{}, fmt.Errorf("list live activity targets: %w", err)
+		prevState, prevErr := q.GetDesktopHandoffState(ctx, store.GetDesktopHandoffStateParams{
+			AccountID:  input.AccountID,
+			ComputerID: computerID,
+		})
+		if prevErr != nil && !errors.Is(prevErr, pgx.ErrNoRows) {
+			return DesktopHandoffDispatchResult{}, fmt.Errorf("read desktop handoff state: %w", prevErr)
 		}
-		hasTarget := mobilepush.HasEligibleLiveActivityTarget(targets, mobilepush.LiveActivityEventEnd, input.DefaultPushServiceURL)
+		wasActive := prevErr == nil && prevState.HandoffActive
+
 		if err := q.UpsertDesktopHandoffState(ctx, store.UpsertDesktopHandoffStateParams{
 			AccountID:     input.AccountID,
 			ComputerID:    computerID,
@@ -223,6 +228,22 @@ func (s *Service) RecordAndDispatchDesktopHandoff(
 		}); err != nil {
 			return DesktopHandoffDispatchResult{}, fmt.Errorf("record unlocked desktop handoff state: %w", err)
 		}
+		if !wasActive {
+			if err := tx.Commit(ctx); err != nil {
+				return DesktopHandoffDispatchResult{}, fmt.Errorf("commit inactive unlocked desktop handoff state: %w", err)
+			}
+			return DesktopHandoffDispatchResult{
+				HandoffTriggered: false,
+				Action:           "noop",
+				Reason:           "not_active",
+			}, nil
+		}
+
+		targets, err := q.ListLiveActivityTargetsForAccount(ctx, input.AccountID)
+		if err != nil {
+			return DesktopHandoffDispatchResult{}, fmt.Errorf("list live activity targets: %w", err)
+		}
+		hasTarget := mobilepush.HasEligibleLiveActivityTarget(targets, mobilepush.LiveActivityEventEnd, input.DefaultPushServiceURL)
 		if !hasTarget {
 			if err := tx.Commit(ctx); err != nil {
 				return DesktopHandoffDispatchResult{}, fmt.Errorf("commit unlocked desktop handoff state: %w", err)
