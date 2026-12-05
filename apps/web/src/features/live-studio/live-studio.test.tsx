@@ -922,4 +922,52 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       cancelRafSpy.mockRestore();
     }
   });
+
+  it("constrains long agent role descriptions inside desk cards and widens tracks while the drawer is open", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const snapshot = makeSevenStateSnapshot();
+    const longRoleSnapshot: LiveStudioSnapshotResponse = {
+      ...snapshot,
+      agents: snapshot.agents.map((agent, idx) =>
+        idx === 0
+          ? {
+              ...agent,
+              display_name: "Research Analyst",
+              role: "Turns questions and source material into sourced, defensible research memos across workspaces.",
+            }
+          : agent,
+      ),
+    };
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/studio/snapshot",
+        () => longRoleSnapshot,
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () =>
+        makeOvernightTimelapse(true),
+      );
+
+    renderStudio(runtime);
+    const desk = await screen.findByTestId("studio-desk-actor-idle");
+    const grid = screen.getByTestId("studio-desk-grid");
+
+    expect(desk.className).toContain("min-w-0");
+    const roleNode = within(desk).getByText(/Turns questions and source/i);
+    expect(roleNode.className).toContain("truncate");
+    expect(roleNode.parentElement?.className).toContain("min-w-0");
+    expect(roleNode.parentElement?.parentElement?.className).toContain(
+      "min-w-0",
+    );
+    expect(roleNode.parentElement?.parentElement?.className).toContain(
+      "flex-1",
+    );
+
+    // Closed drawer uses 3 columns at lg+; opening the drawer widens cards to 2 columns until 2xl+.
+    expect(grid.className).toContain("lg:grid-cols-3");
+    fireEvent.click(desk);
+    await screen.findByTestId("live-studio-approval-drawer");
+    expect(grid.className).toContain("2xl:grid-cols-3");
+    expect(grid.className).not.toContain("lg:grid-cols-3");
+  });
 });
