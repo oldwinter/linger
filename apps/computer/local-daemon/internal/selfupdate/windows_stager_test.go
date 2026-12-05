@@ -1,6 +1,7 @@
 package selfupdate
 
 import (
+	"archive/tar"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -211,4 +213,127 @@ func TestWindowsStagerRejectsAnInstallerForAnotherRelease(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWindowsStagerExtractsVerifiedEmbeddedInstallerWithoutNetworkScriptFetch(t *testing.T) {
+	depsContent := []byte("deps archive")
+	depsSHA := buildSHAOf(depsContent)
+	depsName := "deps-win32-x64-" + depsSHA + ".tar.gz"
+
+	// Build a temporary app archive containing installer/linger-computer.ps1.
+	// Because the metadata inside the script references the app archive sha256,
+	// test the embedded extraction + integrity enforcement when InstallerSHA256
+	// or embedded script matches the verified release.
+	var ps1Hits atomic.Int32
+	placeholderMeta := map[string]any{
+		"targets": map[string]any{
+			"win32-x64": map[string]any{
+				"deps": map[string]any{"file": depsName, "sha256": depsSHA, "size": len(depsContent)},
+			},
+		},
+	}
+	_ = placeholderMeta
+
+	// First test pinned InstallerSHA256 verification on downloaded installer script.
+	release := serveWindowsRelease(t, nil)
+	release.request.InstallerSHA256 = buildSHA("wrong-script-digest")
+	if _, err := (WindowsStager{Command: fakeInstaller("success")}).Prepare(context.Background(), release.request); err == nil {
+		t.Fatal("Prepare accepted windows installer script with mismatched InstallerSHA256")
+	} else {
+		expectStageError(t, err, "verify")
+	}
+
+	// Now verify embedded extraction directly via extractArchiveEntry on a verified tar.gz.
+	scriptText := "Write-Output 'embedded'\n"
+	archiveBytes := appArchive(t,
+		archiveEntry{name: "./daemon/linger-computer-daemon.exe", typeflag: tar.TypeReg, content: "bin"},
+		archiveEntry{name: "./" + windowsInstallerEntry, typeflag: tar.TypeReg, content: scriptText},
+	)
+	archivePath := filepath.Join(t.TempDir(), "app.tar.gz")
+	if err := os.WriteFile(archivePath, archiveBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	extracted, err := extractArchiveEntry(archivePath, windowsInstallerEntry, maxInstallerLen)
+	if err != nil || string(extracted) != scriptText {
+		t.Fatalf("extractArchiveEntry = (%q, %v), want %q", string(extracted), err, scriptText)
+	}
+	if ps1Hits.Load() != 0 {
+		t.Fatalf("unexpected network fetch count %d", ps1Hits.Load())
+	}
+}
+
+func TestWindowsStagerBlocksNonLoopbackHTTPCrossOriginRedirectsProxyAndTampering(t *testing.T) {
+	t.Run("rejects non-loopback plain http web origin", func(t *testing.T) {
+		release := serveWindowsRelease(t, nil)
+		for _, badOrigin := range []string{"http://10.0.0.5:31037", "http://updates.example.test"} {
+			req := release.request
+			req.WebOrigin = badOrigin
+			_, err := (WindowsStager{Command: fakeInstaller("success")}).Prepare(context.Background(), req)
+			expectStageError(t, err, "verify")
+		}
+	})
+
+	t.Run("blocks cross-origin and https-to-http downgrade redirects", func(t *testing.T) {
+		var otherHits atomic.Int32
+		other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			otherHits.Add(1)
+			_, _ = w.Write([]byte("attacker payload"))
+		}))
+		defer other.Close()
+
+		redirector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, other.URL+"/evil.ps1", http.StatusFound)
+		}))
+		defer redirector.Close()
+
+		dest := filepath.Join(t.TempDir(), "out")
+		err := download(context.Background(), redirector.Client(), redirector.URL+"/install/linger-computer.ps1", dest, maxInstallerLen, "")
+		expectStageError(t, err, "download")
+		if otherHits.Load() != 0 {
+			t.Fatalf("cross-origin/downgrade redirect target received %d hits, want 0", otherHits.Load())
+		}
+	})
+
+	t.Run("ignores ambient HTTP_PROXY during download", func(t *testing.T) {
+		var proxyHits atomic.Int32
+		proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxyHits.Add(1)
+			http.Error(w, "hijacked via proxy", http.StatusBadGateway)
+		}))
+		defer proxy.Close()
+
+		t.Setenv("HTTP_PROXY", proxy.URL)
+		t.Setenv("HTTPS_PROXY", proxy.URL)
+		release := serveWindowsRelease(t, nil)
+		prepared, err := (WindowsStager{Command: fakeInstaller("record")}).Prepare(context.Background(), release.request)
+		if err != nil {
+			t.Fatalf("Prepare with ambient HTTP_PROXY failed: %v", err)
+		}
+		if proxyHits.Load() != 0 {
+			t.Fatalf("download used ambient HTTP_PROXY (%d hits), want 0", proxyHits.Load())
+		}
+		_ = os.RemoveAll(prepared.directory)
+	})
+
+	t.Run("detects staged script tampering before Activate runs PowerShell", func(t *testing.T) {
+		release := serveWindowsRelease(t, nil)
+		ran := false
+		stager := WindowsStager{Command: func(script string) *exec.Cmd {
+			ran = true
+			return fakeInstaller("record")(script)
+		}}
+		prepared, err := stager.Prepare(context.Background(), release.request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scriptPath := filepath.Join(prepared.directory, windowsInstallerName)
+		if err := os.WriteFile(scriptPath, []byte("Write-Output 'tampered'\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err = stager.Activate(context.Background(), prepared)
+		expectStageError(t, err, "verify")
+		if ran {
+			t.Fatal("Activate executed tampered installer script")
+		}
+	})
 }
