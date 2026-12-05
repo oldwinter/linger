@@ -108,6 +108,7 @@ export const TARGETS = [
     paths: [
       "apps/computer/local-daemon/",
       "apps/computer/package.json",
+      "apps/teamhub/internal/mobilegateway/allowlist.go",
       "packages/secguard-go/",
     ],
   },

@@ -8,6 +8,7 @@ on:
       - "mobile/**"
       - "apps/desktop/src/main/companion/**"
       - "apps/desktop/src/main/mobile-companion*"
+      - "apps/teamhub/internal/mobilegateway/allowlist.go"
       - ".github/workflows/mobile-ci.yml"
   push:
     branches: [main]
@@ -15,6 +16,7 @@ on:
       - "mobile/**"
       - "apps/desktop/src/main/companion/**"
       - "apps/desktop/src/main/mobile-companion*"
+      - "apps/teamhub/internal/mobilegateway/allowlist.go"
       - ".github/workflows/mobile-ci.yml"
 
 permissions:
@@ -38,6 +40,7 @@ jobs:
     outputs:
       mobile: ${{ steps.filter.outputs.mobile }}
       desktop: ${{ steps.filter.outputs.desktop }}
+      cross_stack: ${{ steps.filter.outputs.cross_stack }}
     steps:
       - uses: actions/checkout@v7
         if: github.event_name == 'pull_request'
@@ -52,28 +55,32 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != pull_request ]; then
-            printf 'mobile=true\ndesktop=true\n' >>"$GITHUB_OUTPUT"
+            printf 'mobile=true\ndesktop=true\ncross_stack=true\n' >>"$GITHUB_OUTPUT"
             exit 0
           fi
           changed="$(git -c core.quotePath=false diff --name-only "origin/${BASE_REF}...HEAD")"
           mobile=false
           desktop=false
+          cross_stack=false
           while IFS= read -r path; do
             [ -n "$path" ] || continue
             case "$path" in
               .github/workflows/mobile-ci.yml)
                 mobile=true
                 desktop=true
+                cross_stack=true
                 ;;
               mobile/*)
                 mobile=true
+                cross_stack=true
                 ;;
-              apps/desktop/src/main/companion/* | apps/desktop/src/main/mobile-companion*)
+              apps/desktop/src/main/companion/* | apps/desktop/src/main/mobile-companion* | apps/teamhub/internal/mobilegateway/allowlist.go)
                 desktop=true
+                cross_stack=true
                 ;;
             esac
           done <<<"$changed"
-          printf 'mobile=%s\ndesktop=%s\n' "$mobile" "$desktop" >>"$GITHUB_OUTPUT"
+          printf 'mobile=%s\ndesktop=%s\ncross_stack=%s\n' "$mobile" "$desktop" "$cross_stack" >>"$GITHUB_OUTPUT"
 
   mobile-go-test:
     name: Mobile Go Vet, Race Tests & Builds
@@ -313,3 +320,36 @@ jobs:
             src/main/mobile-companion.test.ts
       - name: Run Desktop typecheck and checks
         run: make check-desktop
+
+  companion-cross-stack-e2e:
+    name: Cross-Stack Mobile + Companion Gateway TLS 1.3 E2E
+    needs: changes
+    if: needs.changes.outputs.cross_stack == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup
+        with:
+          go: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: mobile/go.mod
+          cache-dependency-path: mobile/go.sum
+      - name: Run Cross-Stack Go Mobile + Node Companion Gateway TLS 1.3 E2E
+        working-directory: mobile
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          go test -race -count=1 -v ./internal/e2e -run '^TestCrossStackGoMobile' | tee "$log"
+          if grep -q -- '--- SKIP: TestCrossStackGoMobile' "$log"; then
+            echo "ERROR: Cross-stack E2E test was unexpectedly skipped" >&2
+            exit 1
+          fi
+          passed="$(grep -c -- '--- PASS: TestCrossStackGoMobile' "$log" || true)"
+          if [ "$passed" -lt 4 ]; then
+            echo "ERROR: Expected at least 4 passing TestCrossStackGoMobile tests, got $passed" >&2
+            exit 1
+          fi
