@@ -89,6 +89,7 @@ type FakeServer struct {
 	ObservedSecFetch   int
 	RequestedEndpoints []string
 
+	closed       bool
 	sseSubs      map[chan SSEFrame]struct{}
 	voiceSSESubs map[chan SSEFrame]struct{}
 	voiceState   *VoiceServerState
@@ -463,6 +464,7 @@ func NewFakeServer(useTLS bool) (*FakeServer, error) {
 // Close shuts down the server and closes all active SSE subscribers.
 func (f *FakeServer) Close() {
 	f.mu.Lock()
+	f.closed = true
 	for ch := range f.sseSubs {
 		close(ch)
 		delete(f.sseSubs, ch)
@@ -936,6 +938,10 @@ func (f *FakeServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	ch := make(chan SSEFrame, 32)
 	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
 	f.sseSubs[ch] = struct{}{}
 	f.mu.Unlock()
 	defer func() {
@@ -972,6 +978,10 @@ func (f *FakeServer) handleVoiceSSE(w http.ResponseWriter, r *http.Request) {
 
 	ch := make(chan SSEFrame, 32)
 	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return
+	}
 	f.voiceSSESubs[ch] = struct{}{}
 	f.mu.Unlock()
 	defer func() {
