@@ -3,6 +3,7 @@ package push
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -215,5 +216,67 @@ func TestTerminalBlockedAlertDeliversTimeSensitiveNotification(t *testing.T) {
 		if got["body"] != tc.wantBody || got["interruptionLevel"] != "time-sensitive" {
 			t.Fatalf("language %q: unexpected terminal_blocked alert %v", tc.language, got)
 		}
+	}
+}
+
+func TestRateTableBoundsBucketsAndEvictsUnderDistinctKeyFlood(t *testing.T) {
+	now := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
+	const maxBuckets = 64
+	service, err := New(Options{
+		SealKey:        bytes.Repeat([]byte{9}, 32),
+		ExpoURL:        "https://exp.host/--/api/v2/push/send",
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		MaxRateBuckets: maxBuckets,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Flood counters (minute-only window) and grants (minute + day window) with
+	// far more unique keys than maxBuckets within the same minute.
+	for i := range maxBuckets * 10 {
+		now = now.Add(time.Millisecond)
+		if !service.allow(service.counters, fmt.Sprintf("grant:198.51.100.%d", i), GrantsPerMinute, 0) {
+			t.Fatalf("fresh grant key %d unexpectedly rejected", i)
+		}
+		if !service.allow(service.grants, fmt.Sprintf("device-%d", i), PerDevicePerMinute, PerDevicePerDay) {
+			t.Fatalf("fresh device key %d unexpectedly rejected", i)
+		}
+		if got := service.counters.len(); got > maxBuckets {
+			t.Fatalf("counters exceeded cap: got %d, max %d", got, maxBuckets)
+		}
+		if got := service.grants.len(); got > maxBuckets {
+			t.Fatalf("grants exceeded cap: got %d, max %d", got, maxBuckets)
+		}
+	}
+
+	// Hot key rate limit still holds accurately after evictions.
+	hotKey := "grant:hot-attacker"
+	for i := range GrantsPerMinute {
+		if !service.allow(service.counters, hotKey, GrantsPerMinute, 0) {
+			t.Fatalf("hot key attempt %d unexpectedly rejected", i)
+		}
+	}
+	if service.allow(service.counters, hotKey, GrantsPerMinute, 0) {
+		t.Fatal("hot key exceeded GrantsPerMinute")
+	}
+
+	// Advancing by 2 minutes sweeps expired minute-only grant buckets without waiting 24h.
+	now = now.Add(2 * time.Minute)
+	if !service.allow(service.counters, "grant:post-sweep", GrantsPerMinute, 0) {
+		t.Fatal("post-sweep request rejected")
+	}
+	if got := service.counters.len(); got != 1 {
+		t.Fatalf("expired minute-only counters not swept: len=%d, want 1", got)
+	}
+
+	// Advancing by 25 hours sweeps expired daily grant buckets.
+	now = now.Add(25 * time.Hour)
+	if !service.allow(service.grants, "device:post-day-sweep", PerDevicePerMinute, PerDevicePerDay) {
+		t.Fatal("post-day-sweep request rejected")
+	}
+	if got := service.grants.len(); got != 1 {
+		t.Fatalf("expired daily grant buckets not swept: len=%d, want 1", got)
 	}
 }
