@@ -110,8 +110,8 @@ func NewAPNsBackend(cfg APNsConfig) (*APNsBackend, error) {
 	}, nil
 }
 
-// Deliver sends one content-free alert directly to APNs and reports whether
-// the device token is permanently invalid.
+// Deliver sends one content-free alert or Live Activity update directly to APNs
+// and reports whether the device token is permanently invalid.
 func (b *APNsBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, error) {
 	deviceToken := strings.ToLower(strings.TrimSpace(msg.Token))
 	if len(deviceToken)%2 != 0 || !apnsHexRE.MatchString(deviceToken) {
@@ -121,25 +121,55 @@ func (b *APNsBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, e
 	if err != nil {
 		return DeliveryOK, fmt.Errorf("apns sign token: %w", err)
 	}
-	aps := map[string]any{
-		"alert": map[string]string{
-			"title": msg.Title,
-			"body":  msg.Body,
-		},
-		"sound": "default",
-	}
-	if threadID := msg.Data["room_id"]; threadID != "" {
-		aps["thread-id"] = threadID
-	}
-	if msg.Level != "" {
-		aps["interruption-level"] = msg.Level
-	}
-	payload, err := json.Marshal(map[string]any{
-		"aps":  aps,
-		"data": msg.Data,
-	})
-	if err != nil {
-		return DeliveryOK, fmt.Errorf("apns marshal payload: %w", err)
+
+	var (
+		payload    []byte
+		topic      = b.bundleID
+		pushType   = "alert"
+		priority   = "10"
+		collapseID string
+	)
+	if msg.Kind == KindLiveActivity {
+		la := msg.LiveActivity
+		if la == nil {
+			return DeliveryOK, errors.New("apns liveactivity payload is required")
+		}
+		payload, err = b.marshalLiveActivityPayload(msg, la)
+		if err != nil {
+			return DeliveryOK, fmt.Errorf("apns marshal liveactivity payload: %w", err)
+		}
+		topic = b.bundleID + ".push-type.liveactivity"
+		pushType = "liveactivity"
+		if !liveActivityHighPriority(la) {
+			priority = "5"
+		}
+		hostID := la.Handle.HostID
+		if hostID == "" {
+			hostID = msg.Data["host_id"]
+		}
+		collapseID = collapseKey(KindLiveActivity, hostID)
+	} else {
+		aps := map[string]any{
+			"alert": map[string]string{
+				"title": msg.Title,
+				"body":  msg.Body,
+			},
+			"sound": "default",
+		}
+		if threadID := msg.Data["room_id"]; threadID != "" {
+			aps["thread-id"] = threadID
+		}
+		if msg.Level != "" {
+			aps["interruption-level"] = msg.Level
+		}
+		payload, err = json.Marshal(map[string]any{
+			"aps":  aps,
+			"data": msg.Data,
+		})
+		if err != nil {
+			return DeliveryOK, fmt.Errorf("apns marshal payload: %w", err)
+		}
+		collapseID = collapseKey(msg.Kind, msg.Data["room_id"])
 	}
 
 	reqURL := b.endpoint + "/3/device/" + url.PathEscape(deviceToken)
@@ -149,11 +179,11 @@ func (b *APNsBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, e
 	}
 	req.Header.Set("Authorization", "bearer "+authJWT)
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("apns-topic", b.bundleID)
-	req.Header.Set("apns-push-type", "alert")
-	req.Header.Set("apns-priority", "10")
-	if cid := collapseKey(msg.Kind, msg.Data["room_id"]); cid != "" {
-		req.Header.Set("apns-collapse-id", cid)
+	req.Header.Set("apns-topic", topic)
+	req.Header.Set("apns-push-type", pushType)
+	req.Header.Set("apns-priority", priority)
+	if collapseID != "" {
+		req.Header.Set("apns-collapse-id", collapseID)
 	}
 
 	resp, err := b.client.Do(req) //nolint:gosec // G704: operator-configured APNs endpoint with redirects disabled
@@ -190,6 +220,58 @@ func (b *APNsBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, e
 	default:
 		return DeliveryOK, fmt.Errorf("apns answered %d", resp.StatusCode)
 	}
+}
+
+func (b *APNsBackend) marshalLiveActivityPayload(msg Alert, la *LiveActivity) ([]byte, error) {
+	ts := la.Timestamp
+	if ts <= 0 {
+		ts = b.now().Unix()
+	}
+	cs := la.ContentState
+	if cs.State == "" {
+		cs.State = "idle"
+	}
+	if cs.RiskTier == "" {
+		cs.RiskTier = "none"
+	}
+	aps := map[string]any{
+		"timestamp":     ts,
+		"event":         la.Event,
+		"content-state": cs,
+	}
+	if la.Event == LiveActivityEventStart {
+		attrType := la.AttributesType
+		if attrType == "" {
+			attrType = DefaultLiveActivityAttributesType
+		}
+		aps["attributes-type"] = attrType
+		attrs := map[string]string{
+			"host_id": la.Handle.HostID,
+		}
+		if la.HostName != "" {
+			attrs["host_name"] = la.HostName
+		}
+		aps["attributes"] = attrs
+
+		title := msg.Title
+		body := msg.Body
+		if title == "" {
+			title = alertTitle
+		}
+		if body == "" {
+			body = liveActivityStartAlertBody("en")
+		}
+		aps["alert"] = map[string]string{
+			"title": title,
+			"body":  body,
+		}
+	}
+	if la.Event == LiveActivityEventEnd && la.DismissalDate > 0 {
+		aps["dismissal-date"] = la.DismissalDate
+	}
+	return json.Marshal(map[string]any{
+		"aps": aps,
+	})
 }
 
 func (b *APNsBackend) providerToken() (string, error) {
