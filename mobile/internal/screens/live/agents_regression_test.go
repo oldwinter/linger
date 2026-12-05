@@ -18,11 +18,7 @@ import (
 )
 
 func settleAgentSheet(tt *ui.Tester) {
-	for range 5 {
-		tt.Frame()
-		tt.Advance(250 * time.Millisecond)
-		tt.Frame()
-	}
+	testutil.SettleAnimations(tt)
 }
 
 func TestDeleteAgentFailureNeverReportsSuccessAndSkillLoadAndSaveNotify(t *testing.T) {

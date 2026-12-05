@@ -99,11 +99,7 @@ func waitShellCondition(t *testing.T, timeout time.Duration, pred func() bool, d
 }
 
 func settleSheet(tt *ui.Tester) {
-	for range 5 {
-		tt.Frame()
-		tt.Advance(250 * time.Millisecond)
-		tt.Frame()
-	}
+	testutil.SettleAnimations(tt)
 }
 
 func clickTopmostVisibleButton(t *testing.T, tt *ui.Tester, label string) {
@@ -497,9 +493,9 @@ func TestPocketHandoffCrossHostDeepLinkDefersAndFastTriageNonBlocking(t *testing
 	if !appShell.HandleDeepLink("lingerx://talk?host_id=host_b&utterance=Ping+Host+B&source=action_button") {
 		t.Fatal("HandleDeepLink(talk -> host_b) failed")
 	}
-	waitShellCondition(t, 4*time.Second, func() bool {
+	waitShellCondition(t, 5*time.Second, func() bool {
 		snap := store.Snapshot()
-		return snap.ActiveHost != nil && snap.ActiveHost.ID == "host_b" && snap.Phase == state.PhaseConnected
+		return snap.ActiveHost != nil && snap.ActiveHost.ID == "host_b" && snap.Phase == state.PhaseConnected && snap.TenantID != ""
 	}, "host switch to host_b")
 
 	// Render frames after host_b connects so maybeSyncTabsForConnection resets first, then opens pre-filled Quick-Talk.
@@ -535,9 +531,9 @@ func TestPocketHandoffCrossHostDeepLinkDefersAndFastTriageNonBlocking(t *testing
 	if !appShell.HandleDeepLink("lingerx://approval/dec_high_1?host_id=host_a&room_id=room_general") {
 		t.Fatal("HandleDeepLink(approval -> host_a) failed")
 	}
-	waitShellCondition(t, 4*time.Second, func() bool {
+	waitShellCondition(t, 5*time.Second, func() bool {
 		snap := store.Snapshot()
-		return snap.ActiveHost != nil && snap.ActiveHost.ID == "host_a" && snap.Phase == state.PhaseConnected
+		return snap.ActiveHost != nil && snap.ActiveHost.ID == "host_a" && snap.Phase == state.PhaseConnected && snap.TenantID != ""
 	}, "host switch back to host_a")
 
 	// Frame 1 renders while bridge.release is still blocked: proves zero synchronous bridge wait!
@@ -552,12 +548,12 @@ func TestPocketHandoffCrossHostDeepLinkDefersAndFastTriageNonBlocking(t *testing
 	// Verify background goroutine reached bridge while UI frame already returned, then release it.
 	select {
 	case <-bridge.started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(4 * time.Second):
 		t.Fatal("expected background triage enrichment goroutine to invoke local bridge")
 	}
 	releaseBridge()
 	// Background enrichment updates bullets asynchronously while preserving RiskHigh!
-	waitShellCondition(t, 2*time.Second, func() bool {
+	waitShellCondition(t, 4*time.Second, func() bool {
 		tr := appShell.Live().FocusedApprovalTriage()
 		return tr != nil && tr.Risk == edgemodel.RiskHigh && len(tr.Bullets) > 0 &&
 			tr.Bullets[0] == "Elevated recursive wipe and force push detected by local LLM."

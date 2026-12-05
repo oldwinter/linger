@@ -34,9 +34,7 @@ func waitUntil(t *testing.T, timeout time.Duration, fn func() bool) {
 }
 
 func settle(tt *ui.Tester) {
-	tt.Frame()
-	tt.Advance(600 * time.Millisecond)
-	tt.Frame()
+	testutil.SettleAnimations(tt)
 }
 
 func clickOrScroll(t *testing.T, tt *ui.Tester, name string) {

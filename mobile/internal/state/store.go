@@ -1392,17 +1392,6 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 		return context.Canceled
 	}
 
-	// Start single /v0/events SSE engine and drain any queued offline messages & edge handoffs.
-	s.startRealtime(client, myGen)
-	go func(ctx context.Context) {
-		_, _ = s.DrainMessageOutbox(ctx)
-		_, _ = s.DrainEdgeHandoffOutbox(ctx)
-		_, _ = s.DrainQuickAskOutbox(ctx)
-		if profile.PushEnabled {
-			_, _ = s.SyncPushGrant(ctx)
-		}
-	}(sessCtx)
-
 	profile.LastConnectedAt = time.Now().UTC()
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
 	snapAfter := s.Snapshot()
@@ -1415,20 +1404,36 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	_ = s.cfg.UpsertHost(profile)
 
 	s.mu.Lock()
-	if s.connGen == myGen {
-		s.phase = PhaseConnected
-		s.offlineViewingCache = false
-		if !s.rttPinned {
-			s.rttMs = profile.LastRTTMs
-		}
-		s.activeVia = client.ActiveVia()
-		s.activeRouteTier = client.ActiveRouteTier()
-		s.activeEndpoint = client.ActiveEndpoint()
-		s.relayEncrypted = client.IsRelayEncrypted()
-		s.transientError = ""
+	if s.connGen != myGen {
+		s.mu.Unlock()
+		connCancel()
+		return context.Canceled
 	}
+	s.phase = PhaseConnected
+	s.offlineViewingCache = false
+	if !s.rttPinned {
+		s.rttMs = profile.LastRTTMs
+	}
+	s.activeVia = client.ActiveVia()
+	s.activeRouteTier = client.ActiveRouteTier()
+	s.activeEndpoint = client.ActiveEndpoint()
+	s.relayEncrypted = client.IsRelayEncrypted()
+	s.transientError = ""
 	s.mu.Unlock()
 	s.notify()
+
+	// Start single /v0/events SSE engine after PhaseConnected is recorded so an
+	// immediate StateConnected callback does not trigger a redundant full refresh,
+	// then drain any queued offline messages & edge handoffs.
+	s.startRealtime(client, myGen)
+	go func(ctx context.Context) {
+		_, _ = s.DrainMessageOutbox(ctx)
+		_, _ = s.DrainEdgeHandoffOutbox(ctx)
+		_, _ = s.DrainQuickAskOutbox(ctx)
+		if profile.PushEnabled {
+			_, _ = s.SyncPushGrant(ctx)
+		}
+	}(sessCtx)
 	return nil
 }
 

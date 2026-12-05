@@ -116,8 +116,8 @@ func (ctl *Controller) viewNeedsYouBucket(
 		OnDecide: func(roomID, decisionID string, req api.DecisionRequest) {
 			st := ctl.decisionStateFor(decisionID)
 			ctl.store.Notify()
-			go func() {
-				_, err := ctl.store.DecideCard(context.Background(), roomID, decisionID, req)
+			ctl.launchBg(func(parent context.Context) {
+				_, err := ctl.store.DecideCard(parent, roomID, decisionID, req)
 				st.SetBusy("")
 				if err != nil {
 					st.SetError(api.PresentError(err))
@@ -125,7 +125,7 @@ func (ctl *Controller) viewNeedsYouBucket(
 					st.SetError("")
 				}
 				ctl.store.Notify()
-			}()
+			})
 		},
 		OnOpenSettingsKey: ctl.nav.OnOpenSettingsKey,
 		OnOpenCompute:     ctl.OpenComputeSection,

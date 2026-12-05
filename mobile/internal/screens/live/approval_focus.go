@@ -21,7 +21,9 @@ import (
 )
 
 const (
-	approvalFocusTriageTimeout = 450 * time.Millisecond
+	// Non-blocking background local-LLM enrichment timeout after Frame 1 has
+	// already rendered deterministic triage (<1ms) and any RiskHigh floor.
+	approvalFocusTriageTimeout = 4 * time.Second
 	approvalDockButtonMinH     = float32(48)
 )
 
@@ -38,7 +40,12 @@ func (ctl *Controller) OpenApprovalFocus(decisionID, roomID string) {
 	if decisionID == "" {
 		ctl.approvalFocusOpen = false
 		ctl.approvalFocusWasOpen = false
+		prevTriageCancel := ctl.focusTriageCancel
+		ctl.focusTriageCancel = nil
 		ctl.mu.Unlock()
+		if prevTriageCancel != nil {
+			prevTriageCancel()
+		}
 		ctl.store.Notify()
 		return
 	}
@@ -46,6 +53,7 @@ func (ctl *Controller) OpenApprovalFocus(decisionID, roomID string) {
 	ctl.approvalFocusOpen = true
 	ctl.focusDecisionID = decisionID
 	ctl.focusRoomID = roomID
+	var prevTriageCancel context.CancelFunc
 	if !sameTarget {
 		ctl.focusDetailsInspected = false
 		ctl.focusAuthBusy = false
@@ -54,11 +62,16 @@ func (ctl *Controller) OpenApprovalFocus(decisionID, roomID string) {
 		ctl.focusTriageKey = ""
 		ctl.focusTriageEnrichKey = ""
 		ctl.focusTriage = nil
+		prevTriageCancel = ctl.focusTriageCancel
+		ctl.focusTriageCancel = nil
 		ctl.focusRefreshGen++
 		ctl.focusRefreshActiveGen = 0
 		ctl.focusRefreshTried = false
 	}
 	ctl.mu.Unlock()
+	if prevTriageCancel != nil {
+		prevTriageCancel()
+	}
 
 	ctl.store.EnqueueUI(func() {
 		ctl.focusHighRiskConfirmOpen = false
@@ -78,7 +91,12 @@ func (ctl *Controller) CloseApprovalFocus() {
 	ctl.approvalFocusWasOpen = false
 	ctl.focusAuthBusy = false
 	ctl.focusBusyAction = ""
+	prevTriageCancel := ctl.focusTriageCancel
+	ctl.focusTriageCancel = nil
 	ctl.mu.Unlock()
+	if prevTriageCancel != nil {
+		prevTriageCancel()
+	}
 	ctl.store.EnqueueUI(func() {
 		ctl.approvalFocusSheetOpen = false
 		ctl.focusHighRiskConfirmOpen = false
@@ -176,11 +194,32 @@ func (ctl *Controller) triageFocusedCard(card api.DecisionRequestedMessageCard) 
 			targetKey := key
 			targetCard := card
 			baseline := fast
-			ctl.launchBg(func(parent context.Context) {
-				ctx, cancel := context.WithTimeout(parent, approvalFocusTriageTimeout)
-				defer cancel()
-				enriched, err := em.TriageTeamHubDecision(ctx, targetCard)
-				if err != nil || parent.Err() != nil {
+			ctl.mu.Lock()
+			if ctl.closed {
+				ctl.mu.Unlock()
+				return fast
+			}
+			parent := ctl.bgCtx
+			if parent == nil {
+				parent = context.Background()
+			}
+			enrichCtx, enrichCancel := context.WithTimeout(parent, approvalFocusTriageTimeout)
+			prevCancel := ctl.focusTriageCancel
+			ctl.focusTriageCancel = enrichCancel
+			ctl.mu.Unlock()
+			if prevCancel != nil {
+				prevCancel()
+			}
+
+			ctl.launchBg(func(bgParent context.Context) {
+				defer enrichCancel()
+				enriched, err := em.TriageTeamHubDecision(enrichCtx, targetCard)
+				if err != nil || enrichCtx.Err() != nil || bgParent.Err() != nil {
+					return
+				}
+				// Skip redundant writes/notifies when bridge enrichment did not produce a
+				// non-builtin result (frame 1 already rendered the deterministic baseline).
+				if enriched.Backend == edgemodel.BackendBuiltin {
 					return
 				}
 				// Never allow async enrichment to downgrade a deterministic high-risk floor.

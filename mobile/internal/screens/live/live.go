@@ -194,6 +194,7 @@ type Controller struct {
 	focusTriageKey           string
 	focusTriageEnrichKey     string
 	focusTriage              *edgemodel.DecisionTriageResult
+	focusTriageCancel        context.CancelFunc
 	focusDetailsInspected    bool
 	focusAuthBusy            bool
 	focusBusyAction          string
@@ -280,11 +281,16 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.focusTriageKey = ""
 	ctl.focusTriageEnrichKey = ""
 	ctl.focusTriage = nil
+	triageCancel := ctl.focusTriageCancel
+	ctl.focusTriageCancel = nil
 	ctl.focusDetailsInspected = false
 	ctl.focusAuthBusy = false
 	ctl.focusBusyAction = ""
 	ctl.focusErr = ""
 	ctl.mu.Unlock()
+	if triageCancel != nil {
+		triageCancel()
+	}
 	ctl.store.EnqueueUI(func() {
 		ctl.telemetrySheetOpen = false
 		ctl.speechSheetOpen = false
@@ -345,6 +351,8 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.focusTriageKey = ""
 	ctl.focusTriageEnrichKey = ""
 	ctl.focusTriage = nil
+	triageCancel := ctl.focusTriageCancel
+	ctl.focusTriageCancel = nil
 	ctl.focusDetailsInspected = false
 	ctl.focusAuthBusy = false
 	ctl.focusBusyAction = ""
@@ -352,6 +360,9 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if triageCancel != nil {
+		triageCancel()
 	}
 	return true
 }
@@ -805,13 +816,13 @@ func (ctl *Controller) viewStopBgTaskConfirm(c *ui.Context) {
 			busyKey := "bg_stop:" + task.TaskID
 			ctl.setInboxBusy(busyKey, true)
 			ctl.store.Notify()
-			go func() {
+			ctl.launchBg(func(parent context.Context) {
 				defer func() {
 					ctl.setInboxBusy(busyKey, false)
 					ctl.store.Notify()
 				}()
-				_ = ctl.store.CancelBackgroundTask(context.Background(), task.OriginRoomID, task.TaskID)
-			}()
+				_ = ctl.store.CancelBackgroundTask(parent, task.OriginRoomID, task.TaskID)
+			})
 		},
 	})
 }
@@ -895,7 +906,9 @@ func (ctl *Controller) viewStopRunConfirm(c *ui.Context) {
 		Destructive: true,
 		OnTap: func() {
 			components.HapticWarning()
-			go func() { _ = ctl.store.CancelRun(context.Background(), run.RoomID, run.RunID) }()
+			ctl.launchBg(func(parent context.Context) {
+				_ = ctl.store.CancelRun(parent, run.RoomID, run.RunID)
+			})
 		},
 	})
 }

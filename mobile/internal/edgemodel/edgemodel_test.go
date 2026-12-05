@@ -714,3 +714,69 @@ func TestUTF8SafeTruncationAndNonFiniteVectorGuards(t *testing.T) {
 		t.Fatalf("CosineSimilarityInt8 with NaN query = %v, want 0", sim)
 	}
 }
+
+type delayedTriageBridge struct {
+	delay time.Duration
+	reply string
+}
+
+func (b *delayedTriageBridge) Name() edgemodel.BackendKind { return edgemodel.BackendLlamaCpp }
+func (b *delayedTriageBridge) Probe(_ context.Context) (edgemodel.ProbeResult, error) {
+	return edgemodel.ProbeResult{
+		Reachable: true,
+		Backend:   edgemodel.BackendLlamaCpp,
+		Models:    []string{string(edgemodel.ModelTinyText05B)},
+	}, nil
+}
+func (b *delayedTriageBridge) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return nil, nil
+}
+func (b *delayedTriageBridge) GenerateText(ctx context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+	timer := time.NewTimer(b.delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return edgemodel.TextResponse{Text: b.reply}, nil
+	case <-ctx.Done():
+		return edgemodel.TextResponse{}, ctx.Err()
+	}
+}
+
+func TestTriageDecisionCardHonorsExplicitCallerDeadline(t *testing.T) {
+	em := edgemodel.New(config.EdgeAIPreferences{Enabled: true, Backend: "auto"})
+	em.SetBridgeEngine(&delayedTriageBridge{
+		delay: 420 * time.Millisecond,
+		reply: "Recursive host wipe requires explicit inspection.",
+	})
+	_ = em.ProbeBridge(context.Background())
+
+	in := edgemodel.DecisionTriageInput{
+		Kind:    "runtime_permission",
+		Title:   "Cleanup host",
+		Tool:    "shell",
+		Command: "sudo rm -rf /var/lib/data",
+	}
+
+	// Deadline-less caller stays capped at 350ms and falls back cleanly to deterministic builtin triage.
+	syncRes, err := em.TriageDecisionCard(context.Background(), in)
+	if err != nil {
+		t.Fatalf("TriageDecisionCard sync fallback: %v", err)
+	}
+	if syncRes.Risk != edgemodel.RiskHigh || syncRes.Backend != edgemodel.BackendBuiltin {
+		t.Fatalf("expected deterministic builtin RiskHigh under default 350ms cap, got %+v", syncRes)
+	}
+
+	// Caller with an explicit async deadline governs the local bridge budget and receives enrichment.
+	asyncCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	asyncRes, err := em.TriageDecisionCard(asyncCtx, in)
+	if err != nil {
+		t.Fatalf("TriageDecisionCard async explicit deadline: %v", err)
+	}
+	if asyncRes.Risk != edgemodel.RiskHigh || asyncRes.Backend != edgemodel.BackendLlamaCpp {
+		t.Fatalf("expected enriched RiskHigh from local bridge under caller deadline, got %+v", asyncRes)
+	}
+	if len(asyncRes.Bullets) == 0 || asyncRes.Bullets[0] != "Recursive host wipe requires explicit inspection." {
+		t.Fatalf("expected prepended bridge summary bullet, got %+v", asyncRes.Bullets)
+	}
+}

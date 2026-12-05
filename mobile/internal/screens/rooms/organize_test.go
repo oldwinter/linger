@@ -16,11 +16,7 @@ import (
 )
 
 func advanceSheet(tt *ui.Tester) {
-	for range 4 {
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		tt.Frame()
-	}
+	testutil.SettleAnimations(tt)
 }
 
 func TestRoomsOrganizeSortModesManualReorderAndCustomSectionsBilingual(t *testing.T) {

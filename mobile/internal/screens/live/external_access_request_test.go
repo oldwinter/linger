@@ -128,6 +128,17 @@ func TestLiveApprovalsExternalAccessRequestGrantDeclineAndErrorNotify(t *testing
 			// Intentionally return empty rooms to confirm Needs You inbox hydrates
 			// external_access_request cards even when their room was not scanned.
 			_ = json.NewEncoder(w).Encode(api.RoomListPage{Items: []api.RoomListItem{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v0/events":
+			// Keep the SSE stream healthy so background reconnect errors never overwrite
+			// TransientError or trigger spurious notifications while testing 403 handling.
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(": ok\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			<-r.Context().Done()
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v0/decisions/"):
 			decID := strings.TrimPrefix(r.URL.Path, "/v0/decisions/")
 			var req api.DecisionRequest
@@ -173,7 +184,9 @@ func TestLiveApprovalsExternalAccessRequestGrantDeclineAndErrorNotify(t *testing
 			_, _ = w.Write([]byte(`{"error":{"code":"NOT_FOUND","message":"not found"}}`))
 		}
 	}))
-	defer srv.Close()
+	// Register srv.Close before store.Disconnect so LIFO cleanup disconnects the
+	// SSE stream before httptest.Server waits for open connections to drain.
+	t.Cleanup(srv.Close)
 
 	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
 	var notifyCount atomic.Int32
@@ -196,6 +209,7 @@ func TestLiveApprovalsExternalAccessRequestGrantDeclineAndErrorNotify(t *testing
 	}
 
 	ctl := live.NewController(store, live.NavigationHooks{})
+	t.Cleanup(ctl.Close)
 	ctl.SelectSegment(live.SegmentApprovals)
 
 	tt := testutil.NewPhoneTester(func(c *ui.Context) {
@@ -227,18 +241,30 @@ func TestLiveApprovalsExternalAccessRequestGrantDeclineAndErrorNotify(t *testing
 		t.Fatalf("click Confirm Approval (error path): %v", err)
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
+	submittedCount := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(submitted)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if store.Snapshot().TransientError != "" && notifyCount.Load() > beforeNotify+1 && tt.HasText("Grant access") {
+		errTxt := store.Snapshot().TransientError
+		if submittedCount() >= 1 &&
+			strings.Contains(errTxt, "Only the Agent's Sponsor may decide this request") &&
+			notifyCount.Load() > beforeNotify+1 &&
+			!tt.HasText(i18n.T("decision.granting_access")) &&
+			tt.HasText("Grant access") &&
+			tt.HasText(errTxt) {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if store.Snapshot().TransientError == "" {
-		t.Fatal("expected TransientError to be populated when decision submit fails")
+	if !strings.Contains(store.Snapshot().TransientError, "Only the Agent's Sponsor may decide this request") {
+		t.Fatalf("expected 403 TransientError to be populated when decision submit fails, got %q", store.Snapshot().TransientError)
 	}
-	if !tt.HasText("Grant access") {
+	if tt.HasText(i18n.T("decision.granting_access")) || !tt.HasText("Grant access") {
 		t.Fatalf("expected Grant access button to re-enable after submit error, texts=%v", tt.Texts())
 	}
 	if !tt.HasText(store.Snapshot().TransientError) {
@@ -253,9 +279,8 @@ func TestLiveApprovalsExternalAccessRequestGrantDeclineAndErrorNotify(t *testing
 	if err := tt.Click("Confirm Approval"); err != nil {
 		t.Fatalf("click Confirm Approval (success path): %v", err)
 	}
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		tt.Frame()
 		if len(store.Snapshot().PendingDecisions) == 1 {
 			break
 		}
@@ -270,14 +295,14 @@ func TestLiveApprovalsExternalAccessRequestGrantDeclineAndErrorNotify(t *testing
 	if err := tt.Click("Decline"); err != nil {
 		t.Fatalf("click Decline: %v", err)
 	}
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		tt.Frame()
 		if len(store.Snapshot().PendingDecisions) == 0 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+	tt.Frame()
 	if len(store.Snapshot().PendingDecisions) != 0 {
 		t.Fatalf("expected 0 pending decisions after Decline, got %d", len(store.Snapshot().PendingDecisions))
 	}
