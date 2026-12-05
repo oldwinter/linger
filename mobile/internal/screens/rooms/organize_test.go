@@ -44,8 +44,8 @@ func TestRoomsOrganizeSortModesManualReorderAndCustomSectionsBilingual(t *testin
 			name:        "zh_dark",
 			pref:        config.LanguageZhHans,
 			dark:        true,
-			sectionName: "核心冲刺",
-			renamedName: "发布优先",
+			sectionName: "\u6838\u5fc3\u51b2\u523a",
+			renamedName: "\u53d1\u5e03\u4f18\u5148",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

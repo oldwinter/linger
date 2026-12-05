@@ -406,20 +406,21 @@ func (ctl *Controller) viewManageSectionsSheet(c *ui.Context, snap state.Snapsho
 								components.InsetDivider(c, 16)
 							}
 							ui.Row(c.Key("manage_sec_"+sec.ID)).FillWidth().MinHeight(58).Padding(10, 14).Gap(8).
-								Background(t.Surface).AlignItems(ui.Center).Children(func() {
-								ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+								Background(t.Surface).AlignItems(ui.Center).Clip().Children(func() {
+								ui.Column(c).Grow(1).Basis(0).Clip().Gap(2).Children(func() {
 									ui.Text(c, sec.Name).FontSize(15).FontWeight(600).TextColor(t.Text).MaxLines(1)
 									ui.Text(c, i18n.Tf("rooms.org.section_count", map[string]any{"count": len(sec.RoomIDs)})).
 										FontSize(12).TextColor(t.TextMuted).MaxLines(1)
 								})
 								renameBtn := components.CompactSecondaryButton(c, i18n.T("common.edit"), nil, false)
+								renameBtn.Shrink(0)
 								if renameBtn.Clicked() {
 									components.HapticLight()
 									ctl.manageSectionsOpen = false
 									ctl.openRenameSectionSheet(sec)
 								}
 								delBtn := components.DangerTouchButton(c, i18n.T("common.delete"), false)
-								delBtn.MinHeight(theme.TouchTarget).Padding(7, 12)
+								delBtn.MinHeight(theme.TouchTarget).Padding(7, 12).Shrink(0)
 								if delBtn.Clicked() {
 									components.HapticLight()
 									ctl.manageSectionsOpen = false

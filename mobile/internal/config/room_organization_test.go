@@ -9,7 +9,7 @@ import (
 )
 
 func TestNormalizeRoomSidebarOrganizationSanitizesAndClamps(t *testing.T) {
-	longCJK := strings.Repeat("项目", 30) // 60 runes -> clamped to 48 runes
+	longCJK := strings.Repeat("\u9879\u76ee", 30) // 60 CJK runes -> clamped to 48 runes
 	sections := []RoomCustomSection{
 		{ID: "  sec_1 ", Name: "  " + longCJK + "  ", RoomIDs: []string{" r1 ", "r2", "r1", ""}},
 		{ID: "sec_1", Name: "Duplicate ID", RoomIDs: []string{"r3"}},

@@ -731,17 +731,17 @@ func (ctl *Controller) viewRoomListPane(c *ui.Context, snap state.Snapshot, sele
 										"tasks":  len(bgTasks),
 									})
 								}
-								row := ui.Row(c).FillWidth().MinHeight(70).Radius(14).Background(rowBg).AlignItems(ui.Center)
+								row := ui.Row(c).FillWidth().MinHeight(70).Radius(14).Background(rowBg).AlignItems(ui.Center).Clip()
 								row.Children(func() {
 									openBtn := ui.Row(c.Key("open_"+rm.ID)).Grow(1).Basis(0).MinHeight(70).
-										Padding(12, 4, 12, rowPadH).Gap(13).Radius(14).
+										Padding(12, 4, 12, rowPadH).Gap(13).Radius(14).Clip().
 										AlignItems(ui.Center).Role(ui.RoleButton).Label(rowLabel)
 									if openBtn.Pressed() {
 										openBtn.Background(t.SurfaceHover)
 									}
 									openBtn.Children(func() {
 										renderRoomAvatarMosaic(c, rm, working, bgTasks, rowBg)
-										ui.Column(c).Grow(1).Basis(0).Gap(4).Children(func() {
+										ui.Column(c).Grow(1).Basis(0).Clip().Gap(4).Children(func() {
 											ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 												ui.Row(c).Grow(1).Basis(0).Clip().AlignItems(ui.Center).Gap(5).Children(func() {
 													if pinned {
