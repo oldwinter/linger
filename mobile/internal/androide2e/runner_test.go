@@ -21,16 +21,29 @@ import (
 )
 
 type fakeADBRunner struct {
-	mu                     sync.Mutex
-	cameraGrant            bool
-	screen                 string // connect, permission, recovery_requesting, recovery_denied, deeplink, rooms, live, work, library, more
-	deepLinkURI            string
-	validPNG               []byte
-	gw                     *Gateway
-	commands               []string
-	showRecoveryAfterDeny  bool
-	recoveryCloseTapsLeft  int
-	recoveryDumpsBeforeEnd int
+	mu                            sync.Mutex
+	cameraGrant                   bool
+	screen                        string // connect, home, permission, recovery_requesting, recovery_denied, live_scanner, deeplink, rooms, live, work, library, more
+	deepLinkURI                   string
+	validPNG                      []byte
+	gw                            *Gateway
+	commands                      []string
+	showRecoveryAfterDeny         bool
+	recoveryCloseTapsLeft         int
+	recoveryDumpsBeforeEnd        int
+	backExitsAppOnConnect         bool
+	exitedToHomeCount             int
+	emptyDumpsOnRevokedTap        int
+	emptyDumpsOnGrantedTap        int
+	emptyDumpsRemaining           int
+	showScannerOverlayWhenGranted bool
+	backgroundOnGrant             bool
+	killProcessOnGrant            bool
+	processRunning                bool
+	shiftScanButtonOnRevokedTap   bool
+	scanButtonShifted             bool
+	blackPNG                      []byte
+	transientBlackScreencapsLeft  int
 }
 
 func newFakeADBRunner(t *testing.T, gw *Gateway) *fakeADBRunner {
@@ -52,10 +65,22 @@ func newFakeADBRunner(t *testing.T, gw *Gateway) *fakeADBRunner {
 	if err := png.Encode(&buf, img); err != nil {
 		t.Fatalf("encode png: %v", err)
 	}
+	var blackBuf bytes.Buffer
+	blackImg := image.NewNRGBA(image.Rect(0, 0, 400, 800))
+	for y := 0; y < 800; y++ {
+		for x := 0; x < 400; x++ {
+			blackImg.SetNRGBA(x, y, color.NRGBA{0, 0, 0, 255})
+		}
+	}
+	if err := png.Encode(&blackBuf, blackImg); err != nil {
+		t.Fatalf("encode black png: %v", err)
+	}
 	return &fakeADBRunner{
-		screen:   "connect",
-		validPNG: buf.Bytes(),
-		gw:       gw,
+		screen:         "connect",
+		validPNG:       buf.Bytes(),
+		blackPNG:       blackBuf.Bytes(),
+		gw:             gw,
+		processRunning: true,
 	}
 }
 
@@ -86,7 +111,16 @@ func (f *fakeADBRunner) Run(ctx context.Context, name string, args ...string) ([
 		}
 		return []byte("12-04 01:20:00.000  5001  5001 I mygo    : ready\n"), nil
 	case "exec-out":
-		return f.validPNG, nil
+		f.mu.Lock()
+		if f.transientBlackScreencapsLeft > 0 {
+			f.transientBlackScreencapsLeft--
+			out := f.blackPNG
+			f.mu.Unlock()
+			return out, nil
+		}
+		out := f.validPNG
+		f.mu.Unlock()
+		return out, nil
 	case "shell":
 		return f.handleShell(ctx, strings.Join(args[1:], " "))
 	default:
@@ -132,21 +166,38 @@ func (f *fakeADBRunner) handleShell(ctx context.Context, cmd string) ([]byte, er
 		return nil, nil
 	case strings.HasPrefix(cmd, "pm grant") && strings.Contains(cmd, "CAMERA"):
 		f.cameraGrant = true
+		if f.backgroundOnGrant {
+			f.screen = "home"
+		}
+		if f.killProcessOnGrant {
+			f.processRunning = false
+			f.screen = "home"
+		}
 		return nil, nil
 	case strings.HasPrefix(cmd, "am force-stop"):
+		f.processRunning = false
 		return nil, nil
 	case strings.HasPrefix(cmd, "am start") && strings.Contains(cmd, "ACTION_VIEW") || strings.Contains(cmd, "android.intent.action.VIEW"):
+		f.processRunning = true
 		f.screen = "deeplink"
 		f.deepLinkURI = cmd
 		return []byte("Status: ok\n"), nil
 	case strings.HasPrefix(cmd, "am start"):
+		f.processRunning = true
 		f.screen = "connect"
 		return []byte("Status: ok\n"), nil
 	case strings.HasPrefix(cmd, "pidof"):
+		if !f.processRunning {
+			return nil, fmt.Errorf("exit status 1")
+		}
 		return []byte("5001\n"), nil
 	case strings.HasPrefix(cmd, "uiautomator dump"):
 		return []byte("UI hierchary dumped to: /sdcard/linger_e2e_dump.xml\n"), nil
 	case strings.HasPrefix(cmd, "cat /sdcard/linger_e2e_dump.xml"):
+		if f.emptyDumpsRemaining > 0 {
+			f.emptyDumpsRemaining--
+			return []byte(`<hierarchy rotation="0"><node class="android.widget.FrameLayout" package="dev.oldwinter.lingerx.mobile" bounds="[0,0][1080,2400]"><node class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[0,0][1080,2400]" /></node></hierarchy>`), nil
+		}
 		// Simulate async PhaseRequestingPermission -> PhasePermissionDenied layout shift.
 		if f.screen == "recovery_requesting" {
 			f.recoveryDumpsBeforeEnd--
@@ -159,8 +210,16 @@ func (f *fakeADBRunner) handleShell(ctx context.Context, cmd string) ([]byte, er
 		f.handleTapLocked(ctx, cmd)
 		return nil, nil
 	case strings.HasPrefix(cmd, "input keyevent"):
-		if f.screen == "permission" {
-			f.screen = "connect"
+		if strings.Contains(cmd, "KEYCODE_BACK") {
+			switch f.screen {
+			case "permission":
+				f.screen = "connect"
+			case "connect":
+				if f.backExitsAppOnConnect {
+					f.screen = "home"
+					f.exitedToHomeCount++
+				}
+			}
 		}
 		return nil, nil
 	default:
@@ -192,7 +251,29 @@ func (f *fakeADBRunner) handleTapLocked(ctx context.Context, cmd string) {
 	switch f.screen {
 	case "connect":
 		if !f.cameraGrant {
-			f.screen = "permission"
+			if f.shiftScanButtonOnRevokedTap && !f.scanButtonShifted {
+				// Simulate async update banner appearing right before the first tap lands,
+				// shifting Scan QR Code down from [60,520][1020,660] to [60,680][1020,820].
+				f.scanButtonShifted = true
+				return
+			}
+			minY, maxY := 520, 660
+			if f.scanButtonShifted {
+				minY, maxY = 680, 820
+			}
+			if x >= 60 && x <= 1020 && y >= minY && y <= maxY {
+				f.screen = "permission"
+				f.emptyDumpsRemaining = f.emptyDumpsOnRevokedTap
+			}
+		} else if f.showScannerOverlayWhenGranted {
+			minY, maxY := 520, 660
+			if f.scanButtonShifted {
+				minY, maxY = 680, 820
+			}
+			if x >= 60 && x <= 1020 && y >= minY && y <= maxY {
+				f.screen = "live_scanner"
+				f.emptyDumpsRemaining = f.emptyDumpsOnGrantedTap
+			}
 		}
 	case "permission":
 		if f.showRecoveryAfterDeny {
@@ -210,6 +291,11 @@ func (f *fakeADBRunner) handleTapLocked(ctx context.Context, cmd string) {
 			if f.recoveryCloseTapsLeft <= 0 {
 				f.screen = "connect"
 			}
+		}
+	case "live_scanner":
+		// Cancel button sits at [40,140][260,240].
+		if x >= 40 && x <= 260 && y >= 140 && y <= 240 {
+			f.screen = "connect"
 		}
 	case "deeplink":
 		// Simulate the app completing real TLS 1.3 pairing against the live local Gateway!
@@ -266,6 +352,10 @@ func (f *fakeADBRunner) currentXML() string {
 
 	var body string
 	switch f.screen {
+	case "home":
+		return `<hierarchy rotation="0">
+  <node text="" class="android.widget.FrameLayout" package="com.android.fakesystemapp" bounds="[0,0][1080,2400]" />
+</hierarchy>`
 	case "permission":
 		return `<hierarchy rotation="0">
   <node text="Allow LingerX to take pictures?" package="com.android.permissioncontroller" class="android.widget.TextView" bounds="[80,900][1000,1040]" />
@@ -280,6 +370,12 @@ func (f *fakeADBRunner) currentXML() string {
     <node text="QR Code Scanner" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[80,460][700,540]" />
     <node text="Camera Access Needed" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[80,560][960,640]" />
     <node text="Close" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[780,460][980,580]" />`
+	case "live_scanner":
+		return `<hierarchy rotation="0"><node class="android.widget.FrameLayout" package="dev.oldwinter.lingerx.mobile" bounds="[0,0][1080,2400]">
+    <node text="Cancel" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[40,140][260,240]" />
+    <node text="Scan Pairing QR Code" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[300,140][860,240]" />
+    <node text="Starting camera..." class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[120,1880][960,1960]" />
+</node></hierarchy>`
 	case "deeplink":
 		body = fmt.Sprintf(`
     <node text="%s" class="android.view.View" package="%s" bounds="[60,400][1000,480]" />
@@ -296,9 +392,16 @@ func (f *fakeADBRunner) currentXML() string {
 	case "more":
 		body = `<node text="Appearance &amp; Language" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[40,260][700,340]" />`
 	default:
-		body = `
-    <node text="No Active Host" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[60,260][800,340]" />
-    <node text="Scan QR Code" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[60,520][1020,660]" />`
+		scanBounds := "[60,520][1020,660]"
+		banner := ""
+		if f.scanButtonShifted {
+			scanBounds = "[60,680][1020,820]"
+			banner = `<node text="LingerX v0.3.2 is available" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[60,180][1020,300]" />`
+		}
+		body = fmt.Sprintf(`
+    %s
+    <node text="No Active Host" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[60,340][800,420]" />
+    <node text="Scan QR Code" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="%s" />`, banner, scanBounds)
 	}
 	return `<hierarchy rotation="0"><node class="android.widget.FrameLayout" package="dev.oldwinter.lingerx.mobile" bounds="[0,0][1080,2400]">` + body + dock + `</node></hierarchy>`
 }
@@ -456,6 +559,7 @@ func TestRunnerRetriesDismissingShiftingCameraRecoveryModal(t *testing.T) {
 	fakeADB := newFakeADBRunner(t, nil)
 	fakeADB.showRecoveryAfterDeny = true
 	fakeADB.recoveryCloseTapsLeft = 2 // First tap dropped/missed; retry loop must succeed.
+	fakeADB.backExitsAppOnConnect = true
 
 	artifactsDir := filepath.Join(t.TempDir(), "artifacts-recovery")
 	var logBuf bytes.Buffer
@@ -477,8 +581,243 @@ func TestRunnerRetriesDismissingShiftingCameraRecoveryModal(t *testing.T) {
 	if !rep.Passed {
 		t.Fatalf("expected Passed=true, got %+v", rep)
 	}
+	if fakeADB.exitedToHomeCount != 0 {
+		t.Fatalf("expected zero blind KEYCODE_BACK exits to Home, got %d", fakeADB.exitedToHomeCount)
+	}
 	if _, err := os.Stat(filepath.Join(artifactsDir, "02a-camera-recovery-modal.png")); err != nil {
 		t.Fatalf("expected 02a-camera-recovery-modal.png artifact: %v", err)
+	}
+}
+
+func TestRunnerCameraPermissionsHandlesEmptyTransitionTreeAndLiveOverlay(t *testing.T) {
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.showRecoveryAfterDeny = true
+	fakeADB.recoveryCloseTapsLeft = 1
+	fakeADB.backExitsAppOnConnect = true
+	fakeADB.emptyDumpsOnRevokedTap = 2 // Reproduces Null-child empty dumps during Activity launch.
+	fakeADB.emptyDumpsOnGrantedTap = 1
+	fakeADB.showScannerOverlayWhenGranted = true
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-empty-transition")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       5 * time.Second,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipPairing:       true,
+		SkipTabs:          true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+
+	rep, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Runner.Run failed across empty transition dumps: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if !rep.Passed {
+		t.Fatalf("expected Passed=true, got %+v", rep)
+	}
+	if fakeADB.exitedToHomeCount != 0 {
+		t.Fatalf("expected zero KEYCODE_BACK exits to Home, got %d", fakeADB.exitedToHomeCount)
+	}
+
+	var camStep *StepResult
+	for i := range rep.Steps {
+		if rep.Steps[i].Name == "camera_permissions" {
+			camStep = &rep.Steps[i]
+			break
+		}
+	}
+	if camStep == nil {
+		t.Fatalf("camera_permissions step missing from report: %+v", rep.Steps)
+	}
+	if camStep.Metrics["permission_dialog_observed"] != "true" {
+		t.Fatalf("expected permission_dialog_observed=true despite empty transition dumps, got %+v", camStep.Metrics)
+	}
+	if camStep.Metrics["recovery_modal_observed"] != "true" {
+		t.Fatalf("expected recovery_modal_observed=true, got %+v", camStep.Metrics)
+	}
+	if camStep.Metrics["scanner_overlay_opened"] != "true" {
+		t.Fatalf("expected scanner_overlay_opened=true, got %+v", camStep.Metrics)
+	}
+
+	revokedXML, err := os.ReadFile(filepath.Join(artifactsDir, "02a-camera-revoked-tap.xml"))
+	if err != nil {
+		t.Fatalf("read 02a-camera-revoked-tap.xml: %v", err)
+	}
+	if !strings.Contains(string(revokedXML), "permissioncontroller") {
+		t.Fatalf("expected 02a-camera-revoked-tap.xml to capture permission dialog instead of empty tree, got: %s", string(revokedXML))
+	}
+
+	grantedXML, err := os.ReadFile(filepath.Join(artifactsDir, "02b-camera-granted-tap.xml"))
+	if err != nil {
+		t.Fatalf("read 02b-camera-granted-tap.xml: %v", err)
+	}
+	if !strings.Contains(string(grantedXML), "Scan Pairing QR Code") {
+		t.Fatalf("expected 02b-camera-granted-tap.xml to capture live QR scanner overlay, got: %s", string(grantedXML))
+	}
+}
+
+func TestDismissScannerOverlayDoesNotExitToHomeAfterPermissionAndCloseTap(t *testing.T) {
+	// Directly reproduces CI Run 47458322922:
+	// iteration 0 handles a late system permission dialog, iteration 1 taps Close
+	// on the recovery modal (succeeding immediately). A trailing blind KEYCODE_BACK
+	// would exit MyGoActivity to Android Home (visible: []).
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.screen = "permission"
+	fakeADB.showRecoveryAfterDeny = true
+	fakeADB.recoveryCloseTapsLeft = 1
+	fakeADB.backExitsAppOnConnect = true
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-dismiss")
+	if err := os.MkdirAll(artifactsDir, 0o755); err != nil {
+		t.Fatalf("mkdir artifacts: %v", err)
+	}
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir: artifactsDir,
+		StepTimeout:  5 * time.Second,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+
+	scanLabels := LocalizedLabels("connect.scan_qr")
+	closeLabels := LocalizedLabels("common.close", "common.cancel", "nav.back")
+	res, err := r.dismissScannerOverlayToHub(context.Background(), scanLabels, closeLabels, "02a-camera-recovery-modal", 2*time.Second, true)
+	if err != nil {
+		t.Fatalf("dismissScannerOverlayToHub failed: %v", err)
+	}
+	if !res.permissionDialogObserved || !res.overlayObserved || !res.reachedHub {
+		t.Fatalf("unexpected dismiss result: %+v", res)
+	}
+	if fakeADB.exitedToHomeCount != 0 {
+		t.Fatalf("expected zero exits to Home, got %d (commands: %v)", fakeADB.exitedToHomeCount, fakeADB.commands)
+	}
+	if fakeADB.screen != "connect" {
+		t.Fatalf("expected final screen=connect, got %q", fakeADB.screen)
+	}
+}
+
+func TestRunnerCameraPermissionsRecoversForegroundAppAfterGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		bgOnGrant   bool
+		killOnGrant bool
+	}{
+		{name: "backgrounded_to_home", bgOnGrant: true},
+		{name: "process_killed_on_grant", killOnGrant: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeADB := newFakeADBRunner(t, nil)
+			fakeADB.showRecoveryAfterDeny = true
+			fakeADB.recoveryCloseTapsLeft = 1
+			fakeADB.backExitsAppOnConnect = true
+			fakeADB.backgroundOnGrant = tc.bgOnGrant
+			fakeADB.killProcessOnGrant = tc.killOnGrant
+
+			artifactsDir := filepath.Join(t.TempDir(), "artifacts-"+tc.name)
+			var logBuf bytes.Buffer
+			r := NewRunner(Config{
+				ArtifactsDir:      artifactsDir,
+				StepTimeout:       5 * time.Second,
+				DisableAnimations: true,
+				SkipInstall:       true,
+				SkipPairing:       true,
+				SkipTabs:          true,
+			}, fakeADB, &logBuf)
+			r.PollInterval = 10 * time.Millisecond
+			r.SettleDelay = 10 * time.Millisecond
+
+			rep, err := r.Run(context.Background())
+			if err != nil {
+				t.Fatalf("Runner.Run failed when app left foreground after grant: %v\nlog:\n%s", err, logBuf.String())
+			}
+			if !rep.Passed {
+				t.Fatalf("expected Passed=true, got %+v", rep)
+			}
+		})
+	}
+}
+
+func TestRunnerCameraPermissionsRetapsScanQROnLayoutShift(t *testing.T) {
+	// Reproduces CI Run 47456572674 where an async update banner shifts Scan QR
+	// Code downward right before the first tap lands.
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.shiftScanButtonOnRevokedTap = true
+	fakeADB.showRecoveryAfterDeny = true
+	fakeADB.recoveryCloseTapsLeft = 1
+	fakeADB.backExitsAppOnConnect = true
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-shift")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       5 * time.Second,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipPairing:       true,
+		SkipTabs:          true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+
+	rep, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Runner.Run failed on Scan QR layout shift: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if !rep.Passed {
+		t.Fatalf("expected Passed=true, got %+v", rep)
+	}
+	var camStep *StepResult
+	for i := range rep.Steps {
+		if rep.Steps[i].Name == "camera_permissions" {
+			camStep = &rep.Steps[i]
+			break
+		}
+	}
+	if camStep == nil || camStep.Metrics["permission_dialog_observed"] != "true" {
+		t.Fatalf("expected retap after layout shift to trigger permission dialog, got %+v", camStep)
+	}
+}
+
+func TestCaptureAndVerifyRetriesTransientBlackSurfaceSwapFrame(t *testing.T) {
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.transientBlackScreencapsLeft = 2 // First 2 frames are transient all-black during SurfaceView/CameraX attach.
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-black-retry")
+	if err := os.MkdirAll(artifactsDir, 0o755); err != nil {
+		t.Fatalf("mkdir artifacts: %v", err)
+	}
+	r := NewRunner(Config{ArtifactsDir: artifactsDir}, fakeADB, nil)
+	r.SettleDelay = 5 * time.Millisecond
+
+	paths, stats, err := r.captureAndVerify(context.Background(), "02b-camera-granted-tap", `<hierarchy rotation="0"/>`)
+	if err != nil {
+		t.Fatalf("expected captureAndVerify to recover from transient black swap frames, got: %v", err)
+	}
+	if len(paths) != 2 || stats.ColorBuckets < 3 {
+		t.Fatalf("unexpected paths/stats: paths=%v stats=%+v", paths, stats)
+	}
+}
+
+func TestCaptureAndVerifyFailsOnPersistentBlackFrame(t *testing.T) {
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.transientBlackScreencapsLeft = 10 // Persistent all-black surface must still fail visual sanity check.
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-black-fail")
+	if err := os.MkdirAll(artifactsDir, 0o755); err != nil {
+		t.Fatalf("mkdir artifacts: %v", err)
+	}
+	r := NewRunner(Config{ArtifactsDir: artifactsDir}, fakeADB, nil)
+	r.SettleDelay = 5 * time.Millisecond
+
+	paths, _, err := r.captureAndVerify(context.Background(), "02b-camera-granted-tap", `<hierarchy rotation="0"/>`)
+	if err == nil || !strings.Contains(err.Error(), "all-black") {
+		t.Fatalf("expected persistent all-black failure, got: %v", err)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("expected failure diagnostic xml+png archived, got: %v", paths)
 	}
 }
 

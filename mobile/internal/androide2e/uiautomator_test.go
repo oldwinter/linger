@@ -125,3 +125,64 @@ func TestFindNodeRequireClickableAndOffscreenSkipped(t *testing.T) {
 		t.Fatal("expected offscreen [0,0][0,0] button and non-clickable banner to be skipped")
 	}
 }
+
+func TestHasVisibleContentAndPackageHelpers(t *testing.T) {
+	emptyAppTransitionXML := `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node text="" class="android.widget.FrameLayout" package="dev.oldwinter.lingerx.mobile" bounds="[0,128][360,720]">
+    <node text="" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[0,128][360,720]" />
+  </node>
+</hierarchy>`
+	emptyNodes, err := ParseUIHierarchy(emptyAppTransitionXML)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy empty transition: %v", err)
+	}
+	if HasVisibleContent(emptyNodes) {
+		t.Fatal("expected unnamed wrapper-only transition tree to have HasVisibleContent=false")
+	}
+	if !HasPackage(emptyNodes, PackageID) {
+		t.Fatalf("expected HasPackage(%q)=true", PackageID)
+	}
+	if pkgs := VisiblePackages(emptyNodes, 5); len(pkgs) != 1 || pkgs[0] != PackageID {
+		t.Fatalf("unexpected VisiblePackages: %v", pkgs)
+	}
+
+	homeLauncherXML := `<hierarchy rotation="0">
+  <node text="" class="android.widget.FrameLayout" package="com.android.fakesystemapp" bounds="[0,0][360,720]" />
+</hierarchy>`
+	homeNodes, err := ParseUIHierarchy(homeLauncherXML)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy home launcher: %v", err)
+	}
+	if HasVisibleContent(homeNodes) {
+		t.Fatal("expected empty home launcher tree to have HasVisibleContent=false")
+	}
+	if HasPackage(homeNodes, PackageID) {
+		t.Fatalf("expected HasPackage(%q)=false on home launcher", PackageID)
+	}
+	if pkgs := VisiblePackages(homeNodes, 5); len(pkgs) != 1 || pkgs[0] != "com.android.fakesystemapp" {
+		t.Fatalf("unexpected launcher packages: %v", pkgs)
+	}
+
+	offscreenOnlyXML := `<hierarchy rotation="0">
+  <node text="Hidden" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[0,0][0,0]" />
+</hierarchy>`
+	offscreenNodes, err := ParseUIHierarchy(offscreenOnlyXML)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy offscreen: %v", err)
+	}
+	if HasVisibleContent(offscreenNodes) {
+		t.Fatal("expected zero-area offscreen nodes to have HasVisibleContent=false")
+	}
+
+	visibleXML := `<hierarchy rotation="0">
+  <node text="Scan QR Code" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" bounds="[32,443][327,491]" />
+</hierarchy>`
+	visibleNodes, err := ParseUIHierarchy(visibleXML)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy visible: %v", err)
+	}
+	if !HasVisibleContent(visibleNodes) {
+		t.Fatal("expected visible button node to have HasVisibleContent=true")
+	}
+}

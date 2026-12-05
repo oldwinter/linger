@@ -237,6 +237,57 @@ func VisibleLabels(nodes []UINode, limit int) []string {
 	return out
 }
 
+// HasVisibleContent reports whether nodes contains at least one on-screen node
+// with non-empty text or accessibility content description. Android UIAutomator
+// dumps taken mid-transition (for example while an Activity or Overlay swaps)
+// or on an empty launcher window often contain only unnamed container views.
+func HasVisibleContent(nodes []UINode) bool {
+	for _, n := range nodes {
+		if !n.Bounds.IsValid() {
+			continue
+		}
+		if n.Text != "" || n.ContentDesc != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// HasPackage reports whether any node in nodes belongs to the specified Android package.
+func HasPackage(nodes []UINode, pkg string) bool {
+	pkg = strings.TrimSpace(pkg)
+	if pkg == "" {
+		return false
+	}
+	for _, n := range nodes {
+		if n.Package == pkg {
+			return true
+		}
+	}
+	return false
+}
+
+// VisiblePackages returns up to limit distinct non-empty Android package names
+// present in nodes for foreground-window and timeout diagnostics.
+func VisiblePackages(nodes []UINode, limit int) []string {
+	if limit <= 0 {
+		limit = 10
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, n := range nodes {
+		if n.Package == "" || seen[n.Package] {
+			continue
+		}
+		seen[n.Package] = true
+		out = append(out, n.Package)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
 // IsPermissionDialogVisible reports whether Android's runtime permission
 // controller dialog is currently foregrounded.
 func IsPermissionDialogVisible(nodes []UINode) bool {
