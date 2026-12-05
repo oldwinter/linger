@@ -59,6 +59,7 @@ export interface ServerOptions {
   idleTimeoutMs?: number;
   managerIdentity?: ManagerIdentity;
   launchVoiceToolsBackground?: SourceInstallOptions["launchVoiceToolsBackground"];
+  daemonStateDirectory?: string;
   dependencies?: Partial<ReturnType<typeof coreAdapter>> & {
     run?: RunInstallation;
   };
@@ -136,6 +137,7 @@ export async function startInstallerServer(options: ServerOptions) {
       options.sourceRepo,
       options.externalComputer,
       options.launchVoiceToolsBackground,
+      options.daemonStateDirectory,
     ),
     ...options.dependencies,
   };

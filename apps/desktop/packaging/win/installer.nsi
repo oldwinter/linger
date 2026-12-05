@@ -270,8 +270,10 @@ Function ${UN}StopLinger
 !endif
   IfFileExists "$INSTDIR\LingerX.exe" 0 done
   IfFileExists "${STOP_MARKER}" 0 stop
-  ; Without a running LingerX this exits at once.
-  ExecWait '"$INSTDIR\LingerX.exe" --quit'
+  ; Without a running LingerX this exits at once. `--keep-services` keeps
+  ; `/update` services warm and avoids racing setup/uninstaller `--stop`;
+  ; earlier releases without `--keep-services` still match `--quit`.
+  ExecWait '"$INSTDIR\LingerX.exe" --quit --keep-services'
 !if "${UN}" == ""
   StrCmp $Updating 1 0 stop
   StrCmp $ForceFullStop 1 stop 0

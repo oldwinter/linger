@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1018,5 +1019,148 @@ func TestApplySpeechProgressScopesByAction(t *testing.T) {
 	}
 	if snap.Models[0].State != "idle" || snap.Models[0].Active || snap.Models[1].State != "loading" || !snap.Models[1].Active {
 		t.Fatalf("load step=prepare models = %+v", snap.Models)
+	}
+}
+
+func TestMapSpeechStatusAcceptsFutureEngineAndUnknownQualityRating(t *testing.T) {
+	payload := `{
+		"schema": "localmodels.speech-status/v1",
+		"tool_version": "0.1.0.dev120",
+		"observed_at": "2026-12-05T00:00:00Z",
+		"runtime": {
+			"running": true,
+			"state": "loaded",
+			"active_model": "qwen3-asr-mlx",
+			"engine": "mlx-audio",
+			"requested_device": "gpu",
+			"effective_device": "metal",
+			"vram_used_bytes": 0,
+			"ram_used_bytes": 512000000,
+			"keep_loaded_seconds": 900,
+			"active_sessions": 0
+		},
+		"models": [
+			{
+				"id": "qwen3-asr-mlx",
+				"name": "Qwen3 ASR MLX",
+				"engine": "mlx-audio",
+				"languages": ["en", "ja"],
+				"language_count": 20,
+				"quality_rating": "studio-multilingual",
+				"license": "Apache-2.0",
+				"license_url": "https://example.com/license",
+				"disk_size_bytes": 600000000,
+				"vram_estimate_bytes": 0,
+				"ram_estimate_bytes": 900000000,
+				"gpu_supported": true,
+				"state": "upgrading",
+				"compat_state": "loading",
+				"active": true
+			},
+			{
+				"id": "bad-engine-row",
+				"name": "Bad Engine",
+				"engine": "invalid\ncontrol",
+				"languages": ["en"],
+				"language_count": 1,
+				"quality_rating": "fast-cjk",
+				"license": "MIT",
+				"license_url": "https://example.com/license",
+				"disk_size_bytes": 100,
+				"vram_estimate_bytes": 0,
+				"ram_estimate_bytes": 100,
+				"gpu_supported": false,
+				"state": "idle",
+				"active": false
+			},
+			{
+				"id": "type-drift-row",
+				"disk_size_bytes": "not-an-int"
+			},
+			{
+				"id": "sensevoice-small",
+				"name": "SenseVoice Small",
+				"engine": "sherpa-onnx",
+				"languages": ["en"],
+				"language_count": 5,
+				"quality_rating": "fast-cjk",
+				"license": "MIT",
+				"license_url": "https://example.com/license",
+				"disk_size_bytes": 240000000,
+				"vram_estimate_bytes": 0,
+				"ram_estimate_bytes": 620000000,
+				"gpu_supported": false,
+				"state": "idle",
+				"active": false
+			}
+		]
+	}`
+
+	snap, _, _, err := mapSpeechStatus(payload, time.Now())
+	if err != nil {
+		t.Fatalf("mapSpeechStatus failed: %v", err)
+	}
+	if snap.Runtime == nil || snap.Runtime.Engine != "mlx-audio" {
+		t.Fatalf("runtime engine = %+v, want mlx-audio", snap.Runtime)
+	}
+	if len(snap.Models) != 2 {
+		t.Fatalf("surviving speech models = %d, want 2: %+v", len(snap.Models), snap.Models)
+	}
+	first := snap.Models[0]
+	if first.ID != "qwen3-asr-mlx" || first.Engine != "mlx-audio" || first.QualityRating != "" || first.State != "loading" {
+		t.Fatalf("future speech model = %+v", first)
+	}
+	second := snap.Models[1]
+	if second.ID != "sensevoice-small" || second.Engine != "sherpa-onnx" || second.QualityRating != "fast-cjk" {
+		t.Fatalf("existing speech model = %+v", second)
+	}
+}
+
+func TestMapSpeechStatusDeduplicatesAndCapsAt64Models(t *testing.T) {
+	models := make([]map[string]any, 0, 70)
+	models = append(models, map[string]any{
+		"id": "dup-speech", "name": "First", "engine": "sherpa-onnx",
+		"languages": []string{"en"}, "language_count": 1, "quality_rating": "fast-cjk",
+		"license": "MIT", "license_url": "https://example.com/mit",
+		"disk_size_bytes": 100, "vram_estimate_bytes": 0, "ram_estimate_bytes": 100,
+		"gpu_supported": false, "state": "idle", "active": false,
+	})
+	models = append(models, map[string]any{
+		"id": "dup-speech", "name": "Duplicate", "engine": "sherpa-onnx",
+		"languages": []string{"en"}, "language_count": 1, "quality_rating": "fast-cjk",
+		"license": "MIT", "license_url": "https://example.com/mit",
+		"disk_size_bytes": 100, "vram_estimate_bytes": 0, "ram_estimate_bytes": 100,
+		"gpu_supported": false, "state": "loaded", "active": true,
+	})
+	for i := range 68 {
+		models = append(models, map[string]any{
+			"id": fmt.Sprintf("speech-model-%02d", i), "name": "Model", "engine": "sherpa-onnx",
+			"languages": []string{"en"}, "language_count": 1, "quality_rating": "fast-cjk",
+			"license": "MIT", "license_url": "https://example.com/mit",
+			"disk_size_bytes": 100, "vram_estimate_bytes": 0, "ram_estimate_bytes": 100,
+			"gpu_supported": false, "state": "idle", "active": false,
+		})
+	}
+	raw, err := json.Marshal(map[string]any{
+		"schema":       "localmodels.speech-status/v1",
+		"observed_at":  "2026-12-05T08:00:00Z",
+		"tool_version": "0.2.0",
+		"models":       models,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _, _, err := mapSpeechStatus(string(raw), time.Now())
+	if err != nil {
+		t.Fatalf("mapSpeechStatus failed: %v", err)
+	}
+	if len(snap.Models) != maxLocalSpeechSnapshotModels {
+		t.Fatalf("len(snap.Models) = %d, want %d", len(snap.Models), maxLocalSpeechSnapshotModels)
+	}
+	if snap.Models[0].ID != "dup-speech" || snap.Models[0].Name != "First" {
+		t.Fatalf("first row should keep first non-duplicate entry, got %+v", snap.Models[0])
+	}
+	if snap.Models[1].ID != "speech-model-00" {
+		t.Fatalf("second row should skip duplicate id, got %+v", snap.Models[1])
 	}
 }

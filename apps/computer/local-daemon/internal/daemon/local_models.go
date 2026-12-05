@@ -70,6 +70,12 @@ const serviceFeatureLocalModelUnavailable = "local_model_unavailable"
 // execution_failed to it instead.
 const serviceFeatureModelGatewayUnavailable = "model_gateway_unavailable"
 
+// serviceFeatureByokAuthenticationFailed in runner.welcome's service_features
+// says the Agent Service accepts the byok_authentication_failed Run failure
+// code. An older service rejects the frame, so the Daemon downgrades it to
+// authentication_required on the wire.
+const serviceFeatureByokAuthenticationFailed = "byok_authentication_failed"
+
 // serviceFeatureRuntimeFailureDetail in runner.welcome's service_features says
 // the Agent Service accepts the optional detail property on
 // RuntimeExecutionFailure. Older services reject unknown properties on that
@@ -116,6 +122,14 @@ const serviceFeatureLocalModelsBestForTier = "local_models_best_for_tier"
 // says the Agent Service accepts per-model download.source on LocalModel rows.
 // Older services close the connection on unknown LocalModelDownload properties.
 const serviceFeatureLocalModelsDownloadSource = "local_models_download_source"
+
+// serviceFeatureLocalModelsForwardCompat in runner.welcome's service_features
+// says the Agent Service accepts extended LocalModelEngine values (mlx) and up
+// to 1024 catalog rows in LocalModelsSnapshot.models. Older services reject
+// unknown engine values or more than 256 model rows with protocol violation.
+const serviceFeatureLocalModelsForwardCompat = "local_models_forward_compat"
+
+const legacyLocalModelsSnapshotMaxItems = 256
 
 // serviceFeatureLocalModelLoadingStatus in runner.welcome's service_features
 // says the Agent Service accepts pre-run.started status.changed events carrying
@@ -289,6 +303,25 @@ func (d *Daemon) piSupportsNativeJSONSchema(runtimeType, model string) bool {
 	}
 	if schemaProvider, ok := d.localModels.(localModelNativeSchemaProvider); ok {
 		return schemaProvider.SupportsNativeJSONSchema(normalized)
+	}
+	return false
+}
+
+// isByokRun reports whether a Run targets a Daemon-managed BYOK model, either
+// explicitly by model ID or implicitly through Pi's default model / active BYOK
+// model source when no explicit non-BYOK model was selected.
+func (d *Daemon) isByokRun(spec provider.OperationSpec) bool {
+	if spec.Provider != "pi" {
+		return false
+	}
+	if localmodels.IsByokRuntimeModel(spec.Model) {
+		return true
+	}
+	if spec.Model == "" || spec.Model == "default" || spec.Model == "pi-default" {
+		if localmodels.IsByokRuntimeModel(spec.DefaultModel) {
+			return true
+		}
+		return d.modelSource != nil && d.modelSource.GatewayMode(spec.Provider) == "byok"
 	}
 	return false
 }
@@ -489,6 +522,9 @@ func (d *Daemon) PublishLocalModels(snapshot wire.LocalModelsSnapshot) {
 	}
 	if !d.localModelsDownloadSource.Load() {
 		snapshot = stripLocalModelsDownloadSource(snapshot)
+	}
+	if !d.localModelsForwardCompat.Load() {
+		snapshot = downgradeLocalModelsForwardCompat(snapshot)
 	}
 	d.localModelsRevision++
 	sentAt := time.Now().UTC()
@@ -784,6 +820,51 @@ func stripLocalModelsDownloadSource(snapshot wire.LocalModelsSnapshot) wire.Loca
 			copied := *model.Download
 			copied.Source = ""
 			model.Download = &copied
+		}
+		models[i] = model
+	}
+	snapshot.Models = models
+	return snapshot
+}
+
+// downgradeLocalModelsForwardCompat keeps LocalModelsSnapshot compatible with
+// older Agent Services that accept only legacy LocalModelEngine values
+// (llama.cpp, polystrata, strata) and at most 256 catalog rows.
+func downgradeLocalModelsForwardCompat(snapshot wire.LocalModelsSnapshot) wire.LocalModelsSnapshot {
+	if len(snapshot.Models) == 0 {
+		return snapshot
+	}
+	selected := snapshot.Models
+	if len(selected) > legacyLocalModelsSnapshotMaxItems {
+		prioritized := make([]wire.LocalModel, 0, legacyLocalModelsSnapshotMaxItems)
+		// Keep installed, active, and recommended rows first when truncating for
+		// older Agent Services that enforce maxItems: 256.
+		for _, model := range selected {
+			if model.State != "absent" || model.Recommended {
+				prioritized = append(prioritized, model)
+				if len(prioritized) == legacyLocalModelsSnapshotMaxItems {
+					break
+				}
+			}
+		}
+		if len(prioritized) < legacyLocalModelsSnapshotMaxItems {
+			for _, model := range selected {
+				if model.State == "absent" && !model.Recommended {
+					prioritized = append(prioritized, model)
+					if len(prioritized) == legacyLocalModelsSnapshotMaxItems {
+						break
+					}
+				}
+			}
+		}
+		selected = prioritized
+	}
+	models := make([]wire.LocalModel, len(selected))
+	for i, model := range selected {
+		switch model.Engine {
+		case "", "llama.cpp", "polystrata", "strata":
+		default:
+			model.Engine = ""
 		}
 		models[i] = model
 	}

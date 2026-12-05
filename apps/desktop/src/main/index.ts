@@ -128,8 +128,9 @@ const APP_USER_MODEL_ID = "dev.oldwinter.lingerx.desktop";
 if (process.platform === "win32") app.setAppUserModelId(APP_USER_MODEL_ID);
 if (process.platform === "linux") app.setDesktopName(LINUX_DESKTOP_ENTRY_NAME);
 
-// `--quit` (the uninstaller) asks a running Linger to quit, and starts
-// nothing when none runs.
+// `--quit` asks a running Linger to perform an explicit quit (or skip local
+// service teardown when paired with `--keep-services` by setup/uninstaller),
+// and starts nothing when none runs.
 if (!app.requestSingleInstanceLock() || quitRequested(process.argv)) {
   app.quit();
 } else {
@@ -984,7 +985,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   // Tasks run in the app, so quitting takes this computer offline; every
   // user-initiated quit path (Tray, Cmd+Q, Dock, App menu) confirms when
   // tasks are actively running or a V2 update is transitioning, while
-  // automatic updater/uninstaller quits proceed without blocking.
+  // automatic updater/uninstaller/CLI `--quit` exits proceed without blocking.
   const quitGuard = createQuitGuard({
     isBusy: () =>
       status.current().tone === "busy" || releaseOrchestrator.isTransitioning(),
@@ -1008,9 +1009,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       return response === 0;
     },
     prepareQuit: () => {
-      lifecycle.beginQuit();
+      const stopReason = lifecycle.beginQuit();
       host.abortStart();
       windows.prepareQuit();
+      return stopReason;
     },
     stopTasksBeforeQuit: async () => {
       const current = config.get();
@@ -1024,8 +1026,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
         daemon.stopTasksAndTerminate(),
       ]);
     },
-    // Setup and the uninstaller stop the services and the local models
-    // themselves right after --quit; a stop from here would race theirs.
+    // Setup and the uninstaller pass `--quit --keep-services` so their own
+    // `--stop` or warm `/update` does not race local service teardown; explicit
+    // `--quit` returns stopReason `"quit"` and tears down local models/services.
     stopHost: async (reason) => {
       await releaseOrchestrator.prepareShutdown().catch((error) => {
         log.warn("release_orchestrator.prepare_shutdown_failed", {
@@ -1036,7 +1039,11 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       // ModuleHost.stop("quit") terminates the Daemon, falling back to
       // stateless `linger-computer-daemon localmodels stop` when unreachable.
       if (reason === "quit") {
-        await localServer.stopLocalModelsOnQuit(daemon.stateDirectory());
+        const requestedAt = lifecycle.quitStartedAt();
+        await localServer.stopLocalModelsOnQuit(
+          daemon.stateDirectory(),
+          requestedAt !== undefined ? { requestedAt } : undefined,
+        );
       }
       await host.stop(reason);
       // Run the bounded local-service teardown (`--stop --skip-localmodels`)
@@ -1044,7 +1051,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       // already stopped and the 20 s wait is not cut off by ModuleHost's 5 s
       // per-module timeout.
       if (reason === "quit") {
-        await localServer.stopLocalServicesOnQuit();
+        const requestedAt = lifecycle.quitStartedAt();
+        await localServer.stopLocalServicesOnQuit(
+          requestedAt !== undefined ? { requestedAt } : undefined,
+        );
       }
     },
     requestAppQuit: () => app.quit(),
