@@ -32,10 +32,18 @@ const (
 )
 
 var (
-	errAntigravityWake          = errors.New("Antigravity woken by user input")
-	antigravityHookEndpointFunc = AntigravitySharedHookEndpoint
-	antigravityBeforeWakePrompt func()
+	errAntigravityWake                  = errors.New("Antigravity woken by user input")
+	antigravityHookEndpointFunc         = AntigravitySharedHookEndpoint
+	antigravityReadOnlyHookEndpointFunc = AntigravityReadOnlySweepHookEndpoint
+	antigravityBeforeWakePrompt         func()
 )
+
+func isAntigravityReadOnlySweep(profile Profile, spec RunSpec) bool {
+	if spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep {
+		return true
+	}
+	return permission.PolicyModeFromEnv(profile.Env) == permission.PolicyModeReadOnlySweep
+}
 
 func antigravityHookConfig(logger *slog.Logger) (*AntigravityHookEndpoint, []string) {
 	ep, err := antigravityHookEndpointFunc()
@@ -46,6 +54,17 @@ func antigravityHookConfig(logger *slog.Logger) (*AntigravityHookEndpoint, []str
 		return nil, nil
 	}
 	return ep, []string{"--add-dir", ep.Dir()}
+}
+
+func antigravityReadOnlyHookConfig() (*AntigravityHookEndpoint, []string, error) {
+	ep, err := antigravityReadOnlyHookEndpointFunc()
+	if err != nil {
+		return nil, nil, fmt.Errorf("Antigravity read_only_sweep requires PreToolUse hook endpoint: %w", err)
+	}
+	if ep == nil {
+		return nil, nil, errors.New("Antigravity read_only_sweep requires PreToolUse hook endpoint")
+	}
+	return ep, []string{"--add-dir", ep.Dir()}, nil
 }
 
 func antigravityLaunchArgs(runtimeHome string, hookArgs []string) ([]string, error) {
@@ -134,7 +153,17 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 	key := antigravityResidentKey(r.profile)
 	fence := captureReleaseFence(r.profile)
 	epoch := antigravityResidents.currentEpoch()
-	hookEP, hookArgs := antigravityHookConfig(r.profile.Logger)
+	readOnlySweep := isAntigravityReadOnlySweep(r.profile, spec)
+	var hookEP *AntigravityHookEndpoint
+	var hookArgs []string
+	if readOnlySweep {
+		hookEP, hookArgs, err = antigravityReadOnlyHookConfig()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		hookEP, hookArgs = antigravityHookConfig(r.profile.Logger)
+	}
 	launchArgs, err := antigravityLaunchArgs(spec.RuntimeHome, hookArgs)
 	if err != nil {
 		return nil, err
@@ -145,7 +174,7 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 	}
 	wantShape := antigravityShapeFor(program, r.profile, spec, hookDir, mcpShape, mcpEligible)
 
-	if key != "" && antigravityResidents.enabled() {
+	if !readOnlySweep && key != "" && antigravityResidents.enabled() {
 		proc, adopted, err := antigravityResidents.take(key, antigravityMismatch(wantShape, spec), r.profile.Logger, spec.Readiness)
 		if err != nil {
 			return nil, err
@@ -161,7 +190,7 @@ func (r *antigravityRuntime) Start(ctx context.Context, prompt string, spec RunS
 	if err := antigravityResidents.stopKey(key, r.profile.Logger, spec.Readiness); err != nil {
 		return nil, err
 	}
-	parkEligible := key != "" && mcpEligible && antigravityResidents.enabled()
+	parkEligible := !readOnlySweep && key != "" && mcpEligible && antigravityResidents.enabled()
 	var front *mcpFront
 	servers := directServers
 	if parkEligible && len(targets) > 0 {
@@ -626,6 +655,9 @@ func (t *antigravityTurn) onHook(hookCtx context.Context, req AntigravityHookReq
 	case "PreToolUse":
 		if t.compaction {
 			return AntigravityHookResponse{Decision: "deny", Reason: "Tools are disabled during compaction."}
+		}
+		if isAntigravityReadOnlySweep(t.profile, t.spec) {
+			return t.evaluateReadOnlySweepPreToolUse(req)
 		}
 		if t.spec.ShellTextHook != "" && runtime.GOOS != "windows" && req.ToolCall != nil {
 			toolName := strings.ToLower(strings.TrimSpace(req.ToolCall.Name))
@@ -1619,7 +1651,17 @@ func (t *antigravityTurn) permission(frame acpFrame) {
 	}
 	allow := !t.compaction
 	if allow {
-		if reviewer := t.spec.PermissionReviewer; reviewer != nil {
+		reviewer := t.spec.PermissionReviewer
+		if reviewer == nil && isAntigravityReadOnlySweep(t.profile, t.spec) {
+			reviewer = &permission.Reviewer{
+				Mode: permission.PolicyModeReadOnlySweep,
+				Environment: permission.Environment{
+					Workspace:  t.spec.Dir,
+					PolicyMode: permission.PolicyModeReadOnlySweep,
+				},
+			}
+		}
+		if reviewer != nil {
 			prepared := antigravityPreparedReview(request.ToolCall, t.spec.Dir, reviewer, t.transcriptSnapshot())
 			if prepared.localDeny {
 				allow = false
@@ -1629,6 +1671,67 @@ func (t *antigravityTurn) permission(frame acpFrame) {
 		}
 	}
 	_ = t.proc.conn.respond(frame.ID, acpPermissionOutcome(request.Options, allow))
+}
+
+func (t *antigravityTurn) evaluateReadOnlySweepPreToolUse(req AntigravityHookRequest) AntigravityHookResponse {
+	if req.ToolCall == nil {
+		return AntigravityHookResponse{
+			Decision: "deny",
+			Reason:   permission.ReadOnlySweepBlockedPrefix + "missing tool call payload",
+		}
+	}
+	toolName := strings.TrimSpace(req.ToolCall.Name)
+	if toolName == "" {
+		return AntigravityHookResponse{
+			Decision: "deny",
+			Reason:   permission.ReadOnlySweepBlockedPrefix + "missing tool name",
+		}
+	}
+	rawInput, err := json.Marshal(req.ToolCall.Args)
+	if err != nil {
+		return AntigravityHookResponse{
+			Decision: "deny",
+			Reason:   permission.ReadOnlySweepBlockedPrefix + "unparseable tool arguments",
+		}
+	}
+	call := acpUpdate{
+		ToolCallID: req.ToolCall.ID,
+		Name:       toolName,
+		RawInput:   rawInput,
+	}
+	reviewer := t.spec.PermissionReviewer
+	if reviewer == nil || reviewer.PolicyMode() != permission.PolicyModeReadOnlySweep {
+		reviewer = &permission.Reviewer{
+			Mode: permission.PolicyModeReadOnlySweep,
+			Environment: permission.Environment{
+				Workspace:  t.spec.Dir,
+				PolicyMode: permission.PolicyModeReadOnlySweep,
+			},
+		}
+	}
+	prepared := antigravityPreparedReview(call, t.spec.Dir, reviewer, t.transcriptSnapshot())
+	if prepared.localDeny {
+		reason := strings.TrimSpace(prepared.denyMsg)
+		if reason == "" {
+			reason = permission.ReadOnlySweepBlockedPrefix + "tool call blocked by read_only_sweep policy"
+		}
+		if t.profile.Logger != nil {
+			t.profile.Logger.Info("antigravity.hook.read_only_sweep_denied", "session_id", req.ConversationID, "tool_name", toolName, "reason", reason)
+		}
+		return AntigravityHookResponse{Decision: "deny", Reason: reason}
+	}
+	verdict := permission.EvaluateReadOnlySweep(prepared.request, t.spec.Dir)
+	if verdict.Decision != permission.Allow {
+		reason := strings.TrimSpace(verdict.Message)
+		if reason == "" {
+			reason = permission.ReadOnlySweepBlockedPrefix + "tool call blocked by read_only_sweep policy"
+		}
+		if t.profile.Logger != nil {
+			t.profile.Logger.Info("antigravity.hook.read_only_sweep_denied", "session_id", req.ConversationID, "tool_name", toolName, "reason", reason)
+		}
+		return AntigravityHookResponse{Decision: "deny", Reason: reason}
+	}
+	return AntigravityHookResponse{Decision: "allow"}
 }
 
 func antigravityPreparedReview(call acpUpdate, workspace string, reviewer *permission.Reviewer, transcript []permission.TranscriptEntry) preparedToolReview {
@@ -1641,13 +1744,6 @@ func antigravityPreparedReview(call acpUpdate, workspace string, reviewer *permi
 // antigravityReview builds the permission review of one tool call.
 func antigravityReview(call acpUpdate, workspace string) permission.Request {
 	return antigravityPreparedReview(call, workspace, nil, nil).request
-}
-
-// toolReview builds the permission review of one call of a Runtime that
-// hands the Daemon its tool calls. A command call is reviewed as a shell
-// command, from its input's "command", so the shared shell rules apply.
-func toolReview(runtime, tool string, isCommand bool, input map[string]any, workspace string) permission.Request {
-	return prepareToolReview(runtime, acpUpdate{}, tool, isCommand, input, workspace, nil, nil).request
 }
 
 // antigravityToolName is the tool's own name, such as run_command. The

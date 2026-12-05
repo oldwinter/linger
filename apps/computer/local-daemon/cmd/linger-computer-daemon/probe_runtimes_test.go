@@ -188,18 +188,19 @@ func TestRunProbeRuntimesScrubsSensitiveEnvironmentAndPreservesUserEnv(t *testin
 	}
 
 	codexExe := filepath.Join(customBin, "codex")
-	// Fail immediately if any Linger/TeamHub/Gateway/Service secret leaks into
-	// the probed subprocess or if standard user environment variables are lost.
+	// Fail immediately if any Linger/TeamHub/Gateway/Service secret or
+	// non-allowlisted ambient variable leaks into the probed subprocess, or if
+	// allowlisted user runtime environment variables are lost.
 	codexScript := `#!/bin/sh
-for forbidden in LINGER_CODEX_PATH LINGER_SECRET TEAMHUB_TOKEN RUNNER_GATEWAY_TOKEN SERVICE_TOKEN MIRROR_TOKEN; do
+for forbidden in LINGER_CODEX_PATH LINGER_SECRET TEAMHUB_TOKEN RUNNER_GATEWAY_TOKEN SERVICE_TOKEN MIRROR_TOKEN AWS_SECRET_ACCESS_KEY GITHUB_TOKEN USER_CUSTOM_VAR; do
   eval "val=\${$forbidden:-}"
   if [ -n "$val" ]; then
     echo "leaked $forbidden" >&2
     exit 9
   fi
 done
-if [ "$CLAUDE_CONFIG_DIR" != "` + claudeConfigDir + `" ] || [ "$USER_CUSTOM_VAR" != "preserved" ]; then
-  echo "missing user env" >&2
+if [ "$CLAUDE_CONFIG_DIR" != "` + claudeConfigDir + `" ] || [ "$LANG" != "en_US.UTF-8" ]; then
+  echo "missing allowlisted user env" >&2
   exit 10
 fi
 if [ "$1" = "--version" ]; then echo 'codex-cli 0.171.0'; exit 0; fi
@@ -215,17 +216,20 @@ fi
 
 	var out bytes.Buffer
 	env := map[string]string{
-		"HOME":                 home,
-		"PATH":                 "/usr/bin:/bin",
-		"CODEX_HOME":           codexHome,
-		"CLAUDE_CONFIG_DIR":    claudeConfigDir,
-		"USER_CUSTOM_VAR":      "preserved",
-		"LINGER_CODEX_PATH":    codexExe,
-		"LINGER_SECRET":        "top-secret",
-		"TEAMHUB_TOKEN":        "th-secret",
-		"RUNNER_GATEWAY_TOKEN": "gw-secret",
-		"SERVICE_TOKEN":        "svc-secret",
-		"MIRROR_TOKEN":         "mirror-secret",
+		"HOME":                  home,
+		"PATH":                  "/usr/bin:/bin",
+		"LANG":                  "en_US.UTF-8",
+		"CODEX_HOME":            codexHome,
+		"CLAUDE_CONFIG_DIR":     claudeConfigDir,
+		"USER_CUSTOM_VAR":       "must-be-scrubbed",
+		"AWS_SECRET_ACCESS_KEY": "fake-aws-secret",
+		"GITHUB_TOKEN":          "fake-gh-token",
+		"LINGER_CODEX_PATH":     codexExe,
+		"LINGER_SECRET":         "top-secret",
+		"TEAMHUB_TOKEN":         "th-secret",
+		"RUNNER_GATEWAY_TOKEN":  "gw-secret",
+		"SERVICE_TOKEN":         "svc-secret",
+		"MIRROR_TOKEN":          "mirror-secret",
 	}
 	if err := runProbeRuntimes(t.Context(), []string{"--json", "--runtime", "codex"}, env, &out); err != nil {
 		t.Fatalf("runProbeRuntimes failed: %v", err)

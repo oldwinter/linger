@@ -2326,3 +2326,208 @@ func TestAntigravityTokensCountPreservesUncachedWhenCacheDominates(t *testing.T)
 		t.Fatalf("count() = %+v, want %+v", got, want)
 	}
 }
+
+func TestAntigravityReadOnlySweepPreToolUseHardDeniesMutationsAndUsesWildcardMatcher(t *testing.T) {
+	workDir := t.TempDir()
+	reviewer := &permission.Reviewer{
+		Mode: permission.PolicyModeReadOnlySweep,
+		Environment: permission.Environment{
+			Workspace:  workDir,
+			PolicyMode: permission.PolicyModeReadOnlySweep,
+		},
+	}
+
+	turn := &antigravityTurn{
+		profile: Profile{
+			Env: map[string]string{
+				permission.EnvPolicyMode: string(permission.PolicyModeReadOnlySweep),
+			},
+		},
+		spec: RunSpec{
+			Dir:                workDir,
+			PermissionReviewer: reviewer,
+		},
+		proc: &acpProcess{},
+	}
+
+	deniedCases := []struct {
+		name string
+		call *AntigravityHookToolCall
+	}{
+		{
+			name: "missing_tool_call",
+			call: nil,
+		},
+		{
+			name: "write_to_file_unix_path",
+			call: &AntigravityHookToolCall{
+				Name: "write_to_file",
+				Args: map[string]any{"TargetFile": filepath.Join(workDir, "pwn.txt"), "CodeContent": "mutated"},
+			},
+		},
+		{
+			name: "write_to_file_windows_path",
+			call: &AntigravityHookToolCall{
+				Name: "write_to_file",
+				Args: map[string]any{"TargetFile": `C:\Users\alice\repo\main.go`, "CodeContent": "mutated"},
+			},
+		},
+		{
+			name: "edit_file_windows_path",
+			call: &AntigravityHookToolCall{
+				Name: "edit_file",
+				Args: map[string]any{"path": `C:\Users\alice\repo\config.json`, "content": "{}"},
+			},
+		},
+		{
+			name: "replace_file_content",
+			call: &AntigravityHookToolCall{
+				Name: "replace_file_content",
+				Args: map[string]any{"TargetFile": `C:\Users\alice\repo\README.md`},
+			},
+		},
+		{
+			name: "run_command_mutating_unix",
+			call: &AntigravityHookToolCall{
+				Name: "run_command",
+				Args: map[string]any{"CommandLine": "rm -rf build"},
+			},
+		},
+		{
+			name: "run_command_mutating_windows_cmd",
+			call: &AntigravityHookToolCall{
+				Name: "run_command",
+				Args: map[string]any{"CommandLine": `del C:\Users\alice\repo\README.md`},
+			},
+		},
+		{
+			name: "run_command_git_push",
+			call: &AntigravityHookToolCall{
+				Name: "run_command",
+				Args: map[string]any{"CommandLine": "git push origin main"},
+			},
+		},
+		{
+			name: "run_command_shell_redirection",
+			call: &AntigravityHookToolCall{
+				Name: "run_command",
+				Args: map[string]any{"CommandLine": "git status > out.txt"},
+			},
+		},
+		{
+			name: "run_command_external_cwd",
+			call: &AntigravityHookToolCall{
+				Name: "run_command",
+				Args: map[string]any{"CommandLine": "git status", "Cwd": t.TempDir()},
+			},
+		},
+		{
+			name: "mcp_tool_blocked",
+			call: &AntigravityHookToolCall{
+				Name: "mcp__github__create_issue",
+				Args: map[string]any{"title": "spam"},
+			},
+		},
+		{
+			name: "unknown_tool_blocked",
+			call: &AntigravityHookToolCall{
+				Name: "browser_subagent",
+				Args: map[string]any{"Task": "click"},
+			},
+		},
+	}
+
+	for _, tc := range deniedCases {
+		t.Run("deny_"+tc.name, func(t *testing.T) {
+			resp := turn.onHook(context.Background(), AntigravityHookRequest{
+				HookEventName:  "PreToolUse",
+				ConversationID: "sess-ro-1",
+				ToolCall:       tc.call,
+			})
+			if resp.Decision != "deny" || !strings.HasPrefix(resp.Reason, permission.ReadOnlySweepBlockedPrefix) {
+				t.Fatalf("%s: got %+v, want decision=deny with prefix %q", tc.name, resp, permission.ReadOnlySweepBlockedPrefix)
+			}
+		})
+	}
+
+	allowedCases := []struct {
+		name string
+		call *AntigravityHookToolCall
+	}{
+		{
+			name: "read_file",
+			call: &AntigravityHookToolCall{
+				Name: "read_file",
+				Args: map[string]any{"Path": `C:\Users\alice\repo\README.md`},
+			},
+		},
+		{
+			name: "view_file",
+			call: &AntigravityHookToolCall{
+				Name: "view_file",
+				Args: map[string]any{"AbsolutePath": filepath.Join(workDir, "README.md")},
+			},
+		},
+		{
+			name: "run_command_git_status",
+			call: &AntigravityHookToolCall{
+				Name: "run_command",
+				Args: map[string]any{"CommandLine": "git status"},
+			},
+		},
+		{
+			name: "run_command_teamhub_suggest",
+			call: &AntigravityHookToolCall{
+				Name: "run_command",
+				Args: map[string]any{"CommandLine": `teamhub agent suggest --title "CI failure" --summary "test" --rationale "broke" --category ci --priority high --dedupe-key "ci:main"`},
+			},
+		},
+	}
+
+	for _, tc := range allowedCases {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			resp := turn.onHook(context.Background(), AntigravityHookRequest{
+				HookEventName:  "PreToolUse",
+				ConversationID: "sess-ro-1",
+				ToolCall:       tc.call,
+			})
+			if resp.Decision != "allow" {
+				t.Fatalf("%s: got %+v, want decision=allow", tc.name, resp)
+			}
+		})
+	}
+
+	// Verify Start in PolicyModeReadOnlySweep launches with the wildcard-matcher hook endpoint.
+	metaFile := filepath.Join(t.TempDir(), "ro-meta.json")
+	h := newAgyHarness(t, "turn", map[string]string{
+		agyFakeMetaEnv:           metaFile,
+		permission.EnvPolicyMode: string(permission.PolicyModeReadOnlySweep),
+	})
+	run, err := h.runtime.Start(t.Context(), "inspect", RunSpec{
+		Dir:                h.dir,
+		PermissionReviewer: reviewer,
+	})
+	if err != nil {
+		t.Fatalf("read_only_sweep Start: %v", err)
+	}
+	if _, outcome := drainAgy(t, run); outcome.Status != statusCompleted {
+		t.Fatalf("read_only_sweep outcome = %+v", outcome)
+	}
+	rawMeta, err := os.ReadFile(metaFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta struct {
+		AddDir string `json:"addDir"`
+	}
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	roEP, err := AntigravityReadOnlySweepHookEndpoint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.AddDir != roEP.Dir() {
+		t.Fatalf("read_only_sweep AddDir = %q, want wildcard endpoint dir %q", meta.AddDir, roEP.Dir())
+	}
+}

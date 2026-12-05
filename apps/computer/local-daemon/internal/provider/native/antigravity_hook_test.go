@@ -7,9 +7,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -41,50 +41,48 @@ func TestAntigravityHookEndpointWritesHooksConfigAndRoutesBySession(t *testing.T
 	if len(entry["PreInvocation"]) != 1 || len(entry["Stop"]) != 1 {
 		t.Fatalf("unexpected hooks.json structure: %s", raw)
 	}
-	if runtime.GOOS == "windows" {
-		if len(entry["PreToolUse"]) != 0 {
-			t.Fatalf("expected resident PreToolUse omitted on Windows: %s", raw)
-		}
-	} else {
-		if len(entry["PreToolUse"]) != 1 {
-			t.Fatalf("unexpected PreToolUse structure: %s", raw)
-		}
-		if entry["PreToolUse"][0]["matcher"] != "run_command" {
-			t.Fatalf("unexpected PreToolUse matcher: %v", entry["PreToolUse"][0])
-		}
-		nestedPreToolUse, _ := entry["PreToolUse"][0]["hooks"].([]any)
-		if len(nestedPreToolUse) != 1 {
-			t.Fatalf("unexpected PreToolUse hooks: %v", entry["PreToolUse"][0])
-		}
-		preToolUseCmd, _ := nestedPreToolUse[0].(map[string]any)["command"].(string)
-		if !strings.Contains(preToolUseCmd, ep.URL()+"?event=PreToolUse") {
-			t.Fatalf("PreToolUse hook command=%q missing ?event=PreToolUse", preToolUseCmd)
-		}
+	if len(entry["PreToolUse"]) != 1 {
+		t.Fatalf("unexpected PreToolUse structure: %s", raw)
+	}
+	if entry["PreToolUse"][0]["matcher"] != "run_command" {
+		t.Fatalf("unexpected PreToolUse matcher: %v", entry["PreToolUse"][0])
+	}
+	nestedPreToolUse, _ := entry["PreToolUse"][0]["hooks"].([]any)
+	if len(nestedPreToolUse) != 1 {
+		t.Fatalf("unexpected PreToolUse hooks: %v", entry["PreToolUse"][0])
+	}
+	preToolUseCmd, _ := nestedPreToolUse[0].(map[string]any)["command"].(string)
+	if !strings.Contains(preToolUseCmd, ep.URL()+"?event=PreToolUse") {
+		t.Fatalf("PreToolUse hook command=%q missing ?event=PreToolUse", preToolUseCmd)
 	}
 	cmd, _ := entry["PreInvocation"][0]["command"].(string)
 	if !strings.Contains(cmd, "antigravity-hook") || !strings.Contains(cmd, ep.URL()) || strings.Contains(cmd, "?event=PreToolUse") {
 		t.Fatalf("hook command=%q unexpected for PreInvocation URL %q", cmd, ep.URL())
 	}
 
-	// Unregistered sessions fail open with {} for PreInvocation and {"decision":"allow"} for PreToolUse.
+	// Unregistered sessions fail open with {} for PreInvocation and fail closed with {"decision":"deny"} for PreToolUse.
 	var out, errBuf bytes.Buffer
 	code := AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreInvocation","conversationId":"unknown","invocationNum":1}`), &out, &errBuf, ep.URL())
 	if code != 0 || strings.TrimSpace(out.String()) != "{}" {
 		t.Fatalf("unregistered PreInvocation code=%d out=%q", code, out.String())
 	}
-	out.Reset()
-	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"unknown","toolCall":{"name":"run_command"}}`), &out, &errBuf, ep.URL())
-	if code != 0 || strings.TrimSpace(out.String()) != `{"decision":"allow"}` {
-		t.Fatalf("unregistered PreToolUse code=%d out=%q", code, out.String())
+	assertPreToolUseDenied := func(label string, gotCode int, rawOut string) {
+		t.Helper()
+		var resp AntigravityHookResponse
+		if gotCode != 0 || json.Unmarshal([]byte(rawOut), &resp) != nil || resp.Decision != "deny" {
+			t.Fatalf("%s: code=%d out=%q, want fail-closed decision=deny", label, gotCode, rawOut)
+		}
 	}
 	out.Reset()
-	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreToolUse"}`), &out, &errBuf, ep.URL())
-	if code != 0 || strings.TrimSpace(out.String()) != `{"decision":"allow"}` {
-		t.Fatalf("missing conversationId PreToolUse code=%d out=%q", code, out.String())
-	}
+	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"unknown","toolCall":{"name":"run_command"}}`), &out, &errBuf, ep.URL()+"?event=PreToolUse")
+	assertPreToolUseDenied("unregistered PreToolUse", code, out.String())
+	out.Reset()
+	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreToolUse"}`), &out, &errBuf, ep.URL()+"?event=PreToolUse")
+	assertPreToolUseDenied("missing conversationId PreToolUse", code, out.String())
 
-	// Registered session receives the event and returns injectSteps; empty PreToolUse decision defaults to allow.
+	// Registered session receives the event and returns injectSteps; empty PreToolUse decision fails closed to deny, while explicit allow succeeds.
 	var seenReq AntigravityHookRequest
+	returnEmpty := true
 	unreg := ep.Register("sess-1", func(_ context.Context, req AntigravityHookRequest) AntigravityHookResponse {
 		seenReq = req
 		if req.HookEventName == "PreInvocation" {
@@ -92,7 +90,10 @@ func TestAntigravityHookEndpointWritesHooksConfigAndRoutesBySession(t *testing.T
 				InjectSteps: []AntigravityInjectStep{{UserMessage: "change direction"}},
 			}
 		}
-		return AntigravityHookResponse{}
+		if returnEmpty {
+			return AntigravityHookResponse{}
+		}
+		return AntigravityHookResponse{Decision: "allow"}
 	})
 	defer unreg()
 
@@ -113,21 +114,37 @@ func TestAntigravityHookEndpointWritesHooksConfigAndRoutesBySession(t *testing.T
 	}
 
 	out.Reset()
-	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"sess-1","toolCall":{"name":"run_command"}}`), &out, &errBuf, ep.URL())
+	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"sess-1","toolCall":{"name":"run_command"}}`), &out, &errBuf, ep.URL()+"?event=PreToolUse")
+	assertPreToolUseDenied("empty PreToolUse handler response", code, out.String())
+
+	returnEmpty = false
+	out.Reset()
+	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"sess-1","toolCall":{"name":"run_command"}}`), &out, &errBuf, ep.URL()+"?event=PreToolUse")
 	if code != 0 || strings.TrimSpace(out.String()) != `{"decision":"allow"}` {
-		t.Fatalf("empty PreToolUse response should default to allow: code=%d out=%q", code, out.String())
+		t.Fatalf("explicit allow PreToolUse failed: code=%d out=%q", code, out.String())
 	}
 
-	// After unregistering, the session fails open again.
+	// After unregistering, Stop fails open with {} and PreToolUse fails closed with deny.
 	unreg()
 	out.Reset()
 	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"Stop","conversationId":"sess-1","fullyIdle":false}`), &out, &errBuf, ep.URL())
 	if code != 0 || strings.TrimSpace(out.String()) != "{}" {
 		t.Fatalf("after unregister code=%d out=%q", code, out.String())
 	}
+	out.Reset()
+	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"sess-1","toolCall":{"name":"run_command"}}`), &out, &errBuf, ep.URL()+"?event=PreToolUse")
+	assertPreToolUseDenied("after unregister PreToolUse", code, out.String())
 }
 
-func TestAntigravityRunHookFailsOpenAndSupportsDenyTools(t *testing.T) {
+func TestAntigravityRunHookPreToolUseFailsClosedAndSupportsDenyTools(t *testing.T) {
+	assertDenied := func(t *testing.T, label string, code int, rawOut string) {
+		t.Helper()
+		var resp AntigravityHookResponse
+		if code != 0 || json.Unmarshal([]byte(rawOut), &resp) != nil || resp.Decision != "deny" {
+			t.Fatalf("%s: code=%d out=%q, want fail-closed decision=deny", label, code, rawOut)
+		}
+	}
+
 	ep, err := newAntigravityHookEndpoint("/bin/daemon", "")
 	if err != nil {
 		t.Fatal(err)
@@ -143,26 +160,22 @@ func TestAntigravityRunHookFailsOpenAndSupportsDenyTools(t *testing.T) {
 
 	out.Reset()
 	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"sess-1"}`), &out, &errBuf, url)
-	if code != 0 || out.String() != "{\"decision\":\"allow\"}\n" {
-		t.Fatalf("unreachable PreToolUse hook code=%d out=%q", code, out.String())
-	}
+	assertDenied(t, "unreachable PreToolUse hook", code, out.String())
 
 	out.Reset()
 	code = AntigravityRunHook(strings.NewReader(`{"hookEventName":"PreToolUse"}`), &out, &errBuf, "https://example.com/not-loopback")
-	if code != 0 || out.String() != "{\"decision\":\"allow\"}\n" {
-		t.Fatalf("non-loopback PreToolUse hook code=%d out=%q", code, out.String())
-	}
+	assertDenied(t, "non-loopback PreToolUse hook", code, out.String())
 
 	out.Reset()
 	code = AntigravityRunHook(strings.NewReader(`{}`), &out, &errBuf, "http://127.0.0.1:1/bad")
 	if code != 0 || out.String() != "{}\n" {
-		t.Fatalf("closed port hook code=%d out=%q", code, out.String())
+		t.Fatalf("closed port non-PreToolUse hook code=%d out=%q", code, out.String())
 	}
 
 	out.Reset()
 	code = AntigravityRunHook(strings.NewReader(`{}`), &out, &errBuf, "https://example.com/not-loopback")
 	if code != 0 || out.String() != "{}\n" {
-		t.Fatalf("non-loopback hook code=%d out=%q", code, out.String())
+		t.Fatalf("non-loopback non-PreToolUse hook code=%d out=%q", code, out.String())
 	}
 
 	out.Reset()
@@ -197,7 +210,7 @@ func TestAntigravityRunHookFailsOpenAndSupportsDenyTools(t *testing.T) {
 		})
 	}
 
-	// PreToolUse URL fails open with {"decision":"allow"} even when stdin exceeds 1 MiB or is invalid JSON.
+	// PreToolUse URL fails closed with {"decision":"deny"} on oversized payload, malformed JSON, HTTP 500, and timeout.
 	liveEP, err := newAntigravityHookEndpoint("/bin/daemon", "")
 	if err != nil {
 		t.Fatal(err)
@@ -213,9 +226,7 @@ func TestAntigravityRunHookFailsOpenAndSupportsDenyTools(t *testing.T) {
 		t.Run("run_hook_pretooluse_"+name, func(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			code := AntigravityRunHook(strings.NewReader(body), &stdout, &stderr, preToolUseURL)
-			if code != 0 || stdout.String() != "{\"decision\":\"allow\"}\n" {
-				t.Fatalf("PreToolUse %s code=%d out=%q, want allow", name, code, stdout.String())
-			}
+			assertDenied(t, "run_hook PreToolUse "+name, code, stdout.String())
 		})
 		t.Run("endpoint_serve_pretooluse_"+name, func(t *testing.T) {
 			resp, postErr := http.Post(preToolUseURL, "application/json", strings.NewReader(body))
@@ -224,11 +235,52 @@ func TestAntigravityRunHookFailsOpenAndSupportsDenyTools(t *testing.T) {
 			}
 			defer resp.Body.Close()
 			respBody, _ := io.ReadAll(resp.Body)
-			if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(respBody)) != `{"decision":"allow"}` {
-				t.Fatalf("serve PreToolUse %s status=%d body=%q, want allow", name, resp.StatusCode, string(respBody))
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("serve PreToolUse %s status=%d body=%q", name, resp.StatusCode, string(respBody))
 			}
+			assertDenied(t, "serve PreToolUse "+name, 0, string(respBody))
 		})
 	}
+
+	t.Run("run_hook_pretooluse_http_500", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"decision":"allow"}`)
+		}))
+		defer srv.Close()
+		var stdout, stderr bytes.Buffer
+		code := AntigravityRunHook(
+			strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"sess-1","toolCall":{"name":"run_command"}}`),
+			&stdout, &stderr, srv.URL+"?event=PreToolUse",
+		)
+		assertDenied(t, "HTTP 500 PreToolUse", code, stdout.String())
+	})
+
+	t.Run("run_hook_pretooluse_timeout", func(t *testing.T) {
+		prevTimeout := antigravityHookClientTimeout
+		antigravityHookClientTimeout = 50 * time.Millisecond
+		t.Cleanup(func() { antigravityHookClientTimeout = prevTimeout })
+
+		unblock := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-unblock:
+			case <-r.Context().Done():
+			}
+			_, _ = io.WriteString(w, `{"decision":"allow"}`)
+		}))
+		defer func() {
+			close(unblock)
+			srv.Close()
+		}()
+
+		var stdout, stderr bytes.Buffer
+		code := AntigravityRunHook(
+			strings.NewReader(`{"hookEventName":"PreToolUse","conversationId":"sess-1","toolCall":{"name":"run_command"}}`),
+			&stdout, &stderr, srv.URL+"?event=PreToolUse",
+		)
+		assertDenied(t, "timeout PreToolUse", code, stdout.String())
+	})
 }
 
 func TestAntigravitySharedHookEndpointCloseCleansTempDir(t *testing.T) {
@@ -376,32 +428,61 @@ func TestAntigravityHookEndpointCloseJoinsRemoveRootError(t *testing.T) {
 	}
 }
 
-func TestAntigravityHooksDocumentOmitsPreToolUseOnWindows(t *testing.T) {
+func TestAntigravityHooksDocumentIncludesPreToolUseOnAllPlatformsAndWildcardForSweep(t *testing.T) {
 	exe := `C:\Program Files (x86)\Linger\linger-computer-daemon.exe`
 
-	winDoc := antigravityHooksDocument("windows", exe, "http://127.0.0.1:12345/hook")
-	winGroup := winDoc["linger-steer"].(map[string]any)
-	if _, ok := winGroup["PreInvocation"]; !ok {
-		t.Fatal("windows hooks document missing PreInvocation")
-	}
-	if _, ok := winGroup["Stop"]; !ok {
-		t.Fatal("windows hooks document missing Stop")
-	}
-	if _, ok := winGroup["PreToolUse"]; ok {
-		t.Fatalf("windows hooks document must omit PreToolUse: %v", winGroup)
-	}
-
-	for _, goos := range []string{"darwin", "linux"} {
-		posixDoc := antigravityHooksDocument(goos, "/opt/linger/daemon", "http://127.0.0.1:12345/hook")
-		group := posixDoc["linger-steer"].(map[string]any)
+	for _, tc := range []struct {
+		goos    string
+		exe     string
+		matcher string
+		want    string
+	}{
+		{goos: "windows", exe: exe, matcher: "", want: "run_command"},
+		{goos: "windows", exe: exe, matcher: "*", want: "*"},
+		{goos: "darwin", exe: "/opt/linger/daemon", matcher: "", want: "run_command"},
+		{goos: "darwin", exe: "/opt/linger/daemon", matcher: "*", want: "*"},
+		{goos: "linux", exe: "/opt/linger/daemon", matcher: "", want: "run_command"},
+		{goos: "linux", exe: "/opt/linger/daemon", matcher: "*", want: "*"},
+	} {
+		doc := antigravityHooksDocumentForMatcher(tc.goos, tc.exe, "http://127.0.0.1:12345/hook", tc.matcher)
+		group := doc["linger-steer"].(map[string]any)
+		if _, ok := group["PreInvocation"]; !ok {
+			t.Fatalf("%s missing PreInvocation", tc.goos)
+		}
+		if _, ok := group["Stop"]; !ok {
+			t.Fatalf("%s missing Stop", tc.goos)
+		}
 		preToolUse, ok := group["PreToolUse"].([]any)
 		if !ok || len(preToolUse) != 1 {
-			t.Fatalf("%s hooks document missing PreToolUse: %v", goos, group)
+			t.Fatalf("%s hooks document missing PreToolUse: %v", tc.goos, group)
 		}
-		nested := preToolUse[0].(map[string]any)["hooks"].([]any)
+		entry := preToolUse[0].(map[string]any)
+		if entry["matcher"] != tc.want {
+			t.Fatalf("%s matcher = %v, want %q", tc.goos, entry["matcher"], tc.want)
+		}
+		nested := entry["hooks"].([]any)
 		cmd, _ := nested[0].(map[string]any)["command"].(string)
 		if !strings.Contains(cmd, "http://127.0.0.1:12345/hook?event=PreToolUse") {
-			t.Fatalf("%s PreToolUse command = %q", goos, cmd)
+			t.Fatalf("%s PreToolUse command = %q", tc.goos, cmd)
 		}
+	}
+
+	// Read-only sweep shared endpoint writes matcher="*" and is sealed read-only.
+	t.Cleanup(func() { _ = CloseAntigravitySharedHookEndpoint() })
+	roEP, err := AntigravityReadOnlySweepHookEndpoint()
+	if err != nil {
+		t.Fatalf("AntigravityReadOnlySweepHookEndpoint: %v", err)
+	}
+	hooksPath := filepath.Join(roEP.Dir(), ".agents", "hooks.json")
+	raw, err := os.ReadFile(hooksPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"matcher": "*"`) {
+		t.Fatalf("read-only sweep hooks.json missing wildcard matcher: %s", raw)
+	}
+	// Sealed hooks.json must reject direct writes (both Unix 0400 and Windows read-only DACL).
+	if writeErr := os.WriteFile(hooksPath, []byte(`{}`), 0o600); writeErr == nil {
+		t.Fatalf("expected sealed hooks.json %q to reject writes", hooksPath)
 	}
 }

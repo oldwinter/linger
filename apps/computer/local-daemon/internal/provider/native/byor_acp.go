@@ -25,6 +25,8 @@ type BYORSpec struct {
 	DefaultProgram    string
 	FallbackPrograms  []string
 	ACPArgs           []string
+	SafePrefixArgs    []string
+	SafeSuffixArgs    []string
 	DefaultModelID    string
 	DefaultModelLabel string
 	APIKeyEnv         []string
@@ -39,6 +41,7 @@ var BYORSpecs = []BYORSpec{
 		DisplayName:       "Gemini CLI",
 		DefaultProgram:    "gemini",
 		ACPArgs:           []string{"--acp"},
+		SafeSuffixArgs:    []string{"--approval-mode", "default"},
 		DefaultModelID:    "gemini-default",
 		DefaultModelLabel: "Gemini default",
 		APIKeyEnv:         []string{"GEMINI_API_KEY", "GOOGLE_API_KEY"},
@@ -49,8 +52,8 @@ var BYORSpecs = []BYORSpec{
 		Kind:              "cursor",
 		DisplayName:       "Cursor CLI",
 		DefaultProgram:    "cursor-agent",
-		FallbackPrograms:  []string{"agent"},
 		ACPArgs:           []string{"acp"},
+		SafePrefixArgs:    []string{"--sandbox", "enabled"},
 		DefaultModelID:    "cursor-default",
 		DefaultModelLabel: "Cursor default",
 		APIKeyEnv:         []string{"CURSOR_API_KEY"},
@@ -63,6 +66,7 @@ var BYORSpecs = []BYORSpec{
 		ACPArgs:           []string{"acp"},
 		DefaultModelID:    "opencode-default",
 		DefaultModelLabel: "OpenCode default",
+		APIKeyEnv:         []string{"OPENCODE_API_KEY"},
 		SignInHint:        "Run opencode auth login, or configure a provider key in OpenCode",
 	},
 	{
@@ -70,8 +74,10 @@ var BYORSpecs = []BYORSpec{
 		DisplayName:       "Hermes",
 		DefaultProgram:    "hermes",
 		ACPArgs:           []string{"acp"},
+		SafePrefixArgs:    []string{"--ignore-user-config", "--ignore-rules"},
 		DefaultModelID:    "hermes-default",
 		DefaultModelLabel: "Hermes default",
+		APIKeyEnv:         []string{"HERMES_API_KEY"},
 		SignInHint:        "Run hermes login, or configure your Hermes provider credentials",
 	},
 }
@@ -105,17 +111,28 @@ func BYORACPArgs(kind string) ([]string, bool) {
 	return append([]string(nil), spec.ACPArgs...), true
 }
 
-// BYORBuildLaunchArgs constructs the CLI launch arguments for a BYOR ACP
-// runtime, rejecting unsupported custom arguments so invocations stay bounded.
+// BYORBuildLaunchArgs constructs the managed CLI launch arguments for a BYOR
+// ACP runtime, injecting mandatory approval/sandbox flags and rejecting custom
+// launch arguments and unsupported read_only_sweep invocations.
 func BYORBuildLaunchArgs(kind string, spec RunSpec) ([]string, error) {
 	byor, ok := byorSpecByKind[kind]
 	if !ok {
 		return nil, fmt.Errorf("BYOR runtime %q is unsupported", kind)
 	}
+	if spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep {
+		return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", kind)
+	}
 	if len(spec.ComputerArgs) > 0 || len(spec.AgentArgs) > 0 {
 		return nil, fmt.Errorf("%s accepts no custom launch arguments", byor.DisplayName)
 	}
-	return append([]string(nil), byor.ACPArgs...), nil
+	args := make([]string, 0, len(byor.SafePrefixArgs)+len(byor.ACPArgs)+len(byor.SafeSuffixArgs)+2)
+	args = append(args, byor.SafePrefixArgs...)
+	args = append(args, byor.ACPArgs...)
+	args = append(args, byor.SafeSuffixArgs...)
+	if kind == "opencode" && strings.TrimSpace(spec.Dir) != "" {
+		args = append(args, "--cwd", spec.Dir)
+	}
+	return args, nil
 }
 
 // BYORProbeResult is the outcome of probing a BYOR ACP CLI for protocol
@@ -288,7 +305,7 @@ type byorACPProcess struct {
 	stopOnce   sync.Once
 }
 
-func startBYORACPProcess(inv Invocation, byor BYORSpec, dir string, handle func(acpFrame), extraArgs []string) (*byorACPProcess, error) {
+func startBYORACPProcess(inv Invocation, byor BYORSpec, dir string, handle func(acpFrame), launchArgs []string) (*byorACPProcess, error) {
 	stdinRead, stdinWrite, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -300,7 +317,10 @@ func startBYORACPProcess(inv Invocation, byor BYORSpec, dir string, handle func(
 		return nil, err
 	}
 	procCtx, cancel := context.WithCancel(context.Background())
-	args := append(append([]string(nil), byor.ACPArgs...), extraArgs...)
+	args := append([]string(nil), launchArgs...)
+	if len(args) == 0 {
+		args = append([]string(nil), byor.ACPArgs...)
+	}
 	cmd := ownedCommand(procCtx, inv, args...)
 	cmd.Dir = dir
 	cmd.WaitDelay = antigravityPipeDrain
@@ -397,10 +417,15 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	if spec.PrepareOnly {
 		return nil, ErrProviderPrepareNotEligible
 	}
+	if permission.PolicyModeFromEnv(r.profile.Env) == permission.PolicyModeReadOnlySweep ||
+		(spec.PermissionReviewer != nil && spec.PermissionReviewer.PolicyMode() == permission.PolicyModeReadOnlySweep) {
+		return nil, fmt.Errorf("LOOK_AROUND_RUNTIME_UNSUPPORTED: BYOR runtime %q does not support PolicyModeReadOnlySweep", r.spec.Kind)
+	}
 	if spec.AssignSessionID != "" {
 		return nil, fmt.Errorf("%s names its own sessions", r.spec.DisplayName)
 	}
-	if _, err := BYORBuildLaunchArgs(r.spec.Kind, spec); err != nil {
+	launchArgs, err := BYORBuildLaunchArgs(r.spec.Kind, spec)
+	if err != nil {
 		return nil, err
 	}
 	if spec.Dir == "" || !filepath.IsAbs(spec.Dir) {
@@ -438,7 +463,7 @@ func (r *byorACPRuntime) Start(ctx context.Context, prompt string, spec RunSpec)
 	turn.cancel = cancel
 
 	inv := profileInvocation(program, nil, r.profile.Env)
-	proc, err := startBYORACPProcess(inv, r.spec, spec.Dir, turn.handleFrame, nil)
+	proc, err := startBYORACPProcess(inv, r.spec, spec.Dir, turn.handleFrame, launchArgs)
 	if err != nil {
 		cancel()
 		if releaseTemp != nil {

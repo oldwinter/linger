@@ -26,6 +26,9 @@ type ClaudeToolPolicy struct {
 	ReviewPermissions bool
 	// AllowRules are managed Claude permission allow rules.
 	AllowRules []string
+	// ReadOnlySweep enforces deterministic code-level read-only restrictions
+	// for Look Around sweeps across both CLI flags and inline tool hooks.
+	ReadOnlySweep bool
 }
 
 // claudeBuiltinTools are the only tools --tools names. MCP tools are not
@@ -78,6 +81,25 @@ func (p *ClaudeToolPolicy) authorizedTools() []string {
 
 // denyReason returns why the policy refuses a call, or "" when it allows it.
 func (p *ClaudeToolPolicy) denyReason(tool string, input map[string]any, agentID string) string {
+	if p.ReadOnlySweep {
+		encoded, _ := json.Marshal(input)
+		command, _ := input["command"].(string)
+		verdict := permission.EvaluateReadOnlySweep(permission.Request{
+			Action: permission.Action{
+				Runtime: "claude",
+				Tool:    tool,
+				Command: command,
+				Input:   string(encoded),
+			},
+		}, p.Workspace)
+		if verdict.Decision != permission.Allow {
+			if verdict.Message != "" {
+				return verdict.Message
+			}
+			return permission.ReadOnlySweepBlockedPrefix + "tool call blocked by read_only_sweep policy"
+		}
+		return ""
+	}
 	authorized := false
 	for _, name := range p.authorizedTools() {
 		if name == tool {
@@ -193,11 +215,19 @@ func claudeSettings(contextWindow int) string {
 // session flags.
 func claudeBuildArgv(logger *slog.Logger, spec RunSpec) (shaped, launch []string) {
 	policy := spec.ClaudePolicy
+	permissionMode := "acceptEdits"
+	disallowedTools := "AskUserQuestion"
+	toolsArg := strings.Join(claudeLaunchTools(spec.WithoutNativeWebTools), ",")
+	if policy != nil && policy.ReadOnlySweep {
+		permissionMode = "default"
+		disallowedTools = strings.Join(permission.ClaudeReadOnlySweepDisallowedTools(), ",")
+		toolsArg = "Read,Glob,Grep,Bash"
+	}
 	head := []string{
 		"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-		"--permission-mode", "acceptEdits", "--disallowedTools", "AskUserQuestion", "--replay-user-messages",
+		"--permission-mode", permissionMode, "--disallowedTools", disallowedTools, "--replay-user-messages",
 		"--permission-prompt-tool", "stdio",
-		"--tools", strings.Join(claudeLaunchTools(spec.WithoutNativeWebTools), ","),
+		"--tools", toolsArg,
 		"--strict-mcp-config",
 		"--setting-sources", "project,user",
 		"--managed-settings", claudeManagedSettings(policy),

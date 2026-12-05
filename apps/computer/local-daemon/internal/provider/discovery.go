@@ -110,7 +110,7 @@ var runtimeDefinitions = []runtimeDefinition{
 	{Type: "pi", Command: "pi", Protocol: "rpc"},
 	{Type: "antigravity", Command: "agy", Protocol: "acp"},
 	{Type: "gemini", Command: "gemini", Protocol: "acp"},
-	{Type: "cursor", Command: "cursor-agent", Protocol: "acp", FallbackCommands: []string{"agent"}},
+	{Type: "cursor", Command: "cursor-agent", Protocol: "acp"},
 	{Type: "opencode", Command: "opencode", Protocol: "acp"},
 	{Type: "hermes", Command: "hermes", Protocol: "acp"},
 }
