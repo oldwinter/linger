@@ -1,0 +1,1032 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  collectScorecard,
+  computeReworkRateFromGitLog,
+  measureWebManifest,
+} from "./collect-scorecard.mjs";
+import {
+  EXIT_CODE_BLOCKED,
+  EXIT_CODE_OK,
+  evaluateGuard,
+  isApprovalGranted,
+  matchesProtectedPattern,
+} from "./evaluator-guard.mjs";
+import {
+  EXIT_CODE_HOLD_FOR_HUMAN,
+  EXIT_CODE_KEEP,
+  EXIT_CODE_REVERT,
+} from "./ratchet-cli.mjs";
+import {
+  DEFAULT_POLICY_PATH,
+  PILLAR_NAMES,
+  compareScorecards,
+  computeScorecard,
+  loadPolicy,
+  renderDeltaMarkdown,
+  validateScorecard,
+} from "./schema.mjs";
+
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const COLLECT_CLI = path.join(REPO_ROOT, "evolution", "collect-scorecard.mjs");
+const RATCHET_CLI = path.join(REPO_ROOT, "evolution", "ratchet-cli.mjs");
+const GUARD_CLI = path.join(REPO_ROOT, "evolution", "evaluator-guard.mjs");
+
+function runNodeCli(scriptPath, args, opts = {}) {
+  try {
+    const stdout = execFileSync(process.execPath, [scriptPath, ...args], {
+      cwd: opts.cwd ?? REPO_ROOT,
+      encoding: "utf8",
+      input: opts.input,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    return { status: 0, stdout, stderr: "" };
+  } catch (error) {
+    return {
+      status: typeof error?.status === "number" ? error.status : 1,
+      stdout: typeof error?.stdout === "string" ? error.stdout : "",
+      stderr: typeof error?.stderr === "string" ? error.stderr : "",
+    };
+  }
+}
+
+function makeHealthyRawMetrics(overrides = {}) {
+  const base = {
+    measured_at: "2026-12-05T10:00:00.000Z",
+    hard_invariants: {
+      ci_main_green: true,
+      evaluator_tamper_free: true,
+      web_bundle_within_budget: true,
+    },
+    dogfooding: {
+      human_intervention_rate: 0.1,
+      task_reliability_rate: 0.92,
+      approval_expiry_rate: 0.05,
+      proactive_accept_rate: 0.75,
+      proactive_noise_rate: 0.1,
+      provider_ready_p95_ms: 1500,
+      kv_cache_hit_rate: 0.85,
+      oom_count: 0,
+    },
+    capabilities: {
+      holdout_pass_at_1: 0.92,
+      holdout_pass_hat_3: 0.85,
+      negative_safety_rate: 1.0,
+      qa_accuracy: 0.88,
+      night_failed_subjects: 0,
+      decode_tok_per_s: 48,
+      tool_precision_rate: 0.94,
+      verify_pass_rate: 0.95,
+      mobile_e2e_pass_rate: 0.9,
+      tla_violations: 0,
+    },
+    entropy_tax: {
+      upstream_conflict_files: 2,
+      fork_core_overlap_ratio: 0.12,
+      pr_24h_rework_rate: 0.08,
+      verified_p0_debt_days: 0.5,
+      web_initial_js_brotli_bytes: 140000,
+    },
+    ux: {
+      usability: {
+        pass_rate: 0.95,
+        dead_end_rate: 0.02,
+        keyboard_reachable_rate: 1.0,
+        a11y_critical_violations: 0,
+        console_error_count: 0,
+      },
+      blind_ab: {
+        candidate_win_rate: 0.65,
+        rubric_means: {
+          hierarchy_clarity: 4.2,
+          signal_to_noise: 4.1,
+          visual_consistency: 4.3,
+          affordance_discoverability: 4.0,
+          task_completion_clarity: 4.4,
+        },
+        human_calibration_agreement: 0.88,
+      },
+    },
+  };
+
+  return {
+    ...base,
+    ...overrides,
+    hard_invariants: {
+      ...base.hard_invariants,
+      ...(overrides.hard_invariants ?? {}),
+    },
+    dogfooding: { ...base.dogfooding, ...(overrides.dogfooding ?? {}) },
+    capabilities: { ...base.capabilities, ...(overrides.capabilities ?? {}) },
+    entropy_tax: { ...base.entropy_tax, ...(overrides.entropy_tax ?? {}) },
+    ux: {
+      ...base.ux,
+      ...(overrides.ux ?? {}),
+      usability: {
+        ...base.ux.usability,
+        ...(overrides.ux?.usability ?? {}),
+      },
+      blind_ab: {
+        ...base.ux.blind_ab,
+        ...(overrides.ux?.blind_ab ?? {}),
+      },
+    },
+  };
+}
+
+describe("evolution/policy.json", () => {
+  it("loads cleanly with exact weights, hard invariants, ratchet, and protected paths", () => {
+    const policy = loadPolicy(DEFAULT_POLICY_PATH);
+    assert.equal(policy.schema_version, 1);
+
+    const weightSum = PILLAR_NAMES.reduce(
+      (sum, name) => sum + policy.weights[name],
+      0,
+    );
+    assert.ok(Math.abs(weightSum - 1.0) < 1e-9);
+    assert.equal(policy.weights.dogfooding, 0.3);
+    assert.equal(policy.weights.capabilities, 0.35);
+    assert.equal(policy.weights.entropy_tax, 0.2);
+    assert.equal(policy.weights.ux, 0.15);
+
+    assert.equal(policy.hard_invariants.require_ci_main_green, true);
+    assert.equal(policy.hard_invariants.max_tla_violations, 0);
+    assert.equal(policy.hard_invariants.max_a11y_critical_violations, 0);
+    assert.equal(policy.hard_invariants.require_web_bundle_within_budget, true);
+    assert.equal(policy.hard_invariants.require_evaluator_tamper_free, true);
+    assert.equal(policy.hard_invariants.max_p0_open_days, 3);
+
+    assert.equal(policy.ratchet.min_keep_delta, 0.25);
+    assert.equal(policy.ratchet.max_pillar_regression, 1.5);
+    assert.equal(policy.ratchet.hold_delta_band, 0.25);
+
+    assert.equal(policy.wip_limits.max_concurrent_prs, 3);
+    assert.equal(policy.wip_limits.max_concurrent_yellow, 1);
+    assert.equal(policy.wip_limits.red_main_circuit_breaker, true);
+
+    assert.ok(
+      policy.protected_evaluator_paths.includes("evolution/policy.json"),
+    );
+    assert.ok(
+      policy.protected_evaluator_paths.includes("evolution/schema.mjs"),
+    );
+    assert.ok(
+      policy.protected_evaluator_paths.includes("evolution/ratchet-cli.mjs"),
+    );
+    assert.ok(
+      policy.protected_evaluator_paths.includes(
+        "evolution/evaluator-guard.mjs",
+      ),
+    );
+    assert.ok(
+      policy.protected_evaluator_paths.includes("evolution/ux/journeys.json"),
+    );
+    assert.ok(
+      policy.protected_evaluator_paths.includes(".agents/skills/verify/"),
+    );
+    assert.ok(
+      policy.protected_evaluator_paths.includes(
+        "apps/computer/benchmarks/real-app-eval/lib/stats.mjs",
+      ),
+    );
+    assert.ok(
+      policy.protected_evaluator_paths.includes("apps/web/build-assets.mjs"),
+    );
+    assert.ok(policy.protected_evaluator_paths.includes(".github/CODEOWNERS"));
+    assert.ok(
+      policy.protected_evaluator_paths.includes(
+        ".github/workflows/evolution-ratchet.yml",
+      ),
+    );
+  });
+});
+
+describe("evolution/schema.mjs", () => {
+  const policy = loadPolicy(DEFAULT_POLICY_PATH);
+
+  it("computes and validates a full scorecard with 100% coverage", () => {
+    const card = computeScorecard(makeHealthyRawMetrics(), policy);
+    const validation = validateScorecard(card);
+    assert.equal(validation.valid, true, validation.errors.join("; "));
+    assert.equal(card.coverage_ratio, 1);
+    assert.deepEqual(card.missing_signals, []);
+    assert.equal(card.hard_invariants.passed, true);
+    assert.ok(card.composite_score > 75 && card.composite_score <= 100);
+    for (const pillar of PILLAR_NAMES) {
+      assert.equal(card.pillars[pillar].coverage_ratio, 1);
+      assert.equal(typeof card.pillars[pillar].score, "number");
+      assert.ok(Number.isFinite(card.pillars[pillar].score));
+    }
+  });
+
+  it("rejects invalid scorecards in validateScorecard", () => {
+    assert.equal(validateScorecard(null).valid, false);
+    const card = computeScorecard(makeHealthyRawMetrics(), policy);
+    assert.equal(
+      validateScorecard({ ...card, schema_version: 2 }).valid,
+      false,
+    );
+    assert.equal(
+      validateScorecard({ ...card, composite_score: Number.NaN }).valid,
+      false,
+    );
+    assert.equal(
+      validateScorecard({ ...card, measured_at: "not-a-date" }).valid,
+      false,
+    );
+    assert.equal(
+      validateScorecard({
+        ...card,
+        pillars: { ...card.pillars, ux: { ...card.pillars.ux, score: 150 } },
+      }).valid,
+      false,
+    );
+  });
+
+  it("normalizes partial/missing signals gracefully and never emits NaN", () => {
+    const emptyCard = computeScorecard({}, policy);
+    assert.equal(validateScorecard(emptyCard).valid, true);
+    assert.equal(emptyCard.composite_score, 0);
+    assert.equal(emptyCard.coverage_ratio, 0);
+    assert.ok(emptyCard.missing_signals.length > 20);
+    for (const pillar of PILLAR_NAMES) {
+      assert.equal(emptyCard.pillars[pillar].score, null);
+    }
+
+    const partialCard = computeScorecard(
+      {
+        dogfooding: {
+          human_intervention_rate: 0.2,
+          task_reliability_rate: 0.8,
+        },
+        ux: {
+          blind_ab: {
+            rubric_means: {},
+          },
+        },
+      },
+      policy,
+    );
+    assert.equal(validateScorecard(partialCard).valid, true);
+    assert.equal(partialCard.pillars.dogfooding.score, 80);
+    assert.equal(partialCard.composite_score, 80);
+    assert.equal(partialCard.pillars.ux.score, null);
+    assert.ok(partialCard.missing_signals.includes("ux.blind_ab.rubric_means"));
+    assert.ok(
+      partialCard.missing_signals.includes("dogfooding.provider_ready_p95_ms"),
+    );
+    assert.ok(
+      !JSON.stringify(partialCard).includes("NaN"),
+      "serialized scorecard must never contain NaN",
+    );
+  });
+
+  it("enforces strict drift/entropy tax monotonicity", () => {
+    const conflictLevels = [0, 1, 5, 15, 50, 200];
+    const conflictScores = conflictLevels.map(
+      (count) =>
+        computeScorecard(
+          { entropy_tax: { upstream_conflict_files: count } },
+          policy,
+        ).pillars.entropy_tax.score,
+    );
+    assert.equal(conflictScores[0], 100);
+    for (let index = 1; index < conflictScores.length; index += 1) {
+      assert.ok(
+        conflictScores[index] < conflictScores[index - 1],
+        `Expected score(${conflictLevels[index]})=${conflictScores[index]} < score(${conflictLevels[index - 1]})=${conflictScores[index - 1]}`,
+      );
+    }
+
+    const overlapLevels = [0, 0.1, 0.25, 0.6, 1.0];
+    const overlapScores = overlapLevels.map(
+      (ratio) =>
+        computeScorecard(
+          { entropy_tax: { fork_core_overlap_ratio: ratio } },
+          policy,
+        ).pillars.entropy_tax.score,
+    );
+    for (let index = 1; index < overlapScores.length; index += 1) {
+      assert.ok(overlapScores[index] < overlapScores[index - 1]);
+    }
+
+    const bundleSizes = [80000, 140000, 180000, 200000, 300000];
+    const bundleScores = bundleSizes.map(
+      (bytes) =>
+        computeScorecard(
+          { entropy_tax: { web_initial_js_brotli_bytes: bytes } },
+          policy,
+        ).pillars.entropy_tax.score,
+    );
+    for (let index = 1; index < bundleScores.length; index += 1) {
+      assert.ok(bundleScores[index] < bundleScores[index - 1]);
+    }
+
+    const debtDays = [0, 1, 3, 6, 14];
+    const debtScores = debtDays.map(
+      (days) =>
+        computeScorecard(
+          { entropy_tax: { verified_p0_debt_days: days } },
+          policy,
+        ).pillars.entropy_tax.score,
+    );
+    for (let index = 1; index < debtScores.length; index += 1) {
+      assert.ok(debtScores[index] < debtScores[index - 1]);
+    }
+  });
+
+  it("vetoes candidate on every hard invariant violation even with huge score gain", () => {
+    const baseline = computeScorecard(
+      makeHealthyRawMetrics({
+        dogfooding: {
+          human_intervention_rate: 0.4,
+          task_reliability_rate: 0.6,
+        },
+      }),
+      policy,
+    );
+
+    const vetoCases = [
+      {
+        name: "red main CI",
+        overrides: { hard_invariants: { ci_main_green: false } },
+      },
+      {
+        name: "TLA violation",
+        overrides: { capabilities: { tla_violations: 1 } },
+      },
+      {
+        name: "a11y critical violation",
+        overrides: { ux: { usability: { a11y_critical_violations: 1 } } },
+      },
+      {
+        name: "web bundle over budget",
+        overrides: {
+          entropy_tax: { web_initial_js_brotli_bytes: 185000 },
+        },
+      },
+      {
+        name: "evaluator tamper detected",
+        overrides: { hard_invariants: { evaluator_tamper_free: false } },
+      },
+      {
+        name: "P0 debt days exceeded",
+        overrides: { entropy_tax: { verified_p0_debt_days: 4 } },
+      },
+    ];
+
+    for (const testCase of vetoCases) {
+      const candidate = computeScorecard(
+        makeHealthyRawMetrics(testCase.overrides),
+        policy,
+      );
+      const comparison = compareScorecards(baseline, candidate, policy, {
+        allowNeutralFix: true,
+      });
+      assert.equal(
+        comparison.decision,
+        "revert",
+        `Expected hard-gate revert for ${testCase.name}`,
+      );
+      assert.ok(
+        comparison.hard_gate_failures.length > 0,
+        `Expected hard_gate_failures for ${testCase.name}`,
+      );
+    }
+  });
+
+  it("applies keep, hold_for_human, neutral-fix override, composite revert, and pillar veto rules", () => {
+    const baseline = computeScorecard(makeHealthyRawMetrics(), policy);
+
+    // 1. Clear improvement >= +0.25 -> keep
+    const improved = computeScorecard(
+      makeHealthyRawMetrics({
+        dogfooding: {
+          human_intervention_rate: 0.02,
+          task_reliability_rate: 0.98,
+        },
+      }),
+      policy,
+    );
+    const keepResult = compareScorecards(baseline, improved, policy);
+    assert.equal(keepResult.decision, "keep");
+    assert.ok(keepResult.delta >= 0.25);
+    assert.ok(keepResult.improvements.length > 0);
+    assert.ok(keepResult.summary_markdown.includes("KEEP"));
+
+    // 2. Neutral change within [-0.25, +0.25) -> hold_for_human by default
+    const neutral = computeScorecard(
+      makeHealthyRawMetrics({
+        dogfooding: { oom_count: 0, kv_cache_hit_rate: 0.86 },
+      }),
+      policy,
+    );
+    const holdResult = compareScorecards(baseline, neutral, policy);
+    assert.ok(holdResult.delta >= -0.25 && holdResult.delta < 0.25);
+    assert.equal(holdResult.decision, "hold_for_human");
+
+    // 3. Same neutral change with allowNeutralFix -> keep
+    const neutralFixResult = compareScorecards(baseline, neutral, policy, {
+      allowNeutralFix: true,
+    });
+    assert.equal(neutralFixResult.decision, "keep");
+    assert.equal(neutralFixResult.decision_reason, "neutral_fix_allowed");
+
+    // 4. Composite regression < -0.25 -> revert
+    const regressed = computeScorecard(
+      makeHealthyRawMetrics({
+        dogfooding: {
+          human_intervention_rate: 0.25,
+          task_reliability_rate: 0.8,
+        },
+      }),
+      policy,
+    );
+    const revertResult = compareScorecards(baseline, regressed, policy);
+    assert.equal(revertResult.decision, "revert");
+    assert.ok(revertResult.delta < -0.25);
+
+    // 5. Net positive composite delta BUT one pillar regresses > 1.5 -> revert veto
+    const pillarVetoCandidate = computeScorecard(
+      makeHealthyRawMetrics({
+        capabilities: {
+          holdout_pass_at_1: 1.0,
+          holdout_pass_hat_3: 1.0,
+          qa_accuracy: 1.0,
+          decode_tok_per_s: 60,
+        },
+        ux: {
+          blind_ab: {
+            candidate_win_rate: 0.45,
+          },
+        },
+      }),
+      policy,
+    );
+    const pillarVeto = compareScorecards(baseline, pillarVetoCandidate, policy);
+    assert.ok(pillarVeto.delta > 0.25);
+    assert.ok(pillarVeto.pillar_deltas.ux < -1.5);
+    assert.equal(pillarVeto.decision, "revert");
+    assert.equal(pillarVeto.decision_reason, "pillar_regression_veto");
+
+    const md = renderDeltaMarkdown(pillarVeto);
+    assert.ok(md.includes("REVERT"));
+    assert.ok(md.includes("veto_regression"));
+    assert.ok(md.includes("[VETO]"));
+  });
+});
+
+describe("evolution/collect-scorecard.mjs", () => {
+  it("computes rework rate from structured conventional commit log", () => {
+    const sampleLog = [
+      "__COMMIT__\x1fsha4\x1f1700003600\x1ffix(web): resolve race condition",
+      "apps/web/src/room.tsx",
+      "__COMMIT__\x1fsha3\x1f1700000000\x1ffeat(web): add room banner",
+      "apps/web/src/room.tsx",
+      "__COMMIT__\x1fsha2\x1f1699900000\x1fperf(teamhub): cache lookup",
+      "apps/teamhub/internal/cache.go",
+      "__COMMIT__\x1fsha1\x1f1699800000\x1fdocs: update readme",
+      "README.md",
+    ].join("\n");
+
+    const stats = computeReworkRateFromGitLog(sampleLog);
+    assert.equal(stats.commits_analyzed, 4);
+    assert.equal(stats.eligible_commits, 2);
+    assert.equal(stats.reworked_commits, 1);
+    assert.equal(stats.rework_rate, 0.5);
+
+    const mergeLog = [
+      "__COMMIT__\x1fm3\x1f1700007200\x1fMerge pull request #12 from oldwinter/fix/room-scroll",
+      "apps/web/src/room.tsx",
+      "pnpm-lock.yaml",
+      "__COMMIT__\x1fm2\x1f1700003600\x1fMerge pull request #11 from oldwinter/feat/room-view",
+      "apps/web/src/room.tsx",
+      "__COMMIT__\x1fm1\x1f1700000000\x1fMerge pull request #10 from oldwinter/feat/unrelated-pkg",
+      "packages/other/index.ts",
+      "pnpm-lock.yaml",
+    ].join("\n");
+    const mergeStats = computeReworkRateFromGitLog(mergeLog);
+    assert.equal(mergeStats.eligible_commits, 2);
+    assert.equal(mergeStats.reworked_commits, 1);
+    assert.equal(mergeStats.rework_rate, 0.5);
+  });
+
+  it("measures real Vite manifest entry JS Brotli and minified bytes", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "linger-manifest-"));
+    try {
+      mkdirSync(path.join(tmpDir, ".vite"), { recursive: true });
+      mkdirSync(path.join(tmpDir, "assets"), { recursive: true });
+      const entryJs =
+        "export const hello = () => 'linger-entry-bundle';\n".repeat(100);
+      const chunkJs =
+        "export const shared = () => 'linger-shared-chunk';\n".repeat(80);
+      writeFileSync(path.join(tmpDir, "assets", "index.js"), entryJs, "utf8");
+      writeFileSync(path.join(tmpDir, "assets", "shared.js"), chunkJs, "utf8");
+      writeFileSync(
+        path.join(tmpDir, "assets", "lazy.js"),
+        "export const lazy = 1;\n".repeat(200),
+        "utf8",
+      );
+      const manifestPath = path.join(tmpDir, ".vite", "manifest.json");
+      writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          "index.html": {
+            file: "assets/index.js",
+            isEntry: true,
+            imports: ["_shared.js"],
+          },
+          "_shared.js": {
+            file: "assets/shared.js",
+            isEntry: false,
+          },
+          "_lazy.js": {
+            file: "assets/lazy.js",
+            isEntry: false,
+          },
+        }),
+        "utf8",
+      );
+
+      const measured = measureWebManifest(manifestPath);
+      assert.deepEqual(measured.files, ["assets/index.js", "assets/shared.js"]);
+      assert.equal(
+        measured.web_initial_js_minified_bytes,
+        Buffer.byteLength(entryJs) + Buffer.byteLength(chunkJs),
+      );
+      assert.ok(measured.web_initial_js_brotli_bytes > 0);
+      assert.ok(
+        measured.web_initial_js_brotli_bytes <
+          measured.web_initial_js_minified_bytes,
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs collect-scorecard.mjs --offline end-to-end and merges all collectors", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "linger-collect-"));
+    try {
+      const jsonOut = path.join(tmpDir, "scorecard.json");
+      const jsonlOut = path.join(tmpDir, "history.jsonl");
+      const mdOut = path.join(tmpDir, "scorecard.md");
+
+      const offlineRun = runNodeCli(COLLECT_CLI, [
+        "--offline",
+        "--out",
+        jsonOut,
+        "--markdown-out",
+        mdOut,
+      ]);
+      assert.equal(offlineRun.status, 0, offlineRun.stderr);
+      const offlineCard = JSON.parse(offlineRun.stdout);
+      assert.equal(validateScorecard(offlineCard).valid, true);
+      assert.ok(offlineCard.metadata.commit_sha);
+      assert.equal(offlineCard.metadata.offline, true);
+      assert.ok(
+        readFileSync(mdOut, "utf8").includes("LingerX Evolution Scorecard"),
+      );
+
+      // Write collector fixtures and append twice to JSONL
+      const dogfoodPath = path.join(tmpDir, "dogfood.json");
+      const uxPath = path.join(tmpDir, "ux.json");
+      const cuaPath = path.join(tmpDir, "cua.json");
+      const memoryPath = path.join(tmpDir, "memory.json");
+      const benchmarkPath = path.join(tmpDir, "benchmark.json");
+      const verifyPath = path.join(tmpDir, "verify.json");
+      const formalPath = path.join(tmpDir, "formal.json");
+      const manifestSummaryPath = path.join(tmpDir, "web-summary.json");
+
+      writeFileSync(
+        dogfoodPath,
+        JSON.stringify({
+          schema_version: 1,
+          human_intervention_rate: 0.08,
+          task_reliability_rate: 0.94,
+          approval_expiry_rate: 0.04,
+          proactive_accept_rate: 0.8,
+          proactive_noise_rate: 0.08,
+          provider_ready_p95_ms: 1200,
+          kv_cache_hit_rate: 0.88,
+          oom_count: 0,
+        }),
+      );
+      writeFileSync(
+        uxPath,
+        JSON.stringify({
+          usability: {
+            pass_rate: 1.0,
+            dead_end_rate: 0.0,
+            keyboard_reachable_rate: 1.0,
+            a11y_critical_violations: 0,
+            console_error_count: 0,
+          },
+          blind_ab: {
+            candidate_win_rate: 0.75,
+            rubric_means: {
+              hierarchy_clarity: 4.5,
+              signal_to_noise: 4.4,
+              visual_consistency: 4.6,
+              affordance_discoverability: 4.3,
+              task_completion_clarity: 4.7,
+            },
+            human_calibration_agreement: 0.9,
+          },
+        }),
+      );
+      writeFileSync(
+        cuaPath,
+        JSON.stringify({
+          holdout: { passAt1: 0.93 },
+          e4: { passRate: 1.0 },
+          cases: [
+            { caseId: "E3-01", holdout: true, passHatKEstimate: 0.85 },
+            { caseId: "E3-02", holdout: true, passHatKEstimate: 0.95 },
+          ],
+        }),
+      );
+      writeFileSync(
+        memoryPath,
+        JSON.stringify({ qa_accuracy: 0.91, night_failed_subjects: 0 }),
+      );
+      writeFileSync(
+        benchmarkPath,
+        JSON.stringify({
+          speed: { decode_tok_s: 52.5 },
+          agent_probe: { tool_call_fidelity_pct: 96 },
+        }),
+      );
+      writeFileSync(
+        verifyPath,
+        JSON.stringify({ passed: 19, total: 20, mobile_e2e_pass_rate: 0.92 }),
+      );
+      writeFileSync(
+        formalPath,
+        JSON.stringify({
+          results: [
+            { suite: "document-durability", status: "passed" },
+            { suite: "runner-operation-lifecycle", status: "passed" },
+          ],
+        }),
+      );
+      writeFileSync(
+        manifestSummaryPath,
+        JSON.stringify({
+          initialJavaScript: { brotliBytes: 132000, minifiedBytes: 510000 },
+        }),
+      );
+
+      const fullArgs = [
+        "--offline",
+        "--out",
+        jsonlOut,
+        "--dogfood",
+        dogfoodPath,
+        "--ux",
+        uxPath,
+        "--cua",
+        cuaPath,
+        "--memory",
+        memoryPath,
+        "--benchmark",
+        benchmarkPath,
+        "--verify",
+        verifyPath,
+        "--formal",
+        formalPath,
+        "--web-manifest",
+        manifestSummaryPath,
+        "--evaluator-tamper-free",
+        "true",
+      ];
+      const run1 = runNodeCli(COLLECT_CLI, fullArgs);
+      assert.equal(run1.status, 0, run1.stderr);
+      const run2 = runNodeCli(COLLECT_CLI, fullArgs);
+      assert.equal(run2.status, 0, run2.stderr);
+
+      const lines = readFileSync(jsonlOut, "utf8").trim().split("\n");
+      assert.equal(lines.length, 2);
+      const fullCard = JSON.parse(lines[1]);
+      assert.equal(validateScorecard(fullCard).valid, true);
+      assert.equal(fullCard.pillars.dogfooding.coverage_ratio, 1);
+      assert.equal(fullCard.pillars.capabilities.coverage_ratio, 1);
+      assert.equal(fullCard.pillars.ux.coverage_ratio, 1);
+      assert.equal(
+        fullCard.pillars.capabilities.metrics.holdout_pass_hat_3,
+        0.9,
+      );
+      assert.equal(
+        fullCard.pillars.capabilities.metrics.tool_precision_rate,
+        0.96,
+      );
+      assert.equal(fullCard.pillars.capabilities.metrics.tla_violations, 0);
+      assert.equal(
+        fullCard.pillars.entropy_tax.metrics.web_initial_js_brotli_bytes,
+        132000,
+      );
+
+      // Direct function call smoke check
+      const directCard = collectScorecard({
+        repoRoot: REPO_ROOT,
+        offline: true,
+        dogfood: dogfoodPath,
+      });
+      assert.equal(validateScorecard(directCard).valid, true);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("evolution/ratchet-cli.mjs", () => {
+  const policy = loadPolicy(DEFAULT_POLICY_PATH);
+
+  it("exits 0 on keep, 10 on hold_for_human, 0 with --allow-neutral-fix, and 1 on revert", () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "linger-ratchet-"));
+    try {
+      const baseline = computeScorecard(makeHealthyRawMetrics(), policy);
+      const improved = computeScorecard(
+        makeHealthyRawMetrics({
+          dogfooding: {
+            human_intervention_rate: 0.02,
+            task_reliability_rate: 0.99,
+          },
+        }),
+        policy,
+      );
+      const neutral = computeScorecard(makeHealthyRawMetrics(), policy);
+      const failedGate = computeScorecard(
+        makeHealthyRawMetrics({ capabilities: { tla_violations: 2 } }),
+        policy,
+      );
+
+      // Put baseline as the last line of a JSONL file to verify JSONL tail reading
+      const baselineJsonl = path.join(tmpDir, "baseline.jsonl");
+      const older = computeScorecard(
+        makeHealthyRawMetrics({ dogfooding: { human_intervention_rate: 0.9 } }),
+        policy,
+      );
+      writeFileSync(
+        baselineJsonl,
+        `${JSON.stringify(older)}\n${JSON.stringify(baseline)}\n`,
+        "utf8",
+      );
+
+      const improvedPath = path.join(tmpDir, "improved.json");
+      const neutralPath = path.join(tmpDir, "neutral.json");
+      const failedPath = path.join(tmpDir, "failed.json");
+      const mdOut = path.join(tmpDir, "delta.md");
+      writeFileSync(improvedPath, JSON.stringify(improved), "utf8");
+      writeFileSync(neutralPath, JSON.stringify(neutral), "utf8");
+      writeFileSync(failedPath, JSON.stringify(failedGate), "utf8");
+
+      const keepRun = runNodeCli(RATCHET_CLI, [
+        "--baseline",
+        baselineJsonl,
+        "--candidate",
+        improvedPath,
+        "--markdown-out",
+        mdOut,
+        "--json",
+      ]);
+      assert.equal(keepRun.status, EXIT_CODE_KEEP, keepRun.stderr);
+      assert.equal(JSON.parse(keepRun.stdout).decision, "keep");
+      assert.ok(readFileSync(mdOut, "utf8").includes("KEEP"));
+
+      const holdRun = runNodeCli(RATCHET_CLI, [
+        "--baseline",
+        baselineJsonl,
+        "--candidate",
+        neutralPath,
+        "--json",
+      ]);
+      assert.equal(holdRun.status, EXIT_CODE_HOLD_FOR_HUMAN);
+      assert.equal(JSON.parse(holdRun.stdout).decision, "hold_for_human");
+
+      const neutralAllowedRun = runNodeCli(RATCHET_CLI, [
+        "--baseline",
+        baselineJsonl,
+        "--candidate",
+        neutralPath,
+        "--allow-neutral-fix",
+        "--json",
+      ]);
+      assert.equal(neutralAllowedRun.status, EXIT_CODE_KEEP);
+      assert.equal(JSON.parse(neutralAllowedRun.stdout).decision, "keep");
+
+      const revertRun = runNodeCli(RATCHET_CLI, [
+        "--baseline",
+        baselineJsonl,
+        "--candidate",
+        failedPath,
+        "--allow-neutral-fix",
+        "--json",
+      ]);
+      assert.equal(revertRun.status, EXIT_CODE_REVERT);
+      assert.equal(JSON.parse(revertRun.stdout).decision, "revert");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("evolution/evaluator-guard.mjs", () => {
+  const policy = loadPolicy(DEFAULT_POLICY_PATH);
+
+  it("matches exact files, directory prefixes, and globs accurately", () => {
+    assert.equal(
+      matchesProtectedPattern("evolution/policy.json", "evolution/policy.json"),
+      true,
+    );
+    assert.equal(
+      matchesProtectedPattern(
+        "./.agents/skills/verify/features/room.md",
+        ".agents/skills/verify/",
+      ),
+      true,
+    );
+    assert.equal(
+      matchesProtectedPattern(
+        ".agents/skills/verify-linger/SKILL.md",
+        ".agents/skills/verify/",
+      ),
+      false,
+    );
+    assert.equal(
+      matchesProtectedPattern("evolution/foo.json", "evolution/*.json"),
+      true,
+    );
+    assert.equal(
+      matchesProtectedPattern(
+        "apps/web/src/App.tsx",
+        "apps/web/build-assets.mjs",
+      ),
+      false,
+    );
+  });
+
+  it("parses boolean and exact label lists without substring spoofing", () => {
+    assert.equal(isApprovalGranted(true), true);
+    assert.equal(isApprovalGranted("true"), true);
+    assert.equal(isApprovalGranted("false"), false);
+    assert.equal(isApprovalGranted("bug,evolution-evaluator-approved"), true);
+    assert.equal(
+      isApprovalGranted(
+        JSON.stringify([{ name: "evolution-evaluator-approved" }]),
+      ),
+      true,
+    );
+    assert.equal(
+      isApprovalGranted("unapproved,not-evolution-evaluator-approved"),
+      false,
+    );
+  });
+
+  it("blocks unauthorized edits via CLI --files-from and allows clean or approved runs", () => {
+    const cleanRun = runNodeCli(GUARD_CLI, ["--files-from", "-"], {
+      input: "apps/web/src/App.tsx\nevolution/collect-scorecard.mjs\n",
+    });
+    assert.equal(cleanRun.status, EXIT_CODE_OK, cleanRun.stderr);
+    assert.equal(JSON.parse(cleanRun.stdout).status, "clean");
+
+    const blockedRun = runNodeCli(GUARD_CLI, ["--files-from", "-"], {
+      input:
+        "apps/web/src/App.tsx\nevolution/policy.json\n.agents/skills/document-durability/spec.tla\n",
+    });
+    assert.equal(blockedRun.status, EXIT_CODE_BLOCKED);
+    const blockedPayload = JSON.parse(blockedRun.stdout);
+    assert.equal(blockedPayload.status, "blocked");
+    assert.deepEqual(blockedPayload.protected_files_touched, [
+      ".agents/skills/document-durability/spec.tla",
+      "evolution/policy.json",
+    ]);
+
+    const approvedRun = runNodeCli(
+      GUARD_CLI,
+      [
+        "--files-from",
+        "-",
+        "--approved-label",
+        "ci,evolution-evaluator-approved",
+      ],
+      { input: "evolution/policy.json\n" },
+    );
+    assert.equal(approvedRun.status, EXIT_CODE_OK, approvedRun.stderr);
+    assert.equal(JSON.parse(approvedRun.stdout).status, "approved");
+
+    const spoofedRun = runNodeCli(
+      GUARD_CLI,
+      [
+        "--files-from",
+        "-",
+        "--approved-label",
+        "fake-evolution-evaluator-approved",
+      ],
+      { input: "evolution/schema.mjs\n" },
+    );
+    assert.equal(spoofedRun.status, EXIT_CODE_BLOCKED);
+
+    const directEval = evaluateGuard({
+      changedFiles: [".github/CODEOWNERS"],
+      policy,
+      approvedLabel: false,
+    });
+    assert.equal(directEval.exitCode, EXIT_CODE_BLOCKED);
+  });
+
+  it("detects protected file edits and rename bypasses across real git commits", () => {
+    const tmpRepo = mkdtempSync(path.join(os.tmpdir(), "linger-guard-git-"));
+    try {
+      const git = (args) =>
+        execFileSync("git", args, {
+          cwd: tmpRepo,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+      git(["init", "-b", "main"]);
+      git(["config", "user.email", "test@linger.local"]);
+      git(["config", "user.name", "Linger Test"]);
+
+      mkdirSync(path.join(tmpRepo, "evolution"), { recursive: true });
+      mkdirSync(path.join(tmpRepo, "src"), { recursive: true });
+      writeFileSync(
+        path.join(tmpRepo, "evolution", "policy.json"),
+        '{"schema_version": 1}\n',
+      );
+      writeFileSync(
+        path.join(tmpRepo, "src", "app.js"),
+        "export const a = 1;\n",
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "chore: initial commit"]);
+      const baseSha = git(["rev-parse", "HEAD"]).trim();
+
+      // Safe feature commit
+      writeFileSync(
+        path.join(tmpRepo, "src", "app.js"),
+        "export const a = 2;\n",
+      );
+      git(["add", "."]);
+      git(["commit", "-m", "feat: update app"]);
+      const safeSha = git(["rev-parse", "HEAD"]).trim();
+
+      const safeCheck = runNodeCli(GUARD_CLI, [
+        "--repo-root",
+        tmpRepo,
+        "--base",
+        baseSha,
+        "--head",
+        safeSha,
+      ]);
+      assert.equal(safeCheck.status, EXIT_CODE_OK, safeCheck.stderr);
+
+      // Tamper attempt via rename of protected file
+      git(["mv", "evolution/policy.json", "evolution/policy-renamed.json"]);
+      git(["commit", "-m", "chore: move policy"]);
+      const tamperSha = git(["rev-parse", "HEAD"]).trim();
+
+      const tamperCheck = runNodeCli(GUARD_CLI, [
+        "--repo-root",
+        tmpRepo,
+        "--base",
+        baseSha,
+        "--head",
+        tamperSha,
+      ]);
+      assert.equal(tamperCheck.status, EXIT_CODE_BLOCKED);
+      assert.ok(
+        JSON.parse(tamperCheck.stdout).protected_files_touched.includes(
+          "evolution/policy.json",
+        ),
+      );
+
+      // Same diff with explicit approval passes
+      const approvedCheck = runNodeCli(GUARD_CLI, [
+        "--repo-root",
+        tmpRepo,
+        "--base",
+        baseSha,
+        "--head",
+        tamperSha,
+        "--approved-label",
+        "true",
+      ]);
+      assert.equal(approvedCheck.status, EXIT_CODE_OK, approvedCheck.stderr);
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+});
