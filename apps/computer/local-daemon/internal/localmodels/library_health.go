@@ -102,8 +102,22 @@ func (l *Library) resolvedCachedHealthURL(row wire.LocalModel) string {
 
 // cachedLoadedHealthy probes a cached loaded model's loopback engine endpoint.
 // Used only on the cached fast path to decide whether to run library status;
-// the tool's own status decides whether the engine itself failed.
+// for pluggable oMLX backends it runs two-level /health + /admin/api/activity
+// stall detection rather than trusting /health alone.
 func (l *Library) cachedLoadedHealthy(ctx context.Context, row wire.LocalModel) bool {
+	if l != nil && isOMLXOrMLXEngine(row.Engine) {
+		for _, backend := range l.backends {
+			if unloadable, ok := backend.(IdleUnloadableBackend); ok {
+				if unloadable.HandlesModel(row) {
+					return backend.Healthy(ctx)
+				}
+				continue
+			}
+			if backend.Name() == row.Engine {
+				return backend.Healthy(ctx)
+			}
+		}
+	}
 	healthURL := l.resolvedCachedHealthURL(row)
 	if healthURL == "" {
 		return false

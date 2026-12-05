@@ -686,7 +686,7 @@ func TestExecutorPiSyncsManagedCompactionBeforeDigestAndLeavesPersonalUntouched(
 	}
 	legacyExecutor.SyncPiCompactionSettings(specFor(map[string]string{"PI_CODING_AGENT_DIR": legacyAgentDir}, 32768))
 	rawLegacy, err := os.ReadFile(filepath.Join(legacyAgentDir, "settings.json"))
-	if err != nil || !strings.Contains(string(rawLegacy), "8192") {
+	if err != nil || !strings.Contains(string(rawLegacy), "12288") {
 		t.Fatalf("expected verified legacy root to sync, got %q (%v)", rawLegacy, err)
 	}
 	legacyExecutor.SyncPiCompactionSettings(specFor(map[string]string{"PI_CODING_AGENT_DIR": unverifiedDir}, 32768))
@@ -751,7 +751,7 @@ func TestExecutorPiSyncsManagedCompactionBeforeDigestAndLeavesPersonalUntouched(
 		t.Fatal(err)
 	}
 	override = doc["compaction"].(map[string]any)["modelOverrides"].(map[string]any)["local-llama/qwen"].(map[string]any)
-	if override["reserveTokens"] != float64(16384) || override["keepRecentTokens"] != float64(8192) {
-		t.Fatalf("unblocked sync override = %+v, want (16384, 8192)", override)
+	if override["reserveTokens"] != float64(40960) || override["keepRecentTokens"] != float64(6144) {
+		t.Fatalf("unblocked sync override = %+v, want (40960, 6144)", override)
 	}
 }

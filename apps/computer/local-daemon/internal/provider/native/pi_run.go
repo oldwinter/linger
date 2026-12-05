@@ -72,6 +72,7 @@ type piTurnState struct {
 	compactionAbortRequested bool
 	settleAborted            bool
 	lengthTruncated          bool
+	invalidToolCall          bool
 	requestMaxTokens         int
 	failure                  string
 	failureCode              string
@@ -167,6 +168,7 @@ func (t *piTurn) resetForContinuation() {
 	t.settleAborted = false
 	t.sawAssistant = false
 	t.lengthTruncated = false
+	t.invalidToolCall = false
 	t.requestMaxTokens = 0
 	t.failure = ""
 	t.failureCode = ""

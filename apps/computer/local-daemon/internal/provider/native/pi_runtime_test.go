@@ -1655,25 +1655,50 @@ func TestPiMinimalSkillIndexFor16KContextWindow(t *testing.T) {
 		t.Fatalf("unexpected folded indicator or unmaterialized skill in minimal index:\n%s", prompt)
 	}
 
-	// Context window above 16K keeps --skill and omits the inline index.
+	// 32K and 64K local windows also use the minimal skill index, omit --skill,
+	// and keep the inline skill index strictly after StaticPrefixEndMarker.
+	for _, cw := range []int{32 * 1024, 64 * 1024} {
+		sessionID := "minimal-" + strconv.Itoa(cw/1024) + "k"
+		_, outcome = piCollect(t, h.start(t.Context(), "go", RunSpec{
+			AssignSessionID: sessionID,
+			SystemPrompt:    staticPrefix,
+			ContextWindow:   cw,
+		}))
+		if outcome.Status != statusCompleted {
+			t.Fatalf("%dK run outcome = %+v", cw/1024, outcome)
+		}
+		argvBytes, _ = os.ReadFile(argv)
+		if strings.Contains(string(argvBytes), "--skill") {
+			t.Fatalf("%dK launch should omit --skill, got argv %q", cw/1024, argvBytes)
+		}
+		windowInstructions, readErr := os.ReadFile(filepath.Join(h.root, sessionID, piInstructionsName))
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if !strings.HasPrefix(string(windowInstructions), staticPrefix+"\n\n<skills>") {
+			t.Fatalf("%dK instructions should place compact skill index strictly after StaticPrefixEndMarker:\n%s", cw/1024, windowInstructions)
+		}
+	}
+
+	// Context window above 64K keeps --skill and omits the inline index.
 	_, outcome = piCollect(t, h.start(t.Context(), "go", RunSpec{
-		AssignSessionID: "compact-32k",
+		AssignSessionID: "compact-128k",
 		SystemPrompt:    staticPrefix,
-		ContextWindow:   32 * 1024,
+		ContextWindow:   128 * 1024,
 	}))
 	if outcome.Status != statusCompleted {
-		t.Fatalf("32K run outcome = %+v", outcome)
+		t.Fatalf("128K run outcome = %+v", outcome)
 	}
 	argvBytes, _ = os.ReadFile(argv)
 	if !strings.Contains(string(argvBytes), "--skill\n"+filepath.Join(h.dir, ".agents", "skills")) {
-		t.Fatalf("32K launch should pass --skill, got argv %q", argvBytes)
+		t.Fatalf("128K launch should pass --skill, got argv %q", argvBytes)
 	}
-	compactInstructions, err := os.ReadFile(filepath.Join(h.root, "compact-32k", piInstructionsName))
+	compactInstructions, err := os.ReadFile(filepath.Join(h.root, "compact-128k", piInstructionsName))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(compactInstructions) != staticPrefix {
-		t.Fatalf("32K instructions should equal SystemPrompt without inline index, got %q", compactInstructions)
+		t.Fatalf("128K instructions should equal SystemPrompt without inline index, got %q", compactInstructions)
 	}
 }
 

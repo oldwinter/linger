@@ -44,6 +44,7 @@ const (
 	defaultProbeMinOverheadMargin     = 100 * time.Millisecond
 	defaultProbeNoiseAllowance        = 10 * time.Millisecond
 	defaultProbePromptWords           = 450
+	unifiedLightProbePromptWords      = 128
 	maxDeployRecordBytes              = 1 << 20
 	maxDeployAPIKeyBytes              = 64 << 10
 	maxProbeResponseBytes             = 1 << 20
@@ -258,6 +259,7 @@ func (c *probeCache) writeLocked() {
 type concurrencyProber struct {
 	cache        *probeCache
 	toolStateDir string
+	authLookup   func(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool)
 	client       *http.Client
 	cfg          probeConfig
 	now          func() time.Time
@@ -498,6 +500,10 @@ type probeCallResult struct {
 	err      error
 }
 
+func isOMLXOrMLXEngine(engine string) bool {
+	return engine == EngineOMLX || engine == EngineMLX
+}
+
 // probe measures whether a loaded model sustains 2 concurrent requests without
 // significant slowdown. measured is true only when baseline succeeded and the
 // parallel pair produced a definitive concurrency measurement, including when
@@ -506,26 +512,46 @@ type probeCallResult struct {
 // server or transport errors return measured=false so transient failures are
 // never cached as 1.
 func (p *concurrencyProber) probe(ctx context.Context, modelID, rawBaseURL string, configured uint64) (uint64, bool) {
+	return p.probeModel(ctx, wire.LocalModel{ID: modelID}, rawBaseURL, configured, p.cfg.promptWords)
+}
+
+func (p *concurrencyProber) resolveAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string) {
+	if p != nil && p.authLookup != nil {
+		if reqModel, key, ok := p.authLookup(model, baseURL); ok {
+			if strings.TrimSpace(reqModel) == "" {
+				reqModel = model.ID
+			}
+			return reqModel, key
+		}
+	}
+	return lookupDeployAuth(p.toolStateDir, model.ID, baseURL)
+}
+
+func (p *concurrencyProber) probeModel(ctx context.Context, model wire.LocalModel, rawBaseURL string, configured uint64, promptWords int) (uint64, bool) {
 	if configured <= 1 {
 		return 1, false
 	}
+	if promptWords <= 0 {
+		promptWords = p.cfg.promptWords
+	}
 	baseURL, ok := parseLoopbackBaseURL(rawBaseURL)
 	if !ok {
-		slog.Warn("local_models.concurrency_probe_rejected_url", "model", modelID)
+		slog.Warn("local_models.concurrency_probe_rejected_url", "model", model.ID)
 		return 0, false
 	}
-	requestModel, apiKey := lookupDeployAuth(p.toolStateDir, modelID, baseURL)
+	requestModel, apiKey := p.resolveAuth(model, baseURL)
+	cacheStoreOff := isOMLXOrMLXEngine(model.Engine)
 
-	ready, authFailed := p.waitReady(ctx, baseURL, apiKey)
+	ready, authFailed := p.waitReady(ctx, baseURL, apiKey, cacheStoreOff)
 	if authFailed || !ready || ctx.Err() != nil {
 		return 0, false
 	}
 
 	baselineCtx, cancelBaseline := context.WithTimeout(ctx, p.cfg.baselineTimeout)
-	t1, err := p.runChatCompletion(baselineCtx, baseURL, requestModel, apiKey, buildProbePrompt(probeVariantBaseline, p.cfg.promptWords))
+	t1, err := p.runChatCompletion(baselineCtx, baseURL, requestModel, apiKey, buildProbePrompt(probeVariantBaseline, promptWords), cacheStoreOff)
 	cancelBaseline()
 	if err != nil || ctx.Err() != nil {
-		slog.Warn("local_models.concurrency_probe_baseline_failed", "model", modelID, "error", err)
+		slog.Warn("local_models.concurrency_probe_baseline_failed", "model", model.ID, "error", err)
 		return 0, false
 	}
 
@@ -540,9 +566,9 @@ func (p *concurrencyProber) probe(ctx context.Context, modelID, rawBaseURL strin
 
 	results := make(chan probeCallResult, 2)
 	for _, variant := range []probeVariant{probeVariantConcurrentA, probeVariantConcurrentB} {
-		prompt := buildProbePrompt(variant, p.cfg.promptWords)
+		prompt := buildProbePrompt(variant, promptWords)
 		go func() {
-			duration, callErr := p.runChatCompletion(attemptCtx, baseURL, requestModel, apiKey, prompt)
+			duration, callErr := p.runChatCompletion(attemptCtx, baseURL, requestModel, apiKey, prompt, cacheStoreOff)
 			results <- probeCallResult{duration: duration, err: callErr}
 		}()
 	}
@@ -569,7 +595,7 @@ func (p *concurrencyProber) probe(ctx context.Context, modelID, rawBaseURL strin
 				logErr = second.err
 			}
 			slog.Warn("local_models.concurrency_probe_parallel_failed",
-				"model", modelID,
+				"model", model.ID,
 				"baseline_ms", t1.Milliseconds(),
 				"threshold_ms", threshold.Milliseconds(),
 				"deadline_ms", attemptDeadline.Milliseconds(),
@@ -590,7 +616,7 @@ func (p *concurrencyProber) probe(ctx context.Context, modelID, rawBaseURL strin
 		}
 		if ctx.Err() == nil {
 			slog.Warn("local_models.concurrency_probe_parallel_failed",
-				"model", modelID,
+				"model", model.ID,
 				"baseline_ms", t1.Milliseconds(),
 				"threshold_ms", threshold.Milliseconds(),
 				"deadline_ms", attemptDeadline.Milliseconds(),
@@ -605,7 +631,7 @@ func (p *concurrencyProber) probe(ctx context.Context, modelID, rawBaseURL strin
 	return min(configured, maxProbedConcurrency), true
 }
 
-func (p *concurrencyProber) waitReady(ctx context.Context, baseURL, apiKey string) (ready, authFailed bool) {
+func (p *concurrencyProber) waitReady(ctx context.Context, baseURL, apiKey string, cacheStoreOff bool) (ready, authFailed bool) {
 	deadline := time.Now().Add(p.cfg.readinessTimeout)
 	modelsURL := baseURL + "/models"
 	for {
@@ -625,6 +651,9 @@ func (p *concurrencyProber) waitReady(ctx context.Context, baseURL, apiKey strin
 		}
 		if apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		if cacheStoreOff {
+			ApplyOMLXCacheStoreOffHeader(req.Header)
 		}
 		resp, err := p.client.Do(req)
 		if err == nil {
@@ -660,7 +689,7 @@ func (p *concurrencyProber) waitReady(ctx context.Context, baseURL, apiKey strin
 	}
 }
 
-func (p *concurrencyProber) runChatCompletion(ctx context.Context, baseURL, modelName, apiKey, prompt string) (time.Duration, error) {
+func (p *concurrencyProber) runChatCompletion(ctx context.Context, baseURL, modelName, apiKey, prompt string, cacheStoreOff bool) (time.Duration, error) {
 	payload, err := json.Marshal(probeChatRequest{
 		Model:       modelName,
 		Messages:    []probeChatMessage{{Role: "user", Content: prompt}},
@@ -678,6 +707,9 @@ func (p *concurrencyProber) runChatCompletion(ctx context.Context, baseURL, mode
 	req.Header.Set("Content-Type", "application/json")
 	if apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	if cacheStoreOff {
+		ApplyOMLXCacheStoreOffHeader(req.Header)
 	}
 	started := p.currentTime()
 	resp, err := p.client.Do(req)
@@ -733,20 +765,43 @@ func isConcurrencyDisabledDiscreteGPU(snapshot *wire.LocalModelsSnapshot, poolID
 	return ok && totalBytes <= maxSingleConcurrencyDiscreteGPUBytes
 }
 
-// reconcileProbes caps concurrency to 1 on <=8 GiB discrete GPUs, bounds a
-// loaded model's concurrency by effective_posture.slots (reporting 1 and
-// skipping probing when only one slot is loaded), applies cached probe
-// concurrency results elsewhere, and overlays state="loading" with
-// concurrency_probing=true while a one-time loopback probe runs for a
-// loaded model whose effective configured concurrency exceeds 1.
+func unifiedPoolTotalBytes(snapshot *wire.LocalModelsSnapshot, model *wire.LocalModel, hostTotalBytes uint64) (uint64, bool) {
+	if model == nil || model.Pool != "unified" {
+		return 0, false
+	}
+	// Prefer explicit Apple Silicon host unified memory reported by the daemon.
+	if hostTotalBytes > 0 {
+		return hostTotalBytes, true
+	}
+	// For oMLX/MLX backends, the unified pool's TotalBytes reflects the
+	// backend-reported host unified memory even when Library.Options omits it.
+	if isOMLXOrMLXEngine(model.Engine) {
+		for _, pool := range snapshot.Pools {
+			if (pool.ID == model.Pool || pool.Kind == "unified") && pool.TotalBytes > 0 {
+				return pool.TotalBytes, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// reconcileProbes caps concurrency to 1 on <=8 GiB discrete GPUs and
+// memory-constrained Apple Silicon unified pools (<=24 GiB safety ceiling),
+// bounds a loaded model's concurrency by effective_posture.slots, honors
+// oMLX/MLX server-side concurrency non-blockingly without running destructive
+// parallel probes, applies cached probe results elsewhere, and overlays
+// state="loading" with concurrency_probing=true while a one-time loopback probe
+// runs for other loaded models whose effective configured concurrency exceeds 1.
 func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 	if !snapshot.Available {
 		return
 	}
 	type pendingTarget struct {
-		index   int
-		baseURL string
-		fp      probeFingerprint
+		index       int
+		model       wire.LocalModel
+		baseURL     string
+		fp          probeFingerprint
+		promptWords int
 	}
 	desired := make(map[string]pendingTarget)
 	loadedFPs := make(map[string]probeFingerprint)
@@ -759,6 +814,24 @@ func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 				model.Concurrency = &one
 			}
 			continue
+		}
+		var unifiedBudget UnifiedMemoryBudget
+		if totalUnified, ok := unifiedPoolTotalBytes(snapshot, model, l.hostTotalMemoryBytes); ok {
+			unifiedBudget = ComputeUnifiedMemoryBudget(totalUnified, l.hostMetalWorkingSetBytes)
+			configured := uint64(1)
+			if model.Concurrency != nil {
+				configured = *model.Concurrency
+			}
+			safeCap := unifiedBudget.MaxSafeConcurrency(model.MemoryBytes, configured)
+			if safeCap <= 1 && (model.State == "loaded" || (model.Concurrency != nil && *model.Concurrency > 1)) {
+				one := uint64(1)
+				model.Concurrency = &one
+				continue
+			}
+			if model.Concurrency != nil && safeCap > 0 && *model.Concurrency > safeCap {
+				capped := safeCap
+				model.Concurrency = &capped
+			}
 		}
 		if model.State == "loaded" && model.EffectivePosture != nil && model.EffectivePosture.Slots >= 1 {
 			slots := model.EffectivePosture.Slots
@@ -774,6 +847,16 @@ func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 				capped := slots
 				model.Concurrency = &capped
 			}
+		}
+		// oMLX/MLX enforce concurrency server-side with ProcessMemoryEnforcer;
+		// trust their bounded concurrency immediately without blocking user
+		// requests or firing unshared-prefix parallel probes that spike 24 GiB RAM.
+		if isOMLXOrMLXEngine(model.Engine) {
+			if model.Concurrency != nil && *model.Concurrency > maxProbedConcurrency {
+				capped := maxProbedConcurrency
+				model.Concurrency = &capped
+			}
+			continue
 		}
 		if l.prober == nil || model.State != "loaded" || model.Concurrency == nil || *model.Concurrency <= 1 {
 			continue
@@ -796,7 +879,11 @@ func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 			model.Concurrency = nil
 			continue
 		}
-		desired[model.ID] = pendingTarget{index: i, baseURL: baseURL, fp: fp}
+		promptWords := l.prober.cfg.promptWords
+		if unifiedBudget.Constrained24GB {
+			promptWords = min(promptWords, unifiedLightProbePromptWords)
+		}
+		desired[model.ID] = pendingTarget{index: i, model: *model, baseURL: baseURL, fp: fp, promptWords: promptWords}
 	}
 
 	l.mu.Lock()
@@ -827,7 +914,7 @@ func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 			probeCtx, probeCancel := context.WithCancel(l.ctx)
 			probe := &activeProbe{fp: target.fp, cancel: probeCancel}
 			l.probes[id] = probe
-			go l.runConcurrencyProbe(probeCtx, probe, id, target.baseURL, configured, target.fp)
+			go l.runConcurrencyProbe(probeCtx, probe, target.model, target.baseURL, configured, target.fp, target.promptWords)
 		}
 		probing := true
 		model.State = "loading"
@@ -841,13 +928,16 @@ func (l *Library) reconcileProbes(snapshot *wire.LocalModelsSnapshot) {
 func (l *Library) runConcurrencyProbe(
 	ctx context.Context,
 	probe *activeProbe,
-	modelID, baseURL string,
+	model wire.LocalModel,
+	baseURL string,
 	configured uint64,
 	fp probeFingerprint,
+	promptWords int,
 ) {
 	defer l.wg.Done()
 	defer probe.cancel()
-	detected, measured := l.prober.probe(ctx, modelID, baseURL, configured)
+	modelID := model.ID
+	detected, measured := l.prober.probeModel(ctx, model, baseURL, configured, promptWords)
 	if ctx.Err() != nil {
 		return
 	}

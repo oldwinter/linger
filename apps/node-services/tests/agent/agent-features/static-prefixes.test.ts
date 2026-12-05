@@ -15,6 +15,7 @@ import {
   STATIC_PREFIX_END_MARKER,
   type InstructionTier,
   type ShellDialect,
+  instructionTierForContextWindow,
   renderStaticPrefixBundle,
 } from "../../../src/agent/prompt/index.js";
 import type { ExecutionContextRef } from "../../../src/agent/executor/context-ref.js";
@@ -184,10 +185,19 @@ describe("renderStaticPrefixBundle", () => {
     expect(bundle.minimal_max_context_tokens).toBe(
       MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW,
     );
-    expect(bundle.minimal_max_context_tokens).toBe(16 * 1024);
+    expect(bundle.minimal_max_context_tokens).toBe(64 * 1024);
   });
 
-  it("pins the 16K minimal threshold to the Daemon Pi skills threshold", () => {
+  it("maps 16K-64K local windows to minimal while keeping 128K compact and frontier cloud windows full", () => {
+    expect(instructionTierForContextWindow(16 * 1024)).toBe("minimal");
+    expect(instructionTierForContextWindow(32 * 1024)).toBe("minimal");
+    expect(instructionTierForContextWindow(64 * 1024)).toBe("minimal");
+    expect(instructionTierForContextWindow(128 * 1024)).toBe("compact");
+    expect(instructionTierForContextWindow(200_000)).toBe("full");
+    expect(instructionTierForContextWindow(undefined)).toBe("full");
+  });
+
+  it("pins the 64K minimal threshold to the Daemon Pi skills threshold", () => {
     const goFile = path.resolve(
       import.meta.dirname,
       "../../../../computer/local-daemon/internal/provider/native/pi_skills.go",

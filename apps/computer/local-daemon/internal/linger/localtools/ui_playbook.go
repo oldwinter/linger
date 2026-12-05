@@ -6,26 +6,43 @@ import (
 )
 
 // uiExecDescription returns the concise, always-on ui_exec tool description
-// tailored to targetOS. Detailed OS-specific mechanics are injected lazily on
-// the first ui_exec call (and reloaded on demand via ui.help('guide')) to keep
-// non-UI turns lean and eliminate cross-OS prompt leakage.
+// tailored to targetOS. Detailed OS-specific mechanics and examples are
+// injected lazily on the first ui_exec call (and reloaded on demand via
+// ui.help('guide')) to keep tool schemas lean, preserve KV prefix headroom on
+// local models, and eliminate cross-OS prompt leakage.
 func uiExecDescription(targetOS string) string {
 	var desktopLine string
 	switch targetOS {
 	case "linux":
-		desktopLine = "Linux desktop: call await ui.computer.get_window_state({}) to read the active window as numbered controls, then act with click_element(n), set_value(n, value), or run_actions; use ui.emit(await ui.computer.screenshot({})) for screenshot pixels."
+		desktopLine = "Linux desktop: call await ui.computer.get_window_state({}) then click_element(n), set_value(n, value), or run_actions; use ui.emit(await ui.computer.screenshot({})) for screenshot pixels."
 	case "windows":
-		desktopLine = "Windows desktop: open/attach with const app=await ui.app(name); let v=await app.observe(); return v; (or ui.computer.list_windows({}) + ui.window(w.pid,w.window_id).observe()); act with v=await v.click(role,name), v.click({x,y}), v.clickMany([targets...]), or v.type(role,name,text). All input stays in the background."
+		desktopLine = "Windows desktop: open/attach with const app=await ui.app(name); let v=await app.observe(); return v; act with v.click/v.type/v.clickMany. All input stays in the background."
 	default:
-		desktopLine = "macOS desktop: open/attach with const app=await ui.app(nameOrBundle); let v=await app.observe(); return v; (text-first, auto-attaches screenshots on custom/canvas windows and auto-tracks popped modals; pass {screenshot:true} when you specifically need pixels); act with v=await v.click(role,name), v.click({x,y}), v.clickMany([targets...]), v.type(role,name,text), or await app.openSheet(path) / app.saveSheet(path)."
+		desktopLine = "macOS desktop: open/attach with const app=await ui.app(nameOrBundle); let v=await app.observe(); return v; act with v.click/v.type/v.clickMany or app.openSheet/saveSheet."
 	}
 	return "Execute one async JavaScript body for live browser or desktop GUI automation only (never for chat replies, ask-user cards, web search, shell/teamhub commands, or delivering generated HTML files), then return the verified outcome. " +
-		"Sandbox rule: write top-level await statements directly (already async—do NOT wrap in an IIFE); v is NOT a Playwright Page and has no evaluate/url/title/waitForSelector/$$eval/fs/.save—v.text already holds the full snapshot/AX tree, and `return v;` or `return await v.screenshot();` delivers text and screenshot pixels directly to you. " +
-		"Only plain data on global state persists across calls (never view objects); an uncaught error resets state, so catch expected failures. " +
-		"Browser: use this tool whenever the user explicitly asks to browse or search in a browser or their local browser (do not bypass it with web search); let v=await ui.page(url) opens url (reusing the open page if already at url; call ui.page() with no args to read the current page without navigating); act with v.click(refOrRole,name?), v.type(refOrRole,nameOrText,text?), v.select(refOrRole,nameOrValues,values?), v.hover(refOrRole,name?), v.press(key), v.scroll(deltaY?), v.drag(fromRef,toRef), or v.fill([{type,name,value},...]) using either a direct ref like 'e4' from v.text or exact (role, name). " +
-		"For visual grids/canvases, capture a viewport frame (return await v.capture()) then click in the next call via await ui.clickAt(x,y,{visual:'always'}). " +
+		"Write top-level await directly (no IIFE); v is not a Playwright Page—read v.text and `return v;` or `return await v.screenshot();`. Only plain data on global state persists across calls; uncaught errors reset state. " +
+		"Browser: use `let v=await ui.page(url)` (or `ui.page()` to read current) when explicitly asked to browse; act via v.click/v.type/v.select/v.press/v.scroll/v.fill using refs or (role, name); for visual grids capture then ui.clickAt(x,y,{visual:'always'}). " +
 		desktopLine + " " +
-		"The first ui_exec call returns the full OS-specific playbook in ui_guide; call ui.help('guide') after context compaction, or ui.help('computer'), ui.help('browser'), or ui.help() for method schemas. Never replay an unknown write."
+		"First call returns the full OS playbook in ui_guide; call ui.help('guide') after compaction, or ui.help('computer'), ui.help('browser'), or ui.help() for method schemas. Never replay an unknown write."
+}
+
+// uiExecCompactDescription returns an ultra-lean ui_exec tool description for
+// constrained local model windows (<= 64K), delegating all detailed examples
+// and method signatures to lazy ui.help() calls.
+func uiExecCompactDescription(targetOS string) string {
+	var desktopHint string
+	switch targetOS {
+	case "linux":
+		desktopHint = "Linux desktop: ui.computer.get_window_state/click_element/set_value/run_actions."
+	case "windows":
+		desktopHint = "Windows desktop: ui.app(name).observe() and v.click/v.type/v.clickMany (background-only)."
+	default:
+		desktopHint = "macOS desktop: ui.app(nameOrBundle).observe() and v.click/v.type/v.clickMany."
+	}
+	return "Run top-level async JS for live browser/desktop GUI automation only (never for chat, web search, or shell/teamhub commands). " +
+		"Browser: ui.page(url) + v.click/v.type/v.fill. " + desktopHint + " " +
+		"First call returns ui_guide; call ui.help('guide'), ui.help('browser'), ui.help('computer'), or ui.help() for schemas. Never replay an unknown write."
 }
 
 // buildUIPlaybook builds the lazy, OS-scoped and surface-scoped playbook

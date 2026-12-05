@@ -269,7 +269,8 @@ func localProviderHeadersForOS(goos string) map[string]string {
 }
 
 func isOMLXSpec(spec DirectPiModelSpec) bool {
-	return strings.EqualFold(strings.TrimSpace(spec.Engine), EngineOMLX)
+	engine := strings.ToLower(strings.TrimSpace(spec.Engine))
+	return engine == EngineOMLX || engine == EngineMLX
 }
 
 func thinkingLevelMapForSpec(spec DirectPiModelSpec) map[string]*string {

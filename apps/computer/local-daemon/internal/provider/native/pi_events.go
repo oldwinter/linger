@@ -228,6 +228,7 @@ func (t *piTurn) noteFailure(message string) {
 	t.aborted = false
 	t.compactionAbortRequested = false
 	t.lengthTruncated = false
+	t.invalidToolCall = false
 	t.failureCode = failureCode
 	t.diagnostics = diagnostics
 	t.mu.Unlock()
@@ -305,11 +306,18 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 	t.finishThinking("", observed)
 	var errorFailureCode string
 	var errorDiagnostics RuntimeFailureDiagnostics
+	invalidToolCall := false
 	if message.StopReason == "error" {
 		if apiErr, ok := ParseStructuredAPIError(message.ErrorMessage); ok {
 			errorFailureCode, errorDiagnostics = ClassifyStructuredAPIError(apiErr)
+			if piIsInvalidToolCallToken(apiErr.Code) || piIsInvalidToolCallToken(apiErr.Type) {
+				invalidToolCall = true
+			}
 		}
 		if diagErr, ok := piStructuredErrorFromDiagnostics(message.Diagnostics); ok {
+			if piIsInvalidToolCallToken(diagErr.Code) || piIsInvalidToolCallToken(diagErr.Type) {
+				invalidToolCall = true
+			}
 			if errorFailureCode != "" {
 				_, diagDiag := ClassifyStructuredAPIError(diagErr)
 				if errorDiagnostics.StatusCode == nil && diagDiag.StatusCode != nil {
@@ -321,6 +329,12 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 				}
 				errorFailureCode, errorDiagnostics = ClassifyStructuredAPIError(diagErr)
 			}
+		}
+		if !invalidToolCall && piMessageIndicatesInvalidToolCall(message.ErrorMessage) {
+			invalidToolCall = true
+		}
+		if invalidToolCall && errorDiagnostics.Code == "" {
+			errorDiagnostics.Code = "invalid_tool_call"
 		}
 	}
 	t.mu.Lock()
@@ -345,6 +359,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 		t.diagnostics = RuntimeFailureDiagnostics{}
 		t.compactionAbortRequested = false
 		t.lengthTruncated = false
+		t.invalidToolCall = false
 		t.aborted = message.StopReason == "aborted"
 		switch {
 		case message.StopReason == "error":
@@ -354,6 +369,7 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 			}
 			t.failureCode = errorFailureCode
 			t.diagnostics = errorDiagnostics
+			t.invalidToolCall = invalidToolCall
 		case t.aborted:
 			t.failure = message.ErrorMessage
 			if t.failure == "" {
@@ -395,6 +411,22 @@ func (t *piTurn) applyMessageEnd(message piWireMessage, observed time.Time) {
 	}
 	response = t.requests.respond(response, observed)
 	t.emit(Event{Kind: EventModelResponse, ObservedAt: observed, Response: &response})
+}
+
+func piIsInvalidToolCallToken(token string) bool {
+	switch strings.ToLower(strings.TrimSpace(token)) {
+	case "invalid_tool_call", "tool_call_parse_error", "malformed_tool_call":
+		return true
+	default:
+		return false
+	}
+}
+
+func piMessageIndicatesInvalidToolCall(message string) bool {
+	lower := strings.ToLower(strings.TrimSpace(message))
+	return strings.Contains(lower, "invalid_tool_call") ||
+		strings.Contains(lower, "tool_call_parse_error") ||
+		strings.Contains(lower, "malformed_tool_call")
 }
 
 func piLengthIndicatesContextOverflow(message piWireMessage, contextWindow, maxTokens, requestMaxTokens int) bool {

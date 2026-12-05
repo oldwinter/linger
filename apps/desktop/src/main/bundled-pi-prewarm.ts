@@ -50,6 +50,122 @@ const DEFAULT_TIMEOUT_MS = 45_000;
 const DEFAULT_STOP_WAIT_MS = 2_500;
 const POSIX_SIGKILL_DELAY_MS = 2_000;
 
+export interface PiCompactionThresholds {
+  readonly reserveTokens: number;
+  readonly keepRecentTokens: number;
+}
+
+export const PI_MIN_COMPACTION_RESERVE_TOKENS = 6_144;
+export const PI_MAX_COMPACTION_RESERVE_TOKENS = 16_384;
+export const PI_MIN_COMPACTION_KEEP_RECENT_TOKENS = 1_024;
+export const PI_MAX_COMPACTION_KEEP_RECENT_TOKENS = 20_000;
+export const LOCAL_PI_SOFT_COMPACTION_MIN_WINDOW = 16 * 1024;
+export const LOCAL_PI_SOFT_COMPACTION_MAX_WINDOW = 64 * 1024;
+export const LOCAL_PI_32K_WINDOW = 32 * 1024;
+export const LOCAL_PI_32K_SOFT_TRIGGER_TOKENS = 20 * 1024;
+export const LOCAL_PI_64K_SOFT_TRIGGER_TOKENS = 24 * 1024;
+export const LOCAL_PI_SOFT_MAX_KEEP_RECENT_TOKENS = 6_144;
+
+const LOCAL_PI_MODEL_PREFIXES = [
+  "localmodels-lib-",
+  "localmodels-library/",
+  "local-llama/",
+  "omlx/",
+  "mlx/",
+] as const;
+
+/**
+ * Reports whether modelId names a managed local inference model (llama.cpp,
+ * oMLX, MLX, or local library alias) that uses 24 GB Apple Silicon soft
+ * compaction triggers in the 32K-64K window band.
+ */
+export function isLocalPiModelId(modelId: string): boolean {
+  const lower = modelId.trim().toLowerCase();
+  if (!lower) return false;
+  return LOCAL_PI_MODEL_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+/**
+ * Computes Pi compaction thresholds matching Go's PiCompactionThresholdsForModel.
+ * For 32K-64K local models, triggers gentle rolling compaction at 20K-24K
+ * tokens before hitting KV/prefill latency walls on 24 GB Macs, while leaving
+ * <=16K, >64K, and cloud frontier model thresholds unchanged.
+ */
+export function computePiCompactionThresholds(
+  contextWindow: number,
+  options?: { readonly modelId?: string; readonly localModel?: boolean },
+): PiCompactionThresholds {
+  if (!Number.isFinite(contextWindow) || contextWindow <= 0) {
+    return { reserveTokens: 0, keepRecentTokens: 0 };
+  }
+  const windowTokens = Math.trunc(contextWindow);
+  const isLocal =
+    options?.localModel ??
+    (options?.modelId ? isLocalPiModelId(options.modelId) : false);
+
+  if (
+    isLocal &&
+    windowTokens > LOCAL_PI_SOFT_COMPACTION_MIN_WINDOW &&
+    windowTokens <= LOCAL_PI_SOFT_COMPACTION_MAX_WINDOW
+  ) {
+    let softTrigger: number;
+    if (windowTokens <= LOCAL_PI_32K_WINDOW) {
+      softTrigger = Math.min(
+        LOCAL_PI_32K_SOFT_TRIGGER_TOKENS,
+        Math.max(
+          Math.trunc(windowTokens / 2),
+          windowTokens - PI_MIN_COMPACTION_RESERVE_TOKENS,
+        ),
+      );
+    } else {
+      const span = LOCAL_PI_SOFT_COMPACTION_MAX_WINDOW - LOCAL_PI_32K_WINDOW;
+      const triggerDelta =
+        LOCAL_PI_64K_SOFT_TRIGGER_TOKENS - LOCAL_PI_32K_SOFT_TRIGGER_TOKENS;
+      softTrigger =
+        LOCAL_PI_32K_SOFT_TRIGGER_TOKENS +
+        Math.trunc(
+          ((windowTokens - LOCAL_PI_32K_WINDOW) * triggerDelta) / span,
+        );
+    }
+    let reserveTokens = windowTokens - softTrigger;
+    if (reserveTokens < PI_MIN_COMPACTION_RESERVE_TOKENS) {
+      reserveTokens = Math.min(
+        PI_MIN_COMPACTION_RESERVE_TOKENS,
+        Math.trunc(windowTokens / 2),
+      );
+    }
+    const headroom = Math.max(0, windowTokens - reserveTokens);
+    const keepRecentTokens = Math.min(
+      Math.max(
+        Math.trunc(windowTokens / 8),
+        PI_MIN_COMPACTION_KEEP_RECENT_TOKENS,
+      ),
+      LOCAL_PI_SOFT_MAX_KEEP_RECENT_TOKENS,
+      Math.trunc(headroom / 2),
+    );
+    return { reserveTokens, keepRecentTokens };
+  }
+
+  let reserveTokens = Math.min(
+    Math.max(Math.trunc(windowTokens / 4), PI_MIN_COMPACTION_RESERVE_TOKENS),
+    PI_MAX_COMPACTION_RESERVE_TOKENS,
+  );
+  const half = Math.trunc(windowTokens / 2);
+  if (reserveTokens > half) {
+    reserveTokens = half;
+  }
+  const headroom = Math.max(0, windowTokens - reserveTokens);
+  const keepRecentTokens = Math.min(
+    Math.max(
+      Math.trunc(windowTokens / 8),
+      PI_MIN_COMPACTION_KEEP_RECENT_TOKENS,
+    ),
+    PI_MAX_COMPACTION_KEEP_RECENT_TOKENS,
+    Math.trunc(headroom / 2),
+  );
+  return { reserveTokens, keepRecentTokens };
+}
+
 // Electron and host-shell Node flags must never leak into the bundled Pi CLI
 // or its bundled node executable.
 const STRIPPED_ENV_KEYS = new Set([

@@ -551,6 +551,21 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 				t.Fatalf("uiExecDescription(%s) leaked %q: %s", tc.os, stale, description)
 			}
 		}
+		if len(description) > 1200 {
+			t.Fatalf("uiExecDescription(%s) too verbose (%d chars > 1200): %s", tc.os, len(description), description)
+		}
+		compact := uiExecCompactDescription(tc.os)
+		if len(compact) > 480 {
+			t.Fatalf("uiExecCompactDescription(%s) exceeded compact budget (%d chars > 480): %s", tc.os, len(compact), compact)
+		}
+		if !strings.Contains(compact, "ui.help('guide')") || !strings.Contains(compact, "ui.help()") {
+			t.Fatalf("uiExecCompactDescription(%s) missing lazy ui.help() pointers: %s", tc.os, compact)
+		}
+		for _, stale := range tc.forbid {
+			if strings.Contains(compact, stale) {
+				t.Fatalf("uiExecCompactDescription(%s) leaked %q: %s", tc.os, stale, compact)
+			}
+		}
 	}
 
 	f := newUIRuntimeFixture(t, false, func(context.Context, string, json.RawMessage) (json.RawMessage, error) {

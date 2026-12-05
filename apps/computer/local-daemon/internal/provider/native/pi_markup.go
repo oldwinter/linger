@@ -1,15 +1,34 @@
 package native
 
-import "strings"
+import (
+	"bytes"
+	"strings"
+)
 
 // piAngleLimit bounds an angle token: its closing '>' must lie within the
 // first 64 bytes from '<'. Streaming holds back exactly that much, so the
 // visible text never depends on chunk boundaries.
 const piAngleLimit = 64
 
+// piToolBlockLimit bounds a leaked XML tool block (<tool_call>...</tool_call>
+// or <tool_response>...</tool_response>). Blocks longer than this or left
+// unclosed fall back to literal text so memory stays bounded and chunk
+// invariance holds across all split boundaries.
+const piToolBlockLimit = 16 * 1024
+
 const piAltQuote = `<|"|>`
 
 var piCallPrefixes = []string{"call:", "response:"}
+
+type piToolBlockPair struct {
+	open  []byte
+	close []byte
+}
+
+var piToolBlockPairs = []piToolBlockPair{
+	{open: []byte("<tool_call>"), close: []byte("</tool_call>")},
+	{open: []byte("<tool_response>"), close: []byte("</tool_response>")},
+}
 
 // piMarkupFilter removes model control fragments from assistant text. It is
 // byte-oriented; push holds back possible fragment prefixes until more bytes
@@ -49,7 +68,10 @@ func (f *piMarkupFilter) scan(chunk string, final bool) string {
 		var size int
 		switch buf[i] {
 		case '<':
-			outcome, size = piMatchAngle(buf[i:], final)
+			outcome, size = piMatchToolBlock(buf[i:], final)
+			if outcome == piLiteral {
+				outcome, size = piMatchAngle(buf[i:], final)
+			}
 		case 'c', 'r':
 			outcome, size = piMatchCall(buf[i:], final)
 		default:
@@ -78,6 +100,35 @@ func piNameRun(s []byte, from int) int {
 		from++
 	}
 	return from
+}
+
+// piMatchToolBlock handles leaked Qwen-style <tool_call>...</tool_call> and
+// <tool_response>...</tool_response> blocks with strict chunk invariance.
+func piMatchToolBlock(s []byte, final bool) (piMatch, int) {
+	for _, pair := range piToolBlockPairs {
+		if len(s) < len(pair.open) {
+			if !final && bytes.HasPrefix(pair.open, s) {
+				return piHold, 0
+			}
+			continue
+		}
+		if !bytes.HasPrefix(s, pair.open) {
+			continue
+		}
+		searchLimit := min(len(s), piToolBlockLimit)
+		if rel := bytes.Index(s[len(pair.open):searchLimit], pair.close); rel >= 0 {
+			end := len(pair.open) + rel + len(pair.close)
+			if end <= piToolBlockLimit {
+				return piRemove, end
+			}
+			return piLiteral, 0
+		}
+		if !final && len(s) < piToolBlockLimit {
+			return piHold, 0
+		}
+		return piLiteral, 0
+	}
+	return piLiteral, 0
 }
 
 // piMatchAngle handles tokens such as <|analysis|>, <assistant|> and <|x>.

@@ -222,13 +222,20 @@ func run(args []string) (resultErr error) {
 	withPiSettingsSync := func(fn func()) {
 		activeModelSource.Load().WithPiSettingsSync(fn)
 	}
+	hostUnifiedBytes, hostMetalWorkingSetBytes := localmodels.DetectHostUnifiedMemory()
+	idleUnloadTTL := resolveLocalModelsIdleUnloadTTL(baseProviderEnvironment, hostUnifiedBytes, runtime.GOOS)
 	var warmupPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
+	var warmupOMLXPrefixFn func(context.Context, localmodels.PrefixWarmupTarget) (bool, error)
 	localModels := localmodels.New(localmodels.Options{
 		Tool: localModelsTool, Environment: baseProviderEnvironment,
-		JobDirectory:        jobDir,
-		ProbeCacheDirectory: filepath.Join(computer.StateDirectory, "local-models"),
-		ManagedPiRoots:      managedPiRoots,
-		WithPiSettingsSync:  withPiSettingsSync,
+		StateDirectory:           localModelsStateDir,
+		JobDirectory:             jobDir,
+		ProbeCacheDirectory:      filepath.Join(computer.StateDirectory, "local-models"),
+		IdleUnloadTTL:            idleUnloadTTL,
+		HostTotalMemoryBytes:     hostUnifiedBytes,
+		HostMetalWorkingSetBytes: hostMetalWorkingSetBytes,
+		ManagedPiRoots:           managedPiRoots,
+		WithPiSettingsSync:       withPiSettingsSync,
 		// The library publishes only from Act and Refresh, which the Daemon
 		// calls once it runs.
 		Publish: func(snapshot wire.LocalModelsSnapshot) { localDaemon.PublishLocalModels(snapshot) },
@@ -249,6 +256,12 @@ func run(args []string) (resultErr error) {
 				return false, nil
 			}
 			return warmupPrefixFn(warmupCtx, target)
+		},
+		WarmupOMLXPrefix: func(warmupCtx context.Context, target localmodels.PrefixWarmupTarget) (bool, error) {
+			if warmupOMLXPrefixFn == nil {
+				return false, nil
+			}
+			return warmupOMLXPrefixFn(warmupCtx, target)
 		},
 	})
 	defer localModels.Close()
@@ -491,6 +504,25 @@ func run(args []string) (resultErr error) {
 		HostEnvironmentGuide: resolver.HostEnvironmentGuide,
 		TeamHubCLI:           teamhubBin != "",
 		TempBase:             operationTempBase,
+		WarmupMCPServers:     warmupMCPServers,
+	}).Warmup
+	warmupOMLXPrefixFn = (&omlxPrefixWarmupRunner{
+		ContentURL: func() string {
+			if localDaemon == nil {
+				return ""
+			}
+			return localDaemon.ContentURL()
+		},
+		PiInstallation: func() (lingercontext.ProviderInstallation, bool) {
+			return prefixWarmupPiInstallation(providerCatalog, localModelsStateDir)
+		},
+		ManagedMCPExtension:  piExtension,
+		ServiceCommand:       serviceCommand,
+		ToolGuide:            resolver.ToolGuide,
+		HostEnvironmentGuide: resolver.HostEnvironmentGuide,
+		TeamHubCLI:           teamhubBin != "",
+		TempBase:             operationTempBase,
+		HostTotalMemoryBytes: hostUnifiedBytes,
 		WarmupMCPServers:     warmupMCPServers,
 	}).Warmup
 	localSpeech := localmodels.NewSpeech(localmodels.SpeechOptions{

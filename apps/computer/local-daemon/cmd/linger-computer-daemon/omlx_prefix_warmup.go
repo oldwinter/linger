@@ -1,0 +1,273 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	lingercontext "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/context"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
+)
+
+const (
+	defaultOMLXPrefixWarmupTimeout = 2 * time.Minute
+	defaultOMLXPrefixFetchTimeout  = 15 * time.Second
+	maxOMLXStaticPrefixBundleBytes = 4 << 20
+)
+
+var defaultOMLXPrefixFetchClient = &http.Client{
+	Timeout: defaultOMLXPrefixFetchTimeout,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+type omlxStaticPrefixVariants struct {
+	Full    string `json:"full"`
+	Compact string `json:"compact"`
+	Minimal string `json:"minimal,omitempty"`
+}
+
+type omlxStaticPrefixBundle struct {
+	Version                 int    `json:"version"`
+	Marker                  string `json:"marker"`
+	MinimalMaxContextTokens int    `json:"minimal_max_context_tokens,omitempty"`
+	CompactMaxContextTokens int    `json:"compact_max_context_tokens"`
+	Prefixes                struct {
+		Meta     omlxStaticPrefixVariants `json:"meta"`
+		AlterEgo omlxStaticPrefixVariants `json:"alter_ego"`
+	} `json:"prefixes"`
+}
+
+// omlxPrefixWarmupRunner fetches deployment-level static system-prompt prefixes
+// from Agent Service and pre-fills them into loaded oMLX models via standard
+// OpenAI max_tokens=1 Pi turns so oMLX persists KV blocks to RAM / SSD.
+// On <=24 GiB unified memory hosts it warms only linger-meta to prevent
+// concurrent KV pressure spikes.
+type omlxPrefixWarmupRunner struct {
+	ContentURL           func() string
+	PiInstallation       func() (lingercontext.ProviderInstallation, bool)
+	ManagedMCPExtension  string
+	ServiceCommand       []string
+	ToolGuide            string
+	HostEnvironmentGuide string
+	TeamHubCLI           bool
+	TempBase             string
+	HTTPClient           *http.Client
+	Timeout              time.Duration
+	HostTotalMemoryBytes uint64
+	WarmupMCPServers     func(ctx context.Context) (json.RawMessage, func(), error)
+	RunWarmup            func(ctx context.Context, profile native.Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...native.PiOMLXWarmupOptions) error
+}
+
+func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.PrefixWarmupTarget) (bool, error) {
+	if strings.TrimSpace(r.ManagedMCPExtension) == "" || strings.TrimSpace(target.PiModel) == "" {
+		return true, nil
+	}
+	if r.ContentURL == nil || r.PiInstallation == nil {
+		return false, nil
+	}
+	contentURL := strings.TrimRight(strings.TrimSpace(r.ContentURL()), "/")
+	if contentURL == "" {
+		return false, nil
+	}
+	install, ok := r.PiInstallation()
+	if !ok || strings.TrimSpace(install.ExecutablePath) == "" {
+		return false, nil
+	}
+
+	bundle, supported, err := r.staticPrefixes(ctx, contentURL)
+	if err != nil {
+		return false, err
+	}
+	if !supported {
+		return true, nil
+	}
+
+	useMinimal := bundle.MinimalMaxContextTokens > 0 && target.ContextTokens > 0 &&
+		target.ContextTokens <= uint64(bundle.MinimalMaxContextTokens) &&
+		strings.TrimSpace(bundle.Prefixes.Meta.Minimal) != ""
+	useCompact := target.ContextTokens > 0 && target.ContextTokens <= uint64(bundle.CompactMaxContextTokens)
+	metaPrefix := bundle.Prefixes.Meta.Full
+	alterEgoPrefix := bundle.Prefixes.AlterEgo.Full
+	if useMinimal {
+		metaPrefix = bundle.Prefixes.Meta.Minimal
+		if strings.TrimSpace(bundle.Prefixes.AlterEgo.Minimal) != "" {
+			alterEgoPrefix = bundle.Prefixes.AlterEgo.Minimal
+		}
+	} else if useCompact {
+		metaPrefix = bundle.Prefixes.Meta.Compact
+		alterEgoPrefix = bundle.Prefixes.AlterEgo.Compact
+	}
+
+	guides := lingercontext.PiDaemonStaticGuides(r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI)
+	if r.TempBase != "" {
+		if err := os.MkdirAll(r.TempBase, 0o700); err != nil {
+			return false, fmt.Errorf("create oMLX prefix warm-up temp root: %w", err)
+		}
+	}
+	workDir, err := os.MkdirTemp(r.TempBase, "omlx-prefix-warmup-*")
+	if err != nil {
+		return false, fmt.Errorf("create oMLX prefix warm-up directory: %w", err)
+	}
+	defer os.RemoveAll(workDir)
+
+	timeout := r.Timeout
+	if timeout <= 0 {
+		timeout = defaultOMLXPrefixWarmupTimeout
+	}
+	warmupCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var mcpConfig json.RawMessage
+	if r.WarmupMCPServers != nil {
+		var closeMCP func()
+		mcpConfig, closeMCP, err = r.WarmupMCPServers(warmupCtx)
+		if err != nil {
+			return false, err
+		}
+		if closeMCP != nil {
+			defer closeMCP()
+		}
+	}
+
+	profile := native.Profile{
+		Program:             install.ExecutablePath,
+		Env:                 install.Environment,
+		Logger:              slog.Default(),
+		ManagedMCPExtension: r.ManagedMCPExtension,
+	}
+	run := r.RunWarmup
+	if run == nil {
+		run = native.WarmupPiOMLXPrefix
+	}
+
+	poolBytes := target.PoolTotalBytes
+	if poolBytes == 0 {
+		poolBytes = r.HostTotalMemoryBytes
+	}
+	// On 24 GB Apple Silicon unified memory hosts, warm only linger-meta to
+	// seed the primary dialog SSD KV blocks without doubling warm-up memory or
+	// prefill latency.
+	constrained24GB := target.Pool == "unified" && (poolBytes == 0 || poolBytes <= localmodels.UnifiedMemory24GiBThresholdBytes)
+	entries := []struct {
+		name   string
+		prefix string
+	}{
+		{name: "linger-meta", prefix: metaPrefix},
+	}
+	if !constrained24GB {
+		entries = append(entries, struct {
+			name   string
+			prefix string
+		}{name: "linger-alter-ego", prefix: alterEgoPrefix})
+	}
+
+	opts := native.PiOMLXWarmupOptions{
+		ContextWindow: int(target.ContextTokens),
+	}
+	for _, entry := range entries {
+		assembled := lingercontext.AssembleWarmupSystemPrompt(entry.prefix, guides)
+		if assembled == "" {
+			continue
+		}
+		instructionsPath := filepath.Join(workDir, entry.name+".md")
+		if err := os.WriteFile(instructionsPath, []byte(assembled), 0o600); err != nil {
+			return false, fmt.Errorf("write oMLX prefix warm-up instructions: %w", err)
+		}
+		if err := run(warmupCtx, profile, workDir, instructionsPath, target.PiModel, mcpConfig, opts); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (r *omlxPrefixWarmupRunner) httpClient() *http.Client {
+	if r.HTTPClient != nil {
+		return r.HTTPClient
+	}
+	return defaultOMLXPrefixFetchClient
+}
+
+func (r *omlxPrefixWarmupRunner) staticPrefixes(ctx context.Context, contentURL string) (omlxStaticPrefixBundle, bool, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, defaultOMLXPrefixFetchTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(reqCtx, http.MethodGet, contentURL+"/static-prefixes/v1", nil)
+	if err != nil {
+		return omlxStaticPrefixBundle{}, false, err
+	}
+	request.Header.Set("Cache-Control", "no-store")
+	response, err := r.httpClient().Do(request)
+	if err != nil {
+		return omlxStaticPrefixBundle{}, false, fmt.Errorf("fetch static prefixes: %w", err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode == http.StatusNotFound {
+		return omlxStaticPrefixBundle{}, false, nil
+	}
+	if response.StatusCode != http.StatusOK {
+		return omlxStaticPrefixBundle{}, false, fmt.Errorf("fetch static prefixes: unexpected HTTP %d", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxOMLXStaticPrefixBundleBytes+1))
+	if err != nil {
+		return omlxStaticPrefixBundle{}, false, fmt.Errorf("read static prefixes: %w", err)
+	}
+	if len(body) > maxOMLXStaticPrefixBundleBytes {
+		return omlxStaticPrefixBundle{}, false, fmt.Errorf("static prefixes exceeded %d bytes", maxOMLXStaticPrefixBundleBytes)
+	}
+	var bundle omlxStaticPrefixBundle
+	if err := json.Unmarshal(body, &bundle); err != nil {
+		return omlxStaticPrefixBundle{}, false, fmt.Errorf("decode static prefixes: %w", err)
+	}
+	if bundle.Version != 1 {
+		return omlxStaticPrefixBundle{}, false, fmt.Errorf("unsupported static prefixes version %d", bundle.Version)
+	}
+	if bundle.CompactMaxContextTokens <= 0 {
+		return omlxStaticPrefixBundle{}, false, fmt.Errorf("static prefixes compact_max_context_tokens must be positive, got %d", bundle.CompactMaxContextTokens)
+	}
+	if strings.TrimSpace(bundle.Marker) == "" {
+		return omlxStaticPrefixBundle{}, false, fmt.Errorf("static prefixes marker is empty")
+	}
+	return bundle, true, nil
+}
+
+// resolveLocalModelsIdleUnloadTTL resolves the local model idle unload TTL.
+// Explicit LINGER_LOCALMODELS_IDLE_UNLOAD_TTL values ("off"/"0", Go durations
+// like "5m", or integer seconds like "300") override the host default. When
+// unset on <=24 GiB Apple Silicon macOS hosts, defaults to 10 minutes so idle
+// model weights release unified RAM while oMLX retains paged SSD KV blocks.
+func resolveLocalModelsIdleUnloadTTL(environment map[string]string, hostUnifiedBytes uint64, goos string) time.Duration {
+	if raw := strings.TrimSpace(environment["LINGER_LOCALMODELS_IDLE_UNLOAD_TTL"]); raw != "" {
+		lower := strings.ToLower(raw)
+		if lower == "0" || lower == "off" || lower == "false" || lower == "disabled" {
+			return 0
+		}
+		if d, err := time.ParseDuration(raw); err == nil {
+			if d <= 0 {
+				return 0
+			}
+			return d
+		}
+		if seconds, err := strconv.Atoi(raw); err == nil {
+			if seconds <= 0 {
+				return 0
+			}
+			return time.Duration(seconds) * time.Second
+		}
+		slog.Warn("local_models.invalid_idle_unload_ttl", "value", raw)
+	}
+	if goos == "darwin" && hostUnifiedBytes > 0 && hostUnifiedBytes <= localmodels.UnifiedMemory24GiBThresholdBytes {
+		return time.Duration(localmodels.UnifiedMemory24GiBDefaultIdleUnloadMinutes) * time.Minute
+	}
+	return 0
+}

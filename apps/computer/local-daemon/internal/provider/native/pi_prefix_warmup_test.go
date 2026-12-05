@@ -257,3 +257,81 @@ func TestWarmupPiPrefixStopReasonHandling(t *testing.T) {
 		}
 	})
 }
+
+func TestWarmupPiOMLXPrefix(t *testing.T) {
+	program, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp := t.TempDir()
+	extDir := filepath.Join(temp, "tools", "ext")
+	if err := os.MkdirAll(extDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	extPath := filepath.Join(extDir, "pi-mcp.mjs")
+	if err := os.WriteFile(extPath, []byte("// fake extension\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	instructionsPath := filepath.Join(temp, "meta.md")
+	if err := os.WriteFile(instructionsPath, []byte("Static prefix\n\n<!-- LINGER_STATIC_PREFIX_END -->"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name              string
+		contextWindow     int
+		wantDeferExternal string
+	}{
+		{name: "64k_defers_external_mcp", contextWindow: 64 * 1024, wantDeferExternal: "1"},
+		{name: "128k_keeps_direct_external_mcp", contextWindow: 128 * 1024, wantDeferExternal: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := filepath.Join(temp, "work-"+tc.name)
+			if err := os.MkdirAll(workDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			argvPath := filepath.Join(temp, "argv-"+tc.name+".txt")
+			recordPath := filepath.Join(temp, "record-"+tc.name+".json")
+			profile := Profile{
+				Program:             program,
+				ManagedMCPExtension: extPath,
+				Env: map[string]string{
+					piFakeEnv:       "prefix-warmup-length",
+					piFakeArgvEnv:   argvPath,
+					piFakeRecordEnv: recordPath,
+				},
+			}
+			if err := WarmupPiOMLXPrefix(t.Context(), profile, workDir, instructionsPath, "localmodels-lib-omlx-qwen/Qwen3.5-9B-oQ4e", nil, PiOMLXWarmupOptions{ContextWindow: tc.contextWindow}); err != nil {
+				t.Fatalf("WarmupPiOMLXPrefix: %v", err)
+			}
+			rawArgv, err := os.ReadFile(argvPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rawArgv), "--skill") {
+				t.Fatalf("oMLX warmup must not pass --skill: %q", rawArgv)
+			}
+			rawRecord, err := os.ReadFile(recordPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record struct {
+				StrataPin        string `json:"strata_pin"`
+				OMLXWarmup       string `json:"omlx_warmup"`
+				DeferExternalMCP string `json:"defer_external_mcp"`
+			}
+			if err := json.Unmarshal(rawRecord, &record); err != nil {
+				t.Fatal(err)
+			}
+			if record.StrataPin != "" {
+				t.Fatalf("oMLX warmup must omit LINGER_PI_STRATA_PIN, got %q", record.StrataPin)
+			}
+			if record.OMLXWarmup != "1" {
+				t.Fatalf("LINGER_PI_OMLX_WARMUP = %q, want 1", record.OMLXWarmup)
+			}
+			if record.DeferExternalMCP != tc.wantDeferExternal {
+				t.Fatalf("LINGER_PI_DEFER_EXTERNAL_MCP = %q, want %q", record.DeferExternalMCP, tc.wantDeferExternal)
+			}
+		})
+	}
+}

@@ -1263,3 +1263,27 @@ func TestPiEventsFailedMessageClearsOutputAndSuppressesBufferedTail(t *testing.T
 		})
 	}
 }
+
+func TestPiTurnRetriesInvalidToolCall(t *testing.T) {
+	t.Run("recovers on targeted retry", func(t *testing.T) {
+		h := piNewHarness(t, "invalid-tool-call-recover", nil)
+		_, outcome := piCollect(t, h.start(t.Context(), "call a tool", RunSpec{AssignSessionID: "itc-recover"}))
+		if outcome.Status != statusCompleted {
+			t.Fatalf("outcome = %+v, want completed after targeted invalid_tool_call retry", outcome)
+		}
+		if outcome.Output != "Recovered cleanly after invalid_tool_call." {
+			t.Fatalf("output = %q, want recovered reply", outcome.Output)
+		}
+	})
+
+	t.Run("stops cleanly with diagnostics after bounded retries exhaust", func(t *testing.T) {
+		h := piNewHarness(t, "invalid-tool-call-exhaust", nil)
+		_, outcome := piCollect(t, h.start(t.Context(), "call a tool", RunSpec{AssignSessionID: "itc-exhaust"}))
+		if outcome.Status != statusFailed {
+			t.Fatalf("outcome = %+v, want failed after exhausting retries", outcome)
+		}
+		if outcome.Diagnostics.Code != "invalid_tool_call" {
+			t.Fatalf("diagnostics.Code = %q, want invalid_tool_call", outcome.Diagnostics.Code)
+		}
+	})
+}

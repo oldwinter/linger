@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   BundledPiPrewarmer,
+  computePiCompactionThresholds,
+  isLocalPiModelId,
   type BundledPiChild,
   type BundledPiPrewarmLogger,
   type BundledPiSpawn,
@@ -710,6 +712,75 @@ describe("BundledPiPrewarmer", () => {
         timed_out: false,
         code: 127,
       },
+    });
+  });
+});
+
+describe("computePiCompactionThresholds (24 GB local soft compaction parity)", () => {
+  it("recognizes local managed Pi model IDs while leaving cloud models untouched", () => {
+    expect(
+      isLocalPiModelId("localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e"),
+    ).toBe(true);
+    expect(isLocalPiModelId("localmodels-library/qwen3.5-9b")).toBe(true);
+    expect(isLocalPiModelId("local-llama/qwen3.5-9b")).toBe(true);
+    expect(isLocalPiModelId("omlx/qwen3.5-9b")).toBe(true);
+    expect(isLocalPiModelId("mlx/qwen3.5-9b")).toBe(true);
+    expect(isLocalPiModelId("anthropic/claude-sonnet-4")).toBe(false);
+    expect(isLocalPiModelId("openrouter/openai/gpt-5")).toBe(false);
+  });
+
+  it("triggers gentle rolling compaction at 20K-24K for 32K-64K local models and keeps cloud thresholds unchanged", () => {
+    const omlxModel = "localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e";
+    // Local 32K -> trigger at 20K (reserve 12K, keep 4K).
+    expect(
+      computePiCompactionThresholds(32_768, { modelId: omlxModel }),
+    ).toEqual({
+      reserveTokens: 12_288,
+      keepRecentTokens: 4_096,
+    });
+    // Local 48K -> trigger at 22K (reserve 26K, keep 6K).
+    expect(
+      computePiCompactionThresholds(49_152, { modelId: omlxModel }),
+    ).toEqual({
+      reserveTokens: 26_624,
+      keepRecentTokens: 6_144,
+    });
+    // Local 64K -> trigger at 24K (reserve 40K, keep 6K) instead of 48K.
+    expect(
+      computePiCompactionThresholds(65_536, { modelId: omlxModel }),
+    ).toEqual({
+      reserveTokens: 40_960,
+      keepRecentTokens: 6_144,
+    });
+    // Local 16K and 128K preserve standard thresholds.
+    expect(
+      computePiCompactionThresholds(16_384, { modelId: omlxModel }),
+    ).toEqual({
+      reserveTokens: 6_144,
+      keepRecentTokens: 2_048,
+    });
+    expect(
+      computePiCompactionThresholds(131_072, { modelId: omlxModel }),
+    ).toEqual({
+      reserveTokens: 16_384,
+      keepRecentTokens: 16_384,
+    });
+    // Cloud models keep original thresholds across all windows.
+    expect(
+      computePiCompactionThresholds(65_536, {
+        modelId: "anthropic/claude-sonnet",
+      }),
+    ).toEqual({
+      reserveTokens: 16_384,
+      keepRecentTokens: 8_192,
+    });
+    expect(
+      computePiCompactionThresholds(200_000, {
+        modelId: "openrouter/anthropic/claude-sonnet",
+      }),
+    ).toEqual({
+      reserveTokens: 16_384,
+      keepRecentTokens: 20_000,
     });
   });
 });

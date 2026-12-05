@@ -49,14 +49,24 @@ func invokePiModel(
 	}
 	extensionFile := ""
 	prompt := request.Input
+	isOMLX := native.IsOMLXPiModel(request.Model)
 	if request.Mode == ModelInvokeStructured {
 		if request.PiNativeJSONSchema {
 			extensionFile, err = native.WritePiStructuredOutputExtension(scratch, request.OutputSchema)
 			if err != nil {
 				return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Could not prepare Pi structured output extension"}
 			}
+			if isOMLX {
+				environment[native.PiOMLXCacheStoreOffEnvKey] = "1"
+			}
 		} else {
 			prompt = structuredModelInvokeInput(request)
+		}
+	}
+	if extensionFile == "" && isOMLX {
+		extensionFile, err = native.WritePiOMLXCacheStoreOffExtension(scratch)
+		if err != nil {
+			return ModelInvokeResult{Outcome: ModelInvokeFailed, Reason: "Could not prepare Pi oMLX cache header extension"}
 		}
 	}
 	invokeCtx, cancel := context.WithTimeout(ctx, modelInvokeTimeout(request.Timeout))

@@ -6,15 +6,20 @@ import (
 )
 
 var piMarkupExamples = map[string]string{
-	`Début <|analysis|>hidden call:tool{"path":"{value}","nested":{"x":1}} Fin`: "Début   Fin",
-	`a response:tool{value:<|"|>{literal}<|"|>} b`:                              "a  b",
-	`<plain> & call: prose <|incomplete`:                                        `<plain> & call: prose <|incomplete`,
-	`visible <assistant|> tail`:                                                 "visible  tail",
-	`<|x>name rest`:                                                             " rest",
-	`call:tool{"unterminated`:                                                   `call:tool{"unterminated`,
-	`recall:x{"a":"}"} done <||> <a|b|c>`:                                       `re done <||> <a|b|c>`,
-	`escaped response:t{"q\"}"} end`:                                            `escaped  end`,
-	`<|` + strings.Repeat("a", 61) + `|> <|` + strings.Repeat("a", 60) + `|>x`:  `<|` + strings.Repeat("a", 61) + `|> `,
+	`Début <|analysis|>hidden call:tool{"path":"{value}","nested":{"x":1}} Fin`:        "Début   Fin",
+	`a response:tool{value:<|"|>{literal}<|"|>} b`:                                     "a  b",
+	`<plain> & call: prose <|incomplete`:                                               `<plain> & call: prose <|incomplete`,
+	`visible <assistant|> tail`:                                                        "visible  tail",
+	`<|x>name rest`:                                                                    " rest",
+	`call:tool{"unterminated`:                                                          `call:tool{"unterminated`,
+	`recall:x{"a":"}"} done <||> <a|b|c>`:                                              `re done <||> <a|b|c>`,
+	`escaped response:t{"q\"}"} end`:                                                   `escaped  end`,
+	`<|` + strings.Repeat("a", 61) + `|> <|` + strings.Repeat("a", 60) + `|>x`:         `<|` + strings.Repeat("a", 61) + `|> `,
+	`Before <tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call> After`: "Before  After",
+	"Head <tool_call>\n<function=read>\n<parameter=path>/tmp/a</parameter>\n</function>\n</tool_call> Tail": "Head  Tail",
+	`X <tool_response>{"ok":true}</tool_response> Y`:                                                        "X  Y",
+	`keep <tool_call>unterminated json`:                                                                     `keep <tool_call>unterminated json`,
+	`<tool_c|>visible <tool_call>{"name":"ls"}</tool_call> done`:                                            "visible  done",
 }
 
 func piStreamChunks(chunks []string) string {

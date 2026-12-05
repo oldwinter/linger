@@ -13,9 +13,11 @@ import (
 
 // piMinimalSkillsMaxContextWindow matches MINIMAL_INSTRUCTIONS_MAX_CONTEXT_WINDOW
 // in apps/node-services/src/agent/prompt/instruction-tier.ts: models at or below
-// this window omit Pi's full-description --skill expansion and read a compact
-// inline skill index instead. Keep both constants equal.
-const piMinimalSkillsMaxContextWindow = 16 * 1024
+// this window (including 32K-64K local models on 24 GB Apple Silicon) omit Pi's
+// full-description --skill expansion and append a compact inline skill index
+// strictly after StaticPrefixEndMarker so warmup and real runs share an
+// identical static KV prefix. Keep both constants equal.
+const piMinimalSkillsMaxContextWindow = 64 * 1024
 
 const (
 	piSkillFrontmatterReadLimit = 16 * 1024
