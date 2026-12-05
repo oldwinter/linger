@@ -1,0 +1,790 @@
+components:
+  schemas:
+    StudioAgentState:
+      type: string
+      enum:
+        - idle
+        - working
+        - look_around
+        - needs_you
+        - error
+        - waiting_quota
+        - done
+      x-enum-varnames:
+        - StudioAgentStateIdle
+        - StudioAgentStateWorking
+        - StudioAgentStateLookAround
+        - StudioAgentStateNeedsYou
+        - StudioAgentStateError
+        - StudioAgentStateWaitingQuota
+        - StudioAgentStateDone
+      description: >-
+        Unified seven-state lifecycle status shared across Live Studio, Pocket
+        Handoff Live Activities, and Bot FM DJ announcements.
+
+    VoiceCompanionBriefingAwayRecapItem:
+      type: object
+      additionalProperties: false
+      required: [room_name, summary]
+      properties:
+        room_name:
+          type: string
+          minLength: 1
+          maxLength: 240
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        unread_count:
+          type: integer
+          minimum: 0
+        highlighted_by:
+          type: string
+          maxLength: 120
+
+    VoiceCompanionBriefingCalendarEvent:
+      type: object
+      additionalProperties: false
+      required: [title, start_time]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        start_time:
+          type: string
+          minLength: 1
+          maxLength: 64
+        end_time:
+          type: string
+          maxLength: 64
+        location:
+          type: string
+          maxLength: 240
+        attendees:
+          type: array
+          items:
+            type: string
+            maxLength: 120
+        notes:
+          type: string
+          maxLength: 1000
+
+    VoiceCompanionBriefingFollowUpStatus:
+      type: string
+      enum: [open, blocked, pending_decision]
+      x-enum-varnames:
+        - VoiceCompanionBriefingFollowUpStatusOpen
+        - VoiceCompanionBriefingFollowUpStatusBlocked
+        - VoiceCompanionBriefingFollowUpStatusPendingDecision
+
+    VoiceCompanionBriefingMeetingFollowUp:
+      type: object
+      additionalProperties: false
+      required: [meeting_title, action]
+      properties:
+        meeting_title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        action:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        owner:
+          type: string
+          maxLength: 120
+        due_at:
+          type: string
+          maxLength: 64
+        status:
+          $ref: "#/components/schemas/VoiceCompanionBriefingFollowUpStatus"
+
+    VoiceCompanionBriefingPocketNote:
+      type: object
+      additionalProperties: false
+      required: [content]
+      properties:
+        id:
+          type: string
+          maxLength: 128
+        title:
+          type: string
+          maxLength: 240
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        created_at:
+          type: string
+          maxLength: 64
+
+    VoiceCompanionBriefingHighlightImportance:
+      type: string
+      enum: [high, normal]
+      x-enum-varnames:
+        - VoiceCompanionBriefingHighlightImportanceHigh
+        - VoiceCompanionBriefingHighlightImportanceNormal
+
+    VoiceCompanionBriefingHighlight:
+      type: object
+      additionalProperties: false
+      required: [source, summary]
+      properties:
+        source:
+          type: string
+          minLength: 1
+          maxLength: 240
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        importance:
+          $ref: "#/components/schemas/VoiceCompanionBriefingHighlightImportance"
+
+    VoiceCompanionBriefingContextCounts:
+      type: object
+      additionalProperties: false
+      required:
+        - away_recap
+        - calendar_events
+        - meeting_follow_ups
+        - pocket_notes
+        - highlights
+      properties:
+        away_recap:
+          type: integer
+          minimum: 0
+        calendar_events:
+          type: integer
+          minimum: 0
+        meeting_follow_ups:
+          type: integer
+          minimum: 0
+        pocket_notes:
+          type: integer
+          minimum: 0
+        highlights:
+          type: integer
+          minimum: 0
+
+    VoiceCompanionBriefingContextResponse:
+      type: object
+      additionalProperties: false
+      description: >-
+        Server-aggregated real inputs for generating a personal commute briefing
+        podcast, mirroring the BriefingInput structure.
+      required:
+        - date_label
+        - away_recap
+        - calendar_events
+        - meeting_follow_ups
+        - pocket_notes
+        - highlights
+        - counts
+      properties:
+        date_label:
+          type: string
+          minLength: 1
+          maxLength: 120
+        listener_name:
+          type: string
+          maxLength: 120
+        away_recap:
+          type: array
+          items:
+            $ref: "#/components/schemas/VoiceCompanionBriefingAwayRecapItem"
+        calendar_events:
+          type: array
+          items:
+            $ref: "#/components/schemas/VoiceCompanionBriefingCalendarEvent"
+        meeting_follow_ups:
+          type: array
+          items:
+            $ref: "#/components/schemas/VoiceCompanionBriefingMeetingFollowUp"
+        pocket_notes:
+          type: array
+          items:
+            $ref: "#/components/schemas/VoiceCompanionBriefingPocketNote"
+        highlights:
+          type: array
+          items:
+            $ref: "#/components/schemas/VoiceCompanionBriefingHighlight"
+        counts:
+          $ref: "#/components/schemas/VoiceCompanionBriefingContextCounts"
+
+    VoiceCompanionBargeInRequest:
+      type: object
+      additionalProperties: false
+      required: [briefing_id, chapter_title, utterance]
+      properties:
+        briefing_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        chapter_title:
+          type: string
+          minLength: 1
+          maxLength: 240
+        utterance:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        target_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        include_audio:
+          type: boolean
+          default: false
+          description: >-
+            When true, requests a short negative-persona verbal handoff
+            acknowledgement audio clip alongside the text acknowledgement.
+
+    VoiceCompanionBargeInResponse:
+      type: object
+      additionalProperties: false
+      required: [room_id, message_id, acknowledgement_text]
+      properties:
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        acknowledgement_text:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: >-
+            Restrained negative-persona verbal handoff acknowledgement played
+            before rewinding two seconds and resuming the briefing.
+        acknowledgement_audio_base64:
+          type: string
+          description: Base64-encoded acknowledgement audio when include_audio was requested and synthesized.
+        content_type:
+          type: string
+          maxLength: 128
+          description: MIME type of acknowledgement_audio_base64, typically audio/wav.
+
+    VoiceCompanionAudioTranscribeRequest:
+      type: object
+      additionalProperties: false
+      required: [audio_wav_base64]
+      properties:
+        audio_wav_base64:
+          type: string
+          minLength: 44
+          description: Base64-encoded short WAV audio clip (up to 60 seconds).
+        language:
+          type: string
+          maxLength: 32
+          description: Optional BCP-47 language hint for local ASR.
+        mime_type:
+          type: string
+          maxLength: 128
+          description: Optional MIME type hint, defaults to audio/wav.
+
+    VoiceCompanionAudioTranscribeResponse:
+      type: object
+      additionalProperties: false
+      required: [transcript]
+      properties:
+        transcript:
+          type: string
+        duration_ms:
+          type: integer
+          minimum: 0
+        language:
+          type: string
+          maxLength: 32
+
+    VoiceCompanionDjEventKind:
+      type: string
+      enum:
+        - idle
+        - working
+        - look_around
+        - needs_you
+        - error
+        - waiting_quota
+        - done
+        - milestone
+        - briefing_ack
+      x-enum-varnames:
+        - VoiceCompanionDjEventKindIdle
+        - VoiceCompanionDjEventKindWorking
+        - VoiceCompanionDjEventKindLookAround
+        - VoiceCompanionDjEventKindNeedsYou
+        - VoiceCompanionDjEventKindError
+        - VoiceCompanionDjEventKindWaitingQuota
+        - VoiceCompanionDjEventKindDone
+        - VoiceCompanionDjEventKindMilestone
+        - VoiceCompanionDjEventKindBriefingAck
+      description: >-
+        Event classification for Bot FM Track 3 negative-persona DJ drops,
+        covering all StudioAgentState values plus milestone and briefing_ack.
+
+    VoiceCompanionDjSpeakRequest:
+      type: object
+      additionalProperties: false
+      required: [event_kind, summary]
+      properties:
+        event_kind:
+          $ref: "#/components/schemas/VoiceCompanionDjEventKind"
+        actor_name:
+          type: string
+          maxLength: 120
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        locale:
+          type: string
+          maxLength: 32
+        room_name:
+          type: string
+          maxLength: 240
+
+    VoiceCompanionDjSpeakResponse:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text:
+          type: string
+        audio_base64:
+          type: string
+        content_type:
+          type: string
+          maxLength: 128
+        duration_ms:
+          type: integer
+          minimum: 0
+        skipped_reason:
+          type: string
+          maxLength: 128
+
+    StudioLighting:
+      type: string
+      enum: [day, night_quota_wait]
+      x-enum-varnames:
+        - StudioLightingDay
+        - StudioLightingNightQuotaWait
+
+    LiveStudioAgentEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - actor_id
+        - display_name
+        - avatar_key
+        - state
+        - error_streak
+        - compacting
+      properties:
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        avatar_key:
+          type: string
+          maxLength: 128
+        role:
+          type: string
+          maxLength: 120
+        state:
+          $ref: "#/components/schemas/StudioAgentState"
+        activity_label:
+          type: string
+          maxLength: 240
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        decision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        error_streak:
+          type: integer
+          minimum: 0
+        compacting:
+          type: boolean
+        quota_reset_at:
+          type: string
+          format: date-time
+          nullable: true
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    LiveStudioHandoffEdgeKind:
+      type: string
+      enum: [protocol, recent_handoff]
+      x-enum-varnames:
+        - LiveStudioHandoffEdgeKindProtocol
+        - LiveStudioHandoffEdgeKindRecentHandoff
+
+    LiveStudioHandoffEdge:
+      type: object
+      additionalProperties: false
+      required: [from_actor_id, to_actor_id, room_id, kind]
+      properties:
+        from_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        to_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        label:
+          type: string
+          maxLength: 240
+        kind:
+          $ref: "#/components/schemas/LiveStudioHandoffEdgeKind"
+        occurred_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+
+    LiveStudioSnapshotResponse:
+      type: object
+      additionalProperties: false
+      required: [generated_at, studio_lighting, agents, handoff_edges]
+      properties:
+        generated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        studio_lighting:
+          $ref: "#/components/schemas/StudioLighting"
+        quota_reset_at:
+          type: string
+          format: date-time
+          nullable: true
+        agents:
+          type: array
+          items:
+            $ref: "#/components/schemas/LiveStudioAgentEntry"
+        handoff_edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/LiveStudioHandoffEdge"
+
+    LiveStudioTimelapseEventKind:
+      type: string
+      enum:
+        - working
+        - handoff
+        - look_around
+        - needs_you
+        - error
+        - compacting
+        - waiting_quota
+        - done
+      x-enum-varnames:
+        - LiveStudioTimelapseEventKindWorking
+        - LiveStudioTimelapseEventKindHandoff
+        - LiveStudioTimelapseEventKindLookAround
+        - LiveStudioTimelapseEventKindNeedsYou
+        - LiveStudioTimelapseEventKindError
+        - LiveStudioTimelapseEventKindCompacting
+        - LiveStudioTimelapseEventKindWaitingQuota
+        - LiveStudioTimelapseEventKindDone
+
+    LiveStudioTimelapseSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - active_duration_sec
+        - completed_work_items
+        - merged_prs
+        - look_around_sweeps
+        - quota_waits
+      properties:
+        active_duration_sec:
+          type: integer
+          minimum: 0
+        completed_work_items:
+          type: integer
+          minimum: 0
+        merged_prs:
+          type: integer
+          minimum: 0
+        look_around_sweeps:
+          type: integer
+          minimum: 0
+        quota_waits:
+          type: integer
+          minimum: 0
+        local_savings_usd:
+          type: number
+          minimum: 0
+          description: Estimated USD saved by local inference during the timelapse window; omitted when <= 0.
+
+    LiveStudioTimelapseEvent:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - occurred_at
+        - actor_id
+        - display_name
+        - avatar_key
+        - event_kind
+        - label
+        - redacted_label
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        occurred_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        avatar_key:
+          type: string
+          maxLength: 128
+        event_kind:
+          $ref: "#/components/schemas/LiveStudioTimelapseEventKind"
+        label:
+          type: string
+          minLength: 1
+          maxLength: 240
+        redacted_label:
+          type: string
+          minLength: 1
+          maxLength: 240
+          description: Privacy-safe event label safe for external sharing and screen recordings.
+        target_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    LiveStudioTimelapseResponse:
+      type: object
+      additionalProperties: false
+      required: [window_start, window_end, redacted, summary, events]
+      properties:
+        window_start:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        window_end:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        redacted:
+          type: boolean
+        summary:
+          $ref: "#/components/schemas/LiveStudioTimelapseSummary"
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/LiveStudioTimelapseEvent"
+
+    LiveActivityTokenKind:
+      type: string
+      enum: [push_to_start, activity_update]
+      x-enum-varnames:
+        - LiveActivityTokenKindPushToStart
+        - LiveActivityTokenKindActivityUpdate
+
+    PhoneLiveActivityGrantRequest:
+      type: object
+      additionalProperties: false
+      required: [token_kind, grant]
+      properties:
+        token_kind:
+          $ref: "#/components/schemas/LiveActivityTokenKind"
+        grant:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: >-
+            Relay-sealed apns-la:<hex> Live Activity grant or Android progress
+            fallback grant.
+        activity_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        handoff_enabled:
+          type: boolean
+
+    LiveActivityRiskTier:
+      type: string
+      enum: [none, low, medium, high]
+      x-enum-varnames:
+        - LiveActivityRiskTierNone
+        - LiveActivityRiskTierLow
+        - LiveActivityRiskTierMedium
+        - LiveActivityRiskTierHigh
+
+    LiveActivityHandle:
+      type: object
+      additionalProperties: false
+      required: [host_id]
+      properties:
+        host_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        event_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        decision_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+
+    LiveActivityContentState:
+      type: object
+      additionalProperties: false
+      description: >-
+        Strictly content-free Live Activity lock-screen state payload. Must
+        never carry raw chat, terminal, or diff text.
+      required:
+        - active_count
+        - primary_agent_label
+        - state
+        - needs_you_count
+        - risk_tier
+        - handle
+      properties:
+        active_count:
+          type: integer
+          minimum: 0
+        primary_agent_label:
+          type: string
+          minLength: 1
+          maxLength: 32
+        primary_avatar_key:
+          type: string
+          maxLength: 128
+        state:
+          $ref: "#/components/schemas/StudioAgentState"
+        progress_current:
+          type: integer
+          minimum: 0
+        progress_total:
+          type: integer
+          minimum: 0
+        needs_you_count:
+          type: integer
+          minimum: 0
+        risk_tier:
+          $ref: "#/components/schemas/LiveActivityRiskTier"
+        handle:
+          $ref: "#/components/schemas/LiveActivityHandle"
+
+    DesktopLockState:
+      type: string
+      enum: [locked, unlocked]
+      x-enum-varnames:
+        - DesktopLockStateLocked
+        - DesktopLockStateUnlocked
+
+    DesktopHandoffAction:
+      type: string
+      enum: [start, update, end, noop]
+      x-enum-varnames:
+        - DesktopHandoffActionStart
+        - DesktopHandoffActionUpdate
+        - DesktopHandoffActionEnd
+        - DesktopHandoffActionNoop
+
+    DesktopHandoffStateRequest:
+      type: object
+      additionalProperties: false
+      required: [state]
+      properties:
+        state:
+          $ref: "#/components/schemas/DesktopLockState"
+        computer_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        active_count:
+          type: integer
+          minimum: 0
+        needs_you_count:
+          type: integer
+          minimum: 0
+        primary_agent_label:
+          type: string
+          maxLength: 32
+        primary_avatar_key:
+          type: string
+          maxLength: 128
+        progress_current:
+          type: integer
+          minimum: 0
+        progress_total:
+          type: integer
+          minimum: 0
+        risk_tier:
+          $ref: "#/components/schemas/LiveActivityRiskTier"
+
+    DesktopHandoffStateResponse:
+      type: object
+      additionalProperties: false
+      required: [handoff_triggered, action]
+      properties:
+        handoff_triggered:
+          type: boolean
+        action:
+          $ref: "#/components/schemas/DesktopHandoffAction"
+        reason:
+          type: string
+          maxLength: 240
+        content_state:
+          $ref: "#/components/schemas/LiveActivityContentState"
+
+    QuickAskSource:
+      type: string
+      enum: [action_button, desktop_hud, mobile]
+      x-enum-varnames:
+        - QuickAskSourceActionButton
+        - QuickAskSourceDesktopHud
+        - QuickAskSourceMobile
+
+    QuickAskStatus:
+      type: string
+      enum: [answered, queued]
+      x-enum-varnames:
+        - QuickAskStatusAnswered
+        - QuickAskStatusQueued
+
+    TenantQuickAskRequest:
+      type: object
+      additionalProperties: false
+      required: [utterance]
+      properties:
+        utterance:
+          type: string
+          minLength: 1
+          maxLength: 4000
+        source:
+          $ref: "#/components/schemas/QuickAskSource"
+        include_audio:
+          type: boolean
+          default: false
+        timeout_ms:
+          type: integer
+          minimum: 1000
+          maximum: 60000
+
+    TenantQuickAskResponse:
+      type: object
+      additionalProperties: false
+      required: [status, room_id, message_id]
+      properties:
+        status:
+          $ref: "#/components/schemas/QuickAskStatus"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        run_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        reply_text:
+          type: string
+        reply_audio_base64:
+          type: string
+        content_type:
+          type: string
+          maxLength: 128
+        friendly_status_message:
+          type: string
+          maxLength: 500

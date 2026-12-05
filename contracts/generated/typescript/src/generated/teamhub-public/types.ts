@@ -230,6 +230,50 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/me/phone/live-activity-grant": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    /**
+     * Register the calling phone's Live Activity grant for Pocket Handoff.
+     * @description Only a paired phone may call this endpoint through its device Session; other callers receive 403 PHONE_ONLY. Stores a Relay-sealed apns-la:<hex> Live Activity push-to-start or activity-update grant (or Android progress fallback grant). Answers 503 MOBILE_NOT_AVAILABLE when TEAMHUB_MOBILE_ENABLED is off.
+     */
+    put: operations["putPhoneLiveActivityGrant"];
+    post?: never;
+    /**
+     * Clear the calling phone's Live Activity grant.
+     * @description Clears either the specified token_kind grant or all Live Activity grants for the calling paired phone. Answers 503 MOBILE_NOT_AVAILABLE when TEAMHUB_MOBILE_ENABLED is off.
+     */
+    delete: operations["deletePhoneLiveActivityGrant"];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/me/desktop/handoff-state": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Report desktop lock or unlock state to drive Pocket Handoff Live Activities.
+     * @description Desktop-only endpoint called when the host screen locks or unlocks. Contract semantics: state=locked triggers action=start only when active_count > 0 || needs_you_count > 0; state=unlocked triggers action=end. Emitted LiveActivityContentState payloads are strictly content-free and never carry raw chat, terminal, or diff text.
+     */
+    post: operations["reportDesktopHandoffState"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/me/phone/push-preferences": {
     parameters: {
       query?: never;
@@ -6043,6 +6087,69 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v1/voice-companion/briefings/{briefingId}/chapters/{chapterIndex}/audio": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        briefingId: string;
+        chapterIndex: number;
+      };
+      cookie?: never;
+    };
+    /**
+     * Stream synthesized WAV audio for one commute briefing chapter.
+     * @description Streams binary audio/wav bytes for a single chapter of a generated briefing and supports RFC 9110 single byte Range requests so Web and Mobile players can seek and stream without downloading multi-megabyte base64 JSON payloads.
+     */
+    get: operations["getVoiceCompanionBriefingChapterAudio"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/audio/transcribe": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Transcribe a short local audio clip via direct loopback ASR.
+     * @description Accepts a short WAV audio clip (up to 60 seconds) and transcribes it directly through the local loopback ASR service without LiveKit room setup latency. Shared by Bot FM barge-in and Action Button quick-ask.
+     */
+    post: operations["transcribeVoiceCompanionAudio"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v1/voice-companion/dj/speak": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Synthesize a restrained negative-persona Bot FM DJ drop.
+     * @description Generates a brief, understated verbal drop for Bot FM Track 3 status and milestone announcements using local loopback TTS. Exposed to web and desktop clients only.
+     */
+    post: operations["speakVoiceCompanionDjDrop"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v1/voice-companion/meeting-coach/state": {
     parameters: {
       query?: never;
@@ -6538,6 +6645,116 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/voice-companion/briefing-context": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Aggregate real server-side commute briefing inputs for the signed-in Human.
+     * @description Collects unread room activity, upcoming calendar events, open meeting follow-ups, pocket notes, and highlights in the Tenant so Web and Mobile clients can hydrate daily commute briefings with live product state.
+     */
+    get: operations["getVoiceCompanionBriefingContext"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/voice-companion/barge-in": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Hand off an interactive commute briefing barge-in utterance to Another Me.
+     * @description Routes a spoken interruption from an active commute briefing into the appropriate Room or Another Me thread and returns a restrained negative-persona verbal acknowledgement (plus optional short WAV audio) before the client rewinds two seconds and resumes playback.
+     */
+    post: operations["submitVoiceCompanionBargeIn"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/studio/snapshot": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read the unified seven-state Live Studio snapshot for this Tenant.
+     * @description Returns current studio lighting, optional quota reset timestamp, each Agent's unified StudioAgentState, and protocol or recent handoff edges.
+     */
+    get: operations["getLiveStudioSnapshot"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/studio/timelapse": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read a zero-LLM overnight timelapse timeline for Live Studio.
+     * @description Aggregates structured activity events and summary counters across the requested RFC 3339 window. Every event natively carries both its normal label and a privacy-safe redacted_label.
+     */
+    get: operations["getLiveStudioTimelapse"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/quick-ask": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Send a low-latency Quick-Ask utterance to Another Me from Action Button, Desktop HUD, or Mobile.
+     * @description Commits a short Quick-Ask prompt to the Human's Another Me thread and waits up to timeout_ms for a fast reply (with optional audio synthesis), returning status=queued with a friendly_status_message if execution continues in the background.
+     */
+    post: operations["submitTenantQuickAsk"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -6804,6 +7021,68 @@ export interface components {
       service_url: string;
       /** @description The sealed push grant the Push Service issued to this phone for this computer. */
       grant: string;
+    };
+    /** @enum {string} */
+    LiveActivityTokenKind: "push_to_start" | "activity_update";
+    PhoneLiveActivityGrantRequest: {
+      token_kind: components["schemas"]["LiveActivityTokenKind"];
+      /** @description Relay-sealed apns-la:<hex> Live Activity grant or Android progress fallback grant. */
+      grant: string;
+      activity_id?: string;
+      handoff_enabled?: boolean;
+    };
+    /** @enum {string} */
+    DesktopLockState: "locked" | "unlocked";
+    /** @enum {string} */
+    LiveActivityRiskTier: "none" | "low" | "medium" | "high";
+    DesktopHandoffStateRequest: {
+      state: components["schemas"]["DesktopLockState"];
+      computer_id?: components["schemas"]["Id"];
+      active_count?: number;
+      needs_you_count?: number;
+      primary_agent_label?: string;
+      primary_avatar_key?: string;
+      progress_current?: number;
+      progress_total?: number;
+      risk_tier?: components["schemas"]["LiveActivityRiskTier"];
+    };
+    /** @enum {string} */
+    DesktopHandoffAction: "start" | "update" | "end" | "noop";
+    /**
+     * @description Unified seven-state lifecycle status shared across Live Studio, Pocket Handoff Live Activities, and Bot FM DJ announcements.
+     * @enum {string}
+     */
+    StudioAgentState:
+      | "idle"
+      | "working"
+      | "look_around"
+      | "needs_you"
+      | "error"
+      | "waiting_quota"
+      | "done";
+    LiveActivityHandle: {
+      host_id: string;
+      room_id?: components["schemas"]["Id"];
+      event_id?: string;
+      decision_id?: components["schemas"]["Id"];
+    };
+    /** @description Strictly content-free Live Activity lock-screen state payload. Must never carry raw chat, terminal, or diff text. */
+    LiveActivityContentState: {
+      active_count: number;
+      primary_agent_label: string;
+      primary_avatar_key?: string;
+      state: components["schemas"]["StudioAgentState"];
+      progress_current?: number;
+      progress_total?: number;
+      needs_you_count: number;
+      risk_tier: components["schemas"]["LiveActivityRiskTier"];
+      handle: components["schemas"]["LiveActivityHandle"];
+    };
+    DesktopHandoffStateResponse: {
+      handoff_triggered: boolean;
+      action: components["schemas"]["DesktopHandoffAction"];
+      reason?: string;
+      content_state?: components["schemas"]["LiveActivityContentState"];
     };
     PhonePushPreferences: {
       /** @description Alert when an Agent's turn ends with a reply for the Human. */
@@ -13638,6 +13917,47 @@ export interface components {
     JsonObjectPayload: {
       [key: string]: unknown;
     };
+    VoiceCompanionAudioTranscribeRequest: {
+      /** @description Base64-encoded short WAV audio clip (up to 60 seconds). */
+      audio_wav_base64: string;
+      /** @description Optional BCP-47 language hint for local ASR. */
+      language?: string;
+      /** @description Optional MIME type hint, defaults to audio/wav. */
+      mime_type?: string;
+    };
+    VoiceCompanionAudioTranscribeResponse: {
+      transcript: string;
+      duration_ms?: number;
+      language?: string;
+    };
+    /**
+     * @description Event classification for Bot FM Track 3 negative-persona DJ drops, covering all StudioAgentState values plus milestone and briefing_ack.
+     * @enum {string}
+     */
+    VoiceCompanionDjEventKind:
+      | "idle"
+      | "working"
+      | "look_around"
+      | "needs_you"
+      | "error"
+      | "waiting_quota"
+      | "done"
+      | "milestone"
+      | "briefing_ack";
+    VoiceCompanionDjSpeakRequest: {
+      event_kind: components["schemas"]["VoiceCompanionDjEventKind"];
+      actor_name?: string;
+      summary: string;
+      locale?: string;
+      room_name?: string;
+    };
+    VoiceCompanionDjSpeakResponse: {
+      text: string;
+      audio_base64?: string;
+      content_type?: string;
+      duration_ms?: number;
+      skipped_reason?: string;
+    };
     /**
      * @description Whether an MCP server belongs to one Agent or is shared across the Tenant.
      * @enum {string}
@@ -14121,6 +14441,180 @@ export interface components {
     ExternalConversationContextListResponse: {
       items: components["schemas"]["ExternalConversationContextEntry"][];
     };
+    VoiceCompanionBriefingAwayRecapItem: {
+      room_name: string;
+      summary: string;
+      unread_count?: number;
+      highlighted_by?: string;
+    };
+    VoiceCompanionBriefingCalendarEvent: {
+      title: string;
+      start_time: string;
+      end_time?: string;
+      location?: string;
+      attendees?: string[];
+      notes?: string;
+    };
+    /** @enum {string} */
+    VoiceCompanionBriefingFollowUpStatus:
+      | "open"
+      | "blocked"
+      | "pending_decision";
+    VoiceCompanionBriefingMeetingFollowUp: {
+      meeting_title: string;
+      action: string;
+      owner?: string;
+      due_at?: string;
+      status?: components["schemas"]["VoiceCompanionBriefingFollowUpStatus"];
+    };
+    VoiceCompanionBriefingPocketNote: {
+      id?: string;
+      title?: string;
+      content: string;
+      created_at?: string;
+    };
+    /** @enum {string} */
+    VoiceCompanionBriefingHighlightImportance: "high" | "normal";
+    VoiceCompanionBriefingHighlight: {
+      source: string;
+      summary: string;
+      importance?: components["schemas"]["VoiceCompanionBriefingHighlightImportance"];
+    };
+    VoiceCompanionBriefingContextCounts: {
+      away_recap: number;
+      calendar_events: number;
+      meeting_follow_ups: number;
+      pocket_notes: number;
+      highlights: number;
+    };
+    /** @description Server-aggregated real inputs for generating a personal commute briefing podcast, mirroring the BriefingInput structure. */
+    VoiceCompanionBriefingContextResponse: {
+      date_label: string;
+      listener_name?: string;
+      away_recap: components["schemas"]["VoiceCompanionBriefingAwayRecapItem"][];
+      calendar_events: components["schemas"]["VoiceCompanionBriefingCalendarEvent"][];
+      meeting_follow_ups: components["schemas"]["VoiceCompanionBriefingMeetingFollowUp"][];
+      pocket_notes: components["schemas"]["VoiceCompanionBriefingPocketNote"][];
+      highlights: components["schemas"]["VoiceCompanionBriefingHighlight"][];
+      counts: components["schemas"]["VoiceCompanionBriefingContextCounts"];
+    };
+    VoiceCompanionBargeInRequest: {
+      briefing_id: string;
+      chapter_title: string;
+      utterance: string;
+      target_actor_id?: components["schemas"]["Id"];
+      /**
+       * @description When true, requests a short negative-persona verbal handoff acknowledgement audio clip alongside the text acknowledgement.
+       * @default false
+       */
+      include_audio: boolean;
+    };
+    VoiceCompanionBargeInResponse: {
+      room_id: components["schemas"]["Id"];
+      message_id: components["schemas"]["Id"];
+      run_id?: components["schemas"]["Id"];
+      /** @description Restrained negative-persona verbal handoff acknowledgement played before rewinding two seconds and resuming the briefing. */
+      acknowledgement_text: string;
+      /** @description Base64-encoded acknowledgement audio when include_audio was requested and synthesized. */
+      acknowledgement_audio_base64?: string;
+      /** @description MIME type of acknowledgement_audio_base64, typically audio/wav. */
+      content_type?: string;
+    };
+    /** @enum {string} */
+    StudioLighting: "day" | "night_quota_wait";
+    LiveStudioAgentEntry: {
+      actor_id: components["schemas"]["Id"];
+      display_name: string;
+      avatar_key: string;
+      role?: string;
+      state: components["schemas"]["StudioAgentState"];
+      activity_label?: string;
+      room_id?: components["schemas"]["Id"];
+      work_item_id?: components["schemas"]["Id"];
+      decision_id?: components["schemas"]["Id"];
+      error_streak: number;
+      compacting: boolean;
+      /** Format: date-time */
+      quota_reset_at?: string | null;
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    /** @enum {string} */
+    LiveStudioHandoffEdgeKind: "protocol" | "recent_handoff";
+    LiveStudioHandoffEdge: {
+      from_actor_id: components["schemas"]["Id"];
+      to_actor_id: components["schemas"]["Id"];
+      room_id: components["schemas"]["Id"];
+      label?: string;
+      kind: components["schemas"]["LiveStudioHandoffEdgeKind"];
+      occurred_at?: components["schemas"]["Timestamp"];
+    };
+    LiveStudioSnapshotResponse: {
+      generated_at: components["schemas"]["Timestamp"];
+      studio_lighting: components["schemas"]["StudioLighting"];
+      /** Format: date-time */
+      quota_reset_at?: string | null;
+      agents: components["schemas"]["LiveStudioAgentEntry"][];
+      handoff_edges: components["schemas"]["LiveStudioHandoffEdge"][];
+    };
+    LiveStudioTimelapseSummary: {
+      active_duration_sec: number;
+      completed_work_items: number;
+      merged_prs: number;
+      look_around_sweeps: number;
+      quota_waits: number;
+      /** @description Estimated USD saved by local inference during the timelapse window; omitted when <= 0. */
+      local_savings_usd?: number;
+    };
+    /** @enum {string} */
+    LiveStudioTimelapseEventKind:
+      | "working"
+      | "handoff"
+      | "look_around"
+      | "needs_you"
+      | "error"
+      | "compacting"
+      | "waiting_quota"
+      | "done";
+    LiveStudioTimelapseEvent: {
+      id: string;
+      occurred_at: components["schemas"]["Timestamp"];
+      actor_id: components["schemas"]["Id"];
+      display_name: string;
+      avatar_key: string;
+      event_kind: components["schemas"]["LiveStudioTimelapseEventKind"];
+      label: string;
+      /** @description Privacy-safe event label safe for external sharing and screen recordings. */
+      redacted_label: string;
+      target_actor_id?: components["schemas"]["Id"];
+    };
+    LiveStudioTimelapseResponse: {
+      window_start: components["schemas"]["Timestamp"];
+      window_end: components["schemas"]["Timestamp"];
+      redacted: boolean;
+      summary: components["schemas"]["LiveStudioTimelapseSummary"];
+      events: components["schemas"]["LiveStudioTimelapseEvent"][];
+    };
+    /** @enum {string} */
+    QuickAskSource: "action_button" | "desktop_hud" | "mobile";
+    TenantQuickAskRequest: {
+      utterance: string;
+      source?: components["schemas"]["QuickAskSource"];
+      /** @default false */
+      include_audio: boolean;
+      timeout_ms?: number;
+    };
+    /** @enum {string} */
+    QuickAskStatus: "answered" | "queued";
+    TenantQuickAskResponse: {
+      status: components["schemas"]["QuickAskStatus"];
+      room_id: components["schemas"]["Id"];
+      message_id: components["schemas"]["Id"];
+      run_id?: components["schemas"]["Id"];
+      reply_text?: string;
+      reply_audio_base64?: string;
+      content_type?: string;
+      friendly_status_message?: string;
+    };
     /** @description WebRTC audio statistics the browser observed since its previous audio_stats report, as deltas rather than cumulative totals. Reply fields come from the reply track's inbound-rtp stats and packets_sent from the microphone's outbound-rtp stats; a field is absent when the browser does not report it, a replaced reply or microphone track counts from zero, and a counter that went down (packets_lost after late packets) reports 0. No audio or text. */
     VoiceLiveAudioStats: {
       interval_ms: number;
@@ -14192,8 +14686,8 @@ export interface components {
         "application/json": components["schemas"]["ErrorResponse"];
       };
     };
-    /** @description The request conflicts with current state or a prior idempotent request. */
-    Conflict: {
+    /** @description A required product capability, configured upstream, or service credential is unavailable. */
+    ServiceUnavailable: {
       headers: {
         [name: string]: unknown;
       };
@@ -14201,8 +14695,8 @@ export interface components {
         "application/json": components["schemas"]["ErrorResponse"];
       };
     };
-    /** @description A required product capability, configured upstream, or service credential is unavailable. */
-    ServiceUnavailable: {
+    /** @description The request conflicts with current state or a prior idempotent request. */
+    Conflict: {
       headers: {
         [name: string]: unknown;
       };
@@ -14707,6 +15201,101 @@ export interface operations {
           "application/json": components["schemas"]["ErrorResponse"];
         };
       };
+    };
+  };
+  putPhoneLiveActivityGrant: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PhoneLiveActivityGrantRequest"];
+      };
+    };
+    responses: {
+      /** @description Live Activity grant saved. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      /** @description Mobile support is disabled on this deployment. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  deletePhoneLiveActivityGrant: {
+    parameters: {
+      query?: {
+        /** @description Optional token kind to clear; omits all Live Activity grants when absent. */
+        token_kind?: components["schemas"]["LiveActivityTokenKind"];
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Live Activity grant cleared. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      /** @description Mobile support is disabled on this deployment. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  reportDesktopHandoffState: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["DesktopHandoffStateRequest"];
+      };
+    };
+    responses: {
+      /** @description Handoff evaluation result and optional content-free Live Activity state. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["DesktopHandoffStateResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
   putPhonePushPreferences: {
@@ -24946,7 +25535,10 @@ export interface operations {
   };
   getLatestVoiceCompanionBriefing: {
     parameters: {
-      query?: never;
+      query?: {
+        /** @description When false, omits embedded base64 WAV audio from chapter manifests so mobile clients fetch chapter streams on demand. Defaults to true. */
+        includeAudio?: boolean;
+      };
       header?: never;
       path?: never;
       cookie?: never;
@@ -25016,6 +25608,114 @@ export interface operations {
           "application/json": components["schemas"]["JsonObjectPayload"];
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getVoiceCompanionBriefingChapterAudio: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description Optional single RFC 9110 byte range. */
+        Range?: string;
+      };
+      path: {
+        briefingId: string;
+        chapterIndex: number;
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Full WAV audio stream for the requested chapter. */
+      200: {
+        headers: {
+          "Accept-Ranges"?: "bytes";
+          "Content-Length"?: number;
+          [name: string]: unknown;
+        };
+        content: {
+          "audio/wav": string;
+        };
+      };
+      /** @description Partial WAV audio stream for the requested byte range. */
+      206: {
+        headers: {
+          "Accept-Ranges"?: "bytes";
+          "Content-Length"?: number;
+          "Content-Range"?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          "audio/wav": string;
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      /** @description The requested byte range is malformed or outside the chapter audio stream. */
+      416: {
+        headers: {
+          "Accept-Ranges"?: "bytes";
+          "Content-Range"?: string;
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  transcribeVoiceCompanionAudio: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["VoiceCompanionAudioTranscribeRequest"];
+      };
+    };
+    responses: {
+      /** @description Local transcription result. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VoiceCompanionAudioTranscribeResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      413: components["responses"]["PayloadTooLarge"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  speakVoiceCompanionDjDrop: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["VoiceCompanionDjSpeakRequest"];
+      };
+    };
+    responses: {
+      /** @description Synthesized or intentionally skipped DJ drop payload. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VoiceCompanionDjSpeakResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       503: components["responses"]["ServiceUnavailable"];
     };
@@ -25949,6 +26649,150 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getVoiceCompanionBriefingContext: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Aggregated commute briefing context and category counts. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VoiceCompanionBriefingContextResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  submitVoiceCompanionBargeIn: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["VoiceCompanionBargeInRequest"];
+      };
+    };
+    responses: {
+      /** @description Barge-in handoff committed and verbal acknowledgement returned. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["VoiceCompanionBargeInResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  getLiveStudioSnapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current Live Studio snapshot. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LiveStudioSnapshotResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  getLiveStudioTimelapse: {
+    parameters: {
+      query?: {
+        /** @description Inclusive RFC 3339 start timestamp for the timelapse window. */
+        from?: components["schemas"]["Timestamp"];
+        /** @description Inclusive RFC 3339 end timestamp for the timelapse window. */
+        to?: components["schemas"]["Timestamp"];
+        /** @description When true (default), marks the response for privacy-redacted presentation. */
+        redact?: boolean;
+      };
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Structured overnight timelapse summary and ordered events. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["LiveStudioTimelapseResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  submitTenantQuickAsk: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["TenantQuickAskRequest"];
+      };
+    };
+    responses: {
+      /** @description Quick-Ask answered immediately or queued for background completion. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["TenantQuickAskResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
     };
   };
 }

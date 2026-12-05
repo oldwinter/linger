@@ -24,6 +24,7 @@ interface HttpResponse {
   readonly status: number;
   readonly headers: http.IncomingHttpHeaders;
   readonly body: string;
+  readonly rawBody: Buffer;
   readonly tlsProtocol?: string | null;
   readonly peerSpkiFingerprint?: string;
 }
@@ -61,10 +62,12 @@ function requestRaw(options: {
       }
       res.on("data", (chunk: Buffer) => chunks.push(chunk));
       res.on("end", () => {
+        const rawBody = Buffer.concat(chunks);
         resolve({
           status: res.statusCode ?? 0,
           headers: res.headers,
-          body: Buffer.concat(chunks).toString("utf8"),
+          body: rawBody.toString("utf8"),
+          rawBody,
           tlsProtocol,
           peerSpkiFingerprint,
         });
@@ -1793,7 +1796,7 @@ describe("CompanionGateway end-to-end", () => {
       "apps/teamhub/internal/mobilegateway/allowlist.go",
     );
     const goAllowlistSource = readFileSync(goAllowlistPath, "utf8");
-    const goRoutePattern = /\{"([A-Z]+)",\s*"(\/v0[^"]+)"\}/gu;
+    const goRoutePattern = /\{"([A-Z]+)",\s*"(\/v[01][^"]+)"\}/gu;
     const excludedGoRoutes = new Set([
       "GET /v0/mobile/relays",
       "POST /v0/mobile/relays",
@@ -1860,8 +1863,10 @@ describe("CompanionGateway end-to-end", () => {
       "/internal/",
       "/v0/me/phone-pairings",
       "/v0/me/phones",
+      "/v0/me/desktop/handoff-state",
       "/v0/mobile/relays",
       "/v0/voice-provider-keys",
+      "/v1/voice-companion/dj/",
       "/collaboration-credentials",
       "/local-computer-enrollments",
       "/mcp-servers",
@@ -1896,5 +1901,147 @@ describe("CompanionGateway end-to-end", () => {
         ).toBe(false);
       }
     }
+  });
+
+  it("proxies allowlisted Top 3 /v1/voice-companion/* and /v0/* routes with binary audio Range support while blocking non-allowlisted /v1/* with 404", async () => {
+    const fullWav = Buffer.from([
+      0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x41, 0x56, 0x45,
+      0x00, 0x7f, 0x80, 0xff, 0xde, 0xad, 0xbe, 0xef,
+    ]);
+    const upstreamHits: string[] = [];
+    let seenRangeHeader: string | undefined;
+
+    const h = await createHarness({
+      tls: false,
+      teamhubHandler: (req, res) => {
+        upstreamHits.push(`${req.method ?? "GET"} ${req.url ?? ""}`);
+        if (
+          req.method === "GET" &&
+          req.url === "/v1/voice-companion/briefings/brief_1/chapters/0/audio"
+        ) {
+          seenRangeHeader =
+            typeof req.headers.range === "string"
+              ? req.headers.range
+              : undefined;
+          if (seenRangeHeader === "bytes=8-15") {
+            const slice = fullWav.subarray(8, 16);
+            res.writeHead(206, {
+              "content-type": "audio/wav",
+              "accept-ranges": "bytes",
+              "content-range": `bytes 8-15/${fullWav.length}`,
+              "content-length": String(slice.length),
+            });
+            res.end(slice);
+            return;
+          }
+          res.writeHead(200, {
+            "content-type": "audio/wav",
+            "accept-ranges": "bytes",
+            "content-length": String(fullWav.length),
+          });
+          res.end(fullWav);
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, path: req.url }));
+      },
+    });
+    const paired = await pairOne(h);
+
+    // Every allowlisted Top 3 mobile route proxies cleanly.
+    const allowedTop3: readonly (readonly [string, string])[] = [
+      ["GET", "/v1/voice-companion/briefings/latest?includeAudio=false"],
+      ["POST", "/v1/voice-companion/briefings/generate"],
+      ["POST", "/v1/voice-companion/briefings/brief_1/playback"],
+      ["POST", "/v1/voice-companion/audio/transcribe"],
+      ["GET", "/v0/tenants/ten_1/voice-companion/briefing-context"],
+      ["POST", "/v0/tenants/ten_1/voice-companion/barge-in"],
+      ["GET", "/v0/tenants/ten_1/studio/snapshot"],
+      ["PUT", "/v0/me/phone/live-activity-grant"],
+      ["DELETE", "/v0/me/phone/live-activity-grant?token_kind=push_to_start"],
+      ["POST", "/v0/tenants/ten_1/quick-ask"],
+    ];
+
+    for (const [method, allowedPath] of allowedTop3) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: allowedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${allowedPath} must return 200`).toBe(200);
+    }
+
+    // Binary WAV audio chapter stream preserves exact bytes, 206 Partial Content, and Range headers.
+    const fullAudioRes = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "GET",
+      path: "/v1/voice-companion/briefings/brief_1/chapters/0/audio",
+      headers: { authorization: `Bearer ${paired.token}` },
+    });
+    expect(fullAudioRes.status).toBe(200);
+    expect(fullAudioRes.headers["content-type"]).toBe("audio/wav");
+    expect(fullAudioRes.headers["accept-ranges"]).toBe("bytes");
+    expect(fullAudioRes.rawBody.equals(fullWav)).toBe(true);
+
+    const partialAudioRes = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "GET",
+      path: "/v1/voice-companion/briefings/brief_1/chapters/0/audio",
+      headers: {
+        authorization: `Bearer ${paired.token}`,
+        range: "bytes=8-15",
+      },
+    });
+    expect(partialAudioRes.status).toBe(206);
+    expect(seenRangeHeader).toBe("bytes=8-15");
+    expect(partialAudioRes.headers["content-type"]).toBe("audio/wav");
+    expect(partialAudioRes.headers["accept-ranges"]).toBe("bytes");
+    expect(partialAudioRes.headers["content-range"]).toBe("bytes 8-15/20");
+    expect(partialAudioRes.rawBody.equals(fullWav.subarray(8, 16))).toBe(true);
+
+    upstreamHits.length = 0;
+
+    // Non-allowlisted /v1/* routes (including DJ speak, voices, wrong methods) must return 404.
+    const blockedV1: readonly (readonly [string, string])[] = [
+      ["POST", "/v1/voice-companion/dj/speak"],
+      ["GET", "/v1/voice-companion/voices"],
+      ["POST", "/v1/voice-companion/voices"],
+      ["GET", "/v1/voice-companion/meeting-coach/state"],
+      ["DELETE", "/v1/voice-companion/briefings/brief_1/chapters/0/audio"],
+      ["GET", "/v1/voice-companion/briefings/foo..bar/chapters/0/audio"],
+      ["GET", "/v1/runner-gateway"],
+      ["POST", "/v1/unknown/endpoint"],
+    ];
+    for (const [method, blockedPath] of blockedV1) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: blockedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${blockedPath} must return 404`).toBe(404);
+    }
+
+    // Desktop-only /v0/* routes must remain blocked with 403.
+    const blockedV0: readonly (readonly [string, string])[] = [
+      ["POST", "/v0/me/desktop/handoff-state"],
+      ["GET", "/v0/tenants/ten_1/studio/timelapse"],
+    ];
+    for (const [method, blockedPath] of blockedV0) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: blockedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${blockedPath} must return 403`).toBe(403);
+    }
+    expect(upstreamHits).toEqual([]);
   });
 });
