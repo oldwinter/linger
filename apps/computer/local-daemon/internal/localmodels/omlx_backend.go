@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
@@ -176,10 +177,45 @@ func (c OMLXConfig) Validate() error {
 	if c.MaxConcurrentRequests < 0 {
 		return errors.New("omlx max_concurrent_requests must be non-negative")
 	}
+	if bin := strings.TrimSpace(c.BinaryPath); bin != "" {
+		if strings.ContainsAny(bin, "\x00\r\n;|&$`<>") {
+			return errors.New("omlx binary_path contains forbidden control or shell characters")
+		}
+		if !filepath.IsAbs(bin) && strings.HasPrefix(bin, "-") {
+			return errors.New("omlx binary_path must not start with '-'")
+		}
+		for _, seg := range strings.Split(filepath.ToSlash(bin), "/") {
+			if seg == ".." {
+				return errors.New("omlx binary_path must not contain path traversal segments")
+			}
+		}
+	}
 	for _, extra := range c.ExtraArgs {
 		trimmed := strings.TrimSpace(extra)
-		if trimmed == "--mcp-config" || strings.HasPrefix(trimmed, "--mcp-config=") {
+		if trimmed == "" {
+			continue
+		}
+		if strings.ContainsAny(trimmed, "\x00\r\n;|&$`<>") {
+			return errors.New("omlx extra_args contains forbidden control or shell characters")
+		}
+		lower := strings.ToLower(trimmed)
+		if lower == "--mcp-config" || strings.HasPrefix(lower, "--mcp-config=") {
 			return errors.New("omlx server-side --mcp-config is forbidden; MCP tools are managed solely by Pi Harness")
+		}
+		for _, blocked := range []string{
+			"--host", "--bind", "--listen", "--port",
+			"--model-dir", "--memory-guard", "--memory-guard-gb",
+			"--max-concurrent-requests", "--hot-cache-max-size",
+			"--paged-ssd-cache-max-size",
+		} {
+			if lower == blocked || strings.HasPrefix(lower, blocked+"=") {
+				return fmt.Errorf("omlx extra arg %q is forbidden", blocked)
+			}
+		}
+		for _, blocked := range []string{"-H", "-p"} {
+			if trimmed == blocked || strings.HasPrefix(trimmed, blocked+"=") {
+				return fmt.Errorf("omlx extra arg %q is forbidden", blocked)
+			}
 		}
 	}
 	return nil
@@ -361,10 +397,7 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 	if timeout <= 0 {
 		timeout = defaultOMLXProbeTimeout
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = newDirectLoopbackHTTPClient(timeout)
-	}
+	httpClient := wrapDirectLoopbackHTTPClient(cfg.HTTPClient, timeout)
 	nowFunc := cfg.Now
 	if nowFunc == nil {
 		nowFunc = time.Now
@@ -440,7 +473,7 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 		b.mu.Unlock()
 		return ctx.Err()
 	}
-	if err := cmd.Start(); err != nil {
+	if err := process.Start(cmd); err != nil {
 		b.mu.Unlock()
 		return fmt.Errorf("start headless omlx: %w", err)
 	}
@@ -452,6 +485,9 @@ func (b *OMLXBackend) Start(ctx context.Context, baseEnv map[string]string) erro
 
 	go func() {
 		_ = cmd.Wait()
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		_ = process.WaitEmpty(cmd, 2*time.Second)
+		process.Release(cmd)
 		b.mu.Lock()
 		if b.cmd == cmd {
 			b.running = false
@@ -487,18 +523,18 @@ func (b *OMLXBackend) Stop(ctx context.Context) error {
 	if !running || cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	_ = signalOMLXGracefulStop(cmd.Process)
+	_ = signalOMLXGracefulStop(cmd)
 	timer := time.NewTimer(b.cfg.EffectiveGracefulShutdownTimeout())
 	defer timer.Stop()
 	select {
 	case <-exited:
 		return nil
 	case <-timer.C:
-		_ = cmd.Process.Kill()
+		_ = killOMLXGroup(cmd)
 		<-exited
 		return nil
 	case <-ctx.Done():
-		_ = cmd.Process.Kill()
+		_ = killOMLXGroup(cmd)
 		<-exited
 		return ctx.Err()
 	}
@@ -1071,14 +1107,30 @@ func omlxHostInfo(modelDir string) wire.LocalModelHost {
 	return host
 }
 
-func signalOMLXGracefulStop(proc *os.Process) error {
-	if proc == nil {
+func signalOMLXGracefulStop(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
 	if runtime.GOOS == "windows" {
-		return proc.Kill()
+		if err := process.Signal(cmd, syscall.SIGTERM); err == nil {
+			return nil
+		}
+		return cmd.Process.Kill()
 	}
-	return proc.Signal(os.Interrupt)
+	if err := process.Signal(cmd, syscall.SIGINT); err == nil {
+		return nil
+	}
+	return cmd.Process.Signal(os.Interrupt)
+}
+
+func killOMLXGroup(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	if err := process.Signal(cmd, syscall.SIGKILL); err != nil {
+		return cmd.Process.Kill()
+	}
+	return nil
 }
 
 // mergeBackendSnapshots combines pluggable backend snapshots with the legacy

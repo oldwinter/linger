@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,8 @@ const (
 	localMediaArtifactTTL         = 15 * time.Minute
 	localMediaMaxJSONBodyBytes    = 24 << 20 // covers up to 16 MiB base64 reference image + prompt
 	localMediaMaxMultipartBytes   = 20 << 20
+	localMediaMaxMultipartParts   = 32
+	localMediaMaxPendingVideoJobs = 4
 	localMediaUnloadActionTimeout = 20 * time.Second
 )
 
@@ -87,46 +90,49 @@ type cachedLocalMediaArtifact struct {
 
 // LocalMediaOptions configures LocalMediaService and its loopback HTTP gateway.
 type LocalMediaOptions struct {
-	Arbiter        *multimodal.MemoryArbiter
-	MFlux          *multimodal.MFluxAdapter
-	WanVideo       *multimodal.WanVideoAdapter
-	StateDirectory string
-	ListenAddress  string
-	BearerToken    string
-	MaxCachedBytes int
-	ArtifactTTL    time.Duration
-	Now            func() time.Time
+	Arbiter             *multimodal.MemoryArbiter
+	MFlux               *multimodal.MFluxAdapter
+	WanVideo            *multimodal.WanVideoAdapter
+	StateDirectory      string
+	ListenAddress       string
+	BearerToken         string
+	MaxCachedBytes      int
+	MaxPendingVideoJobs int
+	ArtifactTTL         time.Duration
+	Now                 func() time.Time
 }
 
 // LocalMediaService owns 24 GiB multimodal arbitration, on-demand mflux image
 // generation, exclusive Wan2.1 local video generation, bounded artifact
 // caching, and an owner-authenticated loopback HTTP gateway.
 type LocalMediaService struct {
-	arbiter        *multimodal.MemoryArbiter
-	mflux          *multimodal.MFluxAdapter
-	wanVideo       *multimodal.WanVideoAdapter
-	stateDirectory string
-	listenAddress  string
-	bearerToken    string
-	maxCachedBytes int
-	artifactTTL    time.Duration
-	now            func() time.Time
+	arbiter             *multimodal.MemoryArbiter
+	mflux               *multimodal.MFluxAdapter
+	wanVideo            *multimodal.WanVideoAdapter
+	stateDirectory      string
+	listenAddress       string
+	bearerToken         string
+	maxCachedBytes      int
+	maxPendingVideoJobs int
+	artifactTTL         time.Duration
+	now                 func() time.Time
 
 	serviceCtx    context.Context
 	serviceCancel context.CancelFunc
 	videoWG       sync.WaitGroup
 
-	mu             sync.Mutex
-	closed         bool
-	listener       net.Listener
-	server         *http.Server
-	gatewayURL     string
-	descriptorPath string
-	jobs           map[string]LocalMediaJobRecord
-	jobOrder       []string
-	artifacts      map[string]cachedLocalMediaArtifact
-	artifactOrder  []string
-	cachedBytes    int
+	mu               sync.Mutex
+	closed           bool
+	listener         net.Listener
+	server           *http.Server
+	gatewayURL       string
+	descriptorPath   string
+	pendingVideoJobs int
+	jobs             map[string]LocalMediaJobRecord
+	jobOrder         []string
+	artifacts        map[string]cachedLocalMediaArtifact
+	artifactOrder    []string
+	cachedBytes      int
 }
 
 type localModelSnapshotReader interface {
@@ -188,6 +194,10 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	if maxCached <= 0 {
 		maxCached = localMediaMaxCachedBytes
 	}
+	maxPendingVideos := opts.MaxPendingVideoJobs
+	if maxPendingVideos <= 0 {
+		maxPendingVideos = localMediaMaxPendingVideoJobs
+	}
 	ttl := opts.ArtifactTTL
 	if ttl <= 0 {
 		ttl = localMediaArtifactTTL
@@ -198,19 +208,20 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	}
 	serviceCtx, serviceCancel := context.WithCancel(context.Background())
 	return &LocalMediaService{
-		arbiter:        arbiter,
-		mflux:          mflux,
-		wanVideo:       wanVideo,
-		stateDirectory: strings.TrimSpace(opts.StateDirectory),
-		listenAddress:  listenAddr,
-		bearerToken:    token,
-		maxCachedBytes: maxCached,
-		artifactTTL:    ttl,
-		now:            nowFn,
-		serviceCtx:     serviceCtx,
-		serviceCancel:  serviceCancel,
-		jobs:           make(map[string]LocalMediaJobRecord),
-		artifacts:      make(map[string]cachedLocalMediaArtifact),
+		arbiter:             arbiter,
+		mflux:               mflux,
+		wanVideo:            wanVideo,
+		stateDirectory:      strings.TrimSpace(opts.StateDirectory),
+		listenAddress:       listenAddr,
+		bearerToken:         token,
+		maxCachedBytes:      maxCached,
+		maxPendingVideoJobs: maxPendingVideos,
+		artifactTTL:         ttl,
+		now:                 nowFn,
+		serviceCtx:          serviceCtx,
+		serviceCancel:       serviceCancel,
+		jobs:                make(map[string]LocalMediaJobRecord),
+		artifacts:           make(map[string]cachedLocalMediaArtifact),
 	}, nil
 }
 
@@ -296,7 +307,13 @@ func (s *LocalMediaService) Start() error {
 
 	if s.stateDirectory != "" {
 		if err := s.writeGatewayDescriptor(url); err != nil {
-			slog.Warn("local_media.descriptor_write_failed", "error", err)
+			s.mu.Lock()
+			s.listener = nil
+			s.server = nil
+			s.gatewayURL = ""
+			s.mu.Unlock()
+			_ = ln.Close()
+			return fmt.Errorf("write local media gateway descriptor: %w", err)
 		}
 	}
 
@@ -430,6 +447,14 @@ func (s *LocalMediaService) Handler() http.Handler {
 	mux.HandleFunc("/v1/local-media/jobs/", s.handleJob)
 	mux.HandleFunc("/v1/local-media/artifacts/", s.handleArtifact)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "" && !isLoopbackRequestHost(r.Host) {
+			writeLocalMediaError(w, http.StatusForbidden, "FORBIDDEN_HOST", "Local media gateway accepts loopback Host headers only.")
+			return
+		}
+		if r.Header.Get("Origin") != "" {
+			writeLocalMediaError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "Cross-origin browser requests to the local media gateway are forbidden.")
+			return
+		}
 		if !s.authorizeRequest(r) {
 			writeLocalMediaError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Valid local media gateway Bearer token is required.")
 			return
@@ -617,6 +642,12 @@ func (s *LocalMediaService) handleGenerateVideo(w http.ResponseWriter, r *http.R
 		writeLocalMediaError(w, http.StatusServiceUnavailable, "LOCAL_MEDIA_UNAVAILABLE", "Local media service is shutting down.")
 		return
 	}
+	if s.pendingVideoJobs >= s.maxPendingVideoJobs {
+		s.mu.Unlock()
+		writeLocalMediaError(w, http.StatusTooManyRequests, "LOCAL_MEDIA_BUSY", "Too many concurrent local video generation jobs queued.")
+		return
+	}
+	s.pendingVideoJobs++
 	s.upsertJobLocked(queued)
 	s.videoWG.Add(1)
 	s.mu.Unlock()
@@ -627,7 +658,14 @@ func (s *LocalMediaService) handleGenerateVideo(w http.ResponseWriter, r *http.R
 }
 
 func (s *LocalMediaService) runAsyncVideoJob(requestID string, req multimodal.VideoGenerateRequest, startedAt time.Time) {
-	defer s.videoWG.Done()
+	defer func() {
+		s.mu.Lock()
+		if s.pendingVideoJobs > 0 {
+			s.pendingVideoJobs--
+		}
+		s.mu.Unlock()
+		s.videoWG.Done()
+	}()
 
 	s.mu.Lock()
 	if rec, ok := s.jobs[requestID]; ok {
@@ -745,10 +783,22 @@ func (s *LocalMediaService) upsertJobLocked(job LocalMediaJobRecord) {
 	if !existed {
 		s.jobOrder = append(s.jobOrder, job.RequestID)
 		for len(s.jobOrder) > localMediaMaxCachedItems {
-			oldest := s.jobOrder[0]
-			s.jobOrder[0] = ""
-			s.jobOrder = s.jobOrder[1:]
-			delete(s.jobs, oldest)
+			evictIdx := -1
+			for i, id := range s.jobOrder {
+				rec, ok := s.jobs[id]
+				if !ok || (rec.Status != "queued" && rec.Status != "running") {
+					evictIdx = i
+					break
+				}
+			}
+			if evictIdx < 0 {
+				break
+			}
+			evicted := s.jobOrder[evictIdx]
+			copy(s.jobOrder[evictIdx:], s.jobOrder[evictIdx+1:])
+			s.jobOrder[len(s.jobOrder)-1] = ""
+			s.jobOrder = s.jobOrder[:len(s.jobOrder)-1]
+			delete(s.jobs, evicted)
 		}
 	}
 }
@@ -794,8 +844,23 @@ func (s *LocalMediaService) evictExpiredLocked() {
 
 func (s *LocalMediaService) writeGatewayDescriptor(gatewayURL string) error {
 	dir := filepath.Join(s.stateDirectory, localMediaGatewayDirName)
+	if info, err := os.Lstat(dir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("local media gateway directory %q is a symlink or non-directory", dir)
+		}
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
+	}
+	if runtime.GOOS != "windows" {
+		//nolint:gosec // G302: owner-only directory requires execute bit (0o700) to traverse.
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	target := filepath.Join(dir, localMediaGatewayFileName)
+	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("local media gateway descriptor %q is a symlink", target)
 	}
 	desc := LocalMediaGatewayDescriptor{
 		URL:       gatewayURL,
@@ -807,7 +872,6 @@ func (s *LocalMediaService) writeGatewayDescriptor(gatewayURL string) error {
 	if err != nil {
 		return err
 	}
-	target := filepath.Join(dir, localMediaGatewayFileName)
 	tmp, err := os.CreateTemp(dir, "gateway-*.tmp")
 	if err != nil {
 		return err
@@ -846,6 +910,7 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 			return multimodal.ImageGenerateRequest{}, errors.New("invalid multipart image generation payload")
 		}
 		var req multimodal.ImageGenerateRequest
+		partCount := 0
 		for {
 			part, nextErr := mr.NextPart()
 			if errors.Is(nextErr, io.EOF) {
@@ -853,6 +918,11 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 			}
 			if nextErr != nil {
 				return multimodal.ImageGenerateRequest{}, errors.New("invalid multipart image generation payload")
+			}
+			partCount++
+			if partCount > localMediaMaxMultipartParts {
+				_ = part.Close()
+				return multimodal.ImageGenerateRequest{}, errors.New("multipart request contains too many parts")
 			}
 			name := part.FormName()
 			if name == "image" {
@@ -938,6 +1008,9 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 	}
 	var refBytes []byte
 	if b64 := strings.TrimSpace(body.ReferenceImageBase64); b64 != "" {
+		if base64.StdEncoding.DecodedLen(len(b64)) > multimodal.MaxReferenceImageBytes+3 {
+			return multimodal.ImageGenerateRequest{}, errors.New("reference image exceeds size limit")
+		}
 		decoded, decErr := base64.StdEncoding.DecodeString(b64)
 		if decErr != nil {
 			return multimodal.ImageGenerateRequest{}, errors.New("reference_image_base64 must be valid standard base64")
@@ -981,6 +1054,23 @@ func classifyLocalMediaError(err error) (int, string) {
 	default:
 		return http.StatusBadGateway, "LOCAL_MEDIA_FAILED"
 	}
+}
+
+func isLoopbackRequestHost(requestHost string) bool {
+	trimmed := strings.TrimSpace(requestHost)
+	if trimmed == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		host = trimmed
+	}
+	host = strings.TrimRight(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "["))
+	return ip != nil && ip.IsLoopback()
 }
 
 func validateLoopbackBindAddr(addr string) error {

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 
 import type { Logger } from "../log.js";
+import { normalizePrivacyText } from "./privacy-exclusions.js";
 import type {
   ActiveWindowInfo,
   CapturedFrame,
@@ -27,11 +28,18 @@ const PRIVATE_WINDOW_TITLE_PATTERNS = [
   "private mode",
   "guest profile",
   "tor browser",
+  // Localized incognito / private browsing labels (zh-Hans, ja).
+  "\u65e0\u75d5", // zh-Hans: incognito
+  "\u9690\u79c1\u6d4f\u89c8", // zh-Hans: private browsing
+  "\u79c1\u5bc6\u6d4f\u89c8", // zh-Hans: private browsing (Safari)
+  "\u9690\u8eab\u6a21\u5f0f", // zh-Hans: incognito mode
+  "プライバシー",
 ] as const;
 
 const BRACKETED_PRIVATE_RE = /[[(]\s*private\s*[\])]/i;
 const TITLE_APP_SEPARATOR_RE = /\s+[—–-]\s+/;
 const XPROP_WINDOW_ID_RE = /0x([0-9a-fA-F]+)/;
+const SAFE_X11_WINDOW_ID_RE = /^(?:0x[0-9a-fA-F]{1,16}|\d{1,20})$/;
 
 const MACOS_ACTIVE_WINDOW_SCRIPT = [
   'tell application "System Events"',
@@ -133,10 +141,49 @@ export interface SelectedCaptureSource {
   readonly matchedWindow: boolean;
 }
 
+/**
+ * Builds a minimal, secret-free environment for OS foreground-window probe
+ * subprocesses (`osascript`, `powershell.exe`, `xdotool`, `xprop`).
+ */
+export function buildMinimalProbeEnv(
+  platform: NodeJS.Platform = process.platform,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  if (platform === "win32") {
+    const env: NodeJS.ProcessEnv = {};
+    for (const key of ["SystemRoot", "WINDIR", "ComSpec", "TEMP", "TMP"]) {
+      const value = sourceEnv[key];
+      if (value) env[key] = value;
+    }
+    const systemRoot =
+      sourceEnv.SystemRoot || sourceEnv.WINDIR || "C:\\Windows";
+    env.PATH = `${systemRoot}\\System32\\WindowsPowerShell\\v1.0;${systemRoot}\\System32;${systemRoot}`;
+    return env;
+  }
+
+  const env: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+    LANG: "C.UTF-8",
+  };
+  if (platform === "linux") {
+    for (const key of [
+      "DISPLAY",
+      "XAUTHORITY",
+      "WAYLAND_DISPLAY",
+      "XDG_RUNTIME_DIR",
+    ]) {
+      const value = sourceEnv[key];
+      if (value) env[key] = value;
+    }
+  }
+  return env;
+}
+
 function defaultExecCommand(
   file: string,
   args: readonly string[],
   timeoutMs: number,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<string | null> {
   return new Promise((resolve) => {
     execFile(
@@ -147,6 +194,7 @@ function defaultExecCommand(
         maxBuffer: PROBE_MAX_BUFFER_BYTES,
         windowsHide: true,
         encoding: "utf8",
+        env: buildMinimalProbeEnv(platform),
       },
       (error, stdout) => {
         if (error) {
@@ -183,14 +231,14 @@ function inferAppNameFromTitle(title: string): string {
  * Checks whether a window title indicates a private or incognito browsing session.
  */
 export function isPrivateWindowTitle(title: string): boolean {
-  const normalized = title.trim().toLowerCase();
+  const normalized = normalizePrivacyText(title);
   if (!normalized) return false;
   for (const pattern of PRIVATE_WINDOW_TITLE_PATTERNS) {
     if (normalized.includes(pattern)) {
       return true;
     }
   }
-  return BRACKETED_PRIVATE_RE.test(title);
+  return BRACKETED_PRIVATE_RE.test(normalized);
 }
 
 function withPrivateFlag(window: ActiveWindowInfo): ActiveWindowInfo {
@@ -349,7 +397,7 @@ async function probeLinuxActiveWindow(
     const lines = xdotoolOut.replace(/\r\n/g, "\n").split("\n");
     const rawId = (lines[0] ?? "").trim();
     const windowTitle = lines.slice(1).join(" ").replace(/\s+/g, " ").trim();
-    if (rawId) {
+    if (rawId && SAFE_X11_WINDOW_ID_RE.test(rawId)) {
       let appName = "";
       const classBudget = remaining();
       if (classBudget >= MIN_PROBE_TIMEOUT_MS) {
@@ -600,7 +648,10 @@ export function createElectronScreenCapturer(
   options: ElectronScreenCapturerOptions,
 ): ScreenCapturer {
   const platform = options.platform ?? process.platform;
-  const execCommand = options.execCommand ?? defaultExecCommand;
+  const execCommand: CommandExecutor =
+    options.execCommand ??
+    ((file, args, timeoutMs) =>
+      defaultExecCommand(file, args, timeoutMs, platform));
   const now = options.now ?? (() => Date.now());
   const jpegQuality = clamp(
     Math.round(options.jpegQuality ?? DEFAULT_JPEG_QUALITY),
@@ -725,6 +776,25 @@ export function createElectronScreenCapturer(
 
       const selected = selectBestCaptureSource(sources, window);
       if (!selected) return null;
+
+      // Fail closed when falling back to a full-screen source if the active
+      // window title could not be verified OR if any visible window on screen
+      // is a private/incognito window.
+      if (!selected.matchedWindow) {
+        if (!window.windowTitle.trim()) {
+          return null;
+        }
+        const hasVisiblePrivateWindow = sources.some(
+          (source) =>
+            !isScreenSource(source) &&
+            source.thumbnail &&
+            !source.thumbnail.isEmpty() &&
+            isPrivateWindowTitle(source.name),
+        );
+        if (hasVisiblePrivateWindow) {
+          return null;
+        }
+      }
 
       const { thumbnail } = selected.source;
       const encoded = encodeThumbnail(thumbnail, jpegQuality);

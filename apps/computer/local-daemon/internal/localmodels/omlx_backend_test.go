@@ -315,3 +315,50 @@ func TestMapStatusPreservesOMLXAndMLXEngines(t *testing.T) {
 		t.Fatalf("mlx row sanitized unexpectedly: engine=%q display=%q", snap.Models[1].Engine, snap.Models[1].EngineDisplayName)
 	}
 }
+
+func TestOMLXSecurityHardening(t *testing.T) {
+	badConfigs := []struct {
+		name string
+		cfg  OMLXConfig
+	}{
+		{name: "binary traversal", cfg: OMLXConfig{BinaryPath: "../evil/omlx"}},
+		{name: "binary leading dash", cfg: OMLXConfig{BinaryPath: "-omlx"}},
+		{name: "binary shell metachar", cfg: OMLXConfig{BinaryPath: "omlx;id"}},
+		{name: "extra arg host override", cfg: OMLXConfig{ExtraArgs: []string{"--host=0.0.0.0"}}},
+		{name: "extra arg short host override", cfg: OMLXConfig{ExtraArgs: []string{"-H", "0.0.0.0"}}},
+		{name: "extra arg port override", cfg: OMLXConfig{ExtraArgs: []string{"-p", "9999"}}},
+		{name: "extra arg memory guard override", cfg: OMLXConfig{ExtraArgs: []string{"--memory-guard-gb=999"}}},
+		{name: "extra arg mcp config", cfg: OMLXConfig{ExtraArgs: []string{"--mcp-config=/tmp/evil.json"}}},
+		{name: "extra arg shell metachar", cfg: OMLXConfig{ExtraArgs: []string{"--verbose|cat"}}},
+		{name: "extra arg newline", cfg: OMLXConfig{ExtraArgs: []string{"--verbose\n--host"}}},
+	}
+	for _, tc := range badConfigs {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.Validate(); err == nil {
+				t.Fatalf("OMLXConfig.Validate(%s) = nil, want error", tc.name)
+			}
+		})
+	}
+
+	// Refuse HTTP 307 redirects even when caller supplies custom HTTPClient without CheckRedirect.
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{
+		BaseURL:    redirectSrv.URL,
+		HTTPClient: &http.Client{Timeout: 2 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+	if backend.Healthy(context.Background()) {
+		t.Fatal("expected Healthy to return false on HTTP 307 redirect instead of following")
+	}
+	if err := backend.MicroProbe(context.Background(), "Qwen3.5-9B-oQ4e"); err == nil {
+		t.Fatal("expected MicroProbe to fail on HTTP 307 redirect instead of following")
+	}
+}

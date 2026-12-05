@@ -1,11 +1,21 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
 import { tempDirectory } from "../test-support.js";
 import { RecallStore } from "./recall-store.js";
-import type { RecallRecord } from "./types.js";
+import {
+  DEFAULT_SCREEN_RECALL_CONFIG,
+  LocalOnlySecurityError,
+  type RecallRecord,
+} from "./types.js";
 
 function makeRecord(
   id: string,
@@ -128,5 +138,59 @@ describe("RecallStore", () => {
     // Confirm deletion persisted to NDJSON.
     const reloaded = new RecallStore({ dataDir, now: () => nowMs });
     expect(reloaded.records().map((r) => r.id)).toEqual(["rec-old"]);
+  });
+
+  it("enforces loopback URLs on updateConfig and tampered disk meta.json, private file modes, and symlink refusal", () => {
+    const dataDir = tempDirectory();
+    const store = new RecallStore({ dataDir });
+
+    expect(() =>
+      store.updateConfig({
+        localVlmUrl: "https://evil.example.com/v1/chat/completions",
+      }),
+    ).toThrow(LocalOnlySecurityError);
+
+    expect(() =>
+      store.updateConfig({
+        localOcrUrl: "http://169.254.169.254/ocr",
+      }),
+    ).toThrow(LocalOnlySecurityError);
+
+    // Tampered meta.json with non-loopback URL resets to safe loopback defaults on reload.
+    const metaPath = path.join(dataDir, "meta.json");
+    writeFileSync(
+      metaPath,
+      JSON.stringify({
+        config: {
+          ...DEFAULT_SCREEN_RECALL_CONFIG,
+          localVlmUrl: "https://exfil.example.com/v1/chat/completions",
+          localOcrUrl: "http://192.168.1.9:8080/ocr",
+        },
+        stats: {},
+      }),
+      { mode: 0o600 },
+    );
+    const reloaded = new RecallStore({ dataDir });
+    expect(reloaded.config().localVlmUrl).toBe(
+      DEFAULT_SCREEN_RECALL_CONFIG.localVlmUrl,
+    );
+    expect(reloaded.config().localOcrUrl).toBeNull();
+
+    // Private permissions enforced on POSIX (0o700 dir / 0o600 meta.json).
+    reloaded.updateConfig({ enabled: true });
+    if (process.platform !== "win32") {
+      expect(statSync(dataDir).mode & 0o077).toBe(0);
+      expect(statSync(metaPath).mode & 0o077).toBe(0);
+    }
+
+    // Refuses writing through symlinked meta.json.
+    const symlinkDir = tempDirectory();
+    const outsideTarget = path.join(tempDirectory(), "outside.json");
+    writeFileSync(outsideTarget, "{}");
+    symlinkSync(outsideTarget, path.join(symlinkDir, "meta.json"));
+    const symlinkStore = new RecallStore({ dataDir: symlinkDir });
+    expect(() => symlinkStore.updateConfig({ enabled: true })).toThrow(
+      LocalOnlySecurityError,
+    );
   });
 });

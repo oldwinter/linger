@@ -1,5 +1,12 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import { evaluatePrivacyGuard } from "./privacy-exclusions.js";
@@ -233,8 +240,8 @@ export class CapturePipeline {
     const record: RecallRecord = {
       id,
       captured_at: capturedAtIso,
-      app_name: extracted.app_name || frame.window.appName,
-      window_title: extracted.window_title || frame.window.windowTitle,
+      app_name: frame.window.appName.trim() || extracted.app_name,
+      window_title: frame.window.windowTitle.trim() || extracted.window_title,
       ...(frame.window.bundleId ? { bundle_id: frame.window.bundleId } : {}),
       summary: extracted.summary,
       extracted_text: extracted.extracted_text,
@@ -264,16 +271,45 @@ export class CapturePipeline {
 
   #writeRawFrame(id: string, frame: CapturedFrame): string {
     const framesDir = this.#store.framesDir();
+    try {
+      const existing = lstatSync(framesDir);
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        throw new Error("Screen Recall frames directory cannot be a symlink");
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw error;
+      }
+    }
     mkdirSync(framesDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(framesDir, 0o700);
+      } catch {
+        // Ignore chmod failure on restricted filesystems.
+      }
+    }
     const ext = extensionForMime(frame.mimeType);
     const targetPath = assertFramePathWithinRoot(
       framesDir,
       path.join(framesDir, `${id}${ext}`),
     );
     const staged = `${targetPath}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(staged, frame.imageBytes, { mode: 0o600 });
-    renameSync(staged, targetPath);
-    return targetPath;
+    try {
+      writeFileSync(staged, frame.imageBytes, { mode: 0o600, flag: "wx" });
+      if (process.platform !== "win32") {
+        chmodSync(staged, 0o600);
+      }
+      renameSync(staged, targetPath);
+      return targetPath;
+    } catch (error) {
+      try {
+        rmSync(staged, { force: true });
+      } catch {
+        // Best-effort staged file cleanup.
+      }
+      throw error;
+    }
   }
 
   #purgeExpired(config: ScreenRecallConfig): void {

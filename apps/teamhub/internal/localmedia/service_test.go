@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 )
 
 var samplePNG = []byte{
@@ -312,5 +315,141 @@ func TestServiceAsyncVideoJobLazyArtifactBindingAnd14BGuard(t *testing.T) {
 	}
 	if _, err := svc.DownloadArtifact(t.Context(), scopeB, done.ArtifactID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("cross-tenant video download err=%v, want ErrNotFound", err)
+	}
+}
+
+func TestServiceSecurityHardening(t *testing.T) {
+	scope := OwnerScope{TenantID: "t1", AgentID: "a1", ComputerID: "comp_1"}
+
+	// 1. Rejects symlinked and world-readable gateway.json descriptors (O_NOFOLLOW + 0o077 check).
+	dir := t.TempDir()
+	realDesc := filepath.Join(dir, "real-gateway.json")
+	payload, _ := json.Marshal(map[string]string{"url": "http://127.0.0.1:18080", "token": "tok"})
+	if err := os.WriteFile(realDesc, payload, 0o600); err != nil {
+		t.Fatalf("write real desc: %v", err)
+	}
+	linkDesc := filepath.Join(dir, "link-gateway.json")
+	if err := os.Symlink(realDesc, linkDesc); err != nil {
+		t.Fatalf("symlink desc: %v", err)
+	}
+	symlinkSvc := NewService(Config{GatewayDescriptorFile: linkDesc})
+	if _, err := symlinkSvc.GenerateImage(t.Context(), scope, GenerateImageRequest{
+		Model:  PresetFlux2Klein4B,
+		Prompt: "fox",
+	}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("symlink descriptor err = %v, want ErrUnavailable", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		worldDesc := filepath.Join(dir, "world-gateway.json")
+		if err := os.WriteFile(worldDesc, payload, 0o644); err != nil {
+			t.Fatalf("write world desc: %v", err)
+		}
+		if err := os.Chmod(worldDesc, 0o644); err != nil {
+			t.Fatalf("chmod world desc: %v", err)
+		}
+		worldSvc := NewService(Config{GatewayDescriptorFile: worldDesc})
+		if _, err := worldSvc.GenerateImage(t.Context(), scope, GenerateImageRequest{
+			Model:  PresetFlux2Klein4B,
+			Prompt: "fox",
+		}); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("world-readable descriptor err = %v, want ErrUnavailable", err)
+		}
+	}
+
+	// 2. Rejects HTTP 307 redirects even when caller supplies a custom HTTPClient without CheckRedirect.
+	var redirectTargetHit bool
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	redirectSvc := NewService(Config{
+		GatewayURL:   redirectSrv.URL,
+		GatewayToken: "secret-tok",
+		HTTPClient:   &http.Client{Timeout: 2 * time.Second},
+	})
+	if _, err := redirectSvc.GenerateImage(t.Context(), scope, GenerateImageRequest{
+		Model:  PresetFlux2Klein4B,
+		Prompt: "fox",
+	}); err == nil {
+		t.Fatal("expected GenerateImage to fail on HTTP 307 redirect")
+	}
+	if redirectTargetHit {
+		t.Fatal("HTTP 307 redirect target must never be contacted")
+	}
+
+	// 3. Rejects NaN/Inf guidance, invalid UTF-8 prompts, and out-of-range video NumFrames.
+	nan := math.NaN()
+	if _, err := redirectSvc.GenerateImage(t.Context(), scope, GenerateImageRequest{
+		Model:    PresetFlux2Klein4B,
+		Prompt:   "fox",
+		Guidance: &nan,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("NaN image guidance err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := redirectSvc.GenerateVideo(t.Context(), scope, GenerateVideoRequest{
+		Model:     PresetWan21T2V13B,
+		Prompt:    "forest",
+		NumFrames: 999,
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("oversized video NumFrames err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := redirectSvc.GenerateVideo(t.Context(), scope, GenerateVideoRequest{
+		Model:  PresetWan21T2V13B,
+		Prompt: string([]byte{0xff, 0xfe}),
+	}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("invalid UTF-8 video prompt err = %v, want ErrInvalidInput", err)
+	}
+
+	// 4. Enforces MaxConcurrentRequests semaphore with ErrTooManyRequests.
+	startedCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case <-startedCh:
+		default:
+			close(startedCh)
+		}
+		<-releaseCh
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(JobResponse{
+			RequestID: "limg_slow_1",
+			Model:     PresetFlux2Klein4B,
+			Status:    "completed",
+		})
+	}))
+	defer slowSrv.Close()
+
+	boundedSvc := NewService(Config{
+		GatewayURL:            slowSrv.URL,
+		GatewayToken:          "tok",
+		MaxConcurrentRequests: 1,
+		HTTPClient:            slowSrv.Client(),
+	})
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := boundedSvc.GenerateImage(t.Context(), scope, GenerateImageRequest{
+			Model:  PresetFlux2Klein4B,
+			Prompt: "first",
+		})
+		firstDone <- err
+	}()
+	<-startedCh
+	if _, err := boundedSvc.GenerateImage(t.Context(), scope, GenerateImageRequest{
+		Model:  PresetFlux2Klein4B,
+		Prompt: "second",
+	}); !errors.Is(err, ErrTooManyRequests) {
+		close(releaseCh)
+		t.Fatalf("second concurrent request err = %v, want ErrTooManyRequests", err)
+	}
+	close(releaseCh)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first bounded request failed: %v", err)
 	}
 }

@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import {
   appendFileSync,
+  chmodSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -12,8 +14,10 @@ import path from "node:path";
 import { z } from "zod";
 
 import {
+  assertLoopbackOnlyUrl,
   DEFAULT_SCREEN_RECALL_CONFIG,
   EMPTY_RECALL_STATS,
+  LocalOnlySecurityError,
   screenRecallConfigSchema,
   type CurrentScreenContext,
   type RecallRecord,
@@ -201,6 +205,10 @@ export class RecallStore {
         ...(patch.exclusions ?? {}),
       },
     });
+    assertLoopbackOnlyUrl(merged.localVlmUrl);
+    if (merged.localOcrUrl !== null) {
+      assertLoopbackOnlyUrl(merged.localOcrUrl);
+    }
     this.#config = merged;
     if (this.#records.length > this.#config.maxRecords) {
       this.#trimToMaxRecords();
@@ -258,10 +266,18 @@ export class RecallStore {
     if (this.#records.length > this.#config.maxRecords) {
       this.#trimToMaxRecords();
     } else {
-      mkdirSync(this.#dataDir, { recursive: true, mode: 0o700 });
+      this.#ensurePrivateDataDir();
+      this.#assertNotSymlink(this.#recordsFile);
       appendFileSync(this.#recordsFile, `${JSON.stringify(validated)}\n`, {
         mode: 0o600,
       });
+      if (process.platform !== "win32") {
+        try {
+          chmodSync(this.#recordsFile, 0o600);
+        } catch {
+          // Ignore chmod errors on unsupported filesystems.
+        }
+      }
     }
     this.#saveMeta();
   }
@@ -506,6 +522,10 @@ export class RecallStore {
     if (!framePath) return false;
     try {
       const safe = assertFramePathWithinRoot(this.#framesDir, framePath);
+      const info = lstatSync(safe);
+      if (info.isSymbolicLink() || !info.isFile()) {
+        return false;
+      }
       rmSync(safe, { force: true });
       return true;
     } catch {
@@ -547,20 +567,27 @@ export class RecallStore {
 
   #load(): void {
     try {
+      this.#assertNotSymlink(this.#dataDir);
+      this.#assertNotSymlink(this.#metaFile);
       const rawMeta = readFileSync(this.#metaFile, "utf8");
       const parsed: unknown = JSON.parse(rawMeta);
       const validated = persistedMetaSchema.safeParse(parsed);
       if (validated.success) {
+        assertLoopbackOnlyUrl(validated.data.config.localVlmUrl);
+        if (validated.data.config.localOcrUrl !== null) {
+          assertLoopbackOnlyUrl(validated.data.config.localOcrUrl);
+        }
         this.#config = validated.data.config;
         this.#paused = validated.data.paused;
         this.#pausedUntilMs = validated.data.pausedUntilMs;
         this.#stats = validated.data.stats;
       }
     } catch {
-      // Missing or corrupted meta file starts from safe default-OFF settings.
+      // Missing, symlinked, or tampered meta file starts from safe default-OFF settings.
     }
 
     try {
+      this.#assertNotSymlink(this.#recordsFile);
       const rawNdjson = readFileSync(this.#recordsFile, "utf8");
       const loaded: RecallRecord[] = [];
       for (const line of rawNdjson.split(/\r?\n/)) {
@@ -590,9 +617,55 @@ export class RecallStore {
     }
   }
 
-  #saveMeta(): void {
+  #assertNotSymlink(targetPath: string): void {
+    try {
+      const info = lstatSync(targetPath);
+      if (info.isSymbolicLink()) {
+        throw new LocalOnlySecurityError(
+          "PATH_OUTSIDE_ROOT",
+          targetPath,
+          "symlink rejected in Screen Recall storage",
+        );
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+  }
+
+  #ensurePrivateDataDir(): void {
+    this.#assertNotSymlink(this.#dataDir);
     mkdirSync(this.#dataDir, { recursive: true, mode: 0o700 });
-    const staged = `${this.#metaFile}.${randomBytes(4).toString("hex")}.tmp`;
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(this.#dataDir, 0o700);
+      } catch {
+        // Ignore chmod errors on unsupported filesystems.
+      }
+    }
+  }
+
+  #atomicWritePrivateFile(targetPath: string, content: string): void {
+    this.#ensurePrivateDataDir();
+    this.#assertNotSymlink(targetPath);
+    const staged = `${targetPath}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      writeFileSync(staged, content, { mode: 0o600, flag: "wx" });
+      if (process.platform !== "win32") {
+        chmodSync(staged, 0o600);
+      }
+      renameSync(staged, targetPath);
+    } catch (error) {
+      try {
+        rmSync(staged, { force: true });
+      } catch {
+        // Best-effort cleanup of staged file.
+      }
+      throw error;
+    }
+  }
+
+  #saveMeta(): void {
     const payload = {
       version: 1 as const,
       config: this.#config,
@@ -600,21 +673,18 @@ export class RecallStore {
       pausedUntilMs: this.#pausedUntilMs,
       stats: this.#stats,
     };
-    writeFileSync(staged, `${JSON.stringify(payload, null, 2)}\n`, {
-      mode: 0o600,
-    });
-    renameSync(staged, this.#metaFile);
+    this.#atomicWritePrivateFile(
+      this.#metaFile,
+      `${JSON.stringify(payload, null, 2)}\n`,
+    );
   }
 
   #rewriteRecordsFile(): void {
-    mkdirSync(this.#dataDir, { recursive: true, mode: 0o700 });
-    const staged = `${this.#recordsFile}.${randomBytes(4).toString("hex")}.tmp`;
     // Write oldest-to-newest so subsequent appends preserve chronological order.
     const lines = [...this.#records]
       .reverse()
       .map((record) => JSON.stringify(record))
       .join("\n");
-    writeFileSync(staged, lines ? `${lines}\n` : "", { mode: 0o600 });
-    renameSync(staged, this.#recordsFile);
+    this.#atomicWritePrivateFile(this.#recordsFile, lines ? `${lines}\n` : "");
   }
 }

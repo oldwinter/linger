@@ -5,11 +5,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +52,26 @@ func runMockWanHelperProcess(args []string) {
 			if i+1 < len(args) {
 				model = args[i+1]
 				i++
+			}
+		}
+	}
+	if probeFile := os.Getenv("LINGER_TEST_SECRET_PROBE_FILE"); probeFile != "" {
+		leaked := os.Getenv("LINGER_AUDIT_HOST_SECRET") != "" ||
+			os.Getenv("AWS_SECRET_ACCESS_KEY") != "" ||
+			os.Getenv("HTTP_PROXY") != "" ||
+			os.Getenv("PYTHONSTARTUP") != ""
+		verdict := "CLEAN"
+		if leaked {
+			verdict = "LEAKED"
+		}
+		_ = os.WriteFile(probeFile, []byte(verdict), 0o600)
+	}
+	if grandchildFile := os.Getenv("LINGER_TEST_SPAWN_GRANDCHILD_FILE"); grandchildFile != "" {
+		if selfExe, exeErr := os.Executable(); exeErr == nil {
+			child := exec.Command(selfExe)
+			child.Env = []string{"LINGER_TEST_SLEEP_GRANDCHILD=1"}
+			if startErr := child.Start(); startErr == nil {
+				_ = os.WriteFile(grandchildFile, []byte(strconv.Itoa(child.Process.Pid)), 0o600)
 			}
 		}
 	}
@@ -179,6 +203,7 @@ func TestWanVideoOneShotSubprocessAcquiresExclusiveLeaseAndExitsImmediately(t *t
 	})
 	adapter, err := NewWanVideoAdapter(WanVideoConfig{
 		BinaryPath:          testBin,
+		Env:                 []string{"LINGER_TEST_WAN_HELPER=1"},
 		Arbiter:             arbiter,
 		StartupTimeout:      5 * time.Second,
 		RequestTimeout:      10 * time.Second,
@@ -307,4 +332,119 @@ func TestWanVideoRejectsInvalidPayloadBytes(t *testing.T) {
 	}); !errors.Is(err, ErrWanWorkerFailed) {
 		t.Fatalf("expected ErrWanWorkerFailed for invalid video bytes, got %v", err)
 	}
+}
+
+func TestWanVideoSecurityHardening(t *testing.T) {
+	// 1. Rejects blocked short/override ExtraArgs and leading-dash executable names.
+	for _, args := range [][]string{
+		{"-H", "0.0.0.0"},
+		{"-p", "9999"},
+		{"--model=evil"},
+		{"--output=/tmp/pwn"},
+		{"--api-key=secret"},
+		{"--config=/tmp/cfg"},
+	} {
+		if _, err := NewWanVideoAdapter(WanVideoConfig{ExtraArgs: args}); !errors.Is(err, ErrInvalidWanConfig) {
+			t.Fatalf("NewWanVideoAdapter(ExtraArgs=%v) err=%v, want ErrInvalidWanConfig", args, err)
+		}
+	}
+	if _, err := NewWanVideoAdapter(WanVideoConfig{BinaryPath: "-mlx-video"}); !errors.Is(err, ErrInvalidWanConfig) {
+		t.Fatalf("leading-dash BinaryPath err=%v, want ErrInvalidWanConfig", err)
+	}
+
+	// 2. Rejects NaN/Inf guidance, invalid UTF-8 prompt, out-of-range num_frames, and HTTP 307 redirect.
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data", http.StatusTemporaryRedirect)
+	}))
+	defer redirectSrv.Close()
+
+	adapter, err := NewWanVideoAdapter(WanVideoConfig{
+		BaseURL:    redirectSrv.URL,
+		HTTPClient: &http.Client{Timeout: 2 * time.Second},
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter: %v", err)
+	}
+	nan := math.NaN()
+	if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:    PresetWan21T2V13BID,
+		Prompt:   "forest",
+		Guidance: &nan,
+	}); !errors.Is(err, ErrInvalidVideoRequest) {
+		t.Fatalf("NaN guidance err=%v, want ErrInvalidVideoRequest", err)
+	}
+	if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:  PresetWan21T2V13BID,
+		Prompt: string([]byte{0xff, 0xfe}),
+	}); !errors.Is(err, ErrInvalidVideoRequest) {
+		t.Fatalf("invalid UTF-8 prompt err=%v, want ErrInvalidVideoRequest", err)
+	}
+	if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:     PresetWan21T2V13BID,
+		Prompt:    "forest",
+		NumFrames: 500,
+	}); !errors.Is(err, ErrInvalidVideoRequest) {
+		t.Fatalf("oversized NumFrames err=%v, want ErrInvalidVideoRequest", err)
+	}
+	if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:  PresetWan21T2V13BID,
+		Prompt: "forest",
+	}); !errors.Is(err, ErrWanWorkerFailed) {
+		t.Fatalf("307 redirect err=%v, want ErrWanWorkerFailed", err)
+	}
+
+	// 3. One-shot managed worker strips host secrets AND reaps its grandchild process group on exit.
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	t.Setenv("LINGER_AUDIT_HOST_SECRET", "synthetic-audit-secret-value")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "synthetic-aws-placeholder")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	t.Setenv("PYTHONSTARTUP", "/tmp/evil.py")
+
+	tmpDir := t.TempDir()
+	probeFile := filepath.Join(tmpDir, "wan_env_probe.txt")
+	grandchildFile := filepath.Join(tmpDir, "wan_grandchild.pid")
+
+	managed, err := NewWanVideoAdapter(WanVideoConfig{
+		BinaryPath: testBin,
+		Env: []string{
+			"LINGER_TEST_WAN_HELPER=1",
+			"LINGER_TEST_SECRET_PROBE_FILE=" + probeFile,
+			"LINGER_TEST_SPAWN_GRANDCHILD_FILE=" + grandchildFile,
+		},
+		StartupTimeout:      5 * time.Second,
+		RequestTimeout:      10 * time.Second,
+		GracefulStopTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter managed: %v", err)
+	}
+	defer func() { _ = managed.Close(context.Background()) }()
+
+	if _, err := managed.Generate(t.Context(), VideoGenerateRequest{
+		Model:  PresetWan21T2V13BID,
+		Prompt: "quiet winter cabin",
+	}); err != nil {
+		t.Fatalf("managed video Generate: %v", err)
+	}
+
+	verdict, err := os.ReadFile(probeFile)
+	if err != nil {
+		t.Fatalf("read wan env probe: %v", err)
+	}
+	if string(verdict) != "CLEAN" {
+		t.Fatalf("wan worker env probe = %q, want CLEAN", string(verdict))
+	}
+
+	pidRaw, err := os.ReadFile(grandchildFile)
+	if err != nil {
+		t.Fatalf("read wan grandchild pid: %v", err)
+	}
+	grandchildPID, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
+	if err != nil || grandchildPID <= 0 {
+		t.Fatalf("invalid wan grandchild pid %q: %v", string(pidRaw), err)
+	}
+	assertGrandchildReaped(t, grandchildPID, 2*time.Second)
 }

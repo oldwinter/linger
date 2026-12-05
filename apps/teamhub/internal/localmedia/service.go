@@ -13,16 +13,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -66,6 +67,9 @@ const (
 	DefaultControlTimeout = 10 * time.Second
 	// DefaultOwnershipTTL is how long TeamHub remembers job/artifact ownership.
 	DefaultOwnershipTTL = 30 * time.Minute
+	// DefaultMaxConcurrentRequests caps simultaneous local media generation
+	// relay calls per TeamHub service instance.
+	DefaultMaxConcurrentRequests = 4
 	// MaxDescriptorBytes caps the daemon gateway.json descriptor file read.
 	MaxDescriptorBytes = 16 << 10
 	// DefaultInstallHint guides users when mflux is not installed locally.
@@ -88,6 +92,9 @@ var (
 	ErrNotFound = errors.New("local media resource not found")
 	// ErrBudgetExceeded reports that the request exceeds the host's 24 GB safe ceiling.
 	ErrBudgetExceeded = errors.New("local media memory budget exceeded")
+	// ErrTooManyRequests reports that the local media relay or daemon is at
+	// its concurrent generation capacity.
+	ErrTooManyRequests = errors.New("too many concurrent local media requests")
 	// ErrUpstreamFailed reports an unexpected daemon gateway error.
 	ErrUpstreamFailed = errors.New("local media gateway request failed")
 )
@@ -123,6 +130,7 @@ type Config struct {
 	RequestTimeout        time.Duration
 	ControlTimeout        time.Duration
 	OwnershipTTL          time.Duration
+	MaxConcurrentRequests int
 	HTTPClient            *http.Client
 	Now                   func() time.Time
 }
@@ -256,6 +264,7 @@ type Service struct {
 	controlTimeout time.Duration
 	ownershipTTL   time.Duration
 	client         *http.Client
+	inFlight       chan struct{}
 	now            func() time.Time
 
 	mu            sync.Mutex
@@ -279,20 +288,11 @@ func NewService(cfg Config) *Service {
 	if ownTTL <= 0 {
 		ownTTL = DefaultOwnershipTTL
 	}
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{
-			Timeout: reqTimeout,
-			Transport: &http.Transport{
-				Proxy:                 nil,
-				DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-				ResponseHeaderTimeout: reqTimeout,
-			},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+	maxConcurrent := cfg.MaxConcurrentRequests
+	if maxConcurrent <= 0 {
+		maxConcurrent = DefaultMaxConcurrentRequests
 	}
+	client := wrapLoopbackHTTPClient(cfg.HTTPClient, reqTimeout)
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -303,6 +303,7 @@ func NewService(cfg Config) *Service {
 		controlTimeout: ctrlTimeout,
 		ownershipTTL:   ownTTL,
 		client:         client,
+		inFlight:       make(chan struct{}, maxConcurrent),
 		now:            nowFn,
 		jobs:           make(map[string]ownedJobBinding),
 		artifacts:      make(map[string]ownedArtifactBinding),
@@ -556,6 +557,11 @@ func (s *Service) GenerateImage(ctx context.Context, scope OwnerScope, req Gener
 	if err != nil {
 		return JobResponse{}, err
 	}
+	releaseSlot, err := s.acquireGenerationSlot()
+	if err != nil {
+		return JobResponse{}, err
+	}
+	defer releaseSlot()
 	endpoint, token, err := s.resolveGateway()
 	if err != nil {
 		return JobResponse{}, err
@@ -625,6 +631,11 @@ func (s *Service) GenerateVideo(ctx context.Context, scope OwnerScope, req Gener
 	if err != nil {
 		return JobResponse{}, err
 	}
+	releaseSlot, err := s.acquireGenerationSlot()
+	if err != nil {
+		return JobResponse{}, err
+	}
+	defer releaseSlot()
 	endpoint, token, err := s.resolveGateway()
 	if err != nil {
 		return JobResponse{}, err
@@ -847,20 +858,16 @@ func (s *Service) resolveGateway() (string, string, error) {
 			Message:  "Local media gateway is not configured on this TeamHub instance.",
 		}
 	}
-	info, err := os.Lstat(descPath)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > MaxDescriptorBytes {
-		return "", "", &UpstreamError{
-			Sentinel: ErrUnavailable,
-			Code:     "LOCAL_MEDIA_UNAVAILABLE",
-			Message:  "Local media gateway descriptor is not present; ensure the Local Computer Daemon is running.",
-		}
-	}
-	raw, err := os.ReadFile(descPath)
+	raw, err := readDescriptorFile(descPath, MaxDescriptorBytes)
 	if err != nil {
+		msg := "Local media gateway descriptor is not present; ensure the Local Computer Daemon is running."
+		if errors.Is(err, errDescriptorInsecure) {
+			msg = "Local media gateway descriptor has unsafe path, permissions, or size."
+		}
 		return "", "", &UpstreamError{
 			Sentinel: ErrUnavailable,
 			Code:     "LOCAL_MEDIA_UNAVAILABLE",
-			Message:  "Failed to read local media gateway descriptor.",
+			Message:  msg,
 		}
 	}
 	var desc struct {
@@ -1030,10 +1037,10 @@ func validateGenerateRequest(req GenerateImageRequest) (GenerateImageRequest, er
 			ErrInvalidInput, model, PresetFlux2Klein4B, PresetZImageTurbo)
 	}
 	prompt := strings.TrimSpace(req.Prompt)
-	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') {
+	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') || !utf8.ValidString(prompt) {
 		return GenerateImageRequest{}, fmt.Errorf("%w: prompt must be non-empty UTF-8 up to %d characters", ErrInvalidInput, MaxPromptLength)
 	}
-	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') {
+	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') || !utf8.ValidString(req.NegativePrompt) {
 		return GenerateImageRequest{}, fmt.Errorf("%w: negative_prompt is invalid", ErrInvalidInput)
 	}
 	width := req.Width
@@ -1057,7 +1064,7 @@ func validateGenerateRequest(req GenerateImageRequest) (GenerateImageRequest, er
 	if steps < 1 || steps > MaxInferenceSteps {
 		return GenerateImageRequest{}, fmt.Errorf("%w: steps must be between 1 and %d", ErrInvalidInput, MaxInferenceSteps)
 	}
-	if req.Guidance != nil && (*req.Guidance < 0 || *req.Guidance > 30) {
+	if req.Guidance != nil && (math.IsNaN(*req.Guidance) || math.IsInf(*req.Guidance, 0) || *req.Guidance < 0 || *req.Guidance > 30) {
 		return GenerateImageRequest{}, fmt.Errorf("%w: guidance must be between 0 and 30", ErrInvalidInput)
 	}
 	if req.Seed != nil && *req.Seed < 0 {
@@ -1181,9 +1188,14 @@ func parseDaemonError(resp *http.Response) error {
 		return &UpstreamError{Sentinel: ErrInvalidInput, Code: code, Message: msg}
 	case "MEMORY_BUDGET_EXCEEDED", "SOFT_YIELD_DISALLOWED":
 		return &UpstreamError{Sentinel: ErrBudgetExceeded, Code: code, Message: msg}
+	case "LOCAL_MEDIA_BUSY":
+		return &UpstreamError{Sentinel: ErrTooManyRequests, Code: code, Message: msg}
 	case "NOT_FOUND":
 		return &UpstreamError{Sentinel: ErrNotFound, Code: code, Message: msg}
 	default:
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return &UpstreamError{Sentinel: ErrTooManyRequests, Code: "LOCAL_MEDIA_BUSY", Message: msg}
+		}
 		if resp.StatusCode == http.StatusServiceUnavailable {
 			return &UpstreamError{Sentinel: ErrUnavailable, Code: "LOCAL_MEDIA_UNAVAILABLE", Message: msg}
 		}
@@ -1205,6 +1217,10 @@ func validatedLoopbackURL(raw string) string {
 	if host == "" || port == "" {
 		return ""
 	}
+	portNum, portErr := strconv.Atoi(port)
+	if portErr != nil || portNum < 1 || portNum > 65535 {
+		return ""
+	}
 	if !strings.EqualFold(host, "localhost") {
 		ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "["))
 		if ip == nil || !ip.IsLoopback() {
@@ -1212,6 +1228,82 @@ func validatedLoopbackURL(raw string) string {
 		}
 	}
 	return strings.TrimRight(parsed.Scheme+"://"+parsed.Host+parsed.Path, "/")
+}
+
+func (s *Service) acquireGenerationSlot() (func(), error) {
+	select {
+	case s.inFlight <- struct{}{}:
+		return func() { <-s.inFlight }, nil
+	default:
+		return nil, &UpstreamError{
+			Sentinel: ErrTooManyRequests,
+			Code:     "LOCAL_MEDIA_BUSY",
+			Message:  "Too many concurrent local media generation requests are already in flight; retry once one completes.",
+		}
+	}
+}
+
+func dialLoopbackOnly(dialer *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dialer == nil {
+		dialer = &net.Dialer{Timeout: 5 * time.Second}
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid local media address %q: %w", addr, err)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if !ip.IsLoopback() {
+				return nil, fmt.Errorf("refusing non-loopback local media connection to %s", ip.String())
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("resolve local media host %q: %w", host, err)
+		}
+		for _, ip := range ips {
+			if !ip.IP.IsLoopback() {
+				return nil, fmt.Errorf("refusing non-loopback resolution %s for local media host %q", ip.IP.String(), host)
+			}
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	}
+}
+
+func wrapLoopbackHTTPClient(base *http.Client, reqTimeout time.Duration) *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	if base == nil {
+		return &http.Client{
+			Timeout: reqTimeout,
+			Transport: &http.Transport{
+				Proxy:                 nil,
+				DialContext:           dialLoopbackOnly(dialer),
+				ResponseHeaderTimeout: reqTimeout,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	cloned := *base
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	switch tr := base.Transport.(type) {
+	case nil:
+		cloned.Transport = &http.Transport{
+			Proxy:                 nil,
+			DialContext:           dialLoopbackOnly(dialer),
+			ResponseHeaderTimeout: reqTimeout,
+		}
+	case *http.Transport:
+		trCopy := tr.Clone()
+		trCopy.Proxy = nil
+		trCopy.DialContext = dialLoopbackOnly(dialer)
+		cloned.Transport = trCopy
+	}
+	return &cloned
 }
 
 var heavyVideoModelPatterns = []string{
@@ -1260,10 +1352,10 @@ func validateGenerateVideoRequest(req GenerateVideoRequest) (GenerateVideoReques
 			ErrInvalidInput, model, PresetWan21T2V13B)
 	}
 	prompt := strings.TrimSpace(req.Prompt)
-	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') {
+	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') || !utf8.ValidString(prompt) {
 		return GenerateVideoRequest{}, fmt.Errorf("%w: prompt must be non-empty UTF-8 up to %d characters", ErrInvalidInput, MaxPromptLength)
 	}
-	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') {
+	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') || !utf8.ValidString(req.NegativePrompt) {
 		return GenerateVideoRequest{}, fmt.Errorf("%w: negative_prompt is invalid", ErrInvalidInput)
 	}
 	width := req.Width
@@ -1294,6 +1386,10 @@ func validateGenerateVideoRequest(req GenerateVideoRequest) (GenerateVideoReques
 	if duration < MinVideoDurationSeconds || duration > MaxVideoDurationSeconds {
 		return GenerateVideoRequest{}, fmt.Errorf("%w: duration_seconds must be between %d and %d on 24 GB hosts", ErrInvalidInput, MinVideoDurationSeconds, MaxVideoDurationSeconds)
 	}
+	maxFrames := MaxVideoDurationSeconds*MaxVideoFPS + 1
+	if req.NumFrames < 0 || (req.NumFrames > 0 && (req.NumFrames < 5 || req.NumFrames > maxFrames)) {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: num_frames must be between 5 and %d", ErrInvalidInput, maxFrames)
+	}
 	steps := req.Steps
 	if steps == 0 {
 		steps = matched.DefaultSteps
@@ -1301,7 +1397,7 @@ func validateGenerateVideoRequest(req GenerateVideoRequest) (GenerateVideoReques
 	if steps < 1 || steps > MaxInferenceSteps {
 		return GenerateVideoRequest{}, fmt.Errorf("%w: steps must be between 1 and %d", ErrInvalidInput, MaxInferenceSteps)
 	}
-	if req.Guidance != nil && (*req.Guidance < 0 || *req.Guidance > 30) {
+	if req.Guidance != nil && (math.IsNaN(*req.Guidance) || math.IsInf(*req.Guidance, 0) || *req.Guidance < 0 || *req.Guidance > 30) {
 		return GenerateVideoRequest{}, fmt.Errorf("%w: guidance must be between 0 and 30", ErrInvalidInput)
 	}
 	if req.Seed != nil && *req.Seed < 0 {

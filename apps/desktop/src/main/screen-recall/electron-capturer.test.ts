@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { tempDirectory } from "../test-support.js";
 import { CapturePipeline } from "./capture-pipeline.js";
 import {
+  buildMinimalProbeEnv,
   computeLumaGridFromBgraBitmap,
   createElectronScreenCapturer,
   isPrivateWindowTitle,
@@ -676,6 +677,91 @@ describe("electron-capturer", () => {
       const blockedPost = await pipeline.evaluateOnce();
       expect(blockedPost.kind).toBe("skipped_privacy");
       expect(indexFrame).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("security hardening", () => {
+    it("isolates probe subprocess environment from host secrets and loader injections", () => {
+      const env = buildMinimalProbeEnv("linux", {
+        PATH: "/usr/bin:/bin",
+        HOME: "/Users/tester",
+        DISPLAY: ":0",
+        ANTHROPIC_API_KEY: "synthetic-placeholder-key",
+        AWS_SECRET_ACCESS_KEY: "synthetic-aws-secret",
+        DYLD_INSERT_LIBRARIES: "/tmp/hook.dylib",
+        LD_PRELOAD: "/tmp/hook.so",
+      });
+      expect(env.PATH).toBe("/usr/bin:/bin:/usr/sbin:/sbin");
+      expect(env.DISPLAY).toBe(":0");
+      expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(env.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(env.DYLD_INSERT_LIBRARIES).toBeUndefined();
+      expect(env.LD_PRELOAD).toBeUndefined();
+    });
+
+    it("rejects flag-like X11 window IDs from xdotool before calling xprop -id", async () => {
+      const execCommand = vi.fn(
+        async (file: string, args: readonly string[]) => {
+          if (file === "xdotool") {
+            return "-display\nTerminal\n";
+          }
+          if (file === "xprop" && args.includes("-id")) {
+            throw new Error(
+              `xprop -id must not be invoked with untrusted id: ${args.join(" ")}`,
+            );
+          }
+          return null;
+        },
+      );
+
+      const capturer = createElectronScreenCapturer({
+        desktopCapturer: { getSources: vi.fn(async () => []) },
+        platform: "linux",
+        execCommand,
+      });
+
+      const active = await capturer.getActiveWindow();
+      expect(active).toBeNull();
+      expect(
+        execCommand.mock.calls.some(
+          ([file, args]) => file === "xprop" && args.includes("-id"),
+        ),
+      ).toBe(false);
+    });
+
+    it("fails closed on full-screen fallback when windowTitle is empty or any visible window is private", async () => {
+      // 1) Visible Incognito window alongside non-matching active window blocks full-screen fallback.
+      const splitScreenCapturer = createElectronScreenCapturer({
+        desktopCapturer: {
+          getSources: async () => [
+            makeSource("window:1:0", "Bank Login - Incognito"),
+            makeSource("screen:0:0", "Entire Screen"),
+          ],
+        },
+        platform: "linux",
+      });
+      expect(
+        await splitScreenCapturer.captureActiveWindow({
+          windowId: "linux:42",
+          appName: "Notes",
+          windowTitle: "Scratchpad",
+        }),
+      ).toBeNull();
+
+      // 2) Missing windowTitle with no matched window source blocks full-screen fallback.
+      const emptyTitleCapturer = createElectronScreenCapturer({
+        desktopCapturer: {
+          getSources: async () => [makeSource("screen:0:0", "Entire Screen")],
+        },
+        platform: "linux",
+      });
+      expect(
+        await emptyTitleCapturer.captureActiveWindow({
+          windowId: "linux:43",
+          appName: "UnknownApp",
+          windowTitle: "",
+        }),
+      ).toBeNull();
     });
   });
 });

@@ -415,4 +415,126 @@ describe("LocalDecisionClient (/v1/systemone)", () => {
     expect(batch.decisions).toEqual([{ id: "x1", decision: null }]);
     expect(batch.current).toEqual([]);
   });
+
+  it("blocks 127.evil.com SSRF, cloud metadata hosts even with allowRemoteHost, HTTP 307 redirects, oversized bodies, and prototype keys", async () => {
+    // 1. Strict IPv4 loopback check blocks 127.* domain lookalikes.
+    for (const maliciousUrl of [
+      "http://127.evil.com:8000",
+      "http://127.0.0.1.nip.io:8000",
+      "http://127.999.0.1:8000",
+      "http://169.254.169.254:80",
+      "http://0.0.0.0:8000",
+    ]) {
+      const c = new LocalDecisionClient({
+        enabled: true,
+        baseUrl: maliciousUrl,
+      });
+      expect(c.enabled, maliciousUrl).toBe(false);
+      expect(c.baseUrl, maliciousUrl).toBeUndefined();
+    }
+
+    // 2. Cloud metadata & link-local addresses remain blocked even with allowRemoteHost: true.
+    for (const metadataUrl of [
+      "http://169.254.169.254/latest/meta-data",
+      "http://metadata.google.internal/computeMetadata/v1",
+      "http://[fd00:ec2::254]/latest/meta-data",
+      "http://[fe80::1]:8000",
+      "http://0.0.0.0:8000",
+    ]) {
+      const c = new LocalDecisionClient({
+        enabled: true,
+        baseUrl: metadataUrl,
+        allowRemoteHost: true,
+      });
+      expect(c.enabled, metadataUrl).toBe(false);
+      expect(c.baseUrl, metadataUrl).toBeUndefined();
+    }
+
+    // 3. Refuses HTTP 307 cross-host redirect without following Location.
+    let targetHit = false;
+    const targetSrv = await startMockSystemOneServer((_req, _body, res) => {
+      targetHit = true;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({
+          answers: { memory_status: { type: "choice", choice: "current" } },
+        }),
+      );
+    });
+    servers.push(targetSrv.close);
+
+    const redirectSrv = await startMockSystemOneServer((_req, _body, res) => {
+      res.statusCode = 307;
+      res.setHeader("Location", `${targetSrv.url}/v1/systemone`);
+      res.end();
+    });
+    servers.push(redirectSrv.close);
+
+    const redirectClient = new LocalDecisionClient({
+      enabled: true,
+      baseUrl: redirectSrv.url,
+    });
+    expect(
+      await redirectClient.decideMemoryStatus({
+        existingMemory: "Lives in Kyoto",
+        candidateEvidence: "Moved to Osaka",
+      }),
+    ).toBeNull();
+    expect(targetHit).toBe(false);
+
+    // 4. Rejects oversized responses (> 256 KiB) cleanly without OOM or throwing.
+    const hugeSrv = await startMockSystemOneServer((_req, _body, res) => {
+      res.setHeader("Content-Type", "application/json");
+      const padding = "x".repeat(300 * 1024);
+      res.end(
+        JSON.stringify({
+          padding,
+          answers: { memory_status: { type: "choice", choice: "current" } },
+        }),
+      );
+    });
+    servers.push(hugeSrv.close);
+
+    const hugeClient = new LocalDecisionClient({
+      enabled: true,
+      baseUrl: hugeSrv.url,
+    });
+    expect(
+      await hugeClient.decideMemoryStatus({
+        existingMemory: "A",
+        candidateEvidence: "B",
+      }),
+    ).toBeNull();
+
+    // 5. Ignores prototype-polluting keys in probabilities and answers.
+    const protoSrv = await startMockSystemOneServer((_req, _body, res) => {
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        '{"answers":{"memory_status":{"type":"choice","choice":"current","probabilities":{"__proto__":0.99,"constructor":0.98,"current":0.95}}}}',
+      );
+    });
+    servers.push(protoSrv.close);
+
+    const protoClient = new LocalDecisionClient({
+      enabled: true,
+      baseUrl: protoSrv.url,
+    });
+    const protoRes = await protoClient.decideMemoryStatus({
+      existingMemory: "A",
+      candidateEvidence: "A",
+    });
+    expect(protoRes?.label).toBe("current");
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        protoRes?.probabilities,
+        "__proto__",
+      ),
+    ).toBe(false);
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        protoRes?.probabilities,
+        "constructor",
+      ),
+    ).toBe(false);
+  });
 });

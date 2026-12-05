@@ -241,6 +241,83 @@ describe("LocalRetrievalClient", () => {
     expect(recovered).toEqual([0, 1, 0, 0]);
     expect(client.isCircuitOpen()).toBe(false);
   });
+
+  it("blocks 127.evil.com SSRF, cloud metadata hosts even with allowRemoteHost, HTTP 307 redirects, and oversized response payloads", async () => {
+    for (const maliciousUrl of [
+      "http://127.evil.com:8000",
+      "http://127.0.0.1.nip.io:8000",
+      "http://127.256.0.1:8000",
+      "http://169.254.169.254:80",
+      "http://0.0.0.0:8000",
+    ]) {
+      const c = new LocalRetrievalClient({
+        enabled: true,
+        baseUrl: maliciousUrl,
+      });
+      expect(c.enabled, maliciousUrl).toBe(false);
+      expect(c.baseUrl, maliciousUrl).toBeUndefined();
+    }
+
+    for (const metadataUrl of [
+      "http://169.254.169.254/latest/meta-data",
+      "http://metadata.google.internal/computeMetadata/v1",
+      "http://[fd00:ec2::254]/latest/meta-data",
+      "http://[fe80::1]:8000",
+      "http://0.0.0.0:8000",
+    ]) {
+      const c = new LocalRetrievalClient({
+        enabled: true,
+        baseUrl: metadataUrl,
+        allowRemoteHost: true,
+      });
+      expect(c.enabled, metadataUrl).toBe(false);
+      expect(c.baseUrl, metadataUrl).toBeUndefined();
+    }
+
+    // Refuses HTTP 307 redirect without following Location.
+    let targetHit = false;
+    const targetSrv = await startMockOMLXServer((_req, _body, res) => {
+      targetHit = true;
+      res.setHeader("Content-Type", "application/json");
+      res.end(
+        JSON.stringify({ data: [{ index: 0, embedding: unitVector(4, 0) }] }),
+      );
+    });
+    servers.push(targetSrv.close);
+
+    const redirectSrv = await startMockOMLXServer((_req, _body, res) => {
+      res.statusCode = 307;
+      res.setHeader("Location", `${targetSrv.url}/v1/embeddings`);
+      res.end();
+    });
+    servers.push(redirectSrv.close);
+
+    const redirectClient = new LocalRetrievalClient({
+      enabled: true,
+      baseUrl: redirectSrv.url,
+      embeddingDimensions: 4,
+    });
+    expect(await redirectClient.embedQuery("secret note")).toBeNull();
+    expect(targetHit).toBe(false);
+
+    // Rejects responses declaring > 8 MiB Content-Length cleanly.
+    const hugeClient = new LocalRetrievalClient({
+      enabled: true,
+      baseUrl: "http://127.0.0.1:8000",
+      embeddingDimensions: 4,
+      fetch: vi.fn(
+        async () =>
+          new Response('{"data":[]}', {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "content-length": String(9 * 1024 * 1024),
+            },
+          }),
+      ),
+    });
+    expect(await hugeClient.embedQuery("oversized")).toBeNull();
+  });
 });
 
 describe("MemoryChunkIndex hybrid retrieval + graceful degradation", () => {

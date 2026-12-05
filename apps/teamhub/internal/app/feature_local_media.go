@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,7 +18,10 @@ import (
 	agentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
 )
 
-const localMediaMaxMultipartBytes = 20 << 20
+const (
+	localMediaMaxMultipartBytes = 20 << 20
+	localMediaMaxMultipartParts = 32
+)
 
 // registerLocalMedia initializes the local multimodal media relay service.
 func (a *App) registerLocalMedia(cfg config.Config, deps Deps) {
@@ -88,7 +92,8 @@ func (a *App) authorizeLocalMediaAgent(c *gin.Context) (agentauth.Authorization,
 		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
 	}
 	computerID, ownerID, placeErr := a.resolveLocalMediaPlacement(ctx, auth.TenantID, auth.AgentActorID)
-	if errors.Is(placeErr, pgx.ErrNoRows) || (placeErr == nil && auth.UserArtifactOwnerActorID != "" && ownerID != auth.UserArtifactOwnerActorID) {
+	if errors.Is(placeErr, pgx.ErrNoRows) ||
+		(placeErr == nil && (strings.TrimSpace(computerID) == "" || (auth.UserArtifactOwnerActorID != "" && ownerID != auth.UserArtifactOwnerActorID))) {
 		a.writeAgentAPIError(c, http.StatusForbidden, agentapi.AgentApiErrorCodeOperationForbidden, "Agent is not placed on an authorized owner Local Computer")
 		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
 	}
@@ -269,6 +274,7 @@ func (a *App) decodeLocalMediaGenerateRequest(c *gin.Context) (localmedia.Genera
 			return localmedia.GenerateImageRequest{}, false
 		}
 		var req localmedia.GenerateImageRequest
+		partCount := 0
 		for {
 			part, nextErr := mr.NextPart()
 			if errors.Is(nextErr, io.EOF) {
@@ -276,6 +282,12 @@ func (a *App) decodeLocalMediaGenerateRequest(c *gin.Context) (localmedia.Genera
 			}
 			if nextErr != nil {
 				a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Multipart local image generation request is invalid or exceeds the 20 MiB limit")
+				return localmedia.GenerateImageRequest{}, false
+			}
+			partCount++
+			if partCount > localMediaMaxMultipartParts {
+				_ = part.Close()
+				a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Multipart local image generation request contains too many parts")
 				return localmedia.GenerateImageRequest{}, false
 			}
 			name := part.FormName()
@@ -333,8 +345,8 @@ func (a *App) decodeLocalMediaGenerateRequest(c *gin.Context) (localmedia.Genera
 			case "guidance":
 				if val != "" {
 					v, convErr := strconv.ParseFloat(val, 64)
-					if convErr != nil {
-						a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "guidance must be a number")
+					if convErr != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+						a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "guidance must be a finite number")
 						return localmedia.GenerateImageRequest{}, false
 					}
 					req.Guidance = &v
@@ -359,6 +371,10 @@ func (a *App) decodeLocalMediaGenerateRequest(c *gin.Context) (localmedia.Genera
 	}
 	var refBytes []byte
 	if b64 := strings.TrimSpace(body.ReferenceImageBase64); b64 != "" {
+		if base64.StdEncoding.DecodedLen(len(b64)) > localmedia.MaxReferenceImageBytes+4 {
+			a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Reference image exceeds the 16 MiB limit")
+			return localmedia.GenerateImageRequest{}, false
+		}
 		decoded, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
 			a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "reference_image_base64 must be valid base64")
@@ -393,6 +409,8 @@ func (a *App) writeLocalMediaError(c *gin.Context, err error) {
 		a.writeAgentAPIError(c, http.StatusNotFound, agentapi.AgentApiErrorCodeNotFound, "Local media resource was not found")
 	case errors.Is(err, localmedia.ErrBudgetExceeded):
 		a.writeAgentAPIError(c, http.StatusConflict, agentapi.AgentApiErrorCodeOperationForbidden, msg)
+	case errors.Is(err, localmedia.ErrTooManyRequests):
+		a.writeAgentAPIError(c, http.StatusTooManyRequests, agentapi.AgentApiErrorCodeProviderRateLimited, msg)
 	case errors.Is(err, localmedia.ErrNotInstalled), errors.Is(err, localmedia.ErrUnavailable):
 		a.writeAgentAPIError(c, http.StatusServiceUnavailable, agentapi.AgentApiErrorCodeDependencyUnavailable, msg)
 	default:
