@@ -18,6 +18,7 @@ import (
 	"github.com/oldwinter/linger/mobile/internal/components"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
+	"github.com/oldwinter/linger/mobile/internal/screens/briefing"
 	"github.com/oldwinter/linger/mobile/internal/screens/connect"
 	"github.com/oldwinter/linger/mobile/internal/screens/library"
 	"github.com/oldwinter/linger/mobile/internal/screens/live"
@@ -50,6 +51,7 @@ type Shell struct {
 	libraryScr   *library.Screen
 	settingsScr  *settings.Screen
 	voiceScr     *voiceScreen.Screen
+	briefingScr  *briefing.Screen
 	systemDark   func() bool
 
 	mu                   sync.Mutex
@@ -140,6 +142,7 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		},
 		OnOpenTerminals:  s.OpenTerminals,
 		OnOpenWorkspaces: s.OpenWorkspaces,
+		OnOpenBriefing:   s.OpenBriefing,
 	})
 	s.terminalsScr = terminals.New(terminals.Deps{
 		Store:           store,
@@ -211,6 +214,11 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		},
 		ShowToast: s.ShowToast,
 	})
+	s.briefingScr = briefing.New(briefing.Deps{
+		Store:      store,
+		OnOpenRoom: s.OpenRoom,
+		ShowToast:  s.ShowToast,
+	})
 	return s
 }
 
@@ -250,6 +258,9 @@ func (s *Shell) Close() {
 	}
 	if s.voiceScr != nil {
 		s.voiceScr.Close()
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.Close()
 	}
 }
 
@@ -344,6 +355,16 @@ func (s *Shell) Settings() *settings.Screen { return s.settingsScr }
 // Voice returns the Live Voice WebRTC sheet screen controller.
 func (s *Shell) Voice() *voiceScreen.Screen { return s.voiceScr }
 
+// BriefingScreen returns the Bot FM & Commute Briefing player screen controller.
+func (s *Shell) BriefingScreen() *briefing.Screen { return s.briefingScr }
+
+// OpenBriefing presents the Bot FM & Commute Briefing player sheet.
+func (s *Shell) OpenBriefing() {
+	if s.briefingScr != nil {
+		s.briefingScr.Open()
+	}
+}
+
 // OpenVoice presents the Live Voice sheet bound to roomID.
 func (s *Shell) OpenVoice(roomID, roomName string) {
 	if s.voiceScr != nil {
@@ -358,6 +379,9 @@ func (s *Shell) SetSuspended(suspended bool) {
 	}
 	if s.voiceScr != nil {
 		s.voiceScr.SetSuspended(suspended)
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.SetSuspended(suspended)
 	}
 }
 
@@ -401,6 +425,9 @@ func (s *Shell) resetScreensForHostChange() {
 	}
 	if s.workspaceScr != nil {
 		s.workspaceScr.Reset()
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.ResetForHostChange()
 	}
 }
 
@@ -755,6 +782,11 @@ func (s *Shell) View(c *ui.Context) {
 			s.viewMinimizedVoiceBanner(c)
 		}
 
+		// Persistent cross-tab Bot FM & Briefing mini playback bar.
+		if s.briefingScr != nil && s.briefingScr.IsMinimizedActive() {
+			s.viewMinimizedBriefingBanner(c)
+		}
+
 		// Global Offline / Reconnecting status banner with direct one-tap Ask Offline Assistant CTA.
 		if !unpairedOnboarding && snap.ActiveHost != nil && (snap.OfflineViewingCache || snap.Phase == state.PhaseReconnecting || !snap.Online) {
 			s.viewOfflineBanner(c, snap)
@@ -845,6 +877,9 @@ func (s *Shell) View(c *ui.Context) {
 		if s.voiceScr != nil {
 			s.voiceScr.ViewSheet(c, snap)
 		}
+		if s.briefingScr != nil {
+			s.briefingScr.ViewSheet(c, snap)
+		}
 		s.viewHostSwitcherSheet(c, snap)
 		s.viewEdgeAssistantSheet(c, snap)
 		return
@@ -863,6 +898,9 @@ func (s *Shell) View(c *ui.Context) {
 	})
 	if s.voiceScr != nil {
 		s.voiceScr.ViewSheet(c, snap)
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.ViewSheet(c, snap)
 	}
 	s.viewHostSwitcherSheet(c, snap)
 	s.viewEdgeAssistantSheet(c, snap)
@@ -1252,11 +1290,36 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 		padBottom = 2
 		titleSize = 19
 	}
-	bar := ui.Row(c).FillWidth().MinHeight(minH).Padding(padTop, 16, padBottom, 18).Gap(8).Background(t.Background).
+	padRight := float32(16)
+	padLeft := float32(18)
+	barGap := float32(8)
+	if tab == state.TabLive && m.Width > 0 && m.Width < 360 {
+		padRight = 10
+		padLeft = 12
+		barGap = 2
+	}
+	bar := ui.Row(c).FillWidth().MinHeight(minH).Padding(padTop, padRight, padBottom, padLeft).Gap(barGap).Background(t.Background).
 		AlignItems(ui.Center).Justify(ui.SpaceBetween).Shrink(0)
 	bar.Children(func() {
 		ui.Text(c, title).FontSize(titleSize).FontWeight(700).LetterSpacing(-0.45).TextColor(t.Text).
 			Grow(1).Basis(0).MaxLines(1)
+		if tab == state.TabLive && s.briefingScr != nil {
+			briefBtn := components.TopBarIconButton(c, i18n.T("briefing.nav_a11y"), theme.IconHeadphones, t.Text)
+			if s.briefingScr.IsPlaying() {
+				dotCol := ex.Brand
+				surf := t.Background
+				briefBtn.DrawOver(func(p *ui.Painter, r ui.Rect) {
+					dx := r.X + r.W - 10
+					dy := r.Y + 6
+					p.Fill(ui.Rect{X: dx - 1.5, Y: dy - 1.5, W: 10, H: 10}, surf, 5)
+					p.Fill(ui.Rect{X: dx, Y: dy, W: 7, H: 7}, dotCol, 3.5)
+				})
+			}
+			if briefBtn.Clicked() {
+				components.HapticLight()
+				s.OpenBriefing()
+			}
+		}
 		if tab == state.TabLive && s.workspaceScr != nil {
 			wsBtn := components.TopBarIconButton(c, i18n.T("ws.nav_a11y"), theme.IconFolder, t.Text)
 			if wsBtn.Clicked() {
@@ -1493,6 +1556,65 @@ func (s *Shell) viewMinimizedVoiceBanner(c *ui.Context) {
 			if endBtn.Clicked() {
 				components.HapticWarning()
 				s.voiceScr.EndCall()
+			}
+		})
+	})
+}
+
+func (s *Shell) viewMinimizedBriefingBanner(c *ui.Context) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	title := s.briefingScr.ActiveTitle()
+	chapter := s.briefingScr.ActiveChapterTitle()
+	playing := s.briefingScr.IsPlaying()
+
+	reopenA11y := i18n.Tf("briefing.mini_bar_a11y", map[string]any{"title": title})
+	toggleA11y := i18n.T("briefing.btn.play")
+	toggleIcon := theme.IconPlay
+	dotCol := t.TextMuted
+	if playing {
+		toggleA11y = i18n.T("briefing.btn.pause")
+		toggleIcon = theme.IconPause
+		dotCol = ex.Brand
+	}
+
+	ui.Box(c).FillWidth().Padding(4, 14, 4, 14).Shrink(0).Children(func() {
+		ui.Row(c).FillWidth().MinHeight(theme.TouchTarget).Padding(4, 6, 4, 12).Gap(6).
+			Radius(16).Background(ex.BrandTint).Border(0.75, ex.Brand.Alpha(0.30)).
+			AlignItems(ui.Center).Children(func() {
+			reopenBtn := ui.Row(c.Key("briefing_mini_reopen")).Grow(1).Basis(0).MinHeight(theme.TouchTarget).
+				AlignItems(ui.Center).Gap(8).Role(ui.RoleButton).Label(reopenA11y)
+			reopenBtn.Children(func() {
+				ui.Box(c).Size(7, 7).Radius(3.5).Background(dotCol).Shrink(0)
+				theme.IconBox(c, 16, ex.BrandText, theme.IconHeadphones)
+				ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
+					ui.Text(c, title).FontSize(12.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+					ui.Text(c, chapter).FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+				})
+			})
+			if reopenBtn.Clicked() {
+				components.HapticLight()
+				s.briefingScr.Reopen()
+			}
+
+			toggleBtn := ui.Row(c.Key("briefing_mini_toggle")).Size(theme.TouchTarget, theme.TouchTarget).
+				AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+				Role(ui.RoleButton).Label(toggleA11y)
+			toggleBtn.Children(func() {
+				ui.Row(c).Size(34, 34).Radius(17).Background(t.Accent).
+					AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+					theme.IconBox(c, 14, t.AccentText, toggleIcon)
+				})
+			})
+			if toggleBtn.Clicked() {
+				components.HapticLight()
+				s.briefingScr.TogglePlayPause()
+			}
+
+			closeBtn := components.CompactIconButton(c, i18n.T("briefing.btn.close_mini"), theme.IconClose, false)
+			if closeBtn.Clicked() {
+				components.HapticLight()
+				s.briefingScr.StopMiniBar()
 			}
 		})
 	})

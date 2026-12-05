@@ -91,13 +91,14 @@ type FakeServer struct {
 	ObservedSecFetch   int
 	RequestedEndpoints []string
 
-	closed       bool
-	sseSubs      map[chan SSEFrame]struct{}
-	voiceSSESubs map[chan SSEFrame]struct{}
-	voiceState   *VoiceServerState
-	c2           *C2FakeServer
-	vnext        *VNextFakeState
-	beforeServe  func(w http.ResponseWriter, r *http.Request) bool
+	closed        bool
+	sseSubs       map[chan SSEFrame]struct{}
+	voiceSSESubs  map[chan SSEFrame]struct{}
+	voiceState    *VoiceServerState
+	briefingState *BriefingServerState
+	c2            *C2FakeServer
+	vnext         *VNextFakeState
+	beforeServe   func(w http.ResponseWriter, r *http.Request) bool
 }
 
 // SetBeforeServe installs an optional request interceptor invoked at the start
@@ -601,6 +602,8 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/v0/voice-sessions/") && strings.HasSuffix(path, "/events/stream") && r.Method == http.MethodGet:
 		f.handleVoiceSSE(w, r)
 	case f.serveVoiceRoute(w, r):
+		return
+	case f.serveBriefingRoute(w, r):
 		return
 	case path == "/v0/session" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		f.handleSession(w, r)

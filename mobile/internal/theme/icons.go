@@ -694,6 +694,86 @@ func IconSort(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.StrokePath(&bars, sw, color)
 }
 
+// IconHeadphones draws a crisp overhead band and twin earcups for Bot FM & Briefing.
+func IconHeadphones(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r) * 1.05
+	var band ui.Path
+	band.Cap(ui.RoundCap)
+	band.MoveTo(r.X+r.W*0.18, r.Y+r.H*0.56).
+		LineTo(r.X+r.W*0.18, r.Y+r.H*0.46).
+		QuadTo(r.X+r.W*0.18, r.Y+r.H*0.16, r.X+r.W*0.50, r.Y+r.H*0.16).
+		QuadTo(r.X+r.W*0.82, r.Y+r.H*0.16, r.X+r.W*0.82, r.Y+r.H*0.46).
+		LineTo(r.X+r.W*0.82, r.Y+r.H*0.56)
+	p.StrokePath(&band, sw, color)
+	cupW := r.W * 0.19
+	cupH := r.H * 0.30
+	p.Stroke(ui.Rect{X: r.X + r.W*0.14, Y: r.Y + r.H*0.52, W: cupW, H: cupH}, color, cupW*0.42, sw)
+	p.Stroke(ui.Rect{X: r.X + r.W*0.86 - cupW, Y: r.Y + r.H*0.52, W: cupW, H: cupH}, color, cupW*0.42, sw)
+}
+
+// IconPlay draws a balanced right-pointing play triangle.
+func IconPlay(p *ui.Painter, r ui.Rect, color ui.Color) {
+	var tri ui.Path
+	tri.MoveTo(r.X+r.W*0.30, r.Y+r.H*0.20).
+		LineTo(r.X+r.W*0.80, r.Y+r.H*0.50).
+		LineTo(r.X+r.W*0.30, r.Y+r.H*0.80).
+		Close()
+	p.FillPath(&tri, color)
+}
+
+// IconPause draws twin rounded vertical pause bars.
+func IconPause(p *ui.Painter, r ui.Rect, color ui.Color) {
+	barW := r.W * 0.18
+	barH := r.H * 0.56
+	topY := r.Y + (r.H-barH)/2
+	p.Fill(ui.Rect{X: r.X + r.W*0.27, Y: topY, W: barW, H: barH}, color, barW*0.35)
+	p.Fill(ui.Rect{X: r.X + r.W*0.55, Y: topY, W: barW, H: barH}, color, barW*0.35)
+}
+
+// IconSkipPrevious draws a previous-chapter bar and left-pointing triangle.
+func IconSkipPrevious(p *ui.Painter, r ui.Rect, color ui.Color) {
+	barW := r.W * 0.11
+	barH := r.H * 0.52
+	topY := r.Y + (r.H-barH)/2
+	p.Fill(ui.Rect{X: r.X + r.W*0.20, Y: topY, W: barW, H: barH}, color, barW*0.4)
+	var tri ui.Path
+	tri.MoveTo(r.X+r.W*0.78, r.Y+r.H*0.24).
+		LineTo(r.X+r.W*0.38, r.Y+r.H*0.50).
+		LineTo(r.X+r.W*0.78, r.Y+r.H*0.76).
+		Close()
+	p.FillPath(&tri, color)
+}
+
+// IconSkipNext draws a next-chapter right-pointing triangle and bar.
+func IconSkipNext(p *ui.Painter, r ui.Rect, color ui.Color) {
+	var tri ui.Path
+	tri.MoveTo(r.X+r.W*0.22, r.Y+r.H*0.24).
+		LineTo(r.X+r.W*0.62, r.Y+r.H*0.50).
+		LineTo(r.X+r.W*0.22, r.Y+r.H*0.76).
+		Close()
+	p.FillPath(&tri, color)
+	barW := r.W * 0.11
+	barH := r.H * 0.52
+	topY := r.Y + (r.H-barH)/2
+	p.Fill(ui.Rect{X: r.X + r.W*0.69, Y: topY, W: barW, H: barH}, color, barW*0.4)
+}
+
+// IconRewind draws twin crisp left-pointing rewind chevrons for -2s resume.
+func IconRewind(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r) * 1.05
+	var c1, c2 ui.Path
+	c1.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	c1.MoveTo(r.X+r.W*0.50, r.Y+r.H*0.26).
+		LineTo(r.X+r.W*0.24, r.Y+r.H*0.50).
+		LineTo(r.X+r.W*0.50, r.Y+r.H*0.74)
+	p.StrokePath(&c1, sw, color)
+	c2.Cap(ui.RoundCap).Join(ui.RoundJoin)
+	c2.MoveTo(r.X+r.W*0.78, r.Y+r.H*0.26).
+		LineTo(r.X+r.W*0.52, r.Y+r.H*0.50).
+		LineTo(r.X+r.W*0.78, r.Y+r.H*0.74)
+	p.StrokePath(&c2, sw, color)
+}
+
 // IconBox renders a sized icon inside a layout box.
 func IconBox(c *ui.Context, size float32, color ui.Color, draw IconFunc) ui.Element {
 	return ui.Box(c).Size(size, size).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
