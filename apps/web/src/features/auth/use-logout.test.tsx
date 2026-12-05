@@ -19,6 +19,13 @@ import {
 } from "vitest";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import {
+  dispatchBotFmActivityEvent,
+  enableBotFm,
+  getBotFmState,
+  resetBotFmForTest,
+  setBotFmAudioEngineLoaderForTest,
+} from "@/features/bot-fm/store";
 import { browserRoomMessageOutbox } from "@/features/rooms/chat/room-message-outbox";
 import {
   carriedMeetingSnapshot,
@@ -89,6 +96,7 @@ beforeEach(() => {
 
 afterEach(() => {
   releaseCarriedMeeting();
+  resetBotFmForTest();
   vi.restoreAllMocks();
   resetDesktopLocalSignInStateForTest();
 });
@@ -435,6 +443,45 @@ describe("useLogout", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(
       "/t/tenant-northstar/settings/account",
     );
+  });
+
+  it("stops active Bot FM audio and clears session notices on logout", async () => {
+    const stop = vi.fn();
+    setBotFmAudioEngineLoaderForTest(async () => ({
+      createBotFmAudioEngine: () => ({
+        start: vi.fn(async () => "playing" as const),
+        resume: vi.fn(async () => "playing" as const),
+        updateConfig: vi.fn(),
+        playEarcon: vi.fn(async () => "playing" as const),
+        playVoiceDrop: vi.fn(async () => true),
+        stop,
+        getStatus: () => "playing" as const,
+      }),
+    }));
+
+    await enableBotFm();
+    await dispatchBotFmActivityEvent({
+      kind: "working",
+      summary: "Private workspace activity",
+      nowMs: 1_700_000_000_000,
+    });
+    expect(getBotFmState().enabled).toBe(true);
+    expect(getBotFmState().lastEvent?.label).toBe("Private workspace activity");
+
+    const runtime = await testRuntime();
+    runtime.server.on("POST", "/v0/auth/logout", () => {
+      return new Response(null, { status: 204 });
+    });
+    renderLogout(runtime);
+    fireEvent.click(await screen.findByRole("button", { name: "Log out" }));
+
+    expect(await screen.findByText("Signed out")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(getBotFmState().enabled).toBe(false);
+    });
+    expect(getBotFmState().lastEvent).toBeNull();
+    expect(getBotFmState().lastDjDropText).toBeNull();
+    expect(stop).toHaveBeenCalled();
   });
 });
 async function testRuntime() {

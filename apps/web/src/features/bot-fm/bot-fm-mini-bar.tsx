@@ -7,6 +7,7 @@ import {
   VolumeHighIcon,
   VolumeMute01Icon,
 } from "@hugeicons/core-free-icons";
+import { useEffect, useRef } from "react";
 import { Link, useLocation } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -16,6 +17,7 @@ import { useT } from "@/i18n/use-translation";
 import { botFmMessages as m } from "./bot-fm.messages";
 import {
   dismissBotFmBar,
+  resetBotFmSession,
   resumeSuspendedBotFm,
   toggleBotFm,
   toggleBotFmMute,
@@ -44,6 +46,22 @@ export function BotFmMiniBar({
   const t = useT();
   const location = useLocation();
   const botFm = useBotFmState();
+  const prevTenantIdRef = useRef(tenantId);
+
+  // Stop audio and clear session notices when switching tenants or leaving the
+  // authenticated Room shell (logout, 401 redirect, or unmount).
+  useEffect(() => {
+    if (prevTenantIdRef.current !== tenantId) {
+      prevTenantIdRef.current = tenantId;
+      resetBotFmSession();
+    }
+  }, [tenantId]);
+
+  useEffect(() => {
+    return () => {
+      resetBotFmSession();
+    };
+  }, []);
 
   useBotFmEvents({
     tenantId,

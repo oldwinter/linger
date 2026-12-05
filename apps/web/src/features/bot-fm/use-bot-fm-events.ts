@@ -15,6 +15,7 @@ import {
 } from "./store";
 
 const SIGNAL_DEDUPE_WINDOW_MS = 1_500;
+const MAX_DEDUPE_ENTRIES = 64;
 
 interface CachedRoomActivity {
   readonly running_room_ids?: readonly string[];
@@ -124,6 +125,13 @@ export function useBotFmEvents({
       const now = Date.now();
       const prev = lastDispatchedRef.current.get(dedupeKey) ?? 0;
       if (now - prev < SIGNAL_DEDUPE_WINDOW_MS) return;
+      if (lastDispatchedRef.current.size >= MAX_DEDUPE_ENTRIES) {
+        for (const [key, ts] of lastDispatchedRef.current) {
+          if (now - ts >= SIGNAL_DEDUPE_WINDOW_MS) {
+            lastDispatchedRef.current.delete(key);
+          }
+        }
+      }
       lastDispatchedRef.current.set(dedupeKey, now);
 
       const room = roomId
@@ -211,12 +219,6 @@ export function useBotFmEvents({
       }
     };
 
-    const activityKeyPrefix = JSON.stringify([
-      "teamhub",
-      tenantId,
-      "room-activity",
-    ]);
-
     const initialActivity = queryClient.getQueryData<CachedRoomActivity>([
       "teamhub",
       tenantId,
@@ -226,7 +228,15 @@ export function useBotFmEvents({
 
     const unsubscribeCache = queryClient.getQueryCache().subscribe((event) => {
       if (event.type !== "updated") return;
-      if (JSON.stringify(event.query.queryKey) !== activityKeyPrefix) return;
+      const queryKey = event.query.queryKey;
+      if (
+        queryKey.length !== 3 ||
+        queryKey[0] !== "teamhub" ||
+        queryKey[1] !== tenantId ||
+        queryKey[2] !== "room-activity"
+      ) {
+        return;
+      }
       syncActivity(event.query.state.data as CachedRoomActivity | undefined);
     });
 

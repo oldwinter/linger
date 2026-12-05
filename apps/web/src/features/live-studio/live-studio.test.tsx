@@ -15,6 +15,7 @@ import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { LiveStudioPage } from "./live-studio-page";
+import { classifyDecisionRisk } from "./studio-approval-drawer";
 import type {
   LiveStudioSnapshotResponse,
   LiveStudioTimelapseResponse,
@@ -634,5 +635,288 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
 
     expect(await screen.findByTestId("live-studio-unavailable")).toBeVisible();
     expect(screen.getByTestId("timelapse-empty-state")).toBeVisible();
+  });
+
+  it("blocks blind 1-click approve for external_access_request, shell/write runtime_permission, sensitive reads, and connector_write", async () => {
+    const baseCard = {
+      card_type: "personal_notice" as const,
+      decision_id: "dec-check",
+      decision_owner: {
+        display_name: "Jenny",
+        id: "actor-human",
+        kind: "human" as const,
+      },
+      intent: "decision_requested" as const,
+      requester: {
+        display_name: "Pelican",
+        id: "actor-needs-you",
+        kind: "agent" as const,
+      },
+      status: "pending" as const,
+      title: "Review action",
+      version: 1,
+    };
+
+    // External access request must never be 1-click approved in the compact drawer.
+    expect(
+      classifyDecisionRisk({
+        ...baseCard,
+        external_access_request: {
+          agent_actor_id: "actor-needs-you",
+          agent_display_name: "Pelican",
+          external_display_name: "External User",
+          external_user_id: "ext-1",
+          message_preview: "Can you check production?",
+          prompt: "Allow Slack user?",
+          provider: "slack",
+          workspace_id: "ws-1",
+          workspace_name: "Partner Corp",
+        },
+        kind: "external_access_request",
+      }),
+    ).toBe("high");
+
+    // Non-strictly-read-only runtime_permission (shell, write_file, or chained commands) -> high.
+    expect(
+      classifyDecisionRisk({
+        ...baseCard,
+        kind: "runtime_permission",
+        runtime_permission: {
+          input: "ls -la",
+          kind: "code",
+          rationale: "List directory",
+          title: "Run shell command",
+          tool: "shell",
+        },
+      }),
+    ).toBe("high");
+    expect(
+      classifyDecisionRisk({
+        ...baseCard,
+        kind: "runtime_permission",
+        runtime_permission: {
+          input: '{"path":"src/index.ts","content":"x"}',
+          kind: "code",
+          rationale: "Write source file",
+          title: "Edit file",
+          tool: "write_file",
+        },
+      }),
+    ).toBe("high");
+
+    // Strictly read-only tool targeting normal path is standard, but sensitive paths or metachars are high.
+    expect(
+      classifyDecisionRisk({
+        ...baseCard,
+        kind: "runtime_permission",
+        runtime_permission: {
+          input: '{"path":"apps/web/src/app/router.tsx"}',
+          kind: "code",
+          rationale: "Read router config",
+          title: "Read file",
+          tool: "read_file",
+        },
+      }),
+    ).toBe("standard");
+    expect(
+      classifyDecisionRisk({
+        ...baseCard,
+        kind: "runtime_permission",
+        runtime_permission: {
+          input: '{"path":"~/.lingerx/credential.json"}',
+          kind: "code",
+          rationale: "Read file",
+          title: "Read credential",
+          tool: "read_file",
+        },
+      }),
+    ).toBe("high");
+    expect(
+      classifyDecisionRisk({
+        ...baseCard,
+        kind: "runtime_permission",
+        runtime_permission: {
+          input: '{"path":".env.production"}',
+          kind: "code",
+          rationale: "Read env",
+          title: "Read env",
+          tool: "read_file",
+        },
+      }),
+    ).toBe("high");
+
+    // Connector write without full payload preview in drawer -> high.
+    expect(
+      classifyDecisionRisk({
+        ...baseCard,
+        connector_write: {
+          account: "team@acme.example",
+          app: "linear",
+          can_remember: true,
+          input: '{"title":"Secret"}',
+          kind: "change",
+          title: "Create Linear issue",
+          tool: "create_issue",
+        },
+        kind: "connector_write",
+      }),
+    ).toBe("high");
+
+    // Render Live Studio drawer with external_access_request and verify Approve button is withheld.
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+        makeSevenStateSnapshot(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 1, snoozed: 0, waiting: 0 },
+        decisions: [
+          {
+            card: {
+              ...baseCard,
+              decision_id: "dec-standard-1",
+              decision_owner: {
+                display_name: "Jenny",
+                id: runtime.seed.identity.actors[0]!.id,
+                kind: "human",
+              },
+              external_access_request: {
+                agent_actor_id: "actor-needs-you",
+                agent_display_name: "Pelican",
+                external_display_name: "Alex",
+                external_user_id: "u-ext",
+                message_preview: "Please review Q4 numbers",
+                prompt: "Allow Slack access?",
+                provider: "slack",
+                workspace_id: "ws-ext",
+                workspace_name: "Acme Slack",
+              },
+              kind: "external_access_request",
+              title: "Allow external Slack access",
+            },
+            created_at: "2026-12-05T10:03:00Z",
+            decision_id: "dec-standard-1",
+            message_id: "msg-ext-1",
+            room_id: "room-launch",
+            room_kind: "room",
+            room_member_decision_allowed: false,
+            room_name: "launch",
+            snoozed: false,
+          },
+        ],
+        generated_at: "2026-12-05T10:03:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }));
+
+    renderStudio(runtime);
+    fireEvent.click(await screen.findByTestId("studio-desk-actor-needs-you"));
+    const drawer = await screen.findByTestId("live-studio-approval-drawer");
+    expect(
+      await within(drawer).findByTestId("high-risk-review-guard"),
+    ).toBeVisible();
+    expect(
+      within(drawer).queryByRole("button", { name: "Approve" }),
+    ).toBeNull();
+    expect(drawer).toHaveTextContent("slack · Alex @ Acme Slack · Pelican");
+  });
+
+  it("caches timelapse theme palette across rAF playback frames and avoids per-frame getComputedStyle calls", async () => {
+    const fakeCtx = {
+      arc: vi.fn(),
+      beginPath: vi.fn(),
+      clearRect: vi.fn(),
+      closePath: vi.fn(),
+      drawImage: vi.fn(),
+      ellipse: vi.fn(),
+      fill: vi.fn(),
+      fillRect: vi.fn(),
+      fillText: vi.fn(),
+      fillStyle: "",
+      font: "",
+      globalAlpha: 1,
+      lineCap: "butt",
+      lineTo: vi.fn(),
+      lineWidth: 1,
+      measureText: vi.fn(() => ({ width: 40 })),
+      moveTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      restore: vi.fn(),
+      save: vi.fn(),
+      setLineDash: vi.fn(),
+      stroke: vi.fn(),
+      strokeStyle: "",
+      textAlign: "left",
+      textBaseline: "top",
+    } as unknown as CanvasRenderingContext2D;
+
+    const getContextSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue(fakeCtx);
+    const getComputedStyleSpy = vi.spyOn(window, "getComputedStyle");
+
+    const queuedCallbacks: FrameRequestCallback[] = [];
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        queuedCallbacks.push(cb);
+        return queuedCallbacks.length;
+      });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    try {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server
+        .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+          makeSevenStateSnapshot(),
+        )
+        .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", ({ query }) =>
+          makeOvernightTimelapse(query.get("redact") !== "false"),
+        );
+
+      renderStudio(runtime);
+      await screen.findByTestId("timelapse-canvas");
+
+      // Start playback and advance 6 animation frames (~16ms each).
+      const rootComputedCalls = () =>
+        getComputedStyleSpy.mock.calls.filter(
+          ([element]) => element === document.documentElement,
+        ).length;
+      const playButton = screen.getByRole("button", { name: "Play replay" });
+      const computedBeforePlay = rootComputedCalls();
+      const drawImageBeforePlay = (
+        fakeCtx.drawImage as ReturnType<typeof vi.fn>
+      ).mock.calls.length;
+      fireEvent.click(playButton);
+
+      let ts = performance.now();
+      for (let i = 0; i < 6; i += 1) {
+        ts += 16;
+        const cb = queuedCallbacks.shift();
+        if (cb) {
+          act(() => {
+            cb(ts);
+          });
+        }
+      }
+
+      // Zero root getComputedStyle calls during rAF playback, while Canvas drew every frame via cached backdrop.
+      expect(rootComputedCalls()).toBe(computedBeforePlay);
+      expect(
+        (fakeCtx.drawImage as ReturnType<typeof vi.fn>).mock.calls.length,
+      ).toBeGreaterThanOrEqual(drawImageBeforePlay + 6);
+      expect(rafSpy).toHaveBeenCalled();
+
+      // Unrelated inline style mutation on <html> must not trigger theme recomputation.
+      act(() => {
+        document.documentElement.style.overflow = "hidden";
+      });
+      await Promise.resolve();
+      expect(rootComputedCalls()).toBe(computedBeforePlay);
+      document.documentElement.style.overflow = "";
+    } finally {
+      getContextSpy.mockRestore();
+      rafSpy.mockRestore();
+    }
   });
 });

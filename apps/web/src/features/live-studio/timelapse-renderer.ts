@@ -583,7 +583,9 @@ function drawWallClock(
 }
 
 export interface RenderTimelapseFrameOptions {
+  readonly anchors?: readonly DeskAnchor[];
   readonly aspectRatio: TimelapseAspectRatio;
+  readonly backdropCanvas?: HTMLCanvasElement | null;
   readonly data: LiveStudioTimelapseResponse;
   readonly height: number;
   readonly labels: TimelapseCanvasLabels;
@@ -591,6 +593,46 @@ export interface RenderTimelapseFrameOptions {
   readonly progress: number;
   readonly redact: boolean;
   readonly width: number;
+}
+
+function paintStudioBackdrop(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  palette: Pick<TimelapseThemePalette, "border" | "canvas">,
+): void {
+  const scale = Math.min(width, height) / 540;
+  ctx.fillStyle = palette.canvas;
+  ctx.fillRect(0, 0, width, height);
+
+  // Subtle architectural studio dot grid
+  const gridStep = Math.max(16, Math.round(28 * scale));
+  ctx.fillStyle = palette.border;
+  for (let gx = gridStep; gx < width; gx += gridStep) {
+    for (let gy = gridStep; gy < height; gy += gridStep) {
+      ctx.fillRect(gx, gy, 1.5, 1.5);
+    }
+  }
+}
+
+/**
+ * Pre-renders the static studio background and architectural dot grid onto an
+ * offscreen canvas so 60-120fps rAF frames blit once instead of issuing ~600
+ * `fillRect` calls per frame. Returns `null` when offscreen 2D canvas is unavailable.
+ */
+export function createTimelapseBackdropCanvas(
+  width: number,
+  height: number,
+  palette: Pick<TimelapseThemePalette, "border" | "canvas">,
+): HTMLCanvasElement | null {
+  if (typeof document === "undefined") return null;
+  const offscreen = document.createElement("canvas");
+  offscreen.width = width;
+  offscreen.height = height;
+  const offCtx = offscreen.getContext("2d");
+  if (!offCtx) return null;
+  paintStudioBackdrop(offCtx, width, height, palette);
+  return offscreen;
 }
 
 /**
@@ -603,7 +645,17 @@ export function renderTimelapseFrame(
   ctx: CanvasRenderingContext2D,
   options: RenderTimelapseFrameOptions,
 ): void {
-  const { aspectRatio, data, height, labels, palette, redact, width } = options;
+  const {
+    anchors: precomputedAnchors,
+    aspectRatio,
+    backdropCanvas,
+    data,
+    height,
+    labels,
+    palette,
+    redact,
+    width,
+  } = options;
   const p = clamp01(options.progress);
   const scale = Math.min(width, height) / 540;
   const isPortrait = aspectRatio === "9:16";
@@ -611,17 +663,11 @@ export function renderTimelapseFrame(
   ctx.save();
   ctx.clearRect(0, 0, width, height);
 
-  // Base background using live Town theme surface/canvas tokens
-  ctx.fillStyle = palette.canvas;
-  ctx.fillRect(0, 0, width, height);
-
-  // Subtle architectural studio dot grid
-  const gridStep = Math.max(16, Math.round(28 * scale));
-  ctx.fillStyle = palette.border;
-  for (let gx = gridStep; gx < width; gx += gridStep) {
-    for (let gy = gridStep; gy < height; gy += gridStep) {
-      ctx.fillRect(gx, gy, 1.5, 1.5);
-    }
+  // Base background + architectural studio dot grid (offscreen blit when cached)
+  if (backdropCanvas && typeof ctx.drawImage === "function") {
+    ctx.drawImage(backdropCanvas, 0, 0);
+  } else {
+    paintStudioBackdrop(ctx, width, height, palette);
   }
 
   // Night vs Dawn lighting wash derived from theme tokens
@@ -731,7 +777,9 @@ export function renderTimelapseFrame(
     ctx.restore();
   } else {
     // Act 2 & Act 3: Micro-office desks + real timeline events
-    const anchors = collectDeskAnchors(events, width, height, aspectRatio);
+    const anchors =
+      precomputedAnchors ??
+      collectDeskAnchors(events, width, height, aspectRatio);
     const anchorById = new Map(anchors.map((a) => [a.actorId, a]));
 
     // Draw each Agent workstation desk first so handoff arcs fly cleanly above cards

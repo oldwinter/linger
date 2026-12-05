@@ -160,9 +160,14 @@ export function readTimelapseThemePalette(
   };
 }
 
+function readThemeSignature(root: HTMLElement): string {
+  return `${root.getAttribute("data-theme") ?? ""}|${root.classList.contains("dark") ? "1" : "0"}`;
+}
+
 /**
- * Observes `data-theme` changes on `document.documentElement` so the timelapse
- * canvas repaints immediately when switching between Town Light and Town Dark.
+ * Observes theme attribute/class changes on `document.documentElement` so the
+ * timelapse canvas repaints immediately when switching between Town Light and
+ * Town Dark without reacting to unrelated inline style or layout mutations.
  */
 export function subscribeThemePaletteChanges(onChange: () => void): () => void {
   if (
@@ -171,11 +176,16 @@ export function subscribeThemePaletteChanges(onChange: () => void): () => void {
   ) {
     return () => {};
   }
+  const root = document.documentElement;
+  let lastSignature = readThemeSignature(root);
   const observer = new MutationObserver(() => {
+    const nextSignature = readThemeSignature(root);
+    if (nextSignature === lastSignature) return;
+    lastSignature = nextSignature;
     onChange();
   });
-  observer.observe(document.documentElement, {
-    attributeFilter: ["data-theme", "class", "style"],
+  observer.observe(root, {
+    attributeFilter: ["data-theme", "class"],
     attributes: true,
   });
   return () => observer.disconnect();

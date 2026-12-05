@@ -2,6 +2,8 @@
 import { encodeGif89a, type GifFrameInput } from "./gif-encoder";
 import type { TimelapseThemePalette } from "./timelapse-palette";
 import {
+  collectDeskAnchors,
+  createTimelapseBackdropCanvas,
   renderTimelapseFrame,
   TIMELAPSE_DIMENSIONS,
   TIMELAPSE_EXPORT_DIMENSIONS,
@@ -75,12 +77,17 @@ export async function exportTimelapseGif(
     throw new Error("Could not acquire 2D canvas context for GIF export.");
   }
 
+  const anchors = collectDeskAnchors(data.events, width, height, aspectRatio);
+  const backdropCanvas = createTimelapseBackdropCanvas(width, height, palette);
+
   const frames: GifFrameInput[] = [];
   for (let index = 0; index < GIF_FRAME_COUNT; index += 1) {
     throwIfAborted(signal);
     const progress = index / (GIF_FRAME_COUNT - 1);
     renderTimelapseFrame(ctx, {
+      anchors,
       aspectRatio,
+      backdropCanvas,
       data,
       height,
       labels,
@@ -172,11 +179,20 @@ export async function exportTimelapseWebm(
     }
   };
 
+  const recorderState: { error: Error | null } = { error: null };
   const stopped = new Promise<Blob>((resolve, reject) => {
-    recorder.onerror = () =>
-      reject(new Error("MediaRecorder failed while recording WebM."));
+    recorder.onerror = () => {
+      const error = new Error("MediaRecorder failed while recording WebM.");
+      recorderState.error = error;
+      reject(error);
+    };
     recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
   });
+  // Guard against unhandled rejections if MediaRecorder fails during the frame loop or abort.
+  stopped.catch(() => {});
+
+  const anchors = collectDeskAnchors(data.events, width, height, aspectRatio);
+  const backdropCanvas = createTimelapseBackdropCanvas(width, height, palette);
 
   recorder.start(250);
   const startedAtMs = now();
@@ -184,9 +200,12 @@ export async function exportTimelapseWebm(
   try {
     for (let index = 0; index < WEBM_FRAME_COUNT; index += 1) {
       throwIfAborted(signal);
+      if (recorderState.error) throw recorderState.error;
       const progress = index / (WEBM_FRAME_COUNT - 1);
       renderTimelapseFrame(ctx, {
+        anchors,
         aspectRatio,
+        backdropCanvas,
         data,
         height,
         labels,

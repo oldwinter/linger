@@ -36,41 +36,69 @@ import type {
   LiveStudioSnapshotResponse,
 } from "./types";
 
-const HIGH_RISK_SHELL_PATTERN =
-  /\b(?:rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r|git\s+push\b[^\n]*--force|drop\s+table|sudo\b|chmod\s+777|mkfs\b|dd\s+if=)\b/iu;
+const READ_ONLY_RUNTIME_TOOLS = new Set([
+  "find_by_name",
+  "glob",
+  "grep_search",
+  "list_dir",
+  "list_files",
+  "ls",
+  "read",
+  "read_file",
+  "search_files",
+  "view_file",
+]);
+
+const SENSITIVE_PATH_OR_SECRET_PATTERN =
+  /(?:^|[\s"'`=/\\:])(?:\.env(?:\.[^/\s"'`]+)?|credentials?\.json|\.lingerx\b|\.orca\b|\.ssh\b|\.gnupg\b|\.kube\b|\.netrc\b|keychains?\b|id_rsa\b|id_ed25519\b|\.npmrc\b|\.pypirc\b|\.git-credentials\b|\/etc\/shadow\b)|(?:\.(?:pem|key|p8|p12)\b)/iu;
+
+const SHELL_CONTROL_METACHAR_PATTERN = /(?:&&|\|\||[;|`<>]|\$\(|[\r\n])/u;
 
 /**
- * Classifies whether a pending decision is safe for 1-click in-place approval
- * inside Live Studio, or high-risk and must be reviewed in the full Room/Diff.
+ * Fail-closed classification determining whether a pending decision is safe
+ * for 1-click in-place approval inside Live Studio, or high-risk and must be
+ * reviewed with its full payload in the Room.
  */
-function classifyDecisionRisk(card: DecisionMessageCard): DecisionRiskLevel {
+export function classifyDecisionRisk(
+  card: DecisionMessageCard,
+): DecisionRiskLevel {
   if (card.kind === "runtime_permission") {
     const perm = card.runtime_permission;
     if (
       !perm ||
-      perm.kind === "gui" ||
+      perm.kind !== "code" ||
       Boolean(perm.patch) ||
       Boolean(perm.script) ||
       Boolean(perm.computer_app) ||
-      HIGH_RISK_SHELL_PATTERN.test(perm.input)
+      Boolean(perm.page) ||
+      Boolean(perm.screenshot)
+    ) {
+      return "high";
+    }
+    const normalizedTool = perm.tool.trim().toLowerCase();
+    if (!READ_ONLY_RUNTIME_TOOLS.has(normalizedTool)) {
+      return "high";
+    }
+    const rawInput = perm.input ?? "";
+    if (
+      SHELL_CONTROL_METACHAR_PATTERN.test(rawInput) ||
+      SENSITIVE_PATH_OR_SECRET_PATTERN.test(rawInput)
     ) {
       return "high";
     }
     return "standard";
   }
 
-  if (card.kind === "connector_write") {
-    const write = card.connector_write;
-    if (!write || write.kind === "message" || write.can_remember === false) {
-      return "high";
-    }
-    return "standard";
-  }
-
+  // External writes and external access grants hide full recipients/identities
+  // in the compact studio drawer and must always be reviewed in the full Room.
   if (
-    card.kind === "room_creation" ||
+    card.kind === "connector_write" ||
     card.kind === "external_access_request"
   ) {
+    return "high";
+  }
+
+  if (card.kind === "room_creation") {
     return "standard";
   }
 
@@ -93,8 +121,16 @@ function summarizeDecisionCard(card: DecisionMessageCard): string {
   if (card.room_creation?.description) {
     return card.room_creation.description;
   }
-  if (card.external_access_request?.message_preview) {
-    return card.external_access_request.message_preview;
+  if (card.external_access_request) {
+    const req = card.external_access_request;
+    const workspace = req.workspace_name || req.workspace_id;
+    const identity = `${req.external_display_name}${workspace ? ` @ ${workspace}` : ""}`;
+    const summaryParts = [req.provider, identity, req.agent_display_name]
+      .filter(Boolean)
+      .join(" · ");
+    return req.message_preview
+      ? `${summaryParts}: ${req.message_preview}`
+      : summaryParts;
   }
   return card.title;
 }
