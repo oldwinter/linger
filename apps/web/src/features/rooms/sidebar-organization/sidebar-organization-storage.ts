@@ -235,7 +235,6 @@ export function useRoomSidebarOrganization(
       ? state.value
       : readRoomSidebarOrganization(accountId);
   const latestRef = useRef<RoomSidebarOrganization>(currentValue);
-  latestRef.current = currentValue;
 
   useEffect(() => {
     const refresh = () => {
