@@ -25,7 +25,8 @@ func probeBYORAuthentication(kind string) func(context.Context, string, map[stri
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, boundedAuthTimeout(timeout))
 		defer cancel()
-		probe, err := native.ProbeBYORACP(probeCtx, kind, native.NewInvocation(executable, nil).WithEnvironment(environment))
+		scoped := scrubBYORUnrelatedSecrets(kind, environment)
+		probe, err := native.ProbeBYORACP(probeCtx, kind, native.NewInvocation(executable, nil).WithEnvironment(scoped))
 		if err != nil {
 			slog.Warn("runner.runtime_auth.probe_failed", "runtime_type", kind, "error", redact.Text(err.Error()))
 			message := spec.DisplayName + " authentication could not be verified"
@@ -51,7 +52,8 @@ func probeBYORAuthentication(kind string) func(context.Context, string, map[stri
 
 // byorLiveReply runs the live-check prompt through a BYOR ACP runtime in HOME.
 func byorLiveReply(ctx context.Context, kind, executable string, environment map[string]string, timeout time.Duration) (string, error) {
-	backend, err := native.Open(kind, native.Profile{Program: executable, Env: environment})
+	scoped := scrubBYORUnrelatedSecrets(kind, environment)
+	backend, err := native.Open(kind, native.Profile{Program: executable, Env: scoped})
 	if err != nil {
 		return "", err
 	}

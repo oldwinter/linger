@@ -78,3 +78,65 @@ func TestLiveRunnerEnforcesReadOnlySweepPolicyModeFailClosed(t *testing.T) {
 		t.Fatalf("ErrComputerOffline identity failed")
 	}
 }
+
+func TestRuntimeSecurityCapabilitiesAndLookAroundFailClosedGate(t *testing.T) {
+	t.Parallel()
+
+	all := AllRuntimeSecurityCapabilities()
+	if len(all) != 8 {
+		t.Fatalf("len(AllRuntimeSecurityCapabilities()) = %d, want 8", len(all))
+	}
+
+	wantHardEnforced := map[string]bool{
+		"codex":       true,
+		"claude":      true,
+		"pi":          true,
+		"antigravity": true,
+		"gemini":      false,
+		"cursor":      false,
+		"opencode":    false,
+		"hermes":      false,
+	}
+
+	for _, caps := range all {
+		want, ok := wantHardEnforced[caps.RuntimeType]
+		if !ok {
+			t.Fatalf("unexpected runtime type %q in capability table", caps.RuntimeType)
+		}
+		if !caps.IsolatedHome {
+			t.Fatalf("runtime %q expected IsolatedHome=true", caps.RuntimeType)
+		}
+		if !caps.ForcedApprovalFlags {
+			t.Fatalf("runtime %q expected ForcedApprovalFlags=true", caps.RuntimeType)
+		}
+		if caps.ReadOnlySweepHardEnforced != want {
+			t.Fatalf("runtime %q ReadOnlySweepHardEnforced = %v, want %v", caps.RuntimeType, caps.ReadOnlySweepHardEnforced, want)
+		}
+		lookedUp, found := LookupRuntimeSecurityCapabilities(strings.ToUpper(caps.RuntimeType))
+		if !found || lookedUp.RuntimeType != caps.RuntimeType {
+			t.Fatalf("LookupRuntimeSecurityCapabilities(%q) = (%+v, %v)", caps.RuntimeType, lookedUp, found)
+		}
+
+		err := ValidateLookAroundRuntime(caps.RuntimeType)
+		if want {
+			if err != nil {
+				t.Fatalf("ValidateLookAroundRuntime(%q) unexpected error: %v", caps.RuntimeType, err)
+			}
+		} else {
+			if !errors.Is(err, ErrForbidden) {
+				t.Fatalf("ValidateLookAroundRuntime(%q) err = %v, want ErrForbidden", caps.RuntimeType, err)
+			}
+			if !strings.Contains(err.Error(), ErrCodeLookAroundRuntimeUnsupported) {
+				t.Fatalf("ValidateLookAroundRuntime(%q) err = %q, missing code %q", caps.RuntimeType, err.Error(), ErrCodeLookAroundRuntimeUnsupported)
+			}
+		}
+	}
+
+	// Unknown and empty runtimes must fail closed.
+	for _, unknown := range []string{"", "   ", "custom-acp", "agent"} {
+		err := ValidateLookAroundRuntime(unknown)
+		if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), ErrCodeLookAroundRuntimeUnsupported) {
+			t.Fatalf("ValidateLookAroundRuntime(%q) = %v, want ErrForbidden with %s", unknown, err, ErrCodeLookAroundRuntimeUnsupported)
+		}
+	}
+}

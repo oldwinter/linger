@@ -71,6 +71,38 @@ func TestLoadRejectsCredentialForAnotherComputer(t *testing.T) {
 	}
 }
 
+func TestLoadValidatesEnvPassthrough(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Chmod(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(root, "token")
+	if err := os.WriteFile(tokenPath, []byte(testToken("computer-1", "tenant-1", "owner-1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(root, "computer.json")
+
+	valid := fmt.Sprintf(`{"runner_id":"computer-1","display_name":"Computer","gateway":{"url":"wss://agent.example.test/v1/runner-gateway","token_file":%q},"state_directory":%q,"env_passthrough":["CUSTOM_TOOL_ENDPOINT"],"workspace_grants":[]}`, tokenPath, root)
+	if err := os.WriteFile(configPath, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(configPath, nil)
+	if err != nil {
+		t.Fatalf("Load valid env_passthrough: %v", err)
+	}
+	if len(cfg.EnvPassthrough) != 1 || cfg.EnvPassthrough[0] != "CUSTOM_TOOL_ENDPOINT" {
+		t.Fatalf("EnvPassthrough = %v, want [CUSTOM_TOOL_ENDPOINT]", cfg.EnvPassthrough)
+	}
+
+	invalid := fmt.Sprintf(`{"runner_id":"computer-1","display_name":"Computer","gateway":{"url":"wss://agent.example.test/v1/runner-gateway","token_file":%q},"state_directory":%q,"env_passthrough":["LINGER_GATEWAY_TOKEN"],"workspace_grants":[]}`, tokenPath, root)
+	if err := os.WriteFile(configPath, []byte(invalid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(configPath, nil); err == nil {
+		t.Fatal("control-plane key in env_passthrough was accepted")
+	}
+}
+
 func testToken(computerID, tenantID, ownerID string) string {
 	payload := fmt.Sprintf(`{"v":1,"runner_id":%q,"tenant_owners":[{"tenant_id":%q,"owner_actor_id":%q}]}`, computerID, tenantID, ownerID)
 	return "sr1." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".signature"

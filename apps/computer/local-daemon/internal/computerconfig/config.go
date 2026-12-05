@@ -32,8 +32,11 @@ type Config struct {
 	// PreferredRuntime is the Runtime the person chose at installation, or
 	// empty when the installer chose none.
 	PreferredRuntime string
-	WorkspaceGrants  []WorkspaceGrant
-	Owners           []Owner
+	// EnvPassthrough lists explicit non-control-plane environment variable
+	// names the user opted into forwarding to Runtime subprocesses.
+	EnvPassthrough  []string
+	WorkspaceGrants []WorkspaceGrant
+	Owners          []Owner
 	// Desktop is set when the Linger Desktop app runs this Daemon as its child.
 	Desktop *Desktop
 	// LocalModels locates the localmodels tool the installer prepared; nil
@@ -85,6 +88,7 @@ type encodedConfig struct {
 	RuntimePaths        map[string]string   `json:"runtime_paths,omitempty"`
 	EnabledRuntimes     json.RawMessage     `json:"enabled_runtimes,omitempty"`
 	PreferredRuntime    string              `json:"preferred_runtime,omitempty"`
+	EnvPassthrough      []string            `json:"env_passthrough,omitempty"`
 	WorkspaceGrants     []WorkspaceGrant    `json:"workspace_grants"`
 	CredentialExpiresAt string              `json:"credential_expires_at,omitempty"`
 	Codex               *encodedCodex       `json:"codex,omitempty"`
@@ -214,6 +218,9 @@ func Load(path string, environment map[string]string) (Config, error) {
 			return Config{}, errors.New("preferred_runtime must be an enabled supported Runtime")
 		}
 	}
+	if err := ValidateEnvPassthrough(value.EnvPassthrough); err != nil {
+		return Config{}, err
+	}
 	seenGrants := make(map[string]struct{})
 	for index := range value.WorkspaceGrants {
 		grant := &value.WorkspaceGrants[index]
@@ -235,6 +242,7 @@ func Load(path string, environment map[string]string) (Config, error) {
 		GatewayURL: value.Gateway.URL, GatewayToken: token, CodexAuthFile: codexAuthFile(value.Codex), StateDirectory: value.StateDirectory,
 		RuntimePaths:    value.RuntimePaths,
 		EnabledRuntimes: enabledRuntimes, PreferredRuntime: value.PreferredRuntime,
+		EnvPassthrough:  slices.Clone(value.EnvPassthrough),
 		WorkspaceGrants: value.WorkspaceGrants, Owners: owners, Desktop: desktop, LocalModels: localModels,
 	}, nil
 }

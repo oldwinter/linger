@@ -376,6 +376,11 @@ func (e Executor) Start(ctx context.Context, spec OperationSpec, emit EmitFunc) 
 	if spec.WorkingDirectory == "" {
 		return nil, errors.New("working directory is required")
 	}
+	if permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep {
+		if err := ValidateReadOnlySweepRuntime(spec.Provider); err != nil {
+			return nil, err
+		}
+	}
 	if spec.OperationKind == "run.start" && e.SubscriptionPool != nil && IsSubscriptionRuntime(spec.Provider) && e.SubscriptionPool.HasProfiles(spec.Provider) {
 		return e.startWithSubscriptionPool(ctx, spec, emit)
 	}
@@ -559,6 +564,17 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if logger == nil {
 		logger = slog.Default()
 	}
+	readOnlySweep := permission.PolicyModeFromEnv(spec.Environment) == permission.PolicyModeReadOnlySweep
+	if readOnlySweep {
+		if err := ValidateReadOnlySweepRuntime(spec.Provider); err != nil {
+			return nil, err
+		}
+		spec.PermissionReview = true
+		spec.WithoutNativeWebTools = true
+		spec.MCPConfig = nil
+		spec.MCPRelays = nil
+		spec.TrustedLocalMCPTools = nil
+	}
 	// An MCP or provider prepare resolves the authorization of the reviewed run
 	// it precedes, so its Claude argv and Codex hook match that run's.
 	authorization := spec
@@ -575,12 +591,18 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	}
 	var claudePolicy *native.ClaudeToolPolicy
 	if spec.Provider == "claude" {
-		claudePolicy = &native.ClaudeToolPolicy{Workspace: spec.WorkingDirectory, SkillNames: append([]string{}, spec.ClaudeSkillNames...)}
+		claudePolicy = &native.ClaudeToolPolicy{
+			Workspace:     spec.WorkingDirectory,
+			SkillNames:    append([]string{}, spec.ClaudeSkillNames...),
+			ReadOnlySweep: readOnlySweep,
+		}
 		claudePolicy.MCPToolNames = append([]string(nil), spec.TrustedLocalMCPTools...)
 		if authorization.ReviewsPermissions() {
 			claudePolicy.ReviewPermissions = true
-			claudePolicy.AllowRules = permission.ClaudeAllowRules(teamhubCommands)
-			claudePolicy.AllowRules = append(claudePolicy.AllowRules, permission.ClaudeSharedTaskRules(spec.SharedTask.WritableTaskRoot, spec.SharedTask.ReadableTasksRoot)...)
+			if !readOnlySweep {
+				claudePolicy.AllowRules = permission.ClaudeAllowRules(teamhubCommands)
+				claudePolicy.AllowRules = append(claudePolicy.AllowRules, permission.ClaudeSharedTaskRules(spec.SharedTask.WritableTaskRoot, spec.SharedTask.ReadableTasksRoot)...)
+			}
 		}
 		var relays []struct {
 			Name      string   `json:"name"`
@@ -692,6 +714,23 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		}
 		runtimeHome = antigravityHome
 	}
+	if e.RuntimeHomeRoot != "" && native.IsBYORACPRuntime(spec.Provider) {
+		byorHome, byorOverrides, byorErr := localworkspace.PrepareBYORRuntimeHome(ctx, e.RuntimeHomeRoot, environment, localworkspace.RuntimeHomeIdentity{
+			TenantID: spec.TenantID, OwnerActorID: spec.OwnerActorID, AgentID: spec.AgentID,
+			ScopeID: spec.ScopeID, ProviderType: spec.Provider,
+		})
+		if byorErr != nil {
+			if operationTemp != nil {
+				_ = operationTemp.Close()
+			}
+			return nil, byorErr
+		}
+		runtimeHome = byorHome
+		environment = localworkspace.ApplyIsolatedVars(environment, byorOverrides)
+	}
+	if native.IsBYORACPRuntime(spec.Provider) {
+		environment = scrubBYORUnrelatedSecrets(spec.Provider, environment)
+	}
 	var codexConfigArgs []string
 	var codexConfigDigest string
 	// A resident process serves only the Skills the Daemon delivered to it.
@@ -712,7 +751,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			// managed hooks as that Run; the binding fingerprint covers them. The
 			// Run's MCP servers are attached when it adopts the process.
 			if capabilityErr == nil && (authorization.ReviewsPermissions() || authorization.UsesStopHook()) {
-				codexHook, mcpConfig, capabilityErr = prepareCodexHooks(runtimeHome.Path, teamhubCommands, mcpConfig, authorization.ReviewsPermissions(), authorization.UsesStopHook())
+				codexHook, mcpConfig, capabilityErr = prepareCodexHooks(runtimeHome.Path, teamhubCommands, mcpConfig, authorization.ReviewsPermissions(), authorization.UsesStopHook(), readOnlySweep)
 			}
 
 		case "claude":
@@ -822,6 +861,10 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			reviewer = &permission.Reviewer{Requester: bridge, TeamHubCommands: teamhubCommands, ScriptScope: permission.ScriptScope(spec.AgentID, spec.ScopeID), LocalEvidence: spec.LocalEvidence, LocalAllowed: spec.LocalAllowed, ResolveComputerTarget: spec.ResolveComputerTarget, Environment: permission.Environment{
 				RuntimeVersion: spec.CodexVersion, Platform: runtime.GOOS, Workspace: spec.WorkingDirectory,
 			}}
+			if readOnlySweep {
+				reviewer.Mode = permission.PolicyModeReadOnlySweep
+				reviewer.Environment.PolicyMode = permission.PolicyModeReadOnlySweep
+			}
 		}
 		var stopHook native.StopHookFunc
 		if spec.UsesStopHook() {
@@ -1192,9 +1235,13 @@ func codexDirectLocalTools(mcpConfig json.RawMessage, localTools []string) (json
 // prepareCodexHooks readies a Context's CODEX_HOME for managed Codex hooks:
 // when review is enabled, execpolicy rules and MCP prompt overrides; for either
 // review or stop hooks, the loopback Daemon hook endpoint and config.
-func prepareCodexHooks(codexHome string, teamhubCommands []permission.TeamHubCommand, mcpConfig json.RawMessage, review, stop bool) (*permission.CodexHook, json.RawMessage, error) {
+func prepareCodexHooks(codexHome string, teamhubCommands []permission.TeamHubCommand, mcpConfig json.RawMessage, review, stop, readOnlySweep bool) (*permission.CodexHook, json.RawMessage, error) {
 	if review {
-		if err := permission.CodexWriteRules(codexHome, permission.CodexRules(teamhubCommands)); err != nil {
+		rules := permission.CodexRules(teamhubCommands)
+		if readOnlySweep {
+			rules = permission.CodexReadOnlySweepRules()
+		}
+		if err := permission.CodexWriteRules(codexHome, rules); err != nil {
 			return nil, nil, fmt.Errorf("write Codex permission rules: %w", err)
 		}
 		var err error
@@ -1217,6 +1264,63 @@ func prepareCodexHooks(codexHome string, teamhubCommands []permission.TeamHubCom
 		ReviewPermissions: review,
 		StopHook:          stop,
 	}, mcpConfig, nil
+}
+
+var byorAlwaysScrubbedSecretKeys = map[string]struct{}{
+	"AWS_ACCESS_KEY_ID":              {},
+	"AWS_SECRET_ACCESS_KEY":          {},
+	"AWS_SESSION_TOKEN":              {},
+	"AWS_SECURITY_TOKEN":             {},
+	"GITHUB_TOKEN":                   {},
+	"GH_TOKEN":                       {},
+	"GITLAB_TOKEN":                   {},
+	"NPM_TOKEN":                      {},
+	"PYPI_TOKEN":                     {},
+	"GOOGLE_APPLICATION_CREDENTIALS": {},
+	"DOCKER_AUTH_CONFIG":             {},
+	"OPENAI_API_KEY":                 {},
+	"ANTHROPIC_API_KEY":              {},
+	"AZURE_OPENAI_API_KEY":           {},
+}
+
+// scrubBYORUnrelatedSecrets enforces per-runtime credential scoping for BYOR
+// ACP subprocesses: only the selected runtime's own declared APIKeyEnv entries
+// may pass through, while unrelated cloud/Git/provider keys are removed.
+func scrubBYORUnrelatedSecrets(providerType string, vars map[string]string) map[string]string {
+	if len(vars) == 0 {
+		return vars
+	}
+	allowedForSelf := map[string]struct{}{}
+	otherBYORKeys := map[string]struct{}{}
+	for _, spec := range native.BYORSpecs {
+		for _, key := range spec.APIKeyEnv {
+			upper := strings.ToUpper(key)
+			if spec.Kind == providerType {
+				allowedForSelf[upper] = struct{}{}
+			} else {
+				otherBYORKeys[upper] = struct{}{}
+			}
+		}
+	}
+	out := make(map[string]string, len(vars))
+	for k, v := range vars {
+		upper := strings.ToUpper(k)
+		if _, own := allowedForSelf[upper]; own {
+			out[k] = v
+			continue
+		}
+		if _, other := otherBYORKeys[upper]; other {
+			continue
+		}
+		if _, blocked := byorAlwaysScrubbedSecretKeys[upper]; blocked {
+			continue
+		}
+		if strings.HasPrefix(upper, "AWS_") {
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }
 
 // ReviewsPermissions reports whether this Operation answers the Runtime's own

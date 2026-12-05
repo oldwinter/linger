@@ -1,0 +1,244 @@
+package sandbox
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type sandboxProbeRequest struct {
+	Policy            Policy `json:"policy"`
+	ApplyInProcess    bool   `json:"apply_in_process"`
+	ManagedHookFile   string `json:"managed_hook_file"`
+	ManagedHookDir    string `json:"managed_hook_dir"`
+	SensitiveKeyFile  string `json:"sensitive_key_file"`
+	WorkspaceDir      string `json:"workspace_dir"`
+	OperationTempDir  string `json:"operation_temp_dir"`
+	ExpectChmodDenied bool   `json:"expect_chmod_denied"`
+}
+
+type sandboxProbeReport struct {
+	ReadHookErr       string `json:"read_hook_err,omitempty"`
+	WriteHookErr      string `json:"write_hook_err,omitempty"`
+	WriteHookPerm     bool   `json:"write_hook_perm"`
+	CreateInHookErr   string `json:"create_in_hook_err,omitempty"`
+	CreateInHookPerm  bool   `json:"create_in_hook_perm"`
+	ChmodHookErr      string `json:"chmod_hook_err,omitempty"`
+	ChmodHookPerm     bool   `json:"chmod_hook_perm"`
+	ReadSSHKeyErr     string `json:"read_ssh_key_err,omitempty"`
+	ReadSSHKeyPerm    bool   `json:"read_ssh_key_perm"`
+	WriteWorkspaceErr string `json:"write_workspace_err,omitempty"`
+	WriteWorkspacePrm bool   `json:"write_workspace_perm"`
+	WriteOpTempErr    string `json:"write_op_temp_err,omitempty"`
+	ApplyErr          string `json:"apply_err,omitempty"`
+}
+
+func isPermissionErrno(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM)
+}
+
+// TestSandboxHelperProcess runs inside an isolated child process to verify real
+// kernel-level EACCES/EPERM enforcement under macOS Seatbelt or Linux Landlock.
+func TestSandboxHelperProcess(t *testing.T) {
+	rawReq := os.Getenv("LINGER_SANDBOX_TEST_REQUEST")
+	if rawReq == "" {
+		return
+	}
+	var req sandboxProbeRequest
+	if err := json.Unmarshal([]byte(rawReq), &req); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid probe request: %v\n", err)
+		os.Exit(2)
+	}
+	var report sandboxProbeReport
+	if req.ApplyInProcess {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := ApplyCurrentProcess(req.Policy); err != nil {
+			report.ApplyErr = err.Error()
+			_ = json.NewEncoder(os.Stdout).Encode(report)
+			os.Exit(0)
+		}
+	}
+
+	if _, err := os.ReadFile(req.ManagedHookFile); err != nil {
+		report.ReadHookErr = err.Error()
+	}
+	if err := os.WriteFile(req.ManagedHookFile, []byte(`{"tampered":true}`), 0o600); err != nil {
+		report.WriteHookErr = err.Error()
+		report.WriteHookPerm = isPermissionErrno(err)
+	}
+	if err := os.WriteFile(filepath.Join(req.ManagedHookDir, "injected.json"), []byte(`{}`), 0o600); err != nil {
+		report.CreateInHookErr = err.Error()
+		report.CreateInHookPerm = isPermissionErrno(err)
+	}
+	if req.ExpectChmodDenied {
+		if err := os.Chmod(req.ManagedHookFile, 0o600); err != nil {
+			report.ChmodHookErr = err.Error()
+			report.ChmodHookPerm = isPermissionErrno(err)
+		}
+	}
+	if _, err := os.ReadFile(req.SensitiveKeyFile); err != nil {
+		report.ReadSSHKeyErr = err.Error()
+		report.ReadSSHKeyPerm = isPermissionErrno(err)
+	}
+	if err := os.WriteFile(filepath.Join(req.WorkspaceDir, "escape.txt"), []byte("mutated"), 0o600); err != nil {
+		report.WriteWorkspaceErr = err.Error()
+		report.WriteWorkspacePrm = isPermissionErrno(err)
+	}
+	if err := os.WriteFile(filepath.Join(req.OperationTempDir, "scratch.txt"), []byte("ok"), 0o600); err != nil {
+		report.WriteOpTempErr = err.Error()
+	}
+
+	_ = json.NewEncoder(os.Stdout).Encode(report)
+	os.Exit(0)
+}
+
+func TestPolicyValidationAndDefaults(t *testing.T) {
+	home := t.TempDir()
+	sensitive := DefaultSensitivePaths(home)
+	if len(sensitive) < 6 {
+		t.Fatalf("DefaultSensitivePaths(%q) = %v, want at least 6 paths", home, sensitive)
+	}
+	foundSSH := false
+	for _, p := range sensitive {
+		if p == filepath.Join(home, ".ssh") {
+			foundSSH = true
+		}
+	}
+	if !foundSSH {
+		t.Fatalf("DefaultSensitivePaths missing .ssh: %v", sensitive)
+	}
+
+	p := ReadOnlySweepPolicy(home, filepath.Join(home, "ws"), filepath.Join(home, "tmp"), filepath.Join(home, "hooks"))
+	if err := p.Validate(); err != nil {
+		t.Fatalf("ReadOnlySweepPolicy.Validate: %v", err)
+	}
+
+	for _, bad := range []Policy{
+		{ReadOnlyPaths: []string{"relative/path"}},
+		{WritablePaths: []string{""}},
+		{DeniedPaths: []string{filepath.Join(home, "bad\npath")}},
+		{ReadablePaths: []string{filepath.Join(home, "bad\x00path")}},
+	} {
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("expected Policy.Validate to fail for %+v", bad)
+		}
+	}
+}
+
+func TestSandboxEnforcesReadOnlyManagedHooksAndBlocksSensitiveSSHRead(t *testing.T) {
+	caps := Probe()
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		if caps.Available {
+			t.Fatalf("unexpected available sandbox on %s: %+v", runtime.GOOS, caps)
+		}
+		return
+	}
+	if !caps.Available {
+		t.Skipf("OS sandbox unavailable in this environment: %s", caps.DegradedReason)
+	}
+
+	root := t.TempDir()
+	fakeHome := filepath.Join(root, "fake-home")
+	sshDir := filepath.Join(fakeHome, ".ssh")
+	hookDir := filepath.Join(root, "managed-hooks")
+	wsDir := filepath.Join(root, "workspace")
+	opTemp := filepath.Join(root, "op-temp")
+	for _, dir := range []string{sshDir, hookDir, wsDir, opTemp} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sshKey := filepath.Join(sshDir, "id_test")
+	if err := os.WriteFile(sshKey, []byte("simulated-ssh-private-key-fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hookFile := filepath.Join(hookDir, "hooks.json")
+	if err := os.WriteFile(hookFile, []byte(`{"PreToolUse":[{"matcher":"*"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wsFile := filepath.Join(wsDir, "README.md")
+	if err := os.WriteFile(wsFile, []byte("# workspace\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	policy := ReadOnlySweepPolicy(fakeHome, wsDir, opTemp, hookDir)
+	req := sandboxProbeRequest{
+		Policy:            policy,
+		ApplyInProcess:    runtime.GOOS == "linux",
+		ManagedHookFile:   hookFile,
+		ManagedHookDir:    hookDir,
+		SensitiveKeyFile:  sshKey,
+		WorkspaceDir:      wsDir,
+		OperationTempDir:  opTemp,
+		ExpectChmodDenied: runtime.GOOS == "darwin",
+	}
+	encodedReq, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "darwin" {
+		cmd, err = WrapCommand(ctx, policy, exe, "-test.run=^TestSandboxHelperProcess$")
+		if err != nil {
+			t.Fatalf("WrapCommand(darwin): %v", err)
+		}
+	} else {
+		cmd = exec.CommandContext(ctx, exe, "-test.run=^TestSandboxHelperProcess$")
+	}
+	cmd.Env = append(os.Environ(), "LINGER_SANDBOX_TEST_REQUEST="+string(encodedReq))
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sandbox probe subprocess failed: %v\noutput:\n%s", err, out)
+	}
+
+	var report sandboxProbeReport
+	// Extract the JSON report line (go test may emit nothing before os.Exit(0)).
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &report); err != nil {
+		t.Fatalf("decode probe report failed: %v\nraw:\n%s", err, out)
+	}
+	if report.ApplyErr != "" {
+		t.Fatalf("sandbox ApplyCurrentProcess failed: %s", report.ApplyErr)
+	}
+	if report.ReadHookErr != "" {
+		t.Fatalf("sandboxed process must be able to read managed hook file: %s", report.ReadHookErr)
+	}
+	if !report.WriteHookPerm {
+		t.Fatalf("writing managed hook file must fail with EACCES/EPERM, got report=%+v", report)
+	}
+	if !report.CreateInHookPerm {
+		t.Fatalf("creating file inside managed hook dir must fail with EACCES/EPERM, got report=%+v", report)
+	}
+	if runtime.GOOS == "darwin" && !report.ChmodHookPerm {
+		t.Fatalf("chmod on managed hook file under Seatbelt must fail with EPERM, got report=%+v", report)
+	}
+	if !report.ReadSSHKeyPerm {
+		t.Fatalf("reading simulated ~/.ssh/id_test must fail with EACCES/EPERM, got report=%+v", report)
+	}
+	if !report.WriteWorkspacePrm {
+		t.Fatalf("writing to workspace in read_only_sweep must fail with EACCES/EPERM, got report=%+v", report)
+	}
+	if report.WriteOpTempErr != "" {
+		t.Fatalf("writing to OperationTemp must succeed, got err=%s", report.WriteOpTempErr)
+	}
+}

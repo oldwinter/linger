@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 )
 
 // TestBYORACPHelperProcess acts as a cross-platform fake ACP CLI binary when
@@ -226,31 +229,48 @@ func byorHelperInvocation(t *testing.T, extraEnv map[string]string) Invocation {
 }
 
 func TestBYORLaunchArgsAndVersionPolicy(t *testing.T) {
+	workDir := t.TempDir()
 	cases := []struct {
 		kind        string
-		wantArg     string
+		wantArgs    []string
 		goodVersion string
 		oldVersion  string
 	}{
-		{"gemini", "--acp", "0.24.0", "0.0.9"},
-		{"cursor", "acp", "2026.12.02-5c6ebdc", "2024.11.01"},
-		{"opencode", "acp", "2.4.3", "0.9.5"},
-		{"hermes", "acp", "0.23.6", "0.9.0"},
+		{"gemini", []string{"--acp", "--approval-mode", "default"}, "0.24.0", "0.0.9"},
+		{"cursor", []string{"--sandbox", "enabled", "acp"}, "2026.12.02-5c6ebdc", "2024.11.01"},
+		{"opencode", []string{"acp", "--cwd", workDir}, "2.4.3", "0.9.5"},
+		{"hermes", []string{"--ignore-user-config", "--ignore-rules", "acp"}, "0.23.6", "0.9.0"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.kind, func(t *testing.T) {
 			if !Supports(tc.kind) {
 				t.Fatalf("native.Supports(%q) = false", tc.kind)
 			}
-			args, err := BYORBuildLaunchArgs(tc.kind, RunSpec{})
+			spec, ok := LookupBYORSpec(tc.kind)
+			if !ok {
+				t.Fatalf("LookupBYORSpec(%q) not found", tc.kind)
+			}
+			if tc.kind == "cursor" && slices.Contains(spec.FallbackPrograms, "agent") {
+				t.Fatalf("cursor BYORSpec must not fall back to generic command name \"agent\"")
+			}
+			args, err := BYORBuildLaunchArgs(tc.kind, RunSpec{Dir: workDir})
 			if err != nil {
 				t.Fatalf("BYORBuildLaunchArgs: %v", err)
 			}
-			if len(args) != 1 || args[0] != tc.wantArg {
-				t.Fatalf("args = %v, want [%q]", args, tc.wantArg)
+			if !slices.Equal(args, tc.wantArgs) {
+				t.Fatalf("args = %v, want %v", args, tc.wantArgs)
+			}
+			for _, dangerous := range []string{"--yolo", "--force", "--approve-mcps", "--dangerously-skip-permissions"} {
+				if slices.Contains(args, dangerous) {
+					t.Fatalf("managed launch args for %s must never include %q: %v", tc.kind, dangerous, args)
+				}
 			}
 			if _, err := BYORBuildLaunchArgs(tc.kind, RunSpec{AgentArgs: []string{"--bad"}}); err == nil {
 				t.Fatalf("expected custom agent args to be rejected for %s", tc.kind)
+			}
+			roReviewer := &permission.Reviewer{Mode: permission.PolicyModeReadOnlySweep}
+			if _, err := BYORBuildLaunchArgs(tc.kind, RunSpec{Dir: workDir, PermissionReviewer: roReviewer}); err == nil || !strings.Contains(err.Error(), "LOOK_AROUND_RUNTIME_UNSUPPORTED") {
+				t.Fatalf("expected PolicyModeReadOnlySweep rejected for %s, got %v", tc.kind, err)
 			}
 			if err := RequireVersion(tc.kind, tc.goodVersion); err != nil {
 				t.Fatalf("RequireVersion(%q, %q) failed: %v", tc.kind, tc.goodVersion, err)

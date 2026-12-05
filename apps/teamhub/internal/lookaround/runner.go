@@ -22,7 +22,134 @@ const (
 	defaultRunnerHTTPTimeout = 300 * time.Second
 	runnerTimeoutSlack       = 30 * time.Second
 	maxRunnerErrorBodyBytes  = 16 * 1024
+
+	// ErrCodeLookAroundRuntimeUnsupported is returned when a Look Around sweep
+	// targets a Runtime without hard code-level read_only_sweep enforcement.
+	ErrCodeLookAroundRuntimeUnsupported = "LOOK_AROUND_RUNTIME_UNSUPPORTED"
 )
+
+// RuntimeSecurityCapabilities declares the local isolation, forced approval,
+// and hard read-only sweep enforcement guarantees of a Local Computer Runtime.
+type RuntimeSecurityCapabilities struct {
+	RuntimeType               string
+	IsolatedHome              bool
+	ForcedApprovalFlags       bool
+	ReadOnlySweepHardEnforced bool
+	Reason                    string
+}
+
+var lookAroundRuntimeCapabilities = []RuntimeSecurityCapabilities{
+	{
+		RuntimeType:               "codex",
+		IsolatedHome:              true,
+		ForcedApprovalFlags:       true,
+		ReadOnlySweepHardEnforced: true,
+	},
+	{
+		RuntimeType:               "claude",
+		IsolatedHome:              true,
+		ForcedApprovalFlags:       true,
+		ReadOnlySweepHardEnforced: true,
+	},
+	{
+		RuntimeType:               "pi",
+		IsolatedHome:              true,
+		ForcedApprovalFlags:       true,
+		ReadOnlySweepHardEnforced: true,
+	},
+	{
+		RuntimeType:               "antigravity",
+		IsolatedHome:              true,
+		ForcedApprovalFlags:       true,
+		ReadOnlySweepHardEnforced: true,
+	},
+	{
+		RuntimeType:               "gemini",
+		IsolatedHome:              true,
+		ForcedApprovalFlags:       true,
+		ReadOnlySweepHardEnforced: false,
+		Reason:                    "BYOR ACP runtime relies on passive permission callbacks without code-level PreToolUse read-only enforcement",
+	},
+	{
+		RuntimeType:               "cursor",
+		IsolatedHome:              true,
+		ForcedApprovalFlags:       true,
+		ReadOnlySweepHardEnforced: false,
+		Reason:                    "BYOR ACP runtime relies on passive permission callbacks without code-level PreToolUse read-only enforcement",
+	},
+	{
+		RuntimeType:               "opencode",
+		IsolatedHome:              true,
+		ForcedApprovalFlags:       true,
+		ReadOnlySweepHardEnforced: false,
+		Reason:                    "BYOR ACP runtime relies on passive permission callbacks without code-level PreToolUse read-only enforcement",
+	},
+	{
+		RuntimeType:               "hermes",
+		IsolatedHome:              true,
+		ForcedApprovalFlags:       true,
+		ReadOnlySweepHardEnforced: false,
+		Reason:                    "BYOR ACP runtime relies on passive permission callbacks without code-level PreToolUse read-only enforcement",
+	},
+}
+
+// AllRuntimeSecurityCapabilities returns a copy of the declared security
+// capabilities for all supported local Runtimes in canonical order.
+func AllRuntimeSecurityCapabilities() []RuntimeSecurityCapabilities {
+	out := make([]RuntimeSecurityCapabilities, len(lookAroundRuntimeCapabilities))
+	copy(out, lookAroundRuntimeCapabilities)
+	return out
+}
+
+// LookupRuntimeSecurityCapabilities returns the security capabilities for
+// runtimeType, or false when runtimeType is unknown.
+func LookupRuntimeSecurityCapabilities(runtimeType string) (RuntimeSecurityCapabilities, bool) {
+	normalized := strings.ToLower(strings.TrimSpace(runtimeType))
+	for _, capEntry := range lookAroundRuntimeCapabilities {
+		if capEntry.RuntimeType == normalized {
+			return capEntry, true
+		}
+	}
+	return RuntimeSecurityCapabilities{}, false
+}
+
+// ValidateLookAroundRuntime enforces a fail-closed capability gate for
+// PolicyModeReadOnlySweep Look Around sweeps. Unknown Runtimes and Runtimes
+// without ReadOnlySweepHardEnforced are rejected with ErrForbidden and
+// ErrCodeLookAroundRuntimeUnsupported.
+func ValidateLookAroundRuntime(runtimeType string) error {
+	normalized := strings.ToLower(strings.TrimSpace(runtimeType))
+	if normalized == "" {
+		return fmt.Errorf(
+			"%w (%s): local runtime type is empty; switch to a runtime with hard read_only_sweep enforcement (codex, claude, pi, or antigravity)",
+			ErrForbidden,
+			ErrCodeLookAroundRuntimeUnsupported,
+		)
+	}
+	caps, ok := LookupRuntimeSecurityCapabilities(normalized)
+	if !ok {
+		return fmt.Errorf(
+			"%w (%s): runtime %q is unknown and cannot guarantee read_only_sweep isolation; switch to codex, claude, pi, or antigravity",
+			ErrForbidden,
+			ErrCodeLookAroundRuntimeUnsupported,
+			normalized,
+		)
+	}
+	if !caps.ReadOnlySweepHardEnforced {
+		reason := caps.Reason
+		if reason == "" {
+			reason = "runtime does not guarantee hard read_only_sweep enforcement"
+		}
+		return fmt.Errorf(
+			"%w (%s): runtime %q does not support PolicyModeReadOnlySweep (%s); switch to codex, claude, pi, or antigravity",
+			ErrForbidden,
+			ErrCodeLookAroundRuntimeUnsupported,
+			normalized,
+			reason,
+		)
+	}
+	return nil
+}
 
 // LiveRunner dispatches read-only Look Around sweeps to the live Agent Service
 // / Local Computer runtime with policy_mode="read_only_sweep" strictly enforced.
@@ -111,6 +238,10 @@ func (r *LiveRunner) Run(ctx context.Context, req SweepDispatchRequest) error {
 	if !reg.LocalRuntimeType.Valid || strings.TrimSpace(reg.LocalRuntimeType.String) == "" {
 		return fmt.Errorf("%w: agent has no local runtime configured", ErrComputerOffline)
 	}
+	runtimeType := strings.TrimSpace(reg.LocalRuntimeType.String)
+	if err := ValidateLookAroundRuntime(runtimeType); err != nil {
+		return err
+	}
 	if !reg.WorkspaceGrantID.Valid || strings.TrimSpace(reg.WorkspaceGrantID.String) == "" {
 		return fmt.Errorf("%w: agent has no workspace grant configured", ErrComputerOffline)
 	}
@@ -140,7 +271,6 @@ func (r *LiveRunner) Run(ctx context.Context, req SweepDispatchRequest) error {
 		return fmt.Errorf("%w: local computer %s is %s", ErrComputerOffline, placement.ComputerID, computer.Status)
 	}
 
-	runtimeType := strings.TrimSpace(reg.LocalRuntimeType.String)
 	modelID := strings.TrimSpace(reg.RuntimeModel)
 	if modelID == "" {
 		modelID = runtimeType + "-default"
