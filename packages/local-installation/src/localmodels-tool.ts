@@ -24,10 +24,7 @@ import {
   type Instance,
 } from "./instance.js";
 import { runProcess, type ProcessOptions } from "./process.js";
-import {
-  validatePublishedServiceSource,
-  type PublishedServiceSource,
-} from "./published-source.js";
+import { validatePublishedServiceSource } from "./published-source.js";
 import type { InstallerEvent, ProgressSubject } from "./events.js";
 import { renameRetrying } from "./fs-retry.js";
 import { preserveKitBytecode } from "./kit-bytecode.js";
@@ -43,15 +40,13 @@ import {
   windowsProcesses,
   type WindowsProcess,
 } from "./native-process-identity.js";
-import { resolveEffectiveToolSource } from "./localmodels-active.js";
+import {
+  resolveEffectiveToolSource,
+  type LocalmodelsToolSource,
+} from "./localmodels-active.js";
 const TOOL_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 
-export type LocalmodelsToolSource = PublishedServiceSource & {
-  version?: string;
-  sourceCommit: string;
-  manifestSha256: string;
-  runtimeBaselines?: Partial<Record<"codex" | "claude" | "pi", string>>;
-};
+export type { LocalmodelsToolSource };
 interface ToolManifest {
   schemaVersion: number;
   platform: string;

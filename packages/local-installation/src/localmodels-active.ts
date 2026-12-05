@@ -13,7 +13,14 @@ import {
   privateDirectory,
   readPrivate,
 } from "./private-files.js";
-import type { LocalmodelsToolSource } from "./localmodels-tool.js";
+import type { PublishedServiceSource } from "./published-source.js";
+
+export type LocalmodelsToolSource = PublishedServiceSource & {
+  version?: string;
+  sourceCommit: string;
+  manifestSha256: string;
+  runtimeBaselines?: Partial<Record<"codex" | "claude" | "pi", string>>;
+};
 
 export const KIT_MANIFEST_SCHEMA_VERSION = 2;
 export const DEFAULT_KIT_PUBLIC_KEY_ID = "localmodels-ed25519-2026-01";
