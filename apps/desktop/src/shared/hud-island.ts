@@ -1,0 +1,127 @@
+// Contract between the Dynamic Island HUD window (app://hud-island/) and the
+// main process. The HUD window lives in an isolated session partition and never
+// receives server cookies directly.
+
+export type HudIslandVisualState =
+  | "ambient"
+  | "drop_hungry"
+  | "live_pulse"
+  | "needs_you"
+  | "handoff_ghost";
+
+export type HudRiskTier = "none" | "low" | "medium" | "high";
+
+export type HudDecisionRiskTier = "low" | "medium" | "high";
+
+export type HudThemeMode = "light" | "dark";
+
+export type HudAnchorPreset = "top-center" | "bottom-right";
+
+export interface HudNeedsYouItem {
+  readonly decisionId: string;
+  readonly expectedVersion: number;
+  readonly roomId: string;
+  readonly roomName: string;
+  readonly requesterName: string;
+  readonly requesterAvatarKey?: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly actionSummary?: string;
+  readonly riskTier: HudDecisionRiskTier;
+  readonly canInlineApprove: boolean;
+  readonly requiresSecondStepConfirm: boolean;
+  readonly requiresDenyComment?: boolean;
+}
+
+export interface HudDropTarget {
+  readonly roomId: string;
+  readonly label: string;
+  readonly isDefault?: boolean;
+}
+
+export interface HudLivePulse {
+  readonly activeCount: number;
+  readonly primaryAgentLabel: string;
+  readonly primaryAvatarKey?: string;
+  readonly actionLabel: string;
+  readonly progressCurrent?: number;
+  readonly progressTotal?: number;
+  readonly extraCount: number;
+  readonly completedRecently: boolean;
+}
+
+export interface HudSnapshot {
+  readonly state: HudIslandVisualState;
+  readonly theme: HudThemeMode;
+  readonly inset: number;
+  readonly anchor: HudAnchorPreset;
+  readonly hasCustomPosition: boolean;
+  readonly online: boolean;
+  readonly statusTone: string;
+  readonly statusLabel: string;
+  readonly livePulse?: HudLivePulse;
+  readonly needsYouItems: readonly HudNeedsYouItem[];
+  readonly dropTargets: readonly HudDropTarget[];
+  readonly selectedDropTargetId?: string;
+}
+
+export interface HudDecisionRequest {
+  readonly decisionId: string;
+  readonly expectedVersion: number;
+  readonly decision: "approve" | "deny";
+  readonly confirmedHighRisk?: boolean;
+}
+
+export type HudDecisionResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly message: string };
+
+export interface HudDropHandoffRequest {
+  readonly targetRoomId: string;
+  readonly filePaths: readonly string[];
+  readonly prompt?: string;
+}
+
+export type HudDropHandoffResult =
+  | { readonly ok: true; readonly targetName: string; readonly count: number }
+  | { readonly ok: false; readonly message: string };
+
+export interface HudLocalePayload {
+  readonly language: string;
+  readonly messages: Readonly<Record<string, readonly [string, unknown]>>;
+}
+
+export interface HudOpenTarget {
+  readonly roomId?: string;
+  readonly decisionId?: string;
+}
+
+export interface LingerHudIslandApi {
+  readonly platform: "darwin" | "win32" | "linux";
+  getSnapshot(): Promise<HudSnapshot>;
+  onStateChanged(callback: (snapshot: HudSnapshot) => void): () => void;
+  onLanguageChanged(callback: (payload: HudLocalePayload) => void): () => void;
+  setExpanded(expanded: boolean, height?: number): void;
+  setDropActive(active: boolean): void;
+  focusSelf(): void;
+  hide(): void;
+  resetPosition(): void;
+  openInLinger(target?: HudOpenTarget): void;
+  decide(request: HudDecisionRequest): Promise<HudDecisionResult>;
+  handoffFiles(request: HudDropHandoffRequest): Promise<HudDropHandoffResult>;
+  resolveFilePaths(files: readonly File[]): readonly string[];
+}
+
+export const HUD_ISLAND_IPC = {
+  getSnapshot: "hud-island.get-snapshot",
+  stateChanged: "hud-island.state-changed",
+  languageChanged: "hud-island.language-changed",
+  setExpanded: "hud-island.set-expanded",
+  setDropActive: "hud-island.set-drop-active",
+  focusSelf: "hud-island.focus-self",
+  hide: "hud-island.hide",
+  resetPosition: "hud-island.reset-position",
+  openInLinger: "hud-island.open-in-linger",
+  decide: "hud-island.decide",
+  handoffFiles: "hud-island.handoff-files",
+} as const;

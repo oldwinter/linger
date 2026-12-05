@@ -45,6 +45,7 @@ export interface BusEvents {
   "driver-update.busy": [busy: boolean];
   "driver-update.changed": [];
   "grants.changed": [];
+  "hud-island.changed": [];
   // The shell's language changed; menus, the tray and shell pages redraw.
   "language.changed": [language: Language];
   "local-server.busy": [busy: boolean];
@@ -55,6 +56,9 @@ export interface BusEvents {
   // The window could not load the server it shows.
   "local-server.unreachable": [];
   "mobile-companion.changed": [];
+  // Screen lock/unlock and aggregated Pocket Handoff live activity updates.
+  "pocket-handoff.lock-changed": [payload: { readonly locked: boolean }];
+  "pocket-handoff.updated": [];
   // Desktop Quick Note appended to today's Pocket Note; main window refreshes.
   "pocket-note.updated": [
     payload: {

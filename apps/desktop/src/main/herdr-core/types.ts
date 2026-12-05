@@ -113,6 +113,13 @@ export interface HerdrCoreStatusPayload {
   readonly binary_path: string | null;
 }
 
+export interface HerdrCoreActivitySummary {
+  readonly available: boolean;
+  readonly workingCount: number;
+  readonly blockedCount: number;
+  readonly primaryLabel?: string;
+}
+
 /** Maximum raw byte payload allowed for `terminal.put` (16 MiB). */
 export const MAX_HERDR_CORE_PUT_BYTES = 16 * 1024 * 1024;
 

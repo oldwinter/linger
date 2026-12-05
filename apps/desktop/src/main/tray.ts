@@ -24,6 +24,7 @@ import { diagnosticsDialogs } from "./diagnostics-dialogs.js";
 import { sendWithPrompts } from "./diagnostics-upload.js";
 import { EnrollmentError, type EnrollmentModule } from "./enrollment.js";
 import { headlessDisplay } from "./headless.js";
+import type { HudIslandModule } from "./hud-island.js";
 import type { LanguageModule } from "./language.js";
 import type { MobileCompanionModule } from "./mobile-companion.js";
 import type { Module, ModuleContext } from "./modules.js";
@@ -130,6 +131,7 @@ export class TrayModule implements Module, DesktopTrayHost {
     "WindowManager",
     "SetupWindow",
     "MobileCompanion",
+    "HudIsland",
     "LocalServer",
   ];
   readonly #options: TrayOptions;
@@ -173,6 +175,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       ctx.bus.on("power.changed", () => this.#refresh()),
       ctx.bus.on("update.changed", () => this.#refresh()),
       ctx.bus.on("bundle.update_changed", () => this.#refresh()),
+      ctx.bus.on("hud-island.changed", () => this.#refresh()),
       ctx.bus.on("language.changed", () => this.#refresh()),
       () => {
         if (typeof nativeTheme.off === "function") {
@@ -345,6 +348,7 @@ export class TrayModule implements Module, DesktopTrayHost {
 
   #menu(): Menu {
     const power = this.#ctx!.get<PowerGuardModule>("PowerGuard");
+    const hudIsland = this.#optional<HudIslandModule>("HudIsland");
     const status = this.#status();
     const update = this.#mergedUpdateState();
     const items = trayMenu(
@@ -356,6 +360,8 @@ export class TrayModule implements Module, DesktopTrayHost {
         update,
         canSendDiagnostics:
           !!this.#ctx!.get<DiagnosticsModule>("Diagnostics").uploadUrl(),
+        hudIslandVisible: hudIsland?.isEnabled() ?? false,
+        hudIslandCustomPosition: hudIsland?.hasCustomPosition() ?? false,
       },
       this.#t,
     );
@@ -437,6 +443,12 @@ export class TrayModule implements Module, DesktopTrayHost {
         break;
       case "mobile-companion":
         this.#optional<MobileCompanionModule>("MobileCompanion")?.show();
+        break;
+      case "toggle-hud-island":
+        this.#optional<HudIslandModule>("HudIsland")?.toggle();
+        break;
+      case "reset-hud-island-position":
+        this.#optional<HudIslandModule>("HudIsland")?.resetPosition();
         break;
       case "toggle-prevent-sleep": {
         const power = ctx.get<PowerGuardModule>("PowerGuard");

@@ -17,6 +17,8 @@ export type TrayAction =
   | "open-action-center"
   | "quick-note"
   | "mobile-companion"
+  | "toggle-hud-island"
+  | "reset-hud-island-position"
   | "toggle-prevent-sleep"
   | "stop-computer-use-app"
   | "stop-all-computer-use"
@@ -55,6 +57,10 @@ export interface TrayMenuState {
   readonly update?: TrayUpdateState;
   // A diagnostics server is set up, so reports can be sent from here.
   readonly canSendDiagnostics?: boolean;
+  // Whether the Dynamic Island HUD is currently enabled/shown.
+  readonly hudIslandVisible?: boolean;
+  // Whether the user dragged the Dynamic Island HUD to a custom position.
+  readonly hudIslandCustomPosition?: boolean;
 }
 
 // The tray menu. Items for features that do not exist yet
@@ -109,6 +115,21 @@ export const trayMenu = (
       action: "mobile-companion",
       label: t(m.mobileCompanion),
     },
+    {
+      kind: "action",
+      action: "toggle-hud-island",
+      label: t(m.hudIsland),
+      checked: Boolean(state.hudIslandVisible),
+    },
+    ...(state.hudIslandVisible || state.hudIslandCustomPosition
+      ? [
+          {
+            kind: "action" as const,
+            action: "reset-hud-island-position" as const,
+            label: t(m.resetHudPosition),
+          },
+        ]
+      : []),
     { kind: "separator" },
     // What to send when something goes wrong.
     { kind: "action", action: "show-logs", label: t(m.showLogs) },

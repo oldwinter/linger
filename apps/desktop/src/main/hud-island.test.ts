@@ -1,0 +1,760 @@
+import {
+  mkdtempSync,
+  mkdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { requestBodyText } from "@linger/service-kit";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { HUD_ISLAND_IPC, type HudNeedsYouItem } from "../shared/hud-island.js";
+
+const fake = vi.hoisted(() => {
+  /* eslint-disable @typescript-eslint/no-require-imports */
+  const { EventEmitter } =
+    require("node:events") as typeof import("node:events");
+  /* eslint-enable @typescript-eslint/no-require-imports */
+
+  interface MockEvent {
+    readonly sender?: unknown;
+    readonly senderFrame?: { readonly url: string } | null;
+  }
+  type Handler = (event: MockEvent, ...args: unknown[]) => unknown;
+
+  const handlers = new Map<string, Handler>();
+  const listeners = new Map<string, Handler>();
+  let protocolHandler: ((request: Request) => Response) | undefined;
+  let headlessSwitch = "";
+
+  const pages = {
+    protocol: {
+      handle: (_scheme: string, fn: (request: Request) => Response) => {
+        protocolHandler = fn;
+      },
+      unhandle: () => {
+        protocolHandler = undefined;
+      },
+    },
+  };
+
+  const theme = Object.assign(new EventEmitter(), {
+    shouldUseDarkColors: false,
+  });
+
+  const screen = Object.assign(new EventEmitter(), {
+    workArea: { x: 0, y: 25, width: 1440, height: 875 },
+    getPrimaryDisplay() {
+      return { workArea: this.workArea };
+    },
+    getDisplayMatching() {
+      return { workArea: this.workArea };
+    },
+  });
+
+  const windows: FakeWindow[] = [];
+
+  class FakeWindow extends EventEmitter {
+    readonly options: Record<string, unknown>;
+    bounds: { x: number; y: number; width: number; height: number };
+    destroyed = false;
+    visible = false;
+    readonly webContents = {
+      on: () => {},
+      setWindowOpenHandler: () => {},
+      send: vi.fn(),
+    };
+    loadURL = vi.fn(async () => {});
+    show = vi.fn(() => {
+      this.visible = true;
+    });
+    showInactive = vi.fn(() => {
+      this.visible = true;
+    });
+    hide = vi.fn(() => {
+      this.visible = false;
+    });
+    focus = vi.fn();
+    destroy = vi.fn(() => {
+      this.destroyed = true;
+      this.emit("closed");
+    });
+    isDestroyed = vi.fn(() => this.destroyed);
+    setBackgroundColor = vi.fn();
+    setTitle = vi.fn();
+    setAlwaysOnTop = vi.fn();
+    setVisibleOnAllWorkspaces = vi.fn();
+    setMenuBarVisibility = vi.fn();
+    getBounds = vi.fn(() => ({ ...this.bounds }));
+    setBounds = vi.fn(
+      (next: { x: number; y: number; width: number; height: number }) => {
+        this.bounds = { ...next };
+        this.emit("moved");
+      },
+    );
+
+    constructor(options: Record<string, unknown>) {
+      super();
+      this.options = options;
+      this.bounds = {
+        x: Number(options.x ?? 0),
+        y: Number(options.y ?? 0),
+        width: Number(options.width ?? 392),
+        height: Number(options.height ?? 80),
+      };
+      windows.push(this);
+    }
+
+    simulateUserDrag(x: number, y: number): void {
+      this.bounds = { ...this.bounds, x, y };
+      this.emit("moved");
+    }
+  }
+
+  return {
+    handlers,
+    listeners,
+    pages,
+    theme,
+    screen,
+    windows,
+    FakeWindow,
+    getProtocolHandler: () => protocolHandler,
+    getHeadlessSwitch: () => headlessSwitch,
+    setHeadlessSwitch: (v: string) => {
+      headlessSwitch = v;
+    },
+  };
+});
+
+vi.mock("electron", () => ({
+  app: {
+    commandLine: {
+      getSwitchValue: (name: string) =>
+        name === "ozone-platform" ? fake.getHeadlessSwitch() : "",
+    },
+  },
+  BrowserWindow: fake.FakeWindow,
+  ipcMain: {
+    handle: (
+      channel: string,
+      handler: (event: unknown, ...args: unknown[]) => unknown,
+    ) => fake.handlers.set(channel, handler),
+    removeHandler: (channel: string) => fake.handlers.delete(channel),
+    on: (
+      channel: string,
+      listener: (event: unknown, ...args: unknown[]) => void,
+    ) => fake.listeners.set(channel, listener),
+    removeListener: (
+      channel: string,
+      listener: (event: unknown, ...args: unknown[]) => unknown,
+    ) => {
+      if (fake.listeners.get(channel) === listener) {
+        fake.listeners.delete(channel);
+      }
+    },
+  },
+  nativeTheme: fake.theme,
+  screen: fake.screen,
+  session: { fromPartition: () => fake.pages },
+}));
+vi.mock("../shell/hud-island.html", () => ({
+  default: '<html lang="en"><script>/* hud-island */</script></html>',
+}));
+vi.mock("../shell/messages.html", () => ({
+  default: "<script>/* messages */</script>",
+}));
+
+import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
+
+const {
+  HANDOFF_GHOST_HIDE_MS,
+  HUD_ISLAND_URL,
+  HUD_PILL_HEIGHT,
+  HUD_PILL_WIDTH,
+  HudIslandModule,
+  LIVE_PULSE_COMPLETION_HOLD_MS,
+  hudClampBounds,
+  hudDefaultPosition,
+  hudIslandInset,
+  hudWindowOptions,
+  validateDropFilePath,
+} = await import("./hud-island.js");
+const { LanguageModule } = await import("./language.js");
+const { EventBus } = await import("./modules.js");
+const { stubModule, testHost } = await import("./test-support.js");
+
+const SERVER = "http://127.0.0.1:4310";
+const TENANT = "tenant-1";
+const COOKIE = "session=hud-cookie";
+
+const tempDirs: string[] = [];
+function makeTempDir(prefix = "linger-hud-test-"): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+interface FixtureOptions {
+  platform?: NodeJS.Platform;
+  enabled?: boolean;
+  needsYouItems?: HudNeedsYouItem[];
+  activeCount?: number;
+  cookie?: string | undefined;
+  fetcher?: typeof fetch;
+  systemLanguages?: string[];
+  homeDir?: string;
+  userDataDir?: string;
+}
+
+async function createFixture(options: FixtureOptions = {}) {
+  let locked = false;
+  let activeCount = options.activeCount ?? 0;
+  let needsYouItems: HudNeedsYouItem[] = [...(options.needsYouItems ?? [])];
+  const dropTargets = [
+    { roomId: "room-am", label: "Another Me", isDefault: true },
+    { roomId: "room-eng", label: "Code Reviewer" },
+  ];
+  const openInMainWindow = vi.fn();
+  const refreshNow = vi.fn(async () => {});
+  const removeDecisionOptimistically = vi.fn((decisionId: string) => {
+    needsYouItems = needsYouItems.filter((i) => i.decisionId !== decisionId);
+    bus.emit("pocket-handoff.updated");
+  });
+
+  const bus = new EventBus();
+  const language = new LanguageModule({
+    systemLanguages: () => options.systemLanguages ?? ["en-US"],
+  });
+  const pocketHandoff = {
+    ...stubModule("PocketHandoff"),
+    isScreenLocked: () => locked,
+    buildSummary: () => ({
+      active_count: activeCount,
+      needs_you_count: needsYouItems.length,
+      primary_agent_label: needsYouItems[0]?.requesterName ?? "Another Me",
+      ...(activeCount > 0
+        ? { progress_current: 1, progress_total: activeCount + 1 }
+        : {}),
+      risk_tier: needsYouItems[0]?.riskTier ?? "none",
+    }),
+    snapshot: () => ({
+      locked,
+      lockedHandoffActive:
+        locked && (activeCount > 0 || needsYouItems.length > 0),
+      online: true,
+      authenticated: true,
+      summary: {
+        active_count: activeCount,
+        needs_you_count: needsYouItems.length,
+        primary_agent_label: needsYouItems[0]?.requesterName ?? "Another Me",
+        ...(activeCount > 0
+          ? { progress_current: 1, progress_total: activeCount + 1 }
+          : {}),
+        risk_tier: needsYouItems[0]?.riskTier ?? "none",
+      },
+      needsYouItems,
+      dropTargets,
+      herdrWorkingCount: 0,
+      herdrBlockedCount: 0,
+    }),
+    ensureDropTargets: vi.fn(async () => dropTargets),
+    refreshNow,
+    removeDecisionOptimistically,
+  };
+
+  const sessionCookie = vi.fn(async () =>
+    "cookie" in options ? options.cookie : COOKIE,
+  );
+  const fetcher =
+    options.fetcher ?? vi.fn(async () => new Response(null, { status: 200 }));
+  const module = new HudIslandModule({
+    preload: "/preload/hud-island.cjs",
+    sessionCookie,
+    platform: options.platform ?? "darwin",
+    fetcher,
+    homeDir: options.homeDir,
+    userDataDir: options.userDataDir,
+    openInMainWindow,
+  });
+
+  const host = testHost(
+    [
+      stubModule("Config"),
+      language,
+      {
+        ...stubModule("Status"),
+        current: () => ({
+          tone: activeCount > 0 ? "busy" : "online",
+          label:
+            activeCount > 0 ? `Running ${activeCount} Tasks` : "Online · Idle",
+          running: activeCount,
+        }),
+      } as never,
+      pocketHandoff,
+      module,
+    ],
+    {
+      serverUrl: SERVER,
+      tenantId: TENANT,
+      computerId: "comp-1",
+      ...(options.enabled
+        ? { hudIsland: { enabled: true, anchor: "top-center" } }
+        : {}),
+    },
+    bus,
+  );
+
+  await host.start();
+  return {
+    bus,
+    host,
+    language,
+    module,
+    openInMainWindow,
+    refreshNow,
+    removeDecisionOptimistically,
+    sessionCookie,
+    setLocked(next: boolean) {
+      locked = next;
+      bus.emit("pocket-handoff.lock-changed", { locked: next });
+    },
+    setActiveCount(next: number) {
+      activeCount = next;
+      bus.emit("pocket-handoff.updated");
+    },
+    setNeedsYou(items: HudNeedsYouItem[]) {
+      needsYouItems = items;
+      bus.emit("pocket-handoff.updated");
+    },
+    latestWindow() {
+      return fake.windows[fake.windows.length - 1];
+    },
+  };
+}
+
+beforeEach(() => {
+  fake.handlers.clear();
+  fake.listeners.clear();
+  fake.windows.length = 0;
+  fake.theme.shouldUseDarkColors = false;
+  fake.theme.removeAllListeners();
+  fake.screen.removeAllListeners();
+  fake.screen.workArea = { x: 0, y: 25, width: 1440, height: 875 };
+  fake.setHeadlessSwitch("");
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("HUD Island geometry and window options", () => {
+  it("uses frameless transparent shadow-inset geometry on macOS/Windows and centers below menu bar", () => {
+    const workArea = { x: 0, y: 25, width: 1440, height: 875 };
+    const mac = hudWindowOptions("darwin", workArea);
+    expect(mac.frame).toBe(false);
+    expect(mac.transparent).toBe(true);
+    expect(mac.hasShadow).toBe(false);
+    expect(mac.roundedCorners).toBe(false);
+    expect(mac.resizable).toBe(false);
+    expect(mac.show).toBe(false);
+    expect(mac.width).toBe(HUD_PILL_WIDTH + hudIslandInset("darwin") * 2);
+    expect(mac.height).toBe(HUD_PILL_HEIGHT + hudIslandInset("darwin") * 2);
+
+    const topCenter = hudDefaultPosition(
+      { width: mac.width, height: mac.height },
+      workArea,
+      "top-center",
+      hudIslandInset("darwin"),
+    );
+    expect(topCenter).toEqual({
+      x: Math.round((1440 - mac.width) / 2),
+      y: 25 + 8,
+    });
+
+    const bottomRight = hudDefaultPosition(
+      { width: mac.width, height: mac.height },
+      workArea,
+      "bottom-right",
+      hudIslandInset("darwin"),
+    );
+    expect(bottomRight.x).toBeGreaterThan(topCenter.x);
+    expect(bottomRight.y).toBeGreaterThan(topCenter.y);
+
+    const linux = hudWindowOptions("linux", workArea);
+    expect(linux.transparent).toBe(false);
+    expect(linux.width).toBe(HUD_PILL_WIDTH);
+    expect(linux.height).toBe(HUD_PILL_HEIGHT);
+  });
+
+  it("clamps expanded bounds inside the workArea when near screen edges", () => {
+    const workArea = { x: 0, y: 25, width: 1440, height: 875 };
+    const clamped = hudClampBounds(
+      { x: 1300, y: 800 },
+      { width: 392, height: 252 },
+      workArea,
+    );
+    expect(clamped).toEqual({
+      x: 1440 - 392,
+      y: 25 + 875 - 252,
+      width: 392,
+      height: 252,
+    });
+  });
+});
+
+describe("validateDropFilePath", () => {
+  it("accepts regular local files <= 20 MB and rejects symlinks, oversized files, and sensitive paths", () => {
+    const root = makeTempDir();
+    const fakeHome = path.join(root, "home");
+    const userData = path.join(root, "user-data");
+    mkdirSync(path.join(fakeHome, ".lingerx"), { recursive: true });
+    mkdirSync(path.join(fakeHome, ".ssh"), { recursive: true });
+    mkdirSync(userData, { recursive: true });
+
+    const normalFile = path.join(root, "screenshot.png");
+    writeFileSync(normalFile, Buffer.from([1, 2, 3, 4]));
+
+    const valid = validateDropFilePath(normalFile, {
+      homeDir: fakeHome,
+      userDataDir: userData,
+    });
+    expect(valid).toEqual({
+      ok: true,
+      resolvedPath: expect.any(String),
+      filename: "screenshot.png",
+      size: 4,
+      mediaType: "image/png",
+    });
+
+    const lingerSecret = path.join(fakeHome, ".lingerx", "token.json");
+    writeFileSync(lingerSecret, "{}");
+    expect(
+      validateDropFilePath(lingerSecret, {
+        homeDir: fakeHome,
+        userDataDir: userData,
+      }),
+    ).toEqual({ ok: false, reason: "unsafe_path" });
+
+    const sshKey = path.join(fakeHome, ".ssh", "id_ed25519");
+    writeFileSync(sshKey, "secret");
+    expect(
+      validateDropFilePath(sshKey, {
+        homeDir: fakeHome,
+        userDataDir: userData,
+      }),
+    ).toEqual({ ok: false, reason: "unsafe_path" });
+
+    const credFile = path.join(userData, "credential.json");
+    writeFileSync(credFile, "{}");
+    expect(
+      validateDropFilePath(credFile, {
+        homeDir: fakeHome,
+        userDataDir: userData,
+      }),
+    ).toEqual({ ok: false, reason: "unsafe_path" });
+
+    const symlinkPath = path.join(root, "link.png");
+    symlinkSync(normalFile, symlinkPath);
+    expect(
+      validateDropFilePath(symlinkPath, {
+        homeDir: fakeHome,
+        userDataDir: userData,
+      }),
+    ).toEqual({ ok: false, reason: "unsafe_path" });
+
+    // Oversized file (> custom maxBytes).
+    expect(
+      validateDropFilePath(normalFile, {
+        homeDir: fakeHome,
+        userDataDir: userData,
+        maxBytes: 2,
+      }),
+    ).toEqual({ ok: false, reason: "too_large" });
+  });
+});
+
+describe("HudIslandModule", () => {
+  it("never steals keyboard focus on passive state transitions and focuses only on explicit click or focus()", async () => {
+    const f = await createFixture({ enabled: true });
+    const win = f.latestWindow()!;
+    win.emit("ready-to-show");
+
+    expect(win.showInactive).toHaveBeenCalledOnce();
+    expect(win.show).not.toHaveBeenCalled();
+    expect(win.focus).not.toHaveBeenCalled();
+
+    // Transition ambient -> live_pulse -> needs_you without stealing focus.
+    f.setActiveCount(2);
+    expect(f.module.snapshot().state).toBe("live_pulse");
+    expect(f.module.snapshot().livePulse?.extraCount).toBe(1);
+    expect(win.show).not.toHaveBeenCalled();
+    expect(win.focus).not.toHaveBeenCalled();
+
+    f.setNeedsYou([
+      {
+        decisionId: "dec-1",
+        expectedVersion: 1,
+        roomId: "room-1",
+        roomName: "Build",
+        requesterName: "Builder",
+        kind: "runtime_permission",
+        title: "Read git status",
+        riskTier: "low",
+        canInlineApprove: true,
+        requiresSecondStepConfirm: false,
+      },
+    ]);
+    expect(f.module.snapshot().state).toBe("needs_you");
+    expect(win.show).not.toHaveBeenCalled();
+    expect(win.focus).not.toHaveBeenCalled();
+
+    // Explicit focus() or click focusSelf does focus the HUD.
+    f.module.focus();
+    expect(win.focus).toHaveBeenCalledTimes(1);
+
+    fake.listeners.get(HUD_ISLAND_IPC.focusSelf)!({
+      sender: win.webContents,
+      senderFrame: { url: HUD_ISLAND_URL },
+    });
+    expect(win.focus).toHaveBeenCalledTimes(2);
+
+    await f.host.stop("quit");
+  });
+
+  it("holds live_pulse for 4s after completion and collapses cleanly into handoff_ghost on lock-screen", async () => {
+    vi.useFakeTimers();
+    const f = await createFixture({ enabled: true });
+    const win = f.latestWindow()!;
+    win.emit("ready-to-show");
+
+    f.setActiveCount(2);
+    expect(f.module.snapshot().state).toBe("live_pulse");
+
+    f.setActiveCount(0);
+    expect(f.module.snapshot().state).toBe("live_pulse");
+    expect(f.module.snapshot().livePulse?.completedRecently).toBe(true);
+
+    vi.advanceTimersByTime(LIVE_PULSE_COMPLETION_HOLD_MS);
+    expect(f.module.snapshot().state).toBe("ambient");
+
+    // Screen lock transitions to handoff_ghost and hides after brief collapse delay.
+    f.setLocked(true);
+    expect(f.module.snapshot().state).toBe("handoff_ghost");
+    expect(win.hide).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(HANDOFF_GHOST_HIDE_MS);
+    expect(win.hide).toHaveBeenCalledOnce();
+
+    // Unlock restores without stealing focus.
+    win.showInactive.mockClear();
+    f.setLocked(false);
+    expect(f.module.snapshot().state).toBe("ambient");
+    expect(win.showInactive).toHaveBeenCalled();
+    expect(win.focus).not.toHaveBeenCalled();
+
+    await f.host.stop("quit");
+  });
+
+  it("persists dragged coordinates in config and resets to top center on demand", async () => {
+    const f = await createFixture({ enabled: true });
+    const win = f.latestWindow()!;
+    win.emit("ready-to-show");
+
+    expect(f.module.hasCustomPosition()).toBe(false);
+    win.simulateUserDrag(120, 200);
+    expect(f.module.hasCustomPosition()).toBe(true);
+    expect(f.host.ctx.config.get().hudIsland?.position).toEqual({
+      x: 120,
+      y: 200,
+    });
+
+    f.module.resetPosition();
+    expect(f.module.hasCustomPosition()).toBe(false);
+    expect(f.host.ctx.config.get().hudIsland?.position).toBeUndefined();
+    expect(win.getBounds().y).toBe(25 + 8);
+
+    await f.host.stop("quit");
+  });
+
+  it("enforces two-step confirmation for high-risk decisions and posts decisions via session cookie", async () => {
+    const calls: { url: string; body: unknown; cookie: string | null }[] = [];
+    const fetcher: typeof fetch = vi.fn(async (input, init) => {
+      calls.push({
+        url: String(input),
+        body: JSON.parse(requestBodyText(init?.body)),
+        cookie: new Headers(init?.headers).get("cookie"),
+      });
+      return new Response(JSON.stringify({ id: "msg-1" }), { status: 200 });
+    });
+
+    const f = await createFixture({
+      enabled: true,
+      fetcher,
+      needsYouItems: [
+        {
+          decisionId: "dec-high",
+          expectedVersion: 3,
+          roomId: "room-1",
+          roomName: "Prod",
+          requesterName: "Deployer",
+          kind: "runtime_permission",
+          title: "Run production migration",
+          actionSummary: "Applies schema diff",
+          riskTier: "high",
+          canInlineApprove: true,
+          requiresSecondStepConfirm: true,
+        },
+      ],
+    });
+    const win = f.latestWindow()!;
+    const invokeDecide = (
+      payload: unknown,
+      sender: unknown = win.webContents,
+    ) =>
+      fake.handlers.get(HUD_ISLAND_IPC.decide)!(
+        { sender, senderFrame: { url: HUD_ISLAND_URL } },
+        payload,
+      );
+
+    // Untrusted sender is refused.
+    expect(() =>
+      invokeDecide(
+        { decisionId: "dec-high", expectedVersion: 3, decision: "approve" },
+        {},
+      ),
+    ).toThrow("Not allowed");
+
+    // Blind 1-click high-risk approval is rejected by main process defense-in-depth.
+    const blind = await invokeDecide({
+      decisionId: "dec-high",
+      expectedVersion: 3,
+      decision: "approve",
+      confirmedHighRisk: false,
+    });
+    expect(blind).toEqual({
+      ok: false,
+      message: expect.stringMatching(/High-risk/i),
+    });
+    expect(calls).toHaveLength(0);
+
+    // Explicit second-step confirmation succeeds and posts with session cookie.
+    const confirmed = await invokeDecide({
+      decisionId: "dec-high",
+      expectedVersion: 3,
+      decision: "approve",
+      confirmedHighRisk: true,
+    });
+    expect(confirmed).toEqual({ ok: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      url: `${SERVER}/v0/decisions/dec-high`,
+      body: { expected_version: 3, decision: "approve" },
+      cookie: COOKIE,
+    });
+    expect(f.removeDecisionOptimistically).toHaveBeenCalledWith("dec-high");
+
+    await f.host.stop("quit");
+  });
+
+  it("uploads dropped files via message-attachment-uploads and posts a Room message", async () => {
+    const root = makeTempDir();
+    const fakeHome = path.join(root, "home");
+    mkdirSync(fakeHome, { recursive: true });
+    const dropFile = path.join(root, "notes.md");
+    writeFileSync(dropFile, "# Release checklist\n");
+
+    const seenUrls: string[] = [];
+    let postedBody: unknown;
+    const fetcher: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes("/message-attachment-uploads")) {
+        expect(new Headers(init?.headers).get("cookie")).toBe(COOKIE);
+        expect(new Headers(init?.headers).get("idempotency-key")).toBeTruthy();
+        return new Response(JSON.stringify({ id: "upload-token.abc123" }), {
+          status: 201,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url.includes("/messages")) {
+        postedBody = JSON.parse(requestBodyText(init?.body));
+        return new Response(JSON.stringify({ id: "msg-99" }), { status: 201 });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const f = await createFixture({
+      enabled: true,
+      fetcher,
+      homeDir: fakeHome,
+      userDataDir: path.join(root, "user-data"),
+    });
+    const win = f.latestWindow()!;
+
+    const result = await fake.handlers.get(HUD_ISLAND_IPC.handoffFiles)!(
+      { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+      { targetRoomId: "room-am", filePaths: [dropFile] },
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      targetName: "Another Me",
+      count: 1,
+    });
+    expect(seenUrls).toEqual([
+      `${SERVER}/v0/rooms/room-am/message-attachment-uploads`,
+      `${SERVER}/v0/rooms/room-am/messages`,
+    ]);
+    expect(postedBody).toEqual({
+      message_kind: "conversation",
+      raw_message: "",
+      segments: [],
+      attachment_upload_ids: ["upload-token.abc123"],
+    });
+
+    await f.host.stop("quit");
+  });
+
+  it("syncs Town Dark theme changes and pushes zh-CN messages in place without reloading", async () => {
+    const f = await createFixture({
+      enabled: true,
+      systemLanguages: ["en-US"],
+    });
+    const win = f.latestWindow()!;
+
+    fake.theme.shouldUseDarkColors = true;
+    fake.theme.emit("updated");
+    expect(f.module.snapshot().theme).toBe("dark");
+    expect(win.webContents.send).toHaveBeenCalledWith(
+      HUD_ISLAND_IPC.stateChanged,
+      expect.objectContaining({ theme: "dark" }),
+    );
+
+    f.language.choose("zh-CN");
+    expect(win.setTitle).toHaveBeenLastCalledWith(zhCN.hudIsland.pageTitle);
+    expect(win.webContents.send).toHaveBeenCalledWith(
+      HUD_ISLAND_IPC.languageChanged,
+      expect.objectContaining({
+        language: "zh-CN",
+        messages: expect.objectContaining({
+          handedOffTo: ["zh-CN", zhCN.hudIsland.handedOffTo],
+        }),
+      }),
+    );
+
+    const served = await fake.getProtocolHandler()!(
+      new Request(HUD_ISLAND_URL),
+    ).text();
+    expect(served).toContain('<html lang="zh-CN"');
+    expect(served).toContain(zhCN.hudIsland.dropTitle);
+
+    await f.host.stop("quit");
+  });
+});

@@ -36,6 +36,7 @@ describe("trayMenu", () => {
       "enroll",
       "toggle-prevent-sleep",
       "mobile-companion",
+      "toggle-hud-island",
       "show-logs",
       "save-diagnostics",
       "quit",
@@ -275,6 +276,68 @@ describe("trayMenu", () => {
           label: "Stop All Computer Use",
         },
       ],
+    });
+  });
+
+  it("offers Dynamic Island HUD toggle and 1-click Reset HUD to Top Center when visible or repositioned", () => {
+    const hidden = menu({
+      status: { tone: "online", label: "Online", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+      hudIslandVisible: false,
+      hudIslandCustomPosition: false,
+    });
+    expect(hidden).toContainEqual({
+      kind: "action",
+      action: "toggle-hud-island",
+      label: "Dynamic Island HUD",
+      checked: false,
+    });
+    expect(
+      hidden.some(
+        (i) => i.kind === "action" && i.action === "reset-hud-island-position",
+      ),
+    ).toBe(false);
+
+    const visible = menu({
+      status: { tone: "online", label: "Online", running: 0 },
+      preventSleep: false,
+      enrolled: true,
+      hudIslandVisible: true,
+      hudIslandCustomPosition: true,
+    });
+    expect(visible).toContainEqual({
+      kind: "action",
+      action: "toggle-hud-island",
+      label: "Dynamic Island HUD",
+      checked: true,
+    });
+    expect(visible).toContainEqual({
+      kind: "action",
+      action: "reset-hud-island-position",
+      label: "Reset HUD to Top Center",
+    });
+
+    const zh = translator("zh-CN");
+    const visibleZh = trayMenu(
+      {
+        status: { tone: "online", label: zhCN.status.idle, running: 0 },
+        preventSleep: false,
+        enrolled: true,
+        hudIslandVisible: true,
+      },
+      zh,
+    );
+    expect(visibleZh).toContainEqual({
+      kind: "action",
+      action: "toggle-hud-island",
+      label: zhCN.tray.hudIsland,
+      checked: true,
+    });
+    expect(visibleZh).toContainEqual({
+      kind: "action",
+      action: "reset-hud-island-position",
+      label: zhCN.tray.resetHudPosition,
     });
   });
 });

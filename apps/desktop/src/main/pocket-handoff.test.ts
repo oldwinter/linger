@@ -1,0 +1,597 @@
+import { requestBodyText } from "@linger/service-kit";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
+
+import { LanguageModule } from "./language.js";
+import { EventBus } from "./modules.js";
+import {
+  classifyDecisionRiskTier,
+  PocketHandoffModule,
+  sanitizeLiveActivityLabel,
+  type ScreenLockApi,
+  type ScreenLockEvent,
+} from "./pocket-handoff.js";
+import type { StatusSummary } from "./status.js";
+import { stubModule, testHost } from "./test-support.js";
+
+type Schemas = components["schemas"];
+type DecisionRequestedMessageCard = Schemas["DecisionRequestedMessageCard"];
+type NeedsYouInboxResponse = Schemas["NeedsYouInboxResponse"];
+
+const SERVER = "http://127.0.0.1:4310";
+const TENANT = "tenant-1";
+const COMPUTER = "comp-1";
+const COOKIE = "session=secret-cookie";
+
+function makeCard(
+  overrides: Partial<DecisionRequestedMessageCard> & {
+    kind: DecisionRequestedMessageCard["kind"];
+  },
+): DecisionRequestedMessageCard {
+  return {
+    card_type: "personal_notice",
+    intent: "decision_requested",
+    version: 1,
+    decision_owner: { id: "human-1", kind: "human", display_name: "Alice" },
+    requester: { id: "agent-1", kind: "agent", display_name: "Builder" },
+    decision_id: "dec-1",
+    title: "Confirm action",
+    status: "pending",
+    ...overrides,
+  };
+}
+
+function emptyInbox(): NeedsYouInboxResponse {
+  return {
+    generated_at: "2026-12-05T10:00:00Z",
+    counts: { needs_you: 0, waiting: 0, snoozed: 0 },
+    decisions: [],
+    waiting_work_items: [],
+    herdr_terminals: [],
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function createFakeScreenLock(): {
+  readonly api: ScreenLockApi;
+  emit(event: ScreenLockEvent): void;
+} {
+  const listeners = new Set<(event: ScreenLockEvent) => void>();
+  return {
+    api: {
+      onLockChange(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+    emit(event) {
+      for (const listener of [...listeners]) listener(event);
+    },
+  };
+}
+
+interface FixtureOptions {
+  status?: StatusSummary;
+  cookie?: string | undefined;
+  herdr?: {
+    available: boolean;
+    workingCount: number;
+    blockedCount: number;
+    primaryLabel?: string;
+  };
+  fetcher?: typeof fetch;
+  pollIntervalMs?: number;
+  serverUrl?: string | undefined;
+  tenantId?: string | undefined;
+}
+
+async function createFixture(options: FixtureOptions = {}) {
+  let currentStatus: StatusSummary = options.status ?? {
+    tone: "online",
+    label: "Online · Idle",
+    running: 0,
+  };
+  let herdrState = options.herdr ?? {
+    available: false,
+    workingCount: 0,
+    blockedCount: 0,
+  };
+  const screenLock = createFakeScreenLock();
+  const requests: {
+    url: string;
+    method: string;
+    body?: unknown;
+    headers: Record<string, string>;
+  }[] = [];
+  const defaultFetcher: typeof fetch = vi.fn(async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? "GET";
+    const headers = Object.fromEntries(new Headers(init?.headers).entries());
+    const rawBody = init?.body ? requestBodyText(init.body) : undefined;
+    requests.push({
+      url,
+      method,
+      headers,
+      ...(rawBody ? { body: JSON.parse(rawBody) } : {}),
+    });
+    if (url.includes("/inbox/needs-you")) return jsonResponse(emptyInbox());
+    if (url.includes("/another-me"))
+      return jsonResponse({ agent_actor_id: "am-1", room_id: "room-am" });
+    if (url.includes("/rooms"))
+      return jsonResponse({
+        items: [
+          {
+            id: "room-am",
+            name: "Another Me",
+            kind: "direct",
+            direct_peer: {
+              id: "am-1",
+              kind: "agent",
+              display_name: "Another Me",
+            },
+          },
+          {
+            id: "room-eng",
+            name: "Code Reviewer",
+            kind: "direct",
+            direct_peer: {
+              id: "eng-1",
+              kind: "agent",
+              display_name: "Code Reviewer",
+            },
+          },
+        ],
+        page: { has_more: false },
+      });
+    if (url.includes("/v0/me/desktop/handoff-state")) {
+      return jsonResponse({
+        handoff_triggered: true,
+        action: "start",
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+
+  const sessionCookie = vi.fn(async () =>
+    "cookie" in options ? options.cookie : COOKIE,
+  );
+  const bus = new EventBus();
+  const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+  const module = new PocketHandoffModule({
+    screenLock: screenLock.api,
+    sessionCookie,
+    readHerdrActivity: async () => herdrState,
+    fetcher: options.fetcher ?? defaultFetcher,
+    pollIntervalMs: options.pollIntervalMs ?? 0,
+    minRefreshGapMs: 0,
+  });
+  const host = testHost(
+    [
+      stubModule("Config"),
+      language,
+      { ...stubModule("Status"), current: () => currentStatus } as never,
+      module,
+    ],
+    {
+      serverUrl: "serverUrl" in options ? options.serverUrl : SERVER,
+      tenantId: "tenantId" in options ? options.tenantId : TENANT,
+      computerId: COMPUTER,
+    },
+    bus,
+  );
+
+  await host.start();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  return {
+    bus,
+    host,
+    module,
+    requests,
+    screenLock,
+    sessionCookie,
+    setStatus(next: StatusSummary) {
+      currentStatus = next;
+      bus.emit("status.changed", next);
+    },
+    setHerdr(next: typeof herdrState) {
+      herdrState = next;
+    },
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("sanitizeLiveActivityLabel", () => {
+  it("strips secrets, URLs, control characters, and raw file paths while clamping to 32 chars", () => {
+    expect(
+      sanitizeLiveActivityLabel(
+        "Deploy\nBot sk-1234567890abcdef /Users/alice/.lingerx/credential.json https://secret.example/x",
+      ),
+    ).toBe("Deploy Bot");
+    expect(
+      sanitizeLiveActivityLabel("Bearer eyJhbGciOiJIUzI1NiJ9.abcdef12345"),
+    ).toBe("Another Me");
+    expect(
+      sanitizeLiveActivityLabel("C:\\Users\\alice\\secrets\\key.pem"),
+    ).toBe("Another Me");
+
+    const long = sanitizeLiveActivityLabel(
+      "Autonomous Architecture Release Verification Agent",
+    );
+    expect([...long].length).toBeLessThanOrEqual(32);
+    expect(long.endsWith("…")).toBe(true);
+  });
+});
+
+describe("classifyDecisionRiskTier", () => {
+  it("assigns high, medium, and low tiers accurately across decision card kinds", () => {
+    expect(
+      classifyDecisionRiskTier(
+        makeCard({
+          kind: "runtime_permission",
+          runtime_permission: {
+            kind: "code",
+            title: "Apply file patch",
+            rationale: "Edit config",
+            tool: "edit_file",
+            input: "{}",
+            patch: "@@ -1 +1 @@\n-a\n+b",
+          },
+        }),
+      ),
+    ).toBe("high");
+
+    expect(
+      classifyDecisionRiskTier(
+        makeCard({
+          kind: "runtime_permission",
+          runtime_permission: {
+            kind: "code",
+            title: "Run shell command",
+            rationale: "Clean directory",
+            tool: "run_command",
+            input: "rm -rf /tmp/build",
+          },
+        }),
+      ),
+    ).toBe("high");
+
+    expect(
+      classifyDecisionRiskTier(
+        makeCard({
+          kind: "runtime_permission",
+          runtime_permission: {
+            kind: "code",
+            title: "Read repository status",
+            rationale: "Inspect branch",
+            tool: "read_file",
+            input: '{"path":"README.md"}',
+          },
+        }),
+      ),
+    ).toBe("low");
+
+    expect(
+      classifyDecisionRiskTier(
+        makeCard({
+          kind: "connector_write",
+          connector_write: {
+            kind: "message",
+            app: "gmail",
+            title: "Send email",
+            account: "alice@example.com",
+            tool: "gmail_send",
+            input: "{}",
+            can_remember: false,
+          },
+        }),
+      ),
+    ).toBe("high");
+
+    expect(
+      classifyDecisionRiskTier(
+        makeCard({
+          kind: "connector_write",
+          connector_write: {
+            kind: "change",
+            app: "linear",
+            title: "Add label",
+            account: "alice",
+            tool: "linear_label",
+            input: "{}",
+            can_remember: true,
+          },
+        }),
+      ),
+    ).toBe("medium");
+
+    expect(
+      classifyDecisionRiskTier(
+        makeCard({
+          kind: "agent_change",
+          agent_change: {
+            action: "update",
+            agent_name: "Ops",
+            changes: [{ field: "prompt", after: "New system prompt" }],
+          },
+        }),
+      ),
+    ).toBe("high");
+
+    expect(
+      classifyDecisionRiskTier(makeCard({ kind: "external_access_request" })),
+    ).toBe("high");
+    expect(classifyDecisionRiskTier(makeCard({ kind: "question" }))).toBe(
+      "low",
+    );
+  });
+});
+
+describe("PocketHandoffModule", () => {
+  it("skips lock-screen phone wake when completely idle and emits lock state events", async () => {
+    const f = await createFixture();
+    const lockEvents: boolean[] = [];
+    f.bus.on("pocket-handoff.lock-changed", ({ locked }) =>
+      lockEvents.push(locked),
+    );
+
+    f.screenLock.emit("lock-screen");
+    await vi.waitFor(() => expect(lockEvents).toEqual([true]));
+    // Drain microtasks for handoff queue.
+    await new Promise((r) => setTimeout(r, 15));
+
+    const handoffCalls = f.requests.filter((r) =>
+      r.url.includes("/v0/me/desktop/handoff-state"),
+    );
+    expect(handoffCalls).toHaveLength(0);
+    expect(f.module.snapshot().lockedHandoffActive).toBe(false);
+
+    // Unlocking after an idle lock sends no redundant unlocked call.
+    f.screenLock.emit("unlock-screen");
+    await vi.waitFor(() => expect(lockEvents).toEqual([true, false]));
+    await new Promise((r) => setTimeout(r, 15));
+    expect(
+      f.requests.filter((r) => r.url.includes("/v0/me/desktop/handoff-state")),
+    ).toHaveLength(0);
+
+    await f.host.stop("quit");
+  });
+
+  it("posts sanitized locked handoff when tasks or herdr-core terminals are active and ends cleanly on unlock", async () => {
+    const f = await createFixture({
+      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
+      herdr: {
+        available: true,
+        workingCount: 1,
+        blockedCount: 0,
+        primaryLabel: "Codex /Users/alice/repo sk-1234567890",
+      },
+    });
+
+    f.screenLock.emit("lock-screen");
+    await vi.waitFor(() =>
+      expect(
+        f.requests.some((r) => r.url.includes("/v0/me/desktop/handoff-state")),
+      ).toBe(true),
+    );
+
+    const lockCall = f.requests.find((r) =>
+      r.url.includes("/v0/me/desktop/handoff-state"),
+    )!;
+    expect(lockCall.method).toBe("POST");
+    expect(lockCall.headers.cookie).toBe(COOKIE);
+    expect(lockCall.body).toEqual({
+      state: "locked",
+      computer_id: COMPUTER,
+      active_count: 3,
+      needs_you_count: 0,
+      primary_agent_label: "Codex",
+      progress_current: 0,
+      progress_total: 3,
+      risk_tier: "none",
+    });
+    expect(f.module.snapshot().lockedHandoffActive).toBe(true);
+
+    // Unlock immediately dispatches state=unlocked so iOS Live Activity terminates.
+    f.screenLock.emit("unlock-screen");
+    await vi.waitFor(() =>
+      expect(
+        f.requests.filter((r) =>
+          r.url.includes("/v0/me/desktop/handoff-state"),
+        ),
+      ).toHaveLength(2),
+    );
+    const unlockCall = f.requests.filter((r) =>
+      r.url.includes("/v0/me/desktop/handoff-state"),
+    )[1]!;
+    expect(unlockCall.body).toEqual({
+      state: "unlocked",
+      computer_id: COMPUTER,
+    });
+    expect(f.module.snapshot().lockedHandoffActive).toBe(false);
+
+    await f.host.stop("quit");
+  });
+
+  it("triggers lock-screen handoff when needs_you_count > 0 even with zero active tasks", async () => {
+    const inbox: NeedsYouInboxResponse = {
+      generated_at: "2026-12-05T10:00:00Z",
+      counts: { needs_you: 1, waiting: 1, snoozed: 0 },
+      decisions: [
+        {
+          decision_id: "dec-high",
+          message_id: "msg-1",
+          room_id: "room-1",
+          room_name: "Deploy",
+          room_kind: "room",
+          created_at: "2026-12-05T09:59:00Z",
+          snoozed: false,
+          room_member_decision_allowed: false,
+          card: makeCard({
+            decision_id: "dec-high",
+            kind: "runtime_permission",
+            title: "Run database migration",
+            requester: {
+              id: "agent-ops",
+              kind: "agent",
+              display_name: "Release Manager",
+            },
+            runtime_permission: {
+              kind: "code",
+              title: "Apply SQL patch",
+              rationale: "Applies schema migration",
+              tool: "edit_file",
+              input: "{}",
+              patch: "@@ -1 +1 @@\n+ALTER TABLE",
+            },
+          }),
+        },
+      ],
+      waiting_work_items: [
+        {
+          work_item: {
+            id: "wi-1",
+            tenant_id: TENANT,
+            number: 1,
+            kind: "task",
+            title: "Review PR",
+            description: "",
+            priority: "medium",
+            state: "waiting",
+            version: 1,
+            assignees: [],
+            referenced_actors: [],
+            explicit_access_grants: [],
+            created_by: {
+              id: "h1",
+              tenant_id: TENANT,
+              kind: "human",
+              display_name: "Alice",
+            },
+            updated_by: {
+              id: "h1",
+              tenant_id: TENANT,
+              kind: "human",
+              display_name: "Alice",
+            },
+            created_at: "2026-12-05T09:00:00Z",
+            updated_at: "2026-12-05T09:00:00Z",
+          },
+          needs_approval: false,
+          pending_decision_ids: [],
+          snoozed: false,
+        },
+      ],
+      herdr_terminals: [],
+    };
+    const handoffBodies: unknown[] = [];
+    const fetcher: typeof fetch = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url.includes("/inbox/needs-you")) return jsonResponse(inbox);
+      if (url.includes("/v0/me/desktop/handoff-state")) {
+        handoffBodies.push(JSON.parse(requestBodyText(init?.body)));
+        return new Response(JSON.stringify({ code: "NOT_IMPLEMENTED" }), {
+          status: 501,
+        });
+      }
+      return jsonResponse({ items: [], page: { has_more: false } });
+    });
+
+    const f = await createFixture({ fetcher });
+    await vi.waitFor(() =>
+      expect(f.module.snapshot().needsYouItems).toHaveLength(1),
+    );
+
+    f.screenLock.emit("lock-screen");
+    await vi.waitFor(() => expect(handoffBodies).toHaveLength(1));
+
+    expect(handoffBodies[0]).toEqual({
+      state: "locked",
+      computer_id: COMPUTER,
+      active_count: 0,
+      needs_you_count: 2,
+      primary_agent_label: "Release Manager",
+      risk_tier: "high",
+    });
+
+    // 501 response is tolerated cleanly and unlock still clears locked handoff.
+    f.screenLock.emit("unlock-screen");
+    await vi.waitFor(() => expect(handoffBodies).toHaveLength(2));
+    expect(handoffBodies[1]).toEqual({
+      state: "unlocked",
+      computer_id: COMPUTER,
+    });
+
+    await f.host.stop("quit");
+  });
+
+  it("tolerates network failures on handoff-state without unhandled rejections", async () => {
+    const fetcher: typeof fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes("/v0/me/desktop/handoff-state")) {
+        throw new Error("network down");
+      }
+      if (url.includes("/inbox/needs-you")) return jsonResponse(emptyInbox());
+      return jsonResponse({ items: [], page: { has_more: false } });
+    });
+    const f = await createFixture({
+      status: { tone: "busy", label: "Running 1 Task", running: 1 },
+      fetcher,
+    });
+
+    f.screenLock.emit("lock-screen");
+    await vi.waitFor(() =>
+      expect(f.module.snapshot().lockedHandoffActive).toBe(true),
+    );
+    f.screenLock.emit("unlock-screen");
+    await vi.waitFor(() =>
+      expect(f.module.snapshot().lockedHandoffActive).toBe(false),
+    );
+
+    await f.host.stop("quit");
+  });
+
+  it("does not wastefully poll TeamHub when offline or unauthenticated", async () => {
+    const fetcher = vi.fn(async () => jsonResponse(emptyInbox()));
+    const offlineFixture = await createFixture({
+      status: { tone: "offline", label: "Offline · Reconnecting", running: 0 },
+      fetcher,
+      pollIntervalMs: 50,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(fetcher).not.toHaveBeenCalled();
+    await offlineFixture.host.stop("quit");
+
+    const unauthFetcher = vi.fn(async () => jsonResponse(emptyInbox()));
+    const unauthFixture = await createFixture({
+      cookie: undefined,
+      fetcher: unauthFetcher,
+      pollIntervalMs: 50,
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(unauthFetcher).not.toHaveBeenCalled();
+    await unauthFixture.host.stop("quit");
+  });
+
+  it("discovers Another Me as default drop target followed by specialist Rooms", async () => {
+    const f = await createFixture();
+    const targets = await f.module.ensureDropTargets();
+    expect(targets).toEqual([
+      { roomId: "room-am", label: "Another Me", isDefault: true },
+      { roomId: "room-eng", label: "Code Reviewer" },
+    ]);
+    await f.host.stop("quit");
+  });
+});
