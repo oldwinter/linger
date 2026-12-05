@@ -15,6 +15,7 @@ import {
   isValidHerdrCoreSession,
   locateHerdrCoreBinary,
   parseHcVersionOutput,
+  probeHerdrCoreFast,
   resolveHerdrCoreSession,
   resolveHerdrCoreSocketPath,
   startHerdrCoreServer,
@@ -2684,5 +2685,39 @@ describe("HerdrCoreLocalBridge HTTP, put limits, observe enforcement, and Compan
     // After clearing on error, decoder can cleanly parse a fresh valid frame.
     const validFrame = encodeFrame(1, FrameKind.DATA, Buffer.from("ok"));
     expect(decoder.push(validFrame)).toHaveLength(1);
+  });
+
+  it("probeHerdrCoreFast and getActivitySummary never spawn hc --version subprocesses", async () => {
+    const runCommand = vi.fn(async () => ({
+      stdout: "hc 0.1.21\n",
+      stderr: "",
+    }));
+    const fast = probeHerdrCoreFast({
+      platform: "darwin",
+      homeDir: "/Users/alice",
+      env: {},
+      isSocket: () => false,
+      runCommand,
+    });
+    expect(fast.running).toBe(false);
+    expect(runCommand).not.toHaveBeenCalled();
+
+    const bridge = new HerdrCoreLocalBridge({
+      detectorDeps: {
+        platform: "darwin",
+        homeDir: "/Users/alice",
+        env: {},
+        isSocket: () => false,
+        runCommand,
+      },
+      log: silentLog,
+    });
+    const summary = await bridge.getActivitySummary();
+    expect(summary).toEqual({
+      available: false,
+      workingCount: 0,
+      blockedCount: 0,
+    });
+    expect(runCommand).not.toHaveBeenCalled();
   });
 });

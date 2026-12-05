@@ -11,6 +11,7 @@ import type { Logger } from "../log.js";
 import { sameOrigin } from "../navigation.js";
 import {
   detectHerdrCore,
+  probeHerdrCoreFast,
   startHerdrCoreServer,
   type HerdrCoreDetectorDeps,
 } from "./detector.js";
@@ -776,7 +777,7 @@ export class HerdrCoreLocalBridge {
 
   async listActiveLocalCwds(): Promise<readonly string[]> {
     try {
-      const { target, detection } = await this.#resolveDialTarget();
+      const { target, detection } = this.#resolveFastDialTarget();
       if (!this.#options.dialTargetOverride && !detection.running) {
         return [];
       }
@@ -802,7 +803,7 @@ export class HerdrCoreLocalBridge {
 
   async getActivitySummary(): Promise<HerdrCoreActivitySummary> {
     try {
-      const { target, detection } = await this.#resolveDialTarget();
+      const { target, detection } = this.#resolveFastDialTarget();
       if (!this.#options.dialTargetOverride && !detection.running) {
         return { available: false, workingCount: 0, blockedCount: 0 };
       }
@@ -1143,6 +1144,41 @@ export class HerdrCoreLocalBridge {
       subPath,
       sanitizedSearch ? `?${sanitizedSearch}` : "",
     );
+  }
+
+  #resolveFastDialTarget(): {
+    readonly target: HerdrCoreDialTarget;
+    readonly detection: HerdrCoreDetection;
+  } {
+    if (this.#options.dialTargetOverride) {
+      const target = this.#options.dialTargetOverride();
+      const detection: HerdrCoreDetection = this.#lastDetection ?? {
+        installed: true,
+        running: true,
+        binaryPath: target.binaryPath ?? null,
+        socketPath: target.socketPath ?? null,
+        session: target.session ?? "default",
+        platform: target.platform ?? process.platform,
+        sharedCore: true,
+        version: null,
+        installHint: "",
+      };
+      return { target, detection };
+    }
+    const detection = probeHerdrCoreFast(
+      this.#options.detectorDeps,
+      this.#lastDetection,
+    );
+    return {
+      detection,
+      target: {
+        socketPath: detection.socketPath,
+        binaryPath: detection.binaryPath,
+        session: detection.session,
+        platform: detection.platform,
+        env: this.#options.detectorDeps?.env,
+      },
+    };
   }
 
   async #resolveDialTarget(): Promise<{

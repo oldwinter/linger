@@ -563,5 +563,34 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     expect(document.getElementById("shortcut-hint")?.textContent).toBe(
       zhCN.hudIsland.shortcutHintHighMac,
     );
+    expect(zhCN.hudIsland.shortcutHintHighMac).toContain(
+      `Esc ${zhCN.hudIsland.collapseHud}`,
+    );
+    expect(zhCN.hudIsland.shortcutHintHighOther).toContain(
+      `Esc ${zhCN.hudIsland.collapseHud}`,
+    );
+  });
+
+  it("deduplicates setExpanded IPC calls when identical snapshots re-render", async () => {
+    const snap = defaultSnapshot({
+      state: "ambient",
+      theme: "light",
+    });
+    const hud = mountHudIsland({ initialSnapshot: snap });
+    await Promise.resolve();
+
+    const callsAfterMount = hud.setExpanded.mock.calls.length;
+    expect(callsAfterMount).toBe(1);
+
+    // Identical snapshots must not echo redundant setExpanded IPC messages.
+    hud.pushState(snap);
+    hud.pushState(defaultSnapshot({ state: "ambient", theme: "light" }));
+    expect(hud.setExpanded.mock.calls.length).toBe(callsAfterMount);
+
+    // Transitioning to drop_hungry changes expanded state and emits once.
+    hud.pushState(defaultSnapshot({ state: "drop_hungry" }));
+    expect(hud.setExpanded.mock.calls.length).toBe(callsAfterMount + 1);
+    hud.pushState(defaultSnapshot({ state: "drop_hungry" }));
+    expect(hud.setExpanded.mock.calls.length).toBe(callsAfterMount + 1);
   });
 });

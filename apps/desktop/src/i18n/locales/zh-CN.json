@@ -109,8 +109,8 @@
     "riskMedium": "中风险",
     "runningAction": "运行中",
     "sessionEnded": "你的 LingerX 登录已过期，请重新登录。",
-    "shortcutHintHighMac": "Esc 取消 · 在 LingerX 中查看完整变更",
-    "shortcutHintHighOther": "Esc 取消 · 在 LingerX 中查看完整变更",
+    "shortcutHintHighMac": "Esc 收起 · 在 LingerX 中查看完整变更",
+    "shortcutHintHighOther": "Esc 收起 · 在 LingerX 中查看完整变更",
     "shortcutHintMac": "⌘↵ 批准 · ⌘⌫ 拒绝 · ←/→ 切换 · Esc 收起",
     "shortcutHintOther": "Ctrl+Enter 批准 · Ctrl+Backspace 拒绝 · ←/→ 切换 · Esc 收起"
   },

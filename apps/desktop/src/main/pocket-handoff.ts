@@ -15,6 +15,7 @@ type Schemas = components["schemas"];
 type AnotherMe = Schemas["AnotherMe"];
 type DecisionRequestedMessageCard = Schemas["DecisionRequestedMessageCard"];
 type DesktopHandoffStateRequest = Schemas["DesktopHandoffStateRequest"];
+type DesktopHandoffStateResponse = Schemas["DesktopHandoffStateResponse"];
 type LiveActivityRiskTier = Schemas["LiveActivityRiskTier"];
 type NeedsYouInboxDecisionItem = Schemas["NeedsYouInboxDecisionItem"];
 type NeedsYouInboxResponse = Schemas["NeedsYouInboxResponse"];
@@ -91,8 +92,9 @@ const INLINE_DECISION_KINDS = new Set<string>([
   "external_access_request",
 ]);
 
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/gu;
+const CONTROL_CHARS_RE =
+  // eslint-disable-next-line no-control-regex
+  /[\x00-\x1f\x7f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 const SECRET_PATTERNS: readonly RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._~+/=-]+/giu,
@@ -113,10 +115,37 @@ const PATH_OR_URL_PATTERNS: readonly RegExp[] = [
 ];
 
 const DESTRUCTIVE_COMMAND_RE =
-  /(?:\brm\s+-[a-z]*[rf]|\bsudo\b|\bchmod\b|\bchown\b|\bmkfs\b|\bdd\s+if=|\bgit\s+push\s+(?:--force|-f\b)|\bgit\s+reset\s+--hard|\bdrop\s+table\b|\bdelete\s+from\b|\btruncate\s+table\b|\bcurl\b[^|]*\|\s*(?:sh|bash)\b|\bkill\s+-9\b|\bshutdown\b|\breboot\b|\.lingerx\b|\.ssh\b|\.env\b|credential\.json)/iu;
+  /(?:\brm\b|\brmdir\b|\bsudo\b|\bdoas\b|\bchmod\b|\bchown\b|\bmkfs\b|\bdd\s+if=|\bdiskutil\s+erase\b|\bgit\s+push\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f|\bdrop\s+(?:table|database)\b|\bdelete\s+from\b|\btruncate\s+table\b|\b(?:curl|wget)\b|\b(?:bash|sh|zsh|dash|fish)\s+-[a-z]*c\b|\bpython3?\s+-[a-z]*c\b|\bnode\s+-[a-z]*e\b|\b(?:perl|ruby)\s+-[a-z]*e\b|\beval\b|\bkill\s+-9\b|\bpkill\b|\bkillall\b|\bshutdown\b|\breboot\b)/iu;
+
+const SENSITIVE_TARGET_RE =
+  /(?:\.lingerx\b|\.orca\b|\.ssh\b|\.aws\b|\.gnupg\b|\.kube\b|\.docker\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.git-credentials\b|\.env(?:\b|\.)|credentials?\.json\b|keychain|id_rsa\b|id_ed25519\b|id_ecdsa\b|id_dsa\b|\/etc\/shadow\b|\/etc\/passwd\b|\/etc\/master\.passwd\b|\.(?:pem|key|p8|p12|pfx|kdbx)\b)/iu;
+
+const SHELL_METACHAR_RE =
+  /(?:&&|\|\||[;`|<>]|[\r\n]|\$\(|(?:^|\s)-(?:exec|execdir|ok|delete)\b)/u;
+
+const HIGH_RISK_AGENT_CHANGE_FIELDS = new Set<string>([
+  "prompt",
+  "system_prompt",
+  "instructions",
+  "skills",
+  "tools",
+  "permissions",
+  "mcp_servers",
+]);
 
 const READ_ONLY_TOOL_RE =
   /^(?:read|list|get|view|search|find|grep|status|inspect|describe|ls|cat|head|tail)(?:[_-]|$)/iu;
+
+function isJsonObjectInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return typeof parsed === "object" && parsed !== null;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Strips secrets, URLs, raw filesystem paths, and control characters from an
@@ -175,29 +204,40 @@ export function classifyDecisionRiskTier(
   switch (card.kind) {
     case "runtime_permission": {
       const view = card.runtime_permission;
-      if (!view) return "medium";
+      if (!view) return "high";
       if (view.patch?.trim() || view.script?.body?.trim()) return "high";
+      if (view.kind === "gui") return "high";
       if (
         DESTRUCTIVE_COMMAND_RE.test(view.input) ||
-        DESTRUCTIVE_COMMAND_RE.test(view.title)
+        DESTRUCTIVE_COMMAND_RE.test(view.title) ||
+        SENSITIVE_TARGET_RE.test(view.input) ||
+        SENSITIVE_TARGET_RE.test(view.title)
       ) {
         return "high";
       }
-      if (view.kind === "gui" && view.computer_app) return "medium";
-      if (view.kind === "gui") return "high";
+      if (
+        !isJsonObjectInput(view.input) &&
+        SHELL_METACHAR_RE.test(view.input)
+      ) {
+        return "high";
+      }
       if (READ_ONLY_TOOL_RE.test(view.tool)) return "low";
-      return "medium";
-    }
-    case "connector_write": {
-      const view = card.connector_write;
-      if (!view) return "high";
-      if (view.can_remember === true) return "medium";
+      // Any non-read-only runtime permission hides its full input payload in
+      // the compact HUD pill and must be reviewed in LingerX before approving.
       return "high";
     }
+    case "connector_write":
+      // Connector writes hide full outbound recipients, fields, and body in the
+      // compact HUD pill; never allow blind inline approval even when repeatable.
+      return "high";
     case "agent_change": {
       const view = card.agent_change;
-      if (!view) return "medium";
-      if (view.changes.some((change) => change.field === "prompt")) {
+      if (!view) return "high";
+      if (
+        view.changes.some((change) =>
+          HIGH_RISK_AGENT_CHANGE_FIELDS.has(change.field.toLowerCase()),
+        )
+      ) {
         return "high";
       }
       return "medium";
@@ -216,7 +256,7 @@ export function classifyDecisionRiskTier(
     case "profile_setup_sources":
       return "low";
     default:
-      return "medium";
+      return "high";
   }
 }
 
@@ -328,6 +368,7 @@ export class PocketHandoffModule implements Module {
   #authBackoff = false;
   #lastInboxSyncAt: number | undefined;
   #lastTargetsSyncAt: number | undefined;
+  #lastEmittedSignature: string | undefined;
   #pollTimer: NodeJS.Timeout | undefined;
   #refreshInFlight: Promise<void> | undefined;
   #handoffQueue: Promise<void> = Promise.resolve();
@@ -366,13 +407,16 @@ export class PocketHandoffModule implements Module {
     this.#screenLocked = false;
     this.#lockedHandoffActive = false;
     this.#authBackoff = false;
+    this.#lastEmittedSignature = undefined;
 
     const onActivitySignal = (): void => {
       this.#authBackoff = false;
       this.#updateBurstProgress();
       this.#emitUpdated();
       this.#schedulePoll();
-      void this.#refreshIfNeeded(false);
+      if (this.#isHudEnabled()) {
+        void this.#refreshIfNeeded(false);
+      }
     };
 
     const onStatusChanged = (): void => {
@@ -383,7 +427,10 @@ export class PocketHandoffModule implements Module {
       this.#updateBurstProgress();
       this.#emitUpdated();
       this.#schedulePoll();
-      if (status.tone === "online" || status.tone === "busy") {
+      if (
+        this.#isHudEnabled() &&
+        (status.tone === "online" || status.tone === "busy")
+      ) {
         void this.#refreshIfNeeded(false);
       }
     };
@@ -392,12 +439,27 @@ export class PocketHandoffModule implements Module {
       ctx.bus.on("status.changed", onStatusChanged),
       ctx.bus.on("runtime.activity", onActivitySignal),
       ctx.bus.on("computer.connection", onStatusChanged),
+      ctx.bus.on("hud-island.changed", () => {
+        if (this.#isHudEnabled()) {
+          this.#authBackoff = false;
+          this.#schedulePoll();
+          if (this.#canQueryServer()) {
+            void this.#refreshIfNeeded(true);
+          }
+        } else {
+          this.#clearPollTimer();
+        }
+      }),
       ctx.bus.on("server.changed", () => {
         this.#authBackoff = false;
         this.#lastInboxSyncAt = undefined;
         this.#lastTargetsSyncAt = undefined;
         this.#dropTargets = [];
-        void this.#refreshIfNeeded(true);
+        this.#emitUpdated();
+        this.#schedulePoll();
+        if (this.#isHudEnabled() && this.#canQueryServer()) {
+          void this.#refreshIfNeeded(true);
+        }
       }),
       this.#options.screenLock.onLockChange((event) => {
         if (event === "lock-screen") {
@@ -410,13 +472,14 @@ export class PocketHandoffModule implements Module {
 
     this.#updateBurstProgress();
     this.#schedulePoll();
-    if (this.#canQueryServer()) {
+    if (this.#isHudEnabled() && this.#canQueryServer()) {
       void this.#refreshIfNeeded(true);
     }
   }
 
   async stop(): Promise<void> {
     this.#stopped = true;
+    this.#lastEmittedSignature = undefined;
     this.#clearPollTimer();
     for (const off of this.#unsubscribe.splice(0)) off();
     await this.#handoffQueue.catch(() => undefined);
@@ -545,11 +608,24 @@ export class PocketHandoffModule implements Module {
     }
   }
 
+  #isHudEnabled(): boolean {
+    return Boolean(this.#ctx?.config.get().hudIsland?.enabled);
+  }
+
   #canQueryServer(): boolean {
     if (this.#stopped || !this.#ctx || this.#authBackoff) return false;
     if (!this.#isOnline()) return false;
     const { serverUrl, tenantId } = this.#ctx.config.get();
     return Boolean(serverUrl && tenantId);
+  }
+
+  #shouldPoll(): boolean {
+    return (
+      !this.#stopped &&
+      !this.#screenLocked &&
+      this.#isHudEnabled() &&
+      this.#canQueryServer()
+    );
   }
 
   #updateBurstProgress(): void {
@@ -579,10 +655,10 @@ export class PocketHandoffModule implements Module {
 
   #schedulePoll(): void {
     this.#clearPollTimer();
-    if (this.#stopped || this.#screenLocked || !this.#canQueryServer()) return;
+    if (!this.#shouldPoll()) return;
     if (this.#pollIntervalMs <= 0) return;
     this.#pollTimer = setInterval(() => {
-      if (this.#stopped || this.#screenLocked || !this.#canQueryServer()) {
+      if (!this.#shouldPoll()) {
         this.#clearPollTimer();
         return;
       }
@@ -886,8 +962,10 @@ export class PocketHandoffModule implements Module {
           : {}),
         risk_tier: summary.risk_tier,
       };
-      this.#lockedHandoffActive = true;
-      await this.#postHandoffState(payload);
+      const triggered = await this.#postHandoffState(payload);
+      if (!this.#stopped) {
+        this.#lockedHandoffActive = triggered;
+      }
       this.#emitUpdated();
     });
     this.#handoffQueue = run.catch(() => undefined);
@@ -915,7 +993,7 @@ export class PocketHandoffModule implements Module {
       this.#authBackoff = false;
       this.#emitUpdated();
       this.#schedulePoll();
-      if (this.#canQueryServer()) {
+      if (this.#isHudEnabled() && this.#canQueryServer()) {
         void this.#refreshIfNeeded(true);
       }
     });
@@ -923,18 +1001,20 @@ export class PocketHandoffModule implements Module {
     return run;
   }
 
-  async #postHandoffState(payload: DesktopHandoffStateRequest): Promise<void> {
+  async #postHandoffState(
+    payload: DesktopHandoffStateRequest,
+  ): Promise<boolean> {
     const ctx = this.#ctx;
-    if (!ctx || this.#stopped) return;
+    if (!ctx || this.#stopped) return false;
     const { serverUrl } = ctx.config.get();
-    if (!serverUrl) return;
+    if (!serverUrl) return false;
     let cookie: string | undefined;
     try {
       cookie = await this.#options.sessionCookie(serverUrl);
     } catch {
-      return;
+      return false;
     }
-    if (!cookie || this.#stopped) return;
+    if (!cookie || this.#stopped) return false;
     try {
       const response = await this.#fetch(
         new URL("/v0/me/desktop/handoff-state", serverUrl),
@@ -954,29 +1034,57 @@ export class PocketHandoffModule implements Module {
         ctx.log.info("pocket_handoff.endpoint_not_implemented", {
           state: payload.state,
         });
-        return;
+        return false;
       }
       if (!response.ok) {
         ctx.log.warn("pocket_handoff.dispatch_rejected", {
           state: payload.state,
           status: response.status,
         });
-        return;
+        return false;
+      }
+      let triggered = false;
+      try {
+        const body =
+          (await response.json()) as Partial<DesktopHandoffStateResponse>;
+        triggered = body.handoff_triggered === true;
+      } catch {
+        triggered = false;
       }
       ctx.log.info("pocket_handoff.dispatched", {
         state: payload.state,
         active_count: payload.active_count ?? 0,
         needs_you_count: payload.needs_you_count ?? 0,
+        handoff_triggered: triggered,
       });
+      return triggered;
     } catch (error) {
       ctx.log.warn("pocket_handoff.dispatch_failed", {
         state: payload.state,
         error: String(error),
       });
+      return false;
     }
   }
 
+  #snapshotSignature(): string {
+    return JSON.stringify({
+      locked: this.#screenLocked,
+      lockedHandoffActive: this.#lockedHandoffActive,
+      online: this.#isOnline(),
+      authenticated: this.#authenticated,
+      summary: this.buildSummary(),
+      needsYouItems: this.#needsYouItems,
+      dropTargets: this.#dropTargets,
+      herdrWorkingCount: this.#herdrWorkingCount,
+      herdrBlockedCount: this.#herdrBlockedCount,
+    });
+  }
+
   #emitUpdated(): void {
+    const signature = this.#snapshotSignature();
+    if (signature === this.#lastEmittedSignature) return;
+    this.#lastEmittedSignature = signature;
     this.#ctx?.bus.emit("pocket-handoff.updated");
   }
 }

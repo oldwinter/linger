@@ -184,6 +184,7 @@ const {
   hudDefaultPosition,
   hudIslandInset,
   hudWindowOptions,
+  readValidatedDropFile,
   validateDropFilePath,
 } = await import("./hud-island.js");
 const { LanguageModule } = await import("./language.js");
@@ -211,6 +212,8 @@ interface FixtureOptions {
   systemLanguages?: string[];
   homeDir?: string;
   userDataDir?: string;
+  maxDropFileBytes?: number;
+  maxDropTotalBytes?: number;
 }
 
 async function createFixture(options: FixtureOptions = {}) {
@@ -282,6 +285,8 @@ async function createFixture(options: FixtureOptions = {}) {
     homeDir: options.homeDir,
     userDataDir: options.userDataDir,
     openInMainWindow,
+    maxDropFileBytes: options.maxDropFileBytes,
+    maxDropTotalBytes: options.maxDropTotalBytes,
   });
 
   const host = testHost(
@@ -500,6 +505,42 @@ describe("validateDropFilePath", () => {
         maxBytes: 2,
       }),
     ).toEqual({ ok: false, reason: "too_large" });
+
+    // Case-insensitive credential filenames, .env*, private key extensions, and
+    // additional sensitive credential roots (.orca, Keychains, .docker, etc.).
+    mkdirSync(path.join(fakeHome, ".orca"), { recursive: true });
+    mkdirSync(path.join(fakeHome, "Library", "Keychains"), { recursive: true });
+    mkdirSync(path.join(fakeHome, ".docker"), { recursive: true });
+    const blockedSamples = [
+      path.join(root, "Credential.json"),
+      path.join(root, "CREDENTIAL.JSON"),
+      path.join(root, ".env"),
+      path.join(root, ".env.local"),
+      path.join(root, ".ENV.PRODUCTION"),
+      path.join(root, "server.PEM"),
+      path.join(root, "private.key"),
+      path.join(root, "AuthKey.p8"),
+      path.join(root, "bundle.p12"),
+      path.join(root, "id_rsa"),
+      path.join(root, "ID_ED25519"),
+      path.join(fakeHome, ".orca", "state.json"),
+      path.join(fakeHome, "Library", "Keychains", "login.keychain-db"),
+      path.join(fakeHome, ".docker", "config.json"),
+      path.join(fakeHome, ".npmrc"),
+      path.join(fakeHome, ".pypirc"),
+      path.join(fakeHome, ".git-credentials"),
+    ];
+    for (const sample of blockedSamples) {
+      writeFileSync(sample, "secret");
+      expect(
+        validateDropFilePath(sample, {
+          homeDir: fakeHome,
+          userDataDir: userData,
+          platform: "darwin",
+        }),
+        `expected ${sample} to be rejected`,
+      ).toEqual({ ok: false, reason: "unsafe_path" });
+    }
   });
 });
 
@@ -957,6 +998,238 @@ describe("HudIslandModule", () => {
     ).text();
     expect(served).toContain('<html lang="zh-CN"');
     expect(served).toContain(zhCN.hudIsland.dropTitle);
+
+    await f.host.stop("quit");
+  });
+
+  it("fails closed in #handleDecide for uncached decision IDs, non-inline kinds, and blind-approve kinds", async () => {
+    const fetcher = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ id: "msg-1" }), { status: 200 }),
+    );
+    const f = await createFixture({
+      enabled: true,
+      fetcher,
+      needsYouItems: [
+        {
+          decisionId: "dec-non-inline",
+          expectedVersion: 1,
+          roomId: "room-1",
+          roomName: "Setup",
+          requesterName: "Assistant",
+          kind: "question",
+          title: "Pick environment",
+          riskTier: "low",
+          canInlineApprove: false,
+          requiresSecondStepConfirm: false,
+        },
+        {
+          decisionId: "dec-ext-access",
+          expectedVersion: 1,
+          roomId: "room-1",
+          roomName: "External",
+          requesterName: "Another Me",
+          kind: "external_access_request",
+          title: "Allow Slack user",
+          riskTier: "medium",
+          canInlineApprove: true,
+          requiresSecondStepConfirm: false,
+        },
+      ],
+    });
+    const win = f.latestWindow()!;
+    const invokeDecide = (payload: unknown) =>
+      fake.handlers.get(HUD_ISLAND_IPC.decide)!(
+        { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+        payload,
+      );
+
+    // Unknown/uncached decision ID must be rejected fail-closed (both approve and deny).
+    expect(
+      await invokeDecide({
+        decisionId: "dec-uncached",
+        expectedVersion: 1,
+        decision: "approve",
+      }),
+    ).toEqual({ ok: false, message: expect.any(String) });
+    expect(
+      await invokeDecide({
+        decisionId: "dec-uncached",
+        expectedVersion: 1,
+        decision: "deny",
+      }),
+    ).toEqual({ ok: false, message: expect.any(String) });
+
+    // Non-inline decision kind must be rejected fail-closed.
+    expect(
+      await invokeDecide({
+        decisionId: "dec-non-inline",
+        expectedVersion: 1,
+        decision: "approve",
+      }),
+    ).toEqual({ ok: false, message: expect.any(String) });
+
+    // external_access_request approve is blocked even if riskTier/flag were stale.
+    expect(
+      await invokeDecide({
+        decisionId: "dec-ext-access",
+        expectedVersion: 1,
+        decision: "approve",
+      }),
+    ).toEqual({ ok: false, message: expect.stringMatching(/High-risk/i) });
+
+    expect(fetcher).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+
+  it("readValidatedDropFile rejects symlinks (O_NOFOLLOW TOCTOU), directories, and oversized files", async () => {
+    const root = makeTempDir();
+    const targetFile = path.join(root, "real.txt");
+    writeFileSync(targetFile, "hello world");
+    const subDir = path.join(root, "subdir");
+    mkdirSync(subDir);
+
+    // Regular file within budget reads cleanly.
+    const ok = await readValidatedDropFile(targetFile, 32);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.bytes.toString("utf8")).toBe("hello world");
+
+    // Oversized file is rejected before full read.
+    expect(await readValidatedDropFile(targetFile, 4)).toEqual({
+      ok: false,
+      reason: "too_large",
+    });
+
+    // Directory is rejected.
+    expect(await readValidatedDropFile(subDir, 32)).toEqual({
+      ok: false,
+      reason: "unsafe_path",
+    });
+
+    // Symlink swapped after validation is rejected via O_NOFOLLOW (ELOOP).
+    if (process.platform !== "win32") {
+      const linkPath = path.join(root, "swapped.txt");
+      symlinkSync(targetFile, linkPath);
+      expect(await readValidatedDropFile(linkPath, 32)).toEqual({
+        ok: false,
+        reason: "unsafe_path",
+      });
+    }
+  });
+
+  it("enforces targetRoomId whitelist and total batch byte limit on drag-and-drop handoff", async () => {
+    const root = makeTempDir();
+    const fakeHome = path.join(root, "home");
+    mkdirSync(fakeHome, { recursive: true });
+    const fileA = path.join(root, "a.txt");
+    const fileB = path.join(root, "b.txt");
+    writeFileSync(fileA, "a".repeat(60));
+    writeFileSync(fileB, "b".repeat(60));
+
+    const fetcher = vi.fn(
+      async () => new Response(JSON.stringify({ id: "u-1" }), { status: 201 }),
+    );
+    const f = await createFixture({
+      enabled: true,
+      fetcher,
+      homeDir: fakeHome,
+      userDataDir: path.join(root, "user-data"),
+      maxDropFileBytes: 100,
+      maxDropTotalBytes: 100,
+    });
+    const win = f.latestWindow()!;
+    const invokeDrop = (payload: unknown) =>
+      fake.handlers.get(HUD_ISLAND_IPC.handoffFiles)!(
+        { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+        payload,
+      );
+
+    // Unlisted targetRoomId is rejected before any file upload.
+    expect(
+      await invokeDrop({
+        targetRoomId: "room-not-in-whitelist",
+        filePaths: [fileA],
+      }),
+    ).toEqual({ ok: false, message: expect.any(String) });
+
+    // Combined batch size (120 bytes) exceeding maxDropTotalBytes (100 bytes) is rejected.
+    expect(
+      await invokeDrop({
+        targetRoomId: "room-am",
+        filePaths: [fileA, fileB],
+      }),
+    ).toEqual({ ok: false, message: expect.stringMatching(/20 MB/i) });
+
+    expect(fetcher).not.toHaveBeenCalled();
+    await f.host.stop("quit");
+  });
+
+  it("readValidatedDropFile rejects symlinks (O_NOFOLLOW TOCTOU), directories, and oversized files", async () => {
+    const root = makeTempDir();
+    const targetFile = path.join(root, "real.txt");
+    writeFileSync(targetFile, "hello world");
+    const subDir = path.join(root, "subdir");
+    mkdirSync(subDir);
+
+    // Regular file within budget reads cleanly.
+    const ok = await readValidatedDropFile(targetFile, 32);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.bytes.toString("utf8")).toBe("hello world");
+
+    // Oversized file is rejected before full read.
+    expect(await readValidatedDropFile(targetFile, 4)).toEqual({
+      ok: false,
+      reason: "too_large",
+    });
+
+    // Directory is rejected.
+    expect(await readValidatedDropFile(subDir, 32)).toEqual({
+      ok: false,
+      reason: "unsafe_path",
+    });
+
+    // Symlink swapped after validation is rejected via O_NOFOLLOW (ELOOP).
+    if (process.platform !== "win32") {
+      const linkPath = path.join(root, "swapped.txt");
+      symlinkSync(targetFile, linkPath);
+      expect(await readValidatedDropFile(linkPath, 32)).toEqual({
+        ok: false,
+        reason: "unsafe_path",
+      });
+    }
+  });
+
+  it("destroys BrowserWindow on hide(), ignores display events while hidden, and deduplicates unchanged state IPC", async () => {
+    const f = await createFixture({ enabled: true });
+    const win1 = f.latestWindow()!;
+    win1.emit("ready-to-show");
+
+    win1.showInactive.mockClear();
+    win1.setAlwaysOnTop.mockClear();
+    win1.webContents.send.mockClear();
+
+    // Unchanged poll updates emit zero redundant showInactive / setAlwaysOnTop / IPC calls.
+    f.bus.emit("pocket-handoff.updated");
+    f.bus.emit("pocket-handoff.updated");
+    expect(win1.showInactive).not.toHaveBeenCalled();
+    expect(win1.setAlwaysOnTop).not.toHaveBeenCalled();
+    expect(win1.webContents.send).not.toHaveBeenCalled();
+
+    // hide() destroys the hidden BrowserWindow so Chromium renderer is released.
+    f.module.hide();
+    expect(win1.destroy).toHaveBeenCalledOnce();
+    expect(win1.isDestroyed()).toBe(true);
+
+    // Display metric changes while hidden must not recreate or touch a destroyed window.
+    fake.screen.emit("display-metrics-changed");
+    expect(fake.windows).toHaveLength(1);
+
+    // Re-enabling via show() cleanly creates a fresh BrowserWindow.
+    f.module.show();
+    expect(fake.windows).toHaveLength(2);
+    const win2 = f.latestWindow()!;
+    expect(win2).not.toBe(win1);
+    expect(win2.isDestroyed()).toBe(false);
 
     await f.host.stop("quit");
   });
