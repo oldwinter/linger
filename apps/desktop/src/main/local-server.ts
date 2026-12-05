@@ -49,6 +49,10 @@ import { latestLegacyBackup } from "@linger/local-installation/legacy-database";
 import { legacyMigrationPending } from "@linger/local-installation/home";
 import { loadInstance } from "@linger/local-installation/instance";
 import {
+  isStopCoveredByCompletion,
+  readStopCompletion,
+} from "@linger/local-installation/stop-completion";
+import {
   foldersInUse,
   inspectNativeProcess,
 } from "@linger/local-installation/native-process";
@@ -98,6 +102,7 @@ import {
   NATIVE_RUNTIME_DIRECTORY,
   readNativeRuntime,
 } from "@linger/local-installation/native-runtime";
+import { windowsTreeTermination } from "@linger/local-installation/process";
 import {
   resolveIsolatedNodeSpawn,
   type IsolatedSpawnSpec,
@@ -609,6 +614,10 @@ const QUIT_STOP_WAIT_MS = 20_000;
 // Bounded timeout budget for stopping local models via Go Computer Daemon
 // before terminating the Daemon on Desktop quit.
 const QUIT_LOCAL_MODELS_TIMEOUT_MS = 15_000;
+// Bounded waits while Desktop quit cancels in-flight setup/background
+// `localmodels prepare` processes before invoking `localmodels stop`.
+const QUIT_BACKGROUND_STOP_WAIT_MS = 3_000;
+const QUIT_CANCEL_ACTIVE_TIMEOUT_MS = 3_000;
 // How long an explicit quit waits for an aborted resume subprocess to release
 // the instance lock before spawning `--stop`.
 const RESUME_ABORT_WAIT_MS = 3_000;
@@ -643,6 +652,11 @@ export function pollDelayMs(
 
 // The instance the desktop installs.
 export { LOCAL_INSTANCE };
+
+function daemonStateDirArgs(daemonDirectory: string | undefined): string[] {
+  if (!daemonDirectory) return [];
+  return ["--daemon-state-dir", path.join(daemonDirectory, "state")];
+}
 
 export interface LegacyMigrationRun {
   code: number | null;
@@ -730,6 +744,7 @@ export class LocalServerModule implements Module {
   #started = false;
   #running: Promise<void> | undefined;
   #hadRunningInstallAtStop = false;
+  readonly #failedQuitLocalModelsHomes = new Set<string>();
   #check: LocalModelsCheck = { state: "unchecked" };
   #checkedAt: number | undefined;
   // Read once from the bundled installer's distribution.
@@ -1004,7 +1019,8 @@ export class LocalServerModule implements Module {
     // `ModuleHost.stop()` finishes so ComputerDaemon and WindowManager are
     // already stopped and the bounded `--stop` wait is not clipped by
     // ModuleHost's 5 s module timeout.
-    this.#hadRunningInstallAtStop = this.#running !== undefined;
+    this.#hadRunningInstallAtStop =
+      this.#hadRunningInstallAtStop || this.#running !== undefined;
     this.#cancelPrestage("stopped");
     this.#cancelBackgroundReconcile();
     this.#recoveryGraceAbort?.abort();
@@ -1022,16 +1038,53 @@ export class LocalServerModule implements Module {
   // endpoint (`POST /localmodels/stop`) under a 15 s budget, falling back
   // automatically to stateless `linger-computer-daemon localmodels stop` when
   // the Daemon is not running or owns another home.
-  async stopLocalModelsOnQuit(daemonStateDirectory?: string): Promise<void> {
+  async stopLocalModelsOnQuit(
+    daemonStateDirectory?: string,
+    options?: { requestedAt?: number },
+  ): Promise<void> {
+    if (this.#running !== undefined) this.#hadRunningInstallAtStop = true;
+    this.#failedQuitLocalModelsHomes.clear();
+    // Stop any background local-model download and cancel any active Setup
+    // install job before invoking `stopModels` so in-flight `localmodels
+    // prepare` processes exit and release `daemon-localmodels.lock`.
+    this.#installAbort?.abort();
+    await Promise.all([
+      this.#background.stopAndWait(QUIT_BACKGROUND_STOP_WAIT_MS),
+      this.#installer
+        ?.cancelActive(AbortSignal.timeout(QUIT_CANCEL_ACTIVE_TIMEOUT_MS))
+        .catch(() => undefined),
+    ]);
     const effectiveDaemonStateDir =
       daemonStateDirectory ??
       (this.#options.daemonDirectory
         ? path.join(this.#options.daemonDirectory, "state")
         : undefined);
-    const { hasLocalState, allHomes } = await this.#collectQuitHomes();
+    const { hasLocalState, allHomes, logHome } = await this.#collectQuitHomes();
     if (!hasLocalState) return;
     const homes =
       allHomes.length > 0 ? allHomes : [path.resolve(this.#options.home)];
+    const validRequestedAt = normalizeRequestedAt(options?.requestedAt);
+    if (validRequestedAt !== undefined) {
+      const completion = await readStopCompletion(
+        path.join(logHome, "installer"),
+      );
+      if (
+        isStopCoveredByCompletion(
+          completion,
+          LOCAL_INSTANCE,
+          homes,
+          validRequestedAt,
+          Date.now(),
+          { requireLocalModels: true },
+        )
+      ) {
+        this.#ctx?.log.info("local_server.quit_local_models_already_stopped", {
+          homes,
+          instance: LOCAL_INSTANCE,
+        });
+        return;
+      }
+    }
     const [daemonExecutable, daemonEnv, toolSource] = await Promise.all([
       this.#resolveDaemonExecutable().catch(() => undefined),
       this.#daemonEnv().catch(() => ({ ...process.env })),
@@ -1050,7 +1103,7 @@ export class LocalServerModule implements Module {
     });
     for (const targetHome of homes) {
       try {
-        await stopModels(targetHome, {
+        const summary = await stopModels(targetHome, {
           signal: AbortSignal.timeout(timeoutMs + 5_000),
           daemonExecutable,
           ...(effectiveDaemonStateDir
@@ -1067,7 +1120,16 @@ export class LocalServerModule implements Module {
             });
           },
         });
+        if (summary && !summary.ok) {
+          this.#failedQuitLocalModelsHomes.add(targetHome);
+          this.#ctx?.log.warn("local_server.quit_local_models_stop_failed", {
+            home: targetHome,
+            error:
+              summary.errors.join("; ") || "localmodels stop returned ok=false",
+          });
+        }
       } catch (error) {
+        this.#failedQuitLocalModelsHomes.add(targetHome);
         this.#ctx?.log.warn("local_server.quit_local_models_stop_failed", {
           home: targetHome,
           error: error instanceof Error ? error.message : String(error),
@@ -1076,6 +1138,9 @@ export class LocalServerModule implements Module {
     }
     this.#ctx?.log.info("local_server.quit_local_models_stopped", {
       homes,
+      ...(this.#failedQuitLocalModelsHomes.size > 0
+        ? { failed_homes: [...this.#failedQuitLocalModelsHomes] }
+        : {}),
       duration_ms: Date.now() - startedAt,
     });
   }
@@ -1083,9 +1148,11 @@ export class LocalServerModule implements Module {
   // Runs after `ModuleHost.stop("quit")` completes so ComputerDaemon and
   // WindowManager are already stopped and the bounded shutdown wait is not
   // capped by ModuleHost's 5 s per-module timeout.
-  async stopLocalServicesOnQuit(): Promise<void> {
+  async stopLocalServicesOnQuit(options?: {
+    requestedAt?: number;
+  }): Promise<void> {
     await this.#waitForInFlightResume();
-    await this.#stopLocalServices();
+    await this.#stopLocalServices(options?.requestedAt);
   }
 
   async #collectQuitHomes(): Promise<{
@@ -1099,7 +1166,8 @@ export class LocalServerModule implements Module {
       record !== undefined ||
       this.#running !== undefined ||
       this.#hadRunningInstallAtStop ||
-      this.#installer !== undefined;
+      this.#installer !== undefined ||
+      this.#background.state() !== undefined;
     const defaultHomeResolved = path.resolve(this.#options.home);
     const extraHomes: string[] = [];
     for (const candidate of [
@@ -1158,18 +1226,51 @@ export class LocalServerModule implements Module {
   // Closing the main window only hides it to the tray for warm reopen; an
   // explicit Quit stops local background services (installation manager,
   // teamhub, livekit, node-services, web, and postgres) through the bundled
-  // installer's `--stop --skip-localmodels --instance desktop` command. Local
+  // installer's `--stop [--skip-localmodels] --instance desktop` command. Local
   // models are stopped separately via the Go Computer Daemon in
   // `stopLocalModelsOnQuit()` before `ModuleHost.stop("quit")` terminates the
-  // Daemon. Updates, relaunches, and uninstaller `--quit` pass
-  // `reason = "update"` and skip this so they never race the updater or
-  // uninstaller.
-  async #stopLocalServices(): Promise<void> {
-    const { hasLocalState, extraHomes, logHome } =
+  // Daemon; if that failed for any home, `--skip-localmodels` is omitted so
+  // local models still stop after the installer manager exits. Waits bounded so
+  // processes and ports are released before exit, detaching only if shutdown
+  // takes longer than `quitStopWaitMs`. Updates, relaunches, and
+  // setup/uninstaller `--quit --keep-services` pass `reason = "update"` and
+  // skip this so they never kill warm `/update` services or race setup's own
+  // `--stop`.
+  async #stopLocalServices(requestedAt?: number): Promise<void> {
+    const { hasLocalState, extraHomes, allHomes, logHome } =
       await this.#collectQuitHomes();
+    const skipLocalModels = !allHomes.some((home) =>
+      this.#failedQuitLocalModelsHomes.has(home),
+    );
     this.#hadRunningInstallAtStop = false;
+    this.#failedQuitLocalModelsHomes.clear();
     if (!hasLocalState || !existsSync(this.#installerScript())) return;
     const directory = path.join(logHome, "installer");
+    const validRequestedAt = normalizeRequestedAt(requestedAt);
+    // Skip spawning a second `--stop` helper when another stop (for example a
+    // preserved older Windows uninstaller's `--stop`) already completed cleanly
+    // for every target home after this quit began. When `stopLocalModelsOnQuit`
+    // failed for any home (`skipLocalModels === false`), require that the
+    // recorded stop also covered local models.
+    if (validRequestedAt !== undefined) {
+      const completion = await readStopCompletion(directory);
+      if (
+        isStopCoveredByCompletion(
+          completion,
+          LOCAL_INSTANCE,
+          allHomes,
+          validRequestedAt,
+          Date.now(),
+          { requireLocalModels: !skipLocalModels },
+        )
+      ) {
+        this.#ctx?.log.info("local_server.quit_stop_already_completed", {
+          home: this.#options.home,
+          instance: LOCAL_INSTANCE,
+        });
+        return;
+      }
+    }
     let output: number;
     try {
       await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -1192,8 +1293,11 @@ export class LocalServerModule implements Module {
           "--home",
           this.#options.home,
           ...extraHomes.flatMap((extraHome) => ["--extra-home", extraHome]),
+          ...(validRequestedAt !== undefined
+            ? ["--requested-at", String(validRequestedAt)]
+            : []),
           "--stop",
-          "--skip-localmodels",
+          ...(skipLocalModels ? ["--skip-localmodels"] : []),
           "--instance",
           LOCAL_INSTANCE,
         ],
@@ -1220,6 +1324,7 @@ export class LocalServerModule implements Module {
     this.#ctx?.log.info("local_server.quit_stopping", {
       home: this.#options.home,
       instance: LOCAL_INSTANCE,
+      skip_localmodels: skipLocalModels,
     });
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -1716,6 +1821,7 @@ export class LocalServerModule implements Module {
       this.#installerScript(),
       "--home",
       home,
+      ...daemonStateDirArgs(this.#options.daemonDirectory),
       ...args,
     ]);
     const child = spawn(launch.command, launch.args, {
@@ -1741,22 +1847,73 @@ export class LocalServerModule implements Module {
       if (value && typeof value === "object" && !Array.isArray(value))
         options.onLine(value as Record<string, unknown>);
     });
+    let stopping = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearKillTimer = (): void => {
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
     const done = new Promise<number>((resolve) => {
       child.once("error", (error) => {
+        clearKillTimer();
         this.#ctx?.log.warn("local_server.setup_command_failed", {
           command: args[0],
           error: error.message,
         });
         resolve(1);
       });
-      child.once("close", (code) => resolve(code ?? 1));
+      child.once("close", (code) => {
+        clearKillTimer();
+        resolve(code ?? 1);
+      });
     });
     return {
       write: (line) => {
         if (child.stdin.writable) child.stdin.write(`${line}\n`);
       },
       stop: () => {
-        if (child.exitCode === null) child.kill("SIGTERM");
+        if (stopping || child.exitCode !== null || child.signalCode !== null)
+          return;
+        stopping = true;
+        if (process.platform === "win32") {
+          const invocation = windowsTreeTermination(child);
+          if (invocation) {
+            spawn(invocation.command, invocation.args, {
+              shell: false,
+              windowsHide: true,
+              stdio: "ignore",
+            }).once("error", () => {
+              try {
+                child.kill();
+              } catch {
+                // Already exited.
+              }
+            });
+            return;
+          }
+          try {
+            child.kill();
+          } catch {
+            // Already exited.
+          }
+          return;
+        }
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Already exited.
+        }
+        killTimer = setTimeout(() => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }, 2_000);
+        killTimer.unref?.();
       },
       done,
     };
@@ -2180,6 +2337,7 @@ export class LocalServerModule implements Module {
       this.#installerScript(),
       "--home",
       this.#options.home,
+      ...daemonStateDirArgs(this.#options.daemonDirectory),
       "--inspect",
       "--inspect-target",
       targetHome,
@@ -5030,6 +5188,7 @@ export class LocalServerModule implements Module {
         this.#installerScript(),
         "--home",
         home,
+        ...daemonStateDirArgs(this.#options.daemonDirectory),
         "--source-repo",
         repo,
         "--external-computer",
@@ -7154,6 +7313,7 @@ export class InstallerApi {
     // Where the bar last stood, kept while the installer cannot be reached.
     let shown: [LocalServerStep, number] | undefined;
     for (;;) {
+      signal.throwIfAborted();
       const at = job.stage ? STAGES[job.stage] : undefined;
       if (at) {
         const current = job.stage;
@@ -7296,16 +7456,26 @@ export class InstallerApi {
   }
 
   // Stops the desktop installation's job still running or waiting, as
-  // when setup leaves the local model for another source.
-  async cancelActive(): Promise<void> {
-    const { items } = await this.#json<{ items: Job[] }>("/api/jobs");
+  // when setup leaves the local model for another source or the app quits.
+  async cancelActive(signal?: AbortSignal): Promise<void> {
+    const { items } = await this.#json<{ items: Job[] }>(
+      "/api/jobs",
+      undefined,
+      "GET",
+      signal,
+    );
     for (const job of items)
       if (
         job.instance === LOCAL_INSTANCE &&
         !job.preparation &&
         ["queued", "running", "waiting_user"].includes(job.state)
       )
-        await this.#json(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, {});
+        await this.#json(
+          `/api/jobs/${encodeURIComponent(job.id)}/cancel`,
+          {},
+          "POST",
+          signal,
+        );
   }
 
   // Reads the job again. The read is idempotent, so a dropped connection is
@@ -8627,6 +8797,16 @@ export function runChild(
 }
 
 const run = runChild;
+
+function normalizeRequestedAt(
+  requestedAt: number | undefined,
+): number | undefined {
+  return requestedAt !== undefined &&
+    Number.isFinite(requestedAt) &&
+    requestedAt >= 0
+    ? Math.trunc(requestedAt)
+    : undefined;
+}
 
 const raceAbort = <T>(promise: Promise<T>, signal: AbortSignal): Promise<T> => {
   if (signal.aborted) return Promise.reject(signal.reason);

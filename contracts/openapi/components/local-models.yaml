@@ -1081,7 +1081,7 @@ components:
             $ref: "#/components/schemas/LocalModelPool"
         models:
           type: array
-          maxItems: 256
+          maxItems: 1024
           items:
             $ref: "#/components/schemas/LocalModel"
         debug:
@@ -1411,7 +1411,7 @@ components:
             $ref: "#/components/schemas/LocalModelPool"
         models:
           type: array
-          maxItems: 256
+          maxItems: 1024
           items:
             $ref: "#/components/schemas/LocalModelView"
         debug:

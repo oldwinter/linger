@@ -1,5 +1,11 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import { z } from "zod";
@@ -160,6 +166,19 @@ export function allowLoopbackUpdateFeed(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
   return env.LINGER_ALLOW_LOOPBACK_TEST_FEED === "1";
+}
+
+export function hasSessionBusAddress(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (env.DBUS_SESSION_BUS_ADDRESS?.trim()) return true;
+  const runtimeDir = env.XDG_RUNTIME_DIR;
+  if (!runtimeDir || !path.isAbsolute(runtimeDir)) return false;
+  try {
+    return statSync(path.join(runtimeDir, "bus")).isSocket();
+  } catch {
+    return false;
+  }
 }
 
 // Why config.json, which exists, could not be used: unreadable, not JSON,

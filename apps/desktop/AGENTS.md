@@ -780,8 +780,11 @@ Gateway and runs Agents. The daemon exits with the app.
   the window to the tray when a tray host can reopen it; on Linux,
   `TrayModule.checkAvailable()` probes `org.freedesktop.DBus.NameHasOwner` and
   `IsStatusNotifierHostRegistered` live on close (`src/main/linux-tray-probe.ts`),
-  and closes trigger an orderly quit instead of hiding when no StatusNotifierHost
-  is registered. All user-initiated quit paths (`before-quit`,
+  and only a confirmed registered host allows hiding. If `DBUS_SESSION_BUS_ADDRESS`
+  is unset, the probe runs only when an absolute `XDG_RUNTIME_DIR` contains
+  a `bus` socket. Without a reachable host, close requests an orderly quit
+  and `tray.linux_host_unavailable` records the reason. All user-initiated quit
+  paths (`before-quit`,
   including macOS `Cmd+Q` and Dock Quit, as well as Tray Quit) pass through
   `quit-guard.ts` so active tasks prompt with **Quit and Stop Tasks** /
   **Keep Running** before quitting while automatic updater/uninstaller exits
@@ -1098,8 +1101,10 @@ Gateway and runs Agents. The daemon exits with the app.
   Windows setup installs into `%LOCALAPPDATA%\Programs\Linger`; on upgrade it
   closes and removes `%LOCALAPPDATA%\Programs\Simplex` and moves the
   "Open at login" Run value from `ai.simplex.desktop.preview` to the new id.
-  The uninstaller (per-user, like the setup) first runs `Linger.exe --quit`,
-  which a running Linger obeys without asking, then the bundled
+  The uninstaller (per-user, like the setup) first runs
+  `Linger.exe --quit --keep-services`, which a running Linger obeys without
+  asking (skipping its own `--stop`; releases before `--keep-services` still
+  match `--quit`), then the bundled
   `installer.js --instance desktop --stop` under `ELECTRON_RUN_AS_NODE`. That
   stops the installation manager the desktop started (cancelling a running
   job) and the `desktop` instance's services in the default home and in the
@@ -1118,7 +1123,7 @@ Gateway and runs Agents. The daemon exits with the app.
   `installer.js`, copied to the plugins folder, on the old `Linger.exe`: an
   earlier release's script may not stop its services (0.1.2's left TeamHub, web
   and node-services running on Windows). Self-updates (`/update`) skip that
-  initial full `--stop` after `Linger.exe --quit` so warm external-Node services
+  initial full `--stop` after `Linger.exe --quit --keep-services` so warm external-Node services
   stay running for the new version's in-place resume; if `Linger.exe` remains
   locked after waiting (for example upgrading from an earlier release whose
   services ran on `Linger.exe`), `StopLinger` falls back once to `--stop` before
@@ -1146,34 +1151,48 @@ Gateway and runs Agents. The daemon exits with the app.
   retry.
   On Windows the tool cannot prove and end a controller from a kit that has
   no stop command.
-  An explicit Quit (the tray, the app menu, the Dock, or closing without a
-  tray) hides the window and closes any floating voice window right away
+  An explicit Quit (the tray, the app menu, the Dock, closing without a
+  tray, or `Linger.exe --quit`) hides the window and closes any floating voice window right away
   (`WindowManager.prepareQuit()`, which also blocks `show()` while quitting),
-  stops local models via `LocalServer.stopLocalModelsOnQuit(computerDaemon.stateDirectory())`
-  before `ModuleHost.stop("quit")` terminates `ComputerDaemon` (calling the live
-  Daemon's owner-only `POST /localmodels/stop` under a 15 s budget, falling back
-  automatically to stateless `linger-computer-daemon localmodels stop` when the
-  Daemon is unreachable or during pre-enrollment Setup), stops all modules in
+  stops local models via `LocalServer.stopLocalModelsOnQuit(computerDaemon.stateDirectory(), { requestedAt })`
+  before `ModuleHost.stop("quit")` terminates `ComputerDaemon` (first stopping
+  any background local-model download and cancelling any active Setup install
+  job so in-flight `localmodels prepare` releases `daemon-localmodels.lock`,
+  then calling the live Daemon's owner-only `POST /localmodels/stop` under a
+  15 s budget, falling back automatically to stateless
+  `linger-computer-daemon localmodels stop` when the Daemon is unreachable or
+  during pre-enrollment Setup, and skipping when
+  `<active home>/installer/stop-completed.json` already records a full clean
+  stop including local models since quit began), stops all modules in
   `ModuleHost.stop("quit")` (`ComputerDaemon` and `WindowManager`), and then
-  runs `LocalServer.stopLocalServicesOnQuit()` outside `ModuleHost`'s 5 s module
-  timeout. It waits briefly for any aborted `--resume` / fast-ready reconcile
-  child to exit (`SIGTERM` with `SIGKILL` escalation), then runs
-  `installer.js --home <default home> [--extra-home <custom>] --stop --skip-localmodels --instance desktop`
+  runs `LocalServer.stopLocalServicesOnQuit({ requestedAt })` outside
+  `ModuleHost`'s 5 s module timeout. It waits briefly for any aborted
+  `--resume` / fast-ready reconcile child to exit (`SIGTERM` with `SIGKILL`
+  escalation), then runs
+  `installer.js --home <default home> [--extra-home <custom>] [--requested-at <epoch-ms>] --stop [--skip-localmodels] --instance desktop`
   under `ELECTRON_RUN_AS_NODE` with output in `<active home>/installer/quit-stop.log`
-  to stop only the installation manager and native services (`teamhub`,
-  `livekit`, `node-services`, `web`, `postgres`). Desktop waits up to
-  `QUIT_STOP_WAIT_MS` (20 s) so processes and ports release cleanly before
-  `app.exit(0)`, detaching only if teardown exceeds that budget. It runs only
-  when `desktop/local-server.json` names an installation or an install is
-  active. On the next launch, cold `--resume` waits boundedly on `INSTANCE_BUSY`
-  if a detached `--stop` is still finishing and brings services back up while
+  (skipping the spawn if `<active home>/installer/stop-completed.json` already
+  records a clean stop covering every target home — and local models too when
+  `--skip-localmodels` is omitted — since quit began, so a preserved older
+  Windows `Uninstall Linger.exe` that sends bare `--quit` and runs its own
+  `--stop` never races or outruns its 10 s lock-wait loop) to stop the
+  installation manager and native services (`teamhub`, `livekit`,
+  `node-services`, `web`, `postgres`), omitting `--skip-localmodels` when
+  `stopLocalModelsOnQuit()` failed for any home so local models still stop
+  after the installer manager exits. Desktop waits up to `QUIT_STOP_WAIT_MS`
+  (20 s) so processes and ports release cleanly before `app.exit(0)`, detaching
+  only if teardown exceeds that budget. It runs only when
+  `desktop/local-server.json` names an installation or an install is active. On
+  the next launch, cold `--resume` waits boundedly on `INSTANCE_BUSY` if a
+  detached `--stop` is still finishing and brings services back up while
   `ComputerDaemon` restores local models in-place on startup.
   Closing the main window still hides to the tray for warm reopen without
-  stopping services. A quit for an update or a relaunch, and the `--quit` of
-  setup or the uninstaller, pass `reason = "update"` and skip this: manual
-  setup and the uninstaller stop services and local models themselves right
-  after `--quit`, whereas `/update` leaves them warm for in-place resume unless
-  the wait-expiry fallback or Retry forces `--stop`.
+  stopping services. A quit for an update or a relaunch, and the
+  `--quit --keep-services` of setup or the uninstaller, pass
+  `reason = "update"` and skip this: manual setup and the uninstaller stop
+  services and local models themselves right after `--quit --keep-services`,
+  whereas `/update` leaves them warm for in-place resume unless the
+  wait-expiry fallback or Retry forces `--stop`.
 - `src/main/legacy-migration.ts`: on start, stops a bridge an older version
   left running and moves its credential and the Desktop 0.16 daemon identity
   into the daemon layout, so the computer keeps its id.

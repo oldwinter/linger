@@ -7,7 +7,7 @@ export interface QuitGuardOptions {
   readonly isAutomaticQuit: () => boolean;
   readonly confirmBusyQuit: () => Promise<boolean>;
   readonly stopTasksBeforeQuit?: () => Promise<void>;
-  readonly prepareQuit: () => void;
+  readonly prepareQuit: () => "quit" | "update" | void;
   readonly stopHost: (reason: "quit" | "update") => Promise<void>;
   readonly requestAppQuit: () => void;
   readonly relaunchIfNeeded: () => void | Promise<void>;
@@ -80,7 +80,8 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
     confirmed = false;
     stopTasksOnQuit = false;
     event.preventDefault();
-    options.prepareQuit();
+    const preparedReason = options.prepareQuit();
+    const stopReason = preparedReason ?? (automatic ? "update" : "quit");
     const runShutdown = async (): Promise<void> => {
       if (shouldStopTasks && options.stopTasksBeforeQuit) {
         try {
@@ -90,7 +91,7 @@ export function createQuitGuard(options: QuitGuardOptions): QuitGuard {
         }
       }
       try {
-        await options.stopHost(automatic ? "update" : "quit");
+        await options.stopHost(stopReason);
       } catch (error) {
         options.onShutdownError?.("stop_host", error);
       }

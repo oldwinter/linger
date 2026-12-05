@@ -373,4 +373,25 @@ describe("createQuitGuard", () => {
       vi.useRealTimers();
     }
   });
+
+  it("honors prepareQuit stopReason when an automatic CLI --quit requests full teardown", async () => {
+    const stopHost = vi.fn(async (_reason: "quit" | "update") => {});
+    const exitApp = vi.fn();
+    const guard = createQuitGuard({
+      isBusy: () => true,
+      isAutomaticQuit: () => true,
+      confirmBusyQuit: vi.fn(async () => false),
+      prepareQuit: () => "quit",
+      stopHost,
+      requestAppQuit: vi.fn(),
+      relaunchIfNeeded: vi.fn(),
+      exitApp,
+    });
+
+    guard.handleBeforeQuit({ preventDefault: vi.fn() });
+    await flush();
+
+    expect(stopHost).toHaveBeenCalledExactlyOnceWith("quit");
+    expect(exitApp).toHaveBeenCalledOnce();
+  });
 });

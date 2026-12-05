@@ -218,8 +218,14 @@ type Daemon struct {
 	// localModelsDownloadSource holds whether the current Agent Service declared
 	// serviceFeatureLocalModelsDownloadSource in its welcome.
 	localModelsDownloadSource atomic.Bool
-	downloadSourceFile        string
-	downloadSourceEnv         map[string]string
+	// localModelsForwardCompat holds whether the current Agent Service declared
+	// serviceFeatureLocalModelsForwardCompat in its welcome.
+	localModelsForwardCompat atomic.Bool
+	// localSpeechForwardCompat holds whether the current Agent Service declared
+	// serviceFeatureLocalSpeechForwardCompat in its welcome.
+	localSpeechForwardCompat atomic.Bool
+	downloadSourceFile       string
+	downloadSourceEnv        map[string]string
 	// downloadSourceMu serializes set and redetect so region.json writes do not overlap.
 	downloadSourceMu sync.Mutex
 	// localModelLoadingStatus holds whether the current Agent Service declared
@@ -240,6 +246,9 @@ type Daemon struct {
 	// modelGatewayUnavailable holds whether the current Agent Service declared
 	// serviceFeatureModelGatewayUnavailable in its welcome.
 	modelGatewayUnavailable atomic.Bool
+	// byokAuthenticationFailed holds whether the current Agent Service declared
+	// serviceFeatureByokAuthenticationFailed in its welcome.
+	byokAuthenticationFailed atomic.Bool
 	// runtimeFailureDetail holds whether the current Agent Service declared
 	// serviceFeatureRuntimeFailureDetail in its welcome.
 	runtimeFailureDetail atomic.Bool

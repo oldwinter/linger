@@ -48,6 +48,7 @@ const (
 	AgentApiErrorCodeConnectionNotFound         AgentApiErrorCode = "connection_not_found"
 	AgentApiErrorCodeContextIdentityInvalid     AgentApiErrorCode = "context_identity_invalid"
 	AgentApiErrorCodeDependencyUnavailable      AgentApiErrorCode = "dependency_unavailable"
+	AgentApiErrorCodeDuplicateMessage           AgentApiErrorCode = "duplicate_message"
 	AgentApiErrorCodeForbidden                  AgentApiErrorCode = "forbidden"
 	AgentApiErrorCodeHerdrAskGated              AgentApiErrorCode = "herdr_ask_gated"
 	AgentApiErrorCodeIdempotencyConflict        AgentApiErrorCode = "idempotency_conflict"
@@ -101,6 +102,8 @@ func (e AgentApiErrorCode) Valid() bool {
 	case AgentApiErrorCodeContextIdentityInvalid:
 		return true
 	case AgentApiErrorCodeDependencyUnavailable:
+		return true
+	case AgentApiErrorCodeDuplicateMessage:
 		return true
 	case AgentApiErrorCodeForbidden:
 		return true
@@ -2636,9 +2639,12 @@ type AgentApiErrorCode string
 
 // AgentApiErrorDetails Machine-readable facts a failure carries for the CLI to act on. A search_key_requested failure names the card it posted and the backend it shows; a quota or rate limit names the backend and the other backends ready now.
 type AgentApiErrorDetails struct {
-	Backend       *string `json:"backend,omitempty"`
-	InteractionId *string `json:"interaction_id,omitempty"`
-	MessageId     *string `json:"message_id,omitempty"`
+	Backend *string `json:"backend,omitempty"`
+
+	// ExistingMessageId Identifier of the earlier visible Message in the same Run that matched a rejected duplicate_message send.
+	ExistingMessageId *string `json:"existing_message_id,omitempty"`
+	InteractionId     *string `json:"interaction_id,omitempty"`
+	MessageId         *string `json:"message_id,omitempty"`
 
 	// Origin requested when the command named the backend the card shows; suggested when it named none and TeamHub picked one.
 	Origin            *AgentApiErrorDetailsOrigin `json:"origin,omitempty"`

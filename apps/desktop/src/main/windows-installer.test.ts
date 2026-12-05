@@ -105,12 +105,12 @@ it("stops Linger before the uninstall removes it", () => {
   );
 });
 
-it("asks only a release that knows --quit to quit, then runs the stop", () => {
+it("asks only a release that knows --quit to quit with --keep-services, then runs the stop", () => {
   const stop = block("Function ${UN}StopLinger", "FunctionEnd");
   order(
     stop,
     'IfFileExists "${STOP_MARKER}" 0 stop',
-    "--quit",
+    "ExecWait '\"$INSTDIR\\LingerX.exe\" --quit --keep-services'",
     "stop:",
     "--instance desktop --stop",
   );
@@ -246,7 +246,7 @@ it("skips --stop during /update after --quit and jumps straight to waiting for L
     "StrCpy $2 0",
     'IfFileExists "$INSTDIR\\LingerX.exe" 0 done',
     'IfFileExists "${STOP_MARKER}" 0 stop',
-    "ExecWait '\"$INSTDIR\\LingerX.exe\" --quit'",
+    "ExecWait '\"$INSTDIR\\LingerX.exe\" --quit --keep-services'",
     "StrCmp $Updating 1 0 stop",
     "StrCmp $ForceFullStop 1 stop 0",
     "StrCpy $2 1",
@@ -334,7 +334,7 @@ it("always runs --stop for manual overwrite installs and uninstalls", () => {
   order(
     stopInstall,
     "StrCpy $2 0",
-    "ExecWait '\"$INSTDIR\\LingerX.exe\" --quit'",
+    "ExecWait '\"$INSTDIR\\LingerX.exe\" --quit --keep-services'",
     "StrCmp $Updating 1 0 stop",
     "StrCpy $2 1",
     "Goto wait_start",
@@ -353,7 +353,7 @@ it("always runs --stop for manual overwrite installs and uninstalls", () => {
   order(
     stopUninstall,
     'IfFileExists "${STOP_MARKER}" 0 stop',
-    "ExecWait '\"$INSTDIR\\LingerX.exe\" --quit'",
+    "ExecWait '\"$INSTDIR\\LingerX.exe\" --quit --keep-services'",
     "stop:",
     "--instance desktop --stop",
     "IDRETRY stop",

@@ -486,10 +486,13 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.localModelsCatalogV2.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsCatalogV2))
 	d.localModelsBestForTier.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsBestForTier))
 	d.localModelsDownloadSource.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsDownloadSource))
+	d.localModelsForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelsForwardCompat))
+	d.localSpeechForwardCompat.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalSpeechForwardCompat))
 	d.localModelLoadingStatus.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelLoadingStatus))
 	d.modelInvokeOutcomes.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelInvokeOutcomes))
 	d.localModelUnavailable.Store(slices.Contains(command.ServiceFeatures, serviceFeatureLocalModelUnavailable))
 	d.modelGatewayUnavailable.Store(slices.Contains(command.ServiceFeatures, serviceFeatureModelGatewayUnavailable))
+	d.byokAuthenticationFailed.Store(slices.Contains(command.ServiceFeatures, serviceFeatureByokAuthenticationFailed))
 	d.runtimeFailureDetail.Store(slices.Contains(command.ServiceFeatures, serviceFeatureRuntimeFailureDetail))
 	d.quotaLimitMetadata.Store(slices.Contains(command.ServiceFeatures, serviceFeatureQuotaLimitMetadata))
 	subscriptionPoolSync := slices.Contains(command.ServiceFeatures, serviceFeatureSubscriptionPoolSync)
@@ -723,6 +726,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.sentDiagnosticsRevision = 0
 		d.modelInvokeOutcomes.Store(false)
 		d.modelGatewayUnavailable.Store(false)
+		d.byokAuthenticationFailed.Store(false)
 		d.runtimeFailureDetail.Store(false)
 		d.quotaLimitMetadata.Store(false)
 		d.operationBackgroundWait.Store(false)
@@ -750,10 +754,12 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.localModelsCatalogV2.Store(false)
 		d.localModelsBestForTier.Store(false)
 		d.localModelsDownloadSource.Store(false)
+		d.localModelsForwardCompat.Store(false)
 		d.localModelUnavailable.Store(false)
 	}
 	if d.localSpeechStream == stream {
 		d.localSpeechStream = nil
+		d.localSpeechForwardCompat.Store(false)
 	}
 	if d.localTtsStream == stream {
 		d.localTtsStream = nil
@@ -871,8 +877,10 @@ func (d *Daemon) replayRetainedEvents(ctx context.Context, stream transport.Stre
 		return err
 	}
 	usageFeatures := d.usageProviderFeatures()
+	allowByokAuthFailed := d.byokAuthenticationFailed.Load()
 	for _, event := range events {
 		event = downgradeUnsupportedUsageProviders(event, usageFeatures)
+		event = downgradeUnsupportedFailureCode(event, allowByokAuthFailed)
 		if err := stream.Send(ctx, event); err != nil {
 			return err
 		}
@@ -1013,6 +1021,7 @@ func (d *Daemon) deliverRecordedOperationEvent(ctx context.Context, event protoc
 		return connectionLockWait, 0
 	}
 	event = downgradeUnsupportedUsageProviders(event, d.usageProviderFeatures())
+	event = downgradeUnsupportedFailureCode(event, d.byokAuthenticationFailed.Load())
 	sendStartedAt := time.Now()
 	_ = d.operationStream.Send(ctx, event)
 	return connectionLockWait, time.Since(sendStartedAt)

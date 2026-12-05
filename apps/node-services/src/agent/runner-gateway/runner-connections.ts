@@ -579,6 +579,7 @@ export class RunnerConnections {
               // need no release gate.
               "local_model_unavailable",
               "model_gateway_unavailable",
+              "byok_authentication_failed",
               "local_models_external_holders",
               "local_models_storage",
               "runtime_failure_detail",
@@ -600,6 +601,8 @@ export class RunnerConnections {
               "local_models_best_for_tier",
               "local_models_download_source",
               "quota_limit_metadata",
+              "local_models_forward_compat",
+              "local_speech_forward_compat",
             ],
           }
         : {}),

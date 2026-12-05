@@ -93,7 +93,7 @@ const bridgeBytecode = compiler.compile(`(() => {
   const arrayPush = Array.prototype.push;
   const pending = new Map();
   let queue = [], outputs = [], outputSize = 0, next = 0;
-  let active = false, completed = false, finalValue = undefined, lastHelpValue = undefined, failure = '', epoch = 0;
+  let active = false, completed = false, finalValue = undefined, lastHelpValue = undefined, failure = '', resourceFailure = false, epoch = 0;
   const maxCalls = ${limits.maxCalls}, maxOutput = ${limits.maxOutputBytes}, maxFrame = ${limits.maxProtocolBytes}, maxReturnedText = ${limits.maxReturnedTextBytes || 8192};
   const utf8ByteLength = str => {
     let bytes = 0;
@@ -205,7 +205,10 @@ const bridgeBytecode = compiler.compile(`(() => {
   const clone = value => {
     const text = stringify(value);
     if (text === undefined) return null;
-    if (text.length > maxFrame) throw new Error('UI value exceeds byte limit');
+    if (text.length > maxFrame) {
+      resourceFailure = true;
+      throw new Error('UI value exceeds byte limit');
+    }
     return parse(text);
   };
   const errorText = error => {
@@ -217,14 +220,51 @@ const bridgeBytecode = compiler.compile(`(() => {
   };
   const revisions = {browser:0, computer:0};
   let lastPageURL = '';
+  const normalizeLF = text => typeof text === 'string' ? text.replace(/\\r\\n/g, '\\n') : '';
+  const findLastSnapshotYaml = normalized => {
+    if (!normalized) return null;
+    const headerRe = /(?:^|\\n)### Snapshot\\n\`\`\`yaml\\n/g;
+    let match;
+    let lastHeaderStart = -1;
+    let lastBodyStart = -1;
+    while ((match = headerRe.exec(normalized)) !== null) {
+      lastHeaderStart = match.index + (normalized[match.index] === '\\n' ? 1 : 0);
+      lastBodyStart = match.index + match[0].length;
+    }
+    if (lastBodyStart < 0) return null;
+    const rest = normalized.slice(lastBodyStart);
+    const fenceMatch = /(?:^|\\n)\`\`\`(?=\\n|$)/.exec(rest);
+    const body = fenceMatch
+      ? (fenceMatch.index === 0 ? '' : rest.slice(0, fenceMatch.index))
+      : rest;
+    return { start: lastHeaderStart, body };
+  };
+  const extractLastPageSection = text => {
+    const normalized = normalizeLF(text);
+    if (!normalized) return '';
+    const snap = findLastSnapshotYaml(normalized);
+    const candidate = snap ? normalized.slice(0, snap.start) : normalized;
+    const headerRe = /(?:^|\\n)### Page(?=\\n|$)/g;
+    let match;
+    let lastEnd = -1;
+    while ((match = headerRe.exec(candidate)) !== null) {
+      lastEnd = match.index + match[0].length;
+    }
+    if (lastEnd < 0) return candidate;
+    const rest = candidate[lastEnd] === '\\n' ? candidate.slice(lastEnd + 1) : candidate.slice(lastEnd);
+    const nextHeading = rest.search(/(?:^|\\n)### /);
+    return nextHeading >= 0 ? rest.slice(0, nextHeading) : rest;
+  };
   const extractPageURL = text => {
-    if (typeof text !== 'string' || !text) return '';
-    const match = /^- Page URL:[ \\t]*(\\S+)/m.exec(text);
+    const section = extractLastPageSection(text);
+    if (!section) return '';
+    const match = /(?:^|\\n)- Page URL:[ \\t]*(\\S+)/.exec(section);
     return match ? match[1].trim() : '';
   };
   const extractPageTitle = text => {
-    if (typeof text !== 'string' || !text) return '';
-    const match = /^- Page Title:[ \\t]*([^\\r\\n]+)/m.exec(text);
+    const section = extractLastPageSection(text);
+    if (!section) return '';
+    const match = /(?:^|\\n)- Page Title:[ \\t]*([^\\n]+)/.exec(section);
     return match ? match[1].trim() : '';
   };
   let sleepSeq = 0;
@@ -237,6 +277,7 @@ const bridgeBytecode = compiler.compile(`(() => {
     const clamped = Math.max(10, Math.min(2000, Math.round(Number(ms) || 200)));
     if (execSleepCount + 1 > maxExecSleeps || execSleepTotalMs + clamped > maxExecSleepMs) {
       failure = 'UI sleep budget exceeded';
+      resourceFailure = true;
       // Return a never-settling promise so a guest try/catch loop cannot spin
       // synchronously past failure; drain() immediately terminates the run.
       return new Promise(() => {});
@@ -255,6 +296,7 @@ const bridgeBytecode = compiler.compile(`(() => {
     const argumentsValue = clone(args === undefined ? {} : args);
     if (++next > maxCalls) {
       failure = 'UI call limit exceeded';
+      resourceFailure = true;
       return Promise.reject(new Error(failure));
     }
     if (namespace !== 'help') lastHelpValue = undefined;
@@ -468,25 +510,31 @@ const bridgeBytecode = compiler.compile(`(() => {
     }).join('+');
   };
   const isUnavailableMethodError = error => /UI method is unavailable|not available on Windows|unknown (?:tool|method)/i.test(errorText(error));
+  const hasSnapshotBlock = result => {
+    if (result?._meta?.hasSnapshot === false) return false;
+    if (result?._meta?.hasSnapshot === true && result?._meta?.ariaEmpty === true) return true;
+    return Boolean(
+      Array.isArray(result?.content) &&
+      result.content.some(p => p && p.type === 'text' && findLastSnapshotYaml(normalizeLF(p.text)) !== null)
+    );
+  };
+  const coerceScalarText = (raw, errMsg) => {
+    if (typeof raw === 'string') return raw;
+    if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+    if (typeof raw === 'boolean') return String(raw);
+    throw new Error(errMsg);
+  };
+  const typeValueErr = 'type requires a string, finite number, or boolean value, e.g. v.type("textbox", "Note", "hello")';
+  const selectValueErr = 'select requires string, finite number, or boolean values, e.g. v.select("combobox", "Route", "East")';
+  const normalizeTypeText = raw => coerceScalarText(raw, typeValueErr);
+  const normalizeSelectValues = raw => Array.isArray(raw)
+    ? Array.from(raw, item => coerceScalarText(item, selectValueErr))
+    : [coerceScalarText(raw, selectValueErr)];
   const extractSnapshotLines = text => {
-    const normalized = String(text || '').replace(/\\r\\n/g, '\\n');
-    const raw = normalized.split('\\n');
-    if (!/^### Snapshot\\n\`\`\`yaml\\n/m.test(normalized)) return raw;
-    let lastBlock = [];
-    let current = [];
-    let sawHeader = false, inYaml = false;
-    for (const line of raw) {
-      if (!inYaml) {
-        if (line === '### Snapshot') { sawHeader = true; continue; }
-        if (sawHeader && line === '\`\`\`yaml') { inYaml = true; sawHeader = false; current = []; continue; }
-        sawHeader = false;
-        continue;
-      }
-      if (line === '\`\`\`') { inYaml = false; lastBlock = current; continue; }
-      current.push(line);
-    }
-    if (inYaml) lastBlock = current;
-    return lastBlock;
+    const normalized = normalizeLF(text);
+    const snap = findLastSnapshotYaml(normalized);
+    if (!snap) return normalized.split('\\n');
+    return snap.body ? snap.body.split('\\n') : [];
   };
   const countSnapshotElementLines = text => extractSnapshotLines(text).filter(line => line.trim().length > 0).length;
   const hasInteractiveSnapshotControl = text => extractSnapshotLines(text).some(line => {
@@ -963,11 +1011,14 @@ const bridgeBytecode = compiler.compile(`(() => {
       }
       return count;
     };
+    const snapshotLinesOf = snapshot => (snapshot?._meta?.hasSnapshot === false || snapshot?._meta?.ariaEmpty === true)
+      ? []
+      : extractSnapshotLines(textOf(snapshot));
     const verifyPageRef = (snapshot, ref) => {
       const normalized = normalizePageRef(ref);
       if (!normalized) throw new Error('Expected a ref such as "e4" from v.text');
       const needle = '[ref=' + normalized + ']';
-      const lines = extractSnapshotLines(textOf(snapshot));
+      const lines = snapshotLinesOf(snapshot);
       if (lines.some(line => line.includes(needle)) || (snapshot._meta?.inlineGenericRows ?? []).some(row => row.includes(needle)))
         return normalized;
       throw new Error('Ref ' + normalized + ' is not in the current snapshot; observe again or copy a ref from v.text.');
@@ -1212,12 +1263,16 @@ const bridgeBytecode = compiler.compile(`(() => {
         return buildPageView(await pending, nextRevision, ui);
       };
       const snapshotText = ui.text(snapshot);
-      const pageURL = typeof snapshot?.structuredContent?.url === 'string'
-        ? snapshot.structuredContent.url.trim()
-        : extractPageURL(snapshotText);
-      const pageTitle = typeof snapshot?.structuredContent?.title === 'string'
-        ? snapshot.structuredContent.title.trim()
-        : extractPageTitle(snapshotText);
+      const pageURL = typeof snapshot?._meta?.pageURL === 'string'
+        ? snapshot._meta.pageURL.trim()
+        : typeof snapshot?.structuredContent?.url === 'string'
+          ? snapshot.structuredContent.url.trim()
+          : extractPageURL(snapshotText);
+      const pageTitle = typeof snapshot?._meta?.pageTitle === 'string'
+        ? snapshot._meta.pageTitle.trim()
+        : typeof snapshot?.structuredContent?.title === 'string'
+          ? snapshot.structuredContent.title.trim()
+          : extractPageTitle(snapshotText);
       if (snapshot._meta?.bot_wall?.detected) {
         lastPageURL = '';
       } else if (pageURL) {
@@ -1227,9 +1282,11 @@ const bridgeBytecode = compiler.compile(`(() => {
         if (revision !== revisions.browser) throw new Error('This page view is stale: a newer browser call (another ui.page() or ui.browser.*) replaced it; act on the latest view');
       };
       const expectedObservation = snapshot._meta?.viewportObservation;
-      const resolveTarget = (roleOrRef, name) => isDirectPageRef(roleOrRef)
-        ? verifyPageRef(snapshot, roleOrRef)
-        : ui.ref(snapshot, roleOrRef, name);
+      const resolveTarget = (roleOrRef, name) => {
+        if (isDirectPageRef(roleOrRef)) return verifyPageRef(snapshot, roleOrRef);
+        if (name === undefined && isRoleNameTuple(roleOrRef)) return ui.ref(snapshot, roleOrRef[0], roleOrRef[1]);
+        return ui.ref(snapshot, roleOrRef, name);
+      };
       const capture = async () => {
         checkRevision();
         if (!expectedObservation) throw new Error('Capture requires a current viewport observation');
@@ -1302,7 +1359,7 @@ const bridgeBytecode = compiler.compile(`(() => {
         }
         if (nextRevision !== revisions.browser) throw new Error('Page changed during action; observe again');
         // Some Playwright actions return delivery only. Read once, without replaying the input.
-        const resultHasSnapshot = Boolean(result.content?.some(p => p.type === 'text' && /^### Snapshot\\n\`\`\`yaml\\n/m.test(p.text)));
+        const resultHasSnapshot = hasSnapshotBlock(result);
         let finalResult = result;
         let currentSnap = result;
         let next;
@@ -1364,15 +1421,21 @@ const bridgeBytecode = compiler.compile(`(() => {
         hover: (roleOrRef, name) => act('hover', () => ({target: resolveTarget(roleOrRef, name)})),
         type: (roleOrRef, nameOrText, maybeText) => act('type', () => {
           if (maybeText === undefined && isDirectPageRef(roleOrRef)) {
-            return {target: verifyPageRef(snapshot, roleOrRef), text: String(nameOrText)};
+            return {target: verifyPageRef(snapshot, roleOrRef), text: normalizeTypeText(nameOrText)};
           }
-          return {target: ui.ref(snapshot, roleOrRef, nameOrText), text: maybeText};
+          if (maybeText === undefined && isRoleNameTuple(roleOrRef)) {
+            return {target: ui.ref(snapshot, roleOrRef[0], roleOrRef[1]), text: normalizeTypeText(nameOrText)};
+          }
+          return {target: ui.ref(snapshot, roleOrRef, nameOrText), text: normalizeTypeText(maybeText)};
         }),
         select: (roleOrRef, nameOrValues, maybeValues) => act('select_option', () => {
           if (maybeValues === undefined && isDirectPageRef(roleOrRef)) {
-            return {target: verifyPageRef(snapshot, roleOrRef), values: nameOrValues};
+            return {target: verifyPageRef(snapshot, roleOrRef), values: normalizeSelectValues(nameOrValues)};
           }
-          return {target: ui.ref(snapshot, roleOrRef, nameOrValues), values: maybeValues};
+          if (maybeValues === undefined && isRoleNameTuple(roleOrRef)) {
+            return {target: ui.ref(snapshot, roleOrRef[0], roleOrRef[1]), values: normalizeSelectValues(nameOrValues)};
+          }
+          return {target: ui.ref(snapshot, roleOrRef, nameOrValues), values: normalizeSelectValues(maybeValues)};
         }),
         press: key => act('press_key', () => {
           const normalized = normalizePageKey(key);
@@ -1433,6 +1496,8 @@ const bridgeBytecode = compiler.compile(`(() => {
           return buildPageView(await pending, revision, ui);
         };
         let didNavigateHTTP = false;
+        let navResult = null;
+        let navRevision = -1;
         if (typeof url === 'string') {
           const target = url.trim();
           const forceReload = Boolean(opts && typeof opts === 'object' && opts.reload === true);
@@ -1441,16 +1506,25 @@ const bridgeBytecode = compiler.compile(`(() => {
             const current = await read();
             if (!current._meta?.bot_wall?.detected && current.url === target) return current;
           }
-          const navResult = await b.navigate({url: target});
+          const navPending = b.navigate({url: target});
+          navRevision = revisions.browser;
+          navResult = await navPending;
           didNavigateHTTP = isHTTP;
           lastPageURL = (isHTTP && !navResult?._meta?.bot_wall?.detected) ? target : '';
         } else if (url !== undefined) {
-          await b.navigate({url});
+          const navPending = b.navigate({url});
+          navRevision = revisions.browser;
+          navResult = await navPending;
         }
-        // Return the observed page itself: scripts read v.text right after
-        // navigating, and every view can observe again.
-        let view = await read();
-        if (didNavigateHTTP && !view._meta?.bot_wall?.detected && needsSPAHydrationRetry(view.text)) {
+        // Reuse the snapshot serialized by browser_navigate when no concurrent
+        // browser call interleaved; fall back to snapshot() only when navigate
+        // returned no snapshot block or the browser revision advanced.
+        const canReuseNav = Boolean(navResult && navRevision === revisions.browser && hasSnapshotBlock(navResult));
+        let view = canReuseNav ? buildPageView(navResult, navRevision, ui) : await read();
+        const needsHydration = canReuseNav && navResult?._meta?.ariaEmpty === true
+          ? true
+          : needsSPAHydrationRetry(view.text);
+        if (didNavigateHTTP && !view._meta?.bot_wall?.detected && needsHydration) {
           try {
             await b.wait_for({time: 0.2});
           } catch {}
@@ -1483,7 +1557,7 @@ const bridgeBytecode = compiler.compile(`(() => {
           }
         }
       }
-      for (const line of extractSnapshotLines(snapshotText)) {
+      for (const line of snapshotLinesOf(snapshot)) {
         let row = line.trimStart();
         // Playwright quotes an entire YAML key when a name contains e.g. ": " or " #".
         if (row.startsWith("- '")) {
@@ -1519,7 +1593,7 @@ const bridgeBytecode = compiler.compile(`(() => {
         }
       }
       if (refs.length !== 1) {
-        const pageURL = extractPageURL(snapshotText) || lastPageURL;
+        const pageURL = (typeof snapshot?._meta?.pageURL === 'string' && snapshot._meta.pageURL.trim()) || extractPageURL(snapshotText) || lastPageURL;
         const urlContext = pageURL ? ' (Page URL: ' + pageURL + ')' : '';
         const ranked = rankCandidates(candidates, role, name);
         throw new Error((refs.length ? 'Several controls match ' : 'No control matches ') + role + ' ' + stringify(name) + urlContext + '; copy the role and the quoted name exactly from a line such as - button "Save" [ref=e4] in v.text.' + formatCandidates(ranked));
@@ -3554,7 +3628,7 @@ const bridgeBytecode = compiler.compile(`(() => {
       if (owner !== epoch || !active || completed) throw new Error('UI execution is not active');
       const copy = clone(value), size = stringify(copy).length;
       if (outputSize + size > maxOutput) {
-        failure = 'UI output exceeds byte limit'; throw new Error(failure);
+        failure = 'UI output exceeds byte limit'; resourceFailure = true; throw new Error(failure);
       }
       outputSize += size; outputs.push(copy);
     }
@@ -3586,9 +3660,19 @@ const bridgeBytecode = compiler.compile(`(() => {
       if (active || pending.size) throw new Error('UI runtime is busy');
       queue = []; outputs = []; outputSize = 0; consoleBytes = 0; next = 0;
       execSleepCount = 0; execSleepTotalMs = 0;
-      completed = false; failure = ''; finalValue = undefined; lastHelpValue = undefined; active = true;
+      completed = false; failure = ''; resourceFailure = false; finalValue = undefined; lastHelpValue = undefined; active = true;
       fn(makeUI(++epoch)).then(value => { finalValue = value; completed = true; }, error => {
-        failure = errorText(error); completed = true;
+        const text = errorText(error);
+        if (
+          text === 'UI call limit exceeded' ||
+          text === 'UI sleep budget exceeded' ||
+          text === 'UI output exceeds byte limit' ||
+          text === 'UI value exceeds byte limit' ||
+          text.startsWith('InternalError: out of memory')
+        ) {
+          resourceFailure = true;
+        }
+        failure = text; completed = true;
       });
     },
     reply(text) {
@@ -3605,8 +3689,20 @@ const bridgeBytecode = compiler.compile(`(() => {
     },
     drain() {
       if (failure) {
+        const errText = failure;
+        const settled = !resourceFailure && !errText.startsWith('InternalError: out of memory') && pending.size === 0 && queue.length === 0;
+        const out = outputs;
         lastHelpValue = undefined;
-        return stringify({ type: 'done', error: failure, output: outputs, human_session: humanPageSession });
+        if (settled) {
+          active = false;
+          completed = false;
+          finalValue = undefined;
+          failure = '';
+          outputs = [];
+          outputSize = 0;
+          consoleBytes = 0;
+        }
+        return stringify({ type: 'done', error: errText, ...(settled ? { settled: true } : {}), output: out, human_session: humanPageSession });
       }
       if (completed) {
         if (pending.size) return stringify({ type: 'done', error: 'UI calls must be awaited before execution completes', human_session: humanPageSession });
@@ -3812,16 +3908,49 @@ async function receive(message) {
       !Number.isSafeInteger(message.execution)
     )
       throw new Error("Invalid UI execution");
+    const wrappedSource =
+      '__uiBridge.start(async function(ui) {\n"use strict";\n' +
+      message.code +
+      "\n})";
+    let bytecode;
+    deadline = performance.now() + limits.pumpMs;
+    try {
+      bytecode =
+        typeof compiler.withScope === "function"
+          ? compiler.withScope(() => compiler.compile(wrappedSource))
+          : compiler.compile(wrappedSource);
+    } catch (compileErr) {
+      const rawMsg = String(compileErr?.message ?? compileErr);
+      if (
+        compileErr instanceof SyntaxError ||
+        rawMsg.startsWith("SyntaxError:") ||
+        rawMsg.startsWith("Compilation error: SyntaxError:")
+      ) {
+        const rawErr = rawMsg.startsWith("Compilation error: ")
+          ? rawMsg.slice("Compilation error: ".length)
+          : rawMsg;
+        currentCode = message.code;
+        const annotated = annotateGuestError(rawErr);
+        currentCode = "";
+        send({
+          type: "done",
+          execution: message.execution,
+          error: annotated,
+          settled: true,
+          output: [],
+        });
+        return;
+      }
+      throw compileErr;
+    } finally {
+      deadline = Infinity;
+    }
     execution = message.execution;
     currentCode = message.code;
     sleepCount = 0;
     sleepTotalMs = 0;
     active = true;
-    evaluate(
-      '__uiBridge.start(async function(ui) {\n"use strict";\n' +
-        message.code +
-        "\n})",
-    );
+    evaluate(bytecode);
   } else if (message.type === "reply") {
     if (
       !active ||

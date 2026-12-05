@@ -5883,6 +5883,7 @@
     "details": "详情",
     "elapsedMinutes": "{minutes} 分钟",
     "failureAuthenticationRequired": "它的 AI 应用需要重新登录。",
+    "failureByokAuthenticationFailed": "它的 BYOK API 密钥被拒绝。请查看设置 › 模型。",
     "failureCleanupUnconfirmed": "无法确认它已停止。请检查它已经执行的操作，然后在运行它的电脑上重新启动 LingerX，再重试。",
     "failureComputerUnavailable": "它的电脑不可用。",
     "failureContextTooLong": "对话太长，超出了模型上限。请开始新对话。",

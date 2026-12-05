@@ -97,6 +97,8 @@ func (s *PresentationSequenceService) Wake() {
 }
 
 // CreateAuthorizedInTx keeps business authorization locks through sequence admission.
+// Callers serializing concurrent same-Run sends must acquire
+// messagecreation.LockRunMessageDedup before taking row locks in tx.
 func (s *PresentationSequenceService) CreateAuthorizedInTx(ctx context.Context, tx pgx.Tx, input AuthorizedPresentationSequenceInput) (PresentationSequenceResult, error) {
 	if s == nil || s.pool == nil || tx == nil || input.RoomID == "" || input.TenantID == "" || input.AgentActorID == "" || input.AgentManagementID == "" || input.IdempotencyKey == "" || len(input.Items) < 2 || len(input.Items) > 8 || input.Items[0].PauseBefore != PresentationPauseNone {
 		return PresentationSequenceResult{}, ErrPresentationSequenceInvalid
@@ -158,6 +160,25 @@ func (s *PresentationSequenceService) createWithAuthority(ctx context.Context, t
 	localRun, err := messagecreation.ResolveRunClaim(ctx, q, tenantID, agentActorID, roomID)
 	if err != nil {
 		return PresentationSequenceResult{}, err
+	}
+	if localRun.Valid {
+		candidates := make([]messagecreation.VisibleMessageFingerprint, 0, len(items))
+		for _, item := range items {
+			candidates = append(candidates, messagecreation.PlainTextFingerprint(item.Content, sourceMessageID))
+		}
+		if err := messagecreation.CheckRunDuplicateVisibleMessages(
+			ctx,
+			q,
+			messagecreation.RunDedupScope{
+				RunID:         localRun.String,
+				TenantID:      tenantID,
+				RoomID:        roomID,
+				AuthorActorID: agentActorID,
+			},
+			candidates...,
+		); err != nil {
+			return PresentationSequenceResult{}, err
+		}
 	}
 	if _, err = q.CreateAgentPresentationSequence(ctx, store.CreateAgentPresentationSequenceParams{
 		ID: id, TenantID: tenantID, RoomID: roomID, AgentActorID: agentActorID,

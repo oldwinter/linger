@@ -468,7 +468,18 @@ before a Run, the downloaded model that Run's Agent names.
   names `local_models_catalog_v2` (and stripped otherwise). The per-tier pick
   `best_for_tier` on `LocalModel` is sent only when `service_features` names
   `local_models_best_for_tier`: an Agent Service built before the field
-  otherwise closes the connection on the unknown model property. When
+  otherwise closes the connection on the unknown model property. Extended
+  `LocalModel.engine` values (`mlx`) and catalogs above 256 rows (up to 1024)
+  travel only when `service_features` names `local_models_forward_compat`
+  (otherwise `mlx` is cleared while keeping `engine_label`/`engine_display_name`
+  and rows are capped to 256 with installed and recommended rows kept first);
+  non-legacy Speech engines and empty degraded `quality_rating` values travel
+  only when `service_features` names `local_speech_forward_compat`. Per-row
+  decoding in `mapStatusWithSpecs` and `mapSpeechStatus` isolates incompatible
+  rows and unknown pools with structured warnings, honors optional
+  `compat_state` fallbacks (also in direct sidecar HTTP responses), preserves
+  structured refusal metadata on unknown `error.code` values, and reads
+  optional `tool.json` `capabilities` before probing private Python filenames. When
   `state` is `"loaded"` with a positive `effective_posture.context_tokens`,
   `PiCatalog.Merge()`, `loadedKey` change detection, PolyStrata prefix warm-up,
   concurrency probe fingerprinting, and resident Pi `piShape` recycling (`context_window`)
@@ -532,6 +543,23 @@ before a Run, the downloaded model that Run's Agent names.
   `"reasoning_effort": "none"`) and records each loaded model's resolved
   default effort in `settings.json` (`defaultThinkingLevel` and per-model
   `modelThinkingLevels`), clamping equal-distance effort ties downward.
+
+## Zero-Python engine telemetry and Hub search
+
+`internal/localmodels/engine_telemetry.go` (`Library.ScrapeEngineTelemetry`)
+reads loaded engine `/slots` and `/metrics` endpoints from
+`$LOCALMODELS_STATE/runtime-index.json`. It reads `library/models/*.json` only
+when that index is absent or invalid, and derives `/slots` and `/metrics` for
+`llama.cpp` when an older kit omits them. Scrapes stay on loopback, disable proxies, bound each request,
+and send a bearer token only when the configured key file is readable. Prompt and completion text from `/slots` is dropped. Engines that
+do not expose the routes return a partial snapshot.
+
+`internal/localmodels/hub_search.go` (`SearchCustomHub`) searches Hugging Face
+and ModelScope in process. `hub=all` queries both with a short per-hub timeout
+and returns the successful side plus `Warnings` when the other is unreachable.
+China-region searches try `hf-mirror.com` before `huggingface.co`. Hub tokens
+stay in memory, are removed on cross-origin redirects, and are scrubbed from
+errors. Repo probe, custom download, and smoke-test stay on the Python CLI.
 
 ## Model source
 
@@ -608,8 +636,13 @@ modifies `codex` or `claude` catalogs. Before a Pi Run or model call,
 `EnsureGateway` (`source_gateway.go`) verifies that any saved BYOK provider is
 materialized in Pi's unified profile (and ensures the in-process custom-path
 proxy is listening if that endpoint requires one), translating failures to
-`network_error`, `authentication_required`, or
-`model_gateway_unavailable` (`execution_failed` for older services).
+`network_error`, `byok_authentication_failed` (`authentication_required` for
+older services), or `model_gateway_unavailable` (`execution_failed` for older
+services). Pi Runs targeting a BYOK model (`localmodels-byok/*`, legacy
+`localmodels/localmodels-byok`, or default model while BYOK is active) likewise
+report upstream authentication failures (`authentication_required` / HTTP 401
+or 403) as `byok_authentication_failed` (downgraded on the wire to
+`authentication_required` for older Agent Services).
 
 ## Codex models cache
 
@@ -1026,10 +1059,14 @@ QuickJS compiled to WebAssembly. A separate engine compiles the script. The
 execution engine has no filesystem, network, process or module loader, and it
 rejects dynamic code evaluation. The Daemon limits memory, runtime, call count
 and output. Only the explicit `state` object is intended to persist between
-calls within one Operation. An uncaught script error resets `state` by
-disposing and recreating the QuickJS guest VM in-process (reusing the compiled
-WASM module and bumping `generation`); timeouts, cancellations, fatal errors,
-and RSS breaches terminate and replace the Node child. `ui_reset` discards
+calls within one Operation. Settled script errors (including `SyntaxError`s and
+ordinary runtime throws with no unawaited calls or resource-limit breaches)
+preserve the QuickJS guest VM, `state`, and window caches without bumping
+`generation`; unsettled script errors (unawaited calls or call, sleep, output,
+protocol-frame, or heap limits) reset `state` in-process by disposing and
+recreating the guest VM (reusing the compiled WASM module and bumping
+`generation`), while timeouts, cancellations, fatal errors, and RSS breaches
+terminate and replace the Node child. `ui_reset` discards
 `state` and image handles without clearing unknown action records, the
 `UI_LOOP_GUARD` identical-failure streak (which warns on a second identical
 failing script+error and blocks a third identical retry before dispatch), or the
@@ -1063,9 +1100,11 @@ alongside driver/ScreenCaptureKit helpers, and filtered `list_windows({pid|app})
 calls also include visible named layer-3 floating utility panels such as
 `Adjust Color` while `ui.app()` keeps preferring ordinary layer-0 windows).
 `await ui.page(url)` (and alias `await ui.page.open(url)`) navigates and returns
-the observation itself (supporting `text`, `url`, `title`, `observe()`, `snapshot()`,
-`waitFor(targetOrPredicate, opts?)`, `click`, `type`, `select`, `fill`, and
-`screenshot()`), fast-failing immediately on
+the observation itself directly from `browser_navigate`'s trailing `### Snapshot`
+block without a second full-page `browser_snapshot` round trip (supporting
+`text`, `url`, `title`, `observe()`, `snapshot()`,
+`waitFor(targetOrPredicate, opts?)`, `click`, `type`, `select` accepting scalar
+values or `string[]`, `fill`, and `screenshot()`), fast-failing immediately on
 `[disabled]` targets or strictly non-editable `type` roles (`separator`/`img`/
 `progressbar`) before calling Playwright, and performing a single event-aware
 `<=200ms` settle wait after `combobox` actions when popup options or `[expanded]`

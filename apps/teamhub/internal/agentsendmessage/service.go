@@ -165,6 +165,16 @@ func (s *Service) Send(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	queries := store.New(tx)
+	// Acquire the per-(run, inbox) dedup advisory lock before any FOR SHARE row
+	// locks in AuthorizeInTx or resolveTarget so later FOR UPDATE / FOR NO KEY
+	// UPDATE upgrades on agent_registrations or thread rooms cannot deadlock.
+	if runClaim := messagecreation.RunClaim(ctx); runClaim != "" {
+		if err := messagecreation.LockRunMessageDedup(ctx, queries, runClaim, normalized.target.id); err != nil {
+			return Result{}, err
+		}
+	}
+
 	authorization, err := s.authorizer.AuthorizeInTx(
 		ctx,
 		tx,
@@ -174,8 +184,6 @@ func (s *Service) Send(
 	if err != nil {
 		return Result{}, err
 	}
-
-	queries := store.New(tx)
 
 	idempotencyKey := agentauth.IdempotencyKey(idempotencyOperation, normalized.invocationID)
 	if err := idempotency.Lock(ctx, tx, idempotency.AgentKey(authorization.AgentActorID, idempotencyOperation, idempotencyKey)); err != nil {
@@ -227,6 +235,28 @@ func (s *Service) Send(
 			return Result{}, err
 		}
 	}
+	if s.documents == nil || s.objects == nil {
+		return Result{}, ErrUnavailable
+	}
+	localRunID, err := messagecreation.ResolveRunClaim(ctx, queries, resolved.tenantID, resolved.author.ID, resolved.roomID)
+	if err != nil {
+		return Result{}, err
+	}
+	if localRunID.Valid {
+		if err := messagecreation.CheckRunDuplicateVisibleMessages(
+			ctx,
+			queries,
+			messagecreation.RunDedupScope{
+				RunID:         localRunID.String,
+				TenantID:      resolved.tenantID,
+				RoomID:        resolved.roomID,
+				AuthorActorID: resolved.author.ID,
+			},
+			fingerprintAtomicInput(input),
+		); err != nil {
+			return Result{}, err
+		}
+	}
 	content, resources, preparedVersions, err := s.prepareAtomic(ctx, tx, authorization, resolved, input, idempotencyKey)
 	if err != nil {
 		return Result{}, err
@@ -248,6 +278,7 @@ func (s *Service) Send(
 		CardTitle:      input.CardTitle,
 		CardKind:       input.CardKind,
 		Continues:      input.Continues,
+		TrustedRunID:   localRunID.String,
 	})
 	if err != nil {
 		if errors.Is(err, messagecreation.ErrInvalid) ||
