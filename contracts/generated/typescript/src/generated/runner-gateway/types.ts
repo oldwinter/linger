@@ -2367,7 +2367,7 @@ export interface LocalModel {
   /**
    * Inference engine family for this model. Sent only when runner.welcome service_features names local_models_engine.
    */
-  engine?: "llama.cpp" | "polystrata" | "strata";
+  engine?: "llama.cpp" | "polystrata" | "strata" | "omlx" | "mlx";
   /**
    * Display-only engine version and backend for this model. Sent only when runner.welcome service_features names local_models_engine.
    */
@@ -2457,7 +2457,7 @@ export interface LocalModel {
   /**
    * Sent only when runner.welcome service_features names local_models_catalog_v2.
    */
-  engine_display_name?: "llama.cpp" | "PolyStrata" | "Strata" | "MLX";
+  engine_display_name?: "llama.cpp" | "PolyStrata" | "Strata" | "oMLX" | "MLX";
   /**
    * Sent only when runner.welcome service_features names local_models_catalog_v2.
    */

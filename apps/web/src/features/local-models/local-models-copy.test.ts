@@ -145,6 +145,12 @@ describe("local-models-copy model source failures", () => {
     expect(engineHintCopy("strata", "unified", translate)).toBe(
       zhCN.localModels.engineHintStrataUnified,
     );
+    expect(engineHintCopy("omlx", "unified", translate)).toBe(
+      zhCN.localModels.engineHintOmlx,
+    );
+    expect(engineHintCopy("mlx", "unified", translate)).toBe(
+      zhCN.localModels.engineHintMlx,
+    );
   });
 });
 

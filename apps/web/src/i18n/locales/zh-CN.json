@@ -3763,6 +3763,8 @@
     "engineHintLlamaCpp": "全显存原生引擎",
     "engineHintLlamaCppSystem": "系统内存原生引擎",
     "engineHintLlamaCppUnified": "统一内存原生引擎",
+    "engineHintMlx": "Apple Silicon MLX 原生引擎",
+    "engineHintOmlx": "Apple Silicon MLX 引擎（分页 KV 缓存）",
     "engineHintPolystrata": "显存与内存混合专家加速",
     "engineHintPolystrataDetail": "PolyStrata 引擎：显存与内存混合专家卸载、更快解码与长文预填，并支持前缀 KV 缓存。",
     "engineHintPolystrataUnified": "Apple Silicon Metal 加速",

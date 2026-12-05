@@ -11,6 +11,8 @@ type EngineIdentity = Pick<
 /** Inference engine names read the same in every language. */
 const engineBadgeLabels: Record<Schemas["LocalModelEngine"], string> = {
   "llama.cpp": "llama.cpp",
+  mlx: "MLX",
+  omlx: "oMLX",
   polystrata: "PolyStrata",
   strata: "Strata",
 };
@@ -34,20 +36,22 @@ export function engineNameCopy(model: EngineIdentity): string | undefined {
   return engineBadgeCopy(model.engine) ?? model.engine_display_name;
 }
 
-/** Whether an inference engine or model runs on an accelerated engine (`PolyStrata` / `Strata`). */
+/** Whether an inference engine or model runs on an accelerated engine (`PolyStrata` / `Strata` / `oMLX`). */
 export function isAcceleratedEngine(
   value: Schemas["LocalModelEngine"] | EngineIdentity | undefined,
 ): boolean {
   if (!value) return false;
   if (typeof value === "string") {
-    return value === "polystrata" || value === "strata";
+    return value === "polystrata" || value === "strata" || value === "omlx";
   }
   return (
     value.engine === "polystrata" ||
     value.engine === "strata" ||
+    value.engine === "omlx" ||
     (!value.engine &&
       (value.engine_display_name === "PolyStrata" ||
-        value.engine_display_name === "Strata"))
+        value.engine_display_name === "Strata" ||
+        value.engine_display_name === "oMLX"))
   );
 }
 

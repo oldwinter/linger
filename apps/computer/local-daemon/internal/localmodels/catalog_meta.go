@@ -17,7 +17,7 @@ import (
 var (
 	quantMethods          = []string{"gsq_rco", "unsloth_dynamic", "qat", "mlx", "standard"}
 	quantFidelities       = []string{"near_lossless", "high_fidelity_compact", "balanced", "compact", "ultra_compact"}
-	engineDisplayNames    = []string{"llama.cpp", "PolyStrata", "Strata", "MLX"}
+	engineDisplayNames    = []string{"llama.cpp", "PolyStrata", "Strata", "oMLX", "MLX"}
 	offloadModes          = []string{"gpu_resident", "hybrid_gpu_ram", "unified", "cpu"}
 	recommendationReasons = []string{
 		"polystrata_engine", "high_fidelity_compact_quant", "near_lossless_quant", "hybrid_gpu_ram_offload",

@@ -54,6 +54,14 @@ const (
 type Options struct {
 	// Tool is nil on a Computer the installer gave no localmodels tool.
 	Tool *Tool
+	// StateDirectory holds managed Pi profiles when operating with pluggable
+	// backends and without a legacy localmodels Tool. When empty, Tool.StateDirectory
+	// is used.
+	StateDirectory string
+	// Backends lists optional pluggable local inference backends (such as oMLX)
+	// whose snapshots and capabilities merge into the Library alongside or
+	// independently of the legacy external localmodels Tool.
+	Backends []LocalModelBackend
 	// Environment is the base process environment of every tool call.
 	Environment map[string]string
 	// JobDirectory holds the output file of each running download or load.
@@ -78,6 +86,8 @@ type Options struct {
 	EnsureLoadTimeout time.Duration
 	// WarmupPrefix runs post-load static prefix warm-up for loaded PolyStrata models.
 	WarmupPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	// WarmupOMLXPrefix runs post-load static prefix warm-up for loaded oMLX models.
+	WarmupOMLXPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
 	// IdleUnloadTTL is how long a loaded model may sit unused before automatic
 	// `library unload`. Zero or negative disables idle auto-unload (the default);
 	// a positive duration enables the idle sweeper for that idle span.
@@ -114,6 +124,8 @@ type Options struct {
 // it did not start is running.
 type Library struct {
 	tool               *Tool
+	stateDir           string
+	backends           []LocalModelBackend
 	environment        map[string]string
 	jobDirectory       string
 	publish            func(wire.LocalModelsSnapshot)
@@ -156,14 +168,15 @@ type Library struct {
 	// status read (catalogKey); nil before the first one.
 	catalog *string
 	// unreadable is whether the last status read failed.
-	unreadable    bool
-	jobs          map[string]*job
-	probes        map[string]*activeProbe
-	probeUnknown  map[string]probeFingerprint
-	prober        *concurrencyProber
-	warmupPrefix  func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
-	prefixWarmups map[string]*activePrefixWarmup
-	prefixWarmed  map[string]prefixWarmupFingerprint
+	unreadable       bool
+	jobs             map[string]*job
+	probes           map[string]*activeProbe
+	probeUnknown     map[string]probeFingerprint
+	prober           *concurrencyProber
+	warmupPrefix     func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	warmupOMLXPrefix func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+	prefixWarmups    map[string]*activePrefixWarmup
+	prefixWarmed     map[string]prefixWarmupFingerprint
 	// causes holds, by model, the cause the last job's error line gave. The
 	// tool's status keeps only the code, so each read puts the cause back on
 	// a row that still fails with that code.
@@ -269,12 +282,19 @@ func New(options Options) *Library {
 	if nowFunc == nil {
 		nowFunc = time.Now
 	}
+	var backends []LocalModelBackend
+	for _, backend := range options.Backends {
+		if backend != nil {
+			backends = append(backends, backend)
+		}
+	}
 	library := &Library{
-		tool: options.Tool, environment: options.Environment, jobDirectory: options.JobDirectory,
+		tool: options.Tool, stateDir: strings.TrimSpace(options.StateDirectory), backends: backends, environment: options.Environment, jobDirectory: options.JobDirectory,
 		publish: options.Publish, runtimeChanged: options.RuntimeChanged, catalogChanged: options.CatalogChanged,
 		progressInterval: options.ProgressInterval, statusTimeout: options.StatusTimeout, actionTimeout: options.ActionTimeout,
 		ensureLoadTimeout: options.EnsureLoadTimeout,
 		warmupPrefix:      options.WarmupPrefix,
+		warmupOMLXPrefix:  options.WarmupOMLXPrefix,
 		idleUnloadTTL:     idleUnloadTTL, idleSweepInterval: idleSweepInterval,
 		managedPiRoots:     options.ManagedPiRoots,
 		withPiSettingsSync: options.WithPiSettingsSync,
@@ -354,6 +374,32 @@ func (l *Library) Close() {
 	}
 	l.mu.Unlock()
 	l.wg.Wait()
+	if len(l.backends) > 0 {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), OMLXDefaultGracefulShutdownTimeout)
+		defer closeCancel()
+		for _, backend := range l.backends {
+			if err := backend.Close(closeCtx); err != nil {
+				slog.Warn("local_models.backend_close_failed", "backend", backend.Name(), "error", err)
+			}
+		}
+	}
+}
+
+func (l *Library) effectiveStateDir() string {
+	if l == nil {
+		return ""
+	}
+	if l.tool != nil && strings.TrimSpace(l.tool.StateDirectory) != "" {
+		return l.tool.StateDirectory
+	}
+	return l.stateDir
+}
+
+func (l *Library) hasAnySource() bool {
+	if l == nil {
+		return false
+	}
+	return (l.tool != nil && l.tool.installed()) || len(l.backends) > 0
 }
 
 // track reserves n goroutines for Close to wait for, or reports false once
@@ -511,7 +557,7 @@ func (l *Library) PiSpecForModel(piModel string) (DirectPiModelSpec, bool) {
 // running, a single trailing Refresh runs immediately afterwards so post-unload
 // or post-switch state is never overwritten by an older in-flight read.
 func (l *Library) RefreshAsync() {
-	if l == nil || l.tool == nil || !l.tool.installed() {
+	if !l.hasAnySource() {
 		return
 	}
 	l.mu.Lock()
@@ -982,10 +1028,7 @@ func (l *Library) Refresh(ctx context.Context) wire.LocalModelsSnapshot {
 	var effectiveSpecs []DirectPiModelSpec
 	if snapshot.Available {
 		l.reconcileProbes(&snapshot)
-		toolStateDir := ""
-		if l.tool != nil {
-			toolStateDir = l.tool.StateDirectory
-		}
+		toolStateDir := l.effectiveStateDir()
 		effectiveSpecs = specsFromSnapshot(toolStateDir, snapshot, parsedSpecs)
 		l.mu.Lock()
 		l.specs = effectiveSpecs
@@ -1115,10 +1158,7 @@ func (l *Library) PiModelEffectiveContextWindow(piModel string) int {
 }
 
 func (l *Library) syncPiCompactionSettings(snapshot wire.LocalModelsSnapshot) {
-	if l.tool == nil {
-		return
-	}
-	stateDir := l.tool.StateDirectory
+	stateDir := l.effectiveStateDir()
 	if stateDir == "" {
 		return
 	}
@@ -1393,35 +1433,57 @@ func (l *Library) EnsureLoadedByID(ctx context.Context, modelID string) error {
 }
 
 func (l *Library) read(ctx context.Context) (wire.LocalModelsSnapshot, []DirectPiModelSpec) {
+	now := l.now()
+	var baseSnapshot wire.LocalModelsSnapshot
+	var baseSpecs []DirectPiModelSpec
 	if l.tool == nil || !l.tool.installed() {
-		return unavailable(CodeToolNotInstalled, "", l.now()), nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, l.statusTimeout)
-	defer cancel()
-	stdout, exitCode, err := l.runOnce(ctx, Action{Name: ActionRefresh})
-	if err != nil || exitCode != 0 {
-		slog.Warn("local_models.status_failed", "exit_code", exitCode, "error", err)
-		return unavailable(CodeToolFailed, "localmodels did not report its library status", l.now()), nil
-	}
-	snapshot, specs, err := mapStatusWithSpecs(stdout, l.now())
-	if err != nil {
-		slog.Warn("local_models.status_invalid", "error", err)
-		return unavailable(CodeToolFailed, "localmodels reported a library status outside its contract", l.now()), nil
-	}
-	l.tool.CacheVersion(snapshot.ToolVersion)
-	// Older localmodels kits omit host.models_dir; derive <base_dir>/models so
-	// Linger's double-nested weights folder is still surfaced accurately.
-	if snapshot.Host != nil && snapshot.Host.ModelsDir == "" && l.tool.BaseDirectory != "" {
-		modelsDir := clip(filepath.Join(filepath.Clean(l.tool.BaseDirectory), "models"), 4096)
-		snapshot.Host.ModelsDir = modelsDir
-		if snapshot.Host.ModelsDirExists == nil {
-			info, statErr := os.Stat(modelsDir)
-			exists := statErr == nil && info.IsDir()
-			snapshot.Host.ModelsDirExists = &exists
+		baseSnapshot = unavailable(CodeToolNotInstalled, "", now)
+	} else {
+		readCtx, cancel := context.WithTimeout(ctx, l.statusTimeout)
+		stdout, exitCode, err := l.runOnce(readCtx, Action{Name: ActionRefresh})
+		cancel()
+		if err != nil || exitCode != 0 {
+			slog.Warn("local_models.status_failed", "exit_code", exitCode, "error", err)
+			baseSnapshot = unavailable(CodeToolFailed, "localmodels did not report its library status", now)
+		} else {
+			snapshot, specs, mapErr := mapStatusWithSpecs(stdout, now)
+			if mapErr != nil {
+				slog.Warn("local_models.status_invalid", "error", mapErr)
+				baseSnapshot = unavailable(CodeToolFailed, "localmodels reported a library status outside its contract", now)
+			} else {
+				l.tool.CacheVersion(snapshot.ToolVersion)
+				// Older localmodels kits omit host.models_dir; derive <base_dir>/models so
+				// Linger's double-nested weights folder is still surfaced accurately.
+				if snapshot.Host != nil && snapshot.Host.ModelsDir == "" && l.tool.BaseDirectory != "" {
+					modelsDir := clip(filepath.Join(filepath.Clean(l.tool.BaseDirectory), "models"), 4096)
+					snapshot.Host.ModelsDir = modelsDir
+					if snapshot.Host.ModelsDirExists == nil {
+						info, statErr := os.Stat(modelsDir)
+						exists := statErr == nil && info.IsDir()
+						snapshot.Host.ModelsDirExists = &exists
+					}
+				}
+				l.restoreCauses(&snapshot)
+				baseSnapshot = snapshot
+				baseSpecs = specs
+			}
 		}
 	}
-	l.restoreCauses(&snapshot)
-	return snapshot, specs
+	if len(l.backends) == 0 {
+		return baseSnapshot, baseSpecs
+	}
+	backendSnapshots := make([]wire.LocalModelsSnapshot, 0, len(l.backends))
+	backendSpecs := make([][]DirectPiModelSpec, 0, len(l.backends))
+	for _, backend := range l.backends {
+		snap, specs, err := backend.Snapshot(ctx, now)
+		if err != nil {
+			slog.Warn("local_models.backend_snapshot_failed", "backend", backend.Name(), "error", err)
+			continue
+		}
+		backendSnapshots = append(backendSnapshots, snap)
+		backendSpecs = append(backendSpecs, specs)
+	}
+	return mergeBackendSnapshots(baseSnapshot, baseSpecs, backendSnapshots, backendSpecs)
 }
 
 // restoreCauses puts each kept cause and refusal detail back on its failed
@@ -1504,7 +1566,19 @@ func (l *Library) commit(snapshot wire.LocalModelsSnapshot, postSettle bool) wir
 func (l *Library) Act(ctx context.Context, action Action, deadline time.Time) (refusal *wire.LocalModelActionRefusal, answered bool) {
 	if l.tool == nil || !l.tool.installed() {
 		if action.Name == ActionRefresh {
-			l.Refresh(ctx)
+			snapshot := l.Refresh(ctx)
+			if len(l.backends) > 0 {
+				if snapshot.Available {
+					return nil, true
+				}
+				code := CodeToolFailed
+				detail := ""
+				if snapshot.Reason != nil {
+					code = snapshot.Reason.Code
+					detail = snapshot.Reason.Detail
+				}
+				return &wire.LocalModelActionRefusal{Code: code, Detail: detail}, true
+			}
 		}
 		return &wire.LocalModelActionRefusal{Code: CodeToolNotInstalled}, true
 	}
@@ -3073,7 +3147,8 @@ func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
 // Used after EnsureLoaded wakes a standby model so a Pi Run whose admission
 // predated the managed profile write still receives PI_CODING_AGENT_DIR.
 func (l *Library) ManagedPiDirFor(piModel string) string {
-	if piModel == "" || l.tool == nil || l.tool.StateDirectory == "" {
+	stateDir := l.effectiveStateDir()
+	if piModel == "" || stateDir == "" {
 		return ""
 	}
 	l.mu.Lock()
@@ -3085,20 +3160,21 @@ func (l *Library) ManagedPiDirFor(piModel string) string {
 		matched := l.rowLocked(func(model wire.LocalModel) bool { return sameLocalPiModel(model.PiModel, piModel) }) != nil
 		l.mu.Unlock()
 		if matched {
-			return ManagedPiDir(l.tool.StateDirectory)
+			return ManagedPiDir(stateDir)
 		}
 		return ""
 	}
 	l.mu.Unlock()
-	if _, _, found := findDiskModelByPiModel(l.tool.StateDirectory, piModel); found {
-		return ManagedPiDir(l.tool.StateDirectory)
+	if _, _, found := findDiskModelByPiModel(stateDir, piModel); found {
+		return ManagedPiDir(stateDir)
 	}
 	return ""
 }
 
 // SupportsNativeJSONSchema reports whether piModel names a known local library
-// model backed by llama.cpp, whose server enforces response_format json_schema
-// via GBNF grammar decoding without mutating the prompt prefix.
+// model backed by an engine that natively enforces response_format json_schema
+// (llama.cpp or oMLX, or a registered pluggable backend declaring support)
+// without mutating the prompt prefix.
 func (l *Library) SupportsNativeJSONSchema(piModel string) bool {
 	if piModel == "" {
 		return false
@@ -3109,7 +3185,18 @@ func (l *Library) SupportsNativeJSONSchema(piModel string) bool {
 		return false
 	}
 	row := l.rowLocked(func(model wire.LocalModel) bool { return sameLocalPiModel(model.PiModel, piModel) })
-	return row != nil && row.Engine == "llama.cpp"
+	if row == nil {
+		return false
+	}
+	if row.Engine == "llama.cpp" || row.Engine == EngineOMLX {
+		return true
+	}
+	for _, backend := range l.backends {
+		if backend.SupportsNativeJSONSchema(*row) {
+			return true
+		}
+	}
+	return false
 }
 
 func (l *Library) touchActivity(id string) {

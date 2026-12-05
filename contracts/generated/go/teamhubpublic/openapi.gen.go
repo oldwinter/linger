@@ -2903,6 +2903,8 @@ func (e LocalModelDownloadProgressStep) Valid() bool {
 // Defines values for LocalModelEngine.
 const (
 	LocalModelEngineLlamaCpp   LocalModelEngine = "llama.cpp"
+	LocalModelEngineMlx        LocalModelEngine = "mlx"
+	LocalModelEngineOmlx       LocalModelEngine = "omlx"
 	LocalModelEnginePolystrata LocalModelEngine = "polystrata"
 	LocalModelEngineStrata     LocalModelEngine = "strata"
 )
@@ -2911,6 +2913,10 @@ const (
 func (e LocalModelEngine) Valid() bool {
 	switch e {
 	case LocalModelEngineLlamaCpp:
+		return true
+	case LocalModelEngineMlx:
+		return true
+	case LocalModelEngineOmlx:
 		return true
 	case LocalModelEnginePolystrata:
 		return true
@@ -2925,6 +2931,7 @@ func (e LocalModelEngine) Valid() bool {
 const (
 	LocalModelEngineDisplayNameLlamaCpp   LocalModelEngineDisplayName = "llama.cpp"
 	LocalModelEngineDisplayNameMLX        LocalModelEngineDisplayName = "MLX"
+	LocalModelEngineDisplayNameOMLX       LocalModelEngineDisplayName = "oMLX"
 	LocalModelEngineDisplayNamePolyStrata LocalModelEngineDisplayName = "PolyStrata"
 	LocalModelEngineDisplayNameStrata     LocalModelEngineDisplayName = "Strata"
 )
@@ -2935,6 +2942,8 @@ func (e LocalModelEngineDisplayName) Valid() bool {
 	case LocalModelEngineDisplayNameLlamaCpp:
 		return true
 	case LocalModelEngineDisplayNameMLX:
+		return true
+	case LocalModelEngineDisplayNameOMLX:
 		return true
 	case LocalModelEngineDisplayNamePolyStrata:
 		return true

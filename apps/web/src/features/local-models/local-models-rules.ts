@@ -43,6 +43,8 @@ const engineBadgeLabels: Record<
   string
 > = {
   "llama.cpp": "llama.cpp",
+  mlx: "MLX",
+  omlx: "oMLX",
   polystrata: "PolyStrata",
   strata: "Strata",
 };

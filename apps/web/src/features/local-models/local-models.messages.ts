@@ -741,6 +741,8 @@ export const localModelsMessages = defineMessages("localModels", {
   engineHintLlamaCpp: "All-in-VRAM native engine",
   engineHintLlamaCppUnified: "Unified memory native engine",
   engineHintLlamaCppSystem: "System memory native engine",
+  engineHintOmlx: "Apple Silicon MLX engine with paged KV cache",
+  engineHintMlx: "Apple Silicon MLX native engine",
   engineHintPolystrataDetail:
     "PolyStrata engine: hybrid GPU + RAM expert offload, faster decoding and long-prompt prefill, and a prefix KV cache.",
   quantFidelityNearLossless: "Near-lossless",
