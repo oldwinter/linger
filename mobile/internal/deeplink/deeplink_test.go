@@ -202,9 +202,9 @@ func TestBuildersRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected briefing session round-trip: %+v", gotBriefSess)
 	}
 
-	// BuildTalkURI with a long multi-byte CJK utterance must stay within MaxURILength and round-trip cleanly.
-	longCJK := strings.Repeat("检查发布流水线状态", 250)
-	longTalkURI := deeplink.BuildTalkURI("host_1", longCJK, "action_button")
+	// BuildTalkURI with a long multi-byte UTF-8 utterance must stay within MaxURILength and round-trip cleanly.
+	longUTF8 := strings.Repeat("\u68c0\u67e5\u53d1\u5e03\u6d41\u6c34\u7ebf\u72b6\u6001", 250)
+	longTalkURI := deeplink.BuildTalkURI("host_1", longUTF8, "action_button")
 	if len(longTalkURI) > deeplink.MaxURILength {
 		t.Fatalf("BuildTalkURI exceeded MaxURILength: %d > %d", len(longTalkURI), deeplink.MaxURILength)
 	}
