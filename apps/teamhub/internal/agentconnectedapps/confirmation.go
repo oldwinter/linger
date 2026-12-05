@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -154,7 +155,7 @@ func (s *Service) executeConfirmedWithConnection(ctx context.Context, decisionID
 		if err != nil {
 			return "failed", "TeamHub could not read the draft to check it, so it was not sent.", nil
 		}
-		if digestOf(message) != action.DraftDigest {
+		if !digestsEqual(digestOf(message), action.DraftDigest) {
 			return "failed", "The draft changed after the card was posted, so it was not sent.", nil
 		}
 		if action.ToolSlug == "GMAIL_SEND_DRAFT" && rawDraft != nil {
@@ -328,6 +329,10 @@ func digestOf(value any) string {
 	encoded, _ := json.Marshal(value)
 	sum := sha256.Sum256(encoded)
 	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func digestsEqual(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
 var errDraftUnreadable = errors.New("draft content is unreadable")

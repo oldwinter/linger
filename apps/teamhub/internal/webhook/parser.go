@@ -1,6 +1,8 @@
 package webhook
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -27,20 +29,31 @@ type parsedWebhook struct {
 
 // buildEvent converts a verified, filtered inbound webhook payload into a
 // structured proactive.Event with untrusted payload fencing.
-func buildEvent(endpoint Endpoint, headers http.Header, doc map[string]any, summaryMap map[string]any, deliveryID string) (parsedWebhook, error) {
+func buildEvent(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID string) (parsedWebhook, error) {
 	subjectFromVal := ExtractSubject(doc, endpoint.Filters.SubjectFrom)
 
 	switch endpoint.Adapter {
 	case AdapterGitHub:
-		return parseGitHubWebhook(endpoint, headers, doc, summaryMap, deliveryID, subjectFromVal)
+		return parseGitHubWebhook(endpoint, headers, rawBody, doc, summaryMap, deliveryID, subjectFromVal)
 	case AdapterLinear:
-		return parseLinearWebhook(endpoint, headers, doc, summaryMap, deliveryID, subjectFromVal)
+		return parseLinearWebhook(endpoint, headers, rawBody, doc, summaryMap, deliveryID, subjectFromVal)
 	default:
-		return parseGenericWebhook(endpoint, headers, doc, summaryMap, deliveryID, subjectFromVal)
+		return parseGenericWebhook(endpoint, headers, rawBody, doc, summaryMap, deliveryID, subjectFromVal)
 	}
 }
 
-func parseGitHubWebhook(endpoint Endpoint, headers http.Header, doc map[string]any, summaryMap map[string]any, deliveryID, subjectOverride string) (parsedWebhook, error) {
+func signedBodyDedupeKey(prefix string, parts ...[]byte) string {
+	h := sha256.New()
+	for i, part := range parts {
+		if i > 0 {
+			h.Write([]byte{0})
+		}
+		h.Write(part)
+	}
+	return prefix + ":" + hex.EncodeToString(h.Sum(nil))
+}
+
+func parseGitHubWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID, subjectOverride string) (parsedWebhook, error) {
 	ghEvent := strings.ToLower(strings.TrimSpace(headers.Get("X-GitHub-Event")))
 	if ghEvent == "" {
 		ghEvent = "webhook"
@@ -51,7 +64,10 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, doc map[string]a
 		eventType = ghEvent + "." + strings.ToLower(action)
 	}
 	providerDelivery := strings.TrimSpace(headers.Get("X-GitHub-Delivery"))
-	dedupeKey := providerDelivery
+	// GitHub's X-Hub-Signature-256 covers only the raw body (not X-GitHub-Delivery),
+	// so bind the dedupe key to the signed payload bytes to prevent unsigned header
+	// spoofing or omission from bypassing replay deduplication.
+	dedupeKey := signedBodyDedupeKey("gh", rawBody)
 
 	owner, repo := extractGitHubRepo(doc)
 	number := extractGitHubIssueOrPRNumber(doc)
@@ -125,7 +141,7 @@ func parseGitHubWebhook(endpoint Endpoint, headers http.Header, doc map[string]a
 	return buildFallbackWebhookEvent(endpoint, eventType, firstNonEmptyString(providerDelivery, deliveryID), dedupeKey, subjectOverride, fenced, false, actor)
 }
 
-func parseLinearWebhook(endpoint Endpoint, headers http.Header, doc map[string]any, summaryMap map[string]any, deliveryID, subjectOverride string) (parsedWebhook, error) {
+func parseLinearWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID, subjectOverride string) (parsedWebhook, error) {
 	linearType := firstNonEmptyString(strings.TrimSpace(headers.Get("Linear-Event")), stringAt(doc, "type"), "event")
 	action := strings.ToLower(stringAt(doc, "action"))
 	eventType := strings.ToLower(linearType)
@@ -133,13 +149,9 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, doc map[string]a
 		eventType += "." + action
 	}
 	providerDelivery := firstNonEmptyString(strings.TrimSpace(headers.Get("Linear-Delivery")), stringAt(doc, "webhookId"))
-	dedupeKey := ""
-	if providerDelivery != "" {
-		dedupeKey = providerDelivery + ":" + firstNonEmptyString(stringAt(doc, "createdAt"), deliveryID)
-		if hdr := strings.TrimSpace(headers.Get("Linear-Delivery")); hdr != "" {
-			dedupeKey = hdr
-		}
-	}
+	// Linear-Signature signs only the raw request body (not Linear-Delivery),
+	// so bind deduplication to the signed body bytes rather than an unsigned header.
+	dedupeKey := signedBodyDedupeKey("linear", rawBody)
 
 	teamKey, number := extractLinearIssue(doc)
 	commentID := ""
@@ -204,8 +216,8 @@ func parseLinearWebhook(endpoint Endpoint, headers http.Header, doc map[string]a
 	return buildFallbackWebhookEvent(endpoint, eventType, firstNonEmptyString(providerDelivery, deliveryID), dedupeKey, subjectOverride, fenced, false, actor)
 }
 
-func parseGenericWebhook(endpoint Endpoint, headers http.Header, doc map[string]any, summaryMap map[string]any, deliveryID, subjectOverride string) (parsedWebhook, error) {
-	var eventType, providerDelivery, title string
+func parseGenericWebhook(endpoint Endpoint, headers http.Header, rawBody []byte, doc map[string]any, summaryMap map[string]any, deliveryID, subjectOverride string) (parsedWebhook, error) {
+	var eventType, providerDelivery, dedupeKey, title string
 	urgent := false
 
 	switch endpoint.Adapter {
@@ -214,19 +226,45 @@ func parseGenericWebhook(endpoint Endpoint, headers http.Header, doc map[string]
 		action := stringAt(doc, "action")
 		eventType = firstNonEmptyString(joinNonEmpty(".", resource, action), "sentry.event")
 		providerDelivery = strings.TrimSpace(headers.Get("Request-ID"))
+		// Sentry-Hook-Signature signs only rawBody; Request-ID is unsigned.
+		dedupeKey = signedBodyDedupeKey("sentry", rawBody)
 		title = firstNonEmptyString(stringAt(doc, "data.issue.title"), stringAt(doc, "data.event.title"), stringAt(doc, "data.error.title"))
 	case AdapterPagerDuty:
 		eventType = firstNonEmptyString(stringAt(doc, "event.event_type"), "pagerduty.event")
-		providerDelivery = firstNonEmptyString(strings.TrimSpace(headers.Get("X-Webhook-Id")), stringAt(doc, "event.id"))
+		signedEventID := stringAt(doc, "event.id")
+		providerDelivery = firstNonEmptyString(signedEventID, strings.TrimSpace(headers.Get("X-Webhook-Id")))
+		// PagerDuty signs only rawBody; prefer signed event.id or signed body hash
+		// so spoofing unsigned X-Webhook-Id cannot bypass deduplication.
+		if signedEventID != "" {
+			dedupeKey = "pd:" + signedEventID
+		} else {
+			dedupeKey = signedBodyDedupeKey("pd", rawBody)
+		}
 		title = firstNonEmptyString(stringAt(doc, "event.data.title"), stringAt(doc, "event.data.summary"))
 		urgent = strings.EqualFold(stringAt(doc, "event.data.urgency"), "high")
 	case AdapterStripe:
 		eventType = firstNonEmptyString(stringAt(doc, "type"), "stripe.event")
 		providerDelivery = stringAt(doc, "id")
+		if providerDelivery != "" {
+			dedupeKey = "stripe:" + providerDelivery
+		} else {
+			dedupeKey = signedBodyDedupeKey("stripe", []byte(strings.TrimSpace(headers.Get("Stripe-Signature"))), rawBody)
+		}
 		title = firstNonEmptyString(stringAt(doc, "type"), stringAt(doc, "data.object.id"))
 	default:
 		eventType = firstNonEmptyString(stringAt(doc, "type"), stringAt(doc, "event"), stringAt(doc, "event_type"), "webhook.call")
-		providerDelivery = firstNonEmptyString(strings.TrimSpace(headers.Get("webhook-id")), stringAt(doc, "id"))
+		// Standard Webhooks signs webhook-id into the MAC only when webhook-signature is used.
+		if strings.TrimSpace(headers.Get("webhook-signature")) != "" {
+			providerDelivery = strings.TrimSpace(headers.Get("webhook-id"))
+			dedupeKey = providerDelivery
+		} else {
+			providerDelivery = stringAt(doc, "id")
+			if providerDelivery != "" {
+				dedupeKey = "std:" + providerDelivery
+			} else {
+				dedupeKey = signedBodyDedupeKey("std", []byte(strings.TrimSpace(headers.Get("X-Webhook-Timestamp"))), rawBody)
+			}
+		}
 		title = firstNonEmptyString(stringAt(doc, "title"), stringAt(doc, "summary"), stringAt(doc, "message"))
 	}
 
@@ -248,7 +286,7 @@ func parseGenericWebhook(endpoint Endpoint, headers http.Header, doc map[string]
 		Kind:        proactive.EventActorAutomated,
 		DisplayName: string(endpoint.Adapter) + " webhook",
 	}
-	return buildFallbackWebhookEvent(endpoint, eventType, firstNonEmptyString(providerDelivery, deliveryID), providerDelivery, subjectOverride, fenced, urgent, actor)
+	return buildFallbackWebhookEvent(endpoint, eventType, firstNonEmptyString(providerDelivery, deliveryID), dedupeKey, subjectOverride, fenced, urgent, actor)
 }
 
 func buildFallbackWebhookEvent(endpoint Endpoint, eventType, deliveryID, dedupeKey, subjectOverride, fenced string, urgent bool, actor *proactive.EventActor) (parsedWebhook, error) {

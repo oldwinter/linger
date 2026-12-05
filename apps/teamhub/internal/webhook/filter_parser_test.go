@@ -126,7 +126,8 @@ func TestParseGitHubAndLinearAndUntrustedFence(t *testing.T) {
 		hdr.Set("X-GitHub-Event", "issue_comment")
 		hdr.Set("X-GitHub-Delivery", "gh-deliv-1")
 
-		parsed, err := buildEvent(ghEndpoint, hdr, doc, ApplyPick(doc, nil), "whd_1")
+		raw, _ := json.Marshal(doc)
+		parsed, err := buildEvent(ghEndpoint, hdr, raw, doc, ApplyPick(doc, nil), "whd_1")
 		if err != nil {
 			t.Fatalf("buildEvent github failed: %v", err)
 		}
@@ -163,7 +164,8 @@ func TestParseGitHubAndLinearAndUntrustedFence(t *testing.T) {
 		hdr.Set("X-GitHub-Event", "check_run")
 		hdr.Set("X-GitHub-Delivery", "gh-deliv-2")
 
-		parsed, err := buildEvent(ghEndpoint, hdr, doc, ApplyPick(doc, nil), "whd_2")
+		raw, _ := json.Marshal(doc)
+		parsed, err := buildEvent(ghEndpoint, hdr, raw, doc, ApplyPick(doc, nil), "whd_2")
 		if err != nil {
 			t.Fatalf("buildEvent github check_run failed: %v", err)
 		}
@@ -200,7 +202,8 @@ func TestParseGitHubAndLinearAndUntrustedFence(t *testing.T) {
 		hdr.Set("Linear-Event", "Comment")
 		hdr.Set("Linear-Delivery", "lin-deliv-1")
 
-		parsed, err := buildEvent(linearEndpoint, hdr, doc, ApplyPick(doc, nil), "whd_3")
+		raw, _ := json.Marshal(doc)
+		parsed, err := buildEvent(linearEndpoint, hdr, raw, doc, ApplyPick(doc, nil), "whd_3")
 		if err != nil {
 			t.Fatalf("buildEvent linear failed: %v", err)
 		}
@@ -235,7 +238,8 @@ func TestParseGitHubAndLinearAndUntrustedFence(t *testing.T) {
 				},
 			},
 		}
-		parsed, err := buildEvent(pdEndpoint, http.Header{}, doc, ApplyPick(doc, nil), "whd_4")
+		raw, _ := json.Marshal(doc)
+		parsed, err := buildEvent(pdEndpoint, http.Header{}, raw, doc, ApplyPick(doc, nil), "whd_4")
 		if err != nil {
 			t.Fatalf("buildEvent pagerduty failed: %v", err)
 		}
@@ -277,7 +281,8 @@ func TestWebhookSummaryKeepsAllAttackerFieldsInsideBalancedFence(t *testing.T) {
 	hdr.Set("X-GitHub-Event", "issue_comment")
 	hdr.Set("X-GitHub-Delivery", "deliv_huge")
 
-	parsed, err := buildEvent(ep, hdr, doc, ApplyPick(doc, nil), "whd_huge")
+	raw, _ := json.Marshal(doc)
+	parsed, err := buildEvent(ep, hdr, raw, doc, ApplyPick(doc, nil), "whd_huge")
 	if err != nil {
 		t.Fatalf("buildEvent failed: %v", err)
 	}
@@ -341,4 +346,98 @@ func TestRejectDeliveryThrottleBoundsWritesAndMemoryRace(t *testing.T) {
 	if size > rejectLogMaxBuckets {
 		t.Fatalf("rejectBuckets size=%d exceeds cap %d", size, rejectLogMaxBuckets)
 	}
+}
+
+func TestDedupeKeyBindsToSignedPayloadAgainstUnsignedHeaderSpoofing(t *testing.T) {
+	t.Run("github unsigned X-GitHub-Delivery spoofing or omission cannot bypass dedupe", func(t *testing.T) {
+		ep := Endpoint{ID: "wh_gh_1", TenantID: "t1", OwnerActorID: "o1", Name: "GH", Adapter: AdapterGitHub}
+		doc := map[string]any{"action": "created", "repository": map[string]any{"full_name": "acme/core"}, "issue": map[string]any{"number": float64(5)}}
+		raw, _ := json.Marshal(doc)
+
+		h1 := http.Header{"X-GitHub-Event": []string{"issues"}, "X-GitHub-Delivery": []string{"deliv-1"}}
+		h2 := http.Header{"X-GitHub-Event": []string{"issues"}, "X-GitHub-Delivery": []string{"spoofed-2"}}
+		h3 := http.Header{"X-GitHub-Event": []string{"issues"}}
+		p1, err := buildEvent(ep, h1, raw, doc, ApplyPick(doc, nil), "whd_1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2, err := buildEvent(ep, h2, raw, doc, ApplyPick(doc, nil), "whd_2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p3, err := buildEvent(ep, h3, raw, doc, ApplyPick(doc, nil), "whd_3")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p1.DedupeKey == "" || p1.DedupeKey != p2.DedupeKey || p1.DedupeKey != p3.DedupeKey {
+			t.Fatalf("GitHub dedupe keys diverged across unsigned headers: %q vs %q vs %q", p1.DedupeKey, p2.DedupeKey, p3.DedupeKey)
+		}
+	})
+
+	t.Run("linear unsigned Linear-Delivery spoofing cannot bypass dedupe", func(t *testing.T) {
+		ep := Endpoint{ID: "wh_lin_1", TenantID: "t1", OwnerActorID: "o1", Name: "Lin", Adapter: AdapterLinear}
+		doc := map[string]any{"type": "Issue", "action": "create", "webhookId": "w_1", "data": map[string]any{"identifier": "ENG-9"}}
+		raw, _ := json.Marshal(doc)
+
+		p1, err := buildEvent(ep, http.Header{"Linear-Delivery": []string{"a"}}, raw, doc, ApplyPick(doc, nil), "whd_1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2, err := buildEvent(ep, http.Header{"Linear-Delivery": []string{"b"}}, raw, doc, ApplyPick(doc, nil), "whd_2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p1.DedupeKey == "" || p1.DedupeKey != p2.DedupeKey {
+			t.Fatalf("Linear dedupe keys diverged across unsigned Linear-Delivery headers: %q vs %q", p1.DedupeKey, p2.DedupeKey)
+		}
+	})
+
+	t.Run("pagerduty prefers signed event.id over unsigned X-Webhook-Id", func(t *testing.T) {
+		ep := Endpoint{ID: "wh_pd_1", TenantID: "t1", OwnerActorID: "o1", Name: "PD", Adapter: AdapterPagerDuty}
+		doc := map[string]any{"event": map[string]any{"id": "pd_signed_1", "event_type": "incident.triggered"}}
+		raw, _ := json.Marshal(doc)
+
+		p1, err := buildEvent(ep, http.Header{"X-Webhook-Id": []string{"spoof-1"}}, raw, doc, ApplyPick(doc, nil), "whd_1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2, err := buildEvent(ep, http.Header{"X-Webhook-Id": []string{"spoof-2"}}, raw, doc, ApplyPick(doc, nil), "whd_2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p1.DedupeKey != "pd:pd_signed_1" || p1.DedupeKey != p2.DedupeKey {
+			t.Fatalf("PagerDuty dedupe key allowed unsigned override: %q vs %q", p1.DedupeKey, p2.DedupeKey)
+		}
+	})
+
+	t.Run("standard fallback and sentry always produce deterministic non-empty dedupe key", func(t *testing.T) {
+		stdEp := Endpoint{ID: "wh_std_1", TenantID: "t1", OwnerActorID: "o1", Name: "Std", Adapter: AdapterStandard}
+		doc := map[string]any{"event": "deploy.done"}
+		raw, _ := json.Marshal(doc)
+		hdr := http.Header{"X-Webhook-Timestamp": []string{"1750000000"}}
+		s1, err := buildEvent(stdEp, hdr, raw, doc, ApplyPick(doc, nil), "whd_1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s2, err := buildEvent(stdEp, hdr, raw, doc, ApplyPick(doc, nil), "whd_2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s1.DedupeKey == "" || s1.DedupeKey != s2.DedupeKey {
+			t.Fatalf("Standard fallback dedupe key empty or unstable: %q vs %q", s1.DedupeKey, s2.DedupeKey)
+		}
+
+		sentryEp := Endpoint{ID: "wh_sen_1", TenantID: "t1", OwnerActorID: "o1", Name: "Sentry", Adapter: AdapterSentry}
+		r1, err := buildEvent(sentryEp, http.Header{"Request-ID": []string{"req-1"}}, raw, doc, ApplyPick(doc, nil), "whd_1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		r2, err := buildEvent(sentryEp, http.Header{"Request-ID": []string{"req-2"}}, raw, doc, ApplyPick(doc, nil), "whd_2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r1.DedupeKey == "" || r1.DedupeKey != r2.DedupeKey {
+			t.Fatalf("Sentry dedupe key allowed unsigned Request-ID spoofing: %q vs %q", r1.DedupeKey, r2.DedupeKey)
+		}
+	})
 }

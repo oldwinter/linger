@@ -337,8 +337,12 @@ func New(cfg Config) (*Client, error) {
 		baseURL = defaultBaseURL
 	}
 	parsed, err := url.Parse(baseURL)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return nil, errors.New("Composio base URL must be an absolute URL without credentials, query, or fragment")
+	scheme := ""
+	if parsed != nil {
+		scheme = strings.ToLower(parsed.Scheme)
+	}
+	if err != nil || (scheme != "https" && scheme != "http") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, errors.New("Composio base URL must be an absolute http or https URL without credentials, query, or fragment")
 	}
 	if !environmentKeyPattern.MatchString(cfg.EnvironmentKey) {
 		return nil, errors.New("invalid Composio environment key")
@@ -673,6 +677,16 @@ func (c *Client) requestJSON(ctx context.Context, method, endpoint string, input
 	if providerAttemptAuthorityFromContext(ctx) {
 		retryLimit = 0
 	}
+	// Disable HTTP redirects so custom x-api-key credentials are never forwarded
+	// to an attacker-controlled redirect target.
+	noRedirectClient := &http.Client{
+		Transport: c.httpClient.Transport,
+		Timeout:   c.httpClient.Timeout,
+		Jar:       c.httpClient.Jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	for attempt := 0; ; attempt++ {
 		request, err := http.NewRequestWithContext(ctx, method, c.baseURL+endpoint, bytes.NewReader(encoded))
 		if err != nil {
@@ -683,7 +697,7 @@ func (c *Client) requestJSON(ctx context.Context, method, endpoint string, input
 		if err := reserveProviderAttempt(ctx); err != nil {
 			return err
 		}
-		response, err := c.httpClient.Do(request)
+		response, err := noRedirectClient.Do(request)
 		if err != nil {
 			return fmt.Errorf("Composio %s request failed", operation)
 		}

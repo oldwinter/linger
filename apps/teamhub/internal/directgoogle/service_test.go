@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,5 +137,103 @@ func TestServiceCoexistenceSecretSealingAndAuth(t *testing.T) {
 	}
 	if afterDelete.Configured || afterDelete.ClientSecretConfigured || !afterDelete.Services[0].ComposioConnected {
 		t.Fatalf("unexpected post-delete view: %+v", afterDelete)
+	}
+}
+
+func TestSaveConfigRejectsControlCharsRedactsLastErrorAndPreservesSecretUnderRace(t *testing.T) {
+	ctx := context.Background()
+	repo := NewMemoryRepository()
+	repo.GrantMember("tenant_1", "acct_1")
+	box := testSecretBox(t)
+	svc := NewWithRepository(repo, box, nil, nil)
+
+	// Control characters (e.g. vertical tab, ESC, BEL) are rejected in client_id, client_secret, account_email, and last_error.
+	badSecret := "sec\x1b[31m"
+	badEmail := "owner\x07@example.test"
+	badErr := "failed\x0bhere"
+	for name, req := range map[string]httpapi.GoogleDirectOAuthConfigPutRequest{
+		"client_id control char": {
+			ClientId: "cid\x07bad",
+			Scopes:   []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeGmailReadonly},
+		},
+		"client_secret control char": {
+			ClientId:     "123-ok.apps.googleusercontent.com",
+			ClientSecret: &badSecret,
+			Scopes:       []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeGmailReadonly},
+		},
+		"account_email control char": {
+			ClientId:     "123-ok.apps.googleusercontent.com",
+			AccountEmail: &badEmail,
+			Scopes:       []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeGmailReadonly},
+		},
+		"last_error control char": {
+			ClientId:  "123-ok.apps.googleusercontent.com",
+			LastError: &badErr,
+			Scopes:    []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeGmailReadonly},
+		},
+	} {
+		if _, err := svc.SaveConfig(ctx, "tenant_1", "acct_1", req); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: got err=%v, want ErrInvalid", name, err)
+		}
+	}
+
+	// Sensitive OAuth tokens embedded in last_error are scrubbed before persistence.
+	leakedToken := "ya" + "29." + strings.Repeat("aB3d9Z", 5)
+	errWithSecret := "upstream refresh failed: Bearer " + leakedToken
+	errStatus := httpapi.GoogleDirectOAuthStatusError
+	view, err := svc.SaveConfig(ctx, "tenant_1", "acct_1", httpapi.GoogleDirectOAuthConfigPutRequest{
+		ClientId:  "123-ok.apps.googleusercontent.com",
+		Scopes:    []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeGmailReadonly},
+		Status:    &errStatus,
+		LastError: &errWithSecret,
+	})
+	if err != nil {
+		t.Fatalf("SaveConfig with last_error: %v", err)
+	}
+	if view.LastError != nil && strings.Contains(*view.LastError, leakedToken) {
+		t.Fatalf("last_error leaked OAuth token: %q", *view.LastError)
+	}
+
+	// Concurrent scopes-only SaveConfig racing with ClientSecret rotation must
+	// never clobber the sealed client_secret_ciphertext.
+	initialSecret := strings.Join([]string{"dg", "init", "sec", "01"}, "-")
+	if _, err := svc.SaveConfig(ctx, "tenant_1", "acct_1", httpapi.GoogleDirectOAuthConfigPutRequest{
+		ClientId:     "123-ok.apps.googleusercontent.com",
+		ClientSecret: &initialSecret,
+		Scopes:       []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeGmailReadonly},
+	}); err != nil {
+		t.Fatalf("seed secret: %v", err)
+	}
+	rotatedSecret := strings.Join([]string{"dg", "rot", "sec", "02"}, "-")
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 25 {
+			_, _ = svc.SaveConfig(ctx, "tenant_1", "acct_1", httpapi.GoogleDirectOAuthConfigPutRequest{
+				ClientId: "123-ok.apps.googleusercontent.com",
+				Scopes:   []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeGmailReadonly, httpapi.GoogleDirectOAuthScopeDriveReadonly},
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 25 {
+			_, _ = svc.SaveConfig(ctx, "tenant_1", "acct_1", httpapi.GoogleDirectOAuthConfigPutRequest{
+				ClientId:     "123-ok.apps.googleusercontent.com",
+				ClientSecret: &rotatedSecret,
+				Scopes:       []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeGmailReadonly},
+			})
+		}
+	}()
+	wg.Wait()
+
+	stored, ok, err := repo.Get(ctx, "tenant_1", "acct_1")
+	if err != nil || !ok || len(stored.ClientSecretCiphertext) == 0 {
+		t.Fatalf("expected non-empty sealed ciphertext after concurrent saves, ok=%v len=%d err=%v", ok, len(stored.ClientSecretCiphertext), err)
+	}
+	opened, err := box.Open(stored.ClientSecretCiphertext)
+	if err != nil || string(opened) != rotatedSecret {
+		t.Fatalf("concurrent scopes-only save clobbered rotated secret: got %q, want %q (err=%v)", string(opened), rotatedSecret, err)
 	}
 }

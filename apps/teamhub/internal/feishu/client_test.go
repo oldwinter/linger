@@ -304,3 +304,37 @@ func TestUnconfiguredLarkCLIIsNotAnAuthorizationFailure(t *testing.T) {
 		t.Fatalf("err = %#v", err)
 	}
 }
+
+func TestStartLoginRejectsUntrustedVerificationURLsAndNilDownloadsDoesNotPanic(t *testing.T) {
+	ctx := context.Background()
+	for _, badURL := range []string{
+		"javascript:alert(1)",
+		"http://accounts.feishu.cn/v",
+		"https://evil.example.com/v",
+		"https://feishu.cn.evil.example.com/v",
+		"https://user:pass@accounts.feishu.cn/v",
+		"https://accounts.feishu.cn:8443/v",
+		"https://accounts.feishu.cn/v\nX-Injected: 1",
+	} {
+		computer := &fakeComputer{results: []map[string]any{
+			{"status": "ok", "verification_url": badURL, "expires_in": float64(600)},
+		}}
+		if _, err := NewMailbox(computer.call, nil).StartLogin(ctx, "login_1"); err == nil {
+			t.Errorf("StartLogin accepted untrusted verification_url %q", badURL)
+		}
+	}
+
+	lark := &fakeComputer{results: []map[string]any{
+		{"status": "ok", "verification_url": "https://accounts.larksuite.com/v", "expires_in": float64(600)},
+	}}
+	if login, err := NewMailbox(lark.call, nil).StartLogin(ctx, "login_2"); err != nil || login.URL != "https://accounts.larksuite.com/v" {
+		t.Fatalf("StartLogin rejected valid Lark URL: login=%+v err=%v", login, err)
+	}
+
+	// Ensure DownloadAttachment with a nil http.Client does not panic on nil dereference.
+	var nilClientMailbox Mailbox
+	nilClientMailbox.call = attachmentLink("https://evil.example.com/a1").call
+	if _, err := nilClientMailbox.DownloadAttachment(ctx, "m1", "a1"); err == nil {
+		t.Fatal("expected invalid attachment host error")
+	}
+}

@@ -527,6 +527,14 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 		}
 		return ReceiveResult{DeliveryID: deliveryID, Status: "disabled"}, ErrDisabled
 	}
+	if latestRow.SecretEpoch != row.SecretEpoch {
+		_ = admitTx.Rollback(ctx)
+		admitCommitted = true
+		if s.shouldRecordRejectedDelivery(ep.ID, "signature_failed:secret_rotated", now) {
+			_ = s.recordDelivery(ctx, queries, ep, deliveryID, "", "", "", "signature_failed", http.StatusUnauthorized, map[string]any{}, "secret_rotated", now)
+		}
+		return ReceiveResult{DeliveryID: deliveryID, Status: "signature_failed"}, ErrSignatureInvalid
+	}
 
 	windowStart := now.Add(-time.Hour)
 	count, err := admitQueries.CountWebhookDeliveriesInWindow(ctx, store.CountWebhookDeliveriesInWindowParams{
@@ -569,7 +577,7 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	}
 
 	summary := ApplyPick(doc, ep.Filters.Pick)
-	parsed, err := buildEvent(ep, input.Headers, doc, summary, deliveryID)
+	parsed, err := buildEvent(ep, input.Headers, input.RawBody, doc, summary, deliveryID)
 	if err != nil {
 		if recErr := s.recordDelivery(ctx, admitQueries, ep, deliveryID, "", "", "", "payload_invalid", http.StatusBadRequest, summary, "event_build_failed", now); recErr == nil {
 			if commitErr := admitTx.Commit(ctx); commitErr == nil {

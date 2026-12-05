@@ -51,9 +51,9 @@ func VerifySignature(adapter Adapter, secret string, headers http.Header, rawBod
 // replay window check.
 func verifyStandardSignature(secret string, headers http.Header, rawBody []byte, now time.Time, replayWindow time.Duration) error {
 	if sigHeader := strings.TrimSpace(headers.Get("webhook-signature")); sigHeader != "" {
-		msgID := strings.TrimSpace(headers.Get("webhook-id"))
-		tsRaw := strings.TrimSpace(headers.Get("webhook-timestamp"))
-		if msgID == "" || tsRaw == "" {
+		msgID, okID := singleHeaderValue(headers, "webhook-id")
+		tsRaw, okTS := singleHeaderValue(headers, "webhook-timestamp")
+		if !okID || !okTS || msgID == "" || tsRaw == "" {
 			return ErrSignatureInvalid
 		}
 		ts, err := parseUnixSeconds(tsRaw)
@@ -93,9 +93,9 @@ func verifyStandardSignature(secret string, headers http.Header, rawBody []byte,
 	}
 
 	// Simple timestamped HMAC fallback: X-Webhook-Timestamp + X-Webhook-Signature: sha256=<hex>
-	tsRaw := strings.TrimSpace(headers.Get("X-Webhook-Timestamp"))
-	sigRaw := strings.TrimSpace(headers.Get("X-Webhook-Signature"))
-	if tsRaw == "" || sigRaw == "" {
+	tsRaw, okTS := singleHeaderValue(headers, "X-Webhook-Timestamp")
+	sigRaw, okSig := singleHeaderValue(headers, "X-Webhook-Signature")
+	if !okTS || !okSig || tsRaw == "" || sigRaw == "" {
 		return ErrSignatureInvalid
 	}
 	ts, err := parseUnixSeconds(tsRaw)
@@ -131,7 +131,10 @@ func standardSigningKey(secret string) []byte {
 
 // verifyGitHubSignature verifies GitHub's X-Hub-Signature-256 ("sha256=<hex>").
 func verifyGitHubSignature(secret string, headers http.Header, rawBody []byte) error {
-	header := strings.TrimSpace(headers.Get("X-Hub-Signature-256"))
+	header, okHeader := singleHeaderValue(headers, "X-Hub-Signature-256")
+	if !okHeader {
+		return ErrSignatureInvalid
+	}
 	hexSig, ok := cutPrefixFold(header, "sha256=")
 	if !ok {
 		return ErrSignatureInvalid
@@ -149,7 +152,10 @@ func verifyGitHubSignature(secret string, headers http.Header, rawBody []byte) e
 
 // verifySentrySignature verifies Sentry's Sentry-Hook-Signature (<hex>).
 func verifySentrySignature(secret string, headers http.Header, rawBody []byte) error {
-	header := strings.TrimSpace(headers.Get("Sentry-Hook-Signature"))
+	header, okHeader := singleHeaderValue(headers, "Sentry-Hook-Signature")
+	if !okHeader {
+		return ErrSignatureInvalid
+	}
 	got, err := decodeHexSHA256(header)
 	if err != nil {
 		return ErrSignatureInvalid
@@ -164,7 +170,10 @@ func verifySentrySignature(secret string, headers http.Header, rawBody []byte) e
 // verifyLinearSignature verifies Linear's Linear-Signature (<hex>) and, when
 // the payload carries webhookTimestamp, enforces replay window protection.
 func verifyLinearSignature(secret string, headers http.Header, rawBody []byte, now time.Time, replayWindow time.Duration) error {
-	header := strings.TrimSpace(headers.Get("Linear-Signature"))
+	header, okHeader := singleHeaderValue(headers, "Linear-Signature")
+	if !okHeader {
+		return ErrSignatureInvalid
+	}
 	got, err := decodeHexSHA256(header)
 	if err != nil {
 		return ErrSignatureInvalid
@@ -173,32 +182,75 @@ func verifyLinearSignature(secret string, headers http.Header, rawBody []byte, n
 	if !hmac.Equal(expected, got) {
 		return ErrSignatureInvalid
 	}
-	// Fail closed on malformed or out-of-window webhookTimestamp when the key
-	// is present in the JSON payload.
-	dec := json.NewDecoder(bytes.NewReader(rawBody))
-	dec.UseNumber()
-	var fields map[string]json.RawMessage
-	if err := dec.Decode(&fields); err == nil {
-		if rawVal, present := fields["webhookTimestamp"]; present {
-			trimmed := strings.TrimSpace(string(rawVal))
-			if trimmed != "" && trimmed != "null" {
-				rawTS, parseErr := strconv.ParseInt(trimmed, 10, 64)
-				if parseErr != nil || rawTS <= 0 {
-					return ErrTimestampReplay
-				}
-				var ts time.Time
-				if rawTS >= 1_000_000_000_000 {
-					ts = time.UnixMilli(rawTS).UTC()
-				} else {
-					ts = time.Unix(rawTS, 0).UTC()
-				}
-				if !withinReplayWindow(ts, now, replayWindow) {
-					return ErrTimestampReplay
-				}
-			}
-		}
+	// Fail closed on malformed, null, duplicate, or out-of-window webhookTimestamp
+	// whenever the key is present in the top-level JSON object.
+	if err := validateLinearWebhookTimestamp(rawBody, now, replayWindow); err != nil {
+		return err
 	}
 	return nil
+}
+
+func validateLinearWebhookTimestamp(rawBody []byte, now time.Time, replayWindow time.Duration) error {
+	values, malformed := extractTopLevelJSONField(rawBody, "webhookTimestamp")
+	if malformed || len(values) > 1 {
+		return ErrTimestampReplay
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	trimmed := strings.TrimSpace(string(values[0]))
+	if trimmed == "" || trimmed == "null" {
+		return ErrTimestampReplay
+	}
+	rawTS, parseErr := strconv.ParseInt(trimmed, 10, 64)
+	if parseErr != nil || rawTS <= 0 {
+		return ErrTimestampReplay
+	}
+	var ts time.Time
+	if rawTS >= 1_000_000_000_000 {
+		ts = time.UnixMilli(rawTS).UTC()
+	} else {
+		ts = time.Unix(rawTS, 0).UTC()
+	}
+	if !withinReplayWindow(ts, now, replayWindow) {
+		return ErrTimestampReplay
+	}
+	return nil
+}
+
+func extractTopLevelJSONField(rawBody []byte, targetKey string) ([]json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, false
+	}
+	var found []json.RawMessage
+	for dec.More() {
+		keyTok, keyErr := dec.Token()
+		if keyErr != nil {
+			return found, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return found, false
+		}
+		var rawVal json.RawMessage
+		if decErr := dec.Decode(&rawVal); decErr != nil {
+			if key == targetKey {
+				return found, true
+			}
+			return found, false
+		}
+		if key == targetKey {
+			found = append(found, rawVal)
+		}
+	}
+	return found, false
 }
 
 // verifyPagerDutySignature verifies PagerDuty v3 X-PagerDuty-Signature
@@ -233,8 +285,8 @@ func verifyPagerDutySignature(secret string, headers http.Header, rawBody []byte
 // verifyStripeSignature verifies Stripe's Stripe-Signature header
 // ("t=<unix_seconds>,v1=<hex>[,v1=<hex>...]") with timestamp replay check.
 func verifyStripeSignature(secret string, headers http.Header, rawBody []byte, now time.Time, replayWindow time.Duration) error {
-	header := strings.TrimSpace(headers.Get("Stripe-Signature"))
-	if header == "" {
+	header, okHeader := singleHeaderValue(headers, "Stripe-Signature")
+	if !okHeader || header == "" {
 		return ErrSignatureInvalid
 	}
 	parts := strings.Split(header, ",")
@@ -318,4 +370,18 @@ func cutPrefixFold(s, prefix string) (string, bool) {
 		return "", false
 	}
 	return s[len(prefix):], true
+}
+
+// singleHeaderValue returns the trimmed value of a single-valued security header
+// and reports false if multiple header lines are present (preventing header
+// smuggling ambiguity).
+func singleHeaderValue(headers http.Header, name string) (string, bool) {
+	vals := headers.Values(name)
+	if len(vals) > 1 {
+		return "", false
+	}
+	if len(vals) == 0 {
+		return "", true
+	}
+	return strings.TrimSpace(vals[0]), true
 }

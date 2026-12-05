@@ -715,6 +715,10 @@ func assertSecretFreeMap(value any) error {
 				return err
 			}
 		}
+	case string:
+		if googleSecretValuePattern.MatchString(typed) {
+			return fmt.Errorf("%w: forbidden credential value detected in RPC payload", ErrSecretLeakDetected)
+		}
 	}
 	return nil
 }
@@ -949,7 +953,7 @@ func (t *HTTPTransport) Execute(ctx context.Context, req RPCRequest) (RPCRespons
 	var errBody nodeServicesGoogleDirectErrorResponse
 	_ = json.Unmarshal(rawBody, &errBody)
 	code := strings.ToUpper(strings.TrimSpace(errBody.Error.Code))
-	msg := strings.TrimSpace(errBody.Error.Message)
+	msg := RedactSensitiveText(strings.TrimSpace(errBody.Error.Message))
 	if msg == "" {
 		msg = http.StatusText(resp.StatusCode)
 	}
@@ -1013,7 +1017,7 @@ func (w *wireTokenHealth) toSnapshot() *TokenHealthSnapshot {
 		AccountEmail:    w.AccountEmail,
 		Scopes:          append([]string(nil), w.Scopes...),
 		Services:        append([]string(nil), w.Services...),
-		LastError:       w.LastError,
+		LastError:       RedactSensitiveText(w.LastError),
 	}
 	if ts := parseWireTimestamp(w.TokenExpiresAt); ts != nil {
 		snap.TokenExpiresAt = ts

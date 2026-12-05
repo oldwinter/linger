@@ -101,3 +101,34 @@ func TestDaemonIdentityInUseMatchesOnlyTheDaemonIDIndex(t *testing.T) {
 		t.Fatal("a held Daemon Identity must surface as a conflict")
 	}
 }
+
+func TestEnrollmentExchangeMatchesPKCEAndAuthCodeDigest(t *testing.T) {
+	row := store.LocalComputerEnrollment{
+		RedirectUri:           "http://127.0.0.1:43210/callback",
+		CodeChallenge:         "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+		AuthorizationCodeHash: []byte("0123456789abcdef0123456789abcdef"),
+	}
+	valid := ConsumeLocalComputerEnrollmentInput{
+		RedirectURI:           row.RedirectUri,
+		CodeChallenge:         row.CodeChallenge,
+		AuthorizationCodeHash: append([]byte(nil), row.AuthorizationCodeHash...),
+	}
+	if !enrollmentExchangeMatches(row, valid) {
+		t.Fatal("expected exact match to succeed")
+	}
+	badRedirect := valid
+	badRedirect.RedirectURI = "http://127.0.0.1:43211/callback"
+	if enrollmentExchangeMatches(row, badRedirect) {
+		t.Fatal("mismatched redirect_uri must fail")
+	}
+	badPKCE := valid
+	badPKCE.CodeChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cX"
+	if enrollmentExchangeMatches(row, badPKCE) {
+		t.Fatal("mismatched PKCE code_challenge must fail")
+	}
+	badCode := valid
+	badCode.AuthorizationCodeHash = []byte("0123456789abcdef0123456789abcde0")
+	if enrollmentExchangeMatches(row, badCode) {
+		t.Fatal("mismatched authorization code hash must fail")
+	}
+}

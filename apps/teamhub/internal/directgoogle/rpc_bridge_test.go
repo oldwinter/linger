@@ -690,4 +690,26 @@ func TestRPCBridgeAuditHardeningRedirectPathTraversalSecretKeysAndDraftAttachmen
 	if _, _, err := PrepareConfirmation("conn_1", "GMAIL_SEND_EMAIL", externalsource.WritePolicyAlwaysAsk, map[string]any{"bad": math.NaN()}, nil); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("PrepareConfirmation with NaN = %v, want ErrInvalid", err)
 	}
+
+	// 7. assertSecretFreeMap rejects raw Google OAuth tokens/secrets even inside benign-named string values.
+	for _, leaked := range []string{
+		"ya" + "29." + strings.Repeat("aB3d9Z", 5),
+		"1" + "//" + strings.Repeat("0gH7kL", 5),
+		"GOC" + "SPX-" + strings.Repeat("mN4pQ8", 4),
+		"Bearer " + strings.Repeat("xY9zA1bC", 3),
+	} {
+		payload := map[string]any{"summary": "debug note: " + leaked}
+		if err := assertSecretFreeMap(payload); !errors.Is(err, ErrSecretLeakDetected) {
+			t.Fatalf("assertSecretFreeMap failed to reject raw token value in benign field: err=%v", err)
+		}
+	}
+
+	// 8. wireTokenHealth and RedactSensitiveText scrub OAuth tokens from last_error telemetry.
+	rawTok := "1" + "//" + strings.Repeat("9zX8cV", 5)
+	snap := (&wireTokenHealth{
+		LastError: "token exchange failed for refresh_token=" + rawTok,
+	}).toSnapshot()
+	if strings.Contains(snap.LastError, rawTok) {
+		t.Fatalf("toSnapshot leaked refresh token in LastError: %q", snap.LastError)
+	}
 }

@@ -497,7 +497,11 @@ func (s *Service) createBinding(
 
 	var defaultRoom pgtype.Text
 	if input.DefaultRoomID != nil && strings.TrimSpace(*input.DefaultRoomID) != "" {
-		defaultRoom = pgtype.Text{String: strings.TrimSpace(*input.DefaultRoomID), Valid: true}
+		roomID := strings.TrimSpace(*input.DefaultRoomID)
+		if err := validateBindingDefaultRoom(ctx, queries, tenantID, agentActorID, roomID); err != nil {
+			return Binding{}, err
+		}
+		defaultRoom = pgtype.Text{String: roomID, Valid: true}
 	}
 
 	creds := BindingCredentials{
@@ -609,6 +613,9 @@ func (s *Service) updateBinding(
 		if trimmed == "" {
 			defaultRoom = pgtype.Text{}
 		} else {
+			if err := validateBindingDefaultRoom(ctx, queries, tenantID, agentActorID, trimmed); err != nil {
+				return Binding{}, err
+			}
 			defaultRoom = pgtype.Text{String: trimmed, Valid: true}
 		}
 	}
@@ -1057,6 +1064,10 @@ func (s *Service) routeVerifiedPayload(
 	if parsed.Ignore {
 		return InboundOutcome{Status: "ignored"}, nil
 	}
+	if !workspaceMatchesBinding(Provider(binding.Provider), binding.WorkspaceID, parsed.WorkspaceID) {
+		return InboundOutcome{Status: "ignored"}, nil
+	}
+	safeExternalURL := sanitizeExternalURL(parsed.ExternalURL)
 
 	queries := store.New(s.pool)
 	agentInfo, err := queries.GetExternalChannelAgentInfo(ctx, store.GetExternalChannelAgentInfoParams{
@@ -1168,8 +1179,8 @@ func (s *Service) routeVerifiedPayload(
 				ExternalDisplayName: parsed.DisplayName,
 				ChannelID:           parsed.ChannelID,
 				ThreadID:            parsed.ThreadID,
-				ExternalURL:         parsed.ExternalURL,
-				MessagePreview:      parsed.Body,
+				ExternalURL:         safeExternalURL,
+				MessagePreview:      truncateBody(parsed.Body, 500),
 			},
 		)
 		if err != nil {
@@ -1220,7 +1231,7 @@ func (s *Service) routeVerifiedPayload(
 		parsed.ThreadID,
 		askerDisplayName,
 		parsed.ExternalUserID,
-		parsed.Body,
+		truncateBody(parsed.Body, maxRoutedInboundBodyRunes),
 	)
 	attributionNote := ""
 	if !isOwner {
@@ -1258,7 +1269,7 @@ func (s *Service) routeVerifiedPayload(
 		TriggerExternalUserID: parsed.ExternalUserID,
 		TriggerDisplayName:    askerDisplayName,
 		TriggeredByOwner:      isOwner,
-		ExternalUrl:           sanitizeLabel(parsed.ExternalURL, 2000),
+		ExternalUrl:           safeExternalURL,
 	})
 	if err != nil {
 		return InboundOutcome{}, err
@@ -1391,10 +1402,63 @@ func (s *Service) PrepareOutboundReplyForAgent(
 	return s.PrepareOutboundReply(ctx, auth.TenantID, auth.AgentActorID, input)
 }
 
+const maxRoutedInboundBodyRunes = 16000
+
+func validateBindingDefaultRoom(ctx context.Context, queries *store.Queries, tenantID, agentActorID, roomID string) error {
+	agentInfo, err := queries.GetExternalChannelAgentInfo(ctx, store.GetExternalChannelAgentInfoParams{
+		AgentActorID: agentActorID,
+		TenantID:     tenantID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := queries.ValidateWebhookTargetRoom(ctx, store.ValidateWebhookTargetRoomParams{
+		OwnerActorID: agentInfo.SponsorActorID,
+		RoomID:       roomID,
+		TenantID:     tenantID,
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrForbidden
+		}
+		return err
+	}
+	return nil
+}
+
+// workspaceMatchesBinding enforces that an inbound event belongs to the bound
+// external workspace/org/repository so a shared signing secret cannot route or
+// authorize identities across unrelated workspaces.
+func workspaceMatchesBinding(provider Provider, bindingWorkspaceID, eventWorkspaceID string) bool {
+	bound := strings.TrimSpace(bindingWorkspaceID)
+	event := strings.TrimSpace(eventWorkspaceID)
+	if bound == "" {
+		return false
+	}
+	if event == "" {
+		return true
+	}
+	switch provider {
+	case ProviderGitHub:
+		if strings.EqualFold(bound, event) {
+			return true
+		}
+		// Allow an org-level GitHub binding (e.g. "acme") to match repos under "acme/<repo>".
+		if !strings.Contains(bound, "/") {
+			return strings.HasPrefix(strings.ToLower(event), strings.ToLower(bound)+"/")
+		}
+		return false
+	default:
+		return event == bound
+	}
+}
+
 func (s *Service) resolveSponsorRoom(ctx context.Context, binding store.ExternalChannelBinding, sponsorActorID string) (string, error) {
 	defaultRoom := ""
 	if binding.DefaultRoomID.Valid {
-		defaultRoom = binding.DefaultRoomID.String
+		defaultRoom = strings.TrimSpace(binding.DefaultRoomID.String)
 	}
 	if s.typedCards != nil {
 		roomID, err := s.typedCards.ConfirmationRoom(ctx, typedcard.ConfirmationScope{
@@ -1402,9 +1466,26 @@ func (s *Service) resolveSponsorRoom(ctx context.Context, binding store.External
 			AgentActorID: binding.AgentActorID,
 			RoomID:       defaultRoom,
 		}, sponsorActorID)
-		if err == nil && roomID != "" {
-			return roomID, nil
+		if err != nil {
+			return "", err
 		}
+		if roomID == "" {
+			return "", ErrNotFound
+		}
+		return roomID, nil
+	}
+	if defaultRoom == "" || s.pool == nil {
+		return "", ErrNotFound
+	}
+	if _, err := store.New(s.pool).ValidateWebhookTargetRoom(ctx, store.ValidateWebhookTargetRoomParams{
+		OwnerActorID: sponsorActorID,
+		RoomID:       defaultRoom,
+		TenantID:     binding.TenantID,
+	}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrForbidden
+		}
+		return "", err
 	}
 	return defaultRoom, nil
 }

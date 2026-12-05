@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
 )
 
 type FileUploadInput struct {
@@ -75,11 +75,22 @@ func (s *Service) PrepareFileUpload(ctx context.Context, token string, input Fil
 	if err != nil {
 		return composio.FileUploadTarget{}, mapToolError(err, "search")
 	}
-	u, err := url.Parse(target.URL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || target.Key == "" {
+	if target.Key == "" {
 		return composio.FileUploadTarget{}, unavailableError(nil)
 	}
+	validatedURL, err := validateFileUploadTargetURL(target.URL)
+	if err != nil {
+		return composio.FileUploadTarget{}, unavailableError(err)
+	}
+	target.URL = validatedURL
 	return target, nil
+}
+
+// validateFileUploadTargetURL enforces HTTPS-only transport and blocks
+// loopback, private, link-local, metadata, CGNAT, and internal hosts before
+// returning or transferring bytes to a provider-supplied presigned upload URL.
+func validateFileUploadTargetURL(raw string) (string, error) {
+	return mcpserver.ValidateExternalURL(raw)
 }
 func hasFileUploadInput(value any, depth int) bool {
 	if depth > 32 {

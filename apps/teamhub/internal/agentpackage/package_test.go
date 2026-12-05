@@ -530,3 +530,218 @@ func TestComposeImportedMemoryPreservesUTF8Boundaries(t *testing.T) {
 		t.Fatal("composeImportedMemory produced invalid UTF-8 after truncation")
 	}
 }
+
+func TestParseAndBuildArchiveWave15BHardening(t *testing.T) {
+	t.Parallel()
+
+	makeZip := func(entries []struct {
+		name string
+		mode fs.FileMode
+		body []byte
+	}) []byte {
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for _, e := range entries {
+			hdr := &zip.FileHeader{Name: e.name, Method: zip.Deflate}
+			if e.mode != 0 {
+				hdr.SetMode(e.mode)
+			} else {
+				hdr.SetMode(0o644)
+			}
+			w, err := zw.CreateHeader(hdr)
+			if err != nil {
+				t.Fatalf("CreateHeader(%s): %v", e.name, err)
+			}
+			if _, err := w.Write(e.body); err != nil {
+				t.Fatalf("Write(%s): %v", e.name, err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("zip.Close: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	validManifest := []byte(`{"schema_version":"1.0","package_kind":"` + PackageKind + `","exported_at":"2026-12-04T12:00:00Z","agent":{"name":"Safe Agent"}}`)
+
+	t.Run("rejects spoofed CompressedSize64 larger than archive bytes", func(t *testing.T) {
+		t.Parallel()
+		data := makeZip([]struct {
+			name string
+			mode fs.FileMode
+			body []byte
+		}{
+			{name: ManifestFilename, body: validManifest},
+			{name: SoulFilename, body: bytes.Repeat([]byte("A"), 1024)},
+		})
+		patched := append([]byte(nil), data...)
+		cdSig := []byte{'P', 'K', 1, 2}
+		search := patched
+		offset := 0
+		for {
+			idx := bytes.Index(search, cdSig)
+			if idx < 0 {
+				break
+			}
+			pos := offset + idx
+			nameLen := int(binary.LittleEndian.Uint16(patched[pos+28 : pos+30]))
+			if string(patched[pos+46:pos+46+nameLen]) == SoulFilename {
+				// Central directory CompressedSize is at offset +20.
+				binary.LittleEndian.PutUint32(patched[pos+20:pos+24], uint32(len(patched)+4096))
+				break
+			}
+			offset = pos + 4
+			search = patched[offset:]
+		}
+		if _, err := ParseAndValidateArchive(patched, DefaultLimits()); !errors.Is(err, ErrInvalidArchive) {
+			t.Fatalf("expected ErrInvalidArchive for spoofed CompressedSize64 > archive size, got %v", err)
+		}
+	})
+
+	t.Run("rejects excessive path nesting depth", func(t *testing.T) {
+		t.Parallel()
+		deepPath := "skills/demo/" + strings.Repeat("d/", maxArchivePathDepth) + "note.md"
+		data := makeZip([]struct {
+			name string
+			mode fs.FileMode
+			body []byte
+		}{
+			{name: ManifestFilename, body: validManifest},
+			{name: SoulFilename, body: []byte("Be helpful.")},
+			{name: "skills/demo/SKILL.md", body: []byte("# Demo")},
+			{name: deepPath, body: []byte("deep")},
+		})
+		if _, err := ParseAndValidateArchive(data, DefaultLimits()); !errors.Is(err, ErrUnsafeArchivePath) {
+			t.Fatalf("expected ErrUnsafeArchivePath for deep path, got %v", err)
+		}
+	})
+
+	t.Run("rejects aggregate archive compression bomb even with small individual files", func(t *testing.T) {
+		t.Parallel()
+		// Each file is 20 KiB of 'A' (compresses ~400:1); patch CompressedSize64
+		// to 1000 so per-entry ratio looks like 20:1, while aggregate totalBytes
+		// (80 KiB) vs actual archive bytes (<1 KiB) exceeds MaxCompressionRatio=50.
+		entries := []struct {
+			name string
+			mode fs.FileMode
+			body []byte
+		}{
+			{name: ManifestFilename, body: validManifest},
+			{name: SoulFilename, body: []byte("Be helpful.")},
+			{name: "memory/a.md", body: bytes.Repeat([]byte("A"), 20*1024)},
+			{name: "memory/b.md", body: bytes.Repeat([]byte("A"), 20*1024)},
+			{name: "memory/c.md", body: bytes.Repeat([]byte("A"), 20*1024)},
+			{name: "memory/d.md", body: bytes.Repeat([]byte("A"), 20*1024)},
+		}
+		data := makeZip(entries)
+		patched := append([]byte(nil), data...)
+		cdSig := []byte{'P', 'K', 1, 2}
+		search := patched
+		offset := 0
+		for {
+			idx := bytes.Index(search, cdSig)
+			if idx < 0 {
+				break
+			}
+			pos := offset + idx
+			nameLen := int(binary.LittleEndian.Uint16(patched[pos+28 : pos+30]))
+			name := string(patched[pos+46 : pos+46+nameLen])
+			if strings.HasPrefix(name, "memory/") {
+				binary.LittleEndian.PutUint32(patched[pos+20:pos+24], uint32(len(patched)-1))
+			}
+			offset = pos + 4
+			search = patched[offset:]
+		}
+		limits := DefaultLimits()
+		limits.MaxCompressionRatio = 50
+		if _, err := ParseAndValidateArchive(patched, limits); !errors.Is(err, ErrArchiveTooLarge) {
+			t.Fatalf("expected ErrArchiveTooLarge for aggregate compression bomb, got %v", err)
+		}
+	})
+
+	t.Run("rejects SSRF, non-HTTPS, and fragment MCP URLs on import", func(t *testing.T) {
+		t.Parallel()
+		badURLs := []string{
+			"http://mcp.example.com/docs",
+			"https://127.0.0.1/internal",
+			"https://169.254.169.254/latest/meta-data/",
+			"https://10.0.0.4/mcp",
+			"https://service.internal/mcp",
+			"https://mcp.example.com/docs#access_token=abc",
+		}
+		for _, badURL := range badURLs {
+			mcpJSON, _ := json.Marshal([]MCPServerDescriptor{{
+				Name:      "bad-mcp",
+				Transport: "streamable_http",
+				URL:       badURL,
+			}})
+			data := makeZip([]struct {
+				name string
+				mode fs.FileMode
+				body []byte
+			}{
+				{name: ManifestFilename, body: validManifest},
+				{name: SoulFilename, body: []byte("Be helpful.")},
+				{name: MCPServersFilename, body: mcpJSON},
+			})
+			if _, err := ParseAndValidateArchive(data, DefaultLimits()); !errors.Is(err, ErrInvalidArchive) {
+				t.Errorf("URL %q: expected ErrInvalidArchive, got %v", badURL, err)
+			}
+		}
+	})
+
+	t.Run("strips non-portable private/http MCP URLs and orphan skill files on export", func(t *testing.T) {
+		t.Parallel()
+		src := sampleCleanExportSource()
+		src.MCPServers = append(src.MCPServers,
+			RawMCPServer{Name: "local-http-mcp", Transport: "streamable_http", URL: "http://127.0.0.1:9000/mcp"},
+			RawMCPServer{Name: "metadata-mcp", Transport: "sse", URL: "https://169.254.169.254/latest/meta-data/"},
+		)
+		src.Skills = append(src.Skills, SkillEntry{
+			Name: "orphan-skill",
+			Files: map[string][]byte{
+				"helper.md": []byte("Should not be written without SKILL.md"),
+			},
+		})
+		res, err := BuildArchive(src)
+		if err != nil {
+			t.Fatalf("BuildArchive: %v", err)
+		}
+		if res.Blocked {
+			t.Fatalf("expected non-secret non-portable URLs stripped cleanly, got blocked: %+v", res.Findings)
+		}
+		parsed, err := ParseAndValidateArchive(res.Archive, DefaultLimits())
+		if err != nil {
+			t.Fatalf("ParseAndValidateArchive: %v", err)
+		}
+		if len(parsed.MCPServers) != 1 || parsed.MCPServers[0].Name != "docs-mcp" {
+			t.Fatalf("expected only public HTTPS docs-mcp exported, got %+v", parsed.MCPServers)
+		}
+		if len(parsed.Skills) != 1 || parsed.Skills[0].Name != "release-check" {
+			t.Fatalf("expected orphan skill omitted, got %+v", parsed.Skills)
+		}
+	})
+
+	t.Run("rejects expanded forbidden JSON secret keys", func(t *testing.T) {
+		t.Parallel()
+		for _, payload := range [][]byte{
+			[]byte(`[{"name":"s","transport":"sse","url":"https://mcp.example.com","clientSecret":"x"}]`),
+			[]byte(`[{"name":"s","transport":"sse","url":"https://mcp.example.com","bot.token":"x"}]`),
+			[]byte(`[{"name":"s","transport":"sse","url":"https://mcp.example.com","x-api-key":"x"}]`),
+			[]byte(`[{"name":"s","transport":"sse","url":"https://mcp.example.com","cookie":"session=1"}]`),
+		} {
+			data := makeZip([]struct {
+				name string
+				mode fs.FileMode
+				body []byte
+			}{
+				{name: ManifestFilename, body: validManifest},
+				{name: SoulFilename, body: []byte("Be helpful.")},
+				{name: MCPServersFilename, body: payload},
+			})
+			if _, err := ParseAndValidateArchive(data, DefaultLimits()); !errors.Is(err, ErrSecretBearingField) {
+				t.Errorf("payload %s: expected ErrSecretBearingField, got %v", string(payload), err)
+			}
+		}
+	})
+}

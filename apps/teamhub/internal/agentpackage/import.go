@@ -12,35 +12,59 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpserver"
+)
+
+const (
+	maxArchivePathDepth               = 16
+	minTotalBytesForArchiveRatioCheck = 64 * 1024
 )
 
 var forbiddenSecretJSONKeys = map[string]bool{
-	"secret":           true,
-	"secrets":          true,
-	"token":            true,
-	"tokens":           true,
-	"access_token":     true,
-	"refresh_token":    true,
-	"auth_token":       true,
-	"oauth":            true,
-	"oauth_token":      true,
-	"api_key":          true,
-	"apikey":           true,
-	"private_key":      true,
-	"password":         true,
-	"passwd":           true,
-	"authorization":    true,
-	"headers":          true,
-	"secret_headers":   true,
-	"env":              true,
-	"secret_env":       true,
-	"credentials":      true,
-	"credential":       true,
-	"webhook_secret":   true,
-	"signing_secret":   true,
-	"command":          true,
-	"args":             true,
-	"precheck_command": true,
+	"secret":            true,
+	"secrets":           true,
+	"token":             true,
+	"tokens":            true,
+	"access_token":      true,
+	"refresh_token":     true,
+	"auth_token":        true,
+	"session_token":     true,
+	"bot_token":         true,
+	"bearer":            true,
+	"bearer_token":      true,
+	"oauth":             true,
+	"oauth_token":       true,
+	"api_key":           true,
+	"apikey":            true,
+	"x_api_key":         true,
+	"api_token":         true,
+	"api_secret":        true,
+	"client_secret":     true,
+	"app_secret":        true,
+	"access_key":        true,
+	"secret_key":        true,
+	"secret_access_key": true,
+	"signing_key":       true,
+	"encryption_key":    true,
+	"master_key":        true,
+	"private_key":       true,
+	"password":          true,
+	"passwd":            true,
+	"authorization":     true,
+	"cookie":            true,
+	"cookies":           true,
+	"headers":           true,
+	"secret_headers":    true,
+	"env":               true,
+	"secret_env":        true,
+	"credentials":       true,
+	"credential":        true,
+	"webhook_secret":    true,
+	"signing_secret":    true,
+	"command":           true,
+	"args":              true,
+	"precheck_command":  true,
 }
 
 var sensitiveArchiveDirNames = map[string]bool{
@@ -125,8 +149,11 @@ func ParseAndValidateArchive(data []byte, limits Limits) (ParsedPackage, error) 
 		if err != nil {
 			return ParsedPackage{}, err
 		}
+		if strings.Count(normPath, "/")+1 > maxArchivePathDepth {
+			return ParsedPackage{}, fmt.Errorf("%w: path %q exceeds maximum nesting depth %d", ErrUnsafeArchivePath, normPath, maxArchivePathDepth)
+		}
 		if isDir {
-			if entry.UncompressedSize64 > 0 {
+			if entry.UncompressedSize64 > 0 || entry.CompressedSize64 > 0 {
 				return ParsedPackage{}, fmt.Errorf("%w: directory entry %q must not carry payload", ErrInvalidArchive, normPath)
 			}
 			if isSensitiveArchivePath(normPath + "/placeholder") {
@@ -150,6 +177,9 @@ func ParseAndValidateArchive(data []byte, limits Limits) (ParsedPackage, error) 
 		if !isAllowedPackagePath(normPath) {
 			return ParsedPackage{}, fmt.Errorf("%w: path %q is outside the declarative Agent package layout", ErrUnsafeArchivePath, normPath)
 		}
+		if entry.CompressedSize64 > uint64(len(data)) {
+			return ParsedPackage{}, fmt.Errorf("%w: entry %q declares compressed size exceeding archive size", ErrInvalidArchive, normPath)
+		}
 		if entry.UncompressedSize64 > uint64(limits.MaxFileBytes) || entry.UncompressedSize64 > uint64(limits.MaxUncompressedBytes) {
 			return ParsedPackage{}, fmt.Errorf("%w: entry %q exceeds maximum file size", ErrArchiveTooLarge, normPath)
 		}
@@ -171,6 +201,13 @@ func ParseAndValidateArchive(data []byte, limits Limits) (ParsedPackage, error) 
 			return ParsedPackage{}, fmt.Errorf("%w: total uncompressed size exceeds %d bytes", ErrArchiveTooLarge, limits.MaxUncompressedBytes)
 		}
 		totalBytes += int64(len(content))
+		// Also enforce an aggregate compression ratio against the real compressed
+		// archive byte size so overlapping local headers or inflated central-directory
+		// CompressedSize64 fields cannot bypass per-entry zip-bomb detection.
+		if totalBytes >= minTotalBytesForArchiveRatioCheck &&
+			isExcessiveCompressionRatio(uint64(len(data)), uint64(totalBytes), limits.MaxCompressionRatio) {
+			return ParsedPackage{}, fmt.Errorf("%w: archive aggregate compression ratio exceeds limit", ErrArchiveTooLarge)
+		}
 		if bytes.IndexByte(content, 0) >= 0 || !utf8.Valid(content) {
 			return ParsedPackage{}, fmt.Errorf("%w: entry %q must be valid UTF-8 text without binary NUL bytes", ErrInvalidArchive, normPath)
 		}
@@ -550,9 +587,9 @@ func isForbiddenSecretJSONKey(key string) bool {
 	if forbiddenSecretJSONKeys[lower] {
 		return true
 	}
-	compact := strings.NewReplacer("_", "", "-", "").Replace(lower)
+	compact := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(lower)
 	for forbidden := range forbiddenSecretJSONKeys {
-		if strings.NewReplacer("_", "", "-", "").Replace(forbidden) == compact {
+		if strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(forbidden) == compact {
 			return true
 		}
 	}
@@ -584,16 +621,13 @@ func decodeStrictJSONValue(raw []byte, dst any) error {
 }
 
 func validatePortableHTTPURL(raw string) error {
-	parsed, err := url.Parse(raw)
+	normalized, err := mcpserver.ValidateExternalURL(raw)
+	if err != nil {
+		return fmt.Errorf("URL must be a public https URL without credentials, fragments, or private/internal targets")
+	}
+	parsed, err := url.Parse(normalized)
 	if err != nil {
 		return fmt.Errorf("invalid URL")
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
-		return fmt.Errorf("URL must use http or https with a non-empty host")
-	}
-	if parsed.User != nil {
-		return fmt.Errorf("URL must not embed credentials")
 	}
 	for key := range parsed.Query() {
 		if isSecretQueryKey(key) {

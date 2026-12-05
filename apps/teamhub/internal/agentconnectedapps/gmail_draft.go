@@ -234,6 +234,16 @@ func (s *Service) saveOutlookDraft(ctx context.Context, token, connectionID, dra
 	})
 }
 
+func canDirectlySaveMailDraft(connection externalsource.AgentToolConnection, attribution ExternalAttribution) error {
+	if attribution.ExternalNonOwner {
+		return fmt.Errorf("%w: saving mail drafts directly is not permitted for externally triggered non-owner requests", agentauth.ErrForbidden)
+	}
+	if connection.WritePolicy == externalsource.WritePolicyAlwaysAsk {
+		return fmt.Errorf("%w: this mail connection requires explicit confirmation before saving drafts", agentauth.ErrForbidden)
+	}
+	return nil
+}
+
 func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connectionID, target, draftID string, save func(context.Context, string, string) (composio.GmailDraft, error)) (draft composio.GmailDraft, err error) {
 	connectionID = strings.TrimSpace(connectionID)
 	if !connectionIDPattern.MatchString(connectionID) || len(draftID) > 256 {
@@ -245,12 +255,15 @@ func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connection
 	if save == nil {
 		return composio.GmailDraft{}, unavailableError(nil)
 	}
-	connection, err := s.authorizeExecution(ctx, token, connectionID)
+	connection, attribution, _, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
 	if err != nil {
 		return composio.GmailDraft{}, err
 	}
 	if connection.AppKey != target || connection.ToolkitSlug != target {
 		return composio.GmailDraft{}, ErrInvalid
+	}
+	if err := canDirectlySaveMailDraft(connection, attribution); err != nil {
+		return composio.GmailDraft{}, err
 	}
 	var providerError string
 	defer func() {
@@ -259,12 +272,15 @@ func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connection
 	if err = s.checkConnectionActive(ctx, connection); err != nil {
 		return composio.GmailDraft{}, err
 	}
-	current, err := s.authorizeExecution(ctx, token, connectionID)
+	current, currentAttr, _, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
 	if err != nil {
 		return composio.GmailDraft{}, err
 	}
 	if current != connection {
 		return composio.GmailDraft{}, mapToolError(externalsource.ErrNotActive, "execute")
+	}
+	if err := canDirectlySaveMailDraft(current, currentAttr); err != nil {
+		return composio.GmailDraft{}, err
 	}
 	draft, err = save(ctx, connection.UpstreamConnectionID, draftID)
 	if err != nil {
@@ -296,21 +312,41 @@ func (s *Service) MailCanvasTargetOf(ctx context.Context, token, connectionID st
 // saveFeishuDraft saves a whole message as a draft on a Feishu Mail
 // connection the Agent may use, under the same checks as SaveGmailDraft.
 func (s *Service) saveFeishuDraft(ctx context.Context, token, connectionID, draftID string, raw []byte) (draft composio.GmailDraft, err error) {
-	saver, ok := s.provider.(nativeDraftSaver)
-	if !ok || len(raw) == 0 || len(draftID) > 256 {
+	connectionID = strings.TrimSpace(connectionID)
+	if !connectionIDPattern.MatchString(connectionID) || len(raw) == 0 || len(draftID) > 256 {
+		return composio.GmailDraft{}, ErrInvalid
+	}
+	if s == nil || s.pool == nil || s.contexts == nil || s.connections == nil {
 		return composio.GmailDraft{}, unavailableError(nil)
 	}
-	connection, err := s.authorizeExecution(ctx, token, connectionID)
+	saver, ok := s.provider.(nativeDraftSaver)
+	if !ok {
+		return composio.GmailDraft{}, unavailableError(nil)
+	}
+	connection, attribution, _, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
 	if err != nil {
 		return composio.GmailDraft{}, err
 	}
 	if connection.AppKey != MailCanvasFeishu {
 		return composio.GmailDraft{}, ErrInvalid
 	}
+	if err := canDirectlySaveMailDraft(connection, attribution); err != nil {
+		return composio.GmailDraft{}, err
+	}
 	defer func() {
 		s.logCall(ctx, "mail/canvas-draft", connection, "", "", callOutcome(err))
 	}()
 	if err = s.checkConnectionActive(ctx, connection); err != nil {
+		return composio.GmailDraft{}, err
+	}
+	current, currentAttr, _, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
+	if err != nil {
+		return composio.GmailDraft{}, err
+	}
+	if current != connection {
+		return composio.GmailDraft{}, mapToolError(externalsource.ErrNotActive, "execute")
+	}
+	if err := canDirectlySaveMailDraft(current, currentAttr); err != nil {
 		return composio.GmailDraft{}, err
 	}
 	saved, err := saver.SaveDraftRaw(ctx, connection.UpstreamConnectionID, draftID, raw)

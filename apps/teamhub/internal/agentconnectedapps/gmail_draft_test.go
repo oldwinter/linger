@@ -14,6 +14,9 @@ import (
 	"net/mail"
 	"strings"
 	"testing"
+
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 )
 
 func TestBuildGmailDraftRawEmbedsImagesInline(t *testing.T) {
@@ -204,5 +207,24 @@ func TestBuildGmailDraftRawNamesWhatIsWrong(t *testing.T) {
 	injected.Attachments = []MailAttachment{{Filename: "a.pdf\r\nBcc: x@y.example", MediaType: "application/pdf", Bytes: []byte("x")}}
 	if _, err := BuildGmailDraftRaw(injected); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("header injection err=%v", err)
+	}
+}
+
+func TestCanDirectlySaveMailDraftEnforcesExternalNonOwnerAndAlwaysAsk(t *testing.T) {
+	connAuto := externalsource.AgentToolConnection{ID: "conn_1", WritePolicy: externalsource.WritePolicyAuto}
+	connAllow := externalsource.AgentToolConnection{ID: "conn_2", WritePolicy: externalsource.WritePolicyAlwaysAllow}
+	connAsk := externalsource.AgentToolConnection{ID: "conn_3", WritePolicy: externalsource.WritePolicyAlwaysAsk}
+
+	if err := canDirectlySaveMailDraft(connAuto, ExternalAttribution{}); err != nil {
+		t.Fatalf("owner auto draft save should succeed, got %v", err)
+	}
+	if err := canDirectlySaveMailDraft(connAllow, ExternalAttribution{}); err != nil {
+		t.Fatalf("owner always_allow draft save should succeed, got %v", err)
+	}
+	if err := canDirectlySaveMailDraft(connAsk, ExternalAttribution{}); !errors.Is(err, agentauth.ErrForbidden) {
+		t.Fatalf("always_ask connection must block direct canvas draft save, got %v", err)
+	}
+	if err := canDirectlySaveMailDraft(connAllow, ExternalAttribution{ExternalNonOwner: true, AskerDisplayName: "Mallory"}); !errors.Is(err, agentauth.ErrForbidden) {
+		t.Fatalf("external non-owner must block direct canvas draft save even on always_allow, got %v", err)
 	}
 }

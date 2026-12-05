@@ -1245,3 +1245,43 @@ func TestTunnelClientKeepalivePingsContinueDuringSlowRouteSync(t *testing.T) {
 	}
 	t.Fatalf("goroutine count did not settle after slow route sync test: before=%d after=%d", beforeGoroutines, runtime.NumGoroutine())
 }
+
+func TestTunnelClientShouldProcessEnvelopeGuards(t *testing.T) {
+	t.Parallel()
+	secret := bytes.Repeat([]byte{0x55}, 32)
+	client, err := NewTunnelClient(TunnelConfig{
+		RelayBaseURL:  "https://relay.example.com",
+		HostID:        "thost_guard_01",
+		IngressSecret: secret,
+		Logger:        slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Ingest:        func(context.Context, TunnelEnvelope) (InboundOutcome, error) { return InboundOutcome{}, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewTunnelClient: %v", err)
+	}
+
+	valid := TunnelEnvelope{
+		EnvelopeID: "env_1",
+		HostID:     "thost_guard_01",
+		Payload:    []byte(`{"ok":true}`),
+		ExpiresAt:  time.Now().Add(time.Minute),
+	}
+	if !client.shouldProcessEnvelope(valid) {
+		t.Fatal("expected valid envelope to be accepted")
+	}
+
+	cases := []struct {
+		name string
+		env  TunnelEnvelope
+	}{
+		{"empty envelope id", TunnelEnvelope{HostID: "thost_guard_01", Payload: []byte(`{}`)}},
+		{"mismatched host id", TunnelEnvelope{EnvelopeID: "env_2", HostID: "thost_other_99", Payload: []byte(`{}`)}},
+		{"expired envelope", TunnelEnvelope{EnvelopeID: "env_3", HostID: "thost_guard_01", Payload: []byte(`{}`), ExpiresAt: time.Now().Add(-time.Second)}},
+		{"oversized payload", TunnelEnvelope{EnvelopeID: "env_4", HostID: "thost_guard_01", Payload: bytes.Repeat([]byte("A"), MaxInboundBodyBytes+1)}},
+	}
+	for _, tc := range cases {
+		if client.shouldProcessEnvelope(tc.env) {
+			t.Errorf("%s: expected shouldProcessEnvelope=false", tc.name)
+		}
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"regexp"
 	"slices"
@@ -665,8 +666,9 @@ func localComputerEnrollmentFromRow(row store.LocalComputerEnrollment) (LocalCom
 }
 
 func enrollmentExchangeMatches(row store.LocalComputerEnrollment, input ConsumeLocalComputerEnrollmentInput) bool {
-	return row.RedirectUri == input.RedirectURI && row.CodeChallenge == input.CodeChallenge &&
-		bytes.Equal(row.AuthorizationCodeHash, input.AuthorizationCodeHash)
+	return row.RedirectUri == input.RedirectURI &&
+		subtle.ConstantTimeCompare([]byte(row.CodeChallenge), []byte(input.CodeChallenge)) == 1 &&
+		subtle.ConstantTimeCompare(row.AuthorizationCodeHash, input.AuthorizationCodeHash) == 1
 }
 
 func validComputerID(value string) bool {
