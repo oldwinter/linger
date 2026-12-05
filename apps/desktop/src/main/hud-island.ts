@@ -25,11 +25,14 @@ import {
 } from "../shared/api.js";
 import {
   HUD_ISLAND_IPC,
+  needsYouSignature,
   type HudAnchorPreset,
+  type HudDecisionFeedback,
   type HudDecisionResult,
   type HudDropHandoffResult,
   type HudIslandVisualState,
   type HudLivePulse,
+  type HudNeedsYouItem,
   type HudOpenTarget,
   type HudSnapshot,
   type HudThemeMode,
@@ -63,12 +66,14 @@ const PARTITION = "linger-hud-island";
 
 export const HUD_PILL_WIDTH = 360;
 export const HUD_PILL_HEIGHT = 48;
+export const HUD_CONFIRM_HEIGHT = 136;
 export const HUD_EXPANDED_WIDTH = 360;
 export const HUD_EXPANDED_HEIGHT = 220;
-export const HUD_EXPANDED_MAX_HEIGHT = 260;
+export const HUD_EXPANDED_MAX_HEIGHT = 296;
 const HUD_TOP_MARGIN = 8;
 
 export const LIVE_PULSE_COMPLETION_HOLD_MS = 4_000;
+export const DECISION_CONFIRM_HOLD_MS = 1_200;
 export const HANDOFF_GHOST_HIDE_MS = 180;
 export const MAX_DROP_FILE_BYTES = 20 * 1024 * 1024;
 export const MAX_DROP_FILES = 5;
@@ -82,6 +87,7 @@ const setExpandedInput = z.object({
     .min(HUD_PILL_HEIGHT)
     .max(HUD_EXPANDED_MAX_HEIGHT)
     .optional(),
+  collapsedNeedsYouSignature: z.string().max(4096).nullable().optional(),
 });
 
 const decideInput = z.object({
@@ -151,8 +157,9 @@ export function hudIslandInset(platform: VoiceWindowPlatform): number {
 
 /**
  * Default anchor for the Dynamic Island HUD. On macOS (and top-center preset),
- * sits centered right below the menu bar (`workArea.y + 8`) avoiding notch and
- * menu bar click targets.
+ * subtracts the transparent shadow inset from the top margin (mirroring
+ * `voiceWindowPosition`) so the visible capsule sits right below the menu bar
+ * and notch instead of floating too low.
  */
 export function hudDefaultPosition(
   windowSize: VoiceWindowSize,
@@ -163,6 +170,7 @@ export function hudDefaultPosition(
   if (anchor === "bottom-right") {
     return voiceWindowPosition(windowSize, workArea, inset);
   }
+  const topMargin = Math.max(0, HUD_TOP_MARGIN - Math.max(0, inset));
   const maxX = workArea.x + Math.max(0, workArea.width - windowSize.width);
   const maxY = workArea.y + Math.max(0, workArea.height - windowSize.height);
   return {
@@ -173,7 +181,7 @@ export function hudDefaultPosition(
         workArea.x + Math.round((workArea.width - windowSize.width) / 2),
       ),
     ),
-    y: Math.min(maxY, Math.max(workArea.y, workArea.y + HUD_TOP_MARGIN)),
+    y: Math.min(maxY, Math.max(workArea.y, workArea.y + topMargin)),
   };
 }
 
@@ -401,6 +409,11 @@ export class HudIslandModule implements Module {
   #dropActive = false;
   #expanded = false;
   #expandedHeight = HUD_EXPANDED_HEIGHT;
+  #collapsedNeedsYouSignature: string | undefined;
+  #collapsedNeedsYouIds = new Set<string>();
+  #decisionFeedback: HudDecisionFeedback | undefined;
+  #decisionFeedbackHoldUntil = 0;
+  #decisionFeedbackTimer: NodeJS.Timeout | undefined;
   #lastActiveCount = 0;
   #lastPulseLabel = "Another Me";
   #lastPulseAvatarKey: string | undefined;
@@ -449,6 +462,16 @@ export class HudIslandModule implements Module {
       if (!fromHud(event)) return;
       const parsed = setExpandedInput.safeParse(payload);
       if (!parsed.success) return;
+      if (parsed.data.collapsedNeedsYouSignature !== undefined) {
+        this.#setCollapsedNeedsYouSignature(
+          parsed.data.collapsedNeedsYouSignature,
+        );
+      }
+      if (!parsed.data.expanded && this.#decisionFeedback) {
+        this.#clearDecisionFeedback();
+        this.#syncVisibilityAndState();
+        return;
+      }
       this.#expanded = parsed.data.expanded;
       if (parsed.data.height !== undefined) {
         this.#expandedHeight = parsed.data.height;
@@ -460,6 +483,7 @@ export class HudIslandModule implements Module {
       if (this.#dropActive === active) return;
       this.#dropActive = active;
       if (active) {
+        this.#clearDecisionFeedback();
         void this.#pocketHandoff()
           .ensureDropTargets()
           .then(() => this.#pushSnapshot())
@@ -592,6 +616,9 @@ export class HudIslandModule implements Module {
     if (!this.#ctx || this.#stopping) return;
     this.#dropActive = false;
     this.#expanded = false;
+    this.#collapsedNeedsYouSignature = undefined;
+    this.#collapsedNeedsYouIds.clear();
+    this.#clearDecisionFeedback();
     this.#clearGhostHideTimer();
     this.#updateHudConfig({ enabled: false });
     if (this.#window && !this.#window.isDestroyed()) {
@@ -655,11 +682,16 @@ export class HudIslandModule implements Module {
     const now = this.#now();
     const completionActive =
       handoff.summary.active_count === 0 && now < this.#completionHoldUntil;
+    const decisionFeedbackActive =
+      handoff.needsYouItems.length === 0 &&
+      Boolean(this.#decisionFeedback) &&
+      now < this.#decisionFeedbackHoldUntil;
     const state = this.#computeVisualState(
       handoff.locked,
       handoff.needsYouItems.length,
       handoff.summary.active_count,
       completionActive,
+      decisionFeedbackActive,
     );
 
     const livePulse: HudLivePulse | undefined =
@@ -714,6 +746,9 @@ export class HudIslandModule implements Module {
       statusLabel: status.label,
       ...(livePulse ? { livePulse } : {}),
       needsYouItems: handoff.needsYouItems,
+      ...(decisionFeedbackActive && this.#decisionFeedback
+        ? { decisionFeedback: this.#decisionFeedback }
+        : {}),
       dropTargets: handoff.dropTargets,
       ...(handoff.dropTargets[0]
         ? { selectedDropTargetId: handoff.dropTargets[0].roomId }
@@ -726,10 +761,11 @@ export class HudIslandModule implements Module {
     needsYouCount: number,
     activeCount: number,
     completionActive: boolean,
+    decisionFeedbackActive: boolean,
   ): HudIslandVisualState {
     if (locked) return "handoff_ghost";
     if (this.#dropActive) return "drop_hungry";
-    if (needsYouCount > 0) return "needs_you";
+    if (needsYouCount > 0 || decisionFeedbackActive) return "needs_you";
     if (activeCount > 0 || completionActive) return "live_pulse";
     return "ambient";
   }
@@ -765,6 +801,7 @@ export class HudIslandModule implements Module {
     if (locked) {
       this.#dropActive = false;
       this.#expanded = false;
+      this.#clearDecisionFeedback();
       this.#pushSnapshot();
       this.#clearGhostHideTimer();
       if (this.#window && !this.#window.isDestroyed()) {
@@ -800,13 +837,43 @@ export class HudIslandModule implements Module {
       return;
     }
 
+    const handoff = this.#pocketHandoff().snapshot();
+    if (handoff.needsYouItems.length > 0 && this.#decisionFeedback) {
+      this.#clearDecisionFeedback();
+    }
+    if (handoff.needsYouItems.length === 0 && !this.#dropActive) {
+      this.#collapsedNeedsYouSignature = undefined;
+      this.#collapsedNeedsYouIds.clear();
+    }
+
     this.#ensureWindow(false);
     const snap = this.snapshot();
     if (snap.state === "drop_hungry") {
       this.#expanded = true;
-      this.#expandedHeight = Math.max(this.#expandedHeight, 224);
+      const defaultDropHeight = snap.dropTargets.length > 2 ? 292 : 248;
+      this.#expandedHeight = Math.max(this.#expandedHeight, defaultDropHeight);
     } else if (snap.state === "needs_you") {
-      this.#expanded = true;
+      if (snap.needsYouItems.length === 0 && snap.decisionFeedback) {
+        this.#expanded = true;
+        this.#expandedHeight = HUD_CONFIRM_HEIGHT;
+      } else if (this.#isNeedsYouCollapsed(snap.needsYouItems)) {
+        this.#expanded = false;
+      } else {
+        const wasExpanded = this.#expanded;
+        this.#expanded = true;
+        const first = snap.needsYouItems[0];
+        const minHeight =
+          first?.riskTier === "high"
+            ? first.actionSummary
+              ? 284
+              : 252
+            : first?.actionSummary
+              ? 240
+              : HUD_EXPANDED_HEIGHT;
+        if (!wasExpanded || this.#expandedHeight < minHeight) {
+          this.#expandedHeight = minHeight;
+        }
+      }
     } else {
       this.#expanded = false;
     }
@@ -891,6 +958,7 @@ export class HudIslandModule implements Module {
         position: { x: Math.round(bounds.x), y: Math.round(bounds.y) },
       });
       this.#ctx?.bus.emit("hud-island.changed");
+      this.#pushSnapshot();
     });
 
     win.on("closed", () => {
@@ -915,7 +983,7 @@ export class HudIslandModule implements Module {
     if (this.#expanded) {
       const clampedHeight = Math.min(
         HUD_EXPANDED_MAX_HEIGHT,
-        Math.max(HUD_EXPANDED_HEIGHT - 20, Math.round(this.#expandedHeight)),
+        Math.max(HUD_CONFIRM_HEIGHT, Math.round(this.#expandedHeight)),
       );
       return {
         width: HUD_EXPANDED_WIDTH + pad,
@@ -985,18 +1053,18 @@ export class HudIslandModule implements Module {
     if (!parsed.success) {
       return { ok: false, message: this.#t(hudIslandMessages.decisionFailed) };
     }
-    const { decisionId, expectedVersion, decision, confirmedHighRisk } =
-      parsed.data;
+    const { decisionId, expectedVersion, decision } = parsed.data;
 
-    // Defense-in-depth: never allow blind 1-click approval of high-risk items.
-    const matching = this.#pocketHandoff()
-      .snapshot()
-      .needsYouItems.find((item) => item.decisionId === decisionId);
+    // Defense-in-depth: high-risk actions are never approved inline from the
+    // Desktop HUD; users must open LingerX to review the full diff first.
+    const pendingItems = this.#pocketHandoff().snapshot().needsYouItems;
+    const matching = pendingItems.find(
+      (item) => item.decisionId === decisionId,
+    );
     if (
       matching &&
-      matching.riskTier === "high" &&
-      decision === "approve" &&
-      !confirmedHighRisk
+      (matching.riskTier === "high" || matching.requiresSecondStepConfirm) &&
+      decision === "approve"
     ) {
       return {
         ok: false,
@@ -1052,6 +1120,19 @@ export class HudIslandModule implements Module {
           ok: false,
           message: this.#t(hudIslandMessages.decisionFailed),
         };
+      }
+      const remainingCount = this.#pocketHandoff()
+        .snapshot()
+        .needsYouItems.filter((item) => item.decisionId !== decisionId).length;
+      if (remainingCount === 0) {
+        this.#armDecisionFeedback({
+          decisionId,
+          decision,
+          title: matching?.title ?? "",
+          requesterName: matching?.requesterName ?? "Another Me",
+        });
+      } else {
+        this.#clearDecisionFeedback();
       }
       this.#pocketHandoff().removeDecisionOptimistically(decisionId);
       void this.#pocketHandoff().refreshNow();
@@ -1274,6 +1355,77 @@ export class HudIslandModule implements Module {
     });
   }
 
+  #setCollapsedNeedsYouSignature(signature: string | null): void {
+    const trimmed = signature?.trim() ?? "";
+    if (!trimmed) {
+      this.#collapsedNeedsYouSignature = undefined;
+      this.#collapsedNeedsYouIds.clear();
+      return;
+    }
+    const ids = trimmed
+      .split(",")
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+    if (ids.length === 0) {
+      this.#collapsedNeedsYouSignature = undefined;
+      this.#collapsedNeedsYouIds.clear();
+      return;
+    }
+    this.#collapsedNeedsYouIds = new Set(ids);
+    this.#collapsedNeedsYouSignature = [...this.#collapsedNeedsYouIds]
+      .sort()
+      .join(",");
+  }
+
+  #isNeedsYouCollapsed(items: readonly HudNeedsYouItem[]): boolean {
+    if (items.length === 0 || this.#collapsedNeedsYouIds.size === 0) {
+      return false;
+    }
+    const currentSignature = needsYouSignature(items);
+    if (currentSignature === this.#collapsedNeedsYouSignature) {
+      return true;
+    }
+    if (
+      items.every((item) => this.#collapsedNeedsYouIds.has(item.decisionId))
+    ) {
+      this.#collapsedNeedsYouIds = new Set(
+        items.map((item) => item.decisionId),
+      );
+      this.#collapsedNeedsYouSignature = currentSignature;
+      return true;
+    }
+    this.#collapsedNeedsYouSignature = undefined;
+    this.#collapsedNeedsYouIds.clear();
+    return false;
+  }
+
+  #armDecisionFeedback(feedback: HudDecisionFeedback): void {
+    this.#clearDecisionFeedbackTimer();
+    this.#decisionFeedback = feedback;
+    this.#decisionFeedbackHoldUntil = this.#now() + DECISION_CONFIRM_HOLD_MS;
+    this.#decisionFeedbackTimer = setTimeout(() => {
+      this.#decisionFeedbackTimer = undefined;
+      this.#decisionFeedback = undefined;
+      this.#decisionFeedbackHoldUntil = 0;
+      if (!this.#stopping) {
+        this.#syncVisibilityAndState();
+      }
+    }, DECISION_CONFIRM_HOLD_MS);
+    this.#decisionFeedbackTimer.unref?.();
+  }
+
+  #clearDecisionFeedbackTimer(): void {
+    if (!this.#decisionFeedbackTimer) return;
+    clearTimeout(this.#decisionFeedbackTimer);
+    this.#decisionFeedbackTimer = undefined;
+  }
+
+  #clearDecisionFeedback(): void {
+    this.#clearDecisionFeedbackTimer();
+    this.#decisionFeedback = undefined;
+    this.#decisionFeedbackHoldUntil = 0;
+  }
+
   #armCompletionTimer(): void {
     this.#clearCompletionTimer();
     this.#completionTimer = setTimeout(() => {
@@ -1300,6 +1452,7 @@ export class HudIslandModule implements Module {
 
   #clearTimers(): void {
     this.#clearCompletionTimer();
+    this.#clearDecisionFeedback();
     this.#clearGhostHideTimer();
   }
 

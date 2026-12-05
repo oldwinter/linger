@@ -171,7 +171,10 @@ vi.mock("../shell/messages.html", () => ({
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 
 const {
+  DECISION_CONFIRM_HOLD_MS,
   HANDOFF_GHOST_HIDE_MS,
+  HUD_CONFIRM_HEIGHT,
+  HUD_EXPANDED_MAX_HEIGHT,
   HUD_ISLAND_URL,
   HUD_PILL_HEIGHT,
   HUD_PILL_WIDTH,
@@ -376,6 +379,25 @@ describe("HUD Island geometry and window options", () => {
     );
     expect(topCenter).toEqual({
       x: Math.round((1440 - mac.width) / 2),
+      y: 25,
+    });
+
+    const partialInsetTop = hudDefaultPosition(
+      { width: mac.width, height: mac.height },
+      workArea,
+      "top-center",
+      4,
+    );
+    expect(partialInsetTop.y).toBe(25 + 4);
+
+    const linuxTopCenter = hudDefaultPosition(
+      { width: HUD_PILL_WIDTH, height: HUD_PILL_HEIGHT },
+      workArea,
+      "top-center",
+      hudIslandInset("linux"),
+    );
+    expect(linuxTopCenter).toEqual({
+      x: Math.round((1440 - HUD_PILL_WIDTH) / 2),
       y: 25 + 8,
     });
 
@@ -562,28 +584,208 @@ describe("HudIslandModule", () => {
     await f.host.stop("quit");
   });
 
-  it("persists dragged coordinates in config and resets to top center on demand", async () => {
+  it("persists dragged coordinates in config, pushes hasCustomPosition updates, and resets to top center on demand", async () => {
     const f = await createFixture({ enabled: true });
     const win = f.latestWindow()!;
     win.emit("ready-to-show");
 
     expect(f.module.hasCustomPosition()).toBe(false);
+    expect(f.module.snapshot().hasCustomPosition).toBe(false);
+    win.webContents.send.mockClear();
+
     win.simulateUserDrag(120, 200);
     expect(f.module.hasCustomPosition()).toBe(true);
     expect(f.host.ctx.config.get().hudIsland?.position).toEqual({
       x: 120,
       y: 200,
     });
+    expect(win.webContents.send).toHaveBeenLastCalledWith(
+      HUD_ISLAND_IPC.stateChanged,
+      expect.objectContaining({ hasCustomPosition: true }),
+    );
 
     f.module.resetPosition();
     expect(f.module.hasCustomPosition()).toBe(false);
     expect(f.host.ctx.config.get().hudIsland?.position).toBeUndefined();
-    expect(win.getBounds().y).toBe(25 + 8);
+    expect(win.getBounds().y).toBe(25);
+    expect(win.webContents.send).toHaveBeenLastCalledWith(
+      HUD_ISLAND_IPC.stateChanged,
+      expect.objectContaining({ hasCustomPosition: false }),
+    );
 
     await f.host.stop("quit");
   });
 
-  it("enforces two-step confirmation for high-risk decisions and posts decisions via session cookie", async () => {
+  it("keeps Needs You collapsed across repeated polls and re-expands only on unseen decisions", async () => {
+    const item1: HudNeedsYouItem = {
+      decisionId: "dec-1",
+      expectedVersion: 1,
+      roomId: "room-1",
+      roomName: "Build",
+      requesterName: "Builder",
+      kind: "runtime_permission",
+      title: "Run lint",
+      riskTier: "low",
+      canInlineApprove: true,
+      requiresSecondStepConfirm: false,
+    };
+    const item2: HudNeedsYouItem = {
+      ...item1,
+      decisionId: "dec-2",
+      title: "Run tests",
+    };
+    const item3: HudNeedsYouItem = {
+      ...item1,
+      decisionId: "dec-3",
+      title: "Deploy staging",
+      actionSummary: "Runs staging rollout",
+      riskTier: "high",
+      requiresSecondStepConfirm: true,
+    };
+
+    const pad = hudIslandInset("darwin") * 2;
+    const f = await createFixture({
+      enabled: true,
+      needsYouItems: [item1, item2],
+    });
+    const win = f.latestWindow()!;
+    win.emit("ready-to-show");
+
+    // Initial arrival auto-expands.
+    f.setNeedsYou([item1, item2]);
+    expect(win.getBounds().height).toBeGreaterThan(HUD_PILL_HEIGHT + pad);
+
+    // User collapses Needs You and syncs the collapsed signature to main.
+    fake.listeners.get(HUD_ISLAND_IPC.setExpanded)!(
+      { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+      { expanded: false, collapsedNeedsYouSignature: "dec-1,dec-2" },
+    );
+    expect(win.getBounds().height).toBe(HUD_PILL_HEIGHT + pad);
+
+    // Repeated 20s polls with the same items must NOT bounce open.
+    win.setBounds.mockClear();
+    f.setNeedsYou([item1, item2]);
+    f.setNeedsYou([item2, item1]);
+    expect(win.setBounds).not.toHaveBeenCalled();
+    expect(win.getBounds().height).toBe(HUD_PILL_HEIGHT + pad);
+
+    // A strict subset of dismissed IDs also stays collapsed.
+    f.setNeedsYou([item1]);
+    expect(win.setBounds).not.toHaveBeenCalled();
+    expect(win.getBounds().height).toBe(HUD_PILL_HEIGHT + pad);
+
+    // A genuinely new unseen decision ID re-expands smoothly with full height budget.
+    f.setNeedsYou([item1, item3]);
+    expect(win.getBounds().height).toBeGreaterThan(HUD_PILL_HEIGHT + pad);
+
+    // Expanded height allows up to HUD_EXPANDED_MAX_HEIGHT (296px).
+    expect(HUD_EXPANDED_MAX_HEIGHT).toBe(296);
+    fake.listeners.get(HUD_ISLAND_IPC.setExpanded)!(
+      { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+      { expanded: true, height: 296, collapsedNeedsYouSignature: null },
+    );
+    expect(win.getBounds().height).toBe(296 + pad);
+
+    await f.host.stop("quit");
+  });
+
+  it("holds 1.2s approval/decline confirmation before collapsing to ambient and cancels on new Needs You", async () => {
+    vi.useFakeTimers();
+    const fetcher: typeof fetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ id: "dec-ok" }), { status: 200 }),
+    );
+    const pad = hudIslandInset("darwin") * 2;
+    const f = await createFixture({
+      enabled: true,
+      fetcher,
+      needsYouItems: [
+        {
+          decisionId: "dec-low",
+          expectedVersion: 1,
+          roomId: "room-1",
+          roomName: "Build",
+          requesterName: "Builder",
+          kind: "runtime_permission",
+          title: "Read git status",
+          riskTier: "low",
+          canInlineApprove: true,
+          requiresSecondStepConfirm: false,
+        },
+      ],
+    });
+    const win = f.latestWindow()!;
+    win.emit("ready-to-show");
+
+    const result = await fake.handlers.get(HUD_ISLAND_IPC.decide)!(
+      { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+      { decisionId: "dec-low", expectedVersion: 1, decision: "approve" },
+    );
+    expect(result).toEqual({ ok: true });
+    expect(f.removeDecisionOptimistically).toHaveBeenCalledWith("dec-low");
+
+    // Confirmation state stays visible for the full 1.2s hold before collapsing.
+    expect(f.module.snapshot().state).toBe("needs_you");
+    expect(f.module.snapshot().decisionFeedback).toEqual({
+      decisionId: "dec-low",
+      decision: "approve",
+      title: "Read git status",
+      requesterName: "Builder",
+    });
+    expect(win.getBounds().height).toBe(HUD_CONFIRM_HEIGHT + pad);
+
+    vi.advanceTimersByTime(DECISION_CONFIRM_HOLD_MS - 1);
+    expect(f.module.snapshot().state).toBe("needs_you");
+    expect(f.module.snapshot().decisionFeedback).toBeDefined();
+
+    vi.advanceTimersByTime(1);
+    expect(f.module.snapshot().state).toBe("ambient");
+    expect(f.module.snapshot().decisionFeedback).toBeUndefined();
+    expect(win.getBounds().height).toBe(HUD_PILL_HEIGHT + pad);
+
+    // If a new Needs You item arrives during a confirmation hold, cancel hold cleanly.
+    f.setNeedsYou([
+      {
+        decisionId: "dec-2",
+        expectedVersion: 1,
+        roomId: "room-1",
+        roomName: "Build",
+        requesterName: "Builder",
+        kind: "runtime_permission",
+        title: "Run unit tests",
+        riskTier: "low",
+        canInlineApprove: true,
+        requiresSecondStepConfirm: false,
+      },
+    ]);
+    await fake.handlers.get(HUD_ISLAND_IPC.decide)!(
+      { sender: win.webContents, senderFrame: { url: HUD_ISLAND_URL } },
+      { decisionId: "dec-2", expectedVersion: 1, decision: "deny" },
+    );
+    expect(f.module.snapshot().decisionFeedback?.decision).toBe("deny");
+
+    f.setNeedsYou([
+      {
+        decisionId: "dec-3",
+        expectedVersion: 1,
+        roomId: "room-2",
+        roomName: "Docs",
+        requesterName: "Writer",
+        kind: "runtime_permission",
+        title: "Read changelog",
+        riskTier: "low",
+        canInlineApprove: true,
+        requiresSecondStepConfirm: false,
+      },
+    ]);
+    expect(f.module.snapshot().state).toBe("needs_you");
+    expect(f.module.snapshot().decisionFeedback).toBeUndefined();
+    expect(f.module.snapshot().needsYouItems[0]?.decisionId).toBe("dec-3");
+
+    await f.host.stop("quit");
+  });
+
+  it("blocks inline high-risk approvals unconditionally while allowing decline and low-risk decisions via session cookie", async () => {
     const calls: { url: string; body: unknown; cookie: string | null }[] = [];
     const fetcher: typeof fetch = vi.fn(async (input, init) => {
       calls.push({
@@ -631,31 +833,32 @@ describe("HudIslandModule", () => {
       ),
     ).toThrow("Not allowed");
 
-    // Blind 1-click high-risk approval is rejected by main process defense-in-depth.
-    const blind = await invokeDecide({
-      decisionId: "dec-high",
-      expectedVersion: 3,
-      decision: "approve",
-      confirmedHighRisk: false,
-    });
-    expect(blind).toEqual({
-      ok: false,
-      message: expect.stringMatching(/High-risk/i),
-    });
+    // High-risk approval is ALWAYS rejected from the HUD, even with confirmedHighRisk: true.
+    for (const confirmedHighRisk of [false, true]) {
+      const blocked = await invokeDecide({
+        decisionId: "dec-high",
+        expectedVersion: 3,
+        decision: "approve",
+        confirmedHighRisk,
+      });
+      expect(blocked).toEqual({
+        ok: false,
+        message: expect.stringMatching(/High-risk/i),
+      });
+    }
     expect(calls).toHaveLength(0);
 
-    // Explicit second-step confirmation succeeds and posts with session cookie.
-    const confirmed = await invokeDecide({
+    // Declining a high-risk decision is allowed and posts with session cookie.
+    const declined = await invokeDecide({
       decisionId: "dec-high",
       expectedVersion: 3,
-      decision: "approve",
-      confirmedHighRisk: true,
+      decision: "deny",
     });
-    expect(confirmed).toEqual({ ok: true });
+    expect(declined).toEqual({ ok: true });
     expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual({
       url: `${SERVER}/v0/decisions/dec-high`,
-      body: { expected_version: 3, decision: "approve" },
+      body: { expected_version: 3, decision: "deny" },
       cookie: COOKIE,
     });
     expect(f.removeDecisionOptimistically).toHaveBeenCalledWith("dec-high");
