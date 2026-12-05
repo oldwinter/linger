@@ -29,6 +29,7 @@ import {
 } from "./byok-source.js";
 import type { runDaemonModelSource } from "./daemon-model-source.js";
 import {
+  createJsonlLineBuffer,
   parseSetupInspect,
   PREPARE_EVENT_SCHEMA,
   runDaemonSetup,
@@ -865,7 +866,6 @@ async function executePreparedModel(
   gpuMemory?: GpuMemoryShortfall;
   piModel?: string;
 }> {
-  let buffer = "";
   let failure:
     | {
         code?: string;
@@ -918,6 +918,7 @@ async function executePreparedModel(
       if (parsed.downloaded === true) downloaded = true;
     }
   };
+  const lines = createJsonlLineBuffer(handleLine);
   const result = await runDaemonSetup(["prepare", modelId, "--jsonl"], {
     home,
     signal: options.signal,
@@ -933,17 +934,9 @@ async function executePreparedModel(
     onEvent: options.onEvent,
     capture: false,
     idleTimeoutMs: LIBRARY_LOAD_IDLE_TIMEOUT_MS,
-    onOutput: (chunk) => {
-      buffer += chunk;
-      for (;;) {
-        const newline = buffer.indexOf("\n");
-        if (newline < 0) break;
-        handleLine(buffer.slice(0, newline));
-        buffer = buffer.slice(newline + 1);
-      }
-    },
+    onOutput: (chunk, stream) => lines.push(chunk, stream),
   });
-  if (buffer.trim()) handleLine(buffer);
+  lines.flush();
   if (result && result.code === 0 && !failure) {
     return { ok: true, downloaded, message: "", piModel };
   }

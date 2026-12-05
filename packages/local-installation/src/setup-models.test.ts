@@ -447,3 +447,53 @@ it("propagates known inference engines and labels from library status", async ()
   ]);
   expect(listing.models[2]).not.toHaveProperty("engine");
 });
+
+it("handles noisy stdout and degrades cleanly on non-abort daemon failures in checkSetupModel", async () => {
+  const noisyDaemon = vi.fn(async () => ({
+    code: 0,
+    stdout: `diagnostic line\n${JSON.stringify({
+      schema: "linger.localmodels-setup-check/v1",
+      ok: true,
+      library: "qwen3-4b:Q4_K_M",
+      fits: true,
+      memoryBytes: 4096,
+    })}\ntrailing note\n`,
+    stderr: "",
+  }));
+  expect(
+    await checkSetupModel("/owned", "qwen3-4b:Q4_K_M", {
+      runDaemon: noisyDaemon,
+    }),
+  ).toEqual({
+    library: "qwen3-4b:Q4_K_M",
+    fits: true,
+    memoryBytes: 4096,
+  });
+
+  const timedOutDaemon = vi.fn(async () => {
+    throw Object.assign(new Error("Command timed out"), {
+      code: "COMMAND_TIMEOUT",
+    });
+  });
+  expect(
+    await checkSetupModel("/owned", "qwen3-4b:Q4_K_M", {
+      runDaemon: timedOutDaemon,
+    }),
+  ).toEqual({
+    library: "qwen3-4b:Q4_K_M",
+    fits: false,
+    code: "PLAN_FAILED",
+  });
+
+  const controller = new AbortController();
+  const abortedDaemon = vi.fn(async () => {
+    controller.abort();
+    throw new DOMException("Interrupted", "AbortError");
+  });
+  await expect(
+    checkSetupModel("/owned", "qwen3-4b:Q4_K_M", {
+      signal: controller.signal,
+      runDaemon: abortedDaemon,
+    }),
+  ).rejects.toMatchObject({ name: "AbortError" });
+});

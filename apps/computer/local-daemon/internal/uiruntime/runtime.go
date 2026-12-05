@@ -209,7 +209,7 @@ func (r *Runtime) Exec(hardCtx, schedulingCtx context.Context, code string) (res
 	settledScriptError := false
 	defer func() {
 		if err != nil {
-			if settledScriptError && executionCause(hard, schedulingCtx) == nil {
+			if settledScriptError && executionCause(hard, schedulingCtx) == nil && r.childUsable(c) {
 				return
 			}
 			if cleanScriptError && executionCause(hard, schedulingCtx) == nil && r.hotReset(hard, c, true) {
@@ -372,14 +372,20 @@ func (r *Runtime) Reset(ctx context.Context) error {
 // session handle is restored into the fresh VM; explicit Reset passes false.
 // Returns false on any error or timeout so the caller falls back to killing
 // and reaping the child process.
+func (r *Runtime) childUsable(c *child) bool {
+	if c == nil {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.child == c && !c.invalid && !r.closed && r.life.Err() == nil
+}
+
 func (r *Runtime) hotReset(ctx context.Context, c *child, preserveSession bool) bool {
 	if c == nil || ctx.Err() != nil {
 		return false
 	}
-	r.mu.Lock()
-	usable := r.child == c && !c.invalid && !r.closed && r.life.Err() == nil
-	r.mu.Unlock()
-	if !usable {
+	if !r.childUsable(c) {
 		return false
 	}
 	resetCtx, cancel := context.WithTimeout(ctx, 2*time.Second)

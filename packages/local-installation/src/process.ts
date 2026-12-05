@@ -41,7 +41,7 @@ export interface ProcessOptions {
   inputStream?: Readable;
   /** Only terminal-driven system authorization may read from the controlling TTY. */
   inheritInput?: boolean;
-  onOutput?: (chunk: string) => void;
+  onOutput?: (chunk: string, stream?: "stdout" | "stderr") => void;
 }
 export async function runProcess(
   executable: string,
@@ -182,7 +182,7 @@ export async function runProcess(
         else stderr += value;
       }
       try {
-        options.onOutput?.(value);
+        options.onOutput?.(value, stream);
       } catch (error) {
         stop(asError(error));
       }

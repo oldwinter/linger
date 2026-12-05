@@ -12,6 +12,7 @@ import {
 } from "@linger/local-installation/managed-runtimes";
 import type { InstallOutcome } from "@linger/local-installation/events";
 import {
+  createJsonlLineBuffer,
   PREPARE_EVENT_SCHEMA,
   runDaemonSetup,
   type DaemonSetupRun,
@@ -300,13 +301,14 @@ export async function downloadLocalModel(
 ): Promise<{ state: "done" | "failed"; code?: string; message?: string }> {
   let sent = 0;
   for (let attempt = 0; ; attempt++) {
-    let buffer = "";
     let error: { code?: string; message?: string } | undefined;
     let result = false;
     const line = (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
       let event: Record<string, unknown>;
       try {
-        event = JSON.parse(text) as Record<string, unknown>;
+        event = JSON.parse(trimmed) as Record<string, unknown>;
       } catch {
         return;
       }
@@ -344,6 +346,7 @@ export async function downloadLocalModel(
         };
       }
     };
+    const lines = createJsonlLineBuffer(line);
     const outcome = await runDaemonSetup(
       ["prepare", model, "--jsonl", "--download-only"],
       {
@@ -354,16 +357,7 @@ export async function downloadLocalModel(
           ? { daemonStateDirectory: options.daemonStateDirectory }
           : {}),
         capture: false,
-        onOutput: (chunk) => {
-          buffer += chunk;
-          if (buffer.length > 128000) buffer = buffer.slice(-64000);
-          for (;;) {
-            const newline = buffer.indexOf("\n");
-            if (newline < 0) break;
-            line(buffer.slice(0, newline).trim());
-            buffer = buffer.slice(newline + 1);
-          }
-        },
+        onOutput: (chunk, stream) => lines.push(chunk, stream),
       },
     );
     if (!outcome) {
@@ -372,7 +366,7 @@ export async function downloadLocalModel(
         message: "The Computer daemon could not prepare the local model.",
       };
     }
-    if (buffer.trim()) line(buffer.trim());
+    lines.flush();
     if (outcome.code === 0 && (result || !error)) return { state: "done" };
     if (error?.code === "JOB_RUNNING" && attempt < 5) {
       await sleep(options.retryMs ?? 3000, options.signal);
