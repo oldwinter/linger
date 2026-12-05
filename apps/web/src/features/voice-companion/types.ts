@@ -252,3 +252,65 @@ export interface PlaybackCommandResponse {
   readonly playback: PlaybackState;
   readonly handoff?: BargeInHandoffPayload;
 }
+
+export interface BriefingContextCounts {
+  readonly awayRecap: number;
+  readonly calendarEvents: number;
+  readonly meetingFollowUps: number;
+  readonly pocketNotes: number;
+  readonly highlights: number;
+}
+
+export interface BargeInReceipt {
+  readonly roomId: string;
+  readonly messageId: string;
+  readonly runId?: string;
+  readonly utterance: string;
+  readonly acknowledgementText: string;
+  readonly acknowledgementAudioBase64?: string;
+  readonly contentType?: string;
+}
+
+export interface AudioTranscribeRequest {
+  readonly audio_wav_base64: string;
+  readonly language?: string;
+  readonly mime_type?: string;
+}
+
+export interface AudioTranscribeResponse {
+  readonly transcript: string;
+  readonly duration_ms?: number;
+  readonly language?: string;
+}
+
+export interface DjSpeakRequest {
+  readonly event_kind:
+    | "idle"
+    | "working"
+    | "look_around"
+    | "needs_you"
+    | "error"
+    | "waiting_quota"
+    | "done"
+    | "milestone"
+    | "briefing_ack";
+  readonly actor_name?: string;
+  readonly summary: string;
+  readonly locale?: string;
+  readonly room_name?: string;
+}
+
+export interface DjSpeakResponse {
+  readonly text: string;
+  readonly audio_base64?: string;
+  readonly content_type?: string;
+  readonly duration_ms?: number;
+  readonly skipped_reason?: string;
+}
+
+export interface BriefingRoutineState {
+  readonly supported: boolean;
+  readonly scheduled: boolean;
+  readonly isPending?: boolean;
+  readonly errorMessage?: string | null;
+}

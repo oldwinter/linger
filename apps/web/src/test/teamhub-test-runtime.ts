@@ -1575,6 +1575,20 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     .on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/work-items", () => page([]))
     .on("GET", "/v0/rooms/{roomId}/routines", () => page([]))
+    .on("GET", "/v0/tenants/{tenantId}/voice-companion/briefing-context", () =>
+      teamHubErrorResponse(
+        501,
+        "NOT_IMPLEMENTED",
+        "Briefing context endpoint is not implemented yet",
+      ),
+    )
+    .on("POST", "/v0/tenants/{tenantId}/voice-companion/barge-in", () =>
+      teamHubErrorResponse(
+        501,
+        "NOT_IMPLEMENTED",
+        "Voice companion barge-in endpoint is not implemented yet",
+      ),
+    )
     .on("GET", "/v0/rooms/{roomId}/pins", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/messages/{messageId}/activities", () => ({
       has_native_turn: false,

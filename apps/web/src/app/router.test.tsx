@@ -111,6 +111,7 @@ describe("Web app route contract", () => {
         "profile",
         "dashboard",
         "dashboard/:workItemId",
+        "briefing",
         "documents/:documentId",
         "settings",
         "account",

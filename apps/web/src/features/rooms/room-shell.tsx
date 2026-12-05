@@ -33,6 +33,7 @@ import { authMessages } from "@/features/auth/auth.messages";
 import { useLogout } from "@/features/auth/use-logout";
 
 import { Button } from "@/components/ui/button";
+import { BotFmMiniBar } from "@/features/bot-fm/bot-fm-mini-bar";
 import { useCarriedMeeting } from "@/features/memory/meeting-carry";
 import { useOpenMeetingAtStart } from "@/features/memory/use-open-meeting-at-start";
 import { useJumpShortcut } from "@/features/jump/jump-shortcut";
@@ -286,6 +287,7 @@ function RoomShellReady({
           actionCenterOpen={actionCenterOpen}
           inert={gateBlocking}
           logout={logout}
+          needsYouCount={needsYouInbox.data.counts.needs_you}
           onActionCenterOpenChange={setActionCenterOpen}
           onConnectComputer={
             readOnlyBypass ? () => setBypassAccountId(null) : undefined
@@ -385,6 +387,7 @@ function RoomShellContent({
   actionCenterOpen,
   inert,
   logout,
+  needsYouCount,
   onActionCenterOpenChange,
   onConnectComputer,
   anotherMeActorId,
@@ -396,6 +399,7 @@ function RoomShellContent({
   actionCenterOpen: boolean;
   inert: boolean;
   logout: ReturnType<typeof useLogout>;
+  needsYouCount: number;
   onActionCenterOpenChange: (open: boolean) => void;
   onConnectComputer?: () => void;
   anotherMeActorId?: string;
@@ -739,6 +743,11 @@ function RoomShellContent({
                 <MeetingCarryBar key={carriedMeeting.meetingId} />
               </Suspense>
             ) : null}
+            <BotFmMiniBar
+              needsYouCount={needsYouCount}
+              rooms={rooms}
+              tenantId={tenantId}
+            />
           </div>
           {newRoomId ? (
             <Suspense fallback={null}>

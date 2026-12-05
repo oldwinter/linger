@@ -459,6 +459,11 @@ export function createAppRoutes(
           path: "apps",
         },
         {
+          ErrorBoundary: PanelRouteErrorSurface,
+          lazy: lazySecondaryRoute("briefing"),
+          path: "briefing",
+        },
+        {
           path: "apps/webhooks",
           loader: ({ params }) =>
             redirect(`/t/${params.tenantId}/apps?tab=webhooks`),

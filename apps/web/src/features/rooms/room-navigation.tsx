@@ -14,6 +14,7 @@ import {
   Activity01Icon,
   BookOpen01Icon,
   CheckListIcon,
+  HeadphonesIcon,
   LibrariesIcon,
   Message01Icon,
   Plug01Icon,
@@ -160,6 +161,9 @@ export function RoomNavigation({
     effectivePathname === `${tenantPrefix}/dashboard` ||
     effectivePathname.startsWith(`${tenantPrefix}/dashboard/`) ||
     effectivePathname.startsWith(`${tenantPrefix}/work-items`);
+  const briefingVisible =
+    effectivePathname === `${tenantPrefix}/briefing` ||
+    effectivePathname.startsWith(`${tenantPrefix}/briefing/`);
   const workspaceVisible =
     !wikiVisible &&
     (effectivePathname.startsWith(`${tenantPrefix}/library`) ||
@@ -344,6 +348,13 @@ export function RoomNavigation({
               label={t(navigationMessages.dashboard)}
               onNavigate={onCloseMobile}
               to={dashboardPath(tenant.id)}
+            />
+            <RailLink
+              active={briefingVisible}
+              icon={<RoomRailGlyph icon={HeadphonesIcon} />}
+              label={t(navigationMessages.briefing)}
+              onNavigate={onCloseMobile}
+              to={`/t/${tenant.id}/briefing`}
             />
             <RailLink
               active={effectivePathname === `/t/${tenant.id}/apps`}

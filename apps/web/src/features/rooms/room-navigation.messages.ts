@@ -12,6 +12,7 @@ export const navigationMessages = defineMessages("navigation", {
   library: "Library",
   wiki: "Wiki",
   dashboard: "Dashboard",
+  briefing: "Bot FM & Briefing",
   connectors: "Connectors",
   openNavigation: "Open Room navigation",
   closeNavigation: "Close Room navigation",

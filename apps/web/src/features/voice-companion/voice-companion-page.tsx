@@ -1,10 +1,12 @@
 import { errorMessage } from "@linger/service-kit";
+import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import {
+  AudioWave01Icon,
   HeadphonesIcon,
   Mic01Icon,
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useMemo, useState } from "react";
 import { useParams } from "react-router";
 
@@ -17,11 +19,16 @@ import {
 } from "@/components/ui/segmented-tabs";
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
+import { BotFmControls } from "@/features/bot-fm/bot-fm-controls";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
 import { useOptionalTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubPocketNotePage } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubPocketNotePage,
+  TeamHubRoutine,
+} from "@/features/teamhub/teamhub-types";
+import { getLanguage } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
 import { createVoiceCompanionClient, type VoiceCompanionClient } from "./api";
@@ -41,8 +48,11 @@ import {
 } from "./queries";
 import type {
   BargeInHandoffPayload,
+  BargeInReceipt,
+  BriefingContextCounts,
   BriefingInput,
   BriefingPodcastStyle,
+  BriefingRoutineState,
   MeetingCoachStateSnapshot,
   PlaybackCommandRequest,
   RegisterVoiceProfileRequest,
@@ -51,7 +61,14 @@ import type {
 import { VoiceCloneStudio } from "./voice-clone-studio";
 import { voiceCompanionStrings as m } from "./voice-companion.messages";
 
-type PrimaryWorkspaceTab = "briefing" | "studio";
+type PrimaryWorkspaceTab = "briefing" | "bot-fm" | "studio";
+
+type ServerBriefingContext =
+  components["schemas"]["VoiceCompanionBriefingContextResponse"];
+
+const MORNING_ROUTINE_NAME = "Morning Commute Briefing";
+const MORNING_ROUTINE_INSTRUCTION =
+  "Pre-generate today's morning commute briefing from unread Room activity, calendar events, meeting follow-ups, Pocket Notes, and Look Around highlights so it is ready before commute.";
 
 export interface VoiceCompanionPageProps {
   /** Injectable client override for embedded hosts or unit tests. */
@@ -61,7 +78,9 @@ export interface VoiceCompanionPageProps {
   /** Structured briefing source items provided by workspace context. */
   readonly briefingInput?: BriefingInput;
   /** Callback fired when the listener interrupts playback to ask Another Me. */
-  readonly onBargeInHandoff?: (handoff: BargeInHandoffPayload) => void;
+  readonly onBargeInHandoff?: (
+    handoff: BargeInHandoffPayload,
+  ) => Promise<BargeInReceipt | void> | BargeInReceipt | void;
 }
 
 const DEFAULT_BRIEFING_INPUT: BriefingInput = {
@@ -86,15 +105,117 @@ const FALLBACK_COACH_STATE: MeetingCoachStateSnapshot = {
   windowChunkCount: 0,
 };
 
+interface HydratedBriefingContext {
+  readonly input: BriefingInput;
+  readonly counts: BriefingContextCounts;
+}
+
+function countsFromInput(input: BriefingInput): BriefingContextCounts {
+  return {
+    awayRecap: input.awayRecap.length,
+    calendarEvents: input.calendarEvents.length,
+    meetingFollowUps: input.meetingFollowUps.length,
+    pocketNotes: input.pocketNotes.length,
+    highlights: input.highlights.length,
+  };
+}
+
+function mapServerBriefingContext(
+  ctx: ServerBriefingContext,
+): HydratedBriefingContext {
+  const input: BriefingInput = {
+    dateLabel: ctx.date_label || DEFAULT_BRIEFING_INPUT.dateLabel,
+    ...(ctx.listener_name ? { listenerName: ctx.listener_name } : {}),
+    awayRecap: ctx.away_recap.map((item) => ({
+      roomName: item.room_name,
+      summary: item.summary,
+      ...(item.unread_count !== undefined
+        ? { unreadCount: item.unread_count }
+        : {}),
+      ...(item.highlighted_by ? { highlightedBy: item.highlighted_by } : {}),
+    })),
+    calendarEvents: ctx.calendar_events.map((event) => ({
+      title: event.title,
+      startTime: event.start_time,
+      ...(event.end_time ? { endTime: event.end_time } : {}),
+      ...(event.location ? { location: event.location } : {}),
+      ...(event.attendees ? { attendees: event.attendees } : {}),
+      ...(event.notes ? { notes: event.notes } : {}),
+    })),
+    meetingFollowUps: ctx.meeting_follow_ups.map((item) => ({
+      meetingTitle: item.meeting_title,
+      action: item.action,
+      ...(item.owner ? { owner: item.owner } : {}),
+      ...(item.due_at ? { dueAt: item.due_at } : {}),
+      ...(item.status ? { status: item.status } : {}),
+    })),
+    pocketNotes: ctx.pocket_notes.map((note) => ({
+      ...(note.id ? { id: note.id } : {}),
+      ...(note.title ? { title: note.title } : {}),
+      content: note.content,
+      ...(note.created_at ? { createdAt: note.created_at } : {}),
+    })),
+    highlights: ctx.highlights.map((hl) => ({
+      source: hl.source,
+      summary: hl.summary,
+      ...(hl.importance ? { importance: hl.importance } : {}),
+    })),
+  };
+
+  return {
+    input,
+    counts: {
+      awayRecap: ctx.counts.away_recap,
+      calendarEvents: ctx.counts.calendar_events,
+      meetingFollowUps: ctx.counts.meeting_follow_ups,
+      pocketNotes: ctx.counts.pocket_notes,
+      highlights: ctx.counts.highlights,
+    },
+  };
+}
+
+function mapPocketNotesFallback(
+  page: TeamHubPocketNotePage,
+): HydratedBriefingContext {
+  const input: BriefingInput = {
+    ...DEFAULT_BRIEFING_INPUT,
+    dateLabel: page.today || DEFAULT_BRIEFING_INPUT.dateLabel,
+    pocketNotes: page.items
+      .filter((item) => item.text.trim().length > 0)
+      .slice(0, 5)
+      .map((item) => ({
+        id: item.date,
+        title: item.date,
+        content: item.text.trim(),
+        createdAt: item.updated_at,
+      })),
+  };
+  return {
+    input,
+    counts: countsFromInput(input),
+  };
+}
+
+function findMorningBriefingRoutine(
+  routines: readonly TeamHubRoutine[] | undefined,
+): TeamHubRoutine | undefined {
+  return routines?.find(
+    (routine) =>
+      routine.name.trim().toLowerCase() ===
+        MORNING_ROUTINE_NAME.toLowerCase() ||
+      routine.instruction.toLowerCase().includes("morning commute briefing"),
+  );
+}
+
 function formatError(error: unknown): string | null {
   if (!error) return null;
   return errorMessage(error);
 }
 
 /**
- * Lazy-loadable Offline Local Voice Companion page combining the Daily Commute
- * Briefing Podcast Player, Local Voice Cloning Studio, and Private Live Meeting
- * Coach Sidebar.
+ * Lazy-loadable Bot FM & Offline Voice Companion page combining the Daily
+ * Commute Briefing Podcast Player, Bot FM Three-Track Radio controls, Local
+ * Voice Cloning Studio, and Private Live Meeting Coach Sidebar.
  */
 export function VoiceCompanionPage({
   briefingInput: briefingInputProp,
@@ -104,6 +225,7 @@ export function VoiceCompanionPage({
 }: VoiceCompanionPageProps = {}) {
   const t = useT();
   const runtime = useOptionalTeamHubRuntime();
+  const queryClient = useQueryClient();
   const params = useParams();
   const tenantId = params.tenantId;
   const scope = scopeProp ?? tenantId ?? "local";
@@ -113,89 +235,270 @@ export function VoiceCompanionPage({
   );
   const [activeTab, setActiveTab] = useState<PrimaryWorkspaceTab>("briefing");
   const [handoffError, setHandoffError] = useState<string | null>(null);
+  const [bargeInReceipt, setBargeInReceipt] = useState<BargeInReceipt | null>(
+    null,
+  );
 
-  const shouldLoadPocketNotes = Boolean(
+  const shouldLoadBriefingContext = Boolean(
     !briefingInputProp && runtime && tenantId,
   );
-  const pocketNotesQuery = useQuery({
+  const briefingContextQuery = useQuery({
     queryKey: [
       "teamhub",
       tenantId ?? "none",
-      "voice-companion-pocket-notes",
+      "voice-companion-briefing-context",
     ] as const,
-    queryFn: async (): Promise<TeamHubPocketNotePage | null> => {
+    queryFn: async (): Promise<HydratedBriefingContext | null> => {
       if (!runtime || !tenantId) return null;
-      return teamHubData(
-        runtime.client.api.GET("/v0/tenants/{tenantId}/me/pocket-notes", {
-          params: { path: { tenantId }, query: { limit: 7 } },
-        }),
-      );
+      try {
+        const context = await teamHubData(
+          runtime.client.api.GET(
+            "/v0/tenants/{tenantId}/voice-companion/briefing-context",
+            {
+              params: { path: { tenantId } },
+            },
+          ),
+        );
+        return mapServerBriefingContext(context);
+      } catch {
+        // Fallback cleanly to Pocket Notes when briefing-context returns 501 or is unavailable.
+        try {
+          const page = await teamHubData(
+            runtime.client.api.GET("/v0/tenants/{tenantId}/me/pocket-notes", {
+              params: { path: { tenantId }, query: { limit: 7 } },
+            }),
+          );
+          return mapPocketNotesFallback(page);
+        } catch {
+          return null;
+        }
+      }
     },
-    enabled: shouldLoadPocketNotes,
+    enabled: shouldLoadBriefingContext,
     refetchOnWindowFocus: false,
     retry: false,
   });
 
+  const anotherMeQuery = useQuery({
+    queryKey: ["teamhub", tenantId ?? "none", "another-me"] as const,
+    queryFn: async () => {
+      if (!runtime || !tenantId) return null;
+      return await teamHubData(
+        runtime.client.api.GET("/v0/tenants/{tenantId}/another-me", {
+          params: { path: { tenantId } },
+        }),
+      );
+    },
+    enabled: Boolean(runtime && tenantId),
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+
+  const anotherMeRoomId = anotherMeQuery.data?.room_id;
+  const routinesQueryKey = useMemo(
+    () =>
+      [
+        "teamhub",
+        tenantId ?? "none",
+        "room",
+        anotherMeRoomId ?? "none",
+        "routines",
+      ] as const,
+    [anotherMeRoomId, tenantId],
+  );
+
+  const routinesQuery = useQuery({
+    queryKey: routinesQueryKey,
+    queryFn: async () => {
+      if (!runtime || !anotherMeRoomId) return [];
+      const page = await teamHubData(
+        runtime.client.api.GET("/v0/rooms/{roomId}/routines", {
+          params: { path: { roomId: anotherMeRoomId } },
+        }),
+      );
+      return page.items;
+    },
+    enabled: Boolean(runtime && anotherMeRoomId),
+    refetchOnWindowFocus: false,
+    retry: false,
+  });
+
+  const existingMorningRoutine = useMemo(
+    () => findMorningBriefingRoutine(routinesQuery.data),
+    [routinesQuery.data],
+  );
+
+  const scheduleMorningRoutineMutation = useMutation({
+    mutationFn: async () => {
+      if (!runtime || !anotherMeRoomId) {
+        throw new Error("Another Me room is unavailable in this workspace.");
+      }
+      // Recheck existing routines before creating to prevent duplicates.
+      const latest = await teamHubData(
+        runtime.client.api.GET("/v0/rooms/{roomId}/routines", {
+          params: { path: { roomId: anotherMeRoomId } },
+        }),
+      );
+      const existing = findMorningBriefingRoutine(latest.items);
+      if (existing) {
+        if (!existing.enabled) {
+          await teamHubData(
+            runtime.client.api.PATCH("/v0/routines/{routineId}", {
+              params: { path: { routineId: existing.id } },
+              body: {
+                expected_revision: existing.revision,
+                name: existing.name,
+                instruction: existing.instruction,
+                cadence: existing.cadence,
+                mention_actor_id: existing.mention_actor_id ?? null,
+                enabled: true,
+              },
+            }),
+          );
+        }
+        return;
+      }
+
+      const timezone =
+        Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+      await teamHubData(
+        runtime.client.api.POST("/v0/rooms/{roomId}/routines", {
+          params: { path: { roomId: anotherMeRoomId } },
+          body: {
+            name: MORNING_ROUTINE_NAME,
+            instruction: MORNING_ROUTINE_INSTRUCTION,
+            mention_actor_id: anotherMeQuery.data?.agent_actor_id,
+            cadence: {
+              kind: "daily",
+              timezone,
+              hour: 7,
+              minute: 30,
+            },
+          },
+        }),
+      );
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: routinesQueryKey });
+    },
+  });
+
   const briefingInput = useMemo<BriefingInput>(() => {
     if (briefingInputProp) return briefingInputProp;
-    const page = pocketNotesQuery.data;
-    if (!page) return DEFAULT_BRIEFING_INPUT;
-    return {
-      ...DEFAULT_BRIEFING_INPUT,
-      dateLabel: page.today || DEFAULT_BRIEFING_INPUT.dateLabel,
-      pocketNotes: page.items
-        .filter((item) => item.text.trim().length > 0)
-        .slice(0, 5)
-        .map((item) => ({
-          id: item.date,
-          title: item.date,
-          content: item.text.trim(),
-          createdAt: item.updated_at,
-        })),
-    };
-  }, [briefingInputProp, pocketNotesQuery.data]);
+    return briefingContextQuery.data?.input ?? DEFAULT_BRIEFING_INPUT;
+  }, [briefingContextQuery.data, briefingInputProp]);
+
+  const contextCounts = useMemo<BriefingContextCounts>(() => {
+    if (briefingInputProp) return countsFromInput(briefingInputProp);
+    return (
+      briefingContextQuery.data?.counts ??
+      countsFromInput(DEFAULT_BRIEFING_INPUT)
+    );
+  }, [briefingContextQuery.data, briefingInputProp]);
 
   const handleDefaultBargeInHandoff = useCallback(
-    async (handoff: BargeInHandoffPayload) => {
+    async (handoff: BargeInHandoffPayload): Promise<BargeInReceipt | void> => {
       if (!runtime || !tenantId) return;
       setHandoffError(null);
       try {
-        const anotherMe = await teamHubData(
-          runtime.client.api.GET("/v0/tenants/{tenantId}/another-me", {
-            params: { path: { tenantId } },
-          }),
-        );
-        if (!anotherMe.room_id) {
-          throw new Error("Another Me room is unavailable in this workspace.");
-        }
-        const content = createTeamHubMessageContent({
-          files: [],
-          mentions: [],
-          text: `[Voice Briefing · ${handoff.chapterTitle}] ${handoff.userUtterance}`,
-        });
-        await teamHubData(
-          runtime.client.api.POST("/v0/rooms/{roomId}/messages", {
-            body: content,
-            params: {
-              header: idempotencyHeader(createTeamHubIdempotencyKey()),
-              path: { roomId: anotherMe.room_id },
+        const response = await teamHubData(
+          runtime.client.api.POST(
+            "/v0/tenants/{tenantId}/voice-companion/barge-in",
+            {
+              params: { path: { tenantId } },
+              body: {
+                briefing_id: handoff.briefingId,
+                chapter_title: handoff.chapterTitle,
+                utterance: handoff.userUtterance,
+                include_audio: true,
+              },
             },
-          }),
+          ),
         );
-      } catch (error) {
-        setHandoffError(errorMessage(error));
+        const receipt: BargeInReceipt = {
+          roomId: response.room_id,
+          messageId: response.message_id,
+          ...(response.run_id ? { runId: response.run_id } : {}),
+          utterance: handoff.userUtterance,
+          acknowledgementText: response.acknowledgement_text,
+          ...(response.acknowledgement_audio_base64
+            ? {
+                acknowledgementAudioBase64:
+                  response.acknowledgement_audio_base64,
+              }
+            : {}),
+          ...(response.content_type
+            ? { contentType: response.content_type }
+            : {}),
+        };
+        setBargeInReceipt(receipt);
+        return receipt;
+      } catch {
+        // Fall back to direct Another Me room message when the barge-in endpoint returns 501.
+        try {
+          const anotherMe =
+            anotherMeQuery.data ??
+            (await teamHubData(
+              runtime.client.api.GET("/v0/tenants/{tenantId}/another-me", {
+                params: { path: { tenantId } },
+              }),
+            ));
+          if (!anotherMe.room_id) {
+            throw new Error(
+              "Another Me room is unavailable in this workspace.",
+            );
+          }
+          const content = createTeamHubMessageContent({
+            files: [],
+            mentions: [],
+            text: `[Voice Briefing · ${handoff.chapterTitle}] ${handoff.userUtterance}`,
+          });
+          const created = await teamHubData(
+            runtime.client.api.POST("/v0/rooms/{roomId}/messages", {
+              body: content,
+              params: {
+                header: idempotencyHeader(createTeamHubIdempotencyKey()),
+                path: { roomId: anotherMe.room_id },
+              },
+            }),
+          );
+          const fallbackReceipt: BargeInReceipt = {
+            roomId: anotherMe.room_id,
+            messageId: created.id,
+            utterance: handoff.userUtterance,
+            acknowledgementText: t(m.bargeInFallbackAck),
+          };
+          setBargeInReceipt(fallbackReceipt);
+          return fallbackReceipt;
+        } catch (fallbackError) {
+          setHandoffError(errorMessage(fallbackError));
+        }
       }
     },
-    [runtime, tenantId],
+    [anotherMeQuery.data, runtime, t, tenantId],
   );
 
   const resolvedBargeInHandoff =
     onBargeInHandoff ??
-    (runtime && tenantId
-      ? (handoff: BargeInHandoffPayload) => {
-          void handleDefaultBargeInHandoff(handoff);
-        }
-      : undefined);
+    (runtime && tenantId ? handleDefaultBargeInHandoff : undefined);
+
+  const handleTranscribeAudio = useCallback(
+    async (wavBase64: string): Promise<string> => {
+      const response = await client.transcribeAudio({
+        audio_wav_base64: wavBase64,
+        language: getLanguage(),
+        mime_type: "audio/wav",
+      });
+      return response.transcript;
+    },
+    [client],
+  );
+
+  const chapterAudioUrl = useCallback(
+    (briefingId: string, chapterIndex: number) =>
+      client.getChapterAudioUrl(briefingId, chapterIndex),
+    [client],
+  );
 
   const voicesQuery = useVoiceRegistry(client, scope);
   const briefingQuery = useLatestBriefing(client, scope);
@@ -216,6 +519,15 @@ export function VoiceCompanionPage({
         <>
           <Icon icon={HeadphonesIcon} size={14} />
           <span>{t(m.tabBriefing)}</span>
+        </>
+      ),
+    },
+    {
+      id: "bot-fm",
+      label: (
+        <>
+          <Icon icon={AudioWave01Icon} size={14} />
+          <span>{t(m.tabBotFm)}</span>
         </>
       ),
     },
@@ -243,6 +555,15 @@ export function VoiceCompanionPage({
     formatError(briefingQuery.error) ??
     formatError(coachQuery.error);
 
+  const morningRoutineState: BriefingRoutineState | undefined = anotherMeRoomId
+    ? {
+        supported: true,
+        scheduled: Boolean(existingMorningRoutine?.enabled),
+        isPending: scheduleMorningRoutineMutation.isPending,
+        errorMessage: formatError(scheduleMorningRoutineMutation.error),
+      }
+    : undefined;
+
   async function handleRegisterVoice(request: RegisterVoiceProfileRequest) {
     await registerVoice.mutateAsync(request);
   }
@@ -259,6 +580,7 @@ export function VoiceCompanionPage({
   }
 
   async function handleGenerateBriefing(style: BriefingPodcastStyle) {
+    setBargeInReceipt(null);
     await generateBriefing.mutateAsync({
       style,
       input: briefingInput,
@@ -316,6 +638,7 @@ export function VoiceCompanionPage({
             {primaryLoadError || t(m.errorLoadingState)}
           </FormFeedback>
           <Button
+            data-voice-risk="confirm"
             onClick={() => {
               void voicesQuery.refetch();
               void briefingQuery.refetch();
@@ -328,7 +651,7 @@ export function VoiceCompanionPage({
         </div>
       ) : (
         <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_23rem]">
-          {/* Primary workspace: Briefing Player & Voice Cloning Studio */}
+          {/* Primary workspace: Briefing Player, Bot FM Radio & Voice Cloning Studio */}
           <div className="flex min-w-0 flex-col gap-4">
             <SegmentedTabs
               items={workspaceTabs}
@@ -339,6 +662,9 @@ export function VoiceCompanionPage({
 
             {activeTab === "briefing" ? (
               <CommutePodcastPlayer
+                bargeInReceipt={bargeInReceipt}
+                chapterAudioUrl={chapterAudioUrl}
+                contextCounts={contextCounts}
                 errorMessage={
                   handoffError ??
                   formatError(generateBriefing.error) ??
@@ -347,11 +673,25 @@ export function VoiceCompanionPage({
                 }
                 isControlling={controlPlayback.isPending}
                 isGenerating={generateBriefing.isPending}
+                isHydratingContext={
+                  shouldLoadBriefingContext && briefingContextQuery.isPending
+                }
+                morningRoutine={morningRoutineState}
                 onBargeInHandoff={resolvedBargeInHandoff}
+                onClearBargeInReceipt={() => setBargeInReceipt(null)}
                 onControlPlayback={handleControlPlayback}
                 onGenerateBriefing={handleGenerateBriefing}
+                onScheduleMorningRoutine={
+                  anotherMeRoomId
+                    ? () => scheduleMorningRoutineMutation.mutateAsync()
+                    : undefined
+                }
+                onTranscribeAudio={handleTranscribeAudio}
                 session={briefingQuery.data?.briefing ?? null}
+                tenantId={tenantId}
               />
+            ) : activeTab === "bot-fm" ? (
+              <BotFmControls />
             ) : (
               <VoiceCloneStudio
                 assignments={
