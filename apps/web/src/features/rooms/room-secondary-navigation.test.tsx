@@ -44,6 +44,7 @@ import * as avatarImages from "./members/actor-avatar-image";
 import { writeRoomComposerDraft, type RoomComposerDraft } from "./room-drafts";
 import { writeCatchUpWalk } from "./catch-up";
 import { clearRoomUnreadFilter } from "./room-unread-filter";
+import { clearRoomSidebarOrganization } from "./sidebar-organization/sidebar-organization-storage";
 import { roomListMessages as roomList } from "./room-list.messages";
 import { RoomSecondaryNavigation } from "./room-secondary-navigation";
 import { tenantRoomsQueryKey } from "./room-queries";
@@ -237,10 +238,10 @@ describe("RoomSecondaryNavigation attention", () => {
       expect(links).toEqual(
         [
           "another-me",
-          "newer-agent",
           "newer-room",
-          "older-agent",
           "older-room",
+          "newer-agent",
+          "older-agent",
         ].map((id) => `/t/tenant-a/rooms/${id}/chat`),
       );
     };
@@ -1497,6 +1498,9 @@ describe("Room navigation pins", () => {
     ).toEqual([
       translate(roomListMessages.pin),
       translate(roomSurfaceMessages.copyRoomLink),
+      translate(roomListMessages.moveUp),
+      translate(roomListMessages.moveDown),
+      translate(roomListMessages.moveToSection),
       translate(roomListMessages.delete),
     ]);
     // Only the Human who registered the Agent may remove it.
@@ -2034,6 +2038,9 @@ describe("Room navigation mention snooze", () => {
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
     ).toEqual([
+      translate(roomListMessages.moveUp),
+      translate(roomListMessages.moveDown),
+      translate(roomListMessages.moveToSection),
       translate(roomListMessages.snoozeMentionsFor1Hour),
       translate(roomListMessages.snoozeMentionsUntilTomorrowMorning),
       translate(roomListMessages.snoozeRoomFor1Hour),
@@ -2156,6 +2163,9 @@ describe("Room navigation mention snooze", () => {
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
     ).toEqual([
+      translate(roomListMessages.moveUp),
+      translate(roomListMessages.moveDown),
+      translate(roomListMessages.moveToSection),
       translate(roomListMessages.unmuteMentions),
       translate(roomListMessages.snoozeRoomFor1Hour),
       translate(roomListMessages.snoozeRoomUntilTomorrowMorning),
@@ -2954,5 +2964,513 @@ describe("Live task pulse, row task badges, and Running filter", () => {
     expect(
       screen.queryByRole("link", { name: "room-idle" }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("Sidebar manual ordering, sort modes, and collapsible sections", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  function directRoom(id: string, displayName: string): TeamHubRoomListItem {
+    return {
+      ...room(id, 0, 0),
+      direct_peer: {
+        display_name: displayName,
+        id: `actor-${id}`,
+        kind: "agent",
+        tenant_id: "tenant-a",
+      },
+      direct_peer_active: true,
+      kind: "direct",
+      name: displayName,
+    };
+  }
+
+  function messagesSection() {
+    return screen.getByRole("button", { name: "Messages" }).closest("section")!;
+  }
+
+  function roomLinkLabels(): string[] {
+    return within(messagesSection())
+      .getAllByRole("link")
+      .map((link) => link.getAttribute("aria-label") ?? "");
+  }
+
+  it("reorders pinned chats via drag-and-drop and persists order across remounts", () => {
+    const pinA = {
+      ...room("pin-a", 0, 0),
+      pinned_at: "2026-07-03T00:00:00Z",
+    };
+    const pinB = {
+      ...room("pin-b", 0, 0),
+      pinned_at: "2026-07-02T00:00:00Z",
+    };
+    const pinC = {
+      ...room("pin-c", 0, 0),
+      pinned_at: "2026-07-01T00:00:00Z",
+    };
+    const ui = () => (
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          accountId="account-org"
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[pinA, pinB, pinC]}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>
+    );
+
+    const view = render(ui());
+    expect(roomLinkLabels()).toEqual(["pin-a", "pin-b", "pin-c"]);
+
+    const rowC = document.querySelector<HTMLElement>(
+      '[data-room-row="pin-c"]',
+    )!;
+    const rowA = document.querySelector<HTMLElement>(
+      '[data-room-row="pin-a"]',
+    )!;
+    vi.spyOn(rowA, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 240, 48),
+    );
+
+    fireEvent.dragStart(rowC);
+    fireEvent.dragOver(rowA, { clientY: 8 });
+    expect(
+      rowA.querySelector('[data-drop-indicator="before"]'),
+    ).toBeInTheDocument();
+
+    fireEvent.drop(rowA, { clientY: 8 });
+    fireEvent.dragEnd(rowC);
+
+    expect(roomLinkLabels()).toEqual(["pin-c", "pin-a", "pin-b"]);
+    expect(
+      JSON.parse(
+        localStorage.getItem("room-sidebar-organization.v1:account-org")!,
+      ).pinnedOrder,
+    ).toEqual(["pin-c", "pin-a", "pin-b"]);
+
+    view.unmount();
+    render(ui());
+    expect(roomLinkLabels()).toEqual(["pin-c", "pin-a", "pin-b"]);
+  });
+
+  it("switches smoothly from Smart default to Manual order when dragging an unpinned chat, and restores on demand", () => {
+    const first = {
+      ...room("room-1", 0, 0),
+      created_at: "2026-07-24T12:00:00Z",
+    };
+    const second = {
+      ...room("room-2", 0, 0),
+      created_at: "2026-07-24T11:00:00Z",
+    };
+    const third = {
+      ...room("room-3", 0, 0),
+      created_at: "2026-07-24T10:00:00Z",
+    };
+
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          accountId="account-drag"
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[first, second, third]}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(roomLinkLabels()).toEqual(["room-1", "room-2", "room-3"]);
+
+    const row3 = document.querySelector<HTMLElement>(
+      '[data-room-row="room-3"]',
+    )!;
+    const row1 = document.querySelector<HTMLElement>(
+      '[data-room-row="room-1"]',
+    )!;
+    vi.spyOn(row1, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 240, 48),
+    );
+
+    fireEvent.dragStart(row3);
+    fireEvent.dragOver(row1, { clientY: 10 });
+    fireEvent.drop(row1, { clientY: 10 });
+
+    expect(roomLinkLabels()).toEqual(["room-3", "room-1", "room-2"]);
+    const notice = screen.getByTestId("manual-order-notice");
+    expect(notice).toHaveTextContent("Switched to manual order");
+
+    fireEvent.click(
+      within(notice).getByRole("button", { name: "Restore smart default" }),
+    );
+    expect(roomLinkLabels()).toEqual(["room-1", "room-2", "room-3"]);
+    expect(screen.queryByTestId("manual-order-notice")).not.toBeInTheDocument();
+  });
+
+  it("switches sort modes and promotes active turns and background tasks in Running first mode", async () => {
+    const pinnedIdle = {
+      ...room("pinned-idle", 0, 0),
+      pinned_at: "2026-07-24T12:00:00Z",
+    };
+    const groupIdle = room("group-idle", 0, 0);
+    const botWithTask = directRoom("bot-task", "Audit Bot");
+    const groupReplying = room("group-replying", 0, 0);
+    const backgroundTask: TenantRunningTask = {
+      assignee_agent_id: "actor-bot-task",
+      assignee_name: "Audit Bot",
+      assignee_room_id: botWithTask.id,
+      origin_room_id: "room-another-me",
+      started_at: "2026-07-24T10:00:00Z",
+      status: "running",
+      task_id: "task-sort-1",
+      title: "Run QA sweep",
+      work_item_id: "task-sort-1",
+    };
+
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          accountId="account-sort"
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[pinnedIdle, groupIdle, botWithTask, groupReplying]}
+          runningRoomIds={[groupReplying.id]}
+          runningTasks={[backgroundTask]}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    // Default puts Pinned first, then Group Rooms, then Specialist Agents.
+    expect(roomLinkLabels()[0]).toBe("pinned-idle");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Sort chats: Smart default" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Running first" }),
+    );
+
+    // Running chats and bots with background tasks rise to the top Running section.
+    expect(roomLinkLabels().slice(0, 2)).toEqual([
+      "Audit Bot",
+      "group-replying",
+    ]);
+    expect(
+      screen.getByRole("button", { name: "Sort chats: Running first" }),
+    ).toBeVisible();
+  });
+
+  it("supports keyboard/menu Move up, Move down, right-click menu, and custom section CRUD without deleting chats", async () => {
+    const r1 = {
+      ...room("room-alpha", 0, 0),
+      created_at: "2026-07-24T12:00:00Z",
+    };
+    const r2 = {
+      ...room("room-beta", 0, 0),
+      created_at: "2026-07-24T11:00:00Z",
+    };
+    const bot = directRoom("bot-dev", "Dev Bot");
+
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          accountId="account-sections"
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[r1, r2, bot]}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    expect(roomLinkLabels()).toEqual(["room-alpha", "room-beta", "Dev Bot"]);
+
+    // Right-click on room-beta opens its row menu and Move up swaps it above room-alpha.
+    const rowBeta = document.querySelector<HTMLElement>(
+      '[data-room-row="room-beta"]',
+    )!;
+    fireEvent.contextMenu(rowBeta);
+    const betaMenu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.moreActions, { name: "room-beta" }),
+    });
+    fireEvent.click(
+      within(betaMenu).getByRole("menuitem", { name: "Move up" }),
+    );
+    expect(roomLinkLabels()).toEqual(["room-beta", "room-alpha", "Dev Bot"]);
+
+    // Create a custom section via the footer "+ New section" button.
+    fireEvent.click(screen.getByRole("button", { name: "New section" }));
+    const createDialog = await screen.findByRole("dialog", {
+      name: "New section",
+    });
+
+    // Empty name shows validation feedback.
+    fireEvent.click(
+      within(createDialog).getByRole("button", { name: "Create" }),
+    );
+    expect(
+      within(createDialog).getByText("Enter a section name."),
+    ).toBeVisible();
+
+    fireEvent.change(within(createDialog).getByLabelText("Section name"), {
+      target: { value: "LingerX Dev" },
+    });
+    fireEvent.click(
+      within(createDialog).getByRole("button", { name: "Create" }),
+    );
+
+    const sectionHeader = await screen.findByRole("button", {
+      name: "LingerX Dev",
+    });
+    expect(sectionHeader).toBeVisible();
+
+    // Drag Dev Bot into the empty custom section drop target.
+    const botRow = document.querySelector<HTMLElement>(
+      '[data-room-row="bot-dev"]',
+    )!;
+    const emptyDropZone = screen.getByText(
+      "Drag chats here or move from a row menu",
+    );
+    fireEvent.dragStart(botRow);
+    fireEvent.dragOver(emptyDropZone);
+    fireEvent.drop(emptyDropZone);
+
+    // Dev Bot now renders at the top inside "LingerX Dev" above Group Rooms.
+    expect(roomLinkLabels()).toEqual(["Dev Bot", "room-beta", "room-alpha"]);
+
+    // Rename the custom section.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Section actions for LingerX Dev" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Rename section" }),
+    );
+    const renameDialog = await screen.findByRole("dialog", {
+      name: "Rename section",
+    });
+    fireEvent.change(within(renameDialog).getByLabelText("Section name"), {
+      target: { value: "Core Team" },
+    });
+    fireEvent.click(within(renameDialog).getByRole("button", { name: "Save" }));
+    expect(
+      await screen.findByRole("button", { name: "Core Team" }),
+    ).toBeVisible();
+
+    // Delete the custom section: section disappears, Dev Bot returns safely to Specialist Agents.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Section actions for Core Team" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Delete section" }),
+    );
+    const deleteDialog = await screen.findByRole("dialog", {
+      name: "Delete “Core Team”?",
+    });
+    expect(deleteDialog).toHaveTextContent(
+      "No chats or messages will be deleted.",
+    );
+    fireEvent.click(
+      within(deleteDialog).getByRole("button", { name: "Delete section" }),
+    );
+
+    expect(
+      screen.queryByRole("button", { name: "Core Team" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Dev Bot" })).toBeVisible();
+  });
+
+  it("shows live unread and running task badges on collapsed sections, flattens filters, and syncs resets", () => {
+    const activeGroup = room("room-active", 0, 0);
+    const botBusy = {
+      ...directRoom("bot-busy", "QA Bot"),
+      unread_message_count: 4,
+    };
+    const busyTask: TenantRunningTask = {
+      assignee_agent_id: "actor-bot-busy",
+      assignee_name: "QA Bot",
+      assignee_room_id: botBusy.id,
+      origin_room_id: "room-another-me",
+      started_at: "2026-07-24T10:00:00Z",
+      status: "running",
+      task_id: "task-collapsed-1",
+      title: "Run regression suite",
+      work_item_id: "task-collapsed-1",
+    };
+
+    // Seed an empty custom section to confirm filter flattening hides it.
+    localStorage.setItem(
+      "room-sidebar-organization.v1:account-collapse",
+      JSON.stringify({
+        collapsedSections: {},
+        customSections: [{ id: "sec-empty", name: "Empty Bench", roomIds: [] }],
+        manualOrder: [],
+        pinnedOrder: [],
+        sortMode: "default",
+      }),
+    );
+
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          accountId="account-collapse"
+          activeRoomId={activeGroup.id}
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[activeGroup, botBusy]}
+          runningTasks={[busyTask]}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    const agentsToggle = screen.getByRole("button", {
+      name: "Specialist Agents",
+    });
+    expect(agentsToggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Empty Bench" })).toBeVisible();
+
+    // Collapse Specialist Agents: row hides, live unread & running pulse badges stay visible.
+    fireEvent.click(agentsToggle);
+    expect(agentsToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("link", { name: "QA Bot" })).toBeNull();
+    expect(
+      screen.getByTestId("section-collapsed-running-agents"),
+    ).toHaveTextContent("1");
+    expect(
+      screen.getByTestId("section-collapsed-unread-agents"),
+    ).toHaveTextContent("4");
+
+    // Switching to Running filter hides empty custom section, auto-expands Specialist Agents,
+    // and keeps activeRoomId visible.
+    const filterGroup = screen.getByRole("group", { name: "Room filter" });
+    fireEvent.click(
+      within(filterGroup).getByRole("button", { name: "Running (1)" }),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Empty Bench" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "QA Bot" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "room-active" })).toBeVisible();
+
+    // Return to All filter and verify browser preference reset clears custom sections & collapse state.
+    fireEvent.click(within(filterGroup).getByRole("button", { name: "All" }));
+    expect(screen.queryByRole("link", { name: "QA Bot" })).toBeNull();
+
+    act(() => clearRoomSidebarOrganization());
+    expect(screen.getByRole("link", { name: "QA Bot" })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Empty Bench" }),
+    ).not.toBeInTheDocument();
+
+    // Cross-tab storage event immediately syncs new sort mode and sections into mounted navigation.
+    localStorage.setItem(
+      "room-sidebar-organization.v1:account-collapse",
+      JSON.stringify({
+        collapsedSections: {},
+        customSections: [
+          { id: "sec-synced", name: "Synced Group", roomIds: [botBusy.id] },
+        ],
+        manualOrder: [],
+        pinnedOrder: [],
+        sortMode: "manual",
+      }),
+    );
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "room-sidebar-organization.v1:account-collapse",
+        }),
+      );
+    });
+    expect(screen.getByRole("button", { name: "Synced Group" })).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Sort chats: Manual order" }),
+    ).toBeVisible();
+  });
+
+  it("moves a chat into a newly created section directly from the row submenu and blocks duplicate names", async () => {
+    const r1 = room("room-one", 0, 0);
+    const r2 = room("room-two", 0, 0);
+
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          accountId="account-submenu"
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[r1, r2]}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: translate(roomListMessages.moreActions, { name: "room-two" }),
+      }),
+    );
+    const menu = await screen.findByRole("menu", {
+      name: translate(roomListMessages.moreActions, { name: "room-two" }),
+    });
+    fireEvent.click(
+      within(menu).getByRole("menuitem", { name: "Move to section…" }),
+    );
+    const submenu = await screen.findByRole("menu", {
+      name: "Move to section…",
+    });
+    fireEvent.click(
+      within(submenu).getByRole("menuitem", { name: "New section…" }),
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: "New section" });
+    fireEvent.change(within(dialog).getByLabelText("Section name"), {
+      target: { value: "Daily Tools" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create" }));
+
+    expect(
+      await screen.findByRole("button", { name: "Daily Tools" }),
+    ).toBeVisible();
+    expect(roomLinkLabels()).toEqual(["room-two", "room-one"]);
+
+    // Creating a second section with a duplicate name (case-insensitive) shows inline validation.
+    fireEvent.click(screen.getByRole("button", { name: "New section" }));
+    const dupDialog = await screen.findByRole("dialog", {
+      name: "New section",
+    });
+    fireEvent.change(within(dupDialog).getByLabelText("Section name"), {
+      target: { value: "daily tools" },
+    });
+    fireEvent.click(within(dupDialog).getByRole("button", { name: "Create" }));
+    expect(
+      within(dupDialog).getByText("A section with this name already exists."),
+    ).toBeVisible();
   });
 });
