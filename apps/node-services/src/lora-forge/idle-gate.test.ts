@@ -76,6 +76,49 @@ describe("evaluateIdleGate", () => {
     expect(lowMem.permitted).toBe(false);
     expect(lowMem.checks.find((c) => c.id === "memory")?.passed).toBe(false);
   });
+
+  it("fails closed on NaN, negative, inconsistent, or prototype-key telemetry values", () => {
+    const nanMem = evaluateIdleGate(
+      healthyTelemetry({ freeMemoryBytes: Number.NaN }),
+    );
+    expect(nanMem.permitted).toBe(false);
+    expect(nanMem.checks.find((c) => c.id === "memory")?.passed).toBe(false);
+
+    const impossibleMem = evaluateIdleGate(
+      healthyTelemetry({
+        freeMemoryBytes: 64 * GIB,
+        totalMemoryBytes: 24 * GIB,
+      }),
+    );
+    expect(impossibleMem.permitted).toBe(false);
+    expect(impossibleMem.checks.find((c) => c.id === "memory")?.passed).toBe(
+      false,
+    );
+
+    const protoThermal = evaluateIdleGate(
+      healthyTelemetry({
+        thermalState: "__proto__" as unknown as "nominal",
+      }),
+    );
+    expect(protoThermal.permitted).toBe(false);
+    expect(protoThermal.checks.find((c) => c.id === "thermal")?.passed).toBe(
+      false,
+    );
+
+    const negativeSlots = evaluateIdleGate(
+      healthyTelemetry({ activeInferenceSlots: -1 }),
+    );
+    expect(negativeSlots.permitted).toBe(false);
+    expect(
+      negativeSlots.checks.find((c) => c.id === "idle_slots")?.passed,
+    ).toBe(false);
+
+    const nanGpu = evaluateIdleGate(
+      healthyTelemetry({ gpuTempCelsius: Number.NaN }),
+    );
+    expect(nanGpu.permitted).toBe(false);
+    expect(nanGpu.checks.find((c) => c.id === "thermal")?.passed).toBe(false);
+  });
 });
 
 describe("IdleGateMonitor", () => {

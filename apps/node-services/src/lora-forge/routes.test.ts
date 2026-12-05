@@ -145,4 +145,187 @@ describe("createLoraForgeApp HTTP routes", () => {
       true,
     );
   });
+
+  it("enforces body limits, concurrent training 409 lock, jobId-scoped cancel, and rejects path/prototype injection", async () => {
+    const rootDir = await makeTempDir();
+    let releaseTraining: (() => void) | undefined;
+    let markTrainingStarted: (() => void) | undefined;
+    const trainingStarted = new Promise<void>((resolve) => {
+      markTrainingStarted = resolve;
+    });
+    let abortedRunningJob = false;
+
+    const idleGateMonitor = new IdleGateMonitor({
+      telemetryProvider: () => ({
+        powerSource: "ac",
+        activeInferenceSlots: 0,
+        activeUserSessions: 0,
+        userIdleSeconds: 600,
+        thermalState: "nominal",
+        gpuTempCelsius: 50,
+        freeMemoryBytes: 12 * GIB,
+        totalMemoryBytes: 32 * GIB,
+        observedAt: "2026-12-02T03:00:00Z",
+      }),
+      logger: silentLogger(),
+    });
+    const adapterRegistry = new LoraAdapterRegistry({
+      registryPath: path.join(rootDir, "registry.json"),
+      allowedRootDir: rootDir,
+      logger: silentLogger(),
+    });
+    const trainer = new LoraTrainer({
+      idleGateMonitor,
+      adapterRegistry,
+      processRunner: {
+        run(_spec, _callbacks, signal) {
+          return new Promise((resolve) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                abortedRunningJob = true;
+                resolve({ exitCode: null, signal: "SIGTERM" });
+              },
+              { once: true },
+            );
+            releaseTraining = () => resolve({ exitCode: 0, signal: null });
+            markTrainingStarted?.();
+          });
+        },
+      },
+      logger: silentLogger(),
+    });
+    const sandbox = new BaseVsLoraSandbox({
+      adapterRegistry,
+      modelCaller: async () => ({ content: "ok", latencyMs: 10 }),
+      logger: silentLogger(),
+    });
+    const app = createLoraForgeApp({
+      idleGateMonitor,
+      adapterRegistry,
+      trainer,
+      sandbox,
+      forgeRootDir: rootDir,
+      loadPersonalSources: async () => ({
+        pocketNotes: [{ id: "p1", date: "2026-12-01", content: "Note" }],
+      }),
+    });
+
+    // Oversized JSON body is rejected with 413.
+    const hugeRes = await app.request(
+      "/internal/v1/lora-forge/datasets/build",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          format: "sft",
+          padding: "A".repeat(300 * 1024),
+        }),
+      },
+    );
+    expect(hugeRes.status).toBe(413);
+
+    // Direct forgeRootDir as outputDir and out-of-range evalRatio are rejected.
+    const rootOutRes = await app.request(
+      "/internal/v1/lora-forge/datasets/build",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ format: "sft", outputDir: rootDir }),
+      },
+    );
+    expect(rootOutRes.status).toBe(400);
+
+    const badEvalRes = await app.request(
+      "/internal/v1/lora-forge/datasets/build",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ format: "sft", evalRatio: 0.9 }),
+      },
+    );
+    expect(badEvalRes.status).toBe(400);
+
+    // Path traversal via baseModelId or adapterName must be rejected.
+    const badModelRes = await app.request("/internal/v1/lora-forge/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        backend: "mlx",
+        baseModelId: "../adapters/evil",
+        datasetFormat: "sft",
+      }),
+    });
+    expect(badModelRes.status).toBe(400);
+
+    // Start first job and verify second concurrent job gets 409 Conflict.
+    const firstJobPromise = app.request("/internal/v1/lora-forge/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        backend: "mlx",
+        baseModelId: "qwen3-8b",
+        datasetFormat: "sft",
+      }),
+    });
+    await trainingStarted;
+
+    const conflictRes = await app.request("/internal/v1/lora-forge/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        backend: "mlx",
+        baseModelId: "qwen3-8b",
+        datasetFormat: "sft",
+      }),
+    });
+    expect(conflictRes.status).toBe(409);
+
+    // Cancelling with a wrong jobId must NOT abort the active job.
+    const wrongCancelRes = await app.request(
+      "/internal/v1/lora-forge/jobs/job-does-not-match/cancel",
+      { method: "POST" },
+    );
+    expect(wrongCancelRes.status).toBe(404);
+    expect(abortedRunningJob).toBe(false);
+
+    // Fetch active jobId via overview and cancel it properly.
+    const overviewRes = await app.request("/internal/v1/lora-forge/overview");
+    const overview = (await overviewRes.json()) as {
+      activeJob: { jobId: string } | null;
+    };
+    expect(overview.activeJob?.jobId).toBeTruthy();
+
+    const cancelRes = await app.request(
+      `/internal/v1/lora-forge/jobs/${overview.activeJob!.jobId}/cancel`,
+      { method: "POST" },
+    );
+    expect(cancelRes.status).toBe(200);
+    expect(abortedRunningJob).toBe(true);
+
+    releaseTraining?.();
+    const firstJobRes = await firstJobPromise;
+    expect(firstJobRes.status).toBe(200);
+
+    // Prototype pollution key in adapter rollback and non-string prompts are rejected.
+    const protoRollback = await app.request(
+      "/internal/v1/lora-forge/adapters/rollback",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ baseModelId: "__proto__" }),
+      },
+    );
+    expect(protoRollback.status).toBe(400);
+
+    const badPrompts = await app.request(
+      "/internal/v1/lora-forge/sandbox/run",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ adapterId: "a1", prompts: ["ok", 123] }),
+      },
+    );
+    expect(badPrompts.status).toBe(400);
+  });
 });

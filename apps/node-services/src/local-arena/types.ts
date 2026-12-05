@@ -1,4 +1,8 @@
-import { isRecord } from "@linger/service-kit";
+import { isIP } from "node:net";
+
+import { errorMessage, isRecord } from "@linger/service-kit";
+
+import { redactSensitiveText } from "../sensitive-text.js";
 
 export type LocalLlmRole = "system" | "user" | "assistant";
 
@@ -35,15 +39,243 @@ export interface LoopbackLlmCallerOptions {
   readonly fetchImpl?: typeof fetch;
   /** Optional clock override in ms for deterministic latency measurement. */
   readonly nowMs?: () => number;
+  /** Per-request timeout in ms (default 120s). */
+  readonly timeoutMs?: number;
+  /** Maximum permitted response payload size in bytes (default 2 MiB). */
+  readonly maxResponseBytes?: number;
 }
 
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+const DEFAULT_LLM_TIMEOUT_MS = 120_000;
+const DEFAULT_MAX_LLM_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_JSON_EXTRACT_CHARS = 512 * 1024;
+export const MAX_ARENA_HTTP_BODY_BYTES = 256 * 1024;
+const MAX_ARENA_ERROR_LENGTH = 400;
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/** Reports whether a string is a prototype-pollution property key. */
+export function isDangerousKey(value: string): boolean {
+  return DANGEROUS_KEYS.has(value);
+}
+
+/** Reports whether a string contains ASCII control characters (`0x00-0x1F` or `0x7F`). */
+export function hasAsciiControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** Reports whether a string contains disallowed control bytes (allowing `\n` and `\t` for multiline prose). */
+export function hasDisallowedMultilineControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (
+      (code <= 0x1f && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+      code === 0x7f
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Sanitizes a short single-line label by replacing control bytes and newlines with spaces. */
+export function sanitizeSingleLine(value: string, maxLength: number): string {
+  let out = "";
+  const trimmed = value.trim();
+  for (let i = 0; i < trimmed.length && out.length < maxLength; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    out += code <= 0x1f || code === 0x7f ? " " : trimmed[i]!;
+  }
+  return out.replaceAll(/\s+/gu, " ").trim();
+}
+
+/**
+ * Wraps untrusted text inside explicit XML data delimiters while neutralizing
+ * any embedded delimiter tags so user content cannot break out of data fences.
+ */
+export function wrapUntrustedData(tagName: string, raw: string): string {
+  const escaped = raw
+    .replaceAll(new RegExp(`</?${tagName}\\b`, "giu"), (match) =>
+      match.replace("<", "&lt;"),
+    )
+    .trim();
+  return `<${tagName}>\n${escaped}\n</${tagName}>`;
+}
+
+/** Validates a local model identifier (non-empty, bounded, safe chars, not a dangerous key). */
+export function validateLocalModelId(raw: string, label = "modelId"): string {
+  if (typeof raw !== "string") {
+    throw new Error(`${label} must be a string`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`${label} must not be empty`);
+  }
+  if (trimmed.length > 200) {
+    throw new Error(`${label} exceeds maximum length of 200 characters`);
+  }
+  if (hasAsciiControlChars(trimmed)) {
+    throw new Error(`${label} must not contain control characters`);
+  }
+  if (isDangerousKey(trimmed)) {
+    throw new Error(`${label} must not use a reserved property name`);
+  }
+  if (trimmed.startsWith("-")) {
+    throw new Error(`${label} must not start with "-"`);
+  }
+  return trimmed;
+}
+
+/** Validates an arena identifier (battleId, proposalId, personaId, variantId). */
+export function validateArenaIdentifier(
+  raw: string,
+  label: string,
+  maxLength = 128,
+): string {
+  if (typeof raw !== "string") {
+    throw new Error(`${label} must be a string`);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`${label} must not be empty`);
+  }
+  if (trimmed.length > maxLength) {
+    throw new Error(
+      `${label} exceeds maximum length of ${String(maxLength)} characters`,
+    );
+  }
+  if (hasAsciiControlChars(trimmed)) {
+    throw new Error(`${label} must not contain control characters`);
+  }
+  if (isDangerousKey(trimmed)) {
+    throw new Error(`${label} must not use a reserved property name`);
+  }
+  if (
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("..")
+  ) {
+    throw new Error(`${label} contains illegal path characters`);
+  }
+  return trimmed;
+}
+
+/** Sanitizes an error message before returning it over HTTP. */
+export function sanitizeArenaErrorMessage(error: unknown): string {
+  const redacted = redactSensitiveText(errorMessage(error));
+  const cleaned = sanitizeSingleLine(redacted, MAX_ARENA_ERROR_LENGTH);
+  return cleaned || "Local arena request failed";
+}
+
+export class ArenaPayloadTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(
+      `Request body exceeds maximum allowed size of ${String(maxBytes)} bytes`,
+    );
+    this.name = "ArenaPayloadTooLargeError";
+  }
+}
+
+/** Reads an HTTP request body as UTF-8 text while enforcing a hard byte limit. */
+export async function readBoundedArenaText(
+  request: Request,
+  maxBytes: number = MAX_ARENA_HTTP_BODY_BYTES,
+): Promise<string> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null) {
+    const parsedLen = Number(declared);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new ArenaPayloadTooLargeError(maxBytes);
+    }
+  }
+  if (!request.body) {
+    return "";
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new ArenaPayloadTooLargeError(maxBytes);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes).toString("utf8");
+}
+
+/** Reads and parses a JSON HTTP request body while enforcing a hard byte limit. */
+export async function readBoundedArenaJson(
+  request: Request,
+  maxBytes: number = MAX_ARENA_HTTP_BODY_BYTES,
+): Promise<unknown> {
+  const text = await readBoundedArenaText(request, maxBytes);
+  if (text.trim().length === 0) {
+    throw new SyntaxError("Empty JSON request body");
+  }
+  return JSON.parse(text) as unknown;
+}
+
+function stripIpv6Brackets(hostname: string): string {
+  if (hostname.startsWith("[") && hostname.endsWith("]")) {
+    return hostname.slice(1, -1);
+  }
+  return hostname;
+}
+
+function isIpv4Loopback(host: string): boolean {
+  if (isIP(host) !== 4) return false;
+  const parts = host.split(".");
+  return parts.length === 4 && Number(parts[0]) === 127;
+}
+
+function isIpv6Loopback(host: string): boolean {
+  const unbracketed = stripIpv6Brackets(host).toLowerCase();
+  if (isIP(unbracketed) !== 6 || unbracketed.includes(".")) return false;
+  if (unbracketed === "::1") return true;
+  const halves = unbracketed.split("::");
+  if (halves.length > 2) return false;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return false;
+  if (halves.length === 2 && missing < 0) return false;
+  const full = [
+    ...left,
+    ...Array.from({ length: Math.max(0, missing) }, () => "0"),
+    ...right,
+  ];
+  if (full.length !== 8) return false;
+  for (let i = 0; i < 7; i += 1) {
+    if (Number.parseInt(full[i] ?? "", 16) !== 0) return false;
+  }
+  return Number.parseInt(full[7] ?? "", 16) === 1;
+}
 
 /**
  * Ensures a model endpoint points strictly to loopback so local arena workloads
  * never accidentally incur paid remote API calls or leak private notes.
  */
 export function assertLoopbackUrl(rawUrl: string): URL {
+  if (
+    typeof rawUrl !== "string" ||
+    rawUrl.trim().length === 0 ||
+    rawUrl.includes("\\") ||
+    hasAsciiControlChars(rawUrl)
+  ) {
+    throw new Error("Invalid local model endpoint URL");
+  }
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -55,8 +287,26 @@ export function assertLoopbackUrl(rawUrl: string): URL {
       `Local model endpoint must use http or https protocol, got ${parsed.protocol}`,
     );
   }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error("Local model endpoint must not embed credentials");
+  }
+  if (parsed.search !== "" || parsed.hash !== "") {
+    throw new Error(
+      "Local model endpoint must not include query parameters or fragments",
+    );
+  }
+  if (parsed.port !== "") {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error("Local model endpoint specifies an invalid port");
+    }
+  }
   const hostname = parsed.hostname.toLowerCase();
-  if (!LOOPBACK_HOSTS.has(hostname)) {
+  const isLoopback =
+    hostname === "localhost" ||
+    isIpv4Loopback(hostname) ||
+    isIpv6Loopback(hostname);
+  if (!isLoopback) {
     throw new Error(
       `Local arena refuses non-loopback endpoint host "${parsed.hostname}"`,
     );
@@ -80,8 +330,58 @@ function readOptionalNumber(value: unknown): number | undefined {
     : undefined;
 }
 
+async function readBoundedResponseJson(
+  response: Response,
+  maxBytes: number,
+): Promise<unknown> {
+  const declared = response.headers.get("content-length");
+  if (declared !== null) {
+    const parsedLen = Number(declared);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(
+        `Local model runtime response exceeds maximum size of ${String(maxBytes)} bytes`,
+      );
+    }
+  }
+  if (!response.body) {
+    const raw = await response.text();
+    if (Buffer.byteLength(raw, "utf8") > maxBytes) {
+      throw new Error(
+        `Local model runtime response exceeds maximum size of ${String(maxBytes)} bytes`,
+      );
+    }
+    return JSON.parse(raw) as unknown;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(
+            `Local model runtime response exceeds maximum size of ${String(maxBytes)} bytes`,
+          );
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const text = Buffer.concat(chunks, totalBytes).toString("utf8");
+  return JSON.parse(text) as unknown;
+}
+
 /**
- * Creates a pluggable OpenAI-compatible local LLM caller locked to loopback.
+ * Creates a pluggable OpenAI-compatible local LLM caller locked to loopback,
+ * with redirects disabled, per-request timeout, and bounded response reading.
  */
 export function createLoopbackLlmCaller(
   options: LoopbackLlmCallerOptions,
@@ -89,6 +389,18 @@ export function createLoopbackLlmCaller(
   const baseUrl = assertLoopbackUrl(options.baseUrl);
   const fetchImpl = options.fetchImpl ?? fetch;
   const nowMs = options.nowMs ?? (() => Date.now());
+  const timeoutMs =
+    options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
+      ? Math.min(10 * 60 * 1000, Math.max(50, Math.trunc(options.timeoutMs)))
+      : DEFAULT_LLM_TIMEOUT_MS;
+  const maxResponseBytes =
+    options.maxResponseBytes !== undefined &&
+    Number.isFinite(options.maxResponseBytes)
+      ? Math.min(
+          16 * 1024 * 1024,
+          Math.max(1024, Math.trunc(options.maxResponseBytes)),
+        )
+      : DEFAULT_MAX_LLM_RESPONSE_BYTES;
   const endpointUrl = new URL(
     "v1/chat/completions",
     `${baseUrl.href.replace(/\/+$/u, "")}/`,
@@ -98,11 +410,23 @@ export function createLoopbackLlmCaller(
     request: LocalLlmRequest,
     signal?: AbortSignal,
   ): Promise<LocalLlmResponse> {
-    if (signal?.aborted) {
-      throw signal.reason instanceof Error
-        ? signal.reason
-        : new DOMException("Aborted", "AbortError");
+    throwIfAborted(signal);
+
+    const requestController = new AbortController();
+    const onExternalAbort = (): void => {
+      requestController.abort(
+        signal?.reason ?? new DOMException("Aborted", "AbortError"),
+      );
+    };
+    if (signal) {
+      signal.addEventListener("abort", onExternalAbort, { once: true });
     }
+    const timer = setTimeout(() => {
+      requestController.abort(
+        new Error(`Local model runtime timed out after ${String(timeoutMs)}ms`),
+      );
+    }, timeoutMs);
+    timer.unref?.();
 
     const startedAt = nowMs();
     const body: Record<string, unknown> = {
@@ -118,55 +442,78 @@ export function createLoopbackLlmCaller(
       body.response_format = { type: "json_object" };
     }
 
-    const response = await fetchImpl(endpointUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (!response.ok) {
-      throw new Error(
-        `Local model runtime returned HTTP ${String(response.status)} for model ${request.modelId}`,
+    try {
+      const response = await fetchImpl(endpointUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        redirect: "error",
+        signal: requestController.signal,
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(
+          `Local model runtime returned HTTP ${String(response.status)} for model ${request.modelId}`,
+        );
+      }
+
+      const payload: unknown = await readBoundedResponseJson(
+        response,
+        maxResponseBytes,
       );
-    }
+      if (!isRecord(payload) || !Array.isArray(payload.choices)) {
+        throw new Error(
+          "Local model runtime returned malformed chat completion",
+        );
+      }
+      const firstChoice = payload.choices[0];
+      if (!isRecord(firstChoice) || !isRecord(firstChoice.message)) {
+        throw new Error(
+          "Local model runtime returned empty completion choices",
+        );
+      }
+      const rawContent = firstChoice.message.content;
+      const content = typeof rawContent === "string" ? rawContent : "";
+      const usage = isRecord(payload.usage) ? payload.usage : undefined;
+      const latencyMs = Math.max(0, nowMs() - startedAt);
 
-    const payload: unknown = await response.json();
-    if (!isRecord(payload) || !Array.isArray(payload.choices)) {
-      throw new Error("Local model runtime returned malformed chat completion");
+      return {
+        content,
+        modelId:
+          typeof payload.model === "string" && payload.model.length > 0
+            ? payload.model
+            : request.modelId,
+        promptTokens: readOptionalNumber(usage?.prompt_tokens),
+        completionTokens: readOptionalNumber(usage?.completion_tokens),
+        latencyMs,
+      };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onExternalAbort);
     }
-    const firstChoice = payload.choices[0];
-    if (!isRecord(firstChoice) || !isRecord(firstChoice.message)) {
-      throw new Error("Local model runtime returned empty completion choices");
-    }
-    const rawContent = firstChoice.message.content;
-    const content = typeof rawContent === "string" ? rawContent : "";
-    const usage = isRecord(payload.usage) ? payload.usage : undefined;
-    const latencyMs = Math.max(0, nowMs() - startedAt);
-
-    return {
-      content,
-      modelId:
-        typeof payload.model === "string" && payload.model.length > 0
-          ? payload.model
-          : request.modelId,
-      promptTokens: readOptionalNumber(usage?.prompt_tokens),
-      completionTokens: readOptionalNumber(usage?.completion_tokens),
-      latencyMs,
-    };
   };
 }
 
 /**
- * Extracts a JSON object from raw model output, tolerating markdown code fences.
+ * Extracts a JSON object from raw model output, tolerating markdown code fences
+ * using linear scanning to prevent regex backtracking on large outputs.
  */
 export function extractJsonObject(raw: string): Record<string, unknown> | null {
-  const trimmed = raw.trim();
+  const trimmed = raw.slice(0, MAX_JSON_EXTRACT_CHARS).trim();
   if (trimmed.length === 0) return null;
 
   const candidates: string[] = [trimmed];
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/iu.exec(trimmed);
-  if (fenced?.[1]) {
-    candidates.unshift(fenced[1].trim());
+  const fenceStart = trimmed.indexOf("```");
+  if (fenceStart >= 0) {
+    const afterStart = trimmed.indexOf("\n", fenceStart + 3);
+    const bodyStart = afterStart >= 0 ? afterStart + 1 : fenceStart + 3;
+    const fenceEnd = trimmed.indexOf("```", bodyStart);
+    if (fenceEnd > bodyStart) {
+      const inside = trimmed.slice(bodyStart, fenceEnd).trim();
+      if (inside.length > 0) {
+        candidates.unshift(inside);
+      }
+    }
   }
   const firstBrace = trimmed.indexOf("{");
   const lastBrace = trimmed.lastIndexOf("}");

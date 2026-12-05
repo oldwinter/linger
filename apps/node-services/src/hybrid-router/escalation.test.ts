@@ -154,4 +154,55 @@ describe("EscalationTracker", () => {
 
     router.finishRequest("req-slow-chat");
   });
+
+  it("fails closed on NaN confidence, Infinity latency, unknown tiers, disabled airlock, and evicts stale keys", () => {
+    let now = 1_000;
+    const tracker = createEscalationTracker({
+      maxTrackedRequests: 2,
+      entryTtlMs: 5_000,
+      nowMs: () => now,
+      logger: createJsonLogger({ service: "test", level: "off" }),
+    });
+
+    // NaN confidence must fail closed as low_confidence, and Infinity latency triggers latency_budget_exceeded.
+    const nanVerdict = tracker.evaluateAttempt(
+      "req-nan",
+      DEFAULT_ROUTING_POLICIES.interactive_chat,
+      { latencyMs: Number.POSITIVE_INFINITY, confidence: Number.NaN },
+    );
+    expect(nanVerdict.escalate).toBe(true);
+    expect(nanVerdict.reasons).toContain("low_confidence");
+    expect(nanVerdict.reasons).toContain("latency_budget_exceeded");
+
+    // Disabled airlock blocks escalation on airlock-requiring policies.
+    const blocked = tracker.evaluateAttempt(
+      "req-airlock-off",
+      DEFAULT_ROUTING_POLICIES.interactive_chat,
+      { latencyMs: 50_000 },
+      { privacyAirlockAvailable: false },
+    );
+    expect(blocked.escalate).toBe(false);
+    expect(blocked.target).toBe("local");
+    expect(blocked.summary).toContain("escalation_blocked_airlock_disabled");
+
+    // Unknown tier fails closed to local.
+    const unknownTier = tracker.evaluateAttempt(
+      "req-unknown-tier",
+      {
+        ...DEFAULT_ROUTING_POLICIES.interactive_chat,
+        tier: "unknown" as unknown as "local_only",
+      },
+      { latencyMs: 50_000 },
+    );
+    expect(unknownTier.escalate).toBe(false);
+    expect(unknownTier.target).toBe("local");
+
+    // Eviction enforces maxTrackedRequests (req-nan evicted when req-unknown-tier inserted).
+    expect(tracker.getState("req-nan")).toBeUndefined();
+    expect(tracker.getState("req-airlock-off")).toBeDefined();
+
+    // TTL expiration clears stale entries.
+    now += 10_000;
+    expect(tracker.getState("req-airlock-off")).toBeUndefined();
+  });
 });

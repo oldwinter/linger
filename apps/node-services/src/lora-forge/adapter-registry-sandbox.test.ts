@@ -171,4 +171,185 @@ describe("LoraAdapterRegistry and BaseVsLoraSandbox", () => {
     expect(rated2.summary.loraWinRate).toBe(1);
     expect(rated2.summary.recommendation).toBe("activate");
   });
+
+  it("blocks prototype pollution, duplicate IDs, symlinks, and tampered registry weightsPaths", async () => {
+    const rootDir = await makeTempDir();
+    const outsideDir = await makeTempDir();
+    const registryPath = path.join(rootDir, "registry.json");
+
+    const registry = new LoraAdapterRegistry({
+      registryPath,
+      allowedRootDir: rootDir,
+      maxAdapters: 2,
+      logger: silentLogger(),
+    });
+
+    const baseProv = {
+      datasetId: "ds-sec",
+      format: "sft" as const,
+      trainCount: 10,
+      evalCount: 2,
+      totalRedactions: 0,
+      manifestSha256: "abc",
+    };
+
+    await expect(
+      registry.registerAdapter({
+        name: "Bad Model",
+        backend: "mlx",
+        baseModelId: "__proto__",
+        weightsPath: path.join(rootDir, "adapters", "p1"),
+        datasetProvenance: baseProv,
+        finalTrainLoss: 0.5,
+        totalSteps: 10,
+      }),
+    ).rejects.toThrow(/reserved property/i);
+
+    const linkedWeights = path.join(rootDir, "adapters-link");
+    await fs.symlink(outsideDir, linkedWeights);
+    await expect(
+      registry.registerAdapter({
+        name: "Symlink Weights",
+        backend: "mlx",
+        baseModelId: "qwen3-8b",
+        weightsPath: path.join(linkedWeights, "v1"),
+        datasetProvenance: baseProv,
+        finalTrainLoss: 0.5,
+        totalSteps: 10,
+      }),
+    ).rejects.toThrow(/symbolic link/i);
+
+    await registry.registerAdapter({
+      id: "fixed-id",
+      name: "First",
+      backend: "mlx",
+      baseModelId: "qwen3-8b",
+      weightsPath: path.join(rootDir, "adapters", "a1"),
+      datasetProvenance: baseProv,
+      finalTrainLoss: 0.5,
+      totalSteps: 10,
+    });
+    await expect(
+      registry.registerAdapter({
+        id: "fixed-id",
+        name: "Duplicate",
+        backend: "mlx",
+        baseModelId: "qwen3-8b",
+        weightsPath: path.join(rootDir, "adapters", "a2"),
+        datasetProvenance: baseProv,
+        finalTrainLoss: 0.5,
+        totalSteps: 10,
+      }),
+    ).rejects.toThrow(/already exists/i);
+
+    // Tampered on-disk registry containing escaping weightsPath and __proto__ must be filtered safely.
+    await fs.writeFile(
+      registryPath,
+      JSON.stringify({
+        version: 1,
+        adapters: [
+          {
+            id: "escaped",
+            version: 1,
+            name: "Escaped",
+            backend: "mlx",
+            baseModelId: "qwen3-8b",
+            weightsPath: path.join(outsideDir, "pwn"),
+            datasetProvenance: baseProv,
+            finalTrainLoss: 0.4,
+            totalSteps: 5,
+            createdAt: "2026-12-01T00:00:00Z",
+            status: "ready",
+            active: false,
+          },
+        ],
+        previousActiveByBaseModel: { __proto__: "polluted" },
+      }),
+      "utf8",
+    );
+    const reloaded = new LoraAdapterRegistry({
+      registryPath,
+      allowedRootDir: rootDir,
+      logger: silentLogger(),
+    });
+    expect(await reloaded.listAdapters()).toHaveLength(0);
+  });
+
+  it("evicts old sandbox runs and aborts sibling inference call on partial failure", async () => {
+    const rootDir = await makeTempDir();
+    const registry = new LoraAdapterRegistry({
+      registryPath: path.join(rootDir, "registry.json"),
+      allowedRootDir: rootDir,
+      logger: silentLogger(),
+    });
+    const adapter = await registry.registerAdapter({
+      name: "Tone",
+      backend: "mlx",
+      baseModelId: "qwen3-8b",
+      weightsPath: path.join(rootDir, "adapters", "tone"),
+      datasetProvenance: {
+        datasetId: "ds",
+        format: "sft",
+        trainCount: 5,
+        evalCount: 1,
+        totalRedactions: 0,
+        manifestSha256: "h",
+      },
+      finalTrainLoss: 0.7,
+      totalSteps: 10,
+    });
+
+    let loraAborted = false;
+    const failingSandbox = new BaseVsLoraSandbox({
+      adapterRegistry: registry,
+      maxStoredRuns: 2,
+      logger: silentLogger(),
+      modelCaller: async (req, signal) => {
+        if (!req.adapterWeightsPath) {
+          throw new Error("Base model crashed");
+        }
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              loraAborted = true;
+              reject(new Error("aborted"));
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+    await expect(
+      failingSandbox.runComparison({
+        adapterId: adapter.id,
+        prompts: ["hello"],
+      }),
+    ).rejects.toThrow(/Base model crashed/i);
+    expect(loraAborted).toBe(true);
+
+    // Verify maxStoredRuns eviction cap.
+    const okSandbox = new BaseVsLoraSandbox({
+      adapterRegistry: registry,
+      maxStoredRuns: 2,
+      logger: silentLogger(),
+      modelCaller: async () => ({ content: "ok", latencyMs: 10 }),
+    });
+    const r1 = await okSandbox.runComparison({
+      adapterId: adapter.id,
+      prompts: ["p1"],
+      maxTokens: Number.NaN,
+    });
+    const r2 = await okSandbox.runComparison({
+      adapterId: adapter.id,
+      prompts: ["p2"],
+    });
+    const r3 = await okSandbox.runComparison({
+      adapterId: adapter.id,
+      prompts: ["p3"],
+    });
+    expect(okSandbox.getRun(r1.runId)).toBeNull();
+    expect(okSandbox.getRun(r2.runId)).not.toBeNull();
+    expect(okSandbox.getRun(r3.runId)).not.toBeNull();
+  });
 });
