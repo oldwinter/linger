@@ -1009,7 +1009,8 @@ export const TOOL_CALLING_REGRESSION_CASES = [
         const byName = Object.fromEntries(
           config.servers.map((entry) => [entry.name, entry.config]),
         );
-        for (const name of ["computer", "github", "notion", "linear"]) {
+        assert.equal(byName.computer.exposure, "direct");
+        for (const name of ["github", "notion", "linear"]) {
           assert.equal(byName[name].exposure, "deferred");
           assert.ok(
             typeof byName[name].description === "string" &&

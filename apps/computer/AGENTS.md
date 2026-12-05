@@ -240,6 +240,21 @@
   the Daemon classifies the abort as `failed` with `context_too_long` /
   `contextWindowExceeded`, while caller/scheduler cancellation still takes
   precedence).
+- For every completed Pi assistant turn with usage data, the managed extension
+  (`tools/pi-mcp.mjs`) emits fire-and-forget `linger.kv_cache` status telemetry
+  and the Daemon logs `pi.turn.kv_cache` (`operation_id`, 0-based `turn_index`,
+  `provider`, `model`, `engine` distinguishing `polystrata`, `mlx`, `llama.cpp`, and
+  cloud/provider IDs, `input_tokens`, `cache_read_tokens`, `cache_write_tokens`,
+  `prompt_tokens`, `output_tokens`, `kv_hit_ratio`, and `deferred_tools_loaded`)
+  without mutating prompts, tool declarations, or request routing.
+- On Pi, managed loopback MCP servers (including `computer`, which exposes
+  `ui_exec` with a compact OS-scoped static stub and `ui_reset`, injecting the
+  full `ui_guide` playbook lazily on the first `ui_exec` call) default to
+  `exposure: "direct"` and reorder lexicographically at the tail of `tools[]`
+  (`applyOrderedActiveTools`), while `--tools` retains `tool_search,mcp__*` for
+  deferred-server and rolling-upgrade compatibility and `pi-mcp.mjs` strips
+  `tool_search` whenever no deferred server is configured so `WarmupPiPrefix`
+  and every turn of a Run declare an identical static tool schema.
 
 - Default tests use deterministic providers and real fixture child processes;
   they never call a live model.

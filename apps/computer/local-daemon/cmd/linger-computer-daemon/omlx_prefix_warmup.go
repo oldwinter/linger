@@ -140,11 +140,16 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		}
 	}
 
+	localEngine := strings.TrimSpace(target.Engine)
+	if localEngine == "" {
+		localEngine = localmodels.EngineOMLX
+	}
 	profile := native.Profile{
 		Program:             install.ExecutablePath,
 		Env:                 install.Environment,
 		Logger:              slog.Default(),
 		ManagedMCPExtension: r.ManagedMCPExtension,
+		LocalEngine:         localEngine,
 	}
 	run := r.RunWarmup
 	if run == nil {
