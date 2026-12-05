@@ -151,19 +151,24 @@ func listSharedTaskNames(directory string) ([]string, error) {
 		}
 		names = append(names, entry.Name())
 	}
+	slices.Sort(names)
 	return names, nil
 }
 
 // validateSharedTaskScope binds a scope to the Context it arrives with. The
 // tenant is the command's tenant, which the daemon has already bound to the
 // Local Runtime Registration (Computer) or to the Worker binding (Worker).
+// A Room Meta scope must match its own Agent ID; an alter_ego scope must match
+// the command's Tenant ID and execution context key while allowing AgentID to
+// name the coordinating Room Meta's Agent ID for cross-specialist delegation.
 func validateSharedTaskScope(command View) error {
 	scope := command.SharedTaskScope
 	if scope == nil {
 		return nil
 	}
 	if scope.Version != 1 || !sharedTaskIDPattern.MatchString(scope.TenantID) || !sharedTaskIDPattern.MatchString(scope.AgentID) ||
-		!sharedTaskIDPattern.MatchString(scope.OriginRoomID) || scope.TenantID != command.TenantID || scope.AgentID != command.AgentID {
+		!sharedTaskIDPattern.MatchString(scope.OriginRoomID) || !sharedTaskIDPattern.MatchString(command.AgentID) ||
+		scope.TenantID != command.TenantID {
 		return ErrSharedTaskScope
 	}
 	var key []string
@@ -172,11 +177,13 @@ func validateSharedTaskScope(command View) error {
 	}
 	switch scope.Role {
 	case sharedTaskRoleMeta:
-		if scope.TaskID != "" || len(key) != 4 || key[0] != "meta" || key[1] != scope.AgentID || key[2] != "room" || key[3] != scope.OriginRoomID {
+		if scope.AgentID != command.AgentID || scope.TaskID != "" ||
+			len(key) != 4 || key[0] != "meta" || key[1] != command.AgentID || key[2] != "room" || key[3] != scope.OriginRoomID {
 			return ErrSharedTaskScope
 		}
 	case sharedTaskRoleAlterEgo:
-		if !sharedTaskIDPattern.MatchString(scope.TaskID) || len(key) != 3 || key[0] != "alter_ego" || key[1] != scope.AgentID || key[2] != scope.TaskID {
+		if !sharedTaskIDPattern.MatchString(scope.TaskID) ||
+			len(key) != 3 || key[0] != "alter_ego" || key[1] != command.AgentID || key[2] != scope.TaskID {
 			return ErrSharedTaskScope
 		}
 	default:
@@ -487,6 +494,49 @@ func (s *ViewStore) UseSharedTaskStorage(storage SharedTaskStorage) error {
 	return nil
 }
 
+// refreshSharedTaskOnReuse brings a reused ready View's shared Task links up
+// to date before an Operation starts and restarts Meta discovery when stopped
+// (for example, after ForgetAgent or right after a delegated Task started or
+// finished before the next discovery tick).
+func (s *ViewStore) refreshSharedTaskOnReuse(ctx context.Context, record ViewRecord) {
+	scope := record.View.SharedTaskScope
+	if scope == nil {
+		return
+	}
+	storage := s.sharedTaskStorage()
+	if storage == nil {
+		return
+	}
+	if scope.Role == sharedTaskRoleMeta {
+		logger := s.sharedTaskLogger()
+		names, err := listSharedTaskNames(storage.roomTasks(*scope))
+		if err != nil {
+			logger.Warn("runner.shared_task.discovery_failed",
+				"execution_context_key", record.View.ExecutionContextKey,
+				"role", scope.Role, "stage", "reuse", "error", err)
+		} else if _, results, err := s.linkMetaTasks(ctx, record.View.ExecutionContextKey, *scope, names, storage); err != nil && !errors.Is(err, errMetaDiscoveryStopped) {
+			logger.Warn("runner.shared_task.link_failed",
+				"execution_context_key", record.View.ExecutionContextKey,
+				"role", scope.Role, "stage", "reuse", "error", err)
+		} else if err == nil {
+			for index, taskID := range names {
+				if linkErr := results[index]; errors.Is(linkErr, ErrSharedTaskPathConflict) {
+					logger.Warn("runner.shared_task.link_conflict",
+						"execution_context_key", record.View.ExecutionContextKey,
+						"task_id", taskID, "role", scope.Role, "stage", "reuse", "error", linkErr)
+				} else if linkErr != nil {
+					logger.Warn("runner.shared_task.link_failed",
+						"execution_context_key", record.View.ExecutionContextKey,
+						"task_id", taskID, "role", scope.Role, "stage", "reuse", "error", linkErr)
+				}
+			}
+		}
+		s.startMetaDiscovery(record.View.ExecutionContextKey, *scope)
+		return
+	}
+	s.afterSharedTaskApply(record)
+}
+
 // afterSharedTaskApply runs without s.mu once a View has been published.
 func (s *ViewStore) afterSharedTaskApply(record ViewRecord) {
 	scope := record.View.SharedTaskScope
@@ -553,7 +603,10 @@ func (s *ViewStore) linkIntoSiblingTasks(key string, scope SharedTaskScope) {
 	for _, sibling := range siblings {
 		record, err := s.read(ctx, sibling)
 		// An unready View links every Task of its Room when it is next applied.
-		if err != nil || record.Unready || record.View.SharedTaskScope == nil || record.View.SharedTaskScope.OriginRoomID != scope.OriginRoomID {
+		if err != nil || record.Unready || record.View.SharedTaskScope == nil ||
+			record.View.SharedTaskScope.TenantID != scope.TenantID ||
+			record.View.SharedTaskScope.AgentID != scope.AgentID ||
+			record.View.SharedTaskScope.OriginRoomID != scope.OriginRoomID {
 			continue
 		}
 		if err := s.ensureSharedTaskLink(ctx, sibling, record.WorkspacePath, scope.TaskID, target, false); err != nil {

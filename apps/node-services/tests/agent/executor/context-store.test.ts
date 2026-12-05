@@ -329,6 +329,72 @@ describe("TeamHub Execution Context store", () => {
     }
   });
 
+  it("carries a coordinator-bound shared Task scope for cross-specialist alter_ego and rejects invalid scopes", async () => {
+    const baseAlterContext: RuntimeContext = {
+      ...runtimeContext("active"),
+      context_key: JSON.stringify([
+        "alter_ego",
+        "agent-specialist",
+        "workitem_spec_1",
+      ]),
+      ref: {
+        kind: "alter_ego",
+        agent_id: "agent-specialist",
+        task_id: "workitem_spec_1",
+      },
+    };
+    delete baseAlterContext.room_kind;
+    const scope = {
+      version: 1 as const,
+      tenant_id: "tenant-acme",
+      agent_id: "agent-coordinator",
+      origin_room_id: "room-review",
+      role: "alter_ego" as const,
+      task_id: "workitem_spec_1",
+    };
+    let current: RuntimeContext = {
+      ...baseAlterContext,
+      shared_task_scope: scope,
+    };
+    const store = await startedStore({ getContext: async () => current });
+    try {
+      expect(
+        (await store.claimByKey(current.context_key))?.sharedTaskScope,
+      ).toEqual({
+        version: 1,
+        tenantId: "tenant-acme",
+        agentId: "agent-coordinator",
+        originRoomId: "room-review",
+        role: "alter_ego",
+        taskId: "workitem_spec_1",
+      });
+      for (const forged of [
+        { ...scope, tenant_id: "tenant-other" },
+        { ...scope, task_id: "workitem_other" },
+        { ...scope, agent_id: "../escape" },
+        { ...scope, origin_room_id: "../escape" },
+        {
+          version: 1 as const,
+          tenant_id: "tenant-acme",
+          agent_id: "agent-specialist",
+          origin_room_id: "room-review",
+          role: "meta" as const,
+        },
+      ]) {
+        current = {
+          ...current,
+          state_revision: String(Number(current.state_revision) + 1),
+          shared_task_scope: forged,
+        };
+        await expect(
+          store.claimByKey(current.context_key, true),
+        ).rejects.toThrow("Shared Task scope does not match its Context");
+      }
+    } finally {
+      await store.close();
+    }
+  });
+
   it("holds an ensured Context and keeps its existing suspended residency", async () => {
     const existing = runtimeContext("suspended");
     const ensureContext = vi.fn(async () => ({

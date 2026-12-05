@@ -686,18 +686,24 @@ func contextFromRow(ctx context.Context, queries *store.Queries, row contextReco
 	return contextFromRowWithCoordinators(row, coordinators)
 }
 
-type taskCoordinatorKey struct{ tenantID, taskID string }
+type taskCoordinatorKey struct{ tenantID, taskID, participantAgentID string }
+
+type taskCoordinatorInfo struct {
+	contextKey         string
+	coordinatorAgentID string
+	sameSponsor        bool
+}
 
 // readTaskCoordinators batches the frozen coordinator of every listed
 // alter_ego Task's current generation.
-func readTaskCoordinators(ctx context.Context, queries *store.Queries, rows []contextRecord) (map[taskCoordinatorKey]string, error) {
+func readTaskCoordinators(ctx context.Context, queries *store.Queries, rows []contextRecord) (map[taskCoordinatorKey]taskCoordinatorInfo, error) {
 	taskIDs := make([]string, 0)
 	for _, row := range rows {
 		if row.ContextKind == "alter_ego" && row.TaskID.Valid {
 			taskIDs = append(taskIDs, row.TaskID.String)
 		}
 	}
-	coordinators := make(map[taskCoordinatorKey]string)
+	coordinators := make(map[taskCoordinatorKey]taskCoordinatorInfo)
 	if len(taskIDs) == 0 {
 		return coordinators, nil
 	}
@@ -706,15 +712,25 @@ func readTaskCoordinators(ctx context.Context, queries *store.Queries, rows []co
 		return nil, err
 	}
 	for _, coordinator := range found {
-		coordinators[taskCoordinatorKey{coordinator.TenantID, coordinator.TaskID}] = coordinator.CoordinatorContextKey.String
+		coordinators[taskCoordinatorKey{
+			tenantID:           coordinator.TenantID,
+			taskID:             coordinator.TaskID,
+			participantAgentID: coordinator.ParticipantAgentManagementID,
+		}] = taskCoordinatorInfo{
+			contextKey:         coordinator.CoordinatorContextKey.String,
+			coordinatorAgentID: coordinator.CoordinatorAgentManagementID,
+			sameSponsor:        coordinator.SameSponsor,
+		}
 	}
 	return coordinators, nil
 }
 
-// sharedTaskScope derives the shared Task directory identity. Only a
-// Room-bound Meta of the same Agent shares Task files: the origin Room is the
-// frozen coordinator's Room, never the Task Room.
-func sharedTaskScope(tenantID string, ref ContextRef, coordinators map[taskCoordinatorKey]string) *SharedTaskScope {
+// sharedTaskScope derives the shared Task directory identity. A Room-bound Meta
+// reads its own Room's shared Task directory; an alter_ego shares its frozen
+// coordinating Room Meta's directory when coordinated by the same Agent or by
+// another Agent owned by the same Sponsor in the same Tenant. The origin Room
+// is that frozen coordinator's Room, never the Task Room.
+func sharedTaskScope(tenantID string, ref ContextRef, coordinators map[taskCoordinatorKey]taskCoordinatorInfo) *SharedTaskScope {
 	switch ref.Kind {
 	case "meta":
 		if ref.RoomID == "" {
@@ -722,20 +738,30 @@ func sharedTaskScope(tenantID string, ref ContextRef, coordinators map[taskCoord
 		}
 		return &SharedTaskScope{Version: 1, TenantID: tenantID, AgentID: ref.AgentID, OriginRoomID: ref.RoomID, Role: "meta"}
 	case "alter_ego":
-		coordinatorKey, found := coordinators[taskCoordinatorKey{tenantID, ref.TaskID}]
-		if !found {
+		info, found := coordinators[taskCoordinatorKey{tenantID: tenantID, taskID: ref.TaskID, participantAgentID: ref.AgentID}]
+		if !found || !info.sameSponsor {
 			return nil
 		}
-		coordinator, err := DecodeContextKey(coordinatorKey)
-		if err != nil || coordinator.Kind != "meta" || coordinator.RoomID == "" || coordinator.AgentID != ref.AgentID {
+		coordinator, err := DecodeContextKey(info.contextKey)
+		if err != nil || coordinator.Kind != "meta" || coordinator.RoomID == "" {
 			return nil
 		}
-		return &SharedTaskScope{Version: 1, TenantID: tenantID, AgentID: ref.AgentID, OriginRoomID: coordinator.RoomID, Role: "alter_ego", TaskID: ref.TaskID}
+		if coordinator.AgentID != ref.AgentID && (info.coordinatorAgentID == "" || coordinator.AgentID != info.coordinatorAgentID) {
+			return nil
+		}
+		return &SharedTaskScope{
+			Version:      1,
+			TenantID:     tenantID,
+			AgentID:      coordinator.AgentID,
+			OriginRoomID: coordinator.RoomID,
+			Role:         "alter_ego",
+			TaskID:       ref.TaskID,
+		}
 	}
 	return nil
 }
 
-func contextFromRowWithCoordinators(row contextRecord, coordinators map[taskCoordinatorKey]string) (Context, error) {
+func contextFromRowWithCoordinators(row contextRecord, coordinators map[taskCoordinatorKey]taskCoordinatorInfo) (Context, error) {
 	ref, err := DecodeContextKey(row.ContextKey)
 	if err != nil || ref.AgentID != row.AgentManagementID || ref.Kind != row.ContextKind ||
 		ref.TaskID != row.TaskID.String || ref.RoomID != row.RoomID.String ||

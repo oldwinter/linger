@@ -361,6 +361,7 @@ func (s *ViewStore) Ensure(ctx context.Context, request ViewRequest, source Cont
 			return ViewRecord{}, err
 		}
 		if rebuildReason == "" {
+			s.refreshSharedTaskOnReuse(ctx, current)
 			s.ensureAgentProject(current)
 			return current, nil
 		}
