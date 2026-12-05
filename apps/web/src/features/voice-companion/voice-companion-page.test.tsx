@@ -22,7 +22,7 @@ import type {
   MeetingCoachStateSnapshot,
   VoiceRegistrySnapshot,
 } from "./types";
-import { VoiceCompanionPage } from "./voice-companion-page";
+import { BriefingRoutePage, VoiceCompanionPage } from "./voice-companion-page";
 
 function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -935,5 +935,69 @@ describe("VoiceCompanionPage", () => {
       ),
     ).toBeVisible();
     expect(screen.queryByText(/Unexpected token/i)).toBeNull();
+  });
+
+  it("wraps the standalone /briefing route in a single scrollable main landmark without duplicating main inside Settings", async () => {
+    const stubFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url,
+      );
+      if (url.pathname.endsWith("/voices")) {
+        return Response.json({
+          profiles: [],
+          assignments: {
+            another_me: null,
+            podcast_host: null,
+            co_host: null,
+          },
+        });
+      }
+      if (url.pathname.endsWith("/briefings/latest")) {
+        return Response.json({ briefing: null });
+      }
+      return Response.json({
+        privacy: {
+          localOnly: true,
+          cloudUploadBlocked: true,
+          asrEndpointHost: "127.0.0.1",
+          llmEndpointHost: null,
+        },
+        quietMode: false,
+        cards: [],
+        pinnedCardIds: [],
+        windowChunkCount: 0,
+      });
+    });
+    const client = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: stubFetch,
+    });
+
+    const routeView = render(
+      <QueryClientProvider client={createQueryClient()}>
+        <BriefingRoutePage client={client} scope="briefing-route-scope" />
+      </QueryClientProvider>,
+    );
+
+    const main = await screen.findByTestId("briefing-route-main");
+    expect(main.tagName).toBe("MAIN");
+    expect(main.className).toContain("min-h-0");
+    expect(main.className).toContain("flex-1");
+    expect(main.className).toContain("overflow-y-auto");
+    expect(document.querySelectorAll("main")).toHaveLength(1);
+    routeView.unmount();
+
+    // SettingsPage already wraps its outlet in <main>, so VoiceCompanionPage itself stays landmark-free.
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <VoiceCompanionPage client={client} scope="settings-embed-scope" />
+      </QueryClientProvider>,
+    );
+    await screen.findByRole("heading", { level: 1, name: "Bot FM & Briefing" });
+    expect(document.querySelectorAll("main")).toHaveLength(0);
   });
 });

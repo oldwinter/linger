@@ -144,7 +144,7 @@ export async function loadSecondaryRoute(
       return {
         Component: (
           await import("@/features/voice-companion/voice-companion-page")
-        ).VoiceCompanionPage,
+        ).BriefingRoutePage,
       };
     case "studio":
       return {

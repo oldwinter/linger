@@ -867,4 +867,23 @@ export function VoiceCompanionPage(props: VoiceCompanionPageProps = {}) {
   );
 }
 
+/**
+ * Top-level `/t/:tenantId/briefing` route wrapper rendered directly inside
+ * `RoomShell`. Provides the single scrollable `<main>` landmark that
+ * `SettingsPage` supplies for `/settings/voice-companion`, preventing bottom
+ * clipping on desktop and mobile while avoiding nested `<main>` landmarks.
+ */
+export function BriefingRoutePage(props: VoiceCompanionPageProps = {}) {
+  const { t } = useTranslation();
+  return (
+    <main
+      aria-label={t(m.pageTitle)}
+      className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-app-canvas [scrollbar-gutter:stable]"
+      data-testid="briefing-route-main"
+    >
+      <VoiceCompanionPage {...props} />
+    </main>
+  );
+}
+
 export default VoiceCompanionPage;
