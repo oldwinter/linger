@@ -3,6 +3,10 @@ import { assertPositionals, option, values } from "./command-input.js";
 import { conflictingFlags } from "./input-issues.js";
 import { falGeneration } from "./connector-fal.js";
 import { higgsfieldGeneration } from "./connector-higgsfield.js";
+import {
+  LOCAL_DEFAULT_IMAGE_MODEL,
+  localGeneration,
+} from "./connector-local.js";
 import { assertNewOutput, validateLocalFiles } from "./connector-files.js";
 import {
   choice,
@@ -33,22 +37,33 @@ import { array, object } from "./connector-schemas.js";
 const providers: Record<string, GenerationProvider> = {
   fal: falGeneration,
   higgsfield: higgsfieldGeneration,
+  local: localGeneration,
 };
 const anyObject = { type: "object", additionalProperties: true };
 
 export const generationCommandDefinitions: CommandDefinition[] = [
   "image",
   "video",
-].map((type) =>
-  connectorDefinition({
+].map((type) => {
+  const allowedProviders =
+    type === "image"
+      ? (["fal", "higgsfield", "local"] as const)
+      : (["fal", "higgsfield"] as const);
+  const definition = connectorDefinition({
     command: [`${type}-gen`],
     app: (input) => input.provider as string,
     description: `Start ${type === "image" ? "an image" : "a video"} generation job, look up model prices, or check a job and save its result.`,
     readOnly: false,
     options: {
-      "--provider": value("fal or higgsfield; required."),
+      "--provider": value(
+        type === "image"
+          ? "fal, higgsfield, or local; required."
+          : "fal or higgsfield; required.",
+      ),
       "--model": value(
-        "Provider model ID; required for generation and job lookup.",
+        type === "image"
+          ? "Provider model ID; required for fal/higgsfield generation and job lookup (local defaults to flux2-klein-4b)."
+          : "Provider model ID; required for generation and job lookup.",
       ),
       "--prompt": value("What to generate; required for generation."),
       "--prompt-file": value(
@@ -69,7 +84,9 @@ export const generationCommandDefinitions: CommandDefinition[] = [
         "Read a JSON object of model parameters from a file or - for stdin; preserves nested JSON types.",
       ),
       "--file": value(
-        "Reference input as field=local-path; repeatable. Use a fal input field or a Higgsfield media role.",
+        type === "image"
+          ? "Reference input as field=local-path; repeatable. Use a fal input field, a Higgsfield media role, or image=<path> for local editing."
+          : "Reference input as field=local-path; repeatable. Use a fal input field or a Higgsfield media role.",
         true,
       ),
       "--output": value(
@@ -88,6 +105,8 @@ export const generationCommandDefinitions: CommandDefinition[] = [
     examples:
       type === "image"
         ? [
+            'teamhub image-gen --provider local --model flux2-klein-4b --prompt "a red fox in snow" --output ./fox.png',
+            "teamhub image-gen --provider local --price",
             'teamhub image-gen --provider fal --model fal-ai/flux/dev --prompt "a red fox in snow" --output ./fox.png',
             "teamhub image-gen --provider higgsfield --price",
             "teamhub image-gen --provider higgsfield --price --model gpt_image_2_6",
@@ -96,15 +115,23 @@ export const generationCommandDefinitions: CommandDefinition[] = [
             'teamhub video-gen --provider higgsfield --model seedance_2_5 --prompt "camera slowly orbits the product" --file start_image=./bottle.png --set duration=5 --output ./orbit.mp4',
             "teamhub video-gen --provider fal --price",
           ],
-    notes: [
-      "Generation spends the selected connected account's balance. --price returns fal unit prices; Higgsfield reports pricingStatus=unavailable because its model catalog exposes no price table. No estimate is substituted and no job starts.",
-      "Generation returns as soon as the provider accepts the job; it does not wait for the result. Run the returned nextCommand later to check the job once; it saves to --output when the job has finished. Never repeat a paid submission after an unknown outcome.",
-      "--price --model also shows model-specific parameters and reference inputs. Pass those parameters with --set or --params-file, the prompt with --prompt or --prompt-file, and local reference files with --file.",
-      "A single result is saved as delivered under the requested name. A warning reports a mismatched file extension; no conversion is performed.",
-    ],
+    notes:
+      type === "image"
+        ? [
+            "Generation with fal or Higgsfield spends the selected connected account's balance. --provider local runs zero-cost on-demand mflux generation on the user's Local Computer (unitPrice: 0, no fal/Higgsfield account or paid approval card required; defaults to flux2-klein-4b when --model is omitted).",
+            "Cloud providers return as soon as they accept the job; run the returned nextCommand later to save to --output. --provider local completes synchronously and writes --output right away when finished.",
+            "--price --model also shows model-specific parameters and reference inputs. Pass those parameters with --set or --params-file, the prompt with --prompt or --prompt-file, and local reference files with --file.",
+            "A single result is saved as delivered under the requested name. A warning reports a mismatched file extension; no conversion is performed.",
+          ]
+        : [
+            "Generation spends the selected connected account's balance. --price returns fal unit prices; Higgsfield reports pricingStatus=unavailable because its model catalog exposes no price table. No estimate is substituted and no job starts.",
+            "Generation returns as soon as the provider accepts the job; it does not wait for the result. Run the returned nextCommand later to check the job once; it saves to --output when the job has finished. Never repeat a paid submission after an unknown outcome.",
+            "--price --model also shows model-specific parameters and reference inputs. Pass those parameters with --set or --params-file, the prompt with --prompt or --prompt-file, and local reference files with --file.",
+            "A single result is saved as delivered under the requested name. A warning reports a mismatched file extension; no conversion is performed.",
+          ],
     inputSchema: schema(
       {
-        provider: { enum: ["fal", "higgsfield"] },
+        provider: { enum: [...allowedProviders] },
         type: { enum: ["image", "video"] },
         mode: { enum: ["generate", "price", "job"] },
         model: stringSchema,
@@ -121,6 +148,7 @@ export const generationCommandDefinitions: CommandDefinition[] = [
         generationPrices,
         falGeneration.outputSchema,
         higgsfieldGeneration.outputSchema,
+        ...(type === "image" ? [localGeneration.outputSchema] : []),
       ],
     },
     sourceFiles: (input) =>
@@ -128,11 +156,14 @@ export const generationCommandDefinitions: CommandDefinition[] = [
     normalize: async (args, reader) => {
       assertPositionals(args, 0);
       const provider =
-        choice(
-          option(args, "--provider"),
-          ["fal", "higgsfield"],
-          "--provider",
-        ) ?? usage("Provide --provider fal or higgsfield.");
+        choice(option(args, "--provider"), allowedProviders, "--provider") ??
+        usage(
+          type === "image"
+            ? "Provide --provider fal, higgsfield, or local."
+            : "Provide --provider fal or higgsfield.",
+        );
+      if (provider === "local" && args.options["--account"])
+        usage("--account is not used with --provider local.");
       const jobIds = values(args, "--job");
       if (args.options["--price"] && jobIds.length)
         throw conflictingFlags(["--price", "--job"]);
@@ -141,7 +172,7 @@ export const generationCommandDefinitions: CommandDefinition[] = [
         : jobIds.length
           ? "job"
           : "generate";
-      const model = option(args, "--model");
+      let model = option(args, "--model");
       if (model !== undefined) {
         const valid =
           provider === "fal"
@@ -179,6 +210,8 @@ export const generationCommandDefinitions: CommandDefinition[] = [
           }),
         };
       }
+      if (model === undefined && provider === "local" && mode === "generate")
+        model = LOCAL_DEFAULT_IMAGE_MODEL;
       if (model === undefined)
         usage("Provide --model; list models and prices with --price.");
       const input: Json = { provider, type, mode, model };
@@ -186,13 +219,15 @@ export const generationCommandDefinitions: CommandDefinition[] = [
         const valid =
           provider === "fal"
             ? /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u
-            : /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+            : provider === "local"
+              ? /^[A-Za-z0-9][A-Za-z0-9._:-]{3,127}$/u
+              : /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
         if (
-          jobIds.length > (provider === "fal" ? 1 : 12) ||
+          jobIds.length > (provider === "higgsfield" ? 12 : 1) ||
           jobIds.some((id) => !valid.test(id))
         )
           usage(
-            "Provide valid job IDs from this provider; fal takes one, Higgsfield up to 12.",
+            "Provide valid job IDs from this provider; fal and local take one, Higgsfield up to 12.",
           );
         input.jobIds = [...new Set(jobIds)];
       } else {
@@ -239,9 +274,11 @@ export const generationCommandDefinitions: CommandDefinition[] = [
             usage(`${field} is set by more than one flag.`);
           return { field, path: item.slice(at + 1) };
         });
-        if (files.length > (provider === "higgsfield" ? 12 : 20))
+        const maxFiles =
+          provider === "local" ? 1 : provider === "higgsfield" ? 12 : 20;
+        if (files.length > maxFiles)
           usage(
-            "Too many reference files: fal accepts up to 20, Higgsfield up to 12.",
+            "Too many reference files: local accepts 1, Higgsfield up to 12, fal up to 20.",
           );
         const paths = await validateLocalFiles(
           files.map((file) => file.path),
@@ -266,5 +303,34 @@ export const generationCommandDefinitions: CommandDefinition[] = [
       falGeneration.bindingSchema?.(slug, schema) ?? schema,
     execute: (input, runtime) =>
       providers[input.provider as string]!.execute(input, runtime),
-  }),
-);
+  });
+
+  const basePrepare = definition.prepare!;
+  return {
+    ...definition,
+    prepare: async (input, context) => {
+      if (input.provider === "local") {
+        const sourceFiles = ((input.files ?? []) as Json[]).map(
+          (file) => file.path as string,
+        );
+        const files = sourceFiles.length
+          ? await (
+              await import("./connector-files.js")
+            ).snapshotConnectorFiles(sourceFiles)
+          : [];
+        return {
+          ...input,
+          _account: {
+            connection_id: "local",
+            app_key: "local",
+            display_name: "Local Computer",
+            identity_label: "local",
+          },
+          _bindings: [],
+          ...(files.length ? { _files: files } : {}),
+        };
+      }
+      return basePrepare(input, context);
+    },
+  };
+});

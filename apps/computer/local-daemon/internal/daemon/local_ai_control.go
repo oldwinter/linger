@@ -74,6 +74,7 @@ type LocalAiController struct {
 	pending        map[string]LocalAiPendingDecision
 	decisionsLog   map[string]string
 	decisionsOrder []string
+	localMedia     *LocalMediaService
 	now            func() time.Time
 }
 
@@ -125,6 +126,15 @@ func (c *LocalAiController) MeshRouter() *computemesh.MeshRouter {
 // GameModeController exposes the GPU Game-Mode Auto-Yield controller.
 func (c *LocalAiController) GameModeController() *computemesh.GameModeYieldController {
 	return c.gameMode
+}
+
+// SetLocalMedia attaches the Daemon's LocalMediaService so lightweight status
+// and preset queries can be answered over local_ai_control without carrying
+// large image bytes inside the 4 MiB WebSocket frame.
+func (c *LocalAiController) SetLocalMedia(svc *LocalMediaService) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.localMedia = svc
 }
 
 // Execute runs one validated local_ai_control action and returns its JSON payload.
@@ -186,6 +196,11 @@ func (c *LocalAiController) Execute(action string, rawPayload json.RawMessage) (
 			return nil, errors.New("invalid submit_decision payload")
 		}
 		return c.submitDecision(req.DecisionID, req.Choice), nil
+	case "local_media_status", "local_media_models":
+		c.mu.RLock()
+		svc := c.localMedia
+		c.mu.RUnlock()
+		return svc.StatusPayload(), nil
 	default:
 		return nil, errors.New("unsupported local_ai_control action")
 	}

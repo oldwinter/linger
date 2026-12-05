@@ -88,6 +88,7 @@ type Config struct {
 	Voice            VoiceConfig
 	Mobile           MobileConfig
 	RoomDocument     RoomDocumentConfig
+	LocalMedia       LocalMediaConfig
 	// Jobs paces background work. No environment variable sets it; tests
 	// shorten it.
 	Jobs JobsConfig
@@ -215,6 +216,20 @@ type VoiceConfig struct {
 	LiveKitAPIKey    string
 	LiveKitAPISecret string
 	RuntimeToken     string
+}
+
+// LocalMediaConfig configures TeamHub's loopback HTTP relay to the co-located
+// Local Computer Daemon's local media gateway (mflux image generation).
+type LocalMediaConfig struct {
+	// GatewayURL is TEAMHUB_LOCAL_MEDIA_GATEWAY_URL: explicit loopback HTTP
+	// base URL of the Local Computer Daemon's local media gateway.
+	GatewayURL string
+	// GatewayToken is TEAMHUB_LOCAL_MEDIA_GATEWAY_TOKEN: Bearer token for
+	// GatewayURL.
+	GatewayToken string
+	// GatewayDescriptorFile is TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE: path to the
+	// Daemon's private gateway.json descriptor for dynamic loopback discovery.
+	GatewayDescriptorFile string
 }
 
 // MigrationConfig contains only the inputs required by the migration runner.
@@ -409,6 +424,9 @@ func applyEnvironment(cfg *Config) {
 	}
 	applyExternalChannelsEnvironment(&cfg.ExternalChannels)
 	applyRoomDocumentEnvironment(&cfg.RoomDocument)
+	setNonemptyEnvironment(&cfg.LocalMedia.GatewayURL, "TEAMHUB_LOCAL_MEDIA_GATEWAY_URL")
+	setNonemptyEnvironment(&cfg.LocalMedia.GatewayToken, "TEAMHUB_LOCAL_MEDIA_GATEWAY_TOKEN")
+	setNonemptyEnvironment(&cfg.LocalMedia.GatewayDescriptorFile, "TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE")
 }
 
 func validate(cfg *Config) error {

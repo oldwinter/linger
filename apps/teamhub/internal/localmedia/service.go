@@ -1,0 +1,981 @@
+// Package localmedia relays authenticated local multimodal generation requests
+// from TeamHub Agent API callers to a co-located Local Computer Daemon loopback
+// HTTP gateway, avoiding 4 MiB WebSocket control frame limits while enforcing
+// strict tenant/agent isolation, SSRF loopback bounds, and image size caps.
+package localmedia
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// PresetFlux2Klein4B is the fast default Apache-2.0 local MLX image preset.
+	PresetFlux2Klein4B = "flux2-klein-4b"
+	// PresetZImageTurbo is the low-memory Apache-2.0 local MLX image preset.
+	PresetZImageTurbo = "z-image-turbo"
+
+	// MaxImageBytes caps generated image binary payloads relayed by TeamHub (20 MiB).
+	MaxImageBytes = 20 << 20
+	// MaxReferenceImageBytes caps input reference image uploads for editing (16 MiB).
+	MaxReferenceImageBytes = 16 << 20
+	// MaxPromptLength caps image prompt length.
+	MaxPromptLength = 100000
+	// MinImageDimension is the minimum allowed pixel dimension.
+	MinImageDimension = 256
+	// MaxImageDimension is the maximum allowed pixel dimension.
+	MaxImageDimension = 2048
+	// MaxInferenceSteps is the maximum allowed diffusion step count.
+	MaxInferenceSteps = 50
+	// DefaultRequestTimeout bounds a single local image generation relay call.
+	DefaultRequestTimeout = 180 * time.Second
+	// DefaultControlTimeout bounds fast metadata and status relay calls.
+	DefaultControlTimeout = 10 * time.Second
+	// DefaultOwnershipTTL is how long TeamHub remembers job/artifact ownership.
+	DefaultOwnershipTTL = 30 * time.Minute
+	// MaxDescriptorBytes caps the daemon gateway.json descriptor file read.
+	MaxDescriptorBytes = 16 << 10
+	// DefaultInstallHint guides users when mflux is not installed locally.
+	DefaultInstallHint = "Install mflux on Apple Silicon macOS with `uv tool install mflux` (or `pipx install mflux`), or set LINGER_LOCAL_MEDIA_MFLUX_BIN to an existing executable, then retry."
+)
+
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$`)
+
+var (
+	// ErrInvalidInput reports invalid model IDs, parameters, or image payloads.
+	ErrInvalidInput = errors.New("invalid local media request")
+	// ErrUnavailable reports that the local media daemon gateway is unreachable
+	// or not configured on this deployment.
+	ErrUnavailable = errors.New("local media gateway is unavailable")
+	// ErrNotInstalled reports that mflux is not installed on the target computer.
+	ErrNotInstalled = errors.New("local image engine mflux is not installed")
+	// ErrNotFound reports an unknown, expired, or unauthorized job/artifact ID.
+	ErrNotFound = errors.New("local media resource not found")
+	// ErrBudgetExceeded reports that the request exceeds the host's 24 GB safe ceiling.
+	ErrBudgetExceeded = errors.New("local media memory budget exceeded")
+	// ErrUpstreamFailed reports an unexpected daemon gateway error.
+	ErrUpstreamFailed = errors.New("local media gateway request failed")
+)
+
+// UpstreamError preserves a sanitized error code and message from the daemon.
+type UpstreamError struct {
+	Sentinel error
+	Code     string
+	Message  string
+}
+
+// Error formats the sanitized upstream message.
+func (e *UpstreamError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.Message
+}
+
+// Unwrap lets errors.Is match the underlying sentinel error.
+func (e *UpstreamError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Sentinel
+}
+
+// Config configures the TeamHub local media relay service.
+type Config struct {
+	GatewayURL            string
+	GatewayToken          string
+	GatewayDescriptorFile string
+	RequestTimeout        time.Duration
+	ControlTimeout        time.Duration
+	OwnershipTTL          time.Duration
+	HTTPClient            *http.Client
+	Now                   func() time.Time
+}
+
+// OwnerScope binds every local media job and artifact to one authenticated
+// Tenant, Agent, and Local Computer placement.
+type OwnerScope struct {
+	TenantID   string
+	AgentID    string
+	ComputerID string
+}
+
+// PresetInfo describes one curated zero-cost Apache-2.0 local image preset.
+type PresetInfo struct {
+	ModelID            string           `json:"model_id"`
+	Name               string           `json:"name"`
+	OutputType         string           `json:"output_type"`
+	License            string           `json:"license"`
+	Quantization       string           `json:"quantization"`
+	EstimatedDiskBytes uint64           `json:"estimated_disk_bytes"`
+	EstimatedPeakBytes uint64           `json:"estimated_peak_bytes"`
+	DefaultWidth       int              `json:"default_width"`
+	DefaultHeight      int              `json:"default_height"`
+	DefaultSteps       int              `json:"default_steps"`
+	SupportsEdit       bool             `json:"supports_edit"`
+	Default            bool             `json:"default"`
+	Description        string           `json:"description"`
+	UnitPrice          float64          `json:"unit_price"`
+	Unit               string           `json:"unit"`
+	Currency           string           `json:"currency"`
+	Parameters         []map[string]any `json:"parameters"`
+	Inputs             []map[string]any `json:"inputs,omitempty"`
+}
+
+// ModelsResponse summarizes zero-cost local presets and live daemon status.
+type ModelsResponse struct {
+	Available      bool           `json:"available"`
+	Installed      bool           `json:"installed"`
+	InstallHint    string         `json:"install_hint,omitempty"`
+	Running        bool           `json:"running"`
+	IdleTTLSeconds int            `json:"idle_ttl_seconds"`
+	PricingStatus  string         `json:"pricing_status"`
+	Warning        string         `json:"warning,omitempty"`
+	Arbiter        map[string]any `json:"arbiter,omitempty"`
+	Models         []PresetInfo   `json:"models"`
+}
+
+// GenerateImageRequest carries validated generation/edit parameters.
+type GenerateImageRequest struct {
+	Model               string
+	Prompt              string
+	NegativePrompt      string
+	Width               int
+	Height              int
+	Steps               int
+	Guidance            *float64
+	Seed                *int64
+	ReferenceImageBytes []byte
+	DisallowSoftYield   bool
+}
+
+// JobResponse describes a generated image job with a TeamHub-scoped artifact ID.
+type JobResponse struct {
+	RequestID       string   `json:"request_id"`
+	Model           string   `json:"model"`
+	Status          string   `json:"status"`
+	Width           int      `json:"width,omitempty"`
+	Height          int      `json:"height,omitempty"`
+	Steps           int      `json:"steps,omitempty"`
+	Seed            *int64   `json:"seed,omitempty"`
+	SizeBytes       int      `json:"size_bytes,omitempty"`
+	SHA256          string   `json:"sha256,omitempty"`
+	ContentType     string   `json:"content_type,omitempty"`
+	ArtifactID      string   `json:"artifact_id,omitempty"`
+	ArtifactPath    string   `json:"artifact_path,omitempty"`
+	ArbiterStrategy string   `json:"arbiter_strategy,omitempty"`
+	YieldedModels   []string `json:"yielded_models,omitempty"`
+	YieldReason     string   `json:"yield_reason,omitempty"`
+	DurationMs      int64    `json:"duration_ms,omitempty"`
+	Error           string   `json:"error,omitempty"`
+	CreatedAt       string   `json:"created_at,omitempty"`
+}
+
+// ArtifactPayload holds verified raw image bytes ready for HTTP streaming.
+type ArtifactPayload struct {
+	ContentType string
+	Data        []byte
+}
+
+type ownedJobBinding struct {
+	scope           OwnerScope
+	daemonRequestID string
+	teamhubArtifact string
+	createdAt       time.Time
+}
+
+type ownedArtifactBinding struct {
+	scope            OwnerScope
+	daemonArtifactID string
+	createdAt        time.Time
+}
+
+// Service relays authenticated Agent API local media operations to the
+// co-located Local Computer Daemon loopback gateway.
+type Service struct {
+	cfg            Config
+	requestTimeout time.Duration
+	controlTimeout time.Duration
+	ownershipTTL   time.Duration
+	client         *http.Client
+	now            func() time.Time
+
+	mu            sync.Mutex
+	jobs          map[string]ownedJobBinding
+	jobOrder      []string
+	artifacts     map[string]ownedArtifactBinding
+	artifactOrder []string
+}
+
+// NewService constructs a Service from cfg.
+func NewService(cfg Config) *Service {
+	reqTimeout := cfg.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = DefaultRequestTimeout
+	}
+	ctrlTimeout := cfg.ControlTimeout
+	if ctrlTimeout <= 0 {
+		ctrlTimeout = DefaultControlTimeout
+	}
+	ownTTL := cfg.OwnershipTTL
+	if ownTTL <= 0 {
+		ownTTL = DefaultOwnershipTTL
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: reqTimeout,
+			Transport: &http.Transport{
+				Proxy:                 nil,
+				DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+				ResponseHeaderTimeout: reqTimeout,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Service{
+		cfg:            cfg,
+		requestTimeout: reqTimeout,
+		controlTimeout: ctrlTimeout,
+		ownershipTTL:   ownTTL,
+		client:         client,
+		now:            nowFn,
+		jobs:           make(map[string]ownedJobBinding),
+		artifacts:      make(map[string]ownedArtifactBinding),
+	}
+}
+
+// CuratedPresets returns the built-in zero-cost Apache-2.0 local MLX image
+// presets with parameter schemas for CLI `--price` inspection.
+func CuratedPresets() []PresetInfo {
+	commonParams := []map[string]any{
+		{"name": "width", "type": "integer", "minimum": MinImageDimension, "maximum": MaxImageDimension, "multipleOf": 16, "default": 1024, "description": "Image width in pixels (256-2048, multiple of 16)."},
+		{"name": "height", "type": "integer", "minimum": MinImageDimension, "maximum": MaxImageDimension, "multipleOf": 16, "default": 1024, "description": "Image height in pixels (256-2048, multiple of 16)."},
+		{"name": "steps", "type": "integer", "minimum": 1, "maximum": MaxInferenceSteps, "description": "Number of denoising steps."},
+		{"name": "guidance", "type": "number", "minimum": 0, "maximum": 30, "description": "Optional classifier-free guidance scale."},
+		{"name": "seed", "type": "integer", "minimum": 0, "description": "Optional deterministic random seed."},
+		{"name": "negative_prompt", "type": "string", "description": "Optional negative prompt text."},
+	}
+	return []PresetInfo{
+		{
+			ModelID:            PresetFlux2Klein4B,
+			Name:               "FLUX.2 Klein 4B (4-bit MLX)",
+			OutputType:         "image",
+			License:            "Apache-2.0",
+			Quantization:       "4-bit",
+			EstimatedDiskBytes: 4617089843,
+			EstimatedPeakBytes: (10 << 30) + (512 << 20),
+			DefaultWidth:       1024,
+			DefaultHeight:      1024,
+			DefaultSteps:       4,
+			SupportsEdit:       true,
+			Default:            true,
+			Description:        "Fast 4-bit MLX default for 24 GB Apple Silicon (~15-16s for 1024x1024). Supports text-to-image and instruction image editing via --file image=<path>.",
+			UnitPrice:          0,
+			Unit:               "image",
+			Currency:           "USD",
+			Parameters:         commonParams,
+			Inputs: []map[string]any{
+				{"name": "image", "type": "file", "required": false, "description": "Optional reference PNG, JPEG, or WebP image for instruction editing."},
+			},
+		},
+		{
+			ModelID:            PresetZImageTurbo,
+			Name:               "Z-Image-Turbo (4-bit MLX)",
+			OutputType:         "image",
+			License:            "Apache-2.0",
+			Quantization:       "4-bit",
+			EstimatedDiskBytes: 5905580032,
+			EstimatedPeakBytes: (5 << 30) + (512 << 20),
+			DefaultWidth:       1024,
+			DefaultHeight:      1024,
+			DefaultSteps:       9,
+			SupportsEdit:       false,
+			Default:            false,
+			Description:        "Low-memory 4-bit MLX preset (5.5 GiB peak, coexists with a 9B LLM on 24 GB Macs) with strong Chinese and English text rendering.",
+			UnitPrice:          0,
+			Unit:               "image",
+			Currency:           "USD",
+			Parameters:         commonParams,
+		},
+	}
+}
+
+// ListModels returns curated zero-cost local presets enriched with live daemon
+// installation and 24 GiB MemoryArbiter state when reachable.
+func (s *Service) ListModels(ctx context.Context, modelFilter string) (ModelsResponse, error) {
+	presets := CuratedPresets()
+	if trimmed := strings.TrimSpace(modelFilter); trimmed != "" {
+		filtered := make([]PresetInfo, 0, 1)
+		for _, p := range presets {
+			if p.ModelID == trimmed {
+				filtered = append(filtered, p)
+				break
+			}
+		}
+		if len(filtered) == 0 {
+			return ModelsResponse{}, fmt.Errorf("%w: unknown local image model %q (supported: %s, %s)",
+				ErrInvalidInput, trimmed, PresetFlux2Klein4B, PresetZImageTurbo)
+		}
+		presets = filtered
+	}
+
+	resp := ModelsResponse{
+		Available:      false,
+		Installed:      false,
+		InstallHint:    DefaultInstallHint,
+		IdleTTLSeconds: 60,
+		PricingStatus:  "available",
+		Models:         presets,
+	}
+
+	endpoint, token, err := s.resolveGateway()
+	if err != nil {
+		resp.Warning = "Local media gateway is not active on this server; zero-cost local presets are shown from the built-in catalog."
+		return resp, nil
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, s.controlTimeout)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodGet, endpoint+"/v1/local-media/models", nil)
+	if err != nil {
+		resp.Warning = "Local media gateway could not be queried."
+		return resp, nil
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+
+	httpResp, err := s.client.Do(httpReq)
+	if err != nil {
+		resp.Warning = "Local media gateway is currently unreachable; ensure the Local Computer Daemon is running."
+		return resp, nil
+	}
+	defer func() { _ = httpResp.Body.Close() }()
+	if httpResp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(httpResp.Body, 4096))
+		resp.Warning = fmt.Sprintf("Local media gateway returned HTTP %d.", httpResp.StatusCode)
+		return resp, nil
+	}
+
+	var statusDoc struct {
+		Available      bool           `json:"available"`
+		Installed      bool           `json:"installed"`
+		InstallHint    string         `json:"install_hint"`
+		Running        bool           `json:"running"`
+		IdleTTLSeconds int            `json:"idle_ttl_seconds"`
+		Arbiter        map[string]any `json:"arbiter"`
+	}
+	if err := json.NewDecoder(io.LimitReader(httpResp.Body, 1<<20)).Decode(&statusDoc); err != nil {
+		resp.Warning = "Local media gateway returned an unreadable status payload."
+		return resp, nil
+	}
+	resp.Available = statusDoc.Available
+	resp.Installed = statusDoc.Installed
+	if statusDoc.InstallHint != "" {
+		resp.InstallHint = statusDoc.InstallHint
+	} else if statusDoc.Installed {
+		resp.InstallHint = ""
+	}
+	resp.Running = statusDoc.Running
+	if statusDoc.IdleTTLSeconds > 0 {
+		resp.IdleTTLSeconds = statusDoc.IdleTTLSeconds
+	}
+	resp.Arbiter = statusDoc.Arbiter
+	if !statusDoc.Installed {
+		resp.Warning = resp.InstallHint
+	}
+	return resp, nil
+}
+
+// GenerateImage validates req, forwards it to the loopback daemon gateway, and
+// binds the resulting job and artifact IDs strictly to scope.
+func (s *Service) GenerateImage(ctx context.Context, scope OwnerScope, req GenerateImageRequest) (JobResponse, error) {
+	if err := validateOwnerScope(scope); err != nil {
+		return JobResponse{}, err
+	}
+	normalized, err := validateGenerateRequest(req)
+	if err != nil {
+		return JobResponse{}, err
+	}
+	endpoint, token, err := s.resolveGateway()
+	if err != nil {
+		return JobResponse{}, err
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, s.requestTimeout)
+	defer cancel()
+
+	httpReq, err := buildDaemonGenerateRequest(callCtx, endpoint+"/v1/local-media/images/generations", token, normalized)
+	if err != nil {
+		return JobResponse{}, err
+	}
+	httpResp, err := s.client.Do(httpReq)
+	if err != nil {
+		return JobResponse{}, &UpstreamError{
+			Sentinel: ErrUnavailable,
+			Code:     "LOCAL_MEDIA_UNAVAILABLE",
+			Message:  "Local media gateway on this computer is unreachable.",
+		}
+	}
+	defer func() { _ = httpResp.Body.Close() }()
+
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		return JobResponse{}, parseDaemonError(httpResp)
+	}
+
+	var daemonJob JobResponse
+	if err := json.NewDecoder(io.LimitReader(httpResp.Body, 1<<20)).Decode(&daemonJob); err != nil {
+		return JobResponse{}, fmt.Errorf("%w: decode daemon generation response", ErrUpstreamFailed)
+	}
+	if !idPattern.MatchString(daemonJob.RequestID) || (daemonJob.ArtifactID != "" && !idPattern.MatchString(daemonJob.ArtifactID)) {
+		return JobResponse{}, fmt.Errorf("%w: daemon returned invalid media identifiers", ErrUpstreamFailed)
+	}
+
+	teamhubArtifactID := ""
+	if daemonJob.ArtifactID != "" {
+		artID, err := randomID("lmart_")
+		if err != nil {
+			return JobResponse{}, fmt.Errorf("allocate artifact identifier: %w", err)
+		}
+		teamhubArtifactID = artID
+	}
+	teamhubJobID, err := randomID("lmjob_")
+	if err != nil {
+		return JobResponse{}, fmt.Errorf("allocate job identifier: %w", err)
+	}
+
+	s.recordOwnership(scope, teamhubJobID, daemonJob.RequestID, teamhubArtifactID, daemonJob.ArtifactID)
+
+	out := daemonJob
+	out.RequestID = teamhubJobID
+	out.ArtifactID = teamhubArtifactID
+	if teamhubArtifactID != "" {
+		out.ArtifactPath = "/api/agent/v1/computer/local-media/artifacts/" + teamhubArtifactID
+	}
+	return out, nil
+}
+
+// GetJob checks one TeamHub-scoped local media job after verifying scope ownership.
+func (s *Service) GetJob(ctx context.Context, scope OwnerScope, jobID string) (JobResponse, error) {
+	if err := validateOwnerScope(scope); err != nil {
+		return JobResponse{}, err
+	}
+	if !idPattern.MatchString(jobID) {
+		return JobResponse{}, fmt.Errorf("%w: invalid job ID", ErrInvalidInput)
+	}
+	binding, ok := s.lookupJob(scope, jobID)
+	if !ok {
+		return JobResponse{}, ErrNotFound
+	}
+	endpoint, token, err := s.resolveGateway()
+	if err != nil {
+		return JobResponse{}, err
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, s.controlTimeout)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodGet, endpoint+"/v1/local-media/jobs/"+url.PathEscape(binding.daemonRequestID), nil)
+	if err != nil {
+		return JobResponse{}, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+
+	httpResp, err := s.client.Do(httpReq)
+	if err != nil {
+		return JobResponse{}, &UpstreamError{
+			Sentinel: ErrUnavailable,
+			Code:     "LOCAL_MEDIA_UNAVAILABLE",
+			Message:  "Local media gateway on this computer is unreachable.",
+		}
+	}
+	defer func() { _ = httpResp.Body.Close() }()
+	if httpResp.StatusCode == http.StatusNotFound {
+		return JobResponse{}, ErrNotFound
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		return JobResponse{}, parseDaemonError(httpResp)
+	}
+
+	var daemonJob JobResponse
+	if err := json.NewDecoder(io.LimitReader(httpResp.Body, 1<<20)).Decode(&daemonJob); err != nil {
+		return JobResponse{}, fmt.Errorf("%w: decode daemon job response", ErrUpstreamFailed)
+	}
+	out := daemonJob
+	out.RequestID = jobID
+	out.ArtifactID = binding.teamhubArtifact
+	if binding.teamhubArtifact != "" {
+		out.ArtifactPath = "/api/agent/v1/computer/local-media/artifacts/" + binding.teamhubArtifact
+	}
+	return out, nil
+}
+
+// DownloadArtifact fetches a verified image artifact bound to scope from the
+// daemon loopback gateway under strict byte and MIME bounds.
+func (s *Service) DownloadArtifact(ctx context.Context, scope OwnerScope, artifactID string) (ArtifactPayload, error) {
+	if err := validateOwnerScope(scope); err != nil {
+		return ArtifactPayload{}, err
+	}
+	if !idPattern.MatchString(artifactID) {
+		return ArtifactPayload{}, fmt.Errorf("%w: invalid artifact ID", ErrInvalidInput)
+	}
+	binding, ok := s.lookupArtifact(scope, artifactID)
+	if !ok {
+		return ArtifactPayload{}, ErrNotFound
+	}
+	endpoint, token, err := s.resolveGateway()
+	if err != nil {
+		return ArtifactPayload{}, err
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, s.controlTimeout)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodGet, endpoint+"/v1/local-media/artifacts/"+url.PathEscape(binding.daemonArtifactID), nil)
+	if err != nil {
+		return ArtifactPayload{}, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+
+	httpResp, err := s.client.Do(httpReq)
+	if err != nil {
+		return ArtifactPayload{}, &UpstreamError{
+			Sentinel: ErrUnavailable,
+			Code:     "LOCAL_MEDIA_UNAVAILABLE",
+			Message:  "Local media gateway on this computer is unreachable.",
+		}
+	}
+	defer func() { _ = httpResp.Body.Close() }()
+	if httpResp.StatusCode == http.StatusNotFound {
+		return ArtifactPayload{}, ErrNotFound
+	}
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		return ArtifactPayload{}, parseDaemonError(httpResp)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(httpResp.Body, MaxImageBytes+1))
+	if err != nil {
+		return ArtifactPayload{}, fmt.Errorf("%w: read artifact body", ErrUpstreamFailed)
+	}
+	if len(data) == 0 || len(data) > MaxImageBytes {
+		return ArtifactPayload{}, fmt.Errorf("%w: artifact exceeds %d byte transfer limit", ErrUpstreamFailed, MaxImageBytes)
+	}
+	mimeType, valid := detectImageMimeType(data)
+	if !valid {
+		return ArtifactPayload{}, fmt.Errorf("%w: artifact bytes are not a valid PNG, JPEG, or WebP image", ErrUpstreamFailed)
+	}
+	return ArtifactPayload{
+		ContentType: mimeType,
+		Data:        data,
+	}, nil
+}
+
+func (s *Service) resolveGateway() (string, string, error) {
+	if rawURL := strings.TrimSpace(s.cfg.GatewayURL); rawURL != "" {
+		validated := validatedLoopbackURL(rawURL)
+		if validated == "" {
+			return "", "", &UpstreamError{
+				Sentinel: ErrUnavailable,
+				Code:     "LOCAL_MEDIA_GATEWAY_INVALID",
+				Message:  "Configured local media gateway URL must be a direct loopback HTTP origin with an explicit port.",
+			}
+		}
+		tok := strings.TrimSpace(s.cfg.GatewayToken)
+		if tok == "" {
+			return "", "", &UpstreamError{
+				Sentinel: ErrUnavailable,
+				Code:     "LOCAL_MEDIA_UNAVAILABLE",
+				Message:  "Local media gateway token is not configured.",
+			}
+		}
+		return validated, tok, nil
+	}
+
+	descPath := strings.TrimSpace(s.cfg.GatewayDescriptorFile)
+	if descPath == "" {
+		return "", "", &UpstreamError{
+			Sentinel: ErrUnavailable,
+			Code:     "LOCAL_MEDIA_UNAVAILABLE",
+			Message:  "Local media gateway is not configured on this TeamHub instance.",
+		}
+	}
+	info, err := os.Lstat(descPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > MaxDescriptorBytes {
+		return "", "", &UpstreamError{
+			Sentinel: ErrUnavailable,
+			Code:     "LOCAL_MEDIA_UNAVAILABLE",
+			Message:  "Local media gateway descriptor is not present; ensure the Local Computer Daemon is running.",
+		}
+	}
+	raw, err := os.ReadFile(descPath)
+	if err != nil {
+		return "", "", &UpstreamError{
+			Sentinel: ErrUnavailable,
+			Code:     "LOCAL_MEDIA_UNAVAILABLE",
+			Message:  "Failed to read local media gateway descriptor.",
+		}
+	}
+	var desc struct {
+		URL   string `json:"url"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &desc); err != nil {
+		return "", "", &UpstreamError{
+			Sentinel: ErrUnavailable,
+			Code:     "LOCAL_MEDIA_UNAVAILABLE",
+			Message:  "Local media gateway descriptor is malformed.",
+		}
+	}
+	validated := validatedLoopbackURL(desc.URL)
+	tok := strings.TrimSpace(desc.Token)
+	if validated == "" || tok == "" {
+		return "", "", &UpstreamError{
+			Sentinel: ErrUnavailable,
+			Code:     "LOCAL_MEDIA_GATEWAY_INVALID",
+			Message:  "Local media gateway descriptor must name a loopback HTTP origin and Bearer token.",
+		}
+	}
+	return validated, tok, nil
+}
+
+func (s *Service) recordOwnership(scope OwnerScope, teamhubJobID, daemonJobID, teamhubArtifactID, daemonArtifactID string) {
+	now := s.now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneOwnershipLocked(now)
+
+	s.jobs[teamhubJobID] = ownedJobBinding{
+		scope:           scope,
+		daemonRequestID: daemonJobID,
+		teamhubArtifact: teamhubArtifactID,
+		createdAt:       now,
+	}
+	s.jobOrder = append(s.jobOrder, teamhubJobID)
+	for len(s.jobOrder) > 256 {
+		oldest := s.jobOrder[0]
+		s.jobOrder[0] = ""
+		s.jobOrder = s.jobOrder[1:]
+		delete(s.jobs, oldest)
+	}
+
+	if teamhubArtifactID != "" && daemonArtifactID != "" {
+		s.artifacts[teamhubArtifactID] = ownedArtifactBinding{
+			scope:            scope,
+			daemonArtifactID: daemonArtifactID,
+			createdAt:        now,
+		}
+		s.artifactOrder = append(s.artifactOrder, teamhubArtifactID)
+		for len(s.artifactOrder) > 256 {
+			oldest := s.artifactOrder[0]
+			s.artifactOrder[0] = ""
+			s.artifactOrder = s.artifactOrder[1:]
+			delete(s.artifacts, oldest)
+		}
+	}
+}
+
+func (s *Service) lookupJob(scope OwnerScope, jobID string) (ownedJobBinding, bool) {
+	now := s.now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneOwnershipLocked(now)
+	b, ok := s.jobs[jobID]
+	if !ok || b.scope != scope {
+		return ownedJobBinding{}, false
+	}
+	return b, true
+}
+
+func (s *Service) lookupArtifact(scope OwnerScope, artifactID string) (ownedArtifactBinding, bool) {
+	now := s.now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneOwnershipLocked(now)
+	b, ok := s.artifacts[artifactID]
+	if !ok || b.scope != scope {
+		return ownedArtifactBinding{}, false
+	}
+	return b, true
+}
+
+func (s *Service) pruneOwnershipLocked(now time.Time) {
+	cutoff := now.Add(-s.ownershipTTL)
+	keptJobs := s.jobOrder[:0]
+	for _, id := range s.jobOrder {
+		b, ok := s.jobs[id]
+		if !ok || b.createdAt.Before(cutoff) {
+			delete(s.jobs, id)
+			continue
+		}
+		keptJobs = append(keptJobs, id)
+	}
+	s.jobOrder = keptJobs
+
+	keptArts := s.artifactOrder[:0]
+	for _, id := range s.artifactOrder {
+		b, ok := s.artifacts[id]
+		if !ok || b.createdAt.Before(cutoff) {
+			delete(s.artifacts, id)
+			continue
+		}
+		keptArts = append(keptArts, id)
+	}
+	s.artifactOrder = keptArts
+}
+
+func validateOwnerScope(scope OwnerScope) error {
+	if strings.TrimSpace(scope.TenantID) == "" || strings.TrimSpace(scope.AgentID) == "" {
+		return fmt.Errorf("%w: tenant and agent identity are required", ErrInvalidInput)
+	}
+	return nil
+}
+
+func validateGenerateRequest(req GenerateImageRequest) (GenerateImageRequest, error) {
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = PresetFlux2Klein4B
+	}
+	var matched *PresetInfo
+	for _, p := range CuratedPresets() {
+		if p.ModelID == model {
+			copyP := p
+			matched = &copyP
+			break
+		}
+	}
+	if matched == nil {
+		return GenerateImageRequest{}, fmt.Errorf("%w: unsupported local image model %q (supported: %s, %s)",
+			ErrInvalidInput, model, PresetFlux2Klein4B, PresetZImageTurbo)
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') {
+		return GenerateImageRequest{}, fmt.Errorf("%w: prompt must be non-empty UTF-8 up to %d characters", ErrInvalidInput, MaxPromptLength)
+	}
+	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') {
+		return GenerateImageRequest{}, fmt.Errorf("%w: negative_prompt is invalid", ErrInvalidInput)
+	}
+	width := req.Width
+	if width == 0 {
+		width = matched.DefaultWidth
+	}
+	height := req.Height
+	if height == 0 {
+		height = matched.DefaultHeight
+	}
+	if width < MinImageDimension || width > MaxImageDimension || width%16 != 0 {
+		return GenerateImageRequest{}, fmt.Errorf("%w: width must be between %d and %d and divisible by 16", ErrInvalidInput, MinImageDimension, MaxImageDimension)
+	}
+	if height < MinImageDimension || height > MaxImageDimension || height%16 != 0 {
+		return GenerateImageRequest{}, fmt.Errorf("%w: height must be between %d and %d and divisible by 16", ErrInvalidInput, MinImageDimension, MaxImageDimension)
+	}
+	steps := req.Steps
+	if steps == 0 {
+		steps = matched.DefaultSteps
+	}
+	if steps < 1 || steps > MaxInferenceSteps {
+		return GenerateImageRequest{}, fmt.Errorf("%w: steps must be between 1 and %d", ErrInvalidInput, MaxInferenceSteps)
+	}
+	if req.Guidance != nil && (*req.Guidance < 0 || *req.Guidance > 30) {
+		return GenerateImageRequest{}, fmt.Errorf("%w: guidance must be between 0 and 30", ErrInvalidInput)
+	}
+	if req.Seed != nil && *req.Seed < 0 {
+		return GenerateImageRequest{}, fmt.Errorf("%w: seed must be non-negative", ErrInvalidInput)
+	}
+	if len(req.ReferenceImageBytes) > 0 {
+		if !matched.SupportsEdit {
+			return GenerateImageRequest{}, fmt.Errorf("%w: model %q does not support reference image editing; use %s", ErrInvalidInput, matched.ModelID, PresetFlux2Klein4B)
+		}
+		if len(req.ReferenceImageBytes) > MaxReferenceImageBytes {
+			return GenerateImageRequest{}, fmt.Errorf("%w: reference image exceeds %d byte limit", ErrInvalidInput, MaxReferenceImageBytes)
+		}
+		if _, ok := detectImageMimeType(req.ReferenceImageBytes); !ok {
+			return GenerateImageRequest{}, fmt.Errorf("%w: reference image must be valid PNG, JPEG, or WebP bytes", ErrInvalidInput)
+		}
+	}
+	out := req
+	out.Model = matched.ModelID
+	out.Prompt = prompt
+	out.NegativePrompt = strings.TrimSpace(req.NegativePrompt)
+	out.Width = width
+	out.Height = height
+	out.Steps = steps
+	return out, nil
+}
+
+func buildDaemonGenerateRequest(ctx context.Context, endpoint, token string, req GenerateImageRequest) (*http.Request, error) {
+	if len(req.ReferenceImageBytes) > 0 {
+		var buf bytes.Buffer
+		writer := multipart.NewWriter(&buf)
+		fields := map[string]string{
+			"model":  req.Model,
+			"prompt": req.Prompt,
+			"width":  strconv.Itoa(req.Width),
+			"height": strconv.Itoa(req.Height),
+			"steps":  strconv.Itoa(req.Steps),
+		}
+		if req.NegativePrompt != "" {
+			fields["negative_prompt"] = req.NegativePrompt
+		}
+		if req.Guidance != nil {
+			fields["guidance"] = strconv.FormatFloat(*req.Guidance, 'f', -1, 64)
+		}
+		if req.Seed != nil {
+			fields["seed"] = strconv.FormatInt(*req.Seed, 10)
+		}
+		for k, v := range fields {
+			if err := writer.WriteField(k, v); err != nil {
+				return nil, err
+			}
+		}
+		part, err := writer.CreateFormFile("image", "reference.png")
+		if err != nil {
+			return nil, err
+		}
+		if _, err := part.Write(req.ReferenceImageBytes); err != nil {
+			return nil, err
+		}
+		if err := writer.Close(); err != nil {
+			return nil, err
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
+		if err != nil {
+			return nil, err
+		}
+		httpReq.Header.Set("Authorization", "Bearer "+token)
+		httpReq.Header.Set("Content-Type", writer.FormDataContentType())
+		return httpReq, nil
+	}
+
+	payload := map[string]any{
+		"model":  req.Model,
+		"prompt": req.Prompt,
+		"width":  req.Width,
+		"height": req.Height,
+		"steps":  req.Steps,
+	}
+	if req.NegativePrompt != "" {
+		payload["negative_prompt"] = req.NegativePrompt
+	}
+	if req.Guidance != nil {
+		payload["guidance"] = *req.Guidance
+	}
+	if req.Seed != nil {
+		payload["seed"] = *req.Seed
+	}
+	if req.DisallowSoftYield {
+		payload["disallow_soft_yield"] = true
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("Content-Type", "application/json")
+	return httpReq, nil
+}
+
+func parseDaemonError(resp *http.Response) error {
+	var envelope struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+	_ = json.Unmarshal(body, &envelope)
+	code := strings.TrimSpace(envelope.Error.Code)
+	msg := strings.TrimSpace(envelope.Error.Message)
+	if msg == "" {
+		msg = fmt.Sprintf("Local media gateway returned HTTP %d.", resp.StatusCode)
+	}
+	switch code {
+	case "LOCAL_MEDIA_NOT_INSTALLED":
+		return &UpstreamError{Sentinel: ErrNotInstalled, Code: code, Message: msg}
+	case "INVALID_INPUT":
+		return &UpstreamError{Sentinel: ErrInvalidInput, Code: code, Message: msg}
+	case "MEMORY_BUDGET_EXCEEDED", "SOFT_YIELD_DISALLOWED":
+		return &UpstreamError{Sentinel: ErrBudgetExceeded, Code: code, Message: msg}
+	case "NOT_FOUND":
+		return &UpstreamError{Sentinel: ErrNotFound, Code: code, Message: msg}
+	default:
+		if resp.StatusCode == http.StatusServiceUnavailable {
+			return &UpstreamError{Sentinel: ErrUnavailable, Code: "LOCAL_MEDIA_UNAVAILABLE", Message: msg}
+		}
+		return &UpstreamError{Sentinel: ErrUpstreamFailed, Code: "LOCAL_MEDIA_FAILED", Message: msg}
+	}
+}
+
+func validatedLoopbackURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme != "http" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return ""
+	}
+	host := parsed.Hostname()
+	port := parsed.Port()
+	if host == "" || port == "" {
+		return ""
+	}
+	if !strings.EqualFold(host, "localhost") {
+		ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "["))
+		if ip == nil || !ip.IsLoopback() {
+			return ""
+		}
+	}
+	return strings.TrimRight(parsed.Scheme+"://"+parsed.Host+parsed.Path, "/")
+}
+
+// DetectImageMimeType inspects magic bytes and returns image/png, image/jpeg,
+// or image/webp when recognized.
+func DetectImageMimeType(data []byte) (string, bool) {
+	return detectImageMimeType(data)
+}
+
+func detectImageMimeType(data []byte) (string, bool) {
+	if len(data) >= 8 &&
+		data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
+		data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A {
+		return "image/png", true
+	}
+	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return "image/jpeg", true
+	}
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return "image/webp", true
+	}
+	return "", false
+}
+
+func randomID(prefix string) (string, error) {
+	buf := make([]byte, 12)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(buf), nil
+}
