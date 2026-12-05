@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -17,6 +19,26 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
+
+var (
+	googleSecretValuePattern = regexp.MustCompile(`(?i)(?:\bya29\.[0-9A-Za-z._-]{12,}|\b1//[0-9A-Za-z_-]{12,}|\bGOCSPX-[0-9A-Za-z_-]{12,}|\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*|(?:access_token|refresh_token|client_secret|id_token|code_verifier)\s*[:=]\s*["']?[^\s"',;&}{]{6,})`)
+)
+
+func containsControlChar(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactSensitiveText scrubs OAuth access tokens, refresh tokens, client
+// secrets, and Bearer credentials from error/telemetry strings before logging,
+// persisting, or returning them to callers.
+func RedactSensitiveText(raw string) string {
+	return googleSecretValuePattern.ReplaceAllString(raw, "[redacted]")
+}
 
 // ComposioConnectionLister reads existing Composio-managed connections for an
 // account so Direct Google OAuth status accurately reflects coexistence.
@@ -252,7 +274,16 @@ func applyTelemetryUpdate(cfg *StoredConfig, update TelemetryUpdate) {
 }
 
 func sanitizeTelemetryString(raw string, maxRunes int) string {
-	cleaned := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(raw, "\r", " "), "\n", " "), "\x00", ""))
+	redacted := RedactSensitiveText(raw)
+	cleaned := strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r == '\x00' {
+			return -1
+		}
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, redacted))
 	if utf8.RuneCountInString(cleaned) <= maxRunes {
 		return cleaned
 	}
@@ -283,7 +314,7 @@ func (s *Service) SaveConfig(ctx context.Context, tenantID, accountID string, re
 		return httpapi.GoogleDirectOAuthConfigView{}, err
 	}
 	clientID := strings.TrimSpace(req.ClientId)
-	if clientID == "" || len(clientID) > 512 || strings.ContainsAny(clientID, " \t\r\n\x00") {
+	if clientID == "" || len(clientID) > 512 || strings.ContainsAny(clientID, " \t") || containsControlChar(clientID) {
 		return httpapi.GoogleDirectOAuthConfigView{}, fmt.Errorf("%w: client_id must be a non-empty OAuth client identifier", ErrInvalid)
 	}
 	scopes, err := NormalizeScopes(req.Scopes)
@@ -306,11 +337,14 @@ func (s *Service) SaveConfig(ctx context.Context, tenantID, accountID string, re
 		authMode = existing.AuthMode
 	}
 
-	ciphertext := existing.ClientSecretCiphertext
+	// Only pass non-empty ciphertext when a new ClientSecret is explicitly supplied;
+	// leaving it nil lets Upsert preserve the latest stored ciphertext atomically
+	// under concurrent saves so a scopes-only update cannot clobber a concurrent rotation.
+	var ciphertext []byte
 	if req.ClientSecret != nil {
 		secret := strings.TrimSpace(*req.ClientSecret)
 		if secret != "" {
-			if len(secret) > 512 || strings.ContainsAny(secret, "\r\n\x00") {
+			if len(secret) > 512 || containsControlChar(secret) {
 				return httpapi.GoogleDirectOAuthConfigView{}, fmt.Errorf("%w: client_secret is invalid", ErrInvalid)
 			}
 			if s.box == nil {
@@ -337,7 +371,7 @@ func (s *Service) SaveConfig(ctx context.Context, tenantID, accountID string, re
 	accountEmail := existing.AccountEmail
 	if req.AccountEmail != nil {
 		email := strings.TrimSpace(*req.AccountEmail)
-		if len(email) > 320 || strings.ContainsAny(email, "\r\n\x00") {
+		if len(email) > 320 || containsControlChar(email) {
 			return httpapi.GoogleDirectOAuthConfigView{}, fmt.Errorf("%w: invalid account_email", ErrInvalid)
 		}
 		accountEmail = email
@@ -352,10 +386,10 @@ func (s *Service) SaveConfig(ctx context.Context, tenantID, accountID string, re
 	lastError := existing.LastError
 	if req.LastError != nil {
 		msg := strings.TrimSpace(*req.LastError)
-		if len(msg) > 500 || strings.ContainsAny(msg, "\r\n\x00") {
+		if len(msg) > 500 || containsControlChar(msg) {
 			return httpapi.GoogleDirectOAuthConfigView{}, fmt.Errorf("%w: invalid last_error", ErrInvalid)
 		}
-		lastError = msg
+		lastError = RedactSensitiveText(msg)
 	} else if status == httpapi.GoogleDirectOAuthStatusConnected || status == httpapi.GoogleDirectOAuthStatusConfigured {
 		lastError = ""
 	}
@@ -569,7 +603,10 @@ func (r *pgRepository) Upsert(ctx context.Context, cfg StoredConfig) (StoredConf
 	if err != nil {
 		return StoredConfig{}, err
 	}
-	var updatedAt time.Time
+	var (
+		persistedSecret []byte
+		updatedAt       time.Time
+	)
 	err = r.pool.QueryRow(ctx, `
 		INSERT INTO public.google_direct_oauth_configs (
 			tenant_id, account_id, auth_mode, client_id, client_secret_ciphertext,
@@ -578,20 +615,25 @@ func (r *pgRepository) Upsert(ctx context.Context, cfg StoredConfig) (StoredConf
 		ON CONFLICT (tenant_id, account_id) DO UPDATE SET
 			auth_mode = EXCLUDED.auth_mode,
 			client_id = EXCLUDED.client_id,
-			client_secret_ciphertext = EXCLUDED.client_secret_ciphertext,
+			client_secret_ciphertext = CASE
+				WHEN EXCLUDED.client_secret_ciphertext IS NOT NULL AND octet_length(EXCLUDED.client_secret_ciphertext) > 0
+				THEN EXCLUDED.client_secret_ciphertext
+				ELSE google_direct_oauth_configs.client_secret_ciphertext
+			END,
 			scopes_json = EXCLUDED.scopes_json,
 			status = EXCLUDED.status,
 			account_email = EXCLUDED.account_email,
 			token_expires_at = EXCLUDED.token_expires_at,
 			last_error = EXCLUDED.last_error,
 			updated_at = clock_timestamp()
-		RETURNING updated_at
+		RETURNING client_secret_ciphertext, updated_at
 	`, cfg.TenantID, cfg.AccountID, string(cfg.AuthMode), cfg.ClientID, cfg.ClientSecretCiphertext,
 		string(scopesJSON), string(cfg.Status), cfg.AccountEmail, cfg.TokenExpiresAt, cfg.LastError,
-	).Scan(&updatedAt)
+	).Scan(&persistedSecret, &updatedAt)
 	if err != nil {
 		return StoredConfig{}, err
 	}
+	cfg.ClientSecretCiphertext = persistedSecret
 	cfg.UpdatedAt = updatedAt.UTC()
 	return cfg, nil
 }
@@ -668,8 +710,14 @@ func (m *MemoryRepository) Upsert(_ context.Context, cfg StoredConfig) (StoredCo
 	if cfg.UpdatedAt.IsZero() {
 		cfg.UpdatedAt = time.Now().UTC()
 	}
+	key := cfg.TenantID + ":" + cfg.AccountID
 	stored := cloneStoredConfig(cfg)
-	m.records[cfg.TenantID+":"+cfg.AccountID] = stored
+	if len(stored.ClientSecretCiphertext) == 0 {
+		if existing, ok := m.records[key]; ok && len(existing.ClientSecretCiphertext) > 0 {
+			stored.ClientSecretCiphertext = append([]byte(nil), existing.ClientSecretCiphertext...)
+		}
+	}
+	m.records[key] = stored
 	return cloneStoredConfig(stored), nil
 }
 

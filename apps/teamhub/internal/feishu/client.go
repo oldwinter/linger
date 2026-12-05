@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // mailboxPath is the owner's own mailbox, the only API path a Computer runs.
@@ -301,10 +303,32 @@ func (m Mailbox) StartLogin(ctx context.Context, id string) (Login, error) {
 	}
 	link, _ := result["verification_url"].(string)
 	expiresIn := integer(result["expires_in"])
-	if link == "" || expiresIn <= 0 {
-		return Login{}, &ComputerError{Status: "failed", Detail: "lark-cli started no login"}
+	if !isSafeFeishuLoginURL(link) || expiresIn <= 0 {
+		return Login{}, &ComputerError{Status: "failed", Detail: "lark-cli started no valid login"}
 	}
-	return Login{URL: link, ExpiresAt: time.Now().Add(time.Duration(expiresIn) * time.Second)}, nil
+	return Login{URL: strings.TrimSpace(link), ExpiresAt: time.Now().Add(time.Duration(expiresIn) * time.Second)}, nil
+}
+
+var loginHostDomains = []string{"feishu.cn", "larksuite.com", "larkoffice.com", "feishu.net"}
+
+func isSafeFeishuLoginURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 {
+		return false
+	}
+	for _, r := range trimmed {
+		if unicode.IsControl(r) {
+			return false
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil || (parsed.Port() != "" && parsed.Port() != "443") {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	return slices.ContainsFunc(loginHostDomains, func(domain string) bool {
+		return host == domain || strings.HasSuffix(host, "."+domain)
+	})
 }
 
 // LoginState is where a started login stands.

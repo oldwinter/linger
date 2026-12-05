@@ -20,13 +20,14 @@ func (a *App) receiveExternalChannelCallback(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "External channel callback body is required")
 		return
 	}
-	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, externalchannel.MaxInboundBodyBytes+1))
+	rawBody, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, externalchannel.MaxInboundBodyBytes))
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Callback payload exceeds the 1 MiB limit")
+			return
+		}
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Failed to read callback body")
-		return
-	}
-	if len(rawBody) > externalchannel.MaxInboundBodyBytes {
-		a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Callback payload exceeds the 1 MiB limit")
 		return
 	}
 	provider, err := externalchannel.ParseProvider(c.Param("provider"))

@@ -229,7 +229,7 @@ func (s *Service) checkedCanvasSource(ctx context.Context, connection externalso
 	if err != nil {
 		return canvasSend{}, &Error{Code: "invalid_input", Message: "The email canvas could not be checked. Update the " + name + " draft from the canvas and request a new confirmation before sending.", cause: err}
 	}
-	if current != saved.SourceDigest || (action.CanvasSourceDigest != "" && current != action.CanvasSourceDigest) {
+	if !digestsEqual(current, saved.SourceDigest) || (action.CanvasSourceDigest != "" && !digestsEqual(current, action.CanvasSourceDigest)) {
 		return canvasSend{}, &Error{Code: "invalid_input", Message: "The email canvas changed after the " + name + " draft was saved. Update that draft with " + command + " and request a new send confirmation; the old draft was not sent.", Issues: []Issue{{Path: "draft_id", Code: "canvas_draft_stale", Message: "Update the draft from the current canvas, including its attachments, before sending."}}}
 	}
 	return canvasSend{digest: current, documentID: saved.DocumentID}, nil

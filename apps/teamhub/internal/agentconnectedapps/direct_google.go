@@ -838,7 +838,7 @@ func (t *directGoogleToolkit) ExecuteConfirmedTool(
 	if confirmed.ConnectionID != connection.ID || !strings.EqualFold(strings.TrimSpace(confirmed.ToolSlug), strings.TrimSpace(slug)) {
 		return composio.ToolExecution{}, directgoogle.ErrDigestMismatch
 	}
-	if expectedArgs != nil && digestOf(confirmed.Arguments) != digestOf(expectedArgs) {
+	if expectedArgs != nil && !digestsEqual(digestOf(confirmed.Arguments), digestOf(expectedArgs)) {
 		return composio.ToolExecution{}, directgoogle.ErrDigestMismatch
 	}
 	res, err := bridge.ExecuteConfirmedTool(ctx, directgoogle.ExecuteConfirmedRequest{

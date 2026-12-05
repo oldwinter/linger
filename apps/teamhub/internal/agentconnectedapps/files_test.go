@@ -56,3 +56,22 @@ func TestTransferFilePutsTheBytesOnlyWhereTheProviderSaid(t *testing.T) {
 		t.Fatal("a redirect was followed")
 	}
 }
+
+func TestValidateFileUploadTargetURLBlocksSSRF(t *testing.T) {
+	for _, bad := range []string{
+		"http://s3.amazonaws.com/bucket/key",
+		"https://127.0.0.1/upload",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://10.0.0.8/upload",
+		"https://upload.internal/bucket/key",
+		"https://user:pass@s3.amazonaws.com/bucket/key",
+		"https://s3.amazonaws.com/bucket/key#frag",
+	} {
+		if _, err := validateFileUploadTargetURL(bad); err == nil {
+			t.Errorf("validateFileUploadTargetURL accepted SSRF/unsafe URL %q", bad)
+		}
+	}
+	if _, err := validateFileUploadTargetURL("https://s3.amazonaws.com/bucket/key?X-Amz-Signature=abc"); err != nil {
+		t.Fatalf("valid public HTTPS upload URL rejected: %v", err)
+	}
+}

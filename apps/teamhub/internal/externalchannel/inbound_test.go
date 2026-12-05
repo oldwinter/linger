@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"strconv"
 	"testing"
@@ -81,4 +82,132 @@ func TestVerifyInboundSignatureAndParsing(t *testing.T) {
 	if !parsedLin.DirectTrigger || parsedLin.ThreadID != "ENG-101" || parsedLin.ExternalUserID != "usr_1" {
 		t.Fatalf("unexpected Linear event: %+v", parsedLin)
 	}
+}
+
+func TestVerifyInboundSignatureAndParsingWave15BHardening(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1_750_000_000, 0).UTC()
+	secret := "ec_sec_" + "0123456789abcdef"
+
+	signBody := func(body []byte) string {
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write(body)
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+
+	t.Run("linear malformed, null, non-positive, and duplicate webhookTimestamp fail closed", func(t *testing.T) {
+		fresh := strconv.FormatInt(now.UnixMilli(), 10)
+		stale := strconv.FormatInt(now.Add(-20*time.Minute).UnixMilli(), 10)
+		for _, badBody := range [][]byte{
+			[]byte(`{"type":"Issue","webhookTimestamp":"not-a-number"}`),
+			[]byte(`{"type":"Issue","webhookTimestamp":12345.67}`),
+			[]byte(`{"type":"Issue","webhookTimestamp":null}`),
+			[]byte(`{"type":"Issue","webhookTimestamp":0}`),
+			[]byte(`{"type":"Issue","webhookTimestamp":-5}`),
+			[]byte(`{"type":"Issue","webhookTimestamp":` + stale + `,"webhookTimestamp":` + fresh + `}`),
+			[]byte(`{"type":"Issue","webhookTimestamp":` + fresh + `,"webhookTimestamp":` + stale + `}`),
+		} {
+			hdr := http.Header{"Linear-Signature": []string{signBody(badBody)}}
+			if err := VerifyInboundSignature(ProviderLinear, secret, hdr, badBody, now, DefaultReplayWindow); !errors.Is(err, ErrSignatureInvalid) {
+				t.Errorf("Linear body=%s got err=%v, want ErrSignatureInvalid", string(badBody), err)
+			}
+		}
+	})
+
+	t.Run("duplicate smuggled signature headers fail closed", func(t *testing.T) {
+		body := []byte(`{"ok":true}`)
+		tsStr := strconv.FormatInt(now.Unix(), 10)
+		mac := hmac.New(sha256.New, []byte(secret))
+		mac.Write([]byte("v0:" + tsStr + ":"))
+		mac.Write(body)
+
+		slackHdr := http.Header{}
+		slackHdr.Add("X-Slack-Request-Timestamp", tsStr)
+		slackHdr.Add("X-Slack-Request-Timestamp", strconv.FormatInt(now.Add(-15*time.Minute).Unix(), 10))
+		slackHdr.Set("X-Slack-Signature", "v0="+hex.EncodeToString(mac.Sum(nil)))
+		if err := VerifyInboundSignature(ProviderSlack, secret, slackHdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("duplicate Slack timestamp header err=%v, want ErrSignatureInvalid", err)
+		}
+
+		ghHdr := http.Header{}
+		ghHdr.Add("X-Hub-Signature-256", "sha256="+signBody(body))
+		ghHdr.Add("X-Hub-Signature-256", "sha256=0000000000000000000000000000000000000000000000000000000000000000")
+		if err := VerifyInboundSignature(ProviderGitHub, secret, ghHdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("duplicate GitHub signature header err=%v, want ErrSignatureInvalid", err)
+		}
+	})
+
+	t.Run("linear ignores integration, bot, and self actors", func(t *testing.T) {
+		for _, actorType := range []string{"integration", "bot", "application", "oauthClient"} {
+			body := []byte(`{"type":"Comment","organizationId":"org_1","actor":{"id":"u1","name":"Bot","type":"` + actorType + `"},"data":{"id":"c1","body":"@triage hi","issue":{"identifier":"ENG-1"}}}`)
+			parsed, err := ParseInboundEvent(ProviderLinear, "org_1", "bot_id_1", "triage", nil, body)
+			if err != nil || !parsed.Ignore {
+				t.Errorf("actor.type=%q: expected ignored, got %+v err=%v", actorType, parsed, err)
+			}
+		}
+		selfBody := []byte(`{"type":"Comment","organizationId":"org_1","actor":{"id":"bot_id_1","name":"Self","type":"user"},"data":{"id":"c2","body":"@triage echo","issue":{"identifier":"ENG-1"}}}`)
+		parsedSelf, err := ParseInboundEvent(ProviderLinear, "org_1", "bot_id_1", "triage", nil, selfBody)
+		if err != nil || !parsedSelf.Ignore || parsedSelf.IgnoreReason != "self_sender" {
+			t.Fatalf("expected Linear self_sender ignored, got %+v err=%v", parsedSelf, err)
+		}
+	})
+
+	t.Run("mention handle matching rejects email addresses and prefix collisions", func(t *testing.T) {
+		if matchesMentionHandle("Email alice@codebot.com about this", "codebot") {
+			t.Error("email domain should not match @codebot")
+		}
+		if matchesMentionHandle("Ping @codebot2 or @codebot-staging", "codebot") {
+			t.Error("prefix-colliding handle should not match @codebot")
+		}
+		if matchesMentionHandle("Contact bob@example.com for access", "") {
+			t.Error("email address should not trigger generic @ mention")
+		}
+		for _, valid := range []string{"@codebot please check", "Hey (@codebot), thoughts?", "cc @codebot:"} {
+			if !matchesMentionHandle(valid, "codebot") {
+				t.Errorf("valid mention %q did not match @codebot", valid)
+			}
+		}
+	})
+
+	t.Run("workspace binding isolation blocks cross-workspace and cross-org events", func(t *testing.T) {
+		if !workspaceMatchesBinding(ProviderSlack, "T01", "T01") {
+			t.Error("matching Slack team should pass")
+		}
+		if workspaceMatchesBinding(ProviderSlack, "T01", "T99") {
+			t.Error("mismatched Slack team must fail")
+		}
+		if workspaceMatchesBinding(ProviderLinear, "org_1", "org_2") {
+			t.Error("mismatched Linear org must fail")
+		}
+		if !workspaceMatchesBinding(ProviderGitHub, "acme/core", "Acme/Core") {
+			t.Error("case-insensitive matching GitHub repo should pass")
+		}
+		if !workspaceMatchesBinding(ProviderGitHub, "acme", "acme/core") {
+			t.Error("org-level GitHub binding should match org repo")
+		}
+		if workspaceMatchesBinding(ProviderGitHub, "acme", "acme-evil/core") {
+			t.Error("org-level GitHub binding must not match prefix-colliding org")
+		}
+		if workspaceMatchesBinding(ProviderGitHub, "acme/core", "acme/other") {
+			t.Error("repo-level GitHub binding must not match sibling repo")
+		}
+	})
+
+	t.Run("sanitizeExternalURL blocks javascript, data, file, userinfo, and control chars", func(t *testing.T) {
+		for _, bad := range []string{
+			"javascript:alert(1)",
+			"JAVASCRIPT:alert(1)",
+			"data:text/html,<script>alert(1)</script>",
+			"file:///etc/passwd",
+			"https://user:pass@github.com/acme/repo/issues/1",
+			"https://github.com/acme/repo\nX-Injected: 1",
+		} {
+			if got := sanitizeExternalURL(bad); got != "" {
+				t.Errorf("sanitizeExternalURL(%q) = %q, want empty", bad, got)
+			}
+		}
+		if got := sanitizeExternalURL("https://github.com/acme/core/issues/77"); got != "https://github.com/acme/core/issues/77" {
+			t.Errorf("valid external URL rejected: %q", got)
+		}
+	})
 }

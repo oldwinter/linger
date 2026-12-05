@@ -24,13 +24,14 @@ func (a *App) receiveInboundWebhook(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Webhook request body is required")
 		return
 	}
-	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, webhook.MaxInboundBodyBytes+1))
+	rawBody, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, webhook.MaxInboundBodyBytes))
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Webhook payload exceeds the 1 MiB limit")
+			return
+		}
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Failed to read webhook request body")
-		return
-	}
-	if len(rawBody) > webhook.MaxInboundBodyBytes {
-		a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Webhook payload exceeds the 1 MiB limit")
 		return
 	}
 	result, err := a.webhooks.Receive(c.Request.Context(), webhook.ReceiveInput{
@@ -107,6 +108,11 @@ func (a *App) updateTenantWebhook(c *gin.Context) {
 	}
 	payload, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, webhookManagementMaxBytes))
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Webhook update payload exceeds the maximum size limit")
+			return
+		}
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Webhook update input is invalid")
 		return
 	}
@@ -250,6 +256,11 @@ func (a *App) updateAgentWebhook(c *gin.Context) {
 	}
 	payload, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, webhookManagementMaxBytes))
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook update request exceeds maximum size limit")
+			return
+		}
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubapi.AgentApiErrorCodeInvalidInput, "Webhook update request is invalid")
 		return
 	}

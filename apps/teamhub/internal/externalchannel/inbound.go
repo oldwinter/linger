@@ -1,6 +1,7 @@
 package externalchannel
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -48,9 +49,9 @@ func VerifyInboundSignature(
 	}
 	switch provider {
 	case ProviderSlack:
-		tsRaw := strings.TrimSpace(headers.Get("X-Slack-Request-Timestamp"))
-		sigRaw := strings.TrimSpace(headers.Get("X-Slack-Signature"))
-		if tsRaw == "" || sigRaw == "" {
+		tsRaw, okTS := singleInboundHeaderValue(headers, "X-Slack-Request-Timestamp")
+		sigRaw, okSig := singleInboundHeaderValue(headers, "X-Slack-Signature")
+		if !okTS || !okSig || tsRaw == "" || sigRaw == "" {
 			return ErrSignatureInvalid
 		}
 		secs, err := strconv.ParseInt(tsRaw, 10, 64)
@@ -75,7 +76,10 @@ func VerifyInboundSignature(
 		}
 		return nil
 	case ProviderGitHub:
-		sigRaw := strings.TrimSpace(headers.Get("X-Hub-Signature-256"))
+		sigRaw, okSig := singleInboundHeaderValue(headers, "X-Hub-Signature-256")
+		if !okSig {
+			return ErrSignatureInvalid
+		}
 		hexSig, ok := cutPrefixFold(sigRaw, "sha256=")
 		if !ok {
 			return ErrSignatureInvalid
@@ -91,8 +95,8 @@ func VerifyInboundSignature(
 		}
 		return nil
 	case ProviderLinear:
-		sigRaw := strings.TrimSpace(headers.Get("Linear-Signature"))
-		if sigRaw == "" {
+		sigRaw, okSig := singleInboundHeaderValue(headers, "Linear-Signature")
+		if !okSig || sigRaw == "" {
 			return ErrSignatureInvalid
 		}
 		if trimmed, ok := cutPrefixFold(sigRaw, "sha256="); ok {
@@ -107,25 +111,90 @@ func VerifyInboundSignature(
 		if !hmac.Equal(mac.Sum(nil), got) {
 			return ErrSignatureInvalid
 		}
-		var body struct {
-			WebhookTimestamp *int64 `json:"webhookTimestamp"`
-		}
-		if json.Unmarshal(rawBody, &body) == nil && body.WebhookTimestamp != nil {
-			ts := *body.WebhookTimestamp
-			var tsTime time.Time
-			if ts > 1_000_000_000_000 {
-				tsTime = time.UnixMilli(ts)
-			} else {
-				tsTime = time.Unix(ts, 0)
-			}
-			if !withinWindow(tsTime, now, replayWindow) {
-				return ErrSignatureInvalid
-			}
+		if err := validateLinearInboundTimestamp(rawBody, now, replayWindow); err != nil {
+			return err
 		}
 		return nil
 	default:
 		return ErrInvalid
 	}
+}
+
+// validateLinearInboundTimestamp fails closed whenever webhookTimestamp is
+// present in the top-level JSON object and is null, malformed, non-positive,
+// duplicated, or outside the replay window.
+func validateLinearInboundTimestamp(rawBody []byte, now time.Time, replayWindow time.Duration) error {
+	values, malformed := extractTopLevelJSONField(rawBody, "webhookTimestamp")
+	if malformed || len(values) > 1 {
+		return ErrSignatureInvalid
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	trimmed := strings.TrimSpace(string(values[0]))
+	if trimmed == "" || trimmed == "null" {
+		return ErrSignatureInvalid
+	}
+	ts, parseErr := strconv.ParseInt(trimmed, 10, 64)
+	if parseErr != nil || ts <= 0 {
+		return ErrSignatureInvalid
+	}
+	var tsTime time.Time
+	if ts >= 1_000_000_000_000 {
+		tsTime = time.UnixMilli(ts).UTC()
+	} else {
+		tsTime = time.Unix(ts, 0).UTC()
+	}
+	if !withinWindow(tsTime, now, replayWindow) {
+		return ErrSignatureInvalid
+	}
+	return nil
+}
+
+func extractTopLevelJSONField(rawBody []byte, targetKey string) ([]json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.UseNumber()
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, false
+	}
+	var found []json.RawMessage
+	for dec.More() {
+		keyTok, keyErr := dec.Token()
+		if keyErr != nil {
+			return found, false
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return found, false
+		}
+		var rawVal json.RawMessage
+		if decErr := dec.Decode(&rawVal); decErr != nil {
+			if key == targetKey {
+				return found, true
+			}
+			return found, false
+		}
+		if key == targetKey {
+			found = append(found, rawVal)
+		}
+	}
+	return found, false
+}
+
+func singleInboundHeaderValue(headers http.Header, name string) (string, bool) {
+	vals := headers.Values(name)
+	if len(vals) > 1 {
+		return "", false
+	}
+	if len(vals) == 0 {
+		return "", true
+	}
+	return strings.TrimSpace(vals[0]), true
 }
 
 // ParseInboundEvent extracts a normalized ParsedEvent from a verified Slack,
@@ -142,7 +211,7 @@ func ParseInboundEvent(
 	case ProviderGitHub:
 		return parseGitHubEvent(bindingWorkspaceID, botHandle, headers, rawBody)
 	case ProviderLinear:
-		return parseLinearEvent(bindingWorkspaceID, botHandle, rawBody)
+		return parseLinearEvent(bindingWorkspaceID, botID, botHandle, rawBody)
 	default:
 		return ParsedEvent{}, ErrInvalid
 	}
@@ -313,7 +382,7 @@ func parseGitHubEvent(defaultWorkspaceID, botHandle string, headers http.Header,
 	}, nil
 }
 
-func parseLinearEvent(defaultWorkspaceID, botHandle string, rawBody []byte) (ParsedEvent, error) {
+func parseLinearEvent(defaultWorkspaceID, botID, botHandle string, rawBody []byte) (ParsedEvent, error) {
 	var payload struct {
 		Type           string `json:"type"`
 		Action         string `json:"action"`
@@ -353,7 +422,8 @@ func parseLinearEvent(defaultWorkspaceID, botHandle string, rawBody []byte) (Par
 	if err := json.Unmarshal(rawBody, &payload); err != nil {
 		return ParsedEvent{}, ErrInvalid
 	}
-	if strings.EqualFold(payload.Actor.Type, "application") || strings.EqualFold(payload.Actor.Type, "oauthClient") {
+	switch strings.ToLower(strings.TrimSpace(payload.Actor.Type)) {
+	case "application", "oauthclient", "integration", "bot":
 		return ParsedEvent{Provider: ProviderLinear, Ignore: true, IgnoreReason: "bot_actor"}, nil
 	}
 	workspaceID := strings.TrimSpace(payload.OrganizationID)
@@ -385,6 +455,9 @@ func parseLinearEvent(defaultWorkspaceID, botHandle string, rawBody []byte) (Par
 	}
 	if workspaceID == "" || threadID == "" || userID == "" {
 		return ParsedEvent{Provider: ProviderLinear, Ignore: true, IgnoreReason: "missing_linear_coordinates"}, nil
+	}
+	if botID != "" && userID == botID {
+		return ParsedEvent{Provider: ProviderLinear, Ignore: true, IgnoreReason: "self_sender"}, nil
 	}
 	if displayName == "" {
 		displayName = userID
@@ -433,10 +506,44 @@ func parseLinearEvent(defaultWorkspaceID, botHandle string, rawBody []byte) (Par
 func matchesMentionHandle(body, botHandle string) bool {
 	handle := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(botHandle)), "@")
 	lower := strings.ToLower(body)
-	if handle != "" {
-		return strings.Contains(lower, "@"+handle)
+	if handle == "" {
+		for i := 0; i < len(lower); i++ {
+			if lower[i] != '@' {
+				continue
+			}
+			if i > 0 && isMentionPrevChar(lower[i-1]) {
+				continue
+			}
+			if i+1 < len(lower) && isMentionHandleChar(lower[i+1]) {
+				return true
+			}
+		}
+		return false
 	}
-	return strings.Contains(lower, "@")
+	needle := "@" + handle
+	for offset := 0; offset < len(lower); {
+		idx := strings.Index(lower[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(needle)
+		prevOK := start == 0 || !isMentionPrevChar(lower[start-1])
+		nextOK := end == len(lower) || !isMentionHandleChar(lower[end])
+		if prevOK && nextOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+func isMentionPrevChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '+' || b == '-'
+}
+
+func isMentionHandleChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
 }
 
 func decodeHexSHA256(raw string) ([]byte, error) {

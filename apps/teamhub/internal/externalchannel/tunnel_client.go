@@ -576,7 +576,7 @@ func (c *TunnelClient) runWSSession(ctx context.Context, conn *websocket.Conn) (
 		switch frame.Type {
 		case "envelope":
 			env := frame.Envelope
-			if strings.TrimSpace(env.EnvelopeID) == "" || len(env.Payload) > MaxInboundBodyBytes {
+			if !c.shouldProcessEnvelope(env) {
 				continue
 			}
 			// Two-phase ACK: durably ingest BEFORE acknowledging the envelope.
@@ -668,7 +668,7 @@ func (c *TunnelClient) runPollSession(ctx context.Context, until time.Time) erro
 			if ctx.Err() != nil {
 				break
 			}
-			if strings.TrimSpace(env.EnvelopeID) == "" {
+			if !c.shouldProcessEnvelope(env) {
 				continue
 			}
 			// Two-phase ACK: durably ingest BEFORE acknowledging the envelope.
@@ -693,6 +693,31 @@ func (c *TunnelClient) runPollSession(ctx context.Context, until time.Time) erro
 			}
 		}
 	}
+}
+
+// shouldProcessEnvelope enforces host binding, payload bounds, and expiry
+// before an envelope from Relay WS or HTTP poll enters local ingestion.
+func (c *TunnelClient) shouldProcessEnvelope(env TunnelEnvelope) bool {
+	if strings.TrimSpace(env.EnvelopeID) == "" || len(env.Payload) > MaxInboundBodyBytes {
+		return false
+	}
+	if host := strings.TrimSpace(env.HostID); host != "" && host != c.hostID {
+		c.logger.Warn("externalchannel.tunnel.envelope_host_mismatch",
+			"expected_host_id", c.hostID,
+			"envelope_host_id", host,
+			"envelope_id", env.EnvelopeID,
+		)
+		return false
+	}
+	if !env.ExpiresAt.IsZero() && time.Now().After(env.ExpiresAt) {
+		c.logger.Warn("externalchannel.tunnel.envelope_expired",
+			"host_id", c.hostID,
+			"envelope_id", env.EnvelopeID,
+			"expires_at", env.ExpiresAt.UTC().Format(time.RFC3339),
+		)
+		return false
+	}
+	return true
 }
 
 // syncRoutes reconciles active local channel routes with Relay connector-ingress.

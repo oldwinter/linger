@@ -274,7 +274,12 @@ func (m Mailbox) DownloadAttachment(ctx context.Context, messageID, attachmentID
 	if err != nil {
 		return nil, err
 	}
-	downloads := *m.downloads
+	var downloads http.Client
+	if m.downloads != nil {
+		downloads = *m.downloads
+	} else {
+		downloads = http.Client{Timeout: 60 * time.Second}
+	}
 	downloads.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if len(via) >= maxAttachmentRedirects || !attachmentHost(next.URL) {
 			return errors.New("the Feishu attachment link redirected away from Feishu")

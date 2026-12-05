@@ -90,6 +90,7 @@ func BuildArchive(source ExportSource) (ExportResult, error) {
 				return ExportResult{}, fmt.Errorf("%w: invalid skill directory name %q", ErrUnsafeArchivePath, skillName)
 			}
 			hasSkillMD := false
+			staged := make(map[string][]byte, len(skillEntry.Files))
 			for relPath, content := range skillEntry.Files {
 				normRel, err := normalizeSafeRelativePath(relPath)
 				if err != nil {
@@ -106,9 +107,12 @@ func BuildArchive(source ExportSource) (ExportResult, error) {
 				if normRel == "SKILL.md" {
 					hasSkillMD = true
 				}
-				files["skills/"+skillName+"/"+normRel] = append([]byte(nil), content...)
+				staged["skills/"+skillName+"/"+normRel] = append([]byte(nil), content...)
 			}
 			if hasSkillMD {
+				for pathKey, content := range staged {
+					files[pathKey] = content
+				}
 				skillNames = append(skillNames, skillName)
 			}
 		}
@@ -192,6 +196,18 @@ func BuildArchive(source ExportSource) (ExportResult, error) {
 				})
 				continue
 			}
+			trimmedURL := strings.TrimSpace(raw.URL)
+			// Only strip non-portable (e.g., loopback/private/http) MCP URLs when
+			// they do not carry embedded credentials or secret params; secret-bearing
+			// URLs proceed to the hard secret scanner below so export blocks explicitly.
+			if err := validatePortableHTTPURL(trimmedURL); err != nil && len(ScanContent(MCPServersFilename, trimmedURL)) == 0 {
+				stripped = append(stripped, StrippedItem{
+					Kind:   "mcp_non_portable_url",
+					Name:   serverName,
+					Reason: "Non-portable, private, or non-HTTPS MCP server URL stripped from portable Agent package.",
+				})
+				continue
+			}
 			if raw.HasSecretHeaders || raw.HasSecretEnv {
 				stripped = append(stripped, StrippedItem{
 					Kind:   "mcp_secrets",
@@ -202,7 +218,7 @@ func BuildArchive(source ExportSource) (ExportResult, error) {
 			mcpDescriptors = append(mcpDescriptors, MCPServerDescriptor{
 				Name:         serverName,
 				Transport:    transport,
-				URL:          strings.TrimSpace(raw.URL),
+				URL:          trimmedURL,
 				AuthRequired: raw.HasSecretHeaders || raw.HasSecretEnv,
 			})
 		}

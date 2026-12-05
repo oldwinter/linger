@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -63,12 +64,12 @@ var secretRules = []secretRule{
 	{
 		name:     "slack_webhook_url",
 		severity: "critical",
-		pattern:  regexp.MustCompile(`https?://hooks\.slack\.com/services/[A-Za-z0-9/_-]{12,}`),
+		pattern:  regexp.MustCompile(`(?i)https?://hooks\.slack\.com/services/[A-Za-z0-9/_-]{12,}`),
 	},
 	{
 		name:     "discord_webhook_url",
 		severity: "critical",
-		pattern:  regexp.MustCompile(`https?://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/\d{16,}/[A-Za-z0-9_-]{20,}`),
+		pattern:  regexp.MustCompile(`(?i)https?://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/\d{16,}/[A-Za-z0-9_-]{20,}`),
 	},
 	{
 		name:     "aws_access_key",
@@ -79,6 +80,11 @@ var secretRules = []secretRule{
 		name:     "google_api_key",
 		severity: "critical",
 		pattern:  regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}`),
+	},
+	{
+		name:     "google_oauth_credential",
+		severity: "critical",
+		pattern:  regexp.MustCompile(`\b(?:ya29\.[0-9A-Za-z._-]{20,}|1//[0-9A-Za-z_-]{20,}|GOCSPX-[0-9A-Za-z_-]{20,})`),
 	},
 	{
 		name:     "telegram_bot_token",
@@ -133,7 +139,7 @@ var secretRules = []secretRule{
 	{
 		name:     "env_secret_assignment",
 		severity: "high",
-		pattern:  regexp.MustCompile(`(?i)(?:^|[\s,{])["']?(?:[A-Z0-9_-]*?(?:api[_-]?key|api[_-]?token|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|oauth[_-]?(?:token|secret)|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|signing[_-]?key|encryption[_-]?key|master[_-]?key|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd|pgpassword|bearer[_-]?token))["']?\s*[:=]\s*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|([^\s"'\x60,;)}\]]{8,}))`),
+		pattern:  regexp.MustCompile(`(?i)(?:^|[\s,{(\[;\x60|])["']?(?:[A-Z0-9_-]*?(?:api[_-]?key|api[_-]?token|api[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|oauth[_-]?(?:token|secret)|bot[_-]?token|session[_-]?token|client[_-]?secret|app[_-]?secret|webhook[_-]?secret|signing[_-]?secret|signing[_-]?key|encryption[_-]?key|master[_-]?key|private[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|password|passwd|pgpassword|bearer[_-]?token))["']?\s*[:=]\s*(?:"([^"\r\n]{8,})"|'([^'\r\n]{8,})'|(\$\{[A-Za-z_][A-Za-z0-9_]*\}|[^\s"'\x60,;)}\]]{8,}))`),
 	},
 }
 
@@ -142,6 +148,10 @@ var (
 	candidateTokenPattern   = regexp.MustCompile(`[A-Za-z0-9+/_-]{24,}=*`)
 	base64CandidatePattern  = regexp.MustCompile(`[A-Za-z0-9+/_-]{20,}={0,2}`)
 	percentEncodedPattern   = regexp.MustCompile(`[^\s"'` + "`" + `<>)\]]*%[0-9A-Fa-f]{2}[^\s"'` + "`" + `<>)\]]*`)
+	inlineEscapePattern     = regexp.MustCompile(`\\(?:u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|/)`)
+	envVarTemplatePattern   = regexp.MustCompile(`^\$(?:[A-Z_][A-Z0-9_]{0,63}|\{(?:[A-Z_][A-Z0-9_]{0,63}|[a-z_][a-z0-9_]{0,63})\})$`)
+	bracketTemplatePattern  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.\s-]{0,63}$`)
+	multilineBase64Line     = regexp.MustCompile(`^[A-Za-z0-9+/_-]{16,}={0,2}$`)
 	uuidPattern             = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	pureHexPattern          = regexp.MustCompile(`(?i)^[0-9a-f]+$`)
 	secretQueryKeyFragments = []string{"api_key", "apikey", "token", "secret", "password", "passwd", "auth", "sig", "signature", "access_key", "private_key", "key"}
@@ -276,12 +286,12 @@ func ScanContent(file, content string) []SecretFinding {
 			}
 		}
 
-		// 3. Percent-encoded and Base64-encoded credentials (checked against concrete
-		//    secret rules only, avoiding false positives on benign opaque text).
+		// 3. Percent-encoded, Base64-encoded, and inline Unicode/hex-escaped credentials
+		//    (checked against concrete secret rules only, avoiding false positives).
 		if allowEncoded {
 			for _, loc := range percentEncodedPattern.FindAllStringIndex(lineText, -1) {
 				tok := lineText[loc[0]:loc[1]]
-				if decoded, err := url.QueryUnescape(tok); err == nil && decoded != tok && matchesConcreteSecret(decoded) {
+				if matchesPercentEncodedSecret(tok) {
 					record(lineNo, loc[0]+1, "encoded_secret", "critical", loc[1]-loc[0])
 					lineHasRuleMatch = true
 				}
@@ -290,6 +300,12 @@ func ScanContent(file, content string) []SecretFinding {
 				tok := lineText[loc[0]:loc[1]]
 				if decoded, ok := decodePrintableBase64(tok); ok && matchesConcreteSecret(decoded) {
 					record(lineNo, loc[0]+1, "encoded_secret", "critical", loc[1]-loc[0])
+					lineHasRuleMatch = true
+				}
+			}
+			if inlineEscapePattern.MatchString(lineText) {
+				if unescaped, changed := decodeInlineEscapes(lineText); changed && matchesConcreteSecret(unescaped) {
+					record(lineNo, 1, "encoded_secret", "critical", len(lineText))
 					lineHasRuleMatch = true
 				}
 			}
@@ -310,9 +326,39 @@ func ScanContent(file, content string) []SecretFinding {
 		scanLine(idx+1, lineText, true, true)
 	}
 
+	// 4b. Join consecutive wrapped Base64 lines so line-wrapped encoded secrets
+	//     (e.g., 76-column Base64 blocks) cannot evade single-line Base64 detection.
+	var b64Buf strings.Builder
+	b64StartLine := 0
+	b64LineCount := 0
+	flushMultilineB64 := func() {
+		if b64LineCount >= 2 {
+			joined := b64Buf.String()
+			if decoded, ok := decodePrintableBase64(joined); ok && matchesConcreteSecret(decoded) {
+				record(b64StartLine, 1, "encoded_secret", "critical", len(joined))
+			}
+		}
+		b64Buf.Reset()
+		b64StartLine = 0
+		b64LineCount = 0
+	}
+	for idx, lineText := range lines {
+		trimmed := strings.TrimSpace(lineText)
+		if multilineBase64Line.MatchString(trimmed) && b64Buf.Len()+len(trimmed) <= 256*1024 {
+			if b64LineCount == 0 {
+				b64StartLine = idx + 1
+			}
+			b64Buf.WriteString(trimmed)
+			b64LineCount++
+			continue
+		}
+		flushMultilineB64()
+	}
+	flushMultilineB64()
+
 	// 5. Scan decoded JSON strings and key=value pairs so JSON Unicode/backslash
 	//    escapes (such as \u0026, \u002d, \u005f, or \/) cannot evade scanning.
-	trimmedContent := strings.TrimSpace(content)
+	trimmedContent := strings.TrimSpace(strings.TrimPrefix(content, "\uFEFF"))
 	if strings.HasPrefix(trimmedContent, "{") || strings.HasPrefix(trimmedContent, "[") {
 		var parsed any
 		if json.Unmarshal([]byte(trimmedContent), &parsed) == nil {
@@ -371,13 +417,86 @@ func matchesConcreteSecret(text string) bool {
 					}
 				}
 			}
+			if strings.Contains(parsed.Fragment, "=") {
+				if fragVals, fragErr := url.ParseQuery(parsed.Fragment); fragErr == nil {
+					for key, vals := range fragVals {
+						if !isSecretQueryKey(key) {
+							continue
+						}
+						for _, val := range vals {
+							if trimmed := strings.TrimSpace(val); len(trimmed) >= 8 && !isBenignPlaceholder(trimmed) {
+								return true
+							}
+						}
+					}
+				}
+			}
 		}
 	}
 	return false
 }
 
+func matchesPercentEncodedSecret(token string) bool {
+	seen := map[string]struct{}{token: {}}
+	frontier := []string{token}
+	for range 2 {
+		next := make([]string, 0, len(frontier)*2)
+		for _, cur := range frontier {
+			for _, fn := range []func(string) (string, error){url.QueryUnescape, url.PathUnescape} {
+				decoded, err := fn(cur)
+				if err != nil || decoded == cur {
+					continue
+				}
+				if _, dup := seen[decoded]; dup {
+					continue
+				}
+				seen[decoded] = struct{}{}
+				if matchesConcreteSecret(decoded) {
+					return true
+				}
+				next = append(next, decoded)
+			}
+		}
+		if len(next) == 0 {
+			break
+		}
+		frontier = next
+	}
+	return false
+}
+
+func decodeInlineEscapes(line string) (string, bool) {
+	changed := false
+	out := inlineEscapePattern.ReplaceAllStringFunc(line, func(seq string) string {
+		if seq == `\/` {
+			changed = true
+			return "/"
+		}
+		if len(seq) == 6 && seq[1] == 'u' {
+			if code, err := strconv.ParseUint(seq[2:], 16, 32); err == nil {
+				r := rune(code)
+				if r >= 0x20 && r != 0x7f && utf8.ValidRune(r) {
+					changed = true
+					return string(r)
+				}
+			}
+		}
+		if len(seq) == 4 && seq[1] == 'x' {
+			if code, err := strconv.ParseUint(seq[2:], 16, 8); err == nil {
+				r := rune(code)
+				if r >= 0x20 && r != 0x7f {
+					changed = true
+					return string(r)
+				}
+			}
+		}
+		return seq
+	})
+	return out, changed
+}
+
 func decodePrintableBase64(token string) (string, bool) {
-	if len(token) < 20 || len(token) > 8192 {
+	if len(token) < 20 || len(token) > 256*1024 {
 		return "", false
 	}
 	encodings := []*base64.Encoding{
@@ -469,11 +588,20 @@ func isBenignPlaceholder(value string) bool {
 		return true
 	}
 	// Environment variable template references like $API_KEY, ${API_KEY}, {{API_KEY}}, <API_KEY>.
-	if strings.HasPrefix(trimmed, "$") ||
-		(strings.HasPrefix(trimmed, "{{") && strings.HasSuffix(trimmed, "}}")) ||
-		(strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">")) ||
-		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
+	if envVarTemplatePattern.MatchString(trimmed) {
 		return true
+	}
+	for _, pair := range [][2]string{{"{{", "}}"}, {"<", ">"}, {"[", "]"}} {
+		if strings.HasPrefix(trimmed, pair[0]) && strings.HasSuffix(trimmed, pair[1]) {
+			inner := strings.TrimSpace(trimmed[len(pair[0]) : len(trimmed)-len(pair[1])])
+			if inner == "" {
+				return true
+			}
+			if bracketTemplatePattern.MatchString(inner) && !looksLikeHighEntropyToken(inner) && !matchesConcreteSecret(inner) {
+				return true
+			}
+			return false
+		}
 	}
 	lower := strings.ToLower(trimmed)
 	if exactBenignPlaceholders[lower] {

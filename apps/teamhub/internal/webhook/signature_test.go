@@ -244,4 +244,47 @@ func TestVerifySignatureAdversarialHardening(t *testing.T) {
 			t.Fatalf("excessive Stripe parts err=%v, want ErrSignatureInvalid", err)
 		}
 	})
+
+	t.Run("linear null and duplicate webhookTimestamp keys fail closed", func(t *testing.T) {
+		fresh := strconv.FormatInt(now.UnixMilli(), 10)
+		stale := strconv.FormatInt(now.Add(-20*time.Minute).UnixMilli(), 10)
+		for _, badBody := range [][]byte{
+			[]byte(`{"action":"create","webhookTimestamp":null}`),
+			[]byte(`{"action":"create","webhookTimestamp":` + stale + `,"webhookTimestamp":` + fresh + `}`),
+			[]byte(`{"action":"create","webhookTimestamp":` + fresh + `,"webhookTimestamp":` + stale + `}`),
+		} {
+			hdr := http.Header{}
+			hdr.Set("Linear-Signature", signHex(plainSecret, badBody))
+			if err := VerifySignature(AdapterLinear, plainSecret, hdr, badBody, now, DefaultReplayWindow); !errors.Is(err, ErrTimestampReplay) {
+				t.Errorf("Linear body=%s err=%v, want ErrTimestampReplay", string(badBody), err)
+			}
+		}
+	})
+
+	t.Run("duplicate single-value security headers fail closed", func(t *testing.T) {
+		body := []byte(`{"ok":true}`)
+		ts := strconv.FormatInt(now.Unix(), 10)
+
+		ghHdr := http.Header{}
+		ghHdr.Add("X-Hub-Signature-256", "sha256="+signHex(plainSecret, body))
+		ghHdr.Add("X-Hub-Signature-256", "sha256="+signHex("other", body))
+		if err := VerifySignature(AdapterGitHub, plainSecret, ghHdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("duplicate GitHub signature header err=%v, want ErrSignatureInvalid", err)
+		}
+
+		stdHdr := http.Header{}
+		stdHdr.Add("X-Webhook-Timestamp", ts)
+		stdHdr.Add("X-Webhook-Timestamp", strconv.FormatInt(now.Add(-10*time.Minute).Unix(), 10))
+		stdHdr.Set("X-Webhook-Signature", "sha256="+signHex(plainSecret, []byte(ts+"."+string(body))))
+		if err := VerifySignature(AdapterStandard, plainSecret, stdHdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("duplicate Standard timestamp header err=%v, want ErrSignatureInvalid", err)
+		}
+
+		stripeHdr := http.Header{}
+		stripeHdr.Add("Stripe-Signature", "t="+ts+",v1="+signHex(plainSecret, []byte(ts+"."+string(body))))
+		stripeHdr.Add("Stripe-Signature", "t=1,v1=0000000000000000000000000000000000000000000000000000000000000000")
+		if err := VerifySignature(AdapterStripe, plainSecret, stripeHdr, body, now, DefaultReplayWindow); !errors.Is(err, ErrSignatureInvalid) {
+			t.Fatalf("duplicate Stripe-Signature header err=%v, want ErrSignatureInvalid", err)
+		}
+	})
 }

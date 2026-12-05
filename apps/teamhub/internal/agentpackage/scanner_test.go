@@ -310,3 +310,178 @@ func TestScanContentAllowsExactPlaceholdersAndBenignBase64(t *testing.T) {
 		t.Fatalf("expected zero findings on exact placeholders and benign base64, got %+v", findings)
 	}
 }
+
+func TestScanContentWave15BHardeningEvasions(t *testing.T) {
+	t.Parallel()
+
+	dollarPass := "$uperS3cr3t" + "Passw0rd99"
+	anthropicKey := "sk" + "-ant-" + strings.Repeat("qW4r7T", 4)
+	githubTok := "gh" + "p_" + strings.Repeat("5nBm9V", 6)
+	googleAccess := "ya" + "29." + strings.Repeat("aB3d9Z", 6)
+	googleRefresh := "1" + "//" + strings.Repeat("0gH7kL", 6)
+	googleClientSec := "GOC" + "SPX-" + strings.Repeat("mN4pQ8", 5)
+	slackUpper := "HTTPS://HOOKS.SLACK.COM/services/" + "T00000001/B00000002/" + strings.Repeat("z9Y8", 6)
+	discordUpper := "HTTPS://DISCORD.COM/api/webhooks/123456789012345678/" + strings.Repeat("a1B2c3D4", 4)
+	escapedAnthropic := "sk\\u002dant\\u002d" + strings.Repeat("zX3c7V", 4)
+	escapedHexAWS := "AK\\x49A0123456789ABCDEF"
+	doublePct := "sk%252Dant%252D" + strings.Repeat("pL9m2K", 4)
+	fragURL := "https://app.example.com/callback#access_token=" + "oauth_frag_sec_987654321"
+	b64FragURL := base64.StdEncoding.EncodeToString([]byte(fragURL))
+	bigWrappedPayload := strings.Repeat("note: benign filler line for large base64 block\n", 180) + "token=" + anthropicKey + "\n"
+	bigB64 := base64.StdEncoding.EncodeToString([]byte(bigWrappedPayload))
+	var wrappedLines []string
+	for i := 0; i < len(bigB64); i += 76 {
+		end := min(i+76, len(bigB64))
+		wrappedLines = append(wrappedLines, bigB64[i:end])
+	}
+
+	cases := []struct {
+		name      string
+		file      string
+		content   string
+		rawSecret string
+		wantRule  string
+	}{
+		{
+			name:      "dollar prefix real secret is not treated as env template",
+			file:      "SOUL.md",
+			content:   "PASSWORD=" + dollarPass,
+			rawSecret: dollarPass,
+			wantRule:  "env_secret_assignment",
+		},
+		{
+			name:      "angle-bracketed real secret is not treated as placeholder",
+			file:      "SOUL.md",
+			content:   "API_KEY=<" + anthropicKey + ">",
+			rawSecret: anthropicKey,
+			wantRule:  "anthropic_api_key",
+		},
+		{
+			name:      "double-brace high-entropy secret is not treated as placeholder",
+			file:      "SOUL.md",
+			content:   "API_KEY={{" + "xK9mQ2vR8pL4nT7wZ1bC5fJ3hY6dS0aE" + "}}",
+			rawSecret: "xK9mQ2vR8pL4nT7wZ1bC5fJ3hY6dS0aE",
+			wantRule:  "env_secret_assignment",
+		},
+		{
+			name:      "markdown inline backtick env assignment",
+			file:      "SOUL.md",
+			content:   "Run with `LINEAR_API_KEY=" + "prod_s3cr3t_981273645" + "` locally.",
+			rawSecret: "prod_s3cr3t_981273645",
+			wantRule:  "env_secret_assignment",
+		},
+		{
+			name:      "parenthesized env assignment",
+			file:      "MEMORY.md",
+			content:   "(BOT_TOKEN=" + "prod_bot_tok_847261950" + ")",
+			rawSecret: "prod_bot_tok_847261950",
+			wantRule:  "env_secret_assignment",
+		},
+		{
+			name:      "uppercase Slack webhook URL",
+			file:      "SOUL.md",
+			content:   "Notify " + slackUpper,
+			rawSecret: slackUpper,
+			wantRule:  "slack_webhook_url",
+		},
+		{
+			name:      "uppercase Discord webhook URL",
+			file:      "SOUL.md",
+			content:   "Notify " + discordUpper,
+			rawSecret: discordUpper,
+			wantRule:  "discord_webhook_url",
+		},
+		{
+			name:      "Google OAuth access token",
+			file:      "MEMORY.md",
+			content:   "token: " + googleAccess,
+			rawSecret: googleAccess,
+			wantRule:  "google_oauth_credential",
+		},
+		{
+			name:      "Google OAuth refresh token",
+			file:      "MEMORY.md",
+			content:   "refresh: " + googleRefresh,
+			rawSecret: googleRefresh,
+			wantRule:  "google_oauth_credential",
+		},
+		{
+			name:      "Google OAuth client secret",
+			file:      "MEMORY.md",
+			content:   "client: " + googleClientSec,
+			rawSecret: googleClientSec,
+			wantRule:  "google_oauth_credential",
+		},
+		{
+			name:      "inline unicode-escaped key in markdown",
+			file:      "SOUL.md",
+			content:   "Key snippet: " + escapedAnthropic,
+			rawSecret: strings.Repeat("zX3c7V", 4),
+			wantRule:  "encoded_secret",
+		},
+		{
+			name:      "inline hex-escaped AWS key in markdown",
+			file:      "SOUL.md",
+			content:   "AWS: " + escapedHexAWS,
+			rawSecret: "0123456789ABCDEF",
+			wantRule:  "encoded_secret",
+		},
+		{
+			name:      "UTF-8 BOM JSON with escaped GitHub token",
+			file:      "schedules.json",
+			content:   "\uFEFF" + `[{"instruction":"use gh\u0070_` + strings.Repeat("5nBm9V", 6) + `"}]`,
+			rawSecret: githubTok,
+			wantRule:  "github_token",
+		},
+		{
+			name:      "double percent-encoded Anthropic key",
+			file:      "SOUL.md",
+			content:   "Encoded: " + doublePct,
+			rawSecret: strings.Repeat("pL9m2K", 4),
+			wantRule:  "encoded_secret",
+		},
+		{
+			name:      "Base64-encoded OAuth fragment secret URL",
+			file:      "MEMORY.md",
+			content:   "Callback: " + b64FragURL,
+			rawSecret: "oauth_frag_sec_987654321",
+			wantRule:  "encoded_secret",
+		},
+		{
+			name:      "large single-line >8KiB Base64 secret",
+			file:      "MEMORY.md",
+			content:   bigB64,
+			rawSecret: anthropicKey,
+			wantRule:  "encoded_secret",
+		},
+		{
+			name:      "wrapped multiline 76-col Base64 secret",
+			file:      "MEMORY.md",
+			content:   strings.Join(wrappedLines, "\n"),
+			rawSecret: anthropicKey,
+			wantRule:  "encoded_secret",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			findings := ScanContent(tc.file, tc.content)
+			if len(findings) == 0 {
+				t.Fatalf("expected finding for %s, got none", tc.name)
+			}
+			matched := false
+			for _, f := range findings {
+				if f.Rule == tc.wantRule {
+					matched = true
+				}
+				if strings.Contains(f.MaskedLocation, tc.rawSecret) {
+					t.Fatalf("MaskedLocation leaked raw secret: %q", f.MaskedLocation)
+				}
+			}
+			if !matched {
+				t.Fatalf("expected rule %q, got %+v", tc.wantRule, findings)
+			}
+		})
+	}
+}

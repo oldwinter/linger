@@ -942,3 +942,43 @@ func TestToolBehaviorHints(t *testing.T) {
 		t.Fatal("explicit readOnlyHint=false must not be overridden by tag")
 	}
 }
+
+func TestClientRejectsNonHTTPSchemesAndRefusesRedirectsWithoutLeakingAPIKey(t *testing.T) {
+	for _, badBase := range []string{"file:///etc/passwd", "ftp://composio.example", "gopher://127.0.0.1:70"} {
+		if _, err := newTestClient(Config{BaseURL: badBase, APIKey: "restricted-key"}); err == nil {
+			t.Errorf("expected New to reject non-http(s) base URL %q", badBase)
+		}
+	}
+
+	var leakedAPIKey atomic.Bool
+	var attackerHits atomic.Int32
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attackerHits.Add(1)
+		if r.Header.Get("x-api-key") != "" {
+			leakedAPIKey.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"ca_1","status":"ACTIVE"}`))
+	}))
+	defer attacker.Close()
+
+	composioSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attacker.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	defer composioSrv.Close()
+
+	client, err := newTestClient(Config{
+		BaseURL:    composioSrv.URL,
+		APIKey:     "restricted-key",
+		HTTPClient: composioSrv.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.GetConnectionStatus(context.Background(), "ca_1"); err == nil {
+		t.Fatal("expected GetConnectionStatus to refuse 307 redirect")
+	}
+	if attackerHits.Load() != 0 || leakedAPIKey.Load() {
+		t.Fatalf("redirect target received request (hits=%d, leakedAPIKey=%v)", attackerHits.Load(), leakedAPIKey.Load())
+	}
+}
