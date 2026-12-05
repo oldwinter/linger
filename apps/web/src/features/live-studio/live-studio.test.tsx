@@ -970,4 +970,38 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
     expect(grid.className).toContain("2xl:grid-cols-3");
     expect(grid.className).not.toContain("lg:grid-cols-3");
   });
+
+  it("uses WCAG AA dark-mode danger text tokens on Live Studio error and unredact alerts", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+        makeSevenStateSnapshot(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", ({ query }) =>
+        makeOvernightTimelapse(query.get("redact") !== "false"),
+      );
+
+    renderStudio(runtime);
+    const redactCheckbox = await screen.findByTestId(
+      "timelapse-redact-checkbox",
+    );
+    fireEvent.click(redactCheckbox);
+
+    const unredactBanner = await screen.findByTestId(
+      "timelapse-unredact-warning",
+    );
+    expect(unredactBanner.className).toContain(
+      "text-(--app-status-danger-text)",
+    );
+    expect(unredactBanner.className).not.toContain("text-app-danger");
+
+    const confirmBtn = within(unredactBanner).getByRole("button", {
+      name: /Show full labels/i,
+    });
+    expect(confirmBtn.className).toContain("!text-(--app-status-danger-text)");
+
+    const errorDesk = screen.getByTestId("studio-desk-actor-error-smoke");
+    expect(errorDesk.innerHTML).not.toContain("text-app-danger");
+    expect(errorDesk.innerHTML).toContain("text-(--app-status-danger-text)");
+  });
 });

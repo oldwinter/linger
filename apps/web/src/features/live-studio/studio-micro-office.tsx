@@ -564,7 +564,7 @@ function StudioAgentDeskCard({
           )}
 
           {agent.state === "error" && agent.error_streak > 0 ? (
-            <span className="text-2xs font-medium text-app-danger tabular-nums">
+            <span className="text-2xs font-medium text-(--app-status-danger-text) tabular-nums">
               {t(m.errorStreakBadge, { count: agent.error_streak })}
             </span>
           ) : null}
@@ -622,7 +622,7 @@ function StudioAgentDeskCard({
 
       {agent.state === "error" ? (
         <div className="flex items-center justify-between gap-2">
-          <p className="min-w-0 flex-1 truncate text-xs text-app-danger">
+          <p className="min-w-0 flex-1 truncate text-xs text-(--app-status-danger-text)">
             {agent.activity_label || t(m.stateError)}
           </p>
           {showMonitorSmoke && !reducedMotion ? (
@@ -671,7 +671,7 @@ function StudioAgentDeskCard({
             </svg>
           ) : showMonitorSmoke && reducedMotion ? (
             <span
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-app-danger-border bg-app-status-danger-surface px-1.5 py-0.5 text-2xs font-medium text-app-danger"
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-1.5 py-0.5 text-2xs font-medium text-(--app-status-danger-text)"
               data-testid="monitor-smoke-static-warning"
             >
               <Icon icon={Alert02Icon} size={11} />

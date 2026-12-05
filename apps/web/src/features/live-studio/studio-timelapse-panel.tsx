@@ -486,7 +486,7 @@ export function StudioTimelapsePanel({
 
         {confirmingUnredact ? (
           <div
-            className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-app-danger-border bg-app-status-danger-surface px-3 py-2 text-xs text-app-danger"
+            className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs text-(--app-status-danger-text)"
             data-testid="timelapse-unredact-warning"
             role="alert"
           >
@@ -496,6 +496,7 @@ export function StudioTimelapsePanel({
             </span>
             <div className="flex items-center gap-1.5">
               <Button
+                className="!bg-app-surface !text-(--app-status-danger-text)"
                 data-voice-risk="confirm"
                 onClick={() => {
                   setConfirmingUnredact(false);
@@ -710,7 +711,7 @@ export function StudioTimelapsePanel({
               <p
                 className={`text-xs font-medium ${
                   exportMessage.tone === "error"
-                    ? "text-app-danger"
+                    ? "text-(--app-status-danger-text)"
                     : exportMessage.tone === "success"
                       ? "text-app-success"
                       : "text-app-muted"

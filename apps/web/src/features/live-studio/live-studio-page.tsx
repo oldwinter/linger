@@ -204,10 +204,10 @@ export function LiveStudioPage() {
           </section>
         ) : snapshotQuery.isError ? (
           <section
-            className="flex flex-col items-start gap-3 rounded-2xl border border-app-danger-border bg-app-status-danger-surface p-6"
+            className="flex flex-col items-start gap-3 rounded-2xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-6"
             role="alert"
           >
-            <h2 className="text-sm font-semibold text-app-danger">
+            <h2 className="text-sm font-semibold text-(--app-status-danger-text)">
               {t(m.loadErrorTitle)}
             </h2>
             <Button
