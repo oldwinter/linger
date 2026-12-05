@@ -1,0 +1,144 @@
+import { defineMessages } from "@/i18n/messages";
+
+/** Live Studio seven-state micro-office and overnight timelapse export strings. */
+export const liveStudioMessages = defineMessages("liveStudio", {
+  pageTitle: "Live Studio",
+  pageSubtitle:
+    "Live micro-office radar and 10-second overnight timelapse for your Agent team.",
+  refreshSnapshot: "Refresh studio",
+  refreshingSnapshot: "Refreshing…",
+  tabFloor: "Micro-office",
+
+  // Lighting & quota cooldown
+  lightingDayLabel: "Daylight studio",
+  lightingNightQuotaLabel: "Quota cooldown · Night light",
+  quotaCountdownLabel: "Next quota window in {countdown}",
+  quotaReadySoon: "Resuming shortly",
+
+  // Summary pills
+  activeCountLabel: "{count} working",
+  needsYouCountLabel: "{count} needs you",
+  lookAroundCountLabel: "{count} patrolling",
+  errorCountLabel: "{count} error",
+  doneCountLabel: "{count} done",
+  handoffArcCountLabel: "{count} active handoffs",
+
+  // 7 unified states
+  stateIdle: "Idle",
+  stateWorking: "Working",
+  stateLookAround: "Look Around",
+  stateNeedsYou: "Needs you",
+  stateError: "Error",
+  stateWaitingQuota: "Waiting quota",
+  stateDone: "Done",
+
+  // Desk states & easter eggs
+  deskCardAria: "{name}, {state}",
+  deskIdleHover: "{role} · Standing by",
+  deskIdleNoRole: "Standing by",
+  needsYouSignLabel: "Needs you",
+  needsYouClickHint: "Click to review in place",
+  errorStreakBadge: "Streak {count}",
+  errorSmokeAria: "Repeated errors detected on monitor",
+  compactingBadge: "Compacting context",
+  robotVacuumAria: "Robot vacuum compacting desk context",
+  paperPlaneArcAria: "Handoff from {from} to {to}",
+  lookAroundPatrolLabel: "Patrolling scope",
+  doneCalmLabel: "Completed",
+  quotaDeskReset: "Resets in {countdown}",
+
+  // Empty & unavailable states
+  unavailableTitle: "Live Studio feed is not ready yet",
+  unavailableBody:
+    "This server has not enabled the Live Studio snapshot endpoint yet. Your Rooms and Agents continue running normally.",
+  emptyAgentsTitle: "Studio desks are quiet",
+  emptyAgentsBody:
+    "No Agents are registered in this workspace yet. Add an Agent in any Room to see their desk appear here.",
+  goToRooms: "Open Rooms",
+  loadErrorTitle: "Could not load Live Studio",
+  retryLoad: "Retry",
+
+  // In-place approval & inspector drawer
+  drawerClose: "Close panel",
+  drawerNeedsYouTitle: "Quick review",
+  drawerErrorTitle: "Agent error context",
+  drawerAgentTitle: "Agent workstation",
+  drawerLoadingDecision: "Loading pending review…",
+  drawerNoMatchingDecision:
+    "This item has already been handled or lives directly inside the Room.",
+  drawerRiskStandard: "Standard check",
+  drawerRiskHigh: "High risk · Review in Room",
+  drawerHighRiskNotice:
+    "High-risk changes, code diffs, scripts, and external sends require inspecting the full context in the Room before approving.",
+  drawerApprove: "Approve",
+  drawerApproving: "Approving…",
+  drawerDecline: "Decline",
+  drawerDeclining: "Declining…",
+  drawerOpenRoom: "Open in Room",
+  drawerOpenRoomDiff: "Review full diff in Room",
+  drawerOpenWorkItem: "Open Work Item",
+  drawerDecisionRoomLabel: "Room: {room}",
+  drawerDiffLines: "+{added} / -{removed} lines",
+  drawerErrorStreakDetail:
+    "Consecutive error streak: {count}. Open the Room to inspect tool logs and resume.",
+  drawerDecisionFailed: "Could not submit decision. Please try again.",
+  drawerDecisionResolved: "Decision saved. {name} is resuming.",
+
+  // Morning overnight banner
+  morningBannerTitle: "While you slept · {hours}h {mins}m active",
+  morningBannerCta: "Replay 10s timelapse",
+  morningBannerDismiss: "Dismiss banner",
+
+  // Timelapse studio
+  timelapseHeading: "10-Second Overnight Timelapse",
+  timelapseSubtitle:
+    "20x replay of overnight Agent handoffs, sweeps, and milestones rendered locally in your browser.",
+  timelapsePrivacyCheckbox: "Hide repo and client names (recommended)",
+  timelapsePrivacyConfirmBody:
+    "Showing unredacted labels may expose repository, Room, or client names in exported videos and GIFs.",
+  timelapsePrivacyConfirmShow: "Show full labels",
+  timelapsePrivacyConfirmKeep: "Keep hidden",
+  timelapseAspectLabel: "Aspect ratio",
+  timelapseAspectLandscape: "16:9 Landscape",
+  timelapseAspectPortrait: "9:16 Vertical",
+  timelapsePlay: "Play replay",
+  timelapsePause: "Pause replay",
+  timelapseReplay: "Replay",
+  timelapseScrubAria: "Timelapse playback position",
+  timelapseCanvasAria: "Overnight timelapse studio replay canvas",
+
+  // Timelapse metrics (non-zero only)
+  metricCompletedItems: "{count} tasks done",
+  metricMergedPrs: "{count} PRs merged",
+  metricLookAroundSweeps: "{count} sweeps",
+  metricLocalSavings: "${amount} local saved",
+  metricQuotaWaits: "{count} quota pauses",
+
+  // Timelapse empty state & sample preview
+  timelapseEmptyTitle: "Quiet night in the studio",
+  timelapseEmptyBody:
+    "No overnight Agent runs were recorded in the last window. Schedule a Routine or preview the layout below.",
+  timelapsePreviewSample: "Preview sample layout",
+  timelapseExitSample: "Close sample preview",
+  timelapseSampleNotice: "Sample layout preview · Not live workspace data",
+  timelapseConfigureRoutine: "Configure a Routine",
+
+  // Export controls
+  exportGif: "Export 10s GIF",
+  exportVideo: "Export 10s Video",
+  exportCancel: "Cancel export",
+  exportProgress: "Rendering {percent}%",
+  exportSuccessGif: "Saved lingerx-overnight-timelapse.gif",
+  exportSuccessVideo: "Saved lingerx-overnight-timelapse.webm",
+  exportVideoUnsupported:
+    "WebM recording is unavailable in this browser. Export 10s GIF works everywhere.",
+  exportFailed: "Export could not finish. Please try again.",
+
+  // Canvas rendered labels (passed into canvas paint)
+  canvasTitleNight: "While you slept",
+  canvasActiveWindow: "{hours}h {mins}m active",
+  canvasDawnTitle: "Morning handoff ready",
+  canvasBrandMark: "LingerX",
+  canvasRedactedBadge: "Redacted",
+  canvasIdleReplayNote: "Team standing by overnight",
+});

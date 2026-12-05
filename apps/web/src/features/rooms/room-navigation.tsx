@@ -13,6 +13,7 @@ import { Link, useLocation, useParams } from "react-router";
 import {
   Activity01Icon,
   BookOpen01Icon,
+  Building02Icon,
   CheckListIcon,
   HeadphonesIcon,
   LibrariesIcon,
@@ -164,6 +165,9 @@ export function RoomNavigation({
   const briefingVisible =
     effectivePathname === `${tenantPrefix}/briefing` ||
     effectivePathname.startsWith(`${tenantPrefix}/briefing/`);
+  const studioVisible =
+    effectivePathname === `${tenantPrefix}/studio` ||
+    effectivePathname.startsWith(`${tenantPrefix}/studio/`);
   const workspaceVisible =
     !wikiVisible &&
     (effectivePathname.startsWith(`${tenantPrefix}/library`) ||
@@ -355,6 +359,13 @@ export function RoomNavigation({
               label={t(navigationMessages.briefing)}
               onNavigate={onCloseMobile}
               to={`/t/${tenant.id}/briefing`}
+            />
+            <RailLink
+              active={studioVisible}
+              icon={<RoomRailGlyph icon={Building02Icon} />}
+              label={t(navigationMessages.studio)}
+              onNavigate={onCloseMobile}
+              to={`/t/${tenant.id}/studio`}
             />
             <RailLink
               active={effectivePathname === `/t/${tenant.id}/apps`}

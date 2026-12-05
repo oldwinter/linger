@@ -1,0 +1,291 @@
+import {
+  Building02Icon,
+  Cancel01Icon,
+  CheckmarkCircle02Icon,
+  Film02Icon,
+  RefreshIcon,
+} from "@hugeicons/core-free-icons";
+import { useMemo, useRef, useState } from "react";
+import { Link, useParams } from "react-router";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import { Skeleton } from "@/components/ui/skeleton";
+import { useT } from "@/i18n/use-translation";
+
+import "@/app/live-studio.css";
+import { liveStudioMessages as m } from "./live-studio.messages";
+import {
+  splitActiveDuration,
+  useDocumentVisibility,
+  useLiveStudioSnapshot,
+  useLiveStudioTimelapse,
+  usePrefersReducedMotion,
+} from "./queries";
+import { StudioApprovalDrawer } from "./studio-approval-drawer";
+import { StudioMicroOffice } from "./studio-micro-office";
+import {
+  type StudioTimelapseHandle,
+  StudioTimelapsePanel,
+} from "./studio-timelapse-panel";
+
+/**
+ * Lazy-loaded Live Studio page hosting the seven-state micro-office radar,
+ * in-place approval drawer, and 10-second overnight timelapse exporter.
+ */
+export function LiveStudioPage() {
+  const t = useT();
+  const { tenantId = "" } = useParams();
+  const visible = useDocumentVisibility();
+  const reducedMotion = usePrefersReducedMotion();
+
+  const [redactTimelapse, setRedactTimelapse] = useState(true);
+  const [selectedActorId, setSelectedActorId] = useState<string | null>(null);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [resolvedNotice, setResolvedNotice] = useState<string | null>(null);
+  const timelapseHandleRef = useRef<StudioTimelapseHandle>(null);
+
+  const snapshotQuery = useLiveStudioSnapshot(tenantId, visible);
+  const timelapseQuery = useLiveStudioTimelapse(tenantId, redactTimelapse);
+
+  const snapshot = snapshotQuery.data;
+  const timelapse = timelapseQuery.data;
+
+  const selectedAgent = useMemo(() => {
+    if (!selectedActorId || !snapshot) return null;
+    return (
+      snapshot.agents.find((agent) => agent.actor_id === selectedActorId) ??
+      null
+    );
+  }, [selectedActorId, snapshot]);
+
+  const showMorningBanner = Boolean(
+    !bannerDismissed && timelapse && timelapse.events.length > 0,
+  );
+  const morningDuration = splitActiveDuration(
+    timelapse?.summary.active_duration_sec ?? 0,
+  );
+
+  return (
+    <main
+      aria-label={t(m.pageTitle)}
+      className="live-studio-root min-h-0 flex-1 overflow-y-auto bg-app-canvas px-4 py-6 sm:px-8"
+      data-paused={visible ? "false" : "true"}
+      data-testid="live-studio-page"
+    >
+      <div className="mx-auto flex w-full max-w-6xl flex-col gap-5">
+        {/* Page header */}
+        <header className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-app-surface text-app-ink shadow-sm">
+              <Icon icon={Building02Icon} size={18} />
+            </div>
+            <div>
+              <h1 className="font-slab text-xl font-semibold text-app-ink">
+                {t(m.pageTitle)}
+              </h1>
+              <p className="mt-0.5 text-xs text-app-muted">
+                {t(m.pageSubtitle)}
+              </p>
+            </div>
+          </div>
+
+          <Button
+            data-voice-risk="confirm"
+            loading={snapshotQuery.isFetching}
+            onClick={() => {
+              void snapshotQuery.refetch();
+              void timelapseQuery.refetch();
+            }}
+            size="compact"
+            tone="secondary"
+          >
+            <Icon icon={RefreshIcon} size={14} />
+            <span>
+              {snapshotQuery.isFetching
+                ? t(m.refreshingSnapshot)
+                : t(m.refreshSnapshot)}
+            </span>
+          </Button>
+        </header>
+
+        {/* Dismissible morning overnight timelapse banner */}
+        {showMorningBanner ? (
+          <div
+            className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-app-surface px-4 py-3 shadow-sm"
+            data-testid="morning-timelapse-banner"
+          >
+            <div className="flex items-center gap-2.5 text-sm font-medium text-app-ink">
+              <Icon
+                className="shrink-0 text-app-info"
+                icon={Film02Icon}
+                size={17}
+              />
+              <span className="tabular-nums">
+                {t(m.morningBannerTitle, {
+                  hours: morningDuration.hours,
+                  mins: morningDuration.mins,
+                })}
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <Button
+                data-testid="morning-banner-replay-cta"
+                data-voice-risk="confirm"
+                onClick={() => timelapseHandleRef.current?.replay()}
+                size="compact"
+                tone="primary"
+              >
+                {t(m.morningBannerCta)}
+              </Button>
+              <button
+                aria-label={t(m.morningBannerDismiss)}
+                className="inline-flex size-8 items-center justify-center rounded-lg border border-border bg-app-surface-soft text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-voice-close
+                onClick={() => setBannerDismissed(true)}
+                type="button"
+              >
+                <Icon icon={Cancel01Icon} size={14} />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {/* In-place decision feedback */}
+        {resolvedNotice ? (
+          <div
+            className="flex items-center justify-between gap-2 rounded-xl border border-app-border bg-app-status-success-surface px-3.5 py-2 text-xs font-medium text-app-status-success-text"
+            data-testid="decision-resolved-banner"
+            role="status"
+          >
+            <span className="flex items-center gap-1.5">
+              <Icon icon={CheckmarkCircle02Icon} size={14} />
+              <span>{resolvedNotice}</span>
+            </span>
+            <button
+              aria-label={t(m.drawerClose)}
+              className="rounded p-1 hover:bg-app-hover"
+              data-voice-close
+              onClick={() => setResolvedNotice(null)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          </div>
+        ) : null}
+
+        {/* Primary 7-State Micro-Office Radar + In-Place Approval Drawer */}
+        {snapshotQuery.isLoading ? (
+          <section
+            aria-busy="true"
+            className="grid grid-cols-1 gap-3.5 rounded-2xl border border-border bg-app-surface p-5 sm:grid-cols-2 lg:grid-cols-3"
+          >
+            {["s1", "s2", "s3"].map((id) => (
+              <Skeleton className="h-28 rounded-xl" key={id} />
+            ))}
+          </section>
+        ) : snapshotQuery.unavailable ? (
+          <section
+            className="flex flex-col items-start gap-3 rounded-2xl border border-border bg-app-surface p-6"
+            data-testid="live-studio-unavailable"
+          >
+            <h2 className="text-sm font-semibold text-app-ink">
+              {t(m.unavailableTitle)}
+            </h2>
+            <p className="max-w-xl text-xs leading-5 text-app-muted">
+              {t(m.unavailableBody)}
+            </p>
+            <Link
+              className="inline-flex h-8 items-center rounded-lg border border-border bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
+              to={`/t/${encodeURIComponent(tenantId)}/rooms`}
+            >
+              {t(m.goToRooms)}
+            </Link>
+          </section>
+        ) : snapshotQuery.isError ? (
+          <section
+            className="flex flex-col items-start gap-3 rounded-2xl border border-app-danger-border bg-app-status-danger-surface p-6"
+            role="alert"
+          >
+            <h2 className="text-sm font-semibold text-app-danger">
+              {t(m.loadErrorTitle)}
+            </h2>
+            <Button
+              data-voice-risk="confirm"
+              onClick={() => void snapshotQuery.refetch()}
+              size="compact"
+              tone="secondary"
+            >
+              {t(m.retryLoad)}
+            </Button>
+          </section>
+        ) : snapshot && snapshot.agents.length === 0 ? (
+          <section
+            className="flex flex-col items-start gap-3 rounded-2xl border border-border bg-app-surface p-6"
+            data-testid="live-studio-empty-agents"
+          >
+            <h2 className="text-sm font-semibold text-app-ink">
+              {t(m.emptyAgentsTitle)}
+            </h2>
+            <p className="max-w-xl text-xs leading-5 text-app-muted">
+              {t(m.emptyAgentsBody)}
+            </p>
+            <Link
+              className="inline-flex h-8 items-center rounded-lg border border-border bg-app-surface-soft px-3 text-xs font-medium text-app-ink transition-colors hover:bg-app-hover"
+              to={`/t/${encodeURIComponent(tenantId)}/rooms`}
+            >
+              {t(m.goToRooms)}
+            </Link>
+          </section>
+        ) : snapshot ? (
+          <div
+            className={`grid grid-cols-1 gap-4 ${
+              selectedAgent ? "xl:grid-cols-[minmax(0,1fr)_360px]" : ""
+            }`}
+          >
+            <StudioMicroOffice
+              agents={snapshot.agents}
+              handoffEdges={snapshot.handoff_edges}
+              lighting={snapshot.studio_lighting}
+              onSelectAgent={(agent) => {
+                setSelectedActorId((current) =>
+                  current === agent.actor_id ? null : agent.actor_id,
+                );
+              }}
+              quotaResetAt={snapshot.quota_reset_at}
+              reducedMotion={reducedMotion}
+              selectedActorId={selectedAgent?.actor_id}
+              visible={visible}
+            />
+
+            {selectedAgent ? (
+              <StudioApprovalDrawer
+                agent={selectedAgent}
+                onClose={() => setSelectedActorId(null)}
+                onDecisionResolved={(agentName) =>
+                  setResolvedNotice(
+                    t(m.drawerDecisionResolved, { name: agentName }),
+                  )
+                }
+                tenantId={tenantId}
+              />
+            ) : null}
+          </div>
+        ) : null}
+
+        {/* 10-Second Overnight Timelapse Replay & Export Studio */}
+        <StudioTimelapsePanel
+          data={timelapse}
+          handleRef={timelapseHandleRef}
+          isLoading={timelapseQuery.isLoading}
+          onRedactChange={setRedactTimelapse}
+          redact={redactTimelapse}
+          reducedMotion={reducedMotion}
+          tenantId={tenantId}
+          unavailable={timelapseQuery.unavailable}
+          visible={visible}
+        />
+      </div>
+    </main>
+  );
+}
