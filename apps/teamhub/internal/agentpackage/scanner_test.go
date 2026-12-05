@@ -55,6 +55,12 @@ func TestScanContentDetectsAllSecretClassesWithoutEchoingSecrets(t *testing.T) {
 			wantRule: "pem_private_key",
 		},
 		{
+			name:     "linger run token",
+			secret:   "th_" + "run_" + strings.Repeat("aB3d", 6) + "." + strings.Repeat("9Z8y", 6),
+			content:  "token=" + "th_" + "run_" + strings.Repeat("aB3d", 6) + "." + strings.Repeat("9Z8y", 6),
+			wantRule: "linger_credential",
+		},
+		{
 			name:     "jwt token",
 			secret:   "eyJ" + "hbGciOiJIUzI1NiJ9." + "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",
 			content:  "cookie=" + "eyJ" + "hbGciOiJIUzI1NiJ9." + "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV",

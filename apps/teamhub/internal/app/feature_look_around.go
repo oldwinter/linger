@@ -225,6 +225,10 @@ func (a *App) createAgentCliLookAroundSuggestion(c *gin.Context) {
 	if a.writeAgentAuthError(c, "authorize create Look Around suggestion", err) {
 		return
 	}
+	if auth.ExternalAttribution.ExternalNonOwner {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Creating Look Around suggestions is forbidden in an external non-Owner context")
+		return
+	}
 	var request api.AgentLookAroundSuggestionCreateRequest
 	if decodeJSON(c, &request) != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Look Around suggestion payload is invalid")
