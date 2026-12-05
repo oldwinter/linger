@@ -502,9 +502,20 @@ func TestSaveKeyUsesTheOfficialCheck(t *testing.T) {
 	if _, err := s.SaveKey(t.Context(), Tavily, "tvly-other"); !errors.Is(err, ErrKeyRejected) {
 		t.Fatalf("SaveKey(refused) = %v", err)
 	}
-	opened, _ := s.box.Open(keys.rows[string(Tavily)].ApiKeyCiphertext)
+	tavilyAAD, err := webSearchKeyAAD(Tavily)
+	if err != nil {
+		t.Fatalf("webSearchKeyAAD(Tavily) = %v", err)
+	}
+	opened, _ := s.box.OpenWithAAD(keys.rows[string(Tavily)].ApiKeyCiphertext, tavilyAAD)
 	if string(opened) != "tvly-secret" {
 		t.Fatal("a refused key replaced the saved one")
+	}
+	braveAAD, err := webSearchKeyAAD(Brave)
+	if err != nil {
+		t.Fatalf("webSearchKeyAAD(Brave) = %v", err)
+	}
+	if _, _, err := s.box.OpenWithAADOrLegacy(keys.rows[string(Tavily)].ApiKeyCiphertext, braveAAD); err == nil {
+		t.Fatal("expected AAD mismatch across web search backends to fail")
 	}
 	brave, err := s.SaveKey(t.Context(), Brave, "brave-secret")
 	if err != nil || brave.KeyState != "unverified" || brave.Status != "ready" || brave.Quota.Reason != "not_observed" {
@@ -542,7 +553,11 @@ func TestSaveReplayedRunsTheRequestWithTheCandidateKey(t *testing.T) {
 	if _, err := s.SaveReplayed(t.Context(), Brave, "brave-candidate2", request); !errors.Is(err, ErrKeyRejected) {
 		t.Fatalf("SaveReplayed(refused) = %v", err)
 	}
-	if opened, _ := s.box.Open(keys.rows[string(Brave)].ApiKeyCiphertext); string(opened) != "brave-candidate" {
+	braveAAD, err := webSearchKeyAAD(Brave)
+	if err != nil {
+		t.Fatalf("webSearchKeyAAD(Brave) = %v", err)
+	}
+	if opened, _ := s.box.OpenWithAAD(keys.rows[string(Brave)].ApiKeyCiphertext, braveAAD); string(opened) != "brave-candidate" {
 		t.Fatal("a refused key was saved")
 	}
 	for _, tc := range []struct {

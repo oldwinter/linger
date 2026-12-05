@@ -1,16 +1,15 @@
 package externalchannel
 
 import (
-	"bytes"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/secguard-go/webhookverify"
 )
 
 // ParsedEvent is a normalized inbound Slack, GitHub, or Linear event ready for
@@ -32,7 +31,8 @@ type ParsedEvent struct {
 }
 
 // VerifyInboundSignature verifies Slack, GitHub, or Linear webhook signatures
-// in constant time with replay-window enforcement where applicable.
+// in constant time with replay-window enforcement where applicable via the
+// shared secguard-go/webhookverify primitive.
 func VerifyInboundSignature(
 	provider Provider,
 	secret string,
@@ -41,160 +41,28 @@ func VerifyInboundSignature(
 	now time.Time,
 	replayWindow time.Duration,
 ) error {
-	if secret == "" {
-		return ErrSignatureInvalid
-	}
 	if replayWindow <= 0 {
 		replayWindow = DefaultReplayWindow
 	}
+	var verifyProvider webhookverify.Provider
 	switch provider {
 	case ProviderSlack:
-		tsRaw, okTS := singleInboundHeaderValue(headers, "X-Slack-Request-Timestamp")
-		sigRaw, okSig := singleInboundHeaderValue(headers, "X-Slack-Signature")
-		if !okTS || !okSig || tsRaw == "" || sigRaw == "" {
-			return ErrSignatureInvalid
-		}
-		secs, err := strconv.ParseInt(tsRaw, 10, 64)
-		if err != nil || secs <= 0 || !withinWindow(time.Unix(secs, 0), now, replayWindow) {
-			return ErrSignatureInvalid
-		}
-		hexSig, ok := cutPrefixFold(sigRaw, "v0=")
-		if !ok {
-			return ErrSignatureInvalid
-		}
-		got, err := decodeHexSHA256(hexSig)
-		if err != nil {
-			return ErrSignatureInvalid
-		}
-		mac := hmac.New(sha256.New, []byte(secret))
-		mac.Write([]byte("v0:"))
-		mac.Write([]byte(tsRaw))
-		mac.Write([]byte(":"))
-		mac.Write(rawBody)
-		if !hmac.Equal(mac.Sum(nil), got) {
-			return ErrSignatureInvalid
-		}
-		return nil
+		verifyProvider = webhookverify.ProviderSlack
 	case ProviderGitHub:
-		sigRaw, okSig := singleInboundHeaderValue(headers, "X-Hub-Signature-256")
-		if !okSig {
-			return ErrSignatureInvalid
-		}
-		hexSig, ok := cutPrefixFold(sigRaw, "sha256=")
-		if !ok {
-			return ErrSignatureInvalid
-		}
-		got, err := decodeHexSHA256(hexSig)
-		if err != nil {
-			return ErrSignatureInvalid
-		}
-		mac := hmac.New(sha256.New, []byte(secret))
-		mac.Write(rawBody)
-		if !hmac.Equal(mac.Sum(nil), got) {
-			return ErrSignatureInvalid
-		}
-		return nil
+		verifyProvider = webhookverify.ProviderGitHub
 	case ProviderLinear:
-		sigRaw, okSig := singleInboundHeaderValue(headers, "Linear-Signature")
-		if !okSig || sigRaw == "" {
-			return ErrSignatureInvalid
-		}
-		if trimmed, ok := cutPrefixFold(sigRaw, "sha256="); ok {
-			sigRaw = trimmed
-		}
-		got, err := decodeHexSHA256(sigRaw)
-		if err != nil {
-			return ErrSignatureInvalid
-		}
-		mac := hmac.New(sha256.New, []byte(secret))
-		mac.Write(rawBody)
-		if !hmac.Equal(mac.Sum(nil), got) {
-			return ErrSignatureInvalid
-		}
-		if err := validateLinearInboundTimestamp(rawBody, now, replayWindow); err != nil {
-			return err
-		}
-		return nil
+		verifyProvider = webhookverify.ProviderLinear
 	default:
 		return ErrInvalid
 	}
-}
-
-// validateLinearInboundTimestamp fails closed whenever webhookTimestamp is
-// present in the top-level JSON object and is null, malformed, non-positive,
-// duplicated, or outside the replay window.
-func validateLinearInboundTimestamp(rawBody []byte, now time.Time, replayWindow time.Duration) error {
-	values, malformed := extractTopLevelJSONField(rawBody, "webhookTimestamp")
-	if malformed || len(values) > 1 {
-		return ErrSignatureInvalid
-	}
-	if len(values) == 0 {
+	err := webhookverify.VerifySignature(verifyProvider, secret, headers, rawBody, now, replayWindow)
+	if err == nil {
 		return nil
 	}
-	trimmed := strings.TrimSpace(string(values[0]))
-	if trimmed == "" || trimmed == "null" {
-		return ErrSignatureInvalid
+	if errors.Is(err, webhookverify.ErrInvalidProvider) {
+		return ErrInvalid
 	}
-	ts, parseErr := strconv.ParseInt(trimmed, 10, 64)
-	if parseErr != nil || ts <= 0 {
-		return ErrSignatureInvalid
-	}
-	var tsTime time.Time
-	if ts >= 1_000_000_000_000 {
-		tsTime = time.UnixMilli(ts).UTC()
-	} else {
-		tsTime = time.Unix(ts, 0).UTC()
-	}
-	if !withinWindow(tsTime, now, replayWindow) {
-		return ErrSignatureInvalid
-	}
-	return nil
-}
-
-func extractTopLevelJSONField(rawBody []byte, targetKey string) ([]json.RawMessage, bool) {
-	dec := json.NewDecoder(bytes.NewReader(rawBody))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, false
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return nil, false
-	}
-	var found []json.RawMessage
-	for dec.More() {
-		keyTok, keyErr := dec.Token()
-		if keyErr != nil {
-			return found, false
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return found, false
-		}
-		var rawVal json.RawMessage
-		if decErr := dec.Decode(&rawVal); decErr != nil {
-			if key == targetKey {
-				return found, true
-			}
-			return found, false
-		}
-		if key == targetKey {
-			found = append(found, rawVal)
-		}
-	}
-	return found, false
-}
-
-func singleInboundHeaderValue(headers http.Header, name string) (string, bool) {
-	vals := headers.Values(name)
-	if len(vals) > 1 {
-		return "", false
-	}
-	if len(vals) == 0 {
-		return "", true
-	}
-	return strings.TrimSpace(vals[0]), true
+	return ErrSignatureInvalid
 }
 
 // ParseInboundEvent extracts a normalized ParsedEvent from a verified Slack,
@@ -544,30 +412,4 @@ func isMentionPrevChar(b byte) bool {
 
 func isMentionHandleChar(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-}
-
-func decodeHexSHA256(raw string) ([]byte, error) {
-	if len(raw) != sha256.Size*2 {
-		return nil, ErrSignatureInvalid
-	}
-	decoded, err := hex.DecodeString(raw)
-	if err != nil || len(decoded) != sha256.Size {
-		return nil, ErrSignatureInvalid
-	}
-	return decoded, nil
-}
-
-func cutPrefixFold(s, prefix string) (string, bool) {
-	if len(s) < len(prefix) || !strings.EqualFold(s[:len(prefix)], prefix) {
-		return "", false
-	}
-	return strings.TrimSpace(s[len(prefix):]), true
-}
-
-func withinWindow(ts, now time.Time, window time.Duration) bool {
-	diff := now.Sub(ts)
-	if diff < 0 {
-		diff = -diff
-	}
-	return diff <= window
 }

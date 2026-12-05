@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 // Framing is what a probe learned about framing a page.
@@ -214,10 +216,11 @@ var ipv4Loopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 // checkHostSyntax rejects non-canonical IPv4 shorthand literals (such as hex,
 // octal, or integer addresses) that proxy resolvers may interpret differently
-// from netip, as well as local-only hostnames when loopback is disallowed.
+// from netip, zoned IPs, cloud metadata hostnames, and local-only hostnames
+// when loopback is disallowed.
 func (p *Prober) checkHostSyntax(host string) error {
-	trimmed := strings.TrimSuffix(strings.ToLower(host), ".")
-	if trimmed == "" {
+	trimmed := netaddr.NormalizeHost(host)
+	if trimmed == "" || strings.Contains(host, "%") {
 		return errNotProbed
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
@@ -232,60 +235,13 @@ func (p *Prober) checkHostSyntax(host string) error {
 		}
 		return nil
 	}
-	if isNonCanonicalIPv4Host(trimmed) {
+	if netaddr.IsNonCanonicalNumericHost(trimmed) || netaddr.IsMetadataHostname(trimmed) {
 		return errNotProbed
 	}
-	if !p.allowed(ipv4Loopback) && isLocalOnlyHost(trimmed) {
+	if !p.allowed(ipv4Loopback) && netaddr.IsLocalOrInternalHostname(trimmed) {
 		return errNotProbed
 	}
 	return nil
-}
-
-func isLocalOnlyHost(host string) bool {
-	return host == "localhost" ||
-		strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") ||
-		strings.HasSuffix(host, ".internal")
-}
-
-// isNonCanonicalIPv4Host reports whether host consists of 1 to 4 dot-separated
-// numeric (decimal, octal, or 0x-prefixed hex) labels, which legacy inet_aton
-// resolvers treat as IPv4 addresses even though netip.ParseAddr rejects them.
-func isNonCanonicalIPv4Host(host string) bool {
-	parts := strings.Split(host, ".")
-	if len(parts) < 1 || len(parts) > 4 {
-		return false
-	}
-	for _, part := range parts {
-		if !isNumericIPLabel(part) {
-			return false
-		}
-	}
-	return true
-}
-
-func isNumericIPLabel(label string) bool {
-	if label == "" {
-		return false
-	}
-	if strings.HasPrefix(label, "0x") {
-		if len(label) == 2 {
-			return false
-		}
-		for i := 2; i < len(label); i++ {
-			c := label[i]
-			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-				return false
-			}
-		}
-		return true
-	}
-	for i := 0; i < len(label); i++ {
-		if label[i] < '0' || label[i] > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 // checkName requires every address of host to be public. The proxy resolves
@@ -360,47 +316,8 @@ func checkPage(page *url.URL) (*url.URL, error) {
 	return page, nil
 }
 
-// Ranges that are not public beyond what netip's predicates cover.
-var nonPublicPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("::/96"),
-	netip.MustParsePrefix("::ffff:0:0:0/96"),
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("100::/64"),
-	netip.MustParsePrefix("2001::/32"),
-	netip.MustParsePrefix("2001:2::/48"),
-	netip.MustParsePrefix("2001:10::/28"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("3fff::/20"),
-	netip.MustParsePrefix("5f00::/16"),
-	netip.MustParsePrefix("fec0::/10"),
-}
-
-// publicAddress reports whether addr is a public unicast address, never a
-// loopback, private, link-local, shared, documentation, translated, tunneled,
-// zoned, or reserved one.
+// publicAddress reports whether addr is a public unicast address, delegating
+// to the shared secguard-go/netaddr classifier.
 func publicAddress(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.Zone() != "" {
-		return false
-	}
-	addr = addr.Unmap()
-	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
-		return false
-	}
-	for _, prefix := range nonPublicPrefixes {
-		if prefix.Contains(addr) {
-			return false
-		}
-	}
-	return true
+	return netaddr.IsPublicIP(addr)
 }

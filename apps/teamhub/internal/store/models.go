@@ -892,6 +892,12 @@ type ExternalChannelBinding struct {
 	UpdatedAt              pgtype.Timestamptz `json:"updated_at"`
 }
 
+type ExternalChannelInboundDedupe struct {
+	BindingID  string             `json:"binding_id"`
+	DedupeKey  string             `json:"dedupe_key"`
+	ReceivedAt pgtype.Timestamptz `json:"received_at"`
+}
+
 type ExternalConnection struct {
 	ID                              string             `json:"id"`
 	AccountID                       string             `json:"account_id"`

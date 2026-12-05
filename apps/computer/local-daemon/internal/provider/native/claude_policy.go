@@ -164,6 +164,9 @@ func claudeCheckEffort(effort string) error {
 
 func claudeManagedSettings(policy *ClaudeToolPolicy) string {
 	permissions := map[string]any{"disableBypassPermissionsMode": "disable"}
+	if policy != nil && policy.ReadOnlySweep {
+		permissions["deny"] = permission.ClaudeReadOnlySweepDisallowedTools()
+	}
 	if policy != nil && !policy.ReadOnlySweep && len(policy.AllowRules) > 0 {
 		permissions["allow"] = append([]string(nil), policy.AllowRules...)
 	}
@@ -413,4 +416,22 @@ func claudeAuthorizeInline(policy *ClaudeToolPolicy, requestID string, rawReques
 
 func claudeDeny(reason string) map[string]any {
 	return map[string]any{"behavior": "deny", "message": reason, "interrupt": false}
+}
+
+// ClaudeLaunchArgv exposes the computed Claude CLI launch arguments for
+// cross-package security contract testing.
+func ClaudeLaunchArgv(logger *slog.Logger, spec RunSpec) []string {
+	_, launch := claudeBuildArgv(logger, spec)
+	return launch
+}
+
+// ClaudeAuthorizeControl exposes the inline Claude control-request authorizer
+// for cross-package security contract testing.
+func ClaudeAuthorizeControl(policy *ClaudeToolPolicy, raw json.RawMessage) (map[string]any, error) {
+	resp, err := claudeAuthorizeInline(policy, "contract-req-1", raw)
+	if err != nil {
+		return nil, err
+	}
+	mapped, _ := resp.(map[string]any)
+	return mapped, nil
 }

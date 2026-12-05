@@ -10,7 +10,7 @@ self-host it; see `README.md`.
 
 - `make -C apps/relay check`: gofmt check, `go vet`, and `go test -race`.
 - `make -C apps/relay build`: build `bin/relay`.
-- `docker build apps/relay`: build the container image.
+- `docker build -f apps/relay/Dockerfile .`: build the container image from the repository root.
 
 ## Structure
 

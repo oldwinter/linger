@@ -232,8 +232,19 @@ func TestSaveConfigRejectsControlCharsRedactsLastErrorAndPreservesSecretUnderRac
 	if err != nil || !ok || len(stored.ClientSecretCiphertext) == 0 {
 		t.Fatalf("expected non-empty sealed ciphertext after concurrent saves, ok=%v len=%d err=%v", ok, len(stored.ClientSecretCiphertext), err)
 	}
-	opened, err := box.Open(stored.ClientSecretCiphertext)
+	aad, err := clientSecretAAD("tenant_1", "acct_1")
+	if err != nil {
+		t.Fatalf("clientSecretAAD failed: %v", err)
+	}
+	opened, err := box.OpenWithAAD(stored.ClientSecretCiphertext, aad)
 	if err != nil || string(opened) != rotatedSecret {
 		t.Fatalf("concurrent scopes-only save clobbered rotated secret: got %q, want %q (err=%v)", string(opened), rotatedSecret, err)
+	}
+	otherTenantAAD, err := clientSecretAAD("tenant_2", "acct_1")
+	if err != nil {
+		t.Fatalf("clientSecretAAD(other tenant) failed: %v", err)
+	}
+	if _, _, err := box.OpenWithAADOrLegacy(stored.ClientSecretCiphertext, otherTenantAAD); err == nil {
+		t.Fatal("expected AAD mismatch for different tenant to fail decryption")
 	}
 }

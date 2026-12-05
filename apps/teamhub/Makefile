@@ -63,10 +63,10 @@ $(SQLC_DEFAULT_BIN):
 		mv -f "$$gobin/sqlc" $@
 
 fmt:
-	gofmt -w cmd internal tests ../../skills
+	gofmt -w cmd internal tests ../../skills ../../packages/secguard-go
 
 fmt-check:
-	@unformatted="$$(gofmt -l cmd internal tests ../../skills)"; \
+	@unformatted="$$(gofmt -l cmd internal tests ../../skills ../../packages/secguard-go)"; \
 	if [ -n "$$unformatted" ]; then \
 		echo "The following Go files are not gofmt-formatted:"; \
 		printf '%s\n' "$$unformatted"; \
@@ -76,6 +76,7 @@ fmt-check:
 static:
 	go vet ./...
 	cd ../../skills && go vet ./...
+	cd ../../packages/secguard-go && go vet ./...
 
 # A private GOBIN per install: parallel root make check targets and concurrent
 # worktrees sharing TOOLS_BIN may install at once.
@@ -108,6 +109,7 @@ lint-go-daemon: $(GOLANGCI_LINT)
 test:
 	TEST_DATABASE_URL= go test $$(go list ./... | grep -v '/tests/integration') ./tests/integration/layout
 	cd ../../skills && go test ./...
+	cd ../../packages/secguard-go && go test -race ./...
 
 test-race:
 	TEST_DATABASE_URL= go test -race ./...

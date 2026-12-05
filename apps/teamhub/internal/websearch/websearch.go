@@ -350,7 +350,12 @@ func (s *Service) keys(ctx context.Context) (keyring, error) {
 		saved := savedKey{sealed: row.ApiKeyCiphertext, state: row.State, row: row}
 		opened, openErr := []byte(nil), ErrStorageMissing
 		if s.box != nil {
-			opened, openErr = s.box.Open(row.ApiKeyCiphertext)
+			aad, aadErr := webSearchKeyAAD(b)
+			if aadErr != nil {
+				openErr = aadErr
+			} else {
+				opened, _, openErr = s.box.OpenWithAADOrLegacy(row.ApiKeyCiphertext, aad)
+			}
 		}
 		if openErr != nil {
 			// A key sealed under another encryption key is unusable; the
@@ -604,8 +609,16 @@ func (s *Service) SaveReplayed(ctx context.Context, b Backend, key string, reque
 	return Replay{View: s.view(ring, b), Outcome: outcome, Failure: failure}, nil
 }
 
+func webSearchKeyAAD(b Backend) ([]byte, error) {
+	return secretbox.BuildAAD("web_search_keys", "global", string(b), "api_key")
+}
+
 func (s *Service) saveSealed(ctx context.Context, b Backend, key, state string) error {
-	sealed, err := s.box.Seal([]byte(key))
+	aad, err := webSearchKeyAAD(b)
+	if err != nil {
+		return err
+	}
+	sealed, err := s.box.SealWithAAD([]byte(key), aad)
 	if err != nil {
 		return err
 	}

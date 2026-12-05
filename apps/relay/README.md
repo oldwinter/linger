@@ -25,7 +25,7 @@ make build
 As a container:
 
 ```sh
-docker build -t linger-relay apps/relay
+docker build -t linger-relay -f apps/relay/Dockerfile .
 docker run -d --name linger-relay -p 127.0.0.1:8090:8090 linger-relay
 ```
 

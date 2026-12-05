@@ -23,6 +23,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
+	"github.com/simplexai-labs/linger/secguard-go/webhookverify"
 )
 
 // Service owns external channel bindings, per-agent "Who can ask" external
@@ -549,12 +550,13 @@ func (s *Service) createBinding(
 		defaultRoom = pgtype.Text{String: roomID, Valid: true}
 	}
 
+	bindingID := idgen.New("echb")
 	creds := BindingCredentials{
 		SigningSecret:      strings.TrimSpace(input.SigningSecret),
 		BotToken:           strings.TrimSpace(input.BotToken),
 		ConfigRefreshToken: strings.TrimSpace(input.ConfigRefreshToken),
 	}
-	ciphertext, metaJSON, err := s.sealCredentials(creds)
+	ciphertext, metaJSON, err := s.sealCredentials(tenantID, bindingID, creds)
 	if err != nil {
 		return Binding{}, err
 	}
@@ -569,7 +571,7 @@ func (s *Service) createBinding(
 	}
 
 	row, err := queries.InsertExternalChannelBinding(ctx, store.InsertExternalChannelBindingParams{
-		ID:                     idgen.New("echb"),
+		ID:                     bindingID,
 		TenantID:               tenantID,
 		AgentActorID:           agentActorID,
 		Provider:               string(provider),
@@ -676,7 +678,7 @@ func (s *Service) updateBinding(
 	ciphertext := existing.CredentialsCiphertext
 	metaJSON := existing.CredentialMetadataJson
 	if input.SigningSecret != nil || input.BotToken != nil || input.ConfigRefreshToken != nil {
-		creds, openErr := s.openCredentials(existing.CredentialsCiphertext)
+		creds, openErr := s.openCredentials(existing.TenantID, existing.ID, existing.CredentialsCiphertext)
 		if openErr != nil {
 			return Binding{}, openErr
 		}
@@ -689,7 +691,7 @@ func (s *Service) updateBinding(
 		if input.ConfigRefreshToken != nil {
 			creds.ConfigRefreshToken = strings.TrimSpace(*input.ConfigRefreshToken)
 		}
-		ciphertext, metaJSON, err = s.sealCredentials(creds)
+		ciphertext, metaJSON, err = s.sealCredentials(existing.TenantID, existing.ID, creds)
 		if err != nil {
 			return Binding{}, err
 		}
@@ -989,7 +991,7 @@ func (s *Service) ReceiveInbound(
 		return InboundOutcome{Status: "disabled"}, ErrBindingDisabled
 	}
 
-	creds, err := s.openCredentials(bindingRow.CredentialsCiphertext)
+	creds, err := s.openCredentials(bindingRow.TenantID, bindingRow.ID, bindingRow.CredentialsCiphertext)
 	if err != nil {
 		return InboundOutcome{}, err
 	}
@@ -1053,7 +1055,7 @@ func (s *Service) ListActiveRelayRoutes(ctx context.Context) ([]TunnelRoute, err
 		return nil, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT relay_route_id, provider, credentials_ciphertext
+		SELECT id, tenant_id, relay_route_id, provider, credentials_ciphertext
 		FROM external_channel_bindings
 		WHERE enabled = true
 		  AND credentials_ciphertext IS NOT NULL
@@ -1065,16 +1067,16 @@ func (s *Service) ListActiveRelayRoutes(ctx context.Context) ([]TunnelRoute, err
 
 	var out []TunnelRoute
 	for rows.Next() {
-		var routeID, providerRaw string
+		var bindingID, tenantID, routeID, providerRaw string
 		var ciphertext []byte
-		if err := rows.Scan(&routeID, &providerRaw, &ciphertext); err != nil {
+		if err := rows.Scan(&bindingID, &tenantID, &routeID, &providerRaw, &ciphertext); err != nil {
 			return nil, err
 		}
 		provider, pErr := ParseProvider(providerRaw)
 		if pErr != nil {
 			continue
 		}
-		creds, openErr := s.openCredentials(ciphertext)
+		creds, openErr := s.openCredentials(tenantID, bindingID, ciphertext)
 		if openErr != nil {
 			continue
 		}
@@ -1123,6 +1125,20 @@ func (s *Service) routeVerifiedPayload(
 	safeExternalURL := sanitizeExternalURL(parsed.ExternalURL)
 
 	queries := store.New(s.pool)
+	dedupeKey := webhookverify.SignedDedupeKey(webhookverify.Provider(binding.Provider), headers, rawBody)
+	if dedupeKey != "" {
+		claimed, dedupeErr := queries.ClaimExternalChannelInboundDedupe(ctx, store.ClaimExternalChannelInboundDedupeParams{
+			BindingID:  binding.ID,
+			DedupeKey:  dedupeKey,
+			ReceivedAt: pgtype.Timestamptz{Time: s.now().UTC(), Valid: true},
+		})
+		if dedupeErr != nil {
+			return InboundOutcome{}, dedupeErr
+		}
+		if claimed == 0 {
+			return InboundOutcome{Status: "duplicate"}, nil
+		}
+	}
 	agentInfo, err := queries.GetExternalChannelAgentInfo(ctx, store.GetExternalChannelAgentInfoParams{
 		AgentActorID: binding.AgentActorID,
 		TenantID:     binding.TenantID,
@@ -1573,7 +1589,11 @@ func (s *Service) rejectIfExternalNonOwnerContext(ctx context.Context, auth agen
 	return nil
 }
 
-func (s *Service) sealCredentials(creds BindingCredentials) ([]byte, []byte, error) {
+func externalChannelCredentialsAAD(tenantID, bindingID string) ([]byte, error) {
+	return secretbox.BuildAAD("external_channel_bindings", tenantID, bindingID, "credentials")
+}
+
+func (s *Service) sealCredentials(tenantID, bindingID string, creds BindingCredentials) ([]byte, []byte, error) {
 	meta := CredentialMetadata{
 		HasSigningSecret:      creds.SigningSecret != "",
 		HasBotToken:           creds.BotToken != "",
@@ -1594,21 +1614,29 @@ func (s *Service) sealCredentials(creds BindingCredentials) ([]byte, []byte, err
 	if err != nil {
 		return nil, nil, err
 	}
-	sealed, err := s.box.Seal(raw)
+	aad, err := externalChannelCredentialsAAD(tenantID, bindingID)
+	if err != nil {
+		return nil, nil, err
+	}
+	sealed, err := s.box.SealWithAAD(raw, aad)
 	if err != nil {
 		return nil, nil, err
 	}
 	return sealed, metaJSON, nil
 }
 
-func (s *Service) openCredentials(sealed []byte) (BindingCredentials, error) {
+func (s *Service) openCredentials(tenantID, bindingID string, sealed []byte) (BindingCredentials, error) {
 	if len(sealed) == 0 {
 		return BindingCredentials{}, nil
 	}
 	if s.box == nil {
 		return BindingCredentials{}, ErrStorageUnavailable
 	}
-	plain, err := s.box.Open(sealed)
+	aad, err := externalChannelCredentialsAAD(tenantID, bindingID)
+	if err != nil {
+		return BindingCredentials{}, err
+	}
+	plain, _, err := s.box.OpenWithAADOrLegacy(sealed, aad)
 	if err != nil {
 		return BindingCredentials{}, err
 	}

@@ -122,38 +122,6 @@ func acpPermissionOutcome(options []acpPermissionOption, allow bool) map[string]
 	}
 }
 
-// protectedWorkspaceEntries lists workspace directories and dotfiles whose
-// modification alters tooling, credentials, git hooks, or shell startup.
-var protectedWorkspaceEntries = map[string]bool{
-	".git":          true,
-	".claude":       true,
-	".codex":        true,
-	".teamhub":      true,
-	".vscode":       true,
-	".husky":        true,
-	".agents":       true,
-	".ssh":          true,
-	".gnupg":        true,
-	".mcp.json":     true,
-	".bashrc":       true,
-	".bash_profile": true,
-	".bash_login":   true,
-	".profile":      true,
-	".zshrc":        true,
-	".zshenv":       true,
-	".zprofile":     true,
-	".zlogin":       true,
-	".envrc":        true,
-	".env":          true,
-	".npmrc":        true,
-	".gitconfig":    true,
-	".gitmodules":   true,
-}
-
-func isProtectedWorkspaceEntry(segment string) bool {
-	return protectedWorkspaceEntries[strings.ToLower(strings.TrimSpace(segment))]
-}
-
 var shellToolNames = map[string]bool{
 	"run_command":       true,
 	"bash":              true,
@@ -338,6 +306,9 @@ func resolveWorkspaceDir(rawDir, workspace string) (resolved string, withinWorks
 	if rel == "." {
 		return canonicalRoot, true, false
 	}
+	if permission.IsProtectedWorkspacePath(rel) {
+		protected = true
+	}
 	current := canonicalRoot
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {
 		if part == "" || part == "." {
@@ -346,7 +317,7 @@ func resolveWorkspaceDir(rawDir, workspace string) (resolved string, withinWorks
 		if part == ".." {
 			return "", false, false
 		}
-		if isProtectedWorkspaceEntry(part) {
+		if permission.IsProtectedWorkspaceSegment(part) {
 			protected = true
 		}
 		current = filepath.Join(current, part)
@@ -366,8 +337,11 @@ func resolveWorkspaceDir(rawDir, workspace string) (resolved string, withinWorks
 			if !inside {
 				return "", false, protected
 			}
+			if permission.IsProtectedWorkspacePath(targetRel) {
+				protected = true
+			}
 			for _, seg := range strings.Split(targetRel, string(filepath.Separator)) {
-				if seg != "" && seg != "." && isProtectedWorkspaceEntry(seg) {
+				if seg != "" && seg != "." && permission.IsProtectedWorkspaceSegment(seg) {
 					protected = true
 				}
 			}
@@ -380,8 +354,11 @@ func resolveWorkspaceDir(rawDir, workspace string) (resolved string, withinWorks
 		if !inside {
 			return "", false, protected
 		}
+		if permission.IsProtectedWorkspacePath(targetRel) {
+			protected = true
+		}
 		for _, seg := range strings.Split(targetRel, string(filepath.Separator)) {
-			if seg != "" && seg != "." && isProtectedWorkspaceEntry(seg) {
+			if seg != "" && seg != "." && permission.IsProtectedWorkspaceSegment(seg) {
 				protected = true
 			}
 		}
@@ -467,13 +444,16 @@ func ordinaryWorkspaceMutationPath(rawPath, workspace string, taskLinks []permis
 	if !ok || rel == "." {
 		return false
 	}
+	if permission.IsProtectedWorkspacePath(rel) {
+		return false
+	}
 	current := canonicalRoot
 	activeRoot := canonicalRoot
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {
 		if part == "" || part == "." {
 			continue
 		}
-		if part == ".." || isProtectedWorkspaceEntry(part) {
+		if part == ".." || permission.IsProtectedWorkspaceSegment(part) {
 			return false
 		}
 		current = filepath.Join(current, part)
