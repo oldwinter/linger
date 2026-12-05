@@ -13,12 +13,10 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -448,15 +446,5 @@ func TestWanVideoSecurityHardening(t *testing.T) {
 	if err != nil || grandchildPID <= 0 {
 		t.Fatalf("invalid wan grandchild pid %q: %v", string(pidRaw), err)
 	}
-	if runtime.GOOS != "windows" {
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if err := syscall.Kill(grandchildPID, 0); errors.Is(err, syscall.ESRCH) {
-				return
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
-		t.Fatalf("grandchild pid %d survived one-shot Wan worker exit (process group not reaped)", grandchildPID)
-	}
+	assertGrandchildReaped(t, grandchildPID, 2*time.Second)
 }

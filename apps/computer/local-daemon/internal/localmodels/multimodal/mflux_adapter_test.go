@@ -14,11 +14,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -494,15 +492,5 @@ func TestMFluxSecurityHardening(t *testing.T) {
 	if err := managed.Close(closeCtx); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if runtime.GOOS != "windows" {
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			if err := syscall.Kill(grandchildPID, 0); errors.Is(err, syscall.ESRCH) {
-				return
-			}
-			time.Sleep(25 * time.Millisecond)
-		}
-		_ = syscall.Kill(grandchildPID, syscall.SIGKILL)
-		t.Fatalf("grandchild pid %d survived managed mflux sidecar Close (process group not reaped)", grandchildPID)
-	}
+	assertGrandchildReaped(t, grandchildPID, 2*time.Second)
 }
