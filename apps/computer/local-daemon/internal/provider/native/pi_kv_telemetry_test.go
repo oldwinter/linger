@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +103,88 @@ func TestPiClassifyEngine(t *testing.T) {
 			name:     "omlx_provider",
 			provider: "omlx",
 			want:     "omlx",
+		},
+		{
+			name:     "omlx_provider_alias_o_mlx",
+			provider: "o-mlx",
+			want:     "omlx",
+		},
+		{
+			name:     "omlx_provider_alias_omlx_server",
+			provider: "omlx-server",
+			want:     "omlx",
+		},
+		{
+			name:     "omlx_provider_alias_omlx_serve",
+			provider: "omlx-serve",
+			want:     "omlx",
+		},
+		{
+			name:        "local_engine_omlx_server_alias",
+			provider:    "custom-local",
+			localEngine: "omlx-server",
+			baseURL:     "http://127.0.0.1:18100/v1",
+			api:         "openai-completions",
+			want:        "omlx",
+		},
+		{
+			name:        "localmodels_lib_omlx_slug_without_local_engine",
+			provider:    "localmodels-lib-omlx-qwen35-9b",
+			localEngine: "",
+			baseURL:     "http://127.0.0.1:18100/v1",
+			api:         "openai-completions",
+			want:        "omlx",
+		},
+		{
+			name:        "localmodels_lib_mlx_slug_without_local_engine",
+			provider:    "localmodels-lib-mlx-gemma4",
+			localEngine: "",
+			baseURL:     "http://127.0.0.1:18100/v1",
+			api:         "openai-completions",
+			want:        "mlx",
+		},
+		{
+			name:     "loopback_default_omlx_port_8000",
+			provider: "custom-local",
+			baseURL:  "http://127.0.0.1:8000/v1",
+			api:      "openai-completions",
+			want:     "omlx",
+		},
+		{
+			name:     "loopback_localhost_default_omlx_port_8000",
+			provider: "custom-local",
+			baseURL:  "http://localhost:8000/v1",
+			api:      "openai-completions",
+			want:     "omlx",
+		},
+		{
+			name:     "loopback_ipv6_default_omlx_port_8000",
+			provider: "custom-local",
+			baseURL:  "http://[::1]:8000/v1",
+			api:      "openai-completions",
+			want:     "omlx",
+		},
+		{
+			name:     "explicit_llama_cpp_on_port_8000_stays_llama_cpp",
+			provider: "llama.cpp",
+			baseURL:  "http://127.0.0.1:8000/v1",
+			api:      "openai-completions",
+			want:     "llama.cpp",
+		},
+		{
+			name:        "local_engine_llama_cpp_on_port_8000_stays_llama_cpp",
+			provider:    "custom-local",
+			localEngine: "llama.cpp",
+			baseURL:     "http://127.0.0.1:8000/v1",
+			api:         "openai-completions",
+			want:        "llama.cpp",
+		},
+		{
+			name:     "byok_on_port_8000_stays_byok",
+			provider: "localmodels-byok",
+			baseURL:  "http://127.0.0.1:8000/v1",
+			api:      "openai-completions",
+			want:     "localmodels-byok",
 		},
 		{
 			name:        "local_engine_mlx",
@@ -586,5 +669,340 @@ func TestPiTurnKVCacheTelemetryMultiTurnAndEngines(t *testing.T) {
 		if got.OperationID != "op-omlx-warmup-kv" || got.TurnIndex != 0 || got.Provider != "localmodels" || got.Model != "test-qwen" || got.Engine != "omlx" || got.InputTokens != 100 || got.CacheWriteTokens != 100 || got.PromptTokens != 200 || got.KVHitRatio != 0 || got.DeferredToolsLoaded {
 			t.Fatalf("omlx warmup record = %+v", got)
 		}
+		if degraded := parsePiKVCacheDegradedLogs(t, logs.String()); len(degraded) != 0 {
+			t.Fatalf("prefill-only warmup emitted degraded warnings: %+v", degraded)
+		}
 	})
+}
+
+type piKVCacheCumulativeRecord struct {
+	Msg                       string  `json:"msg"`
+	TurnIndex                 int     `json:"turn_index"`
+	Provider                  string  `json:"provider"`
+	Model                     string  `json:"model"`
+	Engine                    string  `json:"engine"`
+	InputTokens               int64   `json:"input_tokens"`
+	CacheReadTokens           int64   `json:"cache_read_tokens"`
+	CacheWriteTokens          int64   `json:"cache_write_tokens"`
+	PromptTokens              int64   `json:"prompt_tokens"`
+	KVHitRatio                float64 `json:"kv_hit_ratio"`
+	CumulativePromptTokens    int64   `json:"cumulative_prompt_tokens"`
+	CumulativeCacheReadTokens int64   `json:"cumulative_cache_read_tokens"`
+	CumulativeKVHitRatio      float64 `json:"cumulative_kv_hit_ratio"`
+	DeferredToolsLoaded       bool    `json:"deferred_tools_loaded"`
+}
+
+type piKVCacheDegradedLogRecord struct {
+	Msg                       string  `json:"msg"`
+	Level                     string  `json:"level"`
+	OperationID               string  `json:"operation_id"`
+	TurnIndex                 int     `json:"turn_index"`
+	Provider                  string  `json:"provider"`
+	Model                     string  `json:"model"`
+	Engine                    string  `json:"engine"`
+	Reason                    string  `json:"reason"`
+	KVHitRatio                float64 `json:"kv_hit_ratio"`
+	PrevKVHitRatio            float64 `json:"prev_kv_hit_ratio"`
+	KVHitRatioDrop            float64 `json:"kv_hit_ratio_drop"`
+	CacheReadTokens           int64   `json:"cache_read_tokens"`
+	PrevCacheReadTokens       int64   `json:"prev_cache_read_tokens"`
+	PromptTokens              int64   `json:"prompt_tokens"`
+	CumulativePromptTokens    int64   `json:"cumulative_prompt_tokens"`
+	CumulativeCacheReadTokens int64   `json:"cumulative_cache_read_tokens"`
+	CumulativeKVHitRatio      float64 `json:"cumulative_kv_hit_ratio"`
+	ConsecutiveLowHitTurns    int     `json:"consecutive_low_hit_turns"`
+	DeferredToolsLoaded       bool    `json:"deferred_tools_loaded"`
+	DeferredToolsChanged      bool    `json:"deferred_tools_changed"`
+}
+
+func parsePiKVCacheCumulativeLogs(t *testing.T, raw string) []piKVCacheCumulativeRecord {
+	t.Helper()
+	var out []piKVCacheCumulativeRecord
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var record piKVCacheCumulativeRecord
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		if record.Msg == piTurnKVCacheEvent {
+			out = append(out, record)
+		}
+	}
+	return out
+}
+
+func parsePiKVCacheDegradedLogs(t *testing.T, raw string) []piKVCacheDegradedLogRecord {
+	t.Helper()
+	var out []piKVCacheDegradedLogRecord
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var record piKVCacheDegradedLogRecord
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		if record.Msg == piTurnKVCacheDegradedEvent {
+			out = append(out, record)
+		}
+	}
+	return out
+}
+
+func TestPiLoadProviderEndpointsBoundaryGuards(t *testing.T) {
+	t.Run("valid_regular_file", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "models.json"), []byte(`{
+  "providers": {
+    "Custom-OMLX": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions"
+    }
+  }
+}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got := piLoadProviderEndpoints(dir)
+		if got == nil || got["custom-omlx"].BaseURL != "http://127.0.0.1:8000/v1" || got["custom-omlx"].API != "openai-completions" {
+			t.Fatalf("piLoadProviderEndpoints valid = %#v", got)
+		}
+	})
+
+	t.Run("rejects_oversized_models_json", func(t *testing.T) {
+		dir := t.TempDir()
+		oversized := `{"providers":{"a":{"baseUrl":"` + strings.Repeat("x", piModelsConfigReadBudget) + `"}}}`
+		if err := os.WriteFile(filepath.Join(dir, "models.json"), []byte(oversized), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := piLoadProviderEndpoints(dir); got != nil {
+			t.Fatalf("oversized models.json returned %#v, want nil", got)
+		}
+	})
+
+	t.Run("rejects_directory_named_models_json", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "models.json"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if got := piLoadProviderEndpoints(dir); got != nil {
+			t.Fatalf("directory models.json returned %#v, want nil", got)
+		}
+	})
+
+	t.Run("rejects_symlink_models_json", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		dir := t.TempDir()
+		target := filepath.Join(t.TempDir(), "real-models.json")
+		if err := os.WriteFile(target, []byte(`{"providers":{"omlx":{"baseUrl":"http://127.0.0.1:8000/v1"}}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, "models.json")); err != nil {
+			t.Fatal(err)
+		}
+		if got := piLoadProviderEndpoints(dir); got != nil {
+			t.Fatalf("symlink models.json returned %#v, want nil", got)
+		}
+	})
+}
+
+func TestPiTurnKVCacheOMLXCumulativeAndDegradationDiagnostics(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	agentDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(agentDir, "models.json"), []byte(`{
+  "providers": {
+    "my-custom-local": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions"
+    }
+  }
+}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs piSyncBuffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	proc := &piProcess{
+		sessionID:         "sess-omlx-degraded",
+		pending:           map[string]chan piReply{},
+		providerEndpoints: piLoadProviderEndpoints(agentDir),
+	}
+	turn := newPiTurn(ctx, cancel, proc, false, releaseFence{}, logger)
+	turn.operationID = "op-omlx-diag"
+	if err := proc.bind(turn); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { proc.unbind(turn) })
+
+	sendKVStatus := func(meta map[string]any) {
+		statusText, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(map[string]any{
+			"type":       "extension_ui_request",
+			"id":         "kv-status",
+			"method":     "setStatus",
+			"statusKey":  piKVCacheStatusKey,
+			"statusText": string(statusText),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proc.answerDialog(raw)
+	}
+
+	emitTurn := func(turnIndex int, usage map[string]any, meta map[string]any) {
+		turn.apply(piDecodeEventFrame(t, map[string]any{"type": "turn_start", "turnIndex": turnIndex}), now)
+		if meta != nil {
+			sendKVStatus(meta)
+		}
+		turn.apply(piDecodeEventFrame(t, map[string]any{
+			"type": "message_end",
+			"message": map[string]any{
+				"role":       "assistant",
+				"provider":   "my-custom-local",
+				"model":      "Qwen3.5-9B-oQ4e",
+				"stopReason": "toolUse",
+				"content":    []any{map[string]any{"type": "text", "text": "secret-user-prompt-sk-live-12345"}},
+				"usage":      usage,
+			},
+		}), now)
+	}
+
+	turn.apply(piDecodeEventFrame(t, map[string]any{"type": "agent_start"}), now)
+
+	// Turn 0: Cold prefill where pi-ai reported cacheWrite=0, but pi-mcp.mjs raw
+	// SSE usage captured cacheWriteTokens=1800 and inputTokens=200.
+	emitTurn(0,
+		map[string]any{"input": 2000, "output": 40, "cacheRead": 0, "cacheWrite": 0},
+		map[string]any{
+			"turnIndex":           0,
+			"provider":            "my-custom-local",
+			"model":               "Qwen3.5-9B-oQ4e",
+			"inputTokens":         200,
+			"cacheReadTokens":     0,
+			"cacheWriteTokens":    1800,
+			"outputTokens":        40,
+			"deferredToolsLoaded": false,
+		},
+	)
+
+	// Turn 1: Warm hit (90% KV hit ratio, 3600/4000).
+	emitTurn(1,
+		map[string]any{"input": 400, "output": 50, "cacheRead": 3600, "cacheWrite": 0},
+		map[string]any{
+			"turnIndex":           1,
+			"provider":            "my-custom-local",
+			"model":               "Qwen3.5-9B-oQ4e",
+			"deferredToolsLoaded": false,
+		},
+	)
+
+	// Turn 2: Prefix eviction under 24 GB unified memory pressure (3600 -> 400).
+	emitTurn(2,
+		map[string]any{"input": 3600, "output": 50, "cacheRead": 400, "cacheWrite": 0},
+		map[string]any{
+			"turnIndex":           2,
+			"provider":            "my-custom-local",
+			"model":               "Qwen3.5-9B-oQ4e",
+			"deferredToolsLoaded": false,
+		},
+	)
+
+	// Turn 3: Consecutive low-hit turn (still < 0.30, 500/4000 = 0.125).
+	emitTurn(3,
+		map[string]any{"input": 3500, "output": 50, "cacheRead": 500, "cacheWrite": 0},
+		map[string]any{
+			"turnIndex":           3,
+			"provider":            "my-custom-local",
+			"model":               "Qwen3.5-9B-oQ4e",
+			"deferredToolsLoaded": false,
+		},
+	)
+
+	// Turn 4: Recover to high hit (3600/4000 = 0.90).
+	emitTurn(4,
+		map[string]any{"input": 400, "output": 50, "cacheRead": 3600, "cacheWrite": 0},
+		map[string]any{
+			"turnIndex":           4,
+			"provider":            "my-custom-local",
+			"model":               "Qwen3.5-9B-oQ4e",
+			"deferredToolsLoaded": false,
+		},
+	)
+
+	// Turn 5: Sharp ratio drop without <50% cacheRead eviction (3600 -> 2400 on
+	// an 8000-token prompt: 0.90 -> 0.30, drop 0.60 >= 0.30, 2400 >= 1800).
+	emitTurn(5,
+		map[string]any{"input": 5600, "output": 50, "cacheRead": 2400, "cacheWrite": 0},
+		map[string]any{
+			"turnIndex":           5,
+			"provider":            "my-custom-local",
+			"model":               "Qwen3.5-9B-oQ4e",
+			"deferredToolsLoaded": false,
+		},
+	)
+
+	// Turn 6: Recover to 0.80 (4000/5000).
+	emitTurn(6,
+		map[string]any{"input": 1000, "output": 50, "cacheRead": 4000, "cacheWrite": 0},
+		map[string]any{
+			"turnIndex":           6,
+			"provider":            "my-custom-local",
+			"model":               "Qwen3.5-9B-oQ4e",
+			"deferredToolsLoaded": false,
+		},
+	)
+
+	// Turn 7: Deferred tools loaded transition causes cache drop -> classified
+	// specifically as deferred_tools_loaded rather than opaque eviction.
+	emitTurn(7,
+		map[string]any{"input": 4500, "output": 50, "cacheRead": 500, "cacheWrite": 0},
+		map[string]any{
+			"turnIndex":           7,
+			"provider":            "my-custom-local",
+			"model":               "Qwen3.5-9B-oQ4e",
+			"deferredToolsLoaded": true,
+		},
+	)
+
+	rawLogs := logs.String()
+	if strings.Contains(rawLogs, "secret-user-prompt") || strings.Contains(rawLogs, "sk-live-12345") {
+		t.Fatalf("KV telemetry logs leaked prompt content or secret:\n%s", rawLogs)
+	}
+
+	cumLogs := parsePiKVCacheCumulativeLogs(t, rawLogs)
+	if len(cumLogs) != 8 {
+		t.Fatalf("cumLogs = %d, want 8", len(cumLogs))
+	}
+	if cumLogs[0].Engine != "omlx" || cumLogs[0].InputTokens != 200 || cumLogs[0].CacheWriteTokens != 1800 || cumLogs[0].PromptTokens != 2000 {
+		t.Fatalf("turn 0 cold oMLX cacheWrite adoption = %+v", cumLogs[0])
+	}
+	if cumLogs[1].CumulativePromptTokens != 6000 || cumLogs[1].CumulativeCacheReadTokens != 3600 || cumLogs[1].CumulativeKVHitRatio != 0.6 {
+		t.Fatalf("turn 1 cumulative = %+v, want prompt=6000 cacheRead=3600 ratio=0.6", cumLogs[1])
+	}
+
+	degraded := parsePiKVCacheDegradedLogs(t, rawLogs)
+	if len(degraded) != 4 {
+		t.Fatalf("degraded warnings = %+v, want 4", degraded)
+	}
+	if degraded[0].TurnIndex != 2 || degraded[0].Engine != "omlx" || degraded[0].Reason != "prefix_eviction" || degraded[0].PrevCacheReadTokens != 3600 || degraded[0].CacheReadTokens != 400 {
+		t.Fatalf("degraded[0] = %+v, want turn=2 prefix_eviction", degraded[0])
+	}
+	if degraded[1].TurnIndex != 3 || degraded[1].Reason != "consecutive_low_hit" || degraded[1].ConsecutiveLowHitTurns != 2 {
+		t.Fatalf("degraded[1] = %+v, want turn=3 consecutive_low_hit count=2", degraded[1])
+	}
+	if degraded[2].TurnIndex != 5 || degraded[2].Reason != "hit_ratio_drop" || degraded[2].KVHitRatioDrop != 0.6 {
+		t.Fatalf("degraded[2] = %+v, want turn=5 hit_ratio_drop drop=0.6", degraded[2])
+	}
+	if degraded[3].TurnIndex != 7 || degraded[3].Reason != "deferred_tools_loaded" || !degraded[3].DeferredToolsChanged || !degraded[3].DeferredToolsLoaded {
+		t.Fatalf("degraded[3] = %+v, want turn=7 deferred_tools_loaded", degraded[3])
+	}
 }

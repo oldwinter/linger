@@ -45,7 +45,8 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 		return fmt.Errorf("encode Pi strata_pin payload: %w", err)
 	}
 	return warmupPiPrefixCore(ctx, profile, dir, instructionsFile, model, mcpConfig, map[string]string{
-		piStrataPinEnvKey: string(pinJSON),
+		piStrataPinEnvKey:  string(pinJSON),
+		piOMLXWarmupEnvKey: "",
 	}, pin.PrefillOnly)
 }
 
@@ -56,6 +57,7 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 func WarmupPiOMLXPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...PiOMLXWarmupOptions) error {
 	extraEnv := map[string]string{
 		piOMLXWarmupEnvKey: "1",
+		piStrataPinEnvKey:  "",
 	}
 	if len(opts) > 0 && opts[0].ContextWindow > 0 && opts[0].ContextWindow <= piMinimalSkillsMaxContextWindow {
 		extraEnv[piDeferExternalMCPEnvKey] = "1"
@@ -107,6 +109,10 @@ func warmupPiPrefixCore(
 		env[key] = value
 	}
 	for key, value := range extraEnv {
+		if value == "" {
+			delete(env, key)
+			continue
+		}
 		env[key] = value
 	}
 	piExtensionNodePath(env, profile.ManagedMCPExtension)

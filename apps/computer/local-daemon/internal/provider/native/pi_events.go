@@ -145,6 +145,7 @@ func (t *piTurn) apply(event piEventFrame, observed time.Time) {
 		t.pendingKVCache = nil
 		if first {
 			t.deferredToolsLoaded = false
+			t.kvHistory = piTurnKVCacheHistory{}
 		}
 		t.mu.Unlock()
 		if first {

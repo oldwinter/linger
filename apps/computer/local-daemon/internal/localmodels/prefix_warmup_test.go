@@ -477,3 +477,97 @@ func TestPrefixWarmupMacOSUnifiedDualEngine(t *testing.T) {
 		return len(library.prefixWarmups) == 0 && polyDone && !llamaDone
 	})
 }
+
+func TestOMLXPrefixWarmupDefersAndPreemptsOnAcquireUse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"Qwen3.5-9B-oQ4e","context_length":65536,"memory_bytes":6442450944}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	backend, err := NewOMLXBackend(OMLXConfig{BaseURL: srv.URL, TotalMemoryBytes: 24 << 30})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+	started := make(chan struct{}, 4)
+	cancelled := make(chan struct{}, 4)
+	allowFinish := make(chan struct{})
+	var calls atomic.Int32
+
+	library := New(Options{
+		Tool:           nil,
+		StateDirectory: t.TempDir(),
+		Backends:       []LocalModelBackend{backend},
+		WarmupOMLXPrefix: func(ctx context.Context, _ PrefixWarmupTarget) (bool, error) {
+			calls.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-ctx.Done():
+				select {
+				case cancelled <- struct{}{}:
+				default:
+				}
+				return false, ctx.Err()
+			case <-allowFinish:
+				return true, nil
+			}
+		},
+	})
+	t.Cleanup(library.Close)
+
+	// 1. First refresh launches oMLX warmup in background.
+	snap := library.Refresh(context.Background())
+	if !snap.Available || len(snap.Models) != 1 {
+		t.Fatalf("unexpected oMLX snapshot: %+v", snap)
+	}
+	piModel := snap.Models[0].PiModel
+	modelID := snap.Models[0].ID
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial oMLX warmup start")
+	}
+
+	// 2. AcquireUse immediately preempts in-flight oMLX warmup so live user TTFT
+	// never queues behind background prefill on a 24 GB Mac.
+	release := library.AcquireUse(piModel)
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected AcquireUse to preempt in-flight oMLX warmup")
+	}
+
+	// 3. While lease is held, Refresh must NOT relaunch a competing oMLX warmup.
+	library.Refresh(context.Background())
+	library.mu.Lock()
+	_, runningWhileLeased := library.prefixWarmups[modelID]
+	_, warmedWhileLeased := library.prefixWarmed[modelID]
+	library.mu.Unlock()
+	if runningWhileLeased || warmedWhileLeased || calls.Load() != 1 {
+		t.Fatalf("warmup launched or marked warmed while leased: running=%v warmed=%v calls=%d", runningWhileLeased, warmedWhileLeased, calls.Load())
+	}
+
+	// 4. Once lease is released, the next idle Refresh warms cleanly and records completion.
+	release()
+	close(allowFinish)
+	library.Refresh(context.Background())
+	waitFor(t, "oMLX warmup completes once idle", func() bool {
+		library.mu.Lock()
+		defer library.mu.Unlock()
+		_, warmed := library.prefixWarmed[modelID]
+		return len(library.prefixWarmups) == 0 && warmed && calls.Load() == 2
+	})
+}

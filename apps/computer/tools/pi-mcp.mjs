@@ -988,6 +988,79 @@ export function parseStrataPinConfig(raw) {
 export const OMLX_CACHE_STORE_HEADER = "X-oMLX-Cache-Store";
 export const OMLX_CACHE_STORE_OFF = "off";
 
+const OMLX_DEFAULT_PORT = "8000";
+
+function isLoopbackOmlxDefaultUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/gu, "");
+    return (
+      (host === "127.0.0.1" || host === "localhost" || host === "::1") &&
+      parsed.port === OMLX_DEFAULT_PORT
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isOpenAiCompatibleApiName(api) {
+  if (typeof api !== "string" || !api.trim()) {
+    return true;
+  }
+  const normalized = api.trim().toLowerCase();
+  return (
+    normalized === "openai-completions" || normalized === "openai-responses"
+  );
+}
+
+function isExplicitNonOmlxProvider(provider) {
+  if (typeof provider !== "string" || !provider.trim()) {
+    return false;
+  }
+  const lower = provider.trim().toLowerCase();
+  return (
+    lower === "localmodels-byok" ||
+    lower.startsWith("localmodels-byok-") ||
+    lower === "llama.cpp" ||
+    lower === "llamacpp" ||
+    lower === "llama-cpp" ||
+    lower === "polystrata" ||
+    lower.startsWith("polystrata-") ||
+    lower === "strata" ||
+    lower.startsWith("strata-")
+  );
+}
+
+function matchesOmlxIdentifier(raw) {
+  if (typeof raw !== "string") return false;
+  const lower = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^localmodels-library\//u, "");
+  return (
+    lower === "omlx" ||
+    lower === "o-mlx" ||
+    lower === "omlx-server" ||
+    lower === "omlx-serve" ||
+    lower === "mlx" ||
+    lower === "mlx-lm" ||
+    lower.startsWith("omlx/") ||
+    lower.startsWith("omlx-") ||
+    lower.startsWith("o-mlx/") ||
+    lower.startsWith("o-mlx-") ||
+    lower.startsWith("mlx/") ||
+    lower.startsWith("mlx-") ||
+    lower.startsWith("localmodels-lib-omlx-") ||
+    lower.startsWith("localmodels-lib-mlx-")
+  );
+}
+
 /**
  * Reports whether a Pi model metadata object targets a local oMLX or MLX server
  * that supports X-oMLX-Cache-Store: off cache-pollution protection.
@@ -996,25 +1069,47 @@ export function isOMLXModel(model) {
   if (!model || typeof model !== "object") {
     return false;
   }
-  const candidates = [model.provider, model.id];
-  for (const raw of candidates) {
-    if (typeof raw !== "string") continue;
-    const lower = raw
-      .trim()
-      .toLowerCase()
-      .replace(/^localmodels-library\//u, "");
+  if (typeof model.engine === "string" && model.engine.trim()) {
+    const engine = model.engine.trim().toLowerCase();
     if (
-      lower === "omlx" ||
-      lower === "mlx" ||
-      lower.startsWith("omlx/") ||
-      lower.startsWith("mlx/") ||
-      lower.startsWith("localmodels-lib-omlx-") ||
-      lower.startsWith("localmodels-lib-mlx-")
+      engine === "omlx" ||
+      engine === "o-mlx" ||
+      engine === "omlx-server" ||
+      engine === "omlx-serve" ||
+      engine === "mlx" ||
+      engine === "mlx-lm"
     ) {
       return true;
     }
+    if (
+      engine === "llama.cpp" ||
+      engine === "llamacpp" ||
+      engine === "llama-cpp" ||
+      engine === "polystrata" ||
+      engine === "strata" ||
+      engine === "strata-poly"
+    ) {
+      return false;
+    }
   }
-  return false;
+  if (
+    matchesOmlxIdentifier(model.provider) ||
+    matchesOmlxIdentifier(model.id)
+  ) {
+    return true;
+  }
+  if (isExplicitNonOmlxProvider(model.provider)) {
+    return false;
+  }
+  const baseUrl =
+    typeof model.baseUrl === "string"
+      ? model.baseUrl
+      : typeof model.baseURL === "string"
+        ? model.baseURL
+        : "";
+  return (
+    isLoopbackOmlxDefaultUrl(baseUrl) && isOpenAiCompatibleApiName(model.api)
+  );
 }
 
 /**
@@ -1165,23 +1260,162 @@ export function hasLoadedDeferredMcpTools(pi) {
   return false;
 }
 
+function firstPositiveInt(candidates) {
+  for (const value of candidates) {
+    const n = Math.trunc(finiteNonNegative(value));
+    if (n > 0) {
+      return n;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Extracts raw OpenAI-compatible or Anthropic-style prompt/cache token counts
+ * from a provider usage object (for example SSE chunks from oMLX, mlx-lm,
+ * DeepSeek, or OpenAI proxies that report `prompt_tokens_details.cached_tokens`,
+ * `cache_read_input_tokens`, `cache_creation_input_tokens`, or
+ * `prompt_cache_hit_tokens`).
+ */
+export function extractRawKvUsage(rawUsage) {
+  if (!isPlainRecord(rawUsage)) {
+    return undefined;
+  }
+  const details = isPlainRecord(rawUsage.prompt_tokens_details)
+    ? rawUsage.prompt_tokens_details
+    : undefined;
+  const cacheReadTokens = firstPositiveInt([
+    details?.cached_tokens,
+    details?.cache_read_tokens,
+    rawUsage.cache_read_input_tokens,
+    rawUsage.prompt_cache_hit_tokens,
+    rawUsage.cached_tokens,
+    rawUsage.cached_prompt_tokens,
+    rawUsage.cache_read_tokens,
+    rawUsage.cacheReadTokens,
+  ]);
+  const cacheWriteTokens = firstPositiveInt([
+    details?.cache_write_tokens,
+    details?.cache_creation_tokens,
+    rawUsage.cache_creation_input_tokens,
+    rawUsage.prompt_cache_write_tokens,
+    rawUsage.cache_write_tokens,
+    rawUsage.cacheWriteTokens,
+  ]);
+  const promptCacheMissTokens = Math.trunc(
+    finiteNonNegative(rawUsage.prompt_cache_miss_tokens),
+  );
+  let promptTokens = firstPositiveInt([
+    rawUsage.prompt_tokens,
+    rawUsage.input_tokens,
+    rawUsage.promptTokens,
+  ]);
+  if (
+    promptTokens === 0 &&
+    (cacheReadTokens > 0 || cacheWriteTokens > 0 || promptCacheMissTokens > 0)
+  ) {
+    promptTokens = cacheReadTokens + cacheWriteTokens + promptCacheMissTokens;
+  }
+  const outputTokens = firstPositiveInt([
+    rawUsage.completion_tokens,
+    rawUsage.output_tokens,
+    rawUsage.outputTokens,
+  ]);
+  if (
+    promptTokens === 0 &&
+    cacheReadTokens === 0 &&
+    cacheWriteTokens === 0 &&
+    outputTokens === 0
+  ) {
+    return undefined;
+  }
+  return {
+    promptTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+  };
+}
+
+function extractStreamEventRawUsage(data) {
+  if (!isPlainRecord(data)) {
+    return undefined;
+  }
+  if (isPlainRecord(data.usage)) {
+    return extractRawKvUsage(data.usage);
+  }
+  if (Array.isArray(data.choices) && isPlainRecord(data.choices[0]?.usage)) {
+    return extractRawKvUsage(data.choices[0].usage);
+  }
+  if (isPlainRecord(data.response?.usage)) {
+    return extractRawKvUsage(data.response.usage);
+  }
+  return undefined;
+}
+
 /**
  * Summarizes normalized Pi `usage` (`input` excludes `cacheRead` and
  * `cacheWrite`) into prompt token totals and `cacheRead / promptTokens` hit
- * ratio, falling back to `llama.cpp` SSE `timings.cache_n` / `timings.prompt_n`
- * when `prompt_tokens_details.cached_tokens` was omitted. Returns `undefined`
- * when `promptTokens <= 0` so pre-response errors and aborted turns with
- * zeroed `AssistantMessage.usage` never emit bogus 0% KV telemetry.
+ * ratio, falling back to raw OpenAI-compatible SSE usage fields (such as
+ * `prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`,
+ * `cache_creation_input_tokens`, and `prompt_cache_hit_tokens`) and `llama.cpp`
+ * SSE `timings.cache_n` / `timings.prompt_n` when Pi's parser omitted cache
+ * counters. Returns `undefined` when `promptTokens <= 0` so pre-response errors
+ * and aborted turns with zeroed `AssistantMessage.usage` never emit bogus 0% KV
+ * telemetry.
  */
-export function summarizeTurnKvUsage(usage, streamTimings) {
-  if (!isPlainRecord(usage)) {
+export function summarizeTurnKvUsage(usage, streamTimings, rawStreamUsage) {
+  const hasNormalizedUsage = isPlainRecord(usage);
+  const rawFallback =
+    extractRawKvUsage(rawStreamUsage) ??
+    (hasNormalizedUsage ? extractRawKvUsage(usage) : undefined);
+  if (!hasNormalizedUsage && !rawFallback) {
     return undefined;
   }
-  let inputTokens = Math.trunc(finiteNonNegative(usage.input));
-  let cacheReadTokens = Math.trunc(finiteNonNegative(usage.cacheRead));
-  const cacheWriteTokens = Math.trunc(finiteNonNegative(usage.cacheWrite));
-  const outputTokens = Math.trunc(finiteNonNegative(usage.output));
+  let inputTokens = hasNormalizedUsage
+    ? Math.trunc(finiteNonNegative(usage.input))
+    : 0;
+  let cacheReadTokens = hasNormalizedUsage
+    ? Math.trunc(finiteNonNegative(usage.cacheRead))
+    : 0;
+  let cacheWriteTokens = hasNormalizedUsage
+    ? Math.trunc(finiteNonNegative(usage.cacheWrite))
+    : 0;
+  let outputTokens = hasNormalizedUsage
+    ? Math.trunc(finiteNonNegative(usage.output))
+    : 0;
   let promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+
+  if (rawFallback) {
+    let adoptedRawCache = false;
+    if (cacheReadTokens === 0 && rawFallback.cacheReadTokens > 0) {
+      cacheReadTokens = rawFallback.cacheReadTokens;
+      adoptedRawCache = true;
+    }
+    if (cacheWriteTokens === 0 && rawFallback.cacheWriteTokens > 0) {
+      cacheWriteTokens = rawFallback.cacheWriteTokens;
+      adoptedRawCache = true;
+    }
+    if (
+      adoptedRawCache ||
+      (promptTokens === 0 && rawFallback.promptTokens > 0)
+    ) {
+      const effectivePrompt = Math.max(
+        promptTokens,
+        rawFallback.promptTokens,
+        cacheReadTokens + cacheWriteTokens,
+      );
+      inputTokens = Math.max(
+        0,
+        effectivePrompt - cacheReadTokens - cacheWriteTokens,
+      );
+      promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+    }
+    if (outputTokens === 0 && rawFallback.outputTokens > 0) {
+      outputTokens = rawFallback.outputTokens;
+    }
+  }
+
   if (
     cacheReadTokens === 0 &&
     cacheWriteTokens === 0 &&
@@ -1200,7 +1434,10 @@ export function summarizeTurnKvUsage(usage, streamTimings) {
   if (promptTokens <= 0) {
     return undefined;
   }
-  const kvHitRatio = Math.round((cacheReadTokens / promptTokens) * 1e6) / 1e6;
+  const kvHitRatio = Math.min(
+    1,
+    Math.max(0, Math.round((cacheReadTokens / promptTokens) * 1e6) / 1e6),
+  );
   return {
     inputTokens,
     cacheReadTokens,
@@ -1240,6 +1477,7 @@ export function registerKvCacheTelemetry(pi, options = {}) {
   let assistantStreaming = false;
   let pendingRequest;
   let pendingStreamTimings;
+  let pendingStreamUsage;
 
   pi.on("agent_start", () => {
     turnIndex = 0;
@@ -1247,6 +1485,7 @@ export function registerKvCacheTelemetry(pi, options = {}) {
     assistantStreaming = false;
     pendingRequest = undefined;
     pendingStreamTimings = undefined;
+    pendingStreamUsage = undefined;
     return undefined;
   });
 
@@ -1254,6 +1493,7 @@ export function registerKvCacheTelemetry(pi, options = {}) {
     assistantStreaming = false;
     pendingRequest = undefined;
     pendingStreamTimings = undefined;
+    pendingStreamUsage = undefined;
     return undefined;
   });
 
@@ -1261,6 +1501,7 @@ export function registerKvCacheTelemetry(pi, options = {}) {
     assistantStreaming = false;
     pendingRequest = undefined;
     pendingStreamTimings = undefined;
+    pendingStreamUsage = undefined;
     if (Number.isInteger(event?.turnIndex) && event.turnIndex >= 0) {
       sawTurnStart = true;
       turnIndex = event.turnIndex;
@@ -1275,6 +1516,7 @@ export function registerKvCacheTelemetry(pi, options = {}) {
       return undefined;
     }
     pendingStreamTimings = undefined;
+    pendingStreamUsage = undefined;
     pendingRequest = {
       deferredToolsLoaded: hasLoadedDeferredMcpTools(pi),
       strataPinActive:
@@ -1299,6 +1541,22 @@ export function registerKvCacheTelemetry(pi, options = {}) {
     if (!assistantStreaming && pendingRequest === undefined) {
       return undefined;
     }
+    if (
+      pendingRequest?.provider &&
+      typeof event?.provider === "string" &&
+      event.provider.trim() &&
+      event.provider.trim() !== pendingRequest.provider
+    ) {
+      return undefined;
+    }
+    if (
+      pendingRequest?.model &&
+      typeof event?.model === "string" &&
+      event.model.trim() &&
+      event.model.trim() !== pendingRequest.model
+    ) {
+      return undefined;
+    }
     const timings = isPlainRecord(event?.data?.timings)
       ? event.data.timings
       : undefined;
@@ -1306,6 +1564,27 @@ export function registerKvCacheTelemetry(pi, options = {}) {
       pendingStreamTimings = {
         cache_n: timings.cache_n,
         prompt_n: timings.prompt_n,
+      };
+    }
+    const rawUsage = extractStreamEventRawUsage(event?.data);
+    if (rawUsage) {
+      pendingStreamUsage = {
+        prompt_tokens: Math.max(
+          pendingStreamUsage?.prompt_tokens ?? 0,
+          rawUsage.promptTokens,
+        ),
+        cache_read_input_tokens: Math.max(
+          pendingStreamUsage?.cache_read_input_tokens ?? 0,
+          rawUsage.cacheReadTokens,
+        ),
+        cache_creation_input_tokens: Math.max(
+          pendingStreamUsage?.cache_creation_input_tokens ?? 0,
+          rawUsage.cacheWriteTokens,
+        ),
+        completion_tokens: Math.max(
+          pendingStreamUsage?.completion_tokens ?? 0,
+          rawUsage.outputTokens,
+        ),
       };
     }
     return undefined;
@@ -1319,13 +1598,19 @@ export function registerKvCacheTelemetry(pi, options = {}) {
     assistantStreaming = false;
     const requestSnapshot = pendingRequest;
     const streamTimings = pendingStreamTimings;
+    const streamUsage = pendingStreamUsage;
     pendingRequest = undefined;
     pendingStreamTimings = undefined;
+    pendingStreamUsage = undefined;
     const currentTurnIndex = turnIndex;
     if (!sawTurnStart) {
       turnIndex += 1;
     }
-    const summary = summarizeTurnKvUsage(message.usage, streamTimings);
+    const summary = summarizeTurnKvUsage(
+      message.usage,
+      streamTimings,
+      streamUsage,
+    );
     if (!summary) {
       return undefined;
     }

@@ -83,7 +83,11 @@ func IsLocalPiCompactionModel(modelID string) bool {
 		strings.HasPrefix(lower, "localmodels-library/") ||
 		strings.HasPrefix(lower, "local-llama/") ||
 		strings.HasPrefix(lower, "omlx/") ||
-		strings.HasPrefix(lower, "mlx/")
+		strings.HasPrefix(lower, "omlx-") ||
+		strings.HasPrefix(lower, "o-mlx/") ||
+		strings.HasPrefix(lower, "o-mlx-") ||
+		strings.HasPrefix(lower, "mlx/") ||
+		strings.HasPrefix(lower, "mlx-")
 }
 
 // PiCompactionThresholdsForModel returns Pi's compaction.reserveTokens and

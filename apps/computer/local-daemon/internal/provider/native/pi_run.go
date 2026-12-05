@@ -93,6 +93,7 @@ type piTurnState struct {
 	sawTurnStart             bool
 	deferredToolsLoaded      bool
 	pendingKVCache           *piKVCacheMeta
+	kvHistory                piTurnKVCacheHistory
 }
 
 func newPiTurn(runCtx context.Context, cancel context.CancelFunc, p *piProcess, reused bool, fence releaseFence, logger *slog.Logger) *piTurn {

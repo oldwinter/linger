@@ -762,7 +762,7 @@ func (e libraryEvent) cause() *wire.LocalModelError {
 // sanitizeModel degrades them forward-compatibly.
 func canonicalWireEngine(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "omlx", "o-mlx":
+	case "omlx", "o-mlx", "omlx-server", "omlx-serve":
 		return EngineOMLX
 	case "mlx", "mlx-lm":
 		return EngineMLX

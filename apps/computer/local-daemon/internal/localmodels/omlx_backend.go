@@ -830,7 +830,9 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	}
 
 	guard := b.cfg.EffectiveMemoryGuard()
-	concurrency := uint64(guard.MaxConcurrentRequests)
+	baseConcurrency := uint64(guard.MaxConcurrentRequests)
+	memBudget := ComputeUnifiedMemoryBudget(b.cfg.TotalMemoryBytes, 0)
+	safeRedline := computeUnifiedMemorySafeRedlineBytes(b.cfg.TotalMemoryBytes, 0)
 	v1URL := b.baseURL + "/v1"
 
 	models := make([]wire.LocalModel, 0, len(entries))
@@ -903,6 +905,34 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 
 		memBytes := entry.MemoryBytes
 		usedPoolBytes += memBytes
+		rowConcurrency := memBudget.MaxSafeConcurrency(memBytes, baseConcurrency)
+		if rowConcurrency == 0 {
+			rowConcurrency = 1
+		}
+		var fitsNow *bool
+		var pressureWarning *wire.LocalModelPressureWarning
+		if b.cfg.TotalMemoryBytes > 0 && b.cfg.TotalMemoryBytes <= UnifiedMemory24GiBThresholdBytes && safeRedline > 0 && memBytes > 0 {
+			redlineCopy := min(safeRedline, maxWireInteger)
+			if memBytes > safeRedline {
+				fits := false
+				fitsNow = &fits
+				pressureWarning = &wire.LocalModelPressureWarning{
+					Level:       "high",
+					Pool:        poolID,
+					BudgetBytes: &redlineCopy,
+				}
+			} else {
+				fits := true
+				fitsNow = &fits
+				if memBytes+UnifiedMemoryConcurrencyReserveBytes > safeRedline {
+					pressureWarning = &wire.LocalModelPressureWarning{
+						Level:       "soft",
+						Pool:        poolID,
+						BudgetBytes: &redlineCopy,
+					}
+				}
+			}
+		}
 		quant := clip(strings.TrimSpace(entry.Quantization), 64)
 		if quant == "" {
 			quant = "MLX"
@@ -922,6 +952,8 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			Pool:                  poolID,
 			OffloadMode:           offload,
 			State:                 "loaded",
+			FitsNow:               fitsNow,
+			MemoryPressureWarning: pressureWarning,
 			Availability:          wire.LocalModelAvailability{Downloadable: true},
 			Endpoint:              &wire.LocalModelEndpoint{BaseURL: v1URL},
 			PiModel:               piModel,
@@ -931,7 +963,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			Engine:                EngineOMLX,
 			EngineDisplayName:     "oMLX",
 			EngineLabel:           omlxEngineLabel(),
-			Concurrency:           &concurrency,
+			Concurrency:           &rowConcurrency,
 			TokensPerSecond:       genTPS,
 			PromptTokensPerSecond: promptTPS,
 		}

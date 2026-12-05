@@ -145,10 +145,12 @@ type ModelInvokeRequest struct {
 	// MaxOutputChars caps the reply a session call may stream; zero is no cap.
 	MaxOutputChars int
 	// PiNativeJSONSchema enables native response_format json_schema injection via
-	// a minimal Pi extension when targeting a managed local llama.cpp model.
+	// a minimal Pi extension when targeting a managed local llama.cpp, oMLX, or
+	// MLX model.
 	PiNativeJSONSchema bool
-	// LocalEngine names the structured local serving engine ("polystrata" or
-	// "llama.cpp") resolved from the local model catalog for telemetry.
+	// LocalEngine names the structured local serving engine ("polystrata",
+	// "omlx", "mlx", or "llama.cpp") resolved from the local model catalog for
+	// telemetry and cache-isolation hooks.
 	LocalEngine string
 	// Environment carries per-call overrides (for example PI_CODING_AGENT_DIR
 	// injected after waking a standby local model).
