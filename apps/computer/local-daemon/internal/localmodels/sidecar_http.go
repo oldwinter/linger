@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -37,6 +36,9 @@ var (
 	// errSidecarNonLoopback indicates a recorded or provided sidecar URL points
 	// outside direct loopback HTTP and was rejected fail-closed.
 	errSidecarNonLoopback = errors.New("sidecar URL is not a direct loopback HTTP endpoint")
+	// errSidecarAPIKeyEmpty indicates the sidecar api-key file was readable and
+	// private, but contained no token material.
+	errSidecarAPIKeyEmpty = errors.New("sidecar api-key is empty")
 )
 
 type sidecarHTTPOutcome int
@@ -192,11 +194,7 @@ func discoverSidecarEndpoint(stateDir, kind string) (sidecarEndpoint, error) {
 	}
 
 	runtimePath := filepath.Join(filepath.Clean(stateDir), kind, "runtime.json")
-	info, err := os.Lstat(runtimePath)
-	if err != nil || !info.Mode().IsRegular() {
-		return sidecarEndpoint{}, errSidecarNotFound
-	}
-	raw, err := readBounded(runtimePath, maxSidecarRuntimeBytes)
+	raw, err := readBoundedRegularNoFollow(runtimePath, maxSidecarRuntimeBytes)
 	if err != nil {
 		return sidecarEndpoint{}, errSidecarNotFound
 	}
@@ -235,21 +233,14 @@ func readSidecarAPIKey(path string) (string, error) {
 	if runtime.GOOS != "windows" {
 		raw, err = privatefs.ReadFile(cleaned, maxSpeechKeyBytes)
 	} else {
-		info, statErr := os.Lstat(cleaned)
-		if statErr != nil {
-			return "", statErr
-		}
-		if !info.Mode().IsRegular() {
-			return "", errors.New("sidecar api-key is not a regular file")
-		}
-		raw, err = readBounded(cleaned, maxSpeechKeyBytes)
+		raw, err = readBoundedRegularNoFollow(cleaned, maxSpeechKeyBytes)
 	}
 	if err != nil {
 		return "", err
 	}
 	token := strings.TrimSpace(string(raw))
 	if token == "" {
-		return "", errors.New("sidecar api-key is empty")
+		return "", errSidecarAPIKeyEmpty
 	}
 	return token, nil
 }
@@ -717,11 +708,7 @@ func readSpeechDiskConfig(stateDir string) *wire.LocalSpeechConfig {
 		return nil
 	}
 	path := filepath.Join(filepath.Clean(stateDir), sidecarKindSpeech, "config.json")
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil
-	}
-	raw, err := readBounded(path, maxSidecarConfigBytes)
+	raw, err := readBoundedRegularNoFollow(path, maxSidecarConfigBytes)
 	if err != nil {
 		return nil
 	}
@@ -758,11 +745,7 @@ func readTtsDiskConfig(stateDir string) *wire.LocalTtsConfig {
 		return nil
 	}
 	path := filepath.Join(filepath.Clean(stateDir), sidecarKindTts, "config.json")
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return nil
-	}
-	raw, err := readBounded(path, maxSidecarConfigBytes)
+	raw, err := readBoundedRegularNoFollow(path, maxSidecarConfigBytes)
 	if err != nil {
 		return nil
 	}

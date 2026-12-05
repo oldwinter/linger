@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -200,6 +201,14 @@ func (l *Library) installerLockBusy(ctx context.Context, path string) bool {
 // installerLockFileBusy reports whether a pre-existing operation.sqlite is
 // locked. It never creates the file.
 func installerLockFileBusy(ctx context.Context, path string) bool {
+	if strings.TrimSpace(path) == "" || strings.ContainsRune(path, '\x00') || !filepath.IsAbs(path) {
+		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "path")
+		return false
+	}
+	if strings.HasPrefix(filepath.ToSlash(path), "//") || strings.ContainsAny(path, "?#") {
+		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "path")
+		return false
+	}
 	parentInfo, err := os.Lstat(filepath.Dir(path))
 	if err != nil {
 		if !errors.Is(err, fs.ErrNotExist) {
@@ -207,7 +216,7 @@ func installerLockFileBusy(ctx context.Context, path string) bool {
 		}
 		return false
 	}
-	if !parentInfo.IsDir() || !ownedByCurrentUser(parentInfo) {
+	if !parentInfo.IsDir() || !ownedByCurrentUser(parentInfo) || (runtime.GOOS != "windows" && parentInfo.Mode().Perm()&0o022 != 0) {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_parent")
 		return false
 	}
@@ -221,10 +230,6 @@ func installerLockFileBusy(ctx context.Context, path string) bool {
 	}
 	if !singleLinkRegularFile(info) || !ownedByCurrentUser(info) {
 		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "untrusted_file")
-		return false
-	}
-	if strings.ContainsAny(path, "?#") {
-		slog.Warn("local_models.installer_lock", "phase", "skipped", "reason", "path")
 		return false
 	}
 	// mode=rw never creates the file. Escape "%" so SQLite URI decoding preserves literal percent signs.

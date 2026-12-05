@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
 // Windows 11 ships an older onnxruntime.dll in System32. When Electron launches
@@ -58,7 +60,7 @@ func ortPreloadDir(tool *Tool, jobDirectory string) string {
 func ensureOrtPlatformPreload(tool *Tool, jobDirectory string, frontends []windowsOrtFrontend) string {
 	preloadDir := ortPreloadDir(tool, jobDirectory)
 	if preloadDir != "" {
-		if err := os.MkdirAll(preloadDir, 0o700); err == nil {
+		if err := privatefs.EnsureDir(preloadDir); err == nil {
 			writeFileIfChanged(filepath.Join(preloadDir, "sitecustomize.py"), []byte(windowsSpeechSiteCustomize))
 		} else {
 			preloadDir = ""
@@ -117,8 +119,14 @@ func pathListContains(list, target string) bool {
 }
 
 func writeFileIfChanged(path string, content []byte) {
-	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, content) {
+	if existing, err := privatefs.ReadFile(path, 64*1024); err == nil && bytes.Equal(existing, content) {
 		return
 	}
-	_ = os.WriteFile(path, content, 0o600)
+	if err := privatefs.WriteFile(path, content, false); err != nil {
+		// Upgrade a pre-existing owner-created file with inherited ACLs while still
+		// refusing reparse points, hard links, or files owned by another account.
+		if protectErr := privatefs.ProtectFile(path); protectErr == nil {
+			_ = privatefs.WriteFile(path, content, false)
+		}
+	}
 }

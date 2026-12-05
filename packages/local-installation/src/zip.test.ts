@@ -1,9 +1,11 @@
 import {
+  mkdir,
   mkdtemp,
   readdir,
   readFile,
   rm,
   stat,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -259,5 +261,38 @@ describe("extractZip", () => {
     );
     await extractZip(zipPath, out, () => true);
     expect(await readFile(path.join(out, "..notes.txt"), "utf8")).toBe("legit");
+  });
+
+  it("rejects Windows reserved names, trailing dots/spaces, and pre-existing symlinked subdirectories", async () => {
+    for (const badName of ["top/CON", "top/NUL.txt", "top/trailing."]) {
+      const root = await scratch();
+      const out = path.join(root, "out");
+      const zipPath = path.join(root, "bad-win.zip");
+      await writeFile(
+        zipPath,
+        buildStoredZip([{ name: badName, content: "nope" }]),
+      );
+      await expect(extractZip(zipPath, out, () => true)).rejects.toThrow(
+        "Unsafe zip entry.",
+      );
+    }
+
+    if (process.platform !== "win32") {
+      const root = await scratch();
+      const outside = path.join(root, "outside");
+      await mkdir(outside, { recursive: true });
+      const out = path.join(root, "out");
+      await mkdir(out, { recursive: true });
+      await symlink(outside, path.join(out, "sub"));
+      const zipPath = path.join(root, "symlink-dir.zip");
+      await writeFile(
+        zipPath,
+        buildStoredZip([{ name: "sub/escape.txt", content: "pwned" }]),
+      );
+      await expect(extractZip(zipPath, out, () => true)).rejects.toThrow(
+        "Unsafe zip entry.",
+      );
+      await expect(stat(path.join(outside, "escape.txt"))).rejects.toThrow();
+    }
   });
 });

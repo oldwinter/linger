@@ -38,6 +38,7 @@ const (
 	DefaultMinRetainedKitDirs = 2
 
 	maxLauncherScanBytes = 512 * 1024
+	maxLauncherScanFiles = 2048
 )
 
 // ActiveKitSnapshot stores one signed manifest and its unpacked kit directory.
@@ -261,8 +262,8 @@ func validateActiveKitSnapshot(cleanRoot string, snap ActiveKitSnapshot) error {
 	if snap.ManifestRaw == "" || len(snap.ManifestRaw) > MaxKitManifestBytes {
 		return errors.New("active kit manifestRaw is missing or oversized")
 	}
-	if strings.TrimSpace(snap.Signature) == "" {
-		return errors.New("active kit signature is required")
+	if strings.TrimSpace(snap.Signature) == "" || len(snap.Signature) > maxKitSignatureRawBytes {
+		return errors.New("active kit signature is missing or oversized")
 	}
 	if !kitTargetKeyPattern.MatchString(snap.Target) {
 		return fmt.Errorf("active kit target %q is invalid", snap.Target)
@@ -271,7 +272,7 @@ func validateActiveKitSnapshot(cleanRoot string, snap ActiveKitSnapshot) error {
 		return errors.New("active kit updatedAt must be RFC3339")
 	}
 	rawKitDir := strings.TrimSpace(snap.KitDir)
-	if !filepath.IsAbs(rawKitDir) || hasDotDotSegment(rawKitDir) {
+	if !isSafeKitAbsPath(rawKitDir) || hasDotDotSegment(rawKitDir) {
 		return errors.New("active kitDir must be a clean absolute <toolsRoot>/<sha256> path")
 	}
 	cleanKitDir := filepath.Clean(rawKitDir)
@@ -285,12 +286,38 @@ func validateActiveKitSnapshot(cleanRoot string, snap ActiveKitSnapshot) error {
 	return nil
 }
 
+func isSafeKitAbsPath(raw string) bool {
+	if raw == "" || !filepath.IsAbs(raw) {
+		return false
+	}
+	if strings.HasPrefix(filepath.ToSlash(raw), "//") {
+		return false
+	}
+	for i := range len(raw) {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // ClearActiveKitRecord removes <toolsRoot>/active.json if present.
 func ClearActiveKitRecord(toolsRoot string) error {
-	filePath := ActiveKitFilePath(toolsRoot)
-	if filePath == "" {
+	trimmedRoot := strings.TrimSpace(toolsRoot)
+	if trimmedRoot == "" {
 		return nil
 	}
+	cleanRoot := filepath.Clean(trimmedRoot)
+	if info, err := os.Lstat(cleanRoot); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return errors.New("tools root must be a non-symlink directory")
+		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else {
+		return err
+	}
+	filePath := ActiveKitFilePath(cleanRoot)
 	if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -306,9 +333,15 @@ func ReadVerifiedActiveKit(toolsRoot string, opts VerifyKitManifestOptions) (*Ve
 	if cleanRoot == "" || cleanRoot == "." {
 		return nil, os.ErrNotExist
 	}
+	if err := privatefs.CheckPath(cleanRoot, "directory", false); err != nil {
+		return nil, err
+	}
 	raw, err := privatefs.ReadFile(ActiveKitFilePath(cleanRoot), MaxActiveKitFileBytes)
 	if err != nil {
 		return nil, err
+	}
+	if err := validateStrictJSONObject(raw); err != nil {
+		return nil, fmt.Errorf("parse active.json: %w", err)
 	}
 	var record ActiveKitRecord
 	if err := json.Unmarshal(raw, &record); err != nil {
@@ -319,6 +352,11 @@ func ReadVerifiedActiveKit(toolsRoot string, opts VerifyKitManifestOptions) (*Ve
 	}
 	if _, err := time.Parse(time.RFC3339, record.UpdatedAt); err != nil {
 		return nil, errors.New("active.json updatedAt is invalid")
+	}
+	if record.Previous != nil {
+		if err := validateActiveKitSnapshot(cleanRoot, *record.Previous); err != nil {
+			record.Previous = nil
+		}
 	}
 	target := strings.TrimSpace(opts.Target)
 	if target == "" {
@@ -353,7 +391,7 @@ func ReadVerifiedActiveKit(toolsRoot string, opts VerifyKitManifestOptions) (*Ve
 
 func verifyActiveKitDirectory(cleanRoot, rawKitDir, target string, kit KitManifestTarget) (pythonPath, moduleDir, verifiedDir string, err error) {
 	trimmedKitDir := strings.TrimSpace(rawKitDir)
-	if trimmedKitDir == "" || !filepath.IsAbs(trimmedKitDir) || hasDotDotSegment(trimmedKitDir) {
+	if !isSafeKitAbsPath(trimmedKitDir) || hasDotDotSegment(trimmedKitDir) {
 		return "", "", "", errors.New("active kitDir must be a clean absolute path")
 	}
 	cleanKitDir := filepath.Clean(trimmedKitDir)
@@ -365,6 +403,9 @@ func verifyActiveKitDirectory(cleanRoot, rawKitDir, target string, kit KitManife
 		return "", "", "", errors.New("active kitDir does not match <toolsRoot>/<sha256>")
 	}
 	// Verify no symlink escapes toolsRoot or redirects expectedDir.
+	if err := privatefs.CheckPath(cleanRoot, "directory", false); err != nil {
+		return "", "", "", fmt.Errorf("verify tools root: %w", err)
+	}
 	if err := privatefs.CheckPath(expectedDir, "directory", false); err != nil {
 		return "", "", "", fmt.Errorf("verify active kit directory: %w", err)
 	}
@@ -389,6 +430,9 @@ func verifyActiveKitDirectory(cleanRoot, rawKitDir, target string, kit KitManife
 	if hex.EncodeToString(sum[:]) != kit.ManifestSHA256 {
 		return "", "", "", errors.New("active kit tool.json checksum mismatch")
 	}
+	if err := validateStrictJSONObject(manifestBytes); err != nil {
+		return "", "", "", fmt.Errorf("parse active kit tool.json: %w", err)
+	}
 	var doc kitToolManifest
 	if err := json.Unmarshal(manifestBytes, &doc); err != nil {
 		return "", "", "", fmt.Errorf("parse active kit tool.json: %w", err)
@@ -399,18 +443,33 @@ func verifyActiveKitDirectory(cleanRoot, rawKitDir, target string, kit KitManife
 		!safeRelativeKitPath(doc.Python) ||
 		!safeRelativeKitPath(doc.ModuleDir) ||
 		doc.Assets == nil ||
-		doc.Assets[doc.Python] == "" {
+		!kitHex64Pattern.MatchString(doc.Assets[doc.Python]) {
 		return "", "", "", errors.New("active kit tool.json metadata mismatch")
 	}
-	pythonPath, err = verifyRelativeKitEntry(expectedDir, doc.Python, false)
+	pythonPath, err = verifyRelativeKitEntry(expectedDir, resolvedKit, doc.Python, false)
 	if err != nil {
 		return "", "", "", fmt.Errorf("active kit python: %w", err)
 	}
-	moduleDir, err = verifyRelativeKitEntry(expectedDir, doc.ModuleDir, true)
+	moduleDir, err = verifyRelativeKitEntry(expectedDir, resolvedKit, doc.ModuleDir, true)
 	if err != nil {
 		return "", "", "", fmt.Errorf("active kit modules: %w", err)
 	}
 	return pythonPath, moduleDir, expectedDir, nil
+}
+
+func isWindowsReservedKitName(segment string) bool {
+	stem := segment
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }
 
 func safeRelativeKitPath(raw string) bool {
@@ -422,18 +481,18 @@ func safeRelativeKitPath(raw string) bool {
 			return false
 		}
 		for i := range len(segment) {
-			if segment[i] < 32 {
+			if segment[i] < 32 || segment[i] == 127 {
 				return false
 			}
 		}
-		if strings.HasSuffix(segment, ".") || strings.HasSuffix(segment, " ") {
+		if strings.HasSuffix(segment, ".") || strings.HasSuffix(segment, " ") || isWindowsReservedKitName(segment) {
 			return false
 		}
 	}
 	return true
 }
 
-func verifyRelativeKitEntry(kitDir, rel string, expectDir bool) (string, error) {
+func verifyRelativeKitEntry(kitDir, resolvedKit, rel string, expectDir bool) (string, error) {
 	if !safeRelativeKitPath(rel) {
 		return "", errors.New("unsafe relative path")
 	}
@@ -453,9 +512,24 @@ func verifyRelativeKitEntry(kitDir, rel string, expectDir bool) (string, error) 
 			if !info.IsDir() {
 				return "", errors.New("expected directory")
 			}
-		} else if !info.Mode().IsRegular() {
-			return "", errors.New("expected regular file")
+			if err := checkKitEntryPermissions(info, true); err != nil {
+				return "", err
+			}
+		} else {
+			if !info.Mode().IsRegular() {
+				return "", errors.New("expected regular file")
+			}
+			if err := checkKitEntryPermissions(info, false); err != nil {
+				return "", err
+			}
 		}
+	}
+	resolvedCurrent, err := filepath.EvalSymlinks(current)
+	if err != nil {
+		return "", err
+	}
+	if !isPathWithin(resolvedKit, resolvedCurrent) {
+		return "", errors.New("resolved kit entry escapes kit directory")
 	}
 	return current, nil
 }
@@ -698,6 +772,19 @@ func PruneUnusedKitDirs(toolsRoot string, opts PruneKitDirsOptions) (PruneKitDir
 	if cleanRoot == "" || cleanRoot == "." {
 		return PruneKitDirsResult{}, nil
 	}
+	if err := privatefs.CheckPath(cleanRoot, "directory", false); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return PruneKitDirsResult{}, nil
+		}
+		return PruneKitDirsResult{}, err
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return PruneKitDirsResult{}, nil
+		}
+		return PruneKitDirsResult{}, err
+	}
 	entries, err := os.ReadDir(cleanRoot)
 	if errors.Is(err, os.ErrNotExist) {
 		return PruneKitDirsResult{}, nil
@@ -720,7 +807,7 @@ func PruneUnusedKitDirs(toolsRoot string, opts PruneKitDirsOptions) (PruneKitDir
 		}
 		fullPath := filepath.Join(cleanRoot, name)
 		info, statErr := os.Lstat(fullPath)
-		if statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if statErr != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownedByCurrentUser(info) {
 			continue
 		}
 		candidates = append(candidates, kitEntry{sha: name, dir: fullPath, modTime: info.ModTime()})
@@ -790,7 +877,7 @@ func PruneUnusedKitDirs(toolsRoot string, opts PruneKitDirsOptions) (PruneKitDir
 			result.Kept = append(result.Kept, cand.dir)
 			continue
 		}
-		if err := removeSealedKitDir(cand.dir); err != nil {
+		if err := removeSealedKitDir(resolvedRoot, cand.dir, cand.sha); err != nil {
 			// Keep directories that cannot be removed cleanly (e.g. Windows in-use lock).
 			result.Kept = append(result.Kept, cand.dir)
 			continue
@@ -806,9 +893,10 @@ func PruneUnusedKitDirs(toolsRoot string, opts PruneKitDirsOptions) (PruneKitDir
 func collectActiveRecordRefs(cleanRoot string, protectDir func(string)) {
 	raw, err := privatefs.ReadFile(ActiveKitFilePath(cleanRoot), MaxActiveKitFileBytes)
 	if err != nil {
-		// Fall back to bounded non-private read only to avoid accidentally
-		// pruning an active kit whose permissions are temporarily relaxed.
-		raw, err = readBounded(ActiveKitFilePath(cleanRoot), MaxActiveKitFileBytes)
+		// Fall back to bounded non-private no-follow regular-file read only to
+		// avoid accidentally pruning an active kit whose permissions are
+		// temporarily relaxed.
+		raw, err = readBoundedRegularNoFollow(ActiveKitFilePath(cleanRoot), MaxActiveKitFileBytes)
 		if err != nil {
 			return
 		}
@@ -846,10 +934,17 @@ func protectManifestKitRefs(manifestRaw string, protectDir func(string)) {
 
 func collectLiveLauncherRefs(cleanRoot string, opts PruneKitDirsOptions, knownSHAs, protected map[string]struct{}) {
 	filesToScan := make([]string, 0, 16)
+	seenFiles := make(map[string]struct{}, 16)
 	addFile := func(p string) {
-		if p != "" {
-			filesToScan = append(filesToScan, p)
+		if p == "" || len(filesToScan) >= maxLauncherScanFiles {
+			return
 		}
+		cleaned := filepath.Clean(p)
+		if _, dup := seenFiles[cleaned]; dup {
+			return
+		}
+		seenFiles[cleaned] = struct{}{}
+		filesToScan = append(filesToScan, cleaned)
 	}
 	for _, extra := range opts.AdditionalReferencedPaths {
 		addFile(extra)
@@ -864,7 +959,7 @@ func collectLiveLauncherRefs(cleanRoot string, opts PruneKitDirsOptions, knownSH
 		modelsDir := filepath.Join(cleanState, "library", "models")
 		if modelEntries, err := os.ReadDir(modelsDir); err == nil {
 			for _, entry := range modelEntries {
-				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 || !strings.HasSuffix(entry.Name(), ".json") {
 					continue
 				}
 				modelFile := filepath.Join(modelsDir, entry.Name())
@@ -898,7 +993,7 @@ func collectLiveLauncherRefs(cleanRoot string, opts PruneKitDirsOptions, knownSH
 
 	_ = cleanRoot
 	for _, filePath := range filesToScan {
-		content, err := readBounded(filePath, maxLauncherScanBytes)
+		content, err := readBoundedRegularNoFollow(filePath, maxLauncherScanBytes)
 		if err != nil || len(content) == 0 {
 			continue
 		}
@@ -917,7 +1012,7 @@ func scanFrontendVenvs(root string, addFile func(string)) {
 		return
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		child := filepath.Join(root, entry.Name())
@@ -927,7 +1022,7 @@ func scanFrontendVenvs(root string, addFile func(string)) {
 }
 
 func extractDeployDirs(modelJSONPath string) []string {
-	raw, err := readBounded(modelJSONPath, maxLauncherScanBytes)
+	raw, err := readBoundedRegularNoFollow(modelJSONPath, maxLauncherScanBytes)
 	if err != nil {
 		return nil
 	}
@@ -938,10 +1033,15 @@ func extractDeployDirs(modelJSONPath string) []string {
 		return nil
 	}
 	trimmed := strings.TrimSpace(doc.DeployDir)
-	if trimmed == "" || !filepath.IsAbs(trimmed) {
+	if !isSafeKitAbsPath(trimmed) || hasDotDotSegment(trimmed) {
 		return nil
 	}
-	return []string{filepath.Clean(trimmed)}
+	cleaned := filepath.Clean(trimmed)
+	info, err := os.Lstat(cleaned)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownedByCurrentUser(info) {
+		return nil
+	}
+	return []string{cleaned}
 }
 
 func extractSHA256FromPath(p string) []string {
@@ -963,9 +1063,27 @@ func extractSHA256FromPath(p string) []string {
 	return found
 }
 
-func removeSealedKitDir(dir string) error {
+func removeSealedKitDir(resolvedRoot, dir, sha string) error {
+	// Re-verify ownership, non-symlink identity, and root confinement immediately
+	// before modifying permissions or deleting.
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || !ownedByCurrentUser(info) {
+		return errors.New("refusing to remove untrusted or symlinked kit directory")
+	}
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	if !samePathString(resolvedDir, filepath.Join(resolvedRoot, sha)) {
+		return errors.New("refusing to remove kit directory escaping tools root")
+	}
 	if runtime.GOOS != "windows" {
-		_ = os.Chmod(dir, 0o700) //nolint:gosec // G302: owner execute bit is required to traverse and remove sealed directories
+		if err := chmodNoFollowOwned(dir, 0o700, 0o600); err != nil {
+			return err
+		}
 		_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return nil //nolint:nilerr // best-effort chmod before RemoveAll; continue walking sibling entries
@@ -973,11 +1091,7 @@ func removeSealedKitDir(dir string) error {
 			if d.Type()&os.ModeSymlink != 0 {
 				return nil
 			}
-			if d.IsDir() {
-				_ = os.Chmod(path, 0o700) //nolint:gosec // G302: owner execute bit is required to traverse and remove sealed directories
-			} else {
-				_ = os.Chmod(path, 0o600)
-			}
+			_ = chmodNoFollowOwned(path, 0o700, 0o600)
 			return nil
 		})
 	} else {
@@ -988,7 +1102,7 @@ func removeSealedKitDir(dir string) error {
 			if d.Type()&os.ModeSymlink != 0 {
 				return nil
 			}
-			_ = os.Chmod(path, 0o600)
+			_ = chmodNoFollowOwned(path, 0o700, 0o600)
 			return nil
 		})
 	}

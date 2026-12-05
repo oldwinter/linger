@@ -3,6 +3,7 @@ package localtools
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net"
 	"path/filepath"
 	"reflect"
@@ -397,5 +398,38 @@ func TestLocalToolCuaSendsForegroundInputToAnOpenDialog(t *testing.T) {
 	}
 	if err := c.drain(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMacWindowIDAndBundlePathSanitization(t *testing.T) {
+	for _, invalid := range []float64{0, -1, 1.5, math.NaN(), math.Inf(1), math.Inf(-1), float64(math.MaxUint32) + 1} {
+		if _, ok := validMacWindowID(invalid); ok {
+			t.Fatalf("validMacWindowID(%v) = true, want false", invalid)
+		}
+	}
+	for _, valid := range []float64{1, 42, float64(math.MaxUint32)} {
+		got, ok := validMacWindowID(valid)
+		if !ok || float64(got) != valid {
+			t.Fatalf("validMacWindowID(%v) = (%d, %v)", valid, got, ok)
+		}
+	}
+
+	for _, bad := range []string{
+		"",
+		"-flag.app",
+		"relative/Preview.app",
+		"/Applications/../etc/evil.app",
+		"/Applications/Bad\x00.app",
+		"/Applications/NotAnApp",
+		"/Applications/Line\nBreak.app",
+	} {
+		if got := sanitizeMacAppBundlePath(bad); got != "" {
+			t.Fatalf("sanitizeMacAppBundlePath(%q) = %q, want empty", bad, got)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if got := sanitizeMacAppBundlePath("  /Applications/Preview.app  "); got != "/Applications/Preview.app" {
+			t.Fatalf("sanitizeMacAppBundlePath valid = %q", got)
+		}
 	}
 }

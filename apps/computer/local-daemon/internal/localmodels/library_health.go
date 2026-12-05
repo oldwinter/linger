@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
@@ -13,16 +14,27 @@ import (
 // leave the Computer or resolve through proxies.
 func parseLoopbackHTTPURL(raw string, requirePort bool) (*url.URL, bool) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if trimmed == "" || strings.ContainsAny(trimmed, "?#\\") {
 		return nil, false
 	}
 	parsed, err := url.Parse(trimmed)
 	if err != nil || parsed.Scheme != "http" || parsed.Host == "" || parsed.User != nil ||
-		parsed.RawQuery != "" || parsed.Fragment != "" {
+		parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, false
 	}
-	if requirePort && parsed.Port() == "" {
-		return nil, false
+	if portStr := parsed.Port(); requirePort {
+		if portStr == "" {
+			return nil, false
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, false
+		}
+	} else if portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, false
+		}
 	}
 	host := parsed.Hostname()
 	if !strings.EqualFold(host, "localhost") {

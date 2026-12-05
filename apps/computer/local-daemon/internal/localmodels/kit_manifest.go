@@ -1,6 +1,7 @@
 package localmodels
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"net/url"
 	"regexp"
@@ -40,6 +42,10 @@ const (
 	MaxKitArchiveBytes = 5 * 1024 * 1024 * 1024
 	// MaxKitMirrors bounds the number of mirror URLs per kit target.
 	MaxKitMirrors = 4
+
+	maxKitSignatureRawBytes = 1024
+	maxKitSPKIRawBytes      = 4096
+	maxKitJSONNestingDepth  = 32
 
 	// KitChannelNext is the prerelease channel.
 	KitChannelNext = "next"
@@ -263,10 +269,15 @@ var (
 		netip.MustParsePrefix("240.0.0.0/4"),
 	}
 
-	nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
-	ipv6DocPrefix        = netip.MustParsePrefix("2001:db8::/32")
-	ipv6GlobalUnicast    = netip.MustParsePrefix("2000::/3")
-	ipv6SiteLocalPrefix  = netip.MustParsePrefix("fec0::/10")
+	nat64WellKnownPrefix   = netip.MustParsePrefix("64:ff9b::/96")
+	ipv6DocPrefix          = netip.MustParsePrefix("2001:db8::/32")
+	ipv6TeredoPrefix       = netip.MustParsePrefix("2001::/32")
+	ipv6BenchmarkingPrefix = netip.MustParsePrefix("2001:2::/48")
+	ipv6OrchidV1Prefix     = netip.MustParsePrefix("2001:10::/28")
+	ipv6OrchidV2Prefix     = netip.MustParsePrefix("2001:20::/28")
+	ipv66to4Prefix         = netip.MustParsePrefix("2002::/16")
+	ipv6GlobalUnicast      = netip.MustParsePrefix("2000::/3")
+	ipv6SiteLocalPrefix    = netip.MustParsePrefix("fec0::/10")
 
 	productionKitPublicKeys = mustBuildProductionKitPublicKeys()
 )
@@ -284,6 +295,9 @@ func mustBuildProductionKitPublicKeys() map[string]ed25519.PublicKey {
 // ParseEd25519SPKIBase64 decodes a base64-encoded SPKI DER Ed25519 public key
 // (with or without PEM armor).
 func ParseEd25519SPKIBase64(encoded string) (ed25519.PublicKey, error) {
+	if len(encoded) > maxKitSPKIRawBytes {
+		return nil, errors.New("SPKI public key exceeds maximum length")
+	}
 	cleaned := strings.TrimSpace(encoded)
 	cleaned = strings.TrimPrefix(cleaned, "-----BEGIN PUBLIC KEY-----")
 	cleaned = strings.TrimSuffix(cleaned, "-----END PUBLIC KEY-----")
@@ -291,7 +305,7 @@ func ParseEd25519SPKIBase64(encoded string) (ed25519.PublicKey, error) {
 	if cleaned == "" || len(cleaned)%4 != 0 || !kitStrictBase64Pattern.MatchString(cleaned) {
 		return nil, errors.New("invalid SPKI base64 encoding")
 	}
-	der, err := base64.StdEncoding.DecodeString(cleaned)
+	der, err := base64.StdEncoding.Strict().DecodeString(cleaned)
 	if err != nil {
 		return nil, fmt.Errorf("decode SPKI public key: %w", err)
 	}
@@ -352,15 +366,127 @@ func stripASCIIWhitespace(raw string) string {
 }
 
 func decodeEd25519Signature(encoded string) ([]byte, error) {
+	if len(encoded) > maxKitSignatureRawBytes {
+		return nil, &KitManifestError{Code: ErrCodeInvalidSignature, Message: "signature exceeds maximum length"}
+	}
 	cleaned := stripASCIIWhitespace(encoded)
 	if cleaned == "" || len(cleaned)%4 != 0 || !kitStrictBase64Pattern.MatchString(cleaned) {
 		return nil, &KitManifestError{Code: ErrCodeInvalidSignature, Message: "signature is not valid base64"}
 	}
-	sig, err := base64.StdEncoding.DecodeString(cleaned)
+	sig, err := base64.StdEncoding.Strict().DecodeString(cleaned)
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return nil, &KitManifestError{Code: ErrCodeInvalidSignature, Message: "signature must decode to 64 bytes"}
 	}
 	return sig, nil
+}
+
+func isForbiddenPrototypeKey(key string) bool {
+	return key == "__proto__" || key == "constructor" || key == "prototype"
+}
+
+// validateStrictJSONObject ensures rawBytes is a single JSON object with bounded
+// nesting depth, no duplicate object keys (or case-colliding keys on struct
+// objects), and no prototype-pollution property names.
+func validateStrictJSONObject(rawBytes []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(rawBytes))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return errors.New("expected JSON object")
+	}
+	if err := validateStrictJSONObjectBody(dec, 1, true); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func validateStrictJSONValue(dec *json.Decoder, depth int, rejectCaseCollisions bool) error {
+	if depth > maxKitJSONNestingDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		return validateStrictJSONObjectBody(dec, depth+1, rejectCaseCollisions)
+	case '[':
+		for dec.More() {
+			if err := validateStrictJSONValue(dec, depth+1, false); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
+		if err != nil || endTok != json.Delim(']') {
+			return errors.New("unterminated JSON array")
+		}
+		return nil
+	default:
+		return errors.New("unexpected JSON delimiter")
+	}
+}
+
+func validateStrictJSONObjectBody(dec *json.Decoder, depth int, rejectCaseCollisions bool) error {
+	if depth > maxKitJSONNestingDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	seenExact := make(map[string]struct{})
+	var seenFold map[string]struct{}
+	if rejectCaseCollisions {
+		seenFold = make(map[string]struct{})
+	}
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return errors.New("expected JSON object key")
+		}
+		if isForbiddenPrototypeKey(key) {
+			return fmt.Errorf("forbidden JSON key %q", key)
+		}
+		if _, dup := seenExact[key]; dup {
+			return fmt.Errorf("duplicate JSON key %q", key)
+		}
+		seenExact[key] = struct{}{}
+		if rejectCaseCollisions {
+			folded := strings.ToLower(key)
+			if _, dup := seenFold[folded]; dup {
+				return fmt.Errorf("case-colliding JSON key %q", key)
+			}
+			seenFold[folded] = struct{}{}
+		}
+		childRejectFold := false
+		if depth == 1 && (key == "compatibility" || key == "rollout") {
+			childRejectFold = true
+		}
+		if err := validateStrictJSONValue(dec, depth, childRejectFold); err != nil {
+			return err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil || endTok != json.Delim('}') {
+		return errors.New("unterminated JSON object")
+	}
+	return nil
+}
+
+func isRawJSONObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}'
 }
 
 // VerifyKitManifestV2 verifies the Ed25519 signature over rawBytes against the
@@ -374,6 +500,9 @@ func VerifyKitManifestV2(rawBytes []byte, signature string, opts VerifyKitManife
 	}
 	if !utf8.Valid(rawBytes) {
 		return KitManifestV2{}, &KitManifestError{Code: ErrCodeInvalidJSON, Message: "manifest is not valid UTF-8"}
+	}
+	if err := validateStrictJSONObject(rawBytes); err != nil {
+		return KitManifestV2{}, &KitManifestError{Code: ErrCodeInvalidJSON, Message: fmt.Sprintf("manifest JSON is invalid: %v", err)}
 	}
 	var rawObj map[string]json.RawMessage
 	if err := json.Unmarshal(rawBytes, &rawObj); err != nil || rawObj == nil {
@@ -408,6 +537,9 @@ func VerifyKitManifestV2(rawBytes []byte, signature string, opts VerifyKitManife
 	if err := json.Unmarshal(rawBytes, &manifest); err != nil {
 		return KitManifestV2{}, &KitManifestError{Code: ErrCodeInvalidManifest, Message: fmt.Sprintf("manifest fields have invalid types: %v", err)}
 	}
+	if manifest.KeyID != keyID {
+		return KitManifestV2{}, &KitManifestError{Code: ErrCodeInvalidManifest, Message: "manifest keyId mismatch"}
+	}
 	if err := validateManifestStructure(rawObj, &manifest); err != nil {
 		return KitManifestV2{}, err
 	}
@@ -440,10 +572,10 @@ func validateManifestStructure(rawObj map[string]json.RawMessage, m *KitManifest
 	if !kitHex40Pattern.MatchString(m.SourceCommit) {
 		return &KitManifestError{Code: ErrCodeInvalidManifest, Message: "manifest sourceCommit must be 40 lowercase hex characters"}
 	}
-	if rawCompat, exists := rawObj["compatibility"]; !exists || len(rawCompat) == 0 {
+	if rawCompat, exists := rawObj["compatibility"]; !exists || !isRawJSONObject(rawCompat) {
 		return &KitManifestError{Code: ErrCodeInvalidManifest, Message: "manifest compatibility object is required"}
 	}
-	if rawRollout, exists := rawObj["rollout"]; !exists || len(rawRollout) == 0 {
+	if rawRollout, exists := rawObj["rollout"]; !exists || !isRawJSONObject(rawRollout) {
 		return &KitManifestError{Code: ErrCodeInvalidManifest, Message: "manifest rollout object is required"}
 	}
 	if m.Rollout.Percent < 0 || m.Rollout.Percent > 100 || strings.TrimSpace(m.Rollout.Salt) == "" || len(m.Rollout.Salt) > 128 {
@@ -503,6 +635,14 @@ func validateKitTargetEntry(kit KitManifestTarget) error {
 func validatePublicHTTPSURL(raw string) error {
 	if raw == "" || strings.TrimSpace(raw) != raw {
 		return errors.New("URL must not be empty or contain surrounding whitespace")
+	}
+	if strings.Contains(raw, `\`) {
+		return errors.New("backslashes are forbidden in URL")
+	}
+	for i := range len(raw) {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return errors.New("control characters are forbidden in URL")
+		}
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil {
@@ -591,7 +731,10 @@ func isPublicIP(addr netip.Addr) bool {
 		}
 		if ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() ||
 			ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-			ipv6SiteLocalPrefix.Contains(ip) || ipv6DocPrefix.Contains(ip) {
+			ipv6SiteLocalPrefix.Contains(ip) || ipv6DocPrefix.Contains(ip) ||
+			ipv6TeredoPrefix.Contains(ip) || ipv6BenchmarkingPrefix.Contains(ip) ||
+			ipv6OrchidV1Prefix.Contains(ip) || ipv6OrchidV2Prefix.Contains(ip) ||
+			ipv66to4Prefix.Contains(ip) {
 			return false
 		}
 		return ipv6GlobalUnicast.Contains(ip)

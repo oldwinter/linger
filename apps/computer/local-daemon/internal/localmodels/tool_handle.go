@@ -96,33 +96,41 @@ func (h *ToolHandle) Generation() uint64 {
 // Swap atomically replaces the active *Tool while preserving the current origin
 // and returns the previous *Tool.
 func (h *ToolHandle) Swap(next *Tool) *Tool {
-	if h == nil {
-		return nil
-	}
-	return h.SwapWithOrigin(next, h.ActiveOrigin())
+	return h.swap(next, "", true)
 }
 
 // SwapWithOrigin atomically replaces both the active *Tool and its origin,
 // returning the previous *Tool.
 func (h *ToolHandle) SwapWithOrigin(next *Tool, origin KitOrigin) *Tool {
-	if h == nil {
-		return nil
-	}
 	if origin == "" {
 		origin = KitOriginBundled
+	}
+	return h.swap(next, origin, false)
+}
+
+func (h *ToolHandle) swap(next *Tool, origin KitOrigin, preserveOrigin bool) *Tool {
+	if h == nil {
+		return nil
 	}
 	copied := cloneTool(next)
 	for {
 		prev := h.state.Load()
 		var prevGen uint64
 		var prevTool *Tool
+		nextOrigin := origin
 		if prev != nil {
 			prevGen = prev.generation
 			prevTool = prev.tool
+			if preserveOrigin {
+				nextOrigin = prev.origin
+			}
+		}
+		if nextOrigin == "" {
+			nextOrigin = KitOriginBundled
 		}
 		candidate := &toolHandleState{
 			tool:       copied,
-			origin:     origin,
+			origin:     nextOrigin,
 			generation: prevGen + 1,
 		}
 		if h.state.CompareAndSwap(prev, candidate) {

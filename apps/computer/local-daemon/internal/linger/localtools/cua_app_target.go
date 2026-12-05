@@ -69,7 +69,7 @@ var lookupWindowOwnerPID = func(ctx context.Context, windowID int) (ownerPID int
 		`ObjC.import('CoreGraphics'); const raw = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionIncludingWindow, %d); const list = raw ? (ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || []) : []; list.length > 0 && Number(list[0].kCGWindowOwnerPID) > 0 ? String(Number(list[0].kCGWindowOwnerPID)) : '';`,
 		windowID,
 	)
-	out, execErr := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", script).Output()
+	out, execErr := runBoundedCommandOutput(ctx, macLookupMaxOutputBytes, "/usr/bin/osascript", "-l", "JavaScript", "-e", script)
 	if execErr != nil {
 		return 0, false, execErr
 	}
@@ -105,7 +105,7 @@ var lookupPIDWindowIDs = func(ctx context.Context, pids []int) []int {
 		`ObjC.import('CoreGraphics'); const allow = new Set([%s]); const raw = $.CGWindowListCopyWindowInfo($.kCGWindowListOptionAll, 0); const list = raw ? (ObjC.deepUnwrap(ObjC.castRefToObject(raw)) || []) : []; const out = []; for (const w of list) { if (allow.has(Number(w.kCGWindowOwnerPID)) && Number(w.kCGWindowNumber) > 0) out.push(Number(w.kCGWindowNumber)); } JSON.stringify(out);`,
 		strings.Join(pidParts, ","),
 	)
-	out, execErr := exec.CommandContext(ctx, "/usr/bin/osascript", "-l", "JavaScript", "-e", script).Output()
+	out, execErr := runBoundedCommandOutput(ctx, macLookupMaxOutputBytes, "/usr/bin/osascript", "-l", "JavaScript", "-e", script)
 	if execErr != nil {
 		return nil
 	}
@@ -242,13 +242,13 @@ var lookupAppBundleByName = func(ctx context.Context, name string) (bundleID, ap
 			return b, n, true
 		}
 	}
-	path := appPathByName(ctx, name)
+	path := sanitizeMacAppBundlePath(appPathByName(ctx, name))
 	if path == "" {
 		return "", "", false
 	}
 	ctx, cancel := context.WithTimeout(ctx, macLookupTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "/usr/bin/mdls", "-name", "kMDItemCFBundleIdentifier", "-raw", path).Output()
+	out, err := runBoundedCommandOutput(ctx, 64*1024, "/usr/bin/mdls", "-name", "kMDItemCFBundleIdentifier", "-raw", "--", path)
 	if err != nil {
 		return "", "", false
 	}

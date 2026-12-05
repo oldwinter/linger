@@ -1,3 +1,4 @@
+import { linkSync } from "node:fs";
 import {
   chmod,
   mkdir,
@@ -17,6 +18,7 @@ import {
   atomicPrivate,
   privateDirectory,
   readPrivate,
+  readPrivateFile,
 } from "./private-files.js";
 
 const failure = vi.hoisted(() => ({
@@ -142,5 +144,22 @@ it.each(["write", "sync"] as const)(
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+
+    // Hard-linked private files (nlink > 1) and oversized reads must be rejected.
+    const regular = path.join(root, "secret.txt");
+    await writeFile(regular, "top-secret-value", { mode: 0o600 });
+    await expect(
+      readPrivateFile(regular, {
+        maxBytes: 4,
+        invalidMessage: "Oversized private file",
+      }),
+    ).rejects.toThrow("Oversized private file");
+
+    const hardLink = path.join(root, "secret-link.txt");
+    linkSync(regular, hardLink);
+    await expect(readPrivate(regular)).rejects.toThrow(
+      "Instance settings must be private owned files",
+    );
+    await rm(hardLink, { force: true });
   },
 );

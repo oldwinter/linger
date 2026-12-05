@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -2030,19 +2031,26 @@ func (t *TtsLibrary) postSynthesis(
 	baseURL, keyFile string,
 	req TtsSynthesizeRequest,
 ) (TtsSynthesizeResult, error) {
-	tokenBytes, err := readBounded(keyFile, maxSpeechKeyBytes)
-	if err != nil {
+	validBase := validatedLoopbackURL(baseURL)
+	if validBase == "" {
 		return TtsSynthesizeResult{}, &TtsSynthesizeError{
-			Code:      "SIDECAR_KEY_UNREADABLE",
-			Message:   "failed to read local TTS sidecar token",
+			Code:      "SIDECAR_URL_INVALID",
+			Message:   "local TTS sidecar URL is not a direct loopback HTTP endpoint",
 			Retryable: true,
 		}
 	}
-	token := strings.TrimSpace(string(tokenBytes))
-	if token == "" {
+	token, err := readSidecarAPIKey(keyFile)
+	if err != nil {
+		if errors.Is(err, errSidecarAPIKeyEmpty) {
+			return TtsSynthesizeResult{}, &TtsSynthesizeError{
+				Code:      "SIDECAR_KEY_EMPTY",
+				Message:   "local TTS sidecar token is empty",
+				Retryable: true,
+			}
+		}
 		return TtsSynthesizeResult{}, &TtsSynthesizeError{
-			Code:      "SIDECAR_KEY_EMPTY",
-			Message:   "local TTS sidecar token is empty",
+			Code:      "SIDECAR_KEY_UNREADABLE",
+			Message:   "failed to read local TTS sidecar token",
 			Retryable: true,
 		}
 	}
@@ -2079,7 +2087,7 @@ func (t *TtsLibrary) postSynthesis(
 		return TtsSynthesizeResult{}, err
 	}
 
-	endpoint := strings.TrimRight(baseURL, "/") + "/v1/audio/speech"
+	endpoint := validBase + "/v1/audio/speech"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encodedBody))
 	if err != nil {
 		return TtsSynthesizeResult{}, err
@@ -2157,7 +2165,7 @@ func (t *TtsLibrary) postSynthesis(
 
 	durationSeconds := 0.0
 	if hdr := strings.TrimSpace(resp.Header.Get("X-Audio-Seconds")); hdr != "" {
-		if parsed, parseErr := strconv.ParseFloat(hdr, 64); parseErr == nil && parsed >= 0 {
+		if parsed, parseErr := strconv.ParseFloat(hdr, 64); parseErr == nil && parsed >= 0 && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
 			durationSeconds = parsed
 		}
 	} else if len(respBytes) > 44 && sampleRate > 0 {
@@ -2209,11 +2217,17 @@ func (t *TtsLibrary) postSynthesis(
 }
 
 func (t *TtsLibrary) streamingHTTPClient() *http.Client {
-	if t.httpClient == nil {
-		return &http.Client{}
+	var transport http.RoundTripper
+	if t.httpClient != nil && t.httpClient.Transport != nil {
+		transport = t.httpClient.Transport
+	} else {
+		transport = newLoopbackSpeechHTTPClient().Transport
 	}
 	return &http.Client{
-		Transport: t.httpClient.Transport,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 }
 
@@ -2270,19 +2284,26 @@ func (t *TtsLibrary) postSynthesisStream(
 	req TtsSynthesizeRequest,
 	onChunk func(meta TtsStreamMeta, pcm []byte) error,
 ) (TtsStreamResult, error) {
-	tokenBytes, err := readBounded(keyFile, maxSpeechKeyBytes)
-	if err != nil {
+	validBase := validatedLoopbackURL(baseURL)
+	if validBase == "" {
 		return TtsStreamResult{}, &TtsSynthesizeError{
-			Code:      "SIDECAR_KEY_UNREADABLE",
-			Message:   "failed to read local TTS sidecar token",
+			Code:      "SIDECAR_URL_INVALID",
+			Message:   "local TTS sidecar URL is not a direct loopback HTTP endpoint",
 			Retryable: true,
 		}
 	}
-	token := strings.TrimSpace(string(tokenBytes))
-	if token == "" {
+	token, err := readSidecarAPIKey(keyFile)
+	if err != nil {
+		if errors.Is(err, errSidecarAPIKeyEmpty) {
+			return TtsStreamResult{}, &TtsSynthesizeError{
+				Code:      "SIDECAR_KEY_EMPTY",
+				Message:   "local TTS sidecar token is empty",
+				Retryable: true,
+			}
+		}
 		return TtsStreamResult{}, &TtsSynthesizeError{
-			Code:      "SIDECAR_KEY_EMPTY",
-			Message:   "local TTS sidecar token is empty",
+			Code:      "SIDECAR_KEY_UNREADABLE",
+			Message:   "failed to read local TTS sidecar token",
 			Retryable: true,
 		}
 	}
@@ -2315,7 +2336,7 @@ func (t *TtsLibrary) postSynthesisStream(
 		return TtsStreamResult{}, err
 	}
 
-	endpoint := strings.TrimRight(baseURL, "/") + "/v1/audio/speech"
+	endpoint := validBase + "/v1/audio/speech"
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encodedBody))
 	if err != nil {
 		return TtsStreamResult{}, err
@@ -2850,7 +2871,10 @@ func parseTtsRuntimeStart(raw string) (baseURL, keyFile string, err error) {
 	if rawKey == "" {
 		return "", "", errors.New("tts sidecar key_file is missing")
 	}
-	return validURL, rawKey, nil
+	if !isSafeAbsolutePath(rawKey) {
+		return "", "", errors.New("tts sidecar key_file path is invalid")
+	}
+	return validURL, filepath.Clean(rawKey), nil
 }
 
 func (t *TtsLibrary) setTtsSupport(gen uint64, state speechSupportState, toolVersion string) {

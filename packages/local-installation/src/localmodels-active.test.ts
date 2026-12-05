@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import {
   chmod,
+  link,
   mkdir,
   mkdtemp,
   readdir,
@@ -33,6 +34,7 @@ import {
   MINIMUM_RUNTIME_BASELINES,
   activeKitFilePath,
   allowedChannelsForBaseline,
+  clearActiveKitRecord,
   compareKitVersion,
   currentKitTarget,
   isChannelAllowedForBaseline,
@@ -151,8 +153,16 @@ async function createInstalledKitDir(
   const moduleRel = "modules";
   const python = path.join(kitDir, ...pythonRel.split("/"));
   const moduleDir = path.join(kitDir, moduleRel);
-  await mkdir(path.dirname(python), { recursive: true });
-  await mkdir(path.join(moduleDir, "localmodels"), { recursive: true });
+  await mkdir(path.dirname(python), { recursive: true, mode: 0o700 });
+  await mkdir(path.join(moduleDir, "localmodels"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  if (process.platform !== "win32") {
+    await chmod(kitDir, 0o700);
+    await chmod(path.dirname(python), 0o700);
+    await chmod(moduleDir, 0o700);
+  }
 
   const pythonBody = "#!/bin/sh\necho ok\n";
   const initBody = "# localmodels\n";
@@ -832,12 +842,25 @@ describe("active.json verification, precedence, and lifecycle reconciliation", (
     const [altPlat, altArch] = altTarget.split("-") as [string, string];
     const altSha = "9".repeat(64);
     const altKitDir = path.join(toolsRoot, altSha);
-    await mkdir(path.join(altKitDir, "python", "bin"), { recursive: true });
-    await mkdir(path.join(altKitDir, "modules"), { recursive: true });
+    await mkdir(path.join(altKitDir, "python", "bin"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await mkdir(path.join(altKitDir, "modules"), {
+      recursive: true,
+      mode: 0o700,
+    });
     await writeFile(
       path.join(altKitDir, "python", "bin", "python3"),
       "#!/bin/sh\n",
+      { mode: 0o700 },
     );
+    if (process.platform !== "win32") {
+      await chmod(altKitDir, 0o700);
+      await chmod(path.join(altKitDir, "python"), 0o700);
+      await chmod(path.join(altKitDir, "python", "bin"), 0o700);
+      await chmod(path.join(altKitDir, "modules"), 0o700);
+    }
     const altToolJson = JSON.stringify({
       schemaVersion: 1,
       platform: altPlat,
@@ -904,5 +927,176 @@ describe("active.json verification, precedence, and lifecycle reconciliation", (
     });
     expect(verifiedAlt?.target).toBe(altTarget);
     expect(verifiedAlt?.kitDir).toBe(altKitDir);
+  });
+
+  it("hardens base64 canonicalization, prototype-pollution keys, IPv6 SSRF, tool.json assets, and POSIX permissions", async () => {
+    const signer = deriveTestSigner("sec-ts-key", "77".repeat(32));
+    const home = await makeTempHome();
+    const toolsRoot = localmodelsToolsRoot(home);
+    const shaHex = "c".repeat(64);
+    const commit = "d".repeat(40);
+    const installed = await createInstalledKitDir(
+      toolsRoot,
+      shaHex,
+      "0.2.0",
+      commit,
+    );
+    const { manifestRaw, signature } = buildSignedManifestRaw(signer, {
+      channel: "stable",
+      version: "0.2.0",
+      npmVersion: "0.2.0",
+      sha256: shaHex,
+      sourceCommit: commit,
+      manifestSha256: installed.manifestSha256,
+    });
+
+    // 1. Non-canonical base64 padding bits in signature must be rejected.
+    const alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    expect(signature.length).toBe(88);
+    expect(signature.endsWith("==")).toBe(true);
+    const idx = alphabet.indexOf(signature[85]!);
+    const malleated = `${signature.slice(0, 85)}${alphabet[idx ^ 1]}${signature.slice(86)}`;
+    expect(() =>
+      verifyLocalmodelsManifestV2(manifestRaw, malleated, {
+        publicKeys: signer.publicKeys,
+      }),
+    ).toThrow(KitManifestError);
+    expect(() =>
+      verifyLocalmodelsManifestV2(
+        manifestRaw,
+        `${" ".repeat(1025)}${signature}`,
+        { publicKeys: signer.publicKeys },
+      ),
+    ).toThrow(KitManifestError);
+
+    // 2. Prototype-pollution keys inside manifest JSON must be rejected.
+    for (const badJson of [
+      `{"keyId":"${signer.keyId}","__proto__":{"polluted":true},"schema":2}`,
+      `{"keyId":"${signer.keyId}","constructor":{},"schema":2}`,
+      `{"keyId":"${signer.keyId}","prototype":{},"schema":2}`,
+    ]) {
+      expect(() =>
+        verifyLocalmodelsManifestV2(badJson, signer.sign(badJson), {
+          publicKeys: signer.publicKeys,
+        }),
+      ).toThrow(/invalid_json/);
+    }
+
+    // 3. IPv6 6to4/Teredo/benchmarking/ORCHID SSRF URLs and backslash/control URLs rejected.
+    for (const badUrl of [
+      "https://[2002:7f00:0001::1]/kit.tgz",
+      "https://[2001::1]/kit.tgz",
+      "https://[2001:2::1]/kit.tgz",
+      "https://[2001:10::1]/kit.tgz",
+      "https://[2001:20::1]/kit.tgz",
+      "https://downloads.example.com\\kit.tgz",
+      "https://downloads.example.com/kit\x07.tgz",
+    ]) {
+      const badDoc = JSON.parse(manifestRaw) as Record<string, unknown>;
+      const kits = badDoc.kits as Record<string, Record<string, unknown>>;
+      kits[currentKitTarget()]!.url = badUrl;
+      const rawBad = `${JSON.stringify(badDoc, null, 2)}\n`;
+      expect(() =>
+        verifyAndValidateLocalmodelsManifest(rawBad, signer.sign(rawBad), {
+          publicKeys: signer.publicKeys,
+        }),
+      ).toThrow(/invalid_kit/);
+    }
+
+    // 4. tool.json with python="toString" (inherited Object.prototype key) must be rejected.
+    const protoSha = "e".repeat(64);
+    const protoKitDir = path.join(toolsRoot, protoSha);
+    await mkdir(path.join(protoKitDir, "modules"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(path.join(protoKitDir, "toString"), "#!/bin/sh\n", {
+      mode: 0o700,
+    });
+    const protoToolRaw = JSON.stringify({
+      schemaVersion: 1,
+      platform: process.platform,
+      arch: process.arch,
+      sourceCommit: commit,
+      python: "toString",
+      moduleDir: "modules",
+      assets: {},
+    });
+    await writeFile(path.join(protoKitDir, "tool.json"), protoToolRaw, {
+      mode: 0o600,
+    });
+    const protoManifest = buildSignedManifestRaw(signer, {
+      channel: "stable",
+      version: "0.2.1",
+      npmVersion: "0.2.1",
+      sha256: protoSha,
+      sourceCommit: commit,
+      manifestSha256: sha256Hex(protoToolRaw),
+    });
+    await writeActiveKitRecord(toolsRoot, {
+      schema: ACTIVE_KIT_RECORD_SCHEMA,
+      manifestRaw: protoManifest.manifestRaw,
+      signature: protoManifest.signature,
+      target: currentKitTarget(),
+      kitDir: protoKitDir,
+      updatedAt: "2026-12-06T00:00:00Z",
+    });
+    await expect(
+      readVerifiedActiveKit(toolsRoot, { publicKeys: signer.publicKeys }),
+    ).rejects.toThrow(/metadata mismatch/i);
+
+    // 5. Invalid previous snapshot is dropped while valid primary record still loads.
+    await writeActiveKitRecord(toolsRoot, {
+      schema: ACTIVE_KIT_RECORD_SCHEMA,
+      manifestRaw,
+      signature,
+      target: currentKitTarget(),
+      kitDir: installed.kitDir,
+      updatedAt: "2026-12-06T00:00:00Z",
+    });
+    const activePath = activeKitFilePath(toolsRoot);
+    const tamperedRecord = JSON.parse(
+      await readFile(activePath, "utf8"),
+    ) as Record<string, unknown>;
+    tamperedRecord.previous = {
+      manifestRaw,
+      signature,
+      target: currentKitTarget(),
+      kitDir: path.join(os.tmpdir(), shaHex),
+      updatedAt: "2026-12-05T00:00:00Z",
+    };
+    await writeFile(activePath, JSON.stringify(tamperedRecord), {
+      mode: 0o600,
+    });
+    const verifiedWithBadPrev = await readVerifiedActiveKit(toolsRoot, {
+      publicKeys: signer.publicKeys,
+    });
+    expect(verifiedWithBadPrev?.record.previous).toBeUndefined();
+
+    // 6. POSIX-specific: world-writable python, hard-linked python, and symlinked toolsRoot rejected.
+    if (process.platform !== "win32") {
+      await chmod(installed.python, 0o777);
+      await expect(
+        readVerifiedActiveKit(toolsRoot, { publicKeys: signer.publicKeys }),
+      ).rejects.toThrow(/unsafe ownership or permissions/i);
+      await chmod(installed.python, 0o700);
+
+      const hardLinkPath = path.join(home, "python-hardlink");
+      await link(installed.python, hardLinkPath);
+      await expect(
+        readVerifiedActiveKit(toolsRoot, { publicKeys: signer.publicKeys }),
+      ).rejects.toThrow(/hard-linked/i);
+      await rm(hardLinkPath, { force: true });
+
+      const symToolsRoot = path.join(home, "tools-symlink");
+      await symlink(toolsRoot, symToolsRoot);
+      await expect(
+        readVerifiedActiveKit(symToolsRoot, { publicKeys: signer.publicKeys }),
+      ).rejects.toThrow(/non-symlink directory/i);
+      await expect(clearActiveKitRecord(symToolsRoot)).rejects.toThrow(
+        /non-symlink directory/i,
+      );
+    }
   });
 });

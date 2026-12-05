@@ -1108,3 +1108,38 @@ it("ignores negative or non-integer Content-Length headers and never follows sym
     expect(await readFile(resumableOut)).toEqual(bytes);
   }
 });
+
+it("blocks SSRF non-public hosts, empty userinfo @, and IPv6 tunnel addresses before fetch", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "linger-download-ssrf-"));
+  roots.push(root);
+  const fetcher = vi.fn(async () => new Response("never"));
+  for (const badUrl of [
+    "https://127.0.0.1/kit.tgz",
+    "https://169.254.169.254/latest",
+    "https://localhost/kit.tgz",
+    "https://metadata.google.internal/kit.tgz",
+    "https://[::1]/kit.tgz",
+    "https://[2002:7f00:0001::1]/kit.tgz",
+    "https://[2001::1]/kit.tgz",
+    "https://@example.com/kit.tgz",
+    "https://example.com/kit.tgz?",
+    "https://example.com/kit.tgz#",
+    "https://example.com\\kit.tgz",
+  ]) {
+    await expect(
+      downloadVerified(
+        {
+          url: badUrl,
+          output: path.join(root, "out.tgz"),
+          algorithm: "sha256",
+          digest: "a".repeat(64),
+          maxBytes: 1024,
+          signal: new AbortController().signal,
+        },
+        fetcher,
+        fast,
+      ),
+    ).rejects.toThrow(/public HTTPS URL/i);
+  }
+  expect(fetcher).not.toHaveBeenCalled();
+});
