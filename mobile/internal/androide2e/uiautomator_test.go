@@ -186,3 +186,56 @@ func TestHasVisibleContentAndPackageHelpers(t *testing.T) {
 		t.Fatal("expected visible button node to have HasVisibleContent=true")
 	}
 }
+
+func TestFindNodeClassesExcludesAndRequireEnabledForRoomChat(t *testing.T) {
+	xmlDump := `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node text="" class="android.widget.FrameLayout" package="dev.oldwinter.lingerx.mobile" bounds="[0,128][360,720]">
+    <node text="Room actions for Product Launch" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[302,584][346,628]" />
+    <node text="Room Product Launch, 1 unread" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[14,561][302,652]" />
+    <node text="android-e2e-ping-0001" class="android.widget.EditText" package="dev.oldwinter.lingerx.mobile" clickable="false" enabled="true" bounds="[26,568][334,602]" />
+    <node text="Send" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="false" bounds="[270,610][340,654]" />
+    <node text="Send" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[270,610][340,654]" />
+  </node>
+</hierarchy>`
+	nodes, err := ParseUIHierarchy(xmlDump)
+	if err != nil {
+		t.Fatalf("ParseUIHierarchy: %v", err)
+	}
+
+	// Room row query must skip the overflow "Room actions for Product Launch" button.
+	rowNode, ok := FindNode(nodes, roomRowNodeQuery(SeededRoomName))
+	if !ok || rowNode.Text != "Room Product Launch, 1 unread" {
+		t.Fatalf("expected room row node, got (%+v, %v)", rowNode, ok)
+	}
+
+	// Composer query matches EditText by class alone.
+	compNode, ok := FindNode(nodes, NodeQuery{Classes: textFieldClasses, RequireEnabled: true, MinTopY: 360})
+	if !ok || compNode.Class != "android.widget.EditText" {
+		t.Fatalf("expected EditText composer node, got (%+v, %v)", compNode, ok)
+	}
+
+	// Message echo query MUST NOT false-positive on unsent text inside EditText.
+	if _, ok := FindNode(nodes, NodeQuery{
+		ContainsTexts:  []string{"android-e2e-ping-0001"},
+		ExcludeClasses: textFieldClasses,
+	}); ok {
+		t.Fatal("expected EditText node to be excluded from message feed echo query")
+	}
+
+	// RequireEnabled must skip disabled Send button and pick the enabled one.
+	sendNode, ok := FindNode(nodes, NodeQuery{
+		ExactTexts:       LocalizedLabels("chat.send"),
+		RequireClickable: true,
+		RequireEnabled:   true,
+	})
+	if !ok || !sendNode.Enabled {
+		t.Fatalf("expected enabled Send button, got (%+v, %v)", sendNode, ok)
+	}
+
+	// LocalizedFormattedLabels resolves nested sort mode labels in both EN and zh-Hans.
+	orgQ := organizeButtonQuery()
+	if len(orgQ.ExactTexts) < 6 {
+		t.Fatalf("expected bilingual organize labels for all 3 sort modes, got %v", orgQ.ExactTexts)
+	}
+}

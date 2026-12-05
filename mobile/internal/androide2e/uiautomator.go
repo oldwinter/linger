@@ -138,13 +138,38 @@ func LocalizedLabels(keys ...string) []string {
 	return out
 }
 
+// LocalizedFormattedLabels formats key across English and Simplified Chinese
+// using per-locale ICU arguments (supporting nested localized placeholders such
+// as sort mode labels), deduplicated and non-empty.
+func LocalizedFormattedLabels(key string, argsFn func(locale string) map[string]any) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, loc := range []string{"en", "zh-Hans"} {
+		var args map[string]any
+		if argsFn != nil {
+			args = argsFn(loc)
+		}
+		val := strings.TrimSpace(i18n.Tp(loc, key, args))
+		if val == "" || val == key || seen[val] {
+			continue
+		}
+		seen[val] = true
+		out = append(out, val)
+	}
+	return out
+}
+
 // NodeQuery specifies how to locate a UINode in a UIAutomator snapshot.
 type NodeQuery struct {
 	ExactTexts       []string
 	ContainsTexts    []string
+	ExcludeTexts     []string
 	ResourceIDs      []string
+	Classes          []string
+	ExcludeClasses   []string
 	PreferClickable  bool
 	RequireClickable bool
+	RequireEnabled   bool
 	MinTopY          int
 	MaxBottomY       int
 }
@@ -162,10 +187,22 @@ func FindNode(nodes []UINode, q NodeQuery) (UINode, bool) {
 		if q.RequireClickable && !n.Clickable {
 			continue
 		}
+		if q.RequireEnabled && !n.Enabled {
+			continue
+		}
 		if q.MinTopY > 0 && n.Bounds.Top < q.MinTopY {
 			continue
 		}
 		if q.MaxBottomY > 0 && n.Bounds.Bottom > q.MaxBottomY {
+			continue
+		}
+		if matchesAnyClass(n.Class, q.ExcludeClasses) {
+			continue
+		}
+		if len(q.Classes) > 0 && !matchesAnyClass(n.Class, q.Classes) {
+			continue
+		}
+		if matchesAnyExcludedText(n, q.ExcludeTexts) {
 			continue
 		}
 		score := matchNodeScore(n, q)
@@ -186,7 +223,38 @@ func FindNode(nodes []UINode, q NodeQuery) (UINode, bool) {
 	return best, bestScore >= 0
 }
 
+func matchesAnyClass(className string, targets []string) bool {
+	if className == "" || len(targets) == 0 {
+		return false
+	}
+	for _, want := range targets {
+		if want != "" && strings.EqualFold(className, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAnyExcludedText(n UINode, excludes []string) bool {
+	if len(excludes) == 0 {
+		return false
+	}
+	lowText := strings.ToLower(n.Text)
+	lowDesc := strings.ToLower(n.ContentDesc)
+	for _, ex := range excludes {
+		if ex == "" {
+			continue
+		}
+		lowEx := strings.ToLower(ex)
+		if strings.Contains(lowText, lowEx) || strings.Contains(lowDesc, lowEx) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchNodeScore(n UINode, q NodeQuery) int {
+	hasExplicitMatcher := len(q.ResourceIDs) > 0 || len(q.ExactTexts) > 0 || len(q.ContainsTexts) > 0
 	for _, rid := range q.ResourceIDs {
 		if rid != "" && (n.ResourceID == rid || strings.HasSuffix(n.ResourceID, ":id/"+rid)) {
 			return 100
@@ -209,6 +277,9 @@ func matchNodeScore(n UINode, q NodeQuery) int {
 			strings.Contains(strings.ToLower(n.ContentDesc), lowSub) {
 			return 50
 		}
+	}
+	if !hasExplicitMatcher && len(q.Classes) > 0 && matchesAnyClass(n.Class, q.Classes) {
+		return 40
 	}
 	return -1
 }

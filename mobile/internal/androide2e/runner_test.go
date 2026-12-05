@@ -25,10 +25,12 @@ import (
 type fakeADBRunner struct {
 	mu                            sync.Mutex
 	cameraGrant                   bool
-	screen                        string // connect, home, permission, recovery_requesting, recovery_denied, live_scanner, deeplink, rooms, live, work, library, more
+	screen                        string // connect, home, permission, recovery_requesting, recovery_denied, live_scanner, deeplink, rooms, organize_sheet, chat, live, work, library, more
 	deepLinkURI                   string
 	validPNG                      []byte
 	gw                            *Gateway
+	authedClient                  *api.Client
+	tenantID                      string
 	commands                      []string
 	showRecoveryAfterDeny         bool
 	recoveryCloseTapsLeft         int
@@ -53,6 +55,16 @@ type fakeADBRunner struct {
 	anrOnMoreTab                  bool
 	killProcessOnMoreTab          bool
 	blackOnMoreTab                bool
+	sortRunningFirst              bool
+	invertRunningFirstOrder       bool
+	composerFocused               bool
+	draftText                     string
+	sentMessages                  []string
+	dropSendTaps                  int
+	skipBackendPost               bool
+	skipFrontendEcho              bool
+	anrOnSend                     bool
+	emptyDumpsOnRoomChat          int
 }
 
 func newFakeADBRunner(t *testing.T, gw *Gateway) *fakeADBRunner {
@@ -233,6 +245,14 @@ func (f *fakeADBRunner) handleShell(ctx context.Context, cmd string) ([]byte, er
 	case strings.HasPrefix(cmd, "input tap"):
 		f.handleTapLocked(ctx, cmd)
 		return nil, nil
+	case strings.HasPrefix(cmd, "input text "):
+		if f.screen == "chat" && f.composerFocused {
+			raw := strings.TrimSpace(strings.TrimPrefix(cmd, "input text "))
+			raw = strings.Trim(raw, "'\"")
+			raw = strings.ReplaceAll(raw, "%s", " ")
+			f.draftText += raw
+		}
+		return nil, nil
 	case strings.HasPrefix(cmd, "input keyevent"):
 		if strings.Contains(cmd, "KEYCODE_BACK") {
 			switch f.screen {
@@ -260,6 +280,10 @@ func (f *fakeADBRunner) handleTapLocked(ctx context.Context, cmd string) {
 		switch {
 		case x < 216:
 			f.screen = "rooms"
+			if f.emptyDumpsOnRoomChat > 0 {
+				f.emptyDumpsRemaining = f.emptyDumpsOnRoomChat
+				f.emptyDumpsOnRoomChat = 0
+			}
 		case x < 432:
 			f.screen = "live"
 		case x < 648:
@@ -371,6 +395,10 @@ func (f *fakeADBRunner) handleTapLocked(ctx context.Context, cmd string) {
 			if err != nil {
 				return
 			}
+			f.mu.Lock()
+			f.authedClient = authed
+			f.tenantID = pairResp.TenantID
+			f.mu.Unlock()
 			_, _ = authed.ListRooms(ctx, pairResp.TenantID, 50, "")
 			sseCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
@@ -378,6 +406,85 @@ func (f *fakeADBRunner) handleTapLocked(ctx context.Context, cmd string) {
 				_ = resp.Body.Close()
 			}
 		}()
+	case "rooms":
+		// Sort & organize button sits at [920,260][1040,360].
+		if x >= 920 && x <= 1040 && y >= 260 && y <= 360 {
+			f.screen = "organize_sheet"
+			return
+		}
+		// Product Launch row button sits at [40,560][900,720] in Running First (or [40,740][900,900] in default/inverted).
+		launchTop, launchBot := 740, 900
+		if f.sortRunningFirst && !f.invertRunningFirstOrder {
+			launchTop, launchBot = 560, 720
+		}
+		if x >= 40 && x <= 900 && y >= launchTop && y <= launchBot {
+			f.screen = "chat"
+			f.composerFocused = false
+			authed := f.authedClient
+			if authed != nil {
+				go func() {
+					_, _ = authed.ListMessages(ctx, SeededRoomID, 50, "")
+				}()
+			}
+		}
+	case "organize_sheet":
+		// "Running First" button sits at [60,1500][1020,1640].
+		if x >= 60 && x <= 1020 && y >= 1500 && y <= 1640 {
+			f.sortRunningFirst = true
+			f.screen = "rooms"
+			authed := f.authedClient
+			tid := f.tenantID
+			if authed != nil && tid != "" {
+				go func() {
+					_, _ = authed.PutSidebarOrganization(ctx, tid, api.RoomSidebarOrganization{
+						SortMode:          "running-first",
+						PinnedOrder:       []string{},
+						ManualOrder:       []string{},
+						CustomSections:    []api.RoomSidebarCustomSection{},
+						CollapsedSections: map[string]bool{},
+					})
+				}()
+			}
+		}
+	case "chat":
+		// Top-bar Back button sits at [20,120][140,240].
+		if x >= 20 && x <= 140 && y >= 120 && y <= 240 {
+			f.screen = "rooms"
+			f.composerFocused = false
+			return
+		}
+		// Composer EditText sits at [40,1800][1040,1920].
+		if x >= 40 && x <= 1040 && y >= 1800 && y <= 1920 {
+			f.composerFocused = true
+			return
+		}
+		// Send button sits at [840,1940][1040,2060].
+		if x >= 840 && x <= 1040 && y >= 1940 && y <= 2060 && strings.TrimSpace(f.draftText) != "" {
+			if f.anrOnSend {
+				f.screen = "anr"
+				return
+			}
+			if f.dropSendTaps > 0 {
+				f.dropSendTaps--
+				return
+			}
+			text := strings.TrimSpace(f.draftText)
+			authed := f.authedClient
+			skipBackend := f.skipBackendPost
+			skipEcho := f.skipFrontendEcho
+			if !skipEcho {
+				f.draftText = ""
+				f.sentMessages = append(f.sentMessages, text)
+			}
+			if authed != nil && !skipBackend {
+				go func() {
+					_, _ = authed.CreateMessage(ctx, SeededRoomID, api.CreateMessageRequest{
+						RawMessage: text,
+						Segments:   []api.MessageSegment{{Type: "text", Content: text}},
+					}, "idem_sim_send")
+				}()
+			}
+		}
 	}
 }
 
@@ -427,7 +534,57 @@ func (f *fakeADBRunner) currentXML() string {
     <node text="Pair Link" class="android.widget.Button" package="%s" clickable="true" enabled="true" bounds="[60,900][1020,1040]" />`,
 			GatewayHostName, PackageID, PackageID)
 	case "rooms":
-		body = `<node text="Product Launch" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[40,300][1040,460]" />`
+		orgLabel := "Sort &amp; organize: Smart Default"
+		sortBar := ""
+		opsBounds := "[40,560][900,720]"
+		opsActBounds := "[920,580][1040,700]"
+		launchBounds := "[40,740][900,900]"
+		launchActBounds := "[920,760][1040,880]"
+		if f.sortRunningFirst {
+			orgLabel = "Sort &amp; organize: Running First"
+			sortBar = `
+    <node text="Sorted: Running First" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[40,380][620,440]" />
+    <node text="Reset" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[860,380][1040,440]" />
+    <node text="Toggle section Running" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[40,460][900,540]" />`
+			if !f.invertRunningFirstOrder {
+				launchBounds = "[40,560][900,720]"
+				launchActBounds = "[920,580][1040,700]"
+				opsBounds = "[40,740][900,900]"
+				opsActBounds = "[920,760][1040,880]"
+			}
+		}
+		body = fmt.Sprintf(`
+    <node text="New Room" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[700,160][1040,240]" />
+    <node text="%s" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[920,260][1040,360]" />
+    %s
+    <node text="Room actions for Product Launch" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="%s" />
+    <node text="Room Product Launch, 1 unread" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="%s" />
+    <node text="Room actions for Release Ops" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="%s" />
+    <node text="Room Release Ops, 1 unread" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="%s" />`,
+			orgLabel, sortBar, launchActBounds, launchBounds, opsActBounds, opsBounds)
+	case "organize_sheet":
+		body = `
+    <node text="Sort &amp; Organize" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[60,1260][1020,1340]" />
+    <node text="✓ Smart Default" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[60,1360][1020,1480]" />
+    <node text="Running First" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[60,1500][1020,1640]" />
+    <node text="Manual Order" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[60,1660][1020,1780]" />
+    <node text="Cancel" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[60,1820][1020,1960]" />`
+	case "chat":
+		sendEnabled := strings.TrimSpace(f.draftText) != ""
+		var sentNodes strings.Builder
+		for i, msg := range f.sentMessages {
+			top := 700 + i*140
+			fmt.Fprintf(&sentNodes, `<node text="%s" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[200,%d][1020,%d]" />`, msg, top, top+100)
+		}
+		body = fmt.Sprintf(`
+    <node text="Back" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[20,120][140,240]" />
+    <node text="Product Launch" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[160,140][720,220]" />
+    <node text="Let us verify the build pipeline." class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[200,320][1020,440]" />
+    <node text="Ready to review the release checklist." class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[80,480][960,620]" />
+    %s
+    <node text="%s" class="android.widget.EditText" package="dev.oldwinter.lingerx.mobile" clickable="false" enabled="true" bounds="[40,1800][1040,1920]" />
+    <node text="Send" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="%v" enabled="%v" bounds="[840,1940][1040,2060]" />`,
+			sentNodes.String(), f.draftText, sendEnabled, sendEnabled)
 	case "live":
 		body = `<node text="Approvals" class="android.widget.Button" package="dev.oldwinter.lingerx.mobile" clickable="true" enabled="true" bounds="[40,260][340,340]" />`
 	case "work":
@@ -490,12 +647,30 @@ func TestRunnerFullPipelineWithMockADBAndLiveTLSGateway(t *testing.T) {
 	if !rep.Passed {
 		t.Fatalf("expected report Passed=true, got %+v", rep)
 	}
-	if len(rep.Steps) != 7 {
-		t.Fatalf("expected 7 phases, got %d: %+v", len(rep.Steps), rep.Steps)
+	if len(rep.Steps) != 8 {
+		t.Fatalf("expected 8 phases, got %d: %+v", len(rep.Steps), rep.Steps)
 	}
 	for _, st := range rep.Steps {
 		if st.Status != "passed" {
 			t.Errorf("step %s status=%s err=%s", st.Name, st.Status, st.Error)
+		}
+	}
+	roomChatStep := findReportStep(rep, "room_chat_e2e")
+	if roomChatStep == nil {
+		t.Fatalf("expected room_chat_e2e step in report: %+v", rep.Steps)
+	}
+	for _, wantMetric := range []string{
+		"sort_mode_toggled",
+		"running_section_visible",
+		"running_first_promoted",
+		"sidebar_org_synced",
+		"history_loaded",
+		"backend_message_posted",
+		"frontend_message_visible",
+		"returned_to_rooms",
+	} {
+		if roomChatStep.Metrics[wantMetric] == "" {
+			t.Errorf("expected room_chat_e2e metric %q populated, got %+v", wantMetric, roomChatStep.Metrics)
 		}
 	}
 
@@ -513,6 +688,9 @@ func TestRunnerFullPipelineWithMockADBAndLiveTLSGateway(t *testing.T) {
 		"06-tab-work.png",
 		"07-tab-library.png",
 		"08-tab-more.png",
+		"09-rooms-running-first.png",
+		"10-room-chat-history.png",
+		"11-room-chat-sent.png",
 	} {
 		if _, err := os.Stat(filepath.Join(artifactsDir, wantFile)); err != nil {
 			t.Errorf("expected artifact %s to exist: %v", wantFile, err)
@@ -1307,5 +1485,224 @@ func TestRunnerTabNavigationRecoversFromIdleStateDumpErrorsViaAutomationClient(t
 	step := findReportStep(rep, "tab_navigation")
 	if step == nil || step.Metrics["uiautomator_empty_tree_recovered"] != "true" || step.Metrics["recovery_channel"] != "automation_client" {
 		t.Fatalf("unexpected recovery metrics on idle-state error: %+v", step)
+	}
+}
+
+func TestRunnerRoomChatFailsWhenBackendPostMissing(t *testing.T) {
+	gw, err := StartGateway()
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer gw.Close()
+
+	fakeADB := newFakeADBRunner(t, gw)
+	fakeADB.skipBackendPost = true
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-room-chat-no-post")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       400 * time.Millisecond,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipTabs:          true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+	r.StartGateway = func() (*Gateway, error) { return gw, nil }
+	r.ChatPingText = "android-e2e-ping-nopost"
+
+	rep, err := r.Run(context.Background())
+	if err == nil || rep.Passed {
+		t.Fatalf("expected FAIL when gateway never receives POST /v0/rooms/room_general/messages, got err=%v rep=%+v", err, rep)
+	}
+	if !strings.Contains(err.Error(), "POST /v0/rooms/room_general/messages") {
+		t.Fatalf("expected backend POST error diagnostic, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(artifactsDir, "11-room-chat-backend-failed.png")); statErr != nil {
+		t.Fatalf("expected failure diagnostic screenshot 11-room-chat-backend-failed.png: %v", statErr)
+	}
+}
+
+func TestRunnerRoomChatFailsWhenSentEchoOnlyInEditText(t *testing.T) {
+	gw, err := StartGateway()
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer gw.Close()
+
+	fakeADB := newFakeADBRunner(t, gw)
+	fakeADB.skipFrontendEcho = true
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-room-chat-no-echo")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       400 * time.Millisecond,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipTabs:          true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+	r.StartGateway = func() (*Gateway, error) { return gw, nil }
+	r.ChatPingText = "android-e2e-ping-noecho"
+
+	rep, err := r.Run(context.Background())
+	if err == nil || rep.Passed {
+		t.Fatalf("expected FAIL when sent message only remains inside EditText and never echoes in message feed, got err=%v rep=%+v", err, rep)
+	}
+	if !strings.Contains(err.Error(), "sent message echo") {
+		t.Fatalf("expected frontend echo error diagnostic, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(artifactsDir, "11-room-chat-sent-failed.png")); statErr != nil {
+		t.Fatalf("expected failure diagnostic screenshot 11-room-chat-sent-failed.png: %v", statErr)
+	}
+}
+
+func TestRunnerRoomChatFailsWhenRunningFirstOrderRegresses(t *testing.T) {
+	gw, err := StartGateway()
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer gw.Close()
+
+	fakeADB := newFakeADBRunner(t, gw)
+	fakeADB.invertRunningFirstOrder = true
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-room-chat-order-regress")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       3 * time.Second,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipTabs:          true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+	r.StartGateway = func() (*Gateway, error) { return gw, nil }
+
+	rep, err := r.Run(context.Background())
+	if err == nil || rep.Passed {
+		t.Fatalf("expected FAIL when Running First fails to promote Product Launch above Release Ops, got err=%v rep=%+v", err, rep)
+	}
+	if !strings.Contains(err.Error(), "Running First did not promote") {
+		t.Fatalf("expected ordering regression error, got: %v", err)
+	}
+}
+
+func TestRunnerRoomChatRecoversFromDroppedSendTapAndEmptyTree(t *testing.T) {
+	gw, err := StartGateway()
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer gw.Close()
+
+	fakeADB := newFakeADBRunner(t, gw)
+	fakeADB.dropSendTaps = 1
+	fakeADB.emptyDumpsOnRoomChat = 2
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-room-chat-recover")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       5 * time.Second,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipCamera:        true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+	r.StartGateway = func() (*Gateway, error) { return gw, nil }
+	r.ChatPingText = "android-e2e-ping-recover"
+
+	rep, err := r.Run(context.Background())
+	if err != nil || !rep.Passed {
+		t.Fatalf("expected room_chat_e2e to recover from dropped Send tap and transient empty trees: err=%v rep=%+v\nlog:\n%s", err, rep, logBuf.String())
+	}
+	step := findReportStep(rep, "room_chat_e2e")
+	if step == nil || step.Status != "passed" {
+		t.Fatalf("expected passed room_chat_e2e step, got %+v", step)
+	}
+	if step.Metrics["send_retap_count"] != "1" {
+		t.Fatalf("expected send_retap_count=1, got %+v", step.Metrics)
+	}
+	if step.Metrics["uiautomator_empty_tree_recovered"] != "true" {
+		t.Fatalf("expected uiautomator_empty_tree_recovered=true, got %+v", step.Metrics)
+	}
+}
+
+func TestRunnerRoomChatFailsFastOnANRDuringSend(t *testing.T) {
+	gw, err := StartGateway()
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer gw.Close()
+
+	fakeADB := newFakeADBRunner(t, gw)
+	fakeADB.anrOnSend = true
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-room-chat-anr")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       5 * time.Second,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipTabs:          true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+	r.StartGateway = func() (*Gateway, error) { return gw, nil }
+
+	start := time.Now()
+	rep, err := r.Run(context.Background())
+	elapsed := time.Since(start)
+	if err == nil || rep.Passed {
+		t.Fatalf("expected ANR fail-fast, got err=%v rep=%+v", err, rep)
+	}
+	if !strings.Contains(err.Error(), "ANR") {
+		t.Fatalf("expected ANR error, got: %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected fail-fast (<2s), took %v", elapsed)
+	}
+}
+
+func TestRunnerRoomChatSkippedByFlag(t *testing.T) {
+	gw, err := StartGateway()
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer gw.Close()
+
+	fakeADB := newFakeADBRunner(t, gw)
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-room-chat-skip")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       5 * time.Second,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipTabs:          true,
+		SkipRoomChat:      true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+	r.StartGateway = func() (*Gateway, error) { return gw, nil }
+
+	rep, err := r.Run(context.Background())
+	if err != nil || !rep.Passed {
+		t.Fatalf("expected pass with --skip-room-chat: err=%v rep=%+v", err, rep)
+	}
+	step := findReportStep(rep, "room_chat_e2e")
+	if step == nil || step.Status != "skipped" {
+		t.Fatalf("expected room_chat_e2e status=skipped, got %+v", step)
 	}
 }

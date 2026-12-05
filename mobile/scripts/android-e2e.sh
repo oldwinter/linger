@@ -26,6 +26,7 @@ SKIP_INSTALL=false
 SKIP_CAMERA=false
 SKIP_PAIRING=false
 SKIP_TABS=false
+SKIP_ROOM_CHAT=false
 KEEP_APP_DATA=false
 DISABLE_ANIMATIONS=false
 AUTOMATION_SOCKET=""
@@ -49,6 +50,7 @@ Options:
   --skip-camera              Skip camera permission revoke/grant + Scan QR trigger check
   --skip-pairing             Skip local TLS 1.3 deep-link pairing check
   --skip-tabs                Skip 5-tab navigation verification
+  --skip-room-chat           Skip Rooms sort/organization and live Room Chat send/echo verification
   --keep-app-data            Do not run `pm clear` before launching
   --disable-animations       Temporarily set Android animation scales to 0 (restored on exit)
   --automation-socket <name> Optional MyGo abstract automation socket (debuggable builds only)
@@ -116,6 +118,10 @@ while (($# > 0)); do
       ;;
     --skip-tabs)
       SKIP_TABS=true
+      shift
+      ;;
+    --skip-room-chat)
+      SKIP_ROOM_CHAT=true
       shift
       ;;
     --keep-app-data)
@@ -199,6 +205,7 @@ if [[ "$DRY_RUN" == true ]]; then
   [[ "$SKIP_CAMERA" == true ]] && go_args+=(--skip-camera)
   [[ "$SKIP_PAIRING" == true ]] && go_args+=(--skip-pairing)
   [[ "$SKIP_TABS" == true ]] && go_args+=(--skip-tabs)
+  [[ "$SKIP_ROOM_CHAT" == true ]] && go_args+=(--skip-room-chat)
   [[ "$KEEP_APP_DATA" == true ]] && go_args+=(--keep-app-data)
   [[ "$DISABLE_ANIMATIONS" == true ]] && go_args+=(--disable-animations)
   [[ -n "$AUTOMATION_SOCKET" ]] && go_args+=(--automation-socket "$AUTOMATION_SOCKET")
@@ -309,6 +316,7 @@ fi
 [[ "$SKIP_CAMERA" == true ]] && go_args+=(--skip-camera)
 [[ "$SKIP_PAIRING" == true ]] && go_args+=(--skip-pairing)
 [[ "$SKIP_TABS" == true ]] && go_args+=(--skip-tabs)
+[[ "$SKIP_ROOM_CHAT" == true ]] && go_args+=(--skip-room-chat)
 [[ "$KEEP_APP_DATA" == true ]] && go_args+=(--keep-app-data)
 [[ "$DISABLE_ANIMATIONS" == true ]] && go_args+=(--disable-animations)
 [[ -n "$AUTOMATION_SOCKET" ]] && go_args+=(--automation-socket "$AUTOMATION_SOCKET")

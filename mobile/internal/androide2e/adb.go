@@ -445,6 +445,18 @@ func (a *ADB) KeyEvent(ctx context.Context, key string) error {
 	return err
 }
 
+// InputText injects ASCII text into the currently focused Android text input
+// via `adb shell input text`. Spaces are encoded as `%s` as required by Android's
+// `input` CLI and single-quoted for /system/bin/sh safety.
+func (a *ADB) InputText(ctx context.Context, text string) error {
+	if text == "" {
+		return errors.New("input text must not be empty")
+	}
+	encoded := strings.ReplaceAll(text, " ", "%s")
+	_, err := a.Shell(ctx, fmt.Sprintf("input text %s", ShellQuote(encoded)))
+	return err
+}
+
 // ScreencapPNG captures the live composited frame buffer (including SurfaceView)
 // as raw PNG bytes.
 func (a *ADB) ScreencapPNG(ctx context.Context) ([]byte, error) {

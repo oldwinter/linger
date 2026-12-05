@@ -30,6 +30,7 @@ func main() {
 		flagSkipCamera        = flag.Bool("skip-camera", false, "Skip camera runtime permission and Scan QR check")
 		flagSkipPairing       = flag.Bool("skip-pairing", false, "Skip TLS 1.3 deep-link pairing check")
 		flagSkipTabs          = flag.Bool("skip-tabs", false, "Skip 5-tab navigation sweep")
+		flagSkipRoomChat      = flag.Bool("skip-room-chat", false, "Skip Rooms sort/organization and live Room Chat send/echo check")
 		flagKeepAppData       = flag.Bool("keep-app-data", false, "Do not run pm clear before launching")
 		flagDisableAnimations = flag.Bool("disable-animations", false, "Disable Android global animations during the run and restore afterward")
 		flagAutomationSocket  = flag.String("automation-socket", "", "Optional MyGo abstract automation socket name (e.g. @lingerx) for debuggable builds")
@@ -50,6 +51,7 @@ func main() {
 		SkipCamera:        *flagSkipCamera,
 		SkipPairing:       *flagSkipPairing,
 		SkipTabs:          *flagSkipTabs,
+		SkipRoomChat:      *flagSkipRoomChat,
 		KeepAppData:       *flagKeepAppData,
 		DisableAnimations: *flagDisableAnimations,
 		AutomationSocket:  strings.TrimSpace(*flagAutomationSocket),
@@ -76,6 +78,7 @@ func main() {
 			"skip_camera":        cfg.SkipCamera,
 			"skip_pairing":       cfg.SkipPairing,
 			"skip_tabs":          cfg.SkipTabs,
+			"skip_room_chat":     cfg.SkipRoomChat,
 			"disable_animations": cfg.DisableAnimations,
 			"phases": []string{
 				"preflight",
@@ -84,6 +87,7 @@ func main() {
 				"camera_permissions",
 				"pairing_deep_link_e2e",
 				"tab_navigation",
+				"room_chat_e2e",
 				"logcat_audit",
 			},
 		}

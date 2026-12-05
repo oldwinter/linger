@@ -2,6 +2,7 @@ package androide2e
 
 import (
 	"archive/zip"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -137,5 +138,32 @@ func TestParseScreenSize(t *testing.T) {
 	}
 	if _, _, err := ParseScreenSize("no dimensions"); err == nil {
 		t.Fatal("expected error for malformed wm size output")
+	}
+}
+
+type captureCmdRunner struct {
+	lastName string
+	lastArgs []string
+}
+
+func (c *captureCmdRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	c.lastName = name
+	c.lastArgs = append([]string(nil), args...)
+	return nil, nil
+}
+
+func TestADBInputTextQuotesAndEncodesSpaces(t *testing.T) {
+	rec := &captureCmdRunner{}
+	adb := NewADB("adb", "emulator-5554", rec)
+
+	if err := adb.InputText(context.Background(), ""); err == nil {
+		t.Fatal("expected error on empty text")
+	}
+	if err := adb.InputText(context.Background(), "android-e2e-ping 42"); err != nil {
+		t.Fatalf("InputText: %v", err)
+	}
+	joined := strings.Join(rec.lastArgs, " ")
+	if !strings.Contains(joined, "input text 'android-e2e-ping%s42'") {
+		t.Fatalf("unexpected adb InputText command args: %q", joined)
 	}
 }
