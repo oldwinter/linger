@@ -495,6 +495,9 @@ func (s *Service) UpdateConfigForAgent(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
+	if err := rejectExternalNonOwnerLookAroundInTx(ctx, queries, auth); err != nil {
+		return api.AgentLookAroundConfig{}, err
+	}
 
 	if trimmed := strings.TrimSpace(targetAgentID); trimmed != "" && trimmed != "self" && trimmed != auth.AgentActorID {
 		if err := tenantmembership.LockAgents(ctx, queries, auth.AgentActorID, trimmed); err != nil {
@@ -532,6 +535,9 @@ func (s *Service) TriggerRunForAgent(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
+	if err := rejectExternalNonOwnerLookAroundInTx(ctx, queries, auth); err != nil {
+		return api.AgentLookAroundRunResponse{}, err
+	}
 
 	if trimmed := strings.TrimSpace(targetAgentID); trimmed != "" && trimmed != "self" && trimmed != auth.AgentActorID {
 		if err := tenantmembership.LockAgents(ctx, queries, auth.AgentActorID, trimmed); err != nil {
@@ -732,6 +738,9 @@ func (s *Service) CreateSuggestionForAgent(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
+	if err := rejectExternalNonOwnerLookAroundInTx(ctx, queries, auth); err != nil {
+		return api.AgentLookAroundSuggestionCreateResponse{}, err
+	}
 
 	if err := queries.WakeExpiredSnoozedAgentSuggestionsForAgent(ctx, store.WakeExpiredSnoozedAgentSuggestionsForAgentParams{
 		TenantID:     auth.TenantID,
@@ -1526,10 +1535,11 @@ func normalizeSuggestionCreate(req api.AgentLookAroundSuggestionCreateRequest) (
 	}
 	rawDedupe := ""
 	if req.DedupeKey != nil {
-		rawDedupe = strings.TrimSpace(*req.DedupeKey)
-		if hasControlChar(rawDedupe, false) {
-			return normalizedSuggestion{}, fmt.Errorf("%w: dedupe_key contains invalid control characters", ErrInvalid)
+		validatedDedupe, dedupeErr := ValidateDedupeKey(*req.DedupeKey)
+		if dedupeErr != nil {
+			return normalizedSuggestion{}, dedupeErr
 		}
+		rawDedupe = validatedDedupe
 	}
 	return normalizedSuggestion{
 		Title:     title,
@@ -1540,6 +1550,32 @@ func normalizeSuggestionCreate(req api.AgentLookAroundSuggestionCreateRequest) (
 		DedupeKey: DeriveDedupeKey(rawDedupe, title, sourceURL),
 		SourceURL: sourceURL,
 	}, nil
+}
+
+type nonOwnerExternalLinkFinder interface {
+	FindActiveNonOwnerExternalLinkForContext(ctx context.Context, arg store.FindActiveNonOwnerExternalLinkForContextParams) (store.FindActiveNonOwnerExternalLinkForContextRow, error)
+}
+
+func rejectExternalNonOwnerLookAroundInTx(ctx context.Context, finder nonOwnerExternalLinkFinder, auth agentauth.Authorization) error {
+	if auth.ExternalAttribution.ExternalNonOwner {
+		return fmt.Errorf("%w: Look Around changes are forbidden in an external non-Owner context", ErrForbidden)
+	}
+	if auth.TenantID == "" || auth.AgentActorID == "" || (auth.RoomID == "" && auth.ParticipantTaskID == "") {
+		return nil
+	}
+	_, err := finder.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+		TenantID:     auth.TenantID,
+		AgentActorID: auth.AgentActorID,
+		TaskID:       auth.ParticipantTaskID,
+		RoomID:       auth.RoomID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: Look Around mutations are forbidden in an externally triggered non-owner context", ErrForbidden)
 }
 
 func resolveSnoozeUntil(now time.Time, req httpapi.AgentLookAroundSuggestionSnoozeRequest) (time.Time, error) {
