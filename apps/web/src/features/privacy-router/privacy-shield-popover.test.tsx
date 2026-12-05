@@ -249,4 +249,54 @@ describe("PrivacyShieldPopover", () => {
     );
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("keeps the popover open when interacting with a portaled Select listbox and ignores prevented Escape events", () => {
+    render(
+      <div>
+        <button type="button">Outside control</button>
+        <PrivacyShieldPopover
+          glossary={sampleGlossary()}
+          onPolicyModeChange={vi.fn()}
+          onPurgeSession={vi.fn()}
+          onUpdateGlossary={vi.fn()}
+          pendingDecisions={[]}
+          policy={samplePolicy()}
+          sessionAudit={sampleAudit()}
+        />
+      </div>,
+    );
+
+    const trigger = screen.getByRole("button", { name: /Privacy Shield/i });
+    fireEvent.click(trigger);
+
+    const portal = document.createElement("div");
+    portal.setAttribute("data-select-portal", "");
+    const option = document.createElement("button");
+    portal.append(option);
+    document.body.append(portal);
+    try {
+      fireEvent.mouseDown(option);
+      expect(
+        screen.getByRole("dialog", { name: "Session Privacy Shield" }),
+      ).toBeInTheDocument();
+    } finally {
+      portal.remove();
+    }
+
+    const preventedEscape = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Escape",
+    });
+    preventedEscape.preventDefault();
+    document.dispatchEvent(preventedEscape);
+    expect(
+      screen.getByRole("dialog", { name: "Session Privacy Shield" }),
+    ).toBeInTheDocument();
+
+    fireEvent.mouseDown(
+      screen.getByRole("button", { name: "Outside control" }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
 });
