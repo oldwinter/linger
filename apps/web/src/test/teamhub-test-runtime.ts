@@ -1589,6 +1589,38 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         "Voice companion barge-in endpoint is not implemented yet",
       ),
     )
+    .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () => ({
+      agents: seed.tenantAgents.map((agent) => ({
+        actor_id: agent.actor.id,
+        avatar_key: agent.avatar_key ?? "",
+        compacting: false,
+        display_name: agent.actor.display_name,
+        error_streak: 0,
+        role: agent.description || undefined,
+        state: "idle" as const,
+        updated_at: agent.updated_at,
+      })),
+      generated_at: new Date().toISOString(),
+      handoff_edges: [],
+      studio_lighting: "day" as const,
+    }))
+    .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", ({ query }) => {
+      const now = new Date();
+      const windowStart = new Date(now.getTime() - 8 * 60 * 60 * 1000);
+      return {
+        events: [],
+        redacted: query.get("redact") !== "false",
+        summary: {
+          active_duration_sec: 0,
+          completed_work_items: 0,
+          look_around_sweeps: 0,
+          merged_prs: 0,
+          quota_waits: 0,
+        },
+        window_end: now.toISOString(),
+        window_start: windowStart.toISOString(),
+      };
+    })
     .on("GET", "/v0/rooms/{roomId}/pins", () => ({ items: [] }))
     .on("GET", "/v0/rooms/{roomId}/messages/{messageId}/activities", () => ({
       has_native_turn: false,

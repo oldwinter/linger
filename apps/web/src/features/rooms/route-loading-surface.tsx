@@ -126,6 +126,9 @@ function classifyRoute(
   if (segments.includes("briefing")) {
     return { kind: "page", label: t(navigationMessages.briefing) };
   }
+  if (segments.includes("studio")) {
+    return { kind: "page", label: t(navigationMessages.studio) };
+  }
   if (segments.includes("dashboard")) {
     return { kind: "dashboard", label: t(roomSurfaceMessages.routeDashboard) };
   }

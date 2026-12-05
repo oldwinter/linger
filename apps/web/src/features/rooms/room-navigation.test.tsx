@@ -155,6 +155,7 @@ describe("Room navigation", () => {
       "Wiki",
       "Dashboard",
       "Bot FM & Briefing",
+      "Live Studio",
       "Connectors",
     ]);
     expect(
@@ -248,6 +249,7 @@ describe("Room navigation", () => {
         "Wiki",
         "Dashboard",
         "Bot FM & Briefing",
+        "Live Studio",
         "Connectors",
       ]);
       const toolbar = await screen.findByRole("toolbar", {
@@ -400,13 +402,14 @@ describe("Room navigation", () => {
       within(
         screen.getByRole("navigation", { name: "Primary navigation" }),
       ).getAllByRole("link"),
-    ).toHaveLength(6);
+    ).toHaveLength(7);
     for (const label of [
       "Messages",
       "Library",
       "Wiki",
       "Dashboard",
       "Bot FM & Briefing",
+      "Live Studio",
       "Connectors",
     ]) {
       expect(
@@ -529,6 +532,7 @@ describe("Room navigation", () => {
 
   it.each([
     ["/work-items/wi-1", "Dashboard"],
+    ["/studio", "Live Studio"],
     ["/wiki-preview", "Wiki"],
     ["/library/remembered", "Wiki"],
     ["/library/introduction", "Wiki"],
@@ -955,6 +959,7 @@ function renderNavigation(
             <Route element={navigation} path="/t/:tenantId/wiki-preview" />
             <Route element={navigation} path="/t/:tenantId/dashboard/*" />
             <Route element={navigation} path="/t/:tenantId/work-items/*" />
+            <Route element={navigation} path="/t/:tenantId/studio" />
             <Route element={navigation} path="/t/:tenantId/apps" />
             <Route element={navigation} path="/t/:tenantId/computers" />
             <Route element={navigation} path="/t/:tenantId/settings/*" />
