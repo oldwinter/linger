@@ -72,6 +72,10 @@ export async function proxyVoiceCompanionRequest(
   if (contentType) headers.set("content-type", contentType);
   const accept = options.request.headers.get("accept");
   if (accept) headers.set("accept", accept);
+  const range = options.request.headers.get("range");
+  if (range) headers.set("range", range);
+  const ifRange = options.request.headers.get("if-range");
+  if (ifRange) headers.set("if-range", ifRange);
   const requestId = options.request.headers.get("x-request-id");
   if (requestId) headers.set("x-request-id", requestId);
 
@@ -92,6 +96,12 @@ export async function proxyVoiceCompanionRequest(
     if (upstreamType) responseHeaders.set("content-type", upstreamType);
     const cacheControl = upstream.headers.get("cache-control");
     if (cacheControl) responseHeaders.set("cache-control", cacheControl);
+    const acceptRanges = upstream.headers.get("accept-ranges");
+    if (acceptRanges) responseHeaders.set("accept-ranges", acceptRanges);
+    const contentRange = upstream.headers.get("content-range");
+    if (contentRange) responseHeaders.set("content-range", contentRange);
+    const contentLength = upstream.headers.get("content-length");
+    if (contentLength) responseHeaders.set("content-length", contentLength);
     return new Response(upstream.body, {
       status: upstream.status,
       headers: responseHeaders,

@@ -511,6 +511,12 @@ func (a *App) proxyNodeServicesPath(c *gin.Context, publicPrefix, upstreamPrefix
 	if accept := c.GetHeader("Accept"); accept != "" {
 		req.Header.Set("Accept", accept)
 	}
+	if rangeHeader := c.GetHeader("Range"); rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
+	if ifRange := c.GetHeader("If-Range"); ifRange != "" {
+		req.Header.Set("If-Range", ifRange)
+	}
 	if reqID := c.GetString("request_id"); reqID != "" {
 		req.Header.Set("X-Request-Id", reqID)
 	}
@@ -524,16 +530,32 @@ func (a *App) proxyNodeServicesPath(c *gin.Context, publicPrefix, upstreamPrefix
 	}
 	defer resp.Body.Close()
 
+	if acceptRanges := resp.Header.Get("Accept-Ranges"); acceptRanges != "" {
+		c.Header("Accept-Ranges", acceptRanges)
+	}
+	if contentRange := resp.Header.Get("Content-Range"); contentRange != "" {
+		c.Header("Content-Range", contentRange)
+	}
+	if contentDisposition := resp.Header.Get("Content-Disposition"); contentDisposition != "" {
+		c.Header("Content-Disposition", contentDisposition)
+	}
+	c.Header("Cache-Control", "no-store")
+
+	contentType := resp.Header.Get("Content-Type")
+	lowerContentType := strings.ToLower(strings.TrimSpace(contentType))
+	if strings.HasPrefix(lowerContentType, "audio/") || strings.HasPrefix(lowerContentType, "application/octet-stream") {
+		c.DataFromReader(resp.StatusCode, resp.ContentLength, contentType, resp.Body, nil)
+		return
+	}
+
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, localAiProxyMaxBodyBytes))
 	if err != nil {
 		a.writeError(c, http.StatusBadGateway, "UPSTREAM_READ_FAILED", "failed to read Local AI service response")
 		return
 	}
-	contentType := resp.Header.Get("Content-Type")
 	if contentType == "" {
 		contentType = "application/json; charset=utf-8"
 	}
-	c.Header("Cache-Control", "no-store")
 	c.Data(resp.StatusCode, contentType, respBytes)
 }
 

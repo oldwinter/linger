@@ -317,6 +317,18 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["POST", "/v0/tenants/:/local-computers/:/skill-scans"],
   ["GET", "/v0/tenants/:/local-computers/:/system-telemetry"],
   ["GET", "/v0/tenants/:/local-computers/:/system-telemetry/stream"],
+  // Top 3 experiences: Pocket Handoff, Bot FM commute briefings, and Live Studio snapshot.
+  ["GET", "/v1/voice-companion/briefings/latest"],
+  ["POST", "/v1/voice-companion/briefings/generate"],
+  ["POST", "/v1/voice-companion/briefings/:/playback"],
+  ["GET", "/v1/voice-companion/briefings/:/chapters/:/audio"],
+  ["POST", "/v1/voice-companion/audio/transcribe"],
+  ["GET", "/v0/tenants/:/voice-companion/briefing-context"],
+  ["POST", "/v0/tenants/:/voice-companion/barge-in"],
+  ["GET", "/v0/tenants/:/studio/snapshot"],
+  ["PUT", "/v0/me/phone/live-activity-grant"],
+  ["DELETE", "/v0/me/phone/live-activity-grant"],
+  ["POST", "/v0/tenants/:/quick-ask"],
 ];
 
 const ALLOWED_V0_ROUTES: readonly AllowedV0Route[] = ALLOWED_V0_ROUTE_SPECS.map(
@@ -439,7 +451,8 @@ export function normalizeRequestPath(
 
 export function isAllowedV0Route(method: string, pathname: string): boolean {
   if (
-    !pathname.startsWith("/v0/") ||
+    (!pathname.startsWith("/v0/") &&
+      !pathname.startsWith("/v1/voice-companion/")) ||
     FORBIDDEN_RAW_PATH_ENCODINGS.test(pathname) ||
     FORBIDDEN_DECODED_PATH_CHARS.test(pathname)
   ) {
@@ -1376,9 +1389,13 @@ export class CompanionGateway {
       return;
     }
 
-    // TeamHub reverse proxy: only strictly allowlisted /v0/* mobile routes are exposed.
-    if (pathname === "/v0" || pathname.startsWith("/v0/")) {
-      if (!isAllowedV0Route(method, pathname)) {
+    // TeamHub reverse proxy: only strictly allowlisted /v0/* and /v1/voice-companion/* mobile routes are exposed.
+    const isV0Path = pathname === "/v0" || pathname.startsWith("/v0/");
+    const isAllowedVoiceCompanionV1Path =
+      pathname.startsWith("/v1/voice-companion/") &&
+      isAllowedV0Route(method, pathname);
+    if (isV0Path || isAllowedVoiceCompanionV1Path) {
+      if (isV0Path && !isAllowedV0Route(method, pathname)) {
         writeError(
           res,
           403,

@@ -93,4 +93,58 @@ describe("proxyVoiceCompanionRequest", () => {
       await new Promise<void>((resolve) => upstream.close(() => resolve()));
     }
   });
+
+  it("forwards Range headers and streams binary audio/wav 206 responses intact", async () => {
+    const workerToken = "companion-worker-token";
+    const internalToken = "node-services-internal-token";
+    const wavBytes = Buffer.from([
+      0x52, 0x49, 0x46, 0x46, 0x00, 0x7f, 0x80, 0xff, 0xde, 0xad, 0xbe, 0xef,
+    ]);
+    let seenRange: string | undefined;
+
+    const upstream = createServer((req, res) => {
+      seenRange =
+        typeof req.headers.range === "string" ? req.headers.range : undefined;
+      const slice = wavBytes.subarray(4, 10);
+      res.writeHead(206, {
+        "content-type": "audio/wav",
+        "accept-ranges": "bytes",
+        "content-range": `bytes 4-9/${wavBytes.length}`,
+        "content-length": String(slice.length),
+      });
+      res.end(slice);
+    });
+    await new Promise<void>((resolve) =>
+      upstream.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const { port } = upstream.address() as AddressInfo;
+    const logger = { log: vi.fn() } as unknown as JsonLogger;
+
+    try {
+      const res = await proxyVoiceCompanionRequest({
+        request: new Request(
+          "http://127.0.0.1:4319/v1/voice-companion/briefings/brief_1/chapters/0/audio",
+          {
+            headers: {
+              authorization: `Bearer ${internalToken}`,
+              range: "bytes=4-9",
+            },
+          },
+        ),
+        credential: internalToken,
+        target: () => ({ port, token: workerToken }),
+        logger,
+      });
+      expect(res.status).toBe(206);
+      expect(seenRange).toBe("bytes=4-9");
+      expect(res.headers.get("content-type")).toBe("audio/wav");
+      expect(res.headers.get("accept-ranges")).toBe("bytes");
+      expect(res.headers.get("content-range")).toBe("bytes 4-9/12");
+      expect(res.headers.get("content-length")).toBe("6");
+      const received = Buffer.from(await res.arrayBuffer());
+      expect(received.equals(wavBytes.subarray(4, 10))).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    }
+  });
 });

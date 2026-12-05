@@ -105,7 +105,7 @@ func TestRequireMobileEnabledMiddlewareAndRoutes(t *testing.T) {
 			}
 		}
 	}
-	if mobileRouteCount != 11 {
-		t.Fatalf("found %d public mobile routes, want 11", mobileRouteCount)
+	if mobileRouteCount != 13 {
+		t.Fatalf("found %d public mobile routes, want 13", mobileRouteCount)
 	}
 }

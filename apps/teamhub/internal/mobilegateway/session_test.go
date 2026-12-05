@@ -479,3 +479,58 @@ func TestAHandshakeForAnotherComputerFails(t *testing.T) {
 		t.Fatalf("read after a wrong-key handshake = %v, want the socket closed", err)
 	}
 }
+
+func TestVoiceCompanionChapterAudioStreamsBinaryWithRangeOverMobileGateway(t *testing.T) {
+	wavSlice := []byte{'R', 'I', 'F', 'F', 0x00, 0x7f, 0x80, 0xff, 0xde, 0xad, 0xbe, 0xef}
+	var seenPath, seenRange string
+	g := newTestGateway(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.RequestURI()
+		seenRange = r.Header.Get("Range")
+		w.Header().Set("Content-Type", "audio/wav")
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Range", "bytes 0-11/24")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(wavSlice)
+	}), &fakePhones{known: map[string]Phone{}, invites: map[string]bool{"i": true}})
+	phone, _ := startSession(t, g, helloPayload{Type: "pair", Invite: "i", Name: "iPhone", Platform: "ios"}, phoneKey(t))
+
+	// Allowlisted /v1/voice-companion chapter audio streams binary bytes + Range headers intact.
+	reqHead, _ := json.Marshal(requestHead{
+		Method:  "GET",
+		Path:    "/v1/voice-companion/briefings/brief_1/chapters/0/audio",
+		Headers: map[string][]string{"Range": {"bytes=0-11"}},
+	})
+	phone.write(frameRequest, 1, reqHead)
+	phone.write(frameEnd, 1, nil)
+	resp, body := phone.response(1)
+	if resp.Status != http.StatusPartialContent {
+		t.Fatalf("status = %d, want 206", resp.Status)
+	}
+	if seenPath != "/v1/voice-companion/briefings/brief_1/chapters/0/audio" || seenRange != "bytes=0-11" {
+		t.Fatalf("handler got path=%q range=%q", seenPath, seenRange)
+	}
+	if got := http.Header(resp.Headers).Get("Content-Type"); got != "audio/wav" {
+		t.Fatalf("Content-Type = %q, want audio/wav", got)
+	}
+	if got := http.Header(resp.Headers).Get("Content-Range"); got != "bytes 0-11/24" {
+		t.Fatalf("Content-Range = %q, want bytes 0-11/24", got)
+	}
+	if got := http.Header(resp.Headers).Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("Accept-Ranges = %q, want bytes", got)
+	}
+	if !bytes.Equal([]byte(body), wavSlice) {
+		t.Fatalf("binary payload mismatch: got %x want %x", []byte(body), wavSlice)
+	}
+
+	// Non-allowlisted /v1/voice-companion/dj/speak is rejected with 404 inside the Gateway.
+	deniedHead, _ := json.Marshal(requestHead{
+		Method: "POST",
+		Path:   "/v1/voice-companion/dj/speak",
+	})
+	phone.write(frameRequest, 3, deniedHead)
+	phone.write(frameEnd, 3, nil)
+	deniedResp, _ := phone.response(3)
+	if deniedResp.Status != http.StatusNotFound {
+		t.Fatalf("dj/speak status = %d, want 404", deniedResp.Status)
+	}
+}

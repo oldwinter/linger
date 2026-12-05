@@ -361,6 +361,29 @@ func TestLocalAiLabProxiesForwardToNodeServices(t *testing.T) {
 			expectedPath: "/v1/voice-companion/meeting-coach/state?sessionId=s1",
 			handler:      application.proxyVoiceCompanionRoute,
 		},
+		{
+			name:         "voice-companion latest briefing without audio",
+			method:       http.MethodGet,
+			publicPath:   "/v1/voice-companion/briefings/latest?includeAudio=false",
+			expectedPath: "/v1/voice-companion/briefings/latest?includeAudio=false",
+			handler:      application.proxyVoiceCompanionRoute,
+		},
+		{
+			name:         "voice-companion audio transcribe",
+			method:       http.MethodPost,
+			publicPath:   "/v1/voice-companion/audio/transcribe",
+			expectedPath: "/v1/voice-companion/audio/transcribe",
+			body:         map[string]any{"audio_wav_base64": "UklGRiQAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABAAZGF0YQAAAAA="},
+			handler:      application.proxyVoiceCompanionRoute,
+		},
+		{
+			name:         "voice-companion dj speak",
+			method:       http.MethodPost,
+			publicPath:   "/v1/voice-companion/dj/speak",
+			expectedPath: "/v1/voice-companion/dj/speak",
+			body:         map[string]any{"event_kind": "done", "summary": "Build finished"},
+			handler:      application.proxyVoiceCompanionRoute,
+		},
 	}
 
 	for _, tc := range cases {
@@ -388,6 +411,79 @@ func TestLocalAiLabProxiesForwardToNodeServices(t *testing.T) {
 	unconfigured.proxyLocalArenaRoute(c)
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("unconfigured status=%d want 503", rec.Code)
+	}
+}
+
+func TestVoiceCompanionProxyStreamsBinaryWavWithRangeHeaders(t *testing.T) {
+	// Include arbitrary binary bytes (0x00, 0x80, 0xff) to verify zero payload corruption.
+	fullAudio := []byte{
+		'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00,
+		'W', 'A', 'V', 'E', 0x00, 0x7f, 0x80, 0xff,
+		0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04,
+	}
+
+	var seenRange, seenIfRange, seenPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPath = r.URL.RequestURI()
+		seenRange = r.Header.Get("Range")
+		seenIfRange = r.Header.Get("If-Range")
+		w.Header().Set("Content-Type", "audio/wav")
+		w.Header().Set("Accept-Ranges", "bytes")
+		if seenRange == "bytes=8-19" {
+			slice := fullAudio[8:20]
+			w.Header().Set("Content-Range", "bytes 8-19/24")
+			w.Header().Set("Content-Length", "12")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(slice)
+			return
+		}
+		w.Header().Set("Content-Length", "24")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(fullAudio)
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	stubLocalAiLabAccess(t, nil, "account_alice")
+
+	// Full 200 audio/wav stream.
+	c, rec := localAiTestContext(http.MethodGet, "/v1/voice-companion/briefings/brief_42/chapters/0/audio", nil, nil)
+	application.proxyVoiceCompanionRoute(c)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("full audio status=%d want 200", rec.Code)
+	}
+	if seenPath != "/v1/voice-companion/briefings/brief_42/chapters/0/audio" {
+		t.Fatalf("upstream path=%q", seenPath)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "audio/wav" {
+		t.Fatalf("Content-Type=%q want audio/wav", got)
+	}
+	if got := rec.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("Accept-Ranges=%q want bytes", got)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), fullAudio) {
+		t.Fatalf("full binary payload mismatch: got %x want %x", rec.Body.Bytes(), fullAudio)
+	}
+
+	// Partial 206 Range request with If-Range.
+	c, rec = localAiTestContext(http.MethodGet, "/v1/voice-companion/briefings/brief_42/chapters/2/audio", nil, nil)
+	c.Request.Header.Set("Range", "bytes=8-19")
+	c.Request.Header.Set("If-Range", `"etag-v1"`)
+	application.proxyVoiceCompanionRoute(c)
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("partial audio status=%d want 206", rec.Code)
+	}
+	if seenRange != "bytes=8-19" || seenIfRange != `"etag-v1"` {
+		t.Fatalf("forwarded Range=%q If-Range=%q", seenRange, seenIfRange)
+	}
+	if got := rec.Header().Get("Content-Range"); got != "bytes 8-19/24" {
+		t.Fatalf("Content-Range=%q want bytes 8-19/24", got)
+	}
+	if got := rec.Header().Get("Accept-Ranges"); got != "bytes" {
+		t.Fatalf("Accept-Ranges=%q want bytes", got)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), fullAudio[8:20]) {
+		t.Fatalf("partial binary payload mismatch: got %x want %x", rec.Body.Bytes(), fullAudio[8:20])
 	}
 }
 

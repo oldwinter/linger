@@ -930,6 +930,14 @@ voiceCompanionBriefingLatest:
     tags: [Local AI Lab]
     operationId: getLatestVoiceCompanionBriefing
     summary: Read the most recently generated offline daily commute briefing podcast.
+    parameters:
+      - name: includeAudio
+        in: query
+        required: false
+        description: When false, omits embedded base64 WAV audio from chapter manifests so mobile clients fetch chapter streams on demand. Defaults to true.
+        schema:
+          type: boolean
+          default: true
     responses:
       "200":
         description: Latest briefing session or null.

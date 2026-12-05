@@ -136,6 +136,18 @@ var mobileRoutes = []struct {
 	{"GET", "/v0/tenants/:/local-computers/:/local-models"},
 	{"GET", "/v0/tenants/:/local-computers/:/model-source"},
 	{"GET", "/v0/tenants/:/local-computers/:/system-telemetry"},
+	// Top 3 experiences: Pocket Handoff, Bot FM commute briefings, and Live Studio snapshot.
+	{"GET", "/v1/voice-companion/briefings/latest"},
+	{"POST", "/v1/voice-companion/briefings/generate"},
+	{"POST", "/v1/voice-companion/briefings/:/playback"},
+	{"GET", "/v1/voice-companion/briefings/:/chapters/:/audio"},
+	{"POST", "/v1/voice-companion/audio/transcribe"},
+	{"GET", "/v0/tenants/:/voice-companion/briefing-context"},
+	{"POST", "/v0/tenants/:/voice-companion/barge-in"},
+	{"GET", "/v0/tenants/:/studio/snapshot"},
+	{"PUT", "/v0/me/phone/live-activity-grant"},
+	{"DELETE", "/v0/me/phone/live-activity-grant"},
+	{"POST", "/v0/tenants/:/quick-ask"},
 }
 
 func allowed(method, path string) bool {
