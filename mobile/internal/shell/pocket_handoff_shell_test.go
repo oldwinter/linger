@@ -370,24 +370,27 @@ func TestPocketHandoffBiometricLockGateAndDeepLinksAndLiveBanner(t *testing.T) {
 	}
 }
 
-type slowEdgeBridge struct {
-	delay time.Duration
+type gatedEdgeBridge struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
 }
 
-func (b slowEdgeBridge) Name() edgemodel.BackendKind { return edgemodel.BackendLlamaCpp }
-func (b slowEdgeBridge) Probe(_ context.Context) (edgemodel.ProbeResult, error) {
+func (b *gatedEdgeBridge) Name() edgemodel.BackendKind { return edgemodel.BackendLlamaCpp }
+func (b *gatedEdgeBridge) Probe(_ context.Context) (edgemodel.ProbeResult, error) {
 	return edgemodel.ProbeResult{
 		Reachable: true,
 		Backend:   edgemodel.BackendLlamaCpp,
 		Models:    []string{string(edgemodel.ModelTinyText05B)},
 	}, nil
 }
-func (b slowEdgeBridge) Embed(_ context.Context, _ []string) ([][]float32, error) {
+func (b *gatedEdgeBridge) Embed(_ context.Context, _ []string) ([][]float32, error) {
 	return nil, nil
 }
-func (b slowEdgeBridge) GenerateText(ctx context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+func (b *gatedEdgeBridge) GenerateText(ctx context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+	b.once.Do(func() { close(b.started) })
 	select {
-	case <-time.After(b.delay):
+	case <-b.release:
 		return edgemodel.TextResponse{Text: "Elevated recursive wipe and force push detected by local LLM."}, nil
 	case <-ctx.Done():
 		return edgemodel.TextResponse{}, ctx.Err()
@@ -452,8 +455,16 @@ func TestPocketHandoffCrossHostDeepLinkDefersAndFastTriageNonBlocking(t *testing
 		t.Fatalf("ConnectHost A: %v", err)
 	}
 
-	// Register a 220ms slow bridge on EdgeModel to prove Approval Focus never stalls the UI frame!
-	store.EdgeModel().SetBridgeEngine(slowEdgeBridge{delay: 220 * time.Millisecond})
+	// Register a channel-gated local bridge on EdgeModel to deterministically prove
+	// Approval Focus frame 1 renders without waiting on local-LLM inference!
+	bridge := &gatedEdgeBridge{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	releaseBridge := func() { releaseOnce.Do(func() { close(bridge.release) }) }
+	defer releaseBridge()
+	store.EdgeModel().SetBridgeEngine(bridge)
 	store.EdgeModel().ProbeBridge(context.Background())
 
 	appShell := New(store, func() bool { return false })
@@ -495,12 +506,8 @@ func TestPocketHandoffCrossHostDeepLinkDefersAndFastTriageNonBlocking(t *testing
 		return snap.ActiveHost != nil && snap.ActiveHost.ID == "host_a" && snap.Phase == state.PhaseConnected
 	}, "host switch back to host_a")
 
-	frameStart := time.Now()
+	// Frame 1 renders while bridge.release is still blocked: proves zero synchronous bridge wait!
 	tt.Frame()
-	frameElapsed := time.Since(frameStart)
-	if frameElapsed >= 150*time.Millisecond {
-		t.Fatalf("Approval Focus UI frame blocked for %v (slow bridge is 220ms); expected non-blocking fast triage", frameElapsed)
-	}
 	if !appShell.Live().IsApprovalFocusOpen() {
 		t.Fatal("expected Approval Focus sheet to stay open after switching to host_a")
 	}
@@ -508,6 +515,13 @@ func TestPocketHandoffCrossHostDeepLinkDefersAndFastTriageNonBlocking(t *testing
 	if triage == nil || triage.Risk != edgemodel.RiskHigh {
 		t.Fatalf("expected immediate deterministic RiskHigh floor on frame 1, got %+v", triage)
 	}
+	// Verify background goroutine reached bridge while UI frame already returned, then release it.
+	select {
+	case <-bridge.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected background triage enrichment goroutine to invoke local bridge")
+	}
+	releaseBridge()
 	// Background enrichment updates bullets asynchronously while preserving RiskHigh!
 	waitShellCondition(t, 2*time.Second, func() bool {
 		tr := appShell.Live().FocusedApprovalTriage()
