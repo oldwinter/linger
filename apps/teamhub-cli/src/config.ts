@@ -14,7 +14,7 @@ export interface TeamHubConfig {
   readonly identity?: { readonly tenantId: string; readonly agentId: string };
   /** The caller Context written by the Computer; the only Room or Task source. */
   readonly scope?: {
-    readonly kind: "room" | "task" | "document" | "thread";
+    readonly kind: "room" | "task" | "document" | "thread" | "look_around";
     readonly id: string;
   };
   /** Optional execution provenance; never an authorization requirement. */
@@ -267,7 +267,9 @@ export async function loadConfig(
     if (
       !object(scopeValue) ||
       typeof scopeValue.kind !== "string" ||
-      !["room", "task", "document", "thread"].includes(scopeValue.kind) ||
+      !["room", "task", "document", "thread", "look_around"].includes(
+        scopeValue.kind,
+      ) ||
       typeof scopeValue.id !== "string" ||
       !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(scopeValue.id)
     )

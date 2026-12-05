@@ -97,12 +97,16 @@ export function createTeamHubClient(
       headers.set("x-teamhub-expected-tenant-id", config.identity.tenantId);
       headers.set("x-teamhub-expected-agent-id", config.identity.agentId);
     }
-    if (config.scope) {
-      headers.set("x-teamhub-context-kind", config.scope.kind);
-      headers.set("x-teamhub-context-id", config.scope.id);
+    // Server-signed Run Tokens (`th_run_*`) bind context and run identity
+    // cryptographically on the server; omit legacy client-asserted headers.
+    if (!config.token.startsWith("th_run_")) {
+      if (config.scope) {
+        headers.set("x-teamhub-context-kind", config.scope.kind);
+        headers.set("x-teamhub-context-id", config.scope.id);
+      }
+      // The Run this CLI serves; TeamHub keeps it on a Message only after checking it.
+      if (config.runId) headers.set("x-teamhub-run-id", config.runId);
     }
-    // The Run this CLI serves; TeamHub keeps it on a Message only after checking it.
-    if (config.runId) headers.set("x-teamhub-run-id", config.runId);
     const operationId = headers.get("x-teamhub-operation-id");
     const operationTiming =
       operationId && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(operationId)

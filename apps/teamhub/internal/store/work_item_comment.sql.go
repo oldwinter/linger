@@ -291,7 +291,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
 FROM work_items wi
 WHERE wi.id=$1::text
   AND wi.tenant_id=$2::text
@@ -370,6 +370,7 @@ func (q *Queries) GetWorkItemForAgent(ctx context.Context, arg GetWorkItemForAge
 		&i.WakeSource,
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
+		&i.ExternalTaint,
 	)
 	return i, err
 }
@@ -385,7 +386,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
 FROM work_items wi
 WHERE wi.id=$1::text
   AND wi.tenant_id=$2::text
@@ -449,6 +450,7 @@ func (q *Queries) GetWorkItemForAgentForUpdate(ctx context.Context, arg GetWorkI
 		&i.WakeSource,
 		&i.SnoozedUntil,
 		&i.ExternalLinks,
+		&i.ExternalTaint,
 	)
 	return i, err
 }
@@ -717,7 +719,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links
+       wi.wait_reason, wi.wake_source, wi.snoozed_until, wi.external_links, wi.external_taint
 FROM work_items wi
 WHERE wi.tenant_id=$1::text
   AND ($2::text = '' OR wi.kind=$2::text)
@@ -821,6 +823,7 @@ func (q *Queries) ListWorkItemsForAgent(ctx context.Context, arg ListWorkItemsFo
 			&i.WakeSource,
 			&i.SnoozedUntil,
 			&i.ExternalLinks,
+			&i.ExternalTaint,
 		); err != nil {
 			return nil, err
 		}

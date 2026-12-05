@@ -98,7 +98,7 @@ func (s *Service) Dispatch(
 	if err != nil {
 		return DispatchResult{}, err
 	}
-	if preflight.Target.Kind != "room" || preflight.RoomID == "" || preflight.ParticipantTaskID != "" {
+	if preflight.Target.Kind != "room" || preflight.RoomID == "" || preflight.ParticipantTaskID != "" || preflight.IsExternalNonOwner() {
 		return DispatchResult{}, ErrForbidden
 	}
 	if input.AgentID == preflight.AgentActorID {
@@ -126,6 +126,11 @@ func (s *Service) Dispatch(
 	}
 	if authorization.Target.Kind != "room" || authorization.RoomID == "" || authorization.ParticipantTaskID != "" ||
 		authorization.AgentActorID != preflight.AgentActorID {
+		return DispatchResult{}, ErrForbidden
+	}
+	if taint, taintErr := resolveExternalTaintInTx(ctx, queries, authorization); taintErr != nil {
+		return DispatchResult{}, taintErr
+	} else if taint.Tainted {
 		return DispatchResult{}, ErrForbidden
 	}
 	receipt, replay, err := agentauth.LookupReceipt(ctx, tx, authorization.Principal, dispatchAgentTool, input.InvocationID, requestHash)

@@ -22,6 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
@@ -1421,21 +1422,21 @@ func (a *App) callAgentHerdrCore(c *gin.Context) {
 	if !ok {
 		return
 	}
-	ctx := c.Request.Context()
-	auth, err := a.agentAuth.Authorize(ctx, token, "call_herdr_core")
-	if a.writeAgentAuthError(c, "call herdr-core", err) {
-		return
-	}
-	if auth.Principal == nil {
-		a.writeAgentAPIError(c, http.StatusForbidden, agentapi.AgentApiErrorCodeForbidden, "Calling herdr-core requires an Agent identity")
-		return
-	}
 	var request agentapi.AgentHerdrCoreCallRequest
 	if !a.decodeAgentRequest(c, &request) {
 		return
 	}
 	if !request.ToolName.Valid() || request.ToolName == agentapi.Answer {
 		a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Unsupported herdr-core tool name")
+		return
+	}
+	ctx := agentauth.WithHerdrCoreTool(c.Request.Context(), string(request.ToolName))
+	auth, err := a.agentAuth.Authorize(ctx, token, "call_herdr_core")
+	if a.writeAgentAuthError(c, "call herdr-core", err) {
+		return
+	}
+	if auth.Principal == nil {
+		a.writeAgentAPIError(c, http.StatusForbidden, agentapi.AgentApiErrorCodeForbidden, "Calling herdr-core requires an Agent identity")
 		return
 	}
 	if request.Arguments == nil {

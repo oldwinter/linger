@@ -334,6 +334,11 @@ take precedence.
   connection on a kind it cannot decode, so Agent Service refuses the command
   before sending it. Optional `source` on local-model download progress is sent
   only when `runner.welcome` names `local_models_download_source`.
+- Per-run `th_run_*` fields (`run_token`, `run_token_expires_at`, and
+  `"look_around"` scope inside `cli_run_context` on `operation.start`) go only
+  to Computer 0.77.0 or later (`FIRST_RUN_TOKEN_COMPUTER_VERSION`); Agent
+  Service strips those fields for older Daemons to preserve strict wire
+  compatibility during rolling upgrades.
 - For local Pi Run selection and prompt sizing:
   `runtimeModelCatalogForComputer()` overlays `runner.local_models`
   `effective_posture.context_tokens` when `state === "loaded"` and restores

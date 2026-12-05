@@ -83,6 +83,23 @@ export interface RunnerLookAroundDependencies {
     readonly workspaceGrantId: string;
     readonly signal?: AbortSignal;
   }) => Promise<void>;
+  readonly issueAgentRunToken?: (options: {
+    readonly computerId: string;
+    readonly tenantId: string;
+    readonly agentId: string;
+    readonly workspaceGrantId: string;
+    readonly runId: string;
+    readonly contextKind: "look_around";
+    readonly contextId: string;
+    readonly policyMode: "read_only_sweep";
+    readonly signal?: AbortSignal;
+  }) => Promise<
+    | {
+        readonly accessToken: string;
+        readonly expiresAt: string;
+      }
+    | undefined
+  >;
   readonly publishEmptyContextView?: (input: {
     readonly computerId: string;
     readonly ref: ExecutionContextRef;
@@ -186,16 +203,31 @@ export class RunnerLookAround {
         signal: combinedSignal,
       });
 
-      if (this.deps.ensureAgentCliCredential) {
-        await this.deps.ensureAgentCliCredential({
-          computerId: command.computerId,
-          tenantId: command.tenantId,
-          agentId: command.agentId,
-          runnerRevision,
-          workspaceGrantId: command.workspaceGrantId,
-          signal: combinedSignal,
-        });
-      }
+      const [runToken] = await Promise.all([
+        this.deps.issueAgentRunToken
+          ? this.deps.issueAgentRunToken({
+              computerId: command.computerId,
+              tenantId: command.tenantId,
+              agentId: command.agentId,
+              workspaceGrantId: command.workspaceGrantId,
+              runId: command.runId,
+              contextKind: "look_around",
+              contextId: command.runId,
+              policyMode: "read_only_sweep",
+              signal: combinedSignal,
+            })
+          : Promise.resolve(undefined),
+        this.deps.ensureAgentCliCredential
+          ? this.deps.ensureAgentCliCredential({
+              computerId: command.computerId,
+              tenantId: command.tenantId,
+              agentId: command.agentId,
+              runnerRevision,
+              workspaceGrantId: command.workspaceGrantId,
+              signal: combinedSignal,
+            })
+          : Promise.resolve(),
+      ]);
 
       let contextViewRef: ContextViewRef;
       if (this.deps.publishEmptyContextView) {
@@ -260,6 +292,16 @@ export class RunnerLookAround {
           run_resources: {
             mcp_servers: [],
           },
+          ...(runToken
+            ? {
+                cli_run_context: {
+                  run_id: command.runId,
+                  run_token: runToken.accessToken,
+                  run_token_expires_at: runToken.expiresAt,
+                  scope: { kind: "look_around" as const, id: command.runId },
+                },
+              }
+            : {}),
         },
       });
 

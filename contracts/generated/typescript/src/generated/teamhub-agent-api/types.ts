@@ -1981,6 +1981,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/api/agent/v1/run-tokens/refresh": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Silently refresh a short-lived Run Token while its Run remains active
+     * @description Called exclusively by the Local Computer Daemon using the Agent's durable th_agent_* bootstrap credential to renew a short-lived th_run_* token for an active Run. Existing th_run_* tokens are rejected with 403.
+     */
+    post: operations["refreshAgentRunToken"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -4749,6 +4769,25 @@ export interface components {
       plan: components["schemas"]["AgentPackageImportPlan"];
       findings: components["schemas"]["AgentPackageSecretFinding"][];
       imported_agent?: components["schemas"]["AgentPackageImportedAgent"];
+    };
+    RefreshAgentRunTokenRequest: {
+      run_id: string;
+    };
+    AgentRunToken: {
+      token_id: string;
+      /** @description Short-lived server-signed Run Token bound to one active Run and its immutable security context. Never log or expose across runs. */
+      access_token: string;
+      agent_id: string;
+      tenant_id: string;
+      run_id: string;
+      /** @enum {string} */
+      context_kind: "room" | "task" | "look_around" | "document";
+      context_id: string;
+      /** @enum {string} */
+      policy_mode: "default" | "read_only_sweep";
+      external_non_owner: boolean;
+      /** Format: date-time */
+      expires_at: string;
     };
   };
   responses: {
@@ -8619,6 +8658,34 @@ export interface operations {
         };
       };
       503: components["responses"]["ServiceUnavailable"];
+      default: components["responses"]["InternalError"];
+    };
+  };
+  refreshAgentRunToken: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["RefreshAgentRunTokenRequest"];
+      };
+    };
+    responses: {
+      /** @description Fresh short-lived Run Token for the active Run. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRunToken"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      403: components["responses"]["Forbidden"];
       default: components["responses"]["InternalError"];
     };
   };

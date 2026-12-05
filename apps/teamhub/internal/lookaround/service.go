@@ -235,7 +235,7 @@ func (s *Service) TriggerRun(ctx context.Context, accountID, tenantID, agentActo
 
 	finalRow := saved
 	if s.runner != nil {
-		if runErr := s.runner(ctx, dispatchReq); runErr != nil {
+		if runErr := s.runSweepTracked(ctx, dispatchReq); runErr != nil {
 			if errors.Is(runErr, ErrComputerOffline) {
 				s.logger.Info("look_around.computer_offline", "tenant_id", tenantID, "agent_actor_id", auth.ActorID, "run_id", runID, "error", runErr)
 				if rec, err := s.RecordRunOffline(ctx, tenantID, auth.ActorID, runErr.Error()); err == nil {
@@ -486,7 +486,7 @@ func (s *Service) UpdateConfigForAgent(
 	targetAgentID string,
 	req api.AgentLookAroundConfigUpdateRequest,
 ) (api.AgentLookAroundConfig, error) {
-	if auth.Principal == nil {
+	if auth.Principal == nil || auth.IsExternalNonOwner() {
 		return api.AgentLookAroundConfig{}, ErrForbidden
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -495,6 +495,10 @@ func (s *Service) UpdateConfigForAgent(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
+
+	if err := rejectLookAroundWriteIfExternalNonOwnerInTx(ctx, queries, auth); err != nil {
+		return api.AgentLookAroundConfig{}, err
+	}
 
 	if trimmed := strings.TrimSpace(targetAgentID); trimmed != "" && trimmed != "self" && trimmed != auth.AgentActorID {
 		if err := tenantmembership.LockAgents(ctx, queries, auth.AgentActorID, trimmed); err != nil {
@@ -523,7 +527,7 @@ func (s *Service) TriggerRunForAgent(
 	auth agentauth.Authorization,
 	targetAgentID string,
 ) (api.AgentLookAroundRunResponse, error) {
-	if auth.Principal == nil {
+	if auth.Principal == nil || auth.IsExternalNonOwner() {
 		return api.AgentLookAroundRunResponse{}, ErrForbidden
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -532,6 +536,10 @@ func (s *Service) TriggerRunForAgent(
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	queries := store.New(tx)
+
+	if err := rejectLookAroundWriteIfExternalNonOwnerInTx(ctx, queries, auth); err != nil {
+		return api.AgentLookAroundRunResponse{}, err
+	}
 
 	if trimmed := strings.TrimSpace(targetAgentID); trimmed != "" && trimmed != "self" && trimmed != auth.AgentActorID {
 		if err := tenantmembership.LockAgents(ctx, queries, auth.AgentActorID, trimmed); err != nil {
@@ -607,7 +615,7 @@ func (s *Service) TriggerRunForAgent(
 
 	finalRow := saved
 	if s.runner != nil {
-		if runErr := s.runner(ctx, dispatchReq); runErr != nil {
+		if runErr := s.runSweepTracked(ctx, dispatchReq); runErr != nil {
 			if rec, err := s.RecordRunFailure(ctx, auth.TenantID, agentActorID, runErr.Error()); err == nil {
 				finalRow = rec
 			}
@@ -718,7 +726,7 @@ func (s *Service) CreateSuggestionForAgent(
 	auth agentauth.Authorization,
 	req api.AgentLookAroundSuggestionCreateRequest,
 ) (api.AgentLookAroundSuggestionCreateResponse, error) {
-	if auth.Principal == nil {
+	if auth.Principal == nil || auth.IsExternalNonOwner() {
 		return api.AgentLookAroundSuggestionCreateResponse{}, ErrForbidden
 	}
 	normalized, err := normalizeSuggestionCreate(req)
@@ -1003,7 +1011,7 @@ func (s *Service) ProcessDueSweeps(ctx context.Context) (int, error) {
 
 	if s.runner != nil {
 		for _, req := range dispatches {
-			if runErr := s.runner(ctx, req); runErr != nil {
+			if runErr := s.runSweepTracked(ctx, req); runErr != nil {
 				if errors.Is(runErr, ErrComputerOffline) {
 					s.logger.Info("look_around.computer_offline", "tenant_id", req.TenantID, "agent_actor_id", req.AgentActorID, "run_id", req.RunID, "error", runErr)
 					if _, err := s.RecordRunOffline(ctx, req.TenantID, req.AgentActorID, runErr.Error()); err != nil {
@@ -1193,6 +1201,77 @@ func (s *Service) RecordRunOffline(ctx context.Context, tenantID, agentActorID, 
 		return store.AgentLookAroundConfig{}, err
 	}
 	return updated, nil
+}
+
+func (s *Service) runSweepTracked(ctx context.Context, req SweepDispatchRequest) error {
+	tracked := false
+	if s != nil && s.pool != nil && req.RunID != "" && req.TenantID != "" && req.AgentActorID != "" {
+		queries := store.New(s.pool)
+		reg, err := queries.GetAgentRegistration(ctx, store.GetAgentRegistrationParams{
+			ActorID:  req.AgentActorID,
+			TenantID: req.TenantID,
+		})
+		if err == nil && reg.AgentManagementID.Valid && reg.AgentManagementID.String != "" {
+			if _, insErr := queries.InsertAgentLookAroundRun(ctx, store.InsertAgentLookAroundRunParams{
+				RunID:              req.RunID,
+				TenantID:           req.TenantID,
+				AgentActorID:       req.AgentActorID,
+				AgentManagementID:  reg.AgentManagementID.String,
+				AssignmentRevision: reg.AssignmentRevision,
+			}); insErr == nil {
+				tracked = true
+			} else {
+				s.logger.Warn("look_around.track_run_insert_failed", "tenant_id", req.TenantID, "agent_actor_id", req.AgentActorID, "run_id", req.RunID, "error", insErr)
+			}
+		}
+	}
+	var runErr error
+	defer func() {
+		if !tracked || s == nil || s.pool == nil {
+			return
+		}
+		finalStatus := "succeeded"
+		if runErr != nil {
+			if errors.Is(runErr, context.Canceled) {
+				finalStatus = "canceled"
+			} else {
+				finalStatus = "failed"
+			}
+		}
+		finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if finishErr := store.New(s.pool).FinishAgentLookAroundRun(finishCtx, store.FinishAgentLookAroundRunParams{
+			Status:   finalStatus,
+			RunID:    req.RunID,
+			TenantID: req.TenantID,
+		}); finishErr != nil {
+			s.logger.Warn("look_around.track_run_finish_failed", "tenant_id", req.TenantID, "agent_actor_id", req.AgentActorID, "run_id", req.RunID, "error", finishErr)
+		}
+	}()
+	runErr = s.runner(ctx, req)
+	return runErr
+}
+
+func rejectLookAroundWriteIfExternalNonOwnerInTx(ctx context.Context, queries *store.Queries, auth agentauth.Authorization) error {
+	if auth.IsExternalNonOwner() {
+		return ErrForbidden
+	}
+	if auth.TenantID == "" || auth.AgentActorID == "" || (auth.RoomID == "" && auth.ParticipantTaskID == "") {
+		return nil
+	}
+	_, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+		TenantID:     auth.TenantID,
+		AgentActorID: auth.AgentActorID,
+		TaskID:       auth.ParticipantTaskID,
+		RoomID:       auth.RoomID,
+	})
+	if err == nil {
+		return ErrForbidden
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
 }
 
 func loadSweepPromptContext(

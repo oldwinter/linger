@@ -44,6 +44,7 @@ import {
   type LocalSkillScanResult,
   normalizeLocalPiModel,
 } from "./local-computer-management.js";
+import type { IssuedAgentRunToken } from "./agent-cli-credential-issuer.js";
 import { RunnerCliCredentials } from "./runner-cli-credentials.js";
 import {
   RunnerConnections,
@@ -61,6 +62,7 @@ import {
 import { RunnerDebugInspection } from "./runner-debug-inspection.js";
 import type {
   AgentCliCredentialEnsure,
+  AgentRunTokenIssueOptions,
   DetachedLocalHistoryRequest,
   LocalAgentRunnerOptions,
   LocalContextViewIdentity,
@@ -137,6 +139,7 @@ export type {
 } from "./agent-runner-desired-state.js";
 export type {
   AgentCliCredentialEnsure,
+  AgentRunTokenIssueOptions,
   DetachedLocalHistoryRequest,
   InvalidOperationFrame,
   LocalContextRunIdentity,
@@ -151,6 +154,7 @@ export type {
   RunnerModelInvokeUsageEvent,
   RunnerSessionCompactUsageEvent,
 } from "./runner-gateway-context.js";
+export type { IssuedAgentRunToken } from "./agent-cli-credential-issuer.js";
 export type { RunnerGatewayPrincipal } from "./runner-gateway-principal.js";
 export {
   MODEL_INVOKE_MAX_PROMPT_BYTES,
@@ -286,6 +290,12 @@ export class RunnerGateway
         ? {
             ensureAgentCliCredential: (opts) =>
               this.#cli.ensureAgentCliCredential(opts),
+            ...(context.agentCliCredentialIssuer.issueRunToken
+              ? {
+                  issueAgentRunToken: (opts) =>
+                    this.#cli.issueAgentRunToken(opts),
+                }
+              : {}),
           }
         : {}),
       publishEmptyContextView: async (input) => {
@@ -456,6 +466,12 @@ export class RunnerGateway
     options: AgentCliCredentialEnsure,
   ): Promise<void> {
     return this.#cli.ensureAgentCliCredential(options);
+  }
+
+  async issueAgentRunToken(
+    options: AgentRunTokenIssueOptions,
+  ): Promise<IssuedAgentRunToken | undefined> {
+    return this.#cli.issueAgentRunToken(options);
   }
 
   async inspectDetachedLocalHistory(

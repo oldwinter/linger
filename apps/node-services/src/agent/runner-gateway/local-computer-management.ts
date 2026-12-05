@@ -200,6 +200,12 @@ export const FIRST_SUBSCRIPTION_POOL_SYNC_COMPUTER_VERSION = "0.75.0";
 // handles `execute:google_direct` RPCs with secret-free token health telemetry.
 export const FIRST_GOOGLE_DIRECT_COMPUTER_VERSION = "0.76.0";
 
+// The first release that decodes per-run `run_token`, `run_token_expires_at`,
+// and `"look_around"` scope inside `cli_run_context` on `operation.start`.
+// Older Computers reject unknown `cli_run_context` fields and close the
+// connection, so those fields are omitted for them.
+export const FIRST_RUN_TOKEN_COMPUTER_VERSION = "0.77.0";
+
 const COMPUTER_RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 
 /** Source builds report `dev` and follow the current wire contract. */

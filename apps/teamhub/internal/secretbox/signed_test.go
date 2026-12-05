@@ -52,3 +52,30 @@ func TestSignVerifyRoundTripAndRejections(t *testing.T) {
 		t.Error("value verified without a key")
 	}
 }
+
+func TestSignVerifyWithPrefixAndDomainSeparation(t *testing.T) {
+	key := []byte("run-token-test-signing-key-32-bytes!")
+	token, err := SignWithPrefix(key, RunTokenDomain, RunTokenPrefix, signedPayload{Name: "run_1"})
+	if err != nil {
+		t.Fatalf("SignWithPrefix: %v", err)
+	}
+	if !strings.HasPrefix(token, RunTokenPrefix) {
+		t.Fatalf("token %q missing prefix %q", token, RunTokenPrefix)
+	}
+	var got signedPayload
+	if !VerifyWithPrefix(key, RunTokenDomain, RunTokenPrefix, token, &got) || got.Name != "run_1" {
+		t.Fatalf("VerifyWithPrefix failed: got=%+v", got)
+	}
+	if VerifyWithPrefix(key, "other.domain.v1", RunTokenPrefix, token, &got) {
+		t.Fatal("token verified under wrong domain")
+	}
+	if VerifyWithPrefix(key, RunTokenDomain, "th_other_", token, &got) {
+		t.Fatal("token verified under wrong prefix")
+	}
+	if VerifyWithPrefix([]byte("wrong-key"), RunTokenDomain, RunTokenPrefix, token, &got) {
+		t.Fatal("token verified under wrong key")
+	}
+	if _, err := SignWithPrefix(nil, RunTokenDomain, RunTokenPrefix, signedPayload{Name: "x"}); !errors.Is(err, ErrEmptyKey) {
+		t.Fatalf("SignWithPrefix(nil key) = %v, want ErrEmptyKey", err)
+	}
+}

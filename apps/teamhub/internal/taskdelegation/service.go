@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -247,6 +248,13 @@ func StartForAgentInTx(
 	if err != nil {
 		return "", err
 	}
+	taint, err := resolveExternalTaintInTx(ctx, queries, authorization)
+	if err != nil {
+		return "", err
+	}
+	if taint.Tainted && assigneeActorID != authorization.AgentActorID {
+		return "", ErrForbidden
+	}
 	assignee := coordinator
 	assigneeManagementID := authorization.AgentID
 	if assigneeActorID != authorization.AgentActorID {
@@ -270,6 +278,13 @@ func StartForAgentInTx(
 	if err != nil {
 		return "", err
 	}
+	var taintJSON []byte
+	if taint.Tainted {
+		taintJSON, err = json.Marshal(taint)
+		if err != nil {
+			return "", err
+		}
+	}
 	created, err := typedcard.CreateDelegatedTaskInTx(ctx, tx, queries, typedcard.DelegatedTaskInput{
 		TenantID:                authorization.TenantID,
 		OriginRoomID:            authorization.RoomID,
@@ -282,6 +297,7 @@ func StartForAgentInTx(
 		Requirement:             requirement,
 		SourceKey:               sourceKey,
 		Quiet:                   quiet,
+		ExternalTaint:           taintJSON,
 	})
 	if errors.Is(err, typedcard.ErrInvalid) {
 		return "", ErrInvalid
@@ -289,7 +305,54 @@ func StartForAgentInTx(
 	if err != nil {
 		return "", err
 	}
+	if taint.Tainted && taint.LinkID != "" {
+		if err := queries.AttachExternalConversationLinkTaskID(ctx, store.AttachExternalConversationLinkTaskIDParams{
+			TaskID:   created.TaskID,
+			ID:       taint.LinkID,
+			TenantID: authorization.TenantID,
+		}); err != nil {
+			return "", err
+		}
+	}
 	return created.TaskID, nil
+}
+
+func resolveExternalTaintInTx(
+	ctx context.Context,
+	queries *store.Queries,
+	authorization agentauth.Authorization,
+) (agentcredential.ExternalTaint, error) {
+	if authorization.IsExternalNonOwner() {
+		return authorization.ExternalAttribution.ToTaint(authorization.RunID), nil
+	}
+	if authorization.TenantID == "" || authorization.AgentActorID == "" || (authorization.RoomID == "" && authorization.ParticipantTaskID == "") {
+		return agentcredential.ExternalTaint{}, nil
+	}
+	row, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+		TenantID:     authorization.TenantID,
+		AgentActorID: authorization.AgentActorID,
+		TaskID:       authorization.ParticipantTaskID,
+		RoomID:       authorization.RoomID,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return agentcredential.ExternalTaint{}, nil
+	}
+	if err != nil {
+		return agentcredential.ExternalTaint{}, err
+	}
+	asker := strings.TrimSpace(row.TriggerDisplayName)
+	if asker == "" {
+		asker = row.TriggerExternalUserID
+	}
+	return agentcredential.ExternalTaint{
+		Tainted:             true,
+		Provider:            row.Provider,
+		LinkID:              row.ID,
+		AskerExternalUserID: row.TriggerExternalUserID,
+		AskerDisplayName:    asker,
+		AgentDisplayName:    row.AgentDisplayName,
+		InheritedFromRunID:  authorization.RunID,
+	}, nil
 }
 
 type resolvedSpecialist struct {

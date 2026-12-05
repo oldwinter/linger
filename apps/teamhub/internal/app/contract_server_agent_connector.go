@@ -173,6 +173,10 @@ func (a *App) postConnectorCard(c *gin.Context, token, action, prompt string, co
 	if a.writeAgentAuthError(c, "request connector authorization", err) {
 		return "", typedcard.CreateResult{}, false
 	}
+	if auth.IsReadOnlySweep() {
+		a.writeAgentAPIError(c, 403, api.AgentApiErrorCodeOperationForbidden, "Decision card creation is forbidden during a read-only sweep")
+		return "", typedcard.CreateResult{}, false
+	}
 	if auth.Principal == nil || auth.SponsorActorID == "" {
 		a.writeAgentAPIError(c, 403, api.AgentApiErrorCodeForbidden, "Connection authorization requires an eligible chat and Human decision owner")
 		return "", typedcard.CreateResult{}, false

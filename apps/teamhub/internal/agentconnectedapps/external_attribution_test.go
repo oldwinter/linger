@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/externalsource"
 )
@@ -109,5 +111,34 @@ func TestExternalNonOwnerForcesSponsorConfirmationAndWatermark(t *testing.T) {
 	}
 	if res.Confirmation.Card.Message == nil || !strings.Contains(res.Confirmation.Card.Message.Body, "asked by Alice via CodeBot") {
 		t.Fatalf("expected watermarked body visible on Sponsor confirmation card, got %+v", res.Confirmation.Card.Message)
+	}
+}
+
+func TestImmutableRunTokenExternalAttributionSurvivesMutedOrAbsentDBLink(t *testing.T) {
+	svc := &Service{
+		externalAttribution: stubAttributionResolver{}, // returns empty/unlinked, simulating muted DB link
+	}
+	auth := agentauth.Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:     "tenant_1",
+			AgentActorID: "actor_agent_1",
+			AgentID:      "agent_1",
+			AgentType:    "general",
+		},
+		Target:            agentauth.Target{Kind: "task", ID: "task_child_1"},
+		ParticipantTaskID: "task_child_1",
+		ExternalAttribution: agentcredential.ExternalAttribution{
+			ExternalNonOwner: true,
+			AskerDisplayName: "External Mallory",
+			AgentDisplayName: "CodeBot",
+		},
+	}
+
+	gotAttr, err := svc.resolveExecutionAttribution(t.Context(), auth)
+	if err != nil {
+		t.Fatalf("resolveExecutionAttribution: %v", err)
+	}
+	if !gotAttr.ExternalNonOwner || gotAttr.AskerDisplayName != "External Mallory" || gotAttr.AgentDisplayName != "CodeBot" {
+		t.Fatalf("expected immutable Run Token attribution to survive empty DB resolver, got %+v", gotAttr)
 	}
 }

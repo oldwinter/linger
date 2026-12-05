@@ -528,3 +528,36 @@ func TestLookupCurrentAndPutRefuseLinkedFiles(t *testing.T) {
 		})
 	}
 }
+
+func TestDaemonBootstrapIsolationAndHelpers(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "agent-cli-credentials")
+	store := mustOpen(t, root)
+	profile := testProfile("tenant-one", "agent-one")
+	if _, err := store.Put("tenant-one", "agent-one", profile, testToken, 1); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	installation, err := store.Lookup("tenant-one", "agent-one")
+	if err != nil {
+		t.Fatalf("Lookup: %v", err)
+	}
+	wantPrefix := filepath.Join(root, daemonBootstrapSubdir) + string(filepath.Separator)
+	if !strings.HasPrefix(installation.CredentialPath, wantPrefix) {
+		t.Fatalf("credential path %q must live under %q", installation.CredentialPath, wantPrefix)
+	}
+	gotProfile, err := store.LookupProfile("tenant-one", "agent-one")
+	if err != nil || gotProfile != profile {
+		t.Fatalf("LookupProfile = %+v, %v", gotProfile, err)
+	}
+	token, bootProfile, err := store.BootstrapToken("tenant-one", "agent-one")
+	if err != nil || token != testToken || bootProfile != profile {
+		t.Fatalf("BootstrapToken = %q, %+v, %v", token, bootProfile, err)
+	}
+	if !ValidateRunToken("th_run_eyJydW5faWQiOiJydW5fMSJ9." + strings.Repeat("a", 43)) {
+		t.Fatal("ValidateRunToken rejected valid th_run_* token")
+	}
+	for _, bad := range []string{"", testToken, "th_run_missingdot", "th_run_abc.short", "th_run_../x." + strings.Repeat("a", 43)} {
+		if ValidateRunToken(bad) {
+			t.Fatalf("ValidateRunToken accepted invalid token %q", bad)
+		}
+	}
+}

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,6 +68,8 @@ func (p *runContextProbe) Start(context.Context, string, native.RunSpec) (*nativ
 }
 
 const cliRunTestToken = "th_agent_" + "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG"
+const cliRunTestRunTokenA = "th_run_eyJydW5faWQiOiJydW5fb25lIn0." + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+const cliRunTestRunTokenB = "th_run_eyJydW5faWQiOiJydW5fdHdvIn0." + "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 
 // seededCLICredentials stores the Agent's credential for tenant-1 and agent-1.
 func seededCLICredentials(t *testing.T) *clicredential.Store {
@@ -157,15 +161,17 @@ func cliWorkspace(t *testing.T, withConfig bool) (string, *runContextProbe) {
 
 func TestRunStartWritesRunContextBeforeProviderStart(t *testing.T) {
 	root, probe := cliWorkspace(t, true)
-	first := `{"kind":"run.start","runtime":{"type":"codex"},"input":{"type":"text","text":"hello"},"cli_run_context":{"run_id":"run_one","scope":{"kind":"room","id":"room-1"}}}`
+	first := `{"kind":"run.start","runtime":{"type":"codex"},"input":{"type":"text","text":"hello"},"cli_run_context":{"run_id":"run_one","run_token":"` + cliRunTestRunTokenA + `","scope":{"kind":"room","id":"room-1"}}}`
 	if got := startOperation(t, root, first, probe); got != protocol.EventOperationCompleted {
 		t.Fatalf("terminal = %s", got)
 	}
-	second := `{"kind":"run.start","runtime":{"type":"codex"},"input":{"type":"text","text":"hello"},"cli_run_context":{"run_id":"run_two","scope":{"kind":"room","id":"room-1"}}}`
-	startOperation(t, root, second, probe)
+	second := `{"kind":"run.start","runtime":{"type":"codex"},"input":{"type":"text","text":"hello"},"cli_run_context":{"run_id":"run_two","run_token":"` + cliRunTestRunTokenB + `","scope":{"kind":"room","id":"room-1"}}}`
+	if got := startOperation(t, root, second, probe); got != protocol.EventOperationCompleted {
+		t.Fatalf("terminal = %s", got)
+	}
 	third := `{"kind":"run.start","runtime":{"type":"codex"},"input":{"type":"text","text":"hello"}}`
 	startOperation(t, root, third, probe)
-	// A Run without a scope has no run.json at all.
+	// A Run without a scope has no run.json at all, and run.json never leaks run_token.
 	want := []string{`{"run_id":"run_one"}`, `{"run_id":"run_two"}`, ""}
 	if strings.Join(probe.seen, "|") != strings.Join(want, "|") {
 		t.Fatalf("run.json seen at provider start = %v, want %v", probe.seen, want)
@@ -196,10 +202,10 @@ func TestRunStartWithoutScopeRemovesStaleCLIFiles(t *testing.T) {
 	}
 }
 
-func TestRunStartWritesConfigPointingAtAgentCredential(t *testing.T) {
+func TestRunStartWritesIsolatedRunTokenAndNeverExposesBootstrapCredential(t *testing.T) {
 	root, probe := cliWorkspace(t, false)
 	store := seededCLICredentials(t)
-	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_id":"run_one","scope":{"kind":"task","id":"task-1"}}}`
+	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_id":"run_one","run_token":"` + cliRunTestRunTokenA + `","scope":{"kind":"task","id":"task-1"}}}`
 	if got := startOperationWith(t, root, payload, probe, store); got != protocol.EventOperationCompleted {
 		t.Fatalf("terminal = %s", got)
 	}
@@ -224,12 +230,90 @@ func TestRunStartWritesConfigPointingAtAgentCredential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if profile.TokenFile != installation.CredentialPath || profile.Scope.Kind != "task" || profile.Scope.ID != "task-1" {
+	if profile.TokenFile != "token" || profile.TokenFile == installation.CredentialPath || profile.Scope.Kind != "task" || profile.Scope.ID != "task-1" {
 		t.Fatalf("config profile = %+v", profile)
 	}
-	token, err := os.ReadFile(profile.TokenFile)
-	if err != nil || string(token) != cliRunTestToken+"\n" {
-		t.Fatalf("token_file content = %q, %v", token, err)
+	token, err := os.ReadFile(filepath.Join(root, ".teamhub", "cli", "token"))
+	if err != nil || string(token) != cliRunTestRunTokenA+"\n" {
+		t.Fatalf("workspace token content = %q, %v", token, err)
+	}
+	if strings.Contains(string(data), "daemon-bootstrap") || strings.Contains(string(token), cliRunTestToken) {
+		t.Fatal("workspace CLI files leaked daemon bootstrap credential")
+	}
+}
+
+func TestRunStartWithoutRunTokenFailsClosedBeforeProviderStart(t *testing.T) {
+	root, probe := cliWorkspace(t, false)
+	store := seededCLICredentials(t)
+	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"scope":{"kind":"room","id":"room-1"}}}`
+	if got := startOperationWith(t, root, payload, probe, store); got != protocol.EventOperationFailed {
+		t.Fatalf("terminal = %s, want failed", got)
+	}
+	if probe.started != 0 {
+		t.Fatal("provider started without a short-lived Run Token")
+	}
+	if _, err := os.Stat(filepath.Join(root, ".teamhub", "cli", "config.json")); !os.IsNotExist(err) {
+		t.Fatalf("config written without Run Token: %v", err)
+	}
+}
+
+func TestRunStartExchangesBootstrapTokenWhenRunTokenOmittedAndRefreshes(t *testing.T) {
+	var refreshCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/agent/v1/run-tokens/refresh" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer "+cliRunTestToken {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		call := refreshCalls.Add(1)
+		tok := cliRunTestRunTokenA
+		if call > 1 {
+			tok = cliRunTestRunTokenB
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token_id":     fmt.Sprintf("rtok_%d", call),
+			"access_token": tok,
+			"agent_id":     "agent-1",
+			"tenant_id":    "tenant-1",
+			"run_id":       "run_refresh_1",
+			"expires_at":   time.Now().UTC().Add(15 * time.Minute).Format(time.RFC3339),
+		})
+	}))
+	defer server.Close()
+
+	store, err := clicredential.Open(filepath.Join(t.TempDir(), "agent-cli-credentials"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Put("tenant-1", "agent-1", clicredential.Profile{
+		URL: server.URL, TenantID: "tenant-1", AgentID: "agent-1",
+	}, cliRunTestToken, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	root, probe := cliWorkspace(t, false)
+	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_id":"run_refresh_1","scope":{"kind":"room","id":"room-1"}}}`
+	if got := startOperationWith(t, root, payload, probe, store); got != protocol.EventOperationCompleted {
+		t.Fatalf("terminal = %s, want completed via bootstrap exchange", got)
+	}
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("refresh calls = %d, want 1", refreshCalls.Load())
+	}
+	token, err := os.ReadFile(filepath.Join(root, ".teamhub", "cli", "token"))
+	if err != nil || string(token) != cliRunTestRunTokenA+"\n" {
+		t.Fatalf("exchanged token = %q, %v", token, err)
+	}
+
+	// Verify fetchRefreshedRunToken rejects th_run_* bearer / returns updated token cleanly.
+	fresh, expiry, status, err := fetchRefreshedRunToken(context.Background(), server.Client(), clicredential.Profile{
+		URL: server.URL, TenantID: "tenant-1", AgentID: "agent-1",
+	}, cliRunTestToken, "run_refresh_1")
+	if err != nil || status != http.StatusOK || fresh != cliRunTestRunTokenB || expiry.IsZero() {
+		t.Fatalf("fetchRefreshedRunToken = %q, %v, %d, %v", fresh, expiry, status, err)
 	}
 }
 
@@ -239,7 +323,7 @@ func TestRunStartWithoutInstalledCredentialFailsBeforeProviderStart(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"scope":{"kind":"room","id":"room-1"}}}`
+	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_token":"` + cliRunTestRunTokenA + `","scope":{"kind":"room","id":"room-1"}}}`
 	if got := startOperationWith(t, root, payload, probe, empty); got != protocol.EventOperationFailed {
 		t.Fatalf("terminal = %s", got)
 	}
@@ -251,11 +335,13 @@ func TestRunStartWithoutInstalledCredentialFailsBeforeProviderStart(t *testing.T
 	}
 }
 
-func TestRunStartRotationKeepsTokenFileAndServesNewToken(t *testing.T) {
+func TestRunStartBootstrapRotationPreservesWorkspaceTokenIsolation(t *testing.T) {
 	root, probe := cliWorkspace(t, false)
 	store := seededCLICredentials(t)
-	payload := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"scope":{"kind":"room","id":"room-1"}}}`
-	startOperationWith(t, root, payload, probe, store)
+	payloadA := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_id":"run_one","run_token":"` + cliRunTestRunTokenA + `","scope":{"kind":"room","id":"room-1"}}}`
+	if got := startOperationWith(t, root, payloadA, probe, store); got != protocol.EventOperationCompleted {
+		t.Fatalf("first terminal = %s", got)
+	}
 	installation, err := store.Lookup("tenant-1", "agent-1")
 	if err != nil {
 		t.Fatal(err)
@@ -264,10 +350,17 @@ func TestRunStartRotationKeepsTokenFileAndServesNewToken(t *testing.T) {
 	if _, err := store.Put("tenant-1", "agent-1", clicredential.Profile{URL: "https://teamhub.example", TenantID: "tenant-1", AgentID: "agent-1"}, rotated, 2); err != nil {
 		t.Fatal(err)
 	}
-	startOperationWith(t, root, payload, probe, store)
-	data, err := os.ReadFile(installation.CredentialPath)
-	if err != nil || string(data) != rotated+"\n" {
-		t.Fatalf("token file after rotation = %q, %v", data, err)
+	payloadB := `{"kind":"run.start","runtime":{"type":"codex"},"cli_run_context":{"run_id":"run_two","run_token":"` + cliRunTestRunTokenB + `","scope":{"kind":"room","id":"room-1"}}}`
+	if got := startOperationWith(t, root, payloadB, probe, store); got != protocol.EventOperationCompleted {
+		t.Fatalf("second terminal = %s", got)
+	}
+	bootData, err := os.ReadFile(installation.CredentialPath)
+	if err != nil || string(bootData) != rotated+"\n" {
+		t.Fatalf("bootstrap file after rotation = %q, %v", bootData, err)
+	}
+	runTokenData, err := os.ReadFile(filepath.Join(root, ".teamhub", "cli", "token"))
+	if err != nil || string(runTokenData) != cliRunTestRunTokenB+"\n" {
+		t.Fatalf("workspace token after second run = %q, %v", runTokenData, err)
 	}
 }
 

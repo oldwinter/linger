@@ -35,6 +35,28 @@ func validateCrossAgentContext(auth agentauth.Authorization, targetAgentActorID 
 	return targetAgentActorID, nil
 }
 
+func rejectCrossAgentWriteIfExternalNonOwnerInTx(ctx context.Context, queries *store.Queries, auth agentauth.Authorization) error {
+	if auth.IsExternalNonOwner() {
+		return fmt.Errorf("%w: cross-Agent Routine writes are forbidden from an external non-Owner context", ErrForbidden)
+	}
+	if auth.TenantID == "" || auth.AgentActorID == "" || (auth.RoomID == "" && auth.ParticipantTaskID == "") {
+		return nil
+	}
+	_, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+		TenantID:     auth.TenantID,
+		AgentActorID: auth.AgentActorID,
+		TaskID:       auth.ParticipantTaskID,
+		RoomID:       auth.RoomID,
+	})
+	if err == nil {
+		return fmt.Errorf("%w: cross-Agent Routine writes are forbidden from an external non-Owner context", ErrForbidden)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
 // resolveSponsorSpecialistInTx enforces the strict cross-Agent Sponsor boundary:
 //  1. Caller is still an active Agent member of auth.RoomID in auth.TenantID.
 //  2. Caller's Sponsor is an active Human member (with Account) of auth.RoomID.
@@ -118,6 +140,9 @@ func (s *Service) CreateForTargetAgent(
 	if err != nil {
 		return Result{}, err
 	}
+	if auth.IsExternalNonOwner() {
+		return Result{}, fmt.Errorf("%w: cross-Agent Routine writes are forbidden from an external non-Owner context", ErrForbidden)
+	}
 	if input.MentionActorID == nil || strings.TrimSpace(*input.MentionActorID) == "" || strings.TrimSpace(*input.MentionActorID) == "self" {
 		target := targetAgentActorID
 		input.MentionActorID = &target
@@ -165,6 +190,9 @@ func (s *Service) CreateForTargetAgent(
 
 	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
 	if err != nil {
+		return Result{}, err
+	}
+	if err := rejectCrossAgentWriteIfExternalNonOwnerInTx(ctx, queries, auth); err != nil {
 		return Result{}, err
 	}
 
@@ -318,6 +346,9 @@ func (s *Service) UpdateForTargetAgent(
 	if err != nil {
 		return Result{}, err
 	}
+	if auth.IsExternalNonOwner() {
+		return Result{}, fmt.Errorf("%w: cross-Agent Routine writes are forbidden from an external non-Owner context", ErrForbidden)
+	}
 	if input.MentionActorID != nil && *input.MentionActorID != nil {
 		trimmed := strings.TrimSpace(**input.MentionActorID)
 		if trimmed == "self" {
@@ -350,6 +381,9 @@ func (s *Service) DeleteForTargetAgent(
 	if err != nil {
 		return Result{}, err
 	}
+	if auth.IsExternalNonOwner() {
+		return Result{}, fmt.Errorf("%w: cross-Agent Routine writes are forbidden from an external non-Owner context", ErrForbidden)
+	}
 	if expectedRevision < 0 {
 		return Result{}, ErrInvalid
 	}
@@ -372,6 +406,9 @@ func (s *Service) RunNowForTargetAgent(
 	if err != nil {
 		return Result{}, err
 	}
+	if auth.IsExternalNonOwner() {
+		return Result{}, fmt.Errorf("%w: cross-Agent Routine writes are forbidden from an external non-Owner context", ErrForbidden)
+	}
 	return s.writeForTargetAgentRoutine(ctx, auth, targetAgentActorID, "runRoutine", routineID, key, requestHash,
 		func(ctx context.Context, tx pgx.Tx, queries *store.Queries, _ Authority, current store.RoomReminder) (Result, error) {
 			return s.applyRunNowTx(ctx, tx, queries, current)
@@ -388,6 +425,9 @@ func (s *Service) writeForTargetAgentRoutine(
 ) (Result, error) {
 	if strings.TrimSpace(routineID) == "" {
 		return Result{}, ErrInvalid
+	}
+	if auth.IsExternalNonOwner() {
+		return Result{}, fmt.Errorf("%w: cross-Agent Routine writes are forbidden from an external non-Owner context", ErrForbidden)
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -420,6 +460,9 @@ func (s *Service) writeForTargetAgentRoutine(
 
 	resolved, err := resolveSponsorSpecialistInTx(ctx, queries, auth, targetAgentActorID)
 	if err != nil {
+		return Result{}, err
+	}
+	if err := rejectCrossAgentWriteIfExternalNonOwnerInTx(ctx, queries, auth); err != nil {
 		return Result{}, err
 	}
 	if replayed {

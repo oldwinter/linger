@@ -335,3 +335,140 @@ func TestSpecialistMobilizationActionsRequireRoomOrMetaContext(t *testing.T) {
 		t.Fatal("retired Builder must not acquire specialist mobilization actions")
 	}
 }
+
+func TestReadOnlySweepAllowlistEnforcesStrictServerSideReadOnlyBoundary(t *testing.T) {
+	ctx := context.Background()
+	allowed := []string{
+		"create_look_around_suggestion",
+		"get_look_around_config",
+		"list_look_around_suggestions",
+		"list_routines",
+		"list_agent_templates",
+		"list_available_agents",
+		"get_agent",
+		"list_connected_apps",
+		"search_app_tools",
+		"get_personal_profile",
+		"get_account_profile",
+		"read_computer_permissions",
+		"web_search",
+		"list_mcp_servers",
+		"list_proactive_subscriptions",
+		"list_webhooks",
+		"get_webhook",
+		"list_webhook_deliveries",
+		"list_subscription_accounts",
+		"read_subscription_accounts_usage",
+		"list_external_askers",
+		"list_external_channel_bindings",
+		"list_external_conversation_links",
+		"get_document_comment_thread",
+		"search_knowledge",
+		"read_knowledge",
+		"list_tracking_items",
+	}
+	for _, action := range allowed {
+		if !ReadOnlySweepAllowed(ctx, action) {
+			t.Errorf("ReadOnlySweepAllowed(%q) = false, want true", action)
+		}
+	}
+
+	denied := []string{
+		"send_message",
+		"send_message_sequence",
+		"send_direct_message",
+		"hand_off_to_room",
+		"send_emoji",
+		"ask_user",
+		"create_document",
+		"apply_document_semantic_mutation",
+		"create_room",
+		"add_room_member",
+		"create_routine",
+		"update_routine",
+		"delete_routine",
+		"pause_routine",
+		"enable_routine",
+		"run_routine",
+		"create_task",
+		"send_task",
+		"stop_task",
+		"update_task",
+		"dispatch_agent",
+		"create_agent",
+		"update_agent",
+		"export_agent_package",
+		"import_agent_package",
+		"execute_app_tool",
+		"manage_auto_reminders",
+		"write_personal_profile",
+		"update_account_profile",
+		"create_webhook",
+		"update_webhook",
+		"delete_webhook",
+		"rotate_webhook_secret",
+		"update_look_around_config",
+		"trigger_look_around_run",
+		"allow_external_asker",
+		"revoke_external_asker",
+		"upsert_external_channel_binding",
+		"delete_external_channel_binding",
+		"leave_external_thread",
+		"prepare_external_reply",
+		"upload_artifacts",
+		"upload_artifact_tree",
+		"add_tracking_item",
+		"update_tracking_item",
+		"complete_tracking_item",
+		"call_herdr_core",
+	}
+	for _, action := range denied {
+		if ReadOnlySweepAllowed(ctx, action) {
+			t.Errorf("ReadOnlySweepAllowed(%q) = true, want false", action)
+		}
+	}
+
+	for _, tool := range []string{"status", "list", "get", "read", "templates", "machines", "file_read", "doc_get"} {
+		if !ReadOnlySweepAllowed(WithHerdrCoreTool(ctx, tool), "call_herdr_core") {
+			t.Errorf("call_herdr_core read tool %q was denied under read_only_sweep", tool)
+		}
+	}
+	for _, tool := range []string{"send", "exec", "create", "kill", "file_write", "doc_edit", ""} {
+		if ReadOnlySweepAllowed(WithHerdrCoreTool(ctx, tool), "call_herdr_core") {
+			t.Errorf("call_herdr_core write/unknown tool %q was allowed under read_only_sweep", tool)
+		}
+	}
+}
+
+func TestSensitiveLegacyWriteActionCoversPrivilegedWrites(t *testing.T) {
+	sensitive := []string{
+		"create_room",
+		"send_direct_message",
+		"dispatch_agent",
+		"create_task",
+		"execute_app_tool",
+		"prepare_external_reply",
+		"allow_external_asker",
+		"revoke_external_asker",
+		"upsert_external_channel_binding",
+		"delete_external_channel_binding",
+		"leave_external_thread",
+		"create_webhook",
+		"delete_webhook",
+		"update_look_around_config",
+		"trigger_look_around_run",
+		"create_look_around_suggestion",
+		"export_agent_package",
+		"import_agent_package",
+	}
+	for _, action := range sensitive {
+		if !SensitiveLegacyWriteAction(action) {
+			t.Errorf("SensitiveLegacyWriteAction(%q) = false, want true", action)
+		}
+	}
+	for _, readOnly := range []string{"list_available_agents", "list_routines", "list_connected_apps", "search_knowledge", "web_search"} {
+		if SensitiveLegacyWriteAction(readOnly) {
+			t.Errorf("SensitiveLegacyWriteAction(%q) = true, want false", readOnly)
+		}
+	}
+}

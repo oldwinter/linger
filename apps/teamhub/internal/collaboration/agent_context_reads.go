@@ -19,7 +19,7 @@ func readAgentContext[T any](ctx context.Context, s *Service, token string, read
 		return zero, internal("start Agent collaboration read", err)
 	}
 	defer tx.Rollback(ctx)
-	principal, err := agentcredential.AuthenticateInTx(ctx, tx, token)
+	principal, err := agentcredential.AuthenticateInTxWithKey(ctx, tx, s.signingKey, token)
 	if err != nil {
 		return zero, err
 	}

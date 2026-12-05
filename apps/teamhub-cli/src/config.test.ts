@@ -319,4 +319,34 @@ describe("run.json", () => {
       loadConfig({ TEAMHUB_CONFIG: f.config }),
     ).rejects.toMatchObject({ code: "configuration_error" });
   });
+
+  it("loads a short-lived th_run_* token from relative token_file and accepts look_around scope", async () => {
+    const f = await fixture();
+    const runToken = `th_run_eyJydW5faWQiOiJsb29rXzEifQ.${"r".repeat(43)}`;
+    await writeFile(path.join(f.directory, "token"), `${runToken}\n`, {
+      mode: 0o600,
+    });
+    await writeFile(
+      f.config,
+      JSON.stringify({
+        version: 1,
+        default_profile: "runtime",
+        profiles: {
+          runtime: {
+            url: "https://teamhub.example",
+            tenant_id: "tenant_one",
+            agent_id: "agent_one",
+            token_file: "token",
+            scope: { kind: "look_around", id: "lookaround_run_1" },
+          },
+        },
+      }),
+    );
+    const loaded = await loadConfig({ TEAMHUB_CONFIG: f.config });
+    expect(loaded.token).toBe(runToken);
+    expect(loaded.scope).toEqual({
+      kind: "look_around",
+      id: "lookaround_run_1",
+    });
+  });
 });

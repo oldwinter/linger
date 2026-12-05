@@ -133,6 +133,8 @@ paths:
     $ref: ../paths/teamhub-agent-runtime-state.yaml#/permissionReviews
   /internal/agents/{agentId}/access-credentials:
     $ref: ../paths/agent-access-credentials.yaml#/managedCredentials
+  /internal/agents/{agentId}/run-tokens:
+    $ref: ../paths/agent-access-credentials.yaml#/managedRunTokens
   /v0/agent-runtime/agents/{agentId}/memory:
     $ref: ../paths/teamhub-agent-runtime-state.yaml#/agentMemory
   /v0/agent-runtime/config:

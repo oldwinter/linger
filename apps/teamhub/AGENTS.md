@@ -675,3 +675,16 @@ newest_at]`, sampled newest first up to `600` bytes/message and `16 KiB`
   either already points at `baseRevisionID` or lags behind only via earlier
   `activity-sync-v1` revisions (never swallowing pending human edits or Profile
   generations).
+- Short-lived server-signed Run Tokens (`th_run_*`, HMAC-SHA256 under
+  `secretbox.RunTokenDomain` with 15-minute TTL) bind each active Agent Run or
+  Look Around sweep (`agent_local_runs`, `agent_look_around_runs`) to its
+  immutable `context_kind`, `context_id`, `policy_mode`, `assignment_revision`,
+  and `external_taint`. `internal/agentauth` resolves `th_run_*` authorization
+  exclusively from verified claims (ignoring client `X-TeamHub-Context-*` and
+  `X-TeamHub-Run-Id` headers), revalidates live non-terminal Run status and
+  `assignment_revision`, enforces the server-side `read_only_sweep` allowlist
+  (`403` on writes other than `create_look_around_suggestion`), propagates
+  immutable external non-owner taint across delegated tasks (`work_items` ->
+  child `agent_local_runs`), rejects tainted cross-agent dispatch/routine writes
+  and `LeaveThreadForAgent`, and fails closed on sensitive writes when a
+  placement-bound legacy `th_agent_*` token lacks a verified active Run context.

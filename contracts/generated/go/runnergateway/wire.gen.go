@@ -4003,8 +4003,10 @@ func (CliRunContextScope) RequiredFields() []string { return []string{"kind", "i
 
 // CliRunContext mirrors the CliRunContext schema shape.
 type CliRunContext struct {
-	RunID string              `json:"run_id,omitempty"`
-	Scope *CliRunContextScope `json:"scope,omitempty"`
+	RunID             string              `json:"run_id,omitempty"`
+	RunToken          string              `json:"run_token,omitempty"`
+	RunTokenExpiresAt string              `json:"run_token_expires_at,omitempty"`
+	Scope             *CliRunContextScope `json:"scope,omitempty"`
 }
 
 // FixedFields lists the keys whose value the schema fixes for a CliRunContext.

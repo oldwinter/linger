@@ -58,4 +58,35 @@ describe("active Runtime CLI configuration", () => {
       refusal,
     );
   });
+
+  it("issues short-lived Run Token in parallel with ensure and attaches it to cliRunContext", async () => {
+    const runToken = `th_run_eyJydW5faWQiOiJydW5fb25lIn0.${"a".repeat(43)}`;
+    const expiresAt = "2026-12-05T12:15:00.000Z";
+    const ensure = vi.fn(async (_signal: AbortSignal) => undefined);
+    const issueRunToken = vi.fn(async () => ({
+      accessToken: runToken,
+      expiresAt,
+    }));
+    const runtime = createRuntimeTeamHubCliConfiguration({
+      buildRunContext: ({ runId }) => ({
+        run_id: runId,
+        scope: { kind: "task", id: "task_one" },
+      }),
+      ensure,
+      issueRunToken,
+    });
+    runtime.setActiveRunContext({ runId: "run_one", sourceInboxIds: [] });
+    const prepared = await runtime.prepareRunInput(input, signal());
+    expect(prepared.cliRunContext).toEqual({
+      run_id: "run_one",
+      run_token: runToken,
+      run_token_expires_at: expiresAt,
+      scope: { kind: "task", id: "task_one" },
+    });
+    expect(ensure).toHaveBeenCalledOnce();
+    expect(issueRunToken).toHaveBeenCalledWith(
+      { runId: "run_one", scope: { kind: "task", id: "task_one" } },
+      expect.any(AbortSignal),
+    );
+  });
 });

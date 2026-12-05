@@ -58,16 +58,16 @@ func (e ActorKind) Valid() bool {
 
 // Defines values for AgentEffectiveSkillSource.
 const (
-	Default  AgentEffectiveSkillSource = "default"
-	Explicit AgentEffectiveSkillSource = "explicit"
+	AgentEffectiveSkillSourceDefault  AgentEffectiveSkillSource = "default"
+	AgentEffectiveSkillSourceExplicit AgentEffectiveSkillSource = "explicit"
 )
 
 // Valid indicates whether the value is a known member of the AgentEffectiveSkillSource enum.
 func (e AgentEffectiveSkillSource) Valid() bool {
 	switch e {
-	case Default:
+	case AgentEffectiveSkillSourceDefault:
 		return true
-	case Explicit:
+	case AgentEffectiveSkillSourceExplicit:
 		return true
 	default:
 		return false
@@ -188,6 +188,48 @@ func (e AgentMemoryDocumentPendingStage) Valid() bool {
 	case Consolidate:
 		return true
 	case Extract:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRunTokenContextKind.
+const (
+	AgentRunTokenContextKindDocument   AgentRunTokenContextKind = "document"
+	AgentRunTokenContextKindLookAround AgentRunTokenContextKind = "look_around"
+	AgentRunTokenContextKindRoom       AgentRunTokenContextKind = "room"
+	AgentRunTokenContextKindTask       AgentRunTokenContextKind = "task"
+)
+
+// Valid indicates whether the value is a known member of the AgentRunTokenContextKind enum.
+func (e AgentRunTokenContextKind) Valid() bool {
+	switch e {
+	case AgentRunTokenContextKindDocument:
+		return true
+	case AgentRunTokenContextKindLookAround:
+		return true
+	case AgentRunTokenContextKindRoom:
+		return true
+	case AgentRunTokenContextKindTask:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRunTokenPolicyMode.
+const (
+	AgentRunTokenPolicyModeDefault       AgentRunTokenPolicyMode = "default"
+	AgentRunTokenPolicyModeReadOnlySweep AgentRunTokenPolicyMode = "read_only_sweep"
+)
+
+// Valid indicates whether the value is a known member of the AgentRunTokenPolicyMode enum.
+func (e AgentRunTokenPolicyMode) Valid() bool {
+	switch e {
+	case AgentRunTokenPolicyModeDefault:
+		return true
+	case AgentRunTokenPolicyModeReadOnlySweep:
 		return true
 	default:
 		return false
@@ -899,6 +941,48 @@ func (e HerdrCoreTerminalStatusState) Valid() bool {
 	case HerdrCoreTerminalStatusStateIdle:
 		return true
 	case HerdrCoreTerminalStatusStateWorking:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for IssueAgentRunTokenRequestContextKind.
+const (
+	IssueAgentRunTokenRequestContextKindDocument   IssueAgentRunTokenRequestContextKind = "document"
+	IssueAgentRunTokenRequestContextKindLookAround IssueAgentRunTokenRequestContextKind = "look_around"
+	IssueAgentRunTokenRequestContextKindRoom       IssueAgentRunTokenRequestContextKind = "room"
+	IssueAgentRunTokenRequestContextKindTask       IssueAgentRunTokenRequestContextKind = "task"
+)
+
+// Valid indicates whether the value is a known member of the IssueAgentRunTokenRequestContextKind enum.
+func (e IssueAgentRunTokenRequestContextKind) Valid() bool {
+	switch e {
+	case IssueAgentRunTokenRequestContextKindDocument:
+		return true
+	case IssueAgentRunTokenRequestContextKindLookAround:
+		return true
+	case IssueAgentRunTokenRequestContextKindRoom:
+		return true
+	case IssueAgentRunTokenRequestContextKindTask:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for IssueAgentRunTokenRequestPolicyMode.
+const (
+	Default       IssueAgentRunTokenRequestPolicyMode = "default"
+	ReadOnlySweep IssueAgentRunTokenRequestPolicyMode = "read_only_sweep"
+)
+
+// Valid indicates whether the value is a known member of the IssueAgentRunTokenRequestPolicyMode enum.
+func (e IssueAgentRunTokenRequestPolicyMode) Valid() bool {
+	switch e {
+	case Default:
+		return true
+	case ReadOnlySweep:
 		return true
 	default:
 		return false
@@ -3340,6 +3424,27 @@ type AgentRepresentedHumanRef struct {
 	Memory *UserMemoryRevision `json:"memory,omitempty"`
 }
 
+// AgentRunToken defines model for AgentRunToken.
+type AgentRunToken struct {
+	// AccessToken Short-lived server-signed Run Token bound to one active Run and its immutable security context. Never log or expose across runs.
+	AccessToken      string                   `json:"access_token"`
+	AgentId          string                   `json:"agent_id"`
+	ContextId        string                   `json:"context_id"`
+	ContextKind      AgentRunTokenContextKind `json:"context_kind"`
+	ExpiresAt        time.Time                `json:"expires_at"`
+	ExternalNonOwner bool                     `json:"external_non_owner"`
+	PolicyMode       AgentRunTokenPolicyMode  `json:"policy_mode"`
+	RunId            string                   `json:"run_id"`
+	TenantId         string                   `json:"tenant_id"`
+	TokenId          string                   `json:"token_id"`
+}
+
+// AgentRunTokenContextKind defines model for AgentRunToken.ContextKind.
+type AgentRunTokenContextKind string
+
+// AgentRunTokenPolicyMode defines model for AgentRunToken.PolicyMode.
+type AgentRunTokenPolicyMode string
+
 // AgentRuntimeAcceptedContextState The Context state the accepting transaction committed. The Agent Service applies it to its Context record instead of reading the Context again.
 type AgentRuntimeAcceptedContextState struct {
 	NextInputSequence AgentRuntimeInt64                               `json:"next_input_sequence"`
@@ -4345,6 +4450,22 @@ type InternalAgentMcpServerCredentials struct {
 type InternalResolveAgentMcpCredentialsResponse struct {
 	Servers []InternalAgentMcpServerCredentials `json:"servers"`
 }
+
+// IssueAgentRunTokenRequest defines model for IssueAgentRunTokenRequest.
+type IssueAgentRunTokenRequest struct {
+	ComputerId       string                                `json:"computer_id"`
+	ContextId        *string                               `json:"context_id,omitempty"`
+	ContextKind      *IssueAgentRunTokenRequestContextKind `json:"context_kind,omitempty"`
+	PolicyMode       *IssueAgentRunTokenRequestPolicyMode  `json:"policy_mode,omitempty"`
+	RunId            string                                `json:"run_id"`
+	WorkspaceGrantId string                                `json:"workspace_grant_id"`
+}
+
+// IssueAgentRunTokenRequestContextKind defines model for IssueAgentRunTokenRequest.ContextKind.
+type IssueAgentRunTokenRequestContextKind string
+
+// IssueAgentRunTokenRequestPolicyMode defines model for IssueAgentRunTokenRequest.PolicyMode.
+type IssueAgentRunTokenRequestPolicyMode string
 
 // ListRecentlyUsedAgentRuntimeContextsResult defines model for ListRecentlyUsedAgentRuntimeContextsResult.
 type ListRecentlyUsedAgentRuntimeContextsResult struct {
@@ -6557,6 +6678,9 @@ type IssueManagedAgentAccessCredentialJSONRequestBody = ManagedAgentAccessCreden
 
 // ResolveMcpContextJSONRequestBody defines body for ResolveMcpContext for application/json ContentType.
 type ResolveMcpContextJSONRequestBody = McpContextResolveRequest
+
+// IssueManagedAgentRunTokenJSONRequestBody defines body for IssueManagedAgentRunToken for application/json ContentType.
+type IssueManagedAgentRunTokenJSONRequestBody = IssueAgentRunTokenRequest
 
 // ReportVoiceLiveReplyJSONRequestBody defines body for ReportVoiceLiveReply for application/json ContentType.
 type ReportVoiceLiveReplyJSONRequestBody = VoiceLiveReply

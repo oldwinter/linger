@@ -285,3 +285,28 @@ WHERE id = sqlc.arg(id)::text
 RETURNING id, tenant_id, agent_actor_id, title, summary, rationale, category, priority,
           dedupe_key, source_url, status, snoozed_until, promoted_work_item_id,
           created_at, updated_at;
+
+-- name: InsertAgentLookAroundRun :one
+INSERT INTO agent_look_around_runs (
+    run_id, tenant_id, agent_actor_id, agent_management_id, status, policy_mode, assignment_revision
+)
+VALUES (
+    sqlc.arg(run_id)::text,
+    sqlc.arg(tenant_id)::text,
+    sqlc.arg(agent_actor_id)::text,
+    sqlc.arg(agent_management_id)::text,
+    'running',
+    'read_only_sweep',
+    sqlc.arg(assignment_revision)::bigint
+)
+RETURNING run_id, tenant_id, agent_actor_id, agent_management_id, status, policy_mode,
+          assignment_revision, started_at, finished_at, created_at, updated_at;
+
+-- name: FinishAgentLookAroundRun :exec
+UPDATE agent_look_around_runs
+SET status = sqlc.arg(status)::text,
+    finished_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE run_id = sqlc.arg(run_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND status IN ('queued', 'running');

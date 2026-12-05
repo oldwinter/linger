@@ -13,6 +13,7 @@ import { isDeepStrictEqual } from "node:util";
 import type {
   AgentCliCredentialIssuer,
   AgentCliProfile,
+  IssuedAgentRunToken,
 } from "./agent-cli-credential-issuer.js";
 import {
   AgentRunnerDesiredStateError,
@@ -26,6 +27,7 @@ import type {
   AgentCliCredentialOutcome,
   AgentCliCredentialState,
   AgentCliCredentialWaiter,
+  AgentRunTokenIssueOptions,
   ConnectedRunner,
   RunnerGatewayContext,
   RunnerGatewayControllers,
@@ -118,6 +120,40 @@ export class RunnerCliCredentials {
       state.issuances.set(key, issuance);
     }
     await waitUnlessAborted(issuance.work, options.signal);
+  }
+
+  /**
+   * Mints one short-lived server-signed `th_run_*` Run Token from TeamHub
+   * bound to the active Run's server-side security context.
+   */
+  async issueAgentRunToken(
+    options: AgentRunTokenIssueOptions,
+  ): Promise<IssuedAgentRunToken | undefined> {
+    options.signal?.throwIfAborted();
+    const connection = this.owners
+      .connections()
+      .getConnection(options.computerId);
+    if (!isServingConnection(connection)) {
+      throw new LocalComputerOfflineError();
+    }
+    const issuer = this.context.agentCliCredentialIssuer;
+    if (!issuer?.issueRunToken) {
+      return undefined;
+    }
+    return issuer.issueRunToken(
+      { tenantId: options.tenantId, agentId: options.agentId },
+      {
+        computerId: connection.runnerId,
+        workspaceGrantId: options.workspaceGrantId,
+      },
+      {
+        runId: options.runId,
+        ...(options.contextKind ? { contextKind: options.contextKind } : {}),
+        ...(options.contextId ? { contextId: options.contextId } : {}),
+        ...(options.policyMode ? { policyMode: options.policyMode } : {}),
+      },
+      options.signal,
+    );
   }
 
   #agentCliCredentialState(

@@ -17,21 +17,26 @@ const webSearchAction = "web_search"
 
 // authorizeWebSearch decodes a web search command and authorizes its Agent.
 func (a *App) authorizeWebSearch(c *gin.Context, input any, optional bool) (string, bool) {
+	token, _, ok := a.authorizeWebSearchWithAuth(c, input, optional)
+	return token, ok
+}
+
+func (a *App) authorizeWebSearchWithAuth(c *gin.Context, input any, optional bool) (string, bool, bool) {
 	token, ok := a.agentCommandBearer(c)
 	if !ok {
-		return "", false
+		return "", false, false
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 16<<10))
 	if err != nil || !(optional && len(body) == 0) && decodeStrictJSONBytes(body, input) != nil {
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidInput, "Invalid web search request")
-		return "", false
+		return "", false, false
 	}
-	_, err = a.agentAuth.Authorize(c.Request.Context(), token, webSearchAction)
+	auth, err := a.agentAuth.Authorize(c.Request.Context(), token, webSearchAction)
 	if a.writeAgentAuthError(c, "authorize web search", err) {
-		return "", false
+		return "", false, false
 	}
 	c.Header("Cache-Control", "no-store")
-	return token, true
+	return token, auth.IsReadOnlySweep(), true
 }
 
 func (a *App) searchAgentWeb(c *gin.Context) {
@@ -247,8 +252,12 @@ func (a *App) listAgentWebBackends(c *gin.Context) {
 // otherwise posts the card asking the Human for its key.
 func (a *App) connectAgentWebBackend(c *gin.Context) {
 	var input api.WebConnectRequest
-	token, ok := a.authorizeWebSearch(c, &input, false)
+	token, readOnlySweep, ok := a.authorizeWebSearchWithAuth(c, &input, false)
 	if !ok {
+		return
+	}
+	if readOnlySweep {
+		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Connecting a web search backend is forbidden during a read-only sweep")
 		return
 	}
 	backend := websearch.Backend(input.Backend)

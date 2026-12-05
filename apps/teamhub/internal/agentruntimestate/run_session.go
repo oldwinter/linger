@@ -16,7 +16,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
-var runtimeCredentialPattern = regexp.MustCompile(`(?:mcp_ctx_|cli_ctx_)[A-Za-z0-9_-]{43}`)
+var runtimeCredentialPattern = regexp.MustCompile(`(?:mcp_ctx_|cli_ctx_|th_run_)[A-Za-z0-9._-]{32,}`)
 
 func (s *Service) ClaimLocalRun(ctx context.Context, input ClaimLocalRunInput) (ClaimLocalRunResult, error) {
 	if strings.TrimSpace(input.ClaimID) == "" || len(input.ClaimID) > 256 {

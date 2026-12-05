@@ -94,12 +94,14 @@ export const requireRuntimeSessionThreadId = (
   return (session as { readonly threadId: string }).threadId;
 };
 
-/** Per-run Agent CLI fields the Computer writes to `.teamhub/cli/run.json`. */
+/** Per-run Agent CLI fields the Computer writes to `.teamhub/cli/`. */
 export interface CliRunContext {
   readonly run_id?: string;
+  readonly run_token?: string;
+  readonly run_token_expires_at?: string;
   /** The Context the CLI acts for; the Computer writes it to config.json. */
   readonly scope: {
-    readonly kind: "room" | "task" | "document";
+    readonly kind: "room" | "task" | "document" | "look_around";
     readonly id: string;
   };
 }

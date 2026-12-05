@@ -1908,8 +1908,13 @@ export interface ContextRunContext {
 }
 export interface CliRunContext {
   run_id?: Id;
+  /**
+   * Short-lived server-signed Run Token written privately to .teamhub/cli/token and never persisted into .teamhub/cli/run.json.
+   */
+  run_token?: string;
+  run_token_expires_at?: Timestamp;
   scope?: {
-    kind: "room" | "task" | "document";
+    kind: "room" | "task" | "document" | "look_around";
     id: Id;
   };
 }

@@ -11,6 +11,26 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const attachExternalConversationLinkTaskID = `-- name: AttachExternalConversationLinkTaskID :exec
+UPDATE external_conversation_links
+SET task_id = $1::text,
+    updated_at = now()
+WHERE id = $2::text
+  AND tenant_id = $3::text
+  AND task_id IS NULL
+`
+
+type AttachExternalConversationLinkTaskIDParams struct {
+	TaskID   string `json:"task_id"`
+	ID       string `json:"id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) AttachExternalConversationLinkTaskID(ctx context.Context, arg AttachExternalConversationLinkTaskIDParams) error {
+	_, err := q.db.Exec(ctx, attachExternalConversationLinkTaskID, arg.TaskID, arg.ID, arg.TenantID)
+	return err
+}
+
 const authorizeExternalChannelRead = `-- name: AuthorizeExternalChannelRead :one
 SELECT registration.actor_id,
        registration.tenant_id,
@@ -529,6 +549,25 @@ func (q *Queries) GetExternalConversationLinkByThread(ctx context.Context, arg G
 	return i, err
 }
 
+const getWorkItemExternalTaint = `-- name: GetWorkItemExternalTaint :one
+SELECT external_taint
+FROM work_items
+WHERE id = $1::text
+  AND tenant_id = $2::text
+`
+
+type GetWorkItemExternalTaintParams struct {
+	WorkItemID string `json:"work_item_id"`
+	TenantID   string `json:"tenant_id"`
+}
+
+func (q *Queries) GetWorkItemExternalTaint(ctx context.Context, arg GetWorkItemExternalTaintParams) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getWorkItemExternalTaint, arg.WorkItemID, arg.TenantID)
+	var external_taint []byte
+	err := row.Scan(&external_taint)
+	return external_taint, err
+}
+
 const insertExternalChannelBinding = `-- name: InsertExternalChannelBinding :one
 INSERT INTO external_channel_bindings (
     id, tenant_id, agent_actor_id, provider, workspace_id, workspace_name,
@@ -1038,6 +1077,64 @@ func (q *Queries) RevokeExternalAskerByIdentity(ctx context.Context, arg RevokeE
 	return i, err
 }
 
+const setWorkItemExternalTaint = `-- name: SetWorkItemExternalTaint :exec
+UPDATE work_items
+SET external_taint = $1::jsonb,
+    updated_at = now()
+WHERE id = $2::text
+  AND tenant_id = $3::text
+  AND (external_taint IS NULL OR COALESCE((external_taint ->> 'tainted')::boolean, false) = false)
+`
+
+type SetWorkItemExternalTaintParams struct {
+	ExternalTaint []byte `json:"external_taint"`
+	WorkItemID    string `json:"work_item_id"`
+	TenantID      string `json:"tenant_id"`
+}
+
+func (q *Queries) SetWorkItemExternalTaint(ctx context.Context, arg SetWorkItemExternalTaintParams) error {
+	_, err := q.db.Exec(ctx, setWorkItemExternalTaint, arg.ExternalTaint, arg.WorkItemID, arg.TenantID)
+	return err
+}
+
+const stampAgentLocalRunsExternalTaintForMessage = `-- name: StampAgentLocalRunsExternalTaintForMessage :exec
+UPDATE agent_local_runs run
+SET external_taint = $1::jsonb,
+    updated_at = clock_timestamp()
+FROM agent_execution_contexts context
+WHERE context.context_key = run.context_key
+  AND context.tenant_id = $2::text
+  AND context.agent_actor_id = $3::text
+  AND run.status IN ('queued', 'running')
+  AND (run.external_taint IS NULL OR COALESCE((run.external_taint ->> 'tainted')::boolean, false) = false)
+  AND (
+      EXISTS (
+          SELECT 1
+          FROM agent_runtime_inputs input
+          WHERE input.context_key = run.context_key
+            AND input.source_message_id = $4::text
+            AND (input.local_run_id = run.run_id OR (input.status = 'steering' AND run.status = 'running'))
+      )
+  )
+`
+
+type StampAgentLocalRunsExternalTaintForMessageParams struct {
+	ExternalTaint []byte `json:"external_taint"`
+	TenantID      string `json:"tenant_id"`
+	AgentActorID  string `json:"agent_actor_id"`
+	MessageID     string `json:"message_id"`
+}
+
+func (q *Queries) StampAgentLocalRunsExternalTaintForMessage(ctx context.Context, arg StampAgentLocalRunsExternalTaintForMessageParams) error {
+	_, err := q.db.Exec(ctx, stampAgentLocalRunsExternalTaintForMessage,
+		arg.ExternalTaint,
+		arg.TenantID,
+		arg.AgentActorID,
+		arg.MessageID,
+	)
+	return err
+}
+
 const touchExternalConversationLinkOutbound = `-- name: TouchExternalConversationLinkOutbound :exec
 UPDATE external_conversation_links
 SET last_outbound_at = now(),
@@ -1129,6 +1226,25 @@ func (q *Queries) UpdateExternalChannelBinding(ctx context.Context, arg UpdateEx
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const updateExternalConversationLinkRootMessage = `-- name: UpdateExternalConversationLinkRootMessage :exec
+UPDATE external_conversation_links
+SET thread_root_message_id = COALESCE(thread_root_message_id, $1::text),
+    updated_at = now()
+WHERE id = $2::text
+  AND tenant_id = $3::text
+`
+
+type UpdateExternalConversationLinkRootMessageParams struct {
+	ThreadRootMessageID string `json:"thread_root_message_id"`
+	ID                  string `json:"id"`
+	TenantID            string `json:"tenant_id"`
+}
+
+func (q *Queries) UpdateExternalConversationLinkRootMessage(ctx context.Context, arg UpdateExternalConversationLinkRootMessageParams) error {
+	_, err := q.db.Exec(ctx, updateExternalConversationLinkRootMessage, arg.ThreadRootMessageID, arg.ID, arg.TenantID)
+	return err
 }
 
 const upsertExternalAsker = `-- name: UpsertExternalAsker :one
@@ -1232,6 +1348,9 @@ DO UPDATE SET
     binding_id = COALESCE(EXCLUDED.binding_id, external_conversation_links.binding_id),
     thread_root_message_id = COALESCE(external_conversation_links.thread_root_message_id, EXCLUDED.thread_root_message_id),
     task_id = COALESCE(EXCLUDED.task_id, external_conversation_links.task_id),
+    trigger_external_user_id = EXCLUDED.trigger_external_user_id,
+    trigger_display_name = EXCLUDED.trigger_display_name,
+    triggered_by_owner = EXCLUDED.triggered_by_owner,
     external_url = CASE
         WHEN EXCLUDED.external_url <> '' THEN EXCLUDED.external_url
         ELSE external_conversation_links.external_url

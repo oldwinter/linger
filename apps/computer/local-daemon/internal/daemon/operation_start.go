@@ -93,6 +93,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	}
 	active := &activeOperation{identity: identity, ctx: operationCtx, cancel: cancel}
 	emitEvent := d.operationEventEmitter(command, identity, active)
+	var preparedCLI lingercontext.ParsedCLIRunContext
 	if spec.OperationKind == "run.start" {
 		// Only run.start rewrites the per-run CLI files, after the Context
 		// occupancy check and before any provider process starts or is reused.
@@ -100,8 +101,21 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		if d.cliCredentials != nil {
 			credentials = d.cliCredentials
 		}
-		if err := lingercontext.PrepareRunCLI(spec.WorkingDirectory, command.TenantID, command.AgentID,
-			credentials, command.Payload); err != nil {
+		var fetchedToken string
+		var fetchedExpiry time.Time
+		if parsed, parseErr := lingercontext.ParseCLIRunContextDetails(command.Payload); parseErr == nil &&
+			parsed.Scope != nil && parsed.RunToken == "" && parsed.RunID != "" && d.cliCredentials != nil {
+			if bootstrapToken, profile, bootErr := d.cliCredentials.BootstrapToken(command.TenantID, command.AgentID); bootErr == nil {
+				if freshToken, freshExpiry, _, refreshErr := fetchRefreshedRunToken(ctx, runTokenRefreshClient, profile, bootstrapToken, parsed.RunID); refreshErr == nil {
+					fetchedToken = freshToken
+					fetchedExpiry = freshExpiry
+				}
+			}
+		}
+		var err error
+		preparedCLI, err = lingercontext.PrepareRunCLIWithToken(spec.WorkingDirectory, command.TenantID, command.AgentID,
+			credentials, command.Payload, fetchedToken, fetchedExpiry)
+		if err != nil {
 			cancel()
 			d.discardPreparedOperationAsync(prepared, "cli_run_context_failure")
 			return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, err.Error())
@@ -150,6 +164,9 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	d.operationWG.Add(1)
 	go func() {
 		defer d.operationWG.Done()
+		if stopRefresh := d.maybeStartRunTokenRefresh(operationCtx, spec.WorkingDirectory, command.TenantID, command.AgentID, preparedCLI); stopRefresh != nil {
+			defer stopRefresh()
+		}
 		d.startAcceptedOperation(operationCtx, command, spec, prepared, acceptedRevision, modelGatewayUnavailable, operationBackgroundWait, emitEvent, cancel)
 	}()
 	return acceptanceSendErr

@@ -35,6 +35,10 @@ type DelegatedTaskInput struct {
 	// Quiet marks a Task started during a proactive wake or a Routine that
 	// serves a Tracking Item.
 	Quiet bool
+	// ExternalTaint, when non-empty, is persisted onto the newly created
+	// work_items row before task execution creates its initial child Run so
+	// the child Run inherits external non-owner taint atomically.
+	ExternalTaint []byte
 }
 
 type DelegatedTaskResult struct {
@@ -81,6 +85,15 @@ func CreateDelegatedTaskInTx(
 	})
 	if err != nil {
 		return DelegatedTaskResult{}, mapCreationDecisionError(err)
+	}
+	if len(input.ExternalTaint) > 0 {
+		if err := queries.SetWorkItemExternalTaint(ctx, store.SetWorkItemExternalTaintParams{
+			ExternalTaint: input.ExternalTaint,
+			WorkItemID:    item.ID,
+			TenantID:      input.TenantID,
+		}); err != nil {
+			return DelegatedTaskResult{}, err
+		}
 	}
 	content, err := messagecreation.Normalize([]messagecreation.Segment{{Type: "text", Content: input.Requirement}})
 	if err != nil {

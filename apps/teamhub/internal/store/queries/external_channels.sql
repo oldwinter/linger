@@ -315,6 +315,9 @@ DO UPDATE SET
     binding_id = COALESCE(EXCLUDED.binding_id, external_conversation_links.binding_id),
     thread_root_message_id = COALESCE(external_conversation_links.thread_root_message_id, EXCLUDED.thread_root_message_id),
     task_id = COALESCE(EXCLUDED.task_id, external_conversation_links.task_id),
+    trigger_external_user_id = EXCLUDED.trigger_external_user_id,
+    trigger_display_name = EXCLUDED.trigger_display_name,
+    triggered_by_owner = EXCLUDED.triggered_by_owner,
     external_url = CASE
         WHEN EXCLUDED.external_url <> '' THEN EXCLUDED.external_url
         ELSE external_conversation_links.external_url
@@ -326,6 +329,55 @@ RETURNING id, tenant_id, binding_id, agent_actor_id, provider, workspace_id,
           trigger_external_user_id, trigger_display_name, triggered_by_owner,
           external_url, muted_at, muted_by_actor_id, last_inbound_at, last_outbound_at,
           created_at, updated_at;
+
+-- name: UpdateExternalConversationLinkRootMessage :exec
+UPDATE external_conversation_links
+SET thread_root_message_id = COALESCE(thread_root_message_id, sqlc.arg(thread_root_message_id)::text),
+    updated_at = now()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: StampAgentLocalRunsExternalTaintForMessage :exec
+UPDATE agent_local_runs run
+SET external_taint = sqlc.arg(external_taint)::jsonb,
+    updated_at = clock_timestamp()
+FROM agent_execution_contexts context
+WHERE context.context_key = run.context_key
+  AND context.tenant_id = sqlc.arg(tenant_id)::text
+  AND context.agent_actor_id = sqlc.arg(agent_actor_id)::text
+  AND run.status IN ('queued', 'running')
+  AND (run.external_taint IS NULL OR COALESCE((run.external_taint ->> 'tainted')::boolean, false) = false)
+  AND (
+      EXISTS (
+          SELECT 1
+          FROM agent_runtime_inputs input
+          WHERE input.context_key = run.context_key
+            AND input.source_message_id = sqlc.arg(message_id)::text
+            AND (input.local_run_id = run.run_id OR (input.status = 'steering' AND run.status = 'running'))
+      )
+  );
+
+-- name: SetWorkItemExternalTaint :exec
+UPDATE work_items
+SET external_taint = sqlc.arg(external_taint)::jsonb,
+    updated_at = now()
+WHERE id = sqlc.arg(work_item_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND (external_taint IS NULL OR COALESCE((external_taint ->> 'tainted')::boolean, false) = false);
+
+-- name: GetWorkItemExternalTaint :one
+SELECT external_taint
+FROM work_items
+WHERE id = sqlc.arg(work_item_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: AttachExternalConversationLinkTaskID :exec
+UPDATE external_conversation_links
+SET task_id = sqlc.arg(task_id)::text,
+    updated_at = now()
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND task_id IS NULL;
 
 -- name: MuteExternalConversationLink :one
 UPDATE external_conversation_links

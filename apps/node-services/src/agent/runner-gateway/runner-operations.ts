@@ -11,6 +11,7 @@ import { runPriorities, RunPriority } from "../../model-tasks.js";
 import { logAgentEvent } from "../observability/agent-log.js";
 import {
   FIRST_PREVIOUS_SESSION_COMPUTER_VERSION,
+  FIRST_RUN_TOKEN_COMPUTER_VERSION,
   FIRST_STOP_HOOK_COMPUTER_VERSION,
   isComputerVersionAtLeast,
   LocalComputerOfflineError,
@@ -875,7 +876,17 @@ function filterOperationTargetForDaemon(
       daemonVersion,
       FIRST_PREVIOUS_SESSION_COMPUTER_VERSION,
     ) && target.request.previous_session !== undefined;
-  if (!stripStopHook && !stripPreviousSession) {
+  const cliRunContext = target.request.cli_run_context;
+  const stripRunTokenFields =
+    !isComputerVersionAtLeast(
+      daemonVersion,
+      FIRST_RUN_TOKEN_COMPUTER_VERSION,
+    ) &&
+    cliRunContext !== undefined &&
+    (cliRunContext.run_token !== undefined ||
+      cliRunContext.run_token_expires_at !== undefined ||
+      cliRunContext.scope?.kind === "look_around");
+  if (!stripStopHook && !stripPreviousSession && !stripRunTokenFields) {
     return target;
   }
   const filteredRequest = { ...target.request };
@@ -886,6 +897,19 @@ function filterOperationTargetForDaemon(
   }
   if (stripPreviousSession) {
     delete filteredRequest.previous_session;
+  }
+  if (stripRunTokenFields && filteredRequest.cli_run_context) {
+    const filteredCliRunContext = { ...filteredRequest.cli_run_context };
+    delete filteredCliRunContext.run_token;
+    delete filteredCliRunContext.run_token_expires_at;
+    if (filteredCliRunContext.scope?.kind === "look_around") {
+      delete filteredCliRunContext.scope;
+    }
+    if (Object.keys(filteredCliRunContext).length === 0) {
+      delete filteredRequest.cli_run_context;
+    } else {
+      filteredRequest.cli_run_context = filteredCliRunContext;
+    }
   }
   return {
     ...target,

@@ -78,6 +78,7 @@ var embeddedTokenMarkers = []string{
 	"xoxe-",
 	"xoxa-",
 	"th_agent_",
+	"th_run_",
 	"lin_api_",
 	"akia",
 	"aiza",

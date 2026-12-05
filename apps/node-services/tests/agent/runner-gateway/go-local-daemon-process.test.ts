@@ -179,6 +179,8 @@ const fixtureAgentCliCredentialIssuer = () => {
     issuer: {
       profile: (identity) => current().profile(identity),
       issue: (identity, placement) => current().issue(identity, placement),
+      issueRunToken: (identity, placement, request, signal) =>
+        current().issueRunToken!(identity, placement, request, signal),
     } satisfies AgentCliCredentialIssuer,
     bind(origin: string) {
       bound = createTeamHubAgentCliCredentialIssuer({
@@ -572,6 +574,7 @@ processTest(
     const threadId = "thread-history-canary";
     const token = runnerToken(computerId, tenantId, ownerActorId);
     const managedToken = `th_agent_${"h".repeat(43)}`;
+    const managedRunToken = `th_run_eyJydW5faWQiOiJydW4taGlzdG9yeS1jYW5hcnkifQ.${"r".repeat(43)}`;
     const requests: Array<{ endpoint: string; body: unknown }> = [];
     const errors: unknown[] = [];
     const message = {
@@ -646,13 +649,15 @@ processTest(
             );
             return;
           }
-          expect(request.headers.authorization).toBe(`Bearer ${managedToken}`);
+          expect(request.headers.authorization).toBe(
+            `Bearer ${managedRunToken}`,
+          );
           expect(request.headers["x-teamhub-expected-tenant-id"]).toBe(
             tenantId,
           );
           expect(request.headers["x-teamhub-expected-agent-id"]).toBe(agentId);
-          expect(request.headers["x-teamhub-context-kind"]).toBe("room");
-          expect(request.headers["x-teamhub-context-id"]).toBe(roomId);
+          expect(request.headers["x-teamhub-context-kind"]).toBeUndefined();
+          expect(request.headers["x-teamhub-context-id"]).toBeUndefined();
           expect(request.headers["x-teamhub-operation-id"]).toBeUndefined();
           const responses: Record<string, unknown> = {
             "/api/agent/v1/messages/read":
@@ -881,6 +886,10 @@ console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: {
           run_resources: { mcp_servers: [] },
           cli_run_context: {
             run_id: "run-history-canary",
+            run_token: managedRunToken,
+            run_token_expires_at: new Date(
+              Date.now() + 15 * 60_000,
+            ).toISOString(),
             scope: { kind: "room", id: roomId },
           },
         },
@@ -947,6 +956,7 @@ console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: {
         url: origin,
         tenant_id: tenantId,
         agent_id: agentId,
+        token_file: "token",
         scope: { kind: "room", id: roomId },
       });
       expect(
@@ -954,7 +964,7 @@ console.log(JSON.stringify({ jsonrpc: '2.0', method: 'item/completed', params: {
           path.resolve(cliDirectory, cliConfig.profiles.runtime.token_file),
           "utf8",
         ),
-      ).toBe(`${managedToken}\n`);
+      ).toBe(`${managedRunToken}\n`);
       expect(
         JSON.parse(await readFile(path.join(cliDirectory, "run.json"), "utf8")),
       ).toMatchObject({ run_id: "run-history-canary" });
@@ -1872,6 +1882,7 @@ processTest(
     const config = path.join(root, "computer.json");
     const agentId = "agent-same-connection";
     const issuedCredentials: string[] = [];
+    const issuedRunTokens: string[] = [];
     const cliIssuer = fixtureAgentCliCredentialIssuer();
     const gateway: RunnerGateway = createPlacingGateway({
       contextContent: await serveContextContent(() => gateway),
@@ -1900,6 +1911,36 @@ processTest(
               expires_at: new Date(
                 Date.now() + 48 * 60 * 60 * 1000,
               ).toISOString(),
+            }),
+          );
+          return;
+        }
+        if (
+          request.method === "POST" &&
+          request.url === `/internal/agents/${agentId}/run-tokens`
+        ) {
+          let raw = "";
+          for await (const chunk of request) raw += chunk;
+          const body = JSON.parse(raw) as {
+            run_id: string;
+            context_kind?: string;
+            context_id?: string;
+          };
+          const accessToken = `th_run_eyJydW5faWQiOiJydW4ifQ.${String(issuedRunTokens.length + 1).padStart(43, "r")}`;
+          issuedRunTokens.push(accessToken);
+          response.writeHead(201, { "content-type": "application/json" });
+          response.end(
+            JSON.stringify({
+              token_id: `rtok_${issuedRunTokens.length}`,
+              access_token: accessToken,
+              agent_id: agentId,
+              tenant_id: tenantId,
+              run_id: body.run_id,
+              context_kind: body.context_kind ?? "room",
+              context_id: body.context_id ?? "room-1",
+              policy_mode: "default",
+              external_non_owner: false,
+              expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
             }),
           );
           return;
@@ -2165,6 +2206,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(codexFixture)} --persi
         url: origin,
         tenant_id: tenantId,
         agent_id: agentId,
+        token_file: "token",
         scope: { kind: "room", id: "room-1" },
       });
       expect(
@@ -2172,7 +2214,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(codexFixture)} --persi
           path.resolve(cliDirectory, cliConfig.profiles.runtime.token_file),
           "utf8",
         ),
-      ).toBe(`${issuedCredentials[0]}\n`);
+      ).toBe(`${issuedRunTokens[0]}\n`);
       expect(sessionErrors).toEqual([]);
 
       await expect(shell.trySuspendAfterIdle(0)).resolves.toEqual({
@@ -2344,6 +2386,33 @@ const openPresenceHarness = async (options: PresenceHarnessOptions) => {
             tenant_id: tenantId,
             access_token: `th_agent_${"p".repeat(43)}`,
             expires_at: new Date(Date.now() + 48 * 3600_000).toISOString(),
+          }),
+        );
+        return;
+      }
+      if (
+        request.method === "POST" &&
+        request.url === `/internal/agents/${agentId}/run-tokens`
+      ) {
+        let raw = "";
+        for await (const chunk of request) raw += chunk;
+        const body = JSON.parse(raw) as {
+          run_id: string;
+          context_kind?: string;
+          context_id?: string;
+        };
+        response.writeHead(201, { "content-type": "application/json" }).end(
+          JSON.stringify({
+            token_id: `rtok_${options.runtimeType}`,
+            access_token: `th_run_eyJydW5faWQiOiJwcmVzZW5jZSJ9.${"q".repeat(43)}`,
+            agent_id: agentId,
+            tenant_id: tenantId,
+            run_id: body.run_id,
+            context_kind: body.context_kind ?? "room",
+            context_id: body.context_id ?? "room-presence",
+            policy_mode: "default",
+            external_non_owner: false,
+            expires_at: new Date(Date.now() + 15 * 60_000).toISOString(),
           }),
         );
         return;
@@ -2544,6 +2613,10 @@ const openPresenceHarness = async (options: PresenceHarnessOptions) => {
         text,
         cliRunContext: {
           run_id: runId,
+          run_token: `th_run_eyJydW5faWQiOiJwcmVzZW5jZSJ9.${"q".repeat(43)}`,
+          run_token_expires_at: new Date(
+            Date.now() + 15 * 60_000,
+          ).toISOString(),
           scope: { kind: "room", id: "room-presence" },
         },
       },

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
@@ -31,28 +32,30 @@ func agentExecutionClaim(fields map[string]json.RawMessage) string {
 
 // A CLI profile chooses the requested resource; domain authorization still
 // checks the authenticated Agent's current rights in its transaction.
+// When a server-signed th_run_* Run Token is presented, its verified claims
+// are the sole source of Context and Run identity, and client-supplied
+// X-TeamHub-Context-Kind, X-TeamHub-Context-Id, and X-TeamHub-Run-Id headers
+// are ignored.
 func (a *App) agentAPITarget(c *gin.Context) {
-	if strings.HasPrefix(c.Request.URL.Path, "/api/agent/v1/") {
+	isAgentAPI := strings.HasPrefix(c.Request.URL.Path, "/api/agent/v1/")
+	var (
+		bearerToken string
+		isRunToken  bool
+	)
+	if isAgentAPI {
 		token, ok := strictAgentBearer(c)
-		if !ok || !strings.HasPrefix(token, "th_agent_") {
+		if !ok || (!agentcredential.IsRunToken(token) && !strings.HasPrefix(token, "th_agent_")) {
 			a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "An Agent identity credential is required")
 			c.Abort()
 			return
 		}
+		bearerToken = token
+		isRunToken = agentcredential.IsRunToken(token)
 	}
 	if !a.rejectAgentExecutionClaims(c) {
 		return
 	}
-	// The CLI names the Run it serves; Messages keep that Run only after the
-	// message core checks it, and it authorizes nothing.
-	if runIDs := c.Request.Header.Values("X-TeamHub-Run-Id"); strings.HasPrefix(c.Request.URL.Path, "/api/agent/v1/") && len(runIDs) != 0 {
-		if len(runIDs) != 1 || !agentRunIDPattern.MatchString(runIDs[0]) {
-			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Specify one Run identifier")
-			c.Abort()
-			return
-		}
-		c.Request = c.Request.WithContext(messagecreation.WithRunClaim(c.Request.Context(), runIDs[0]))
-	}
+
 	tenants, agents := c.Request.Header.Values("X-TeamHub-Expected-Tenant-Id"), c.Request.Header.Values("X-TeamHub-Expected-Agent-Id")
 	if len(tenants) != 0 || len(agents) != 0 {
 		if len(tenants) != 1 || len(agents) != 1 || tenants[0] == "" || agents[0] == "" || len(tenants[0]) > 128 || len(agents[0]) > 128 || strings.ContainsAny(tenants[0]+agents[0], " ,\t\r\n") {
@@ -61,6 +64,33 @@ func (a *App) agentAPITarget(c *gin.Context) {
 			return
 		}
 		c.Request = c.Request.WithContext(agentcredential.WithExpectedIdentity(c.Request.Context(), tenants[0], agents[0]))
+	}
+
+	if isRunToken {
+		claims, err := agentcredential.ParseAndVerifyRunToken(a.signingKey, bearerToken, time.Now())
+		if err != nil {
+			a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Agent Run Token is invalid or expired")
+			c.Abort()
+			return
+		}
+		ctx := c.Request.Context()
+		ctx = agentauth.WithTarget(ctx, claims.ContextKind, claims.ContextID)
+		ctx = messagecreation.WithRunClaim(ctx, claims.RunID)
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+		return
+	}
+
+	// Legacy Stage-1 th_agent_* path: the CLI names the Run it serves; domain
+	// authorization verifies active server-side Run state before admitting
+	// sensitive writes.
+	if runIDs := c.Request.Header.Values("X-TeamHub-Run-Id"); isAgentAPI && len(runIDs) != 0 {
+		if len(runIDs) != 1 || !agentRunIDPattern.MatchString(runIDs[0]) {
+			a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Specify one Run identifier")
+			c.Abort()
+			return
+		}
+		c.Request = c.Request.WithContext(messagecreation.WithRunClaim(c.Request.Context(), runIDs[0]))
 	}
 
 	kinds, ids := c.Request.Header.Values("X-TeamHub-Context-Kind"), c.Request.Header.Values("X-TeamHub-Context-Id")
@@ -86,9 +116,10 @@ func (a *App) agentAPITarget(c *gin.Context) {
 // An Agent command must never assert a Run's provenance.
 // File endpoints have their own principal-only contracts and accept raw bytes.
 func (a *App) rejectAgentExecutionClaims(c *gin.Context) bool {
+	authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
 	if !strings.HasPrefix(c.Request.URL.Path, "/api/agent/v1/") ||
 		strings.HasPrefix(c.Request.URL.Path, "/api/agent/v1/files") ||
-		!strings.HasPrefix(strings.TrimSpace(c.GetHeader("Authorization")), "Bearer th_agent_") ||
+		(!strings.HasPrefix(authHeader, "Bearer th_agent_") && !strings.HasPrefix(authHeader, "Bearer "+agentcredential.RunTokenPrefix)) ||
 		c.ContentType() != "application/json" || c.Request.Body == nil {
 		return true
 	}

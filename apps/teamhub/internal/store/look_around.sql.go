@@ -154,6 +154,27 @@ func (q *Queries) FindActiveAgentSuggestionByDedupeKey(ctx context.Context, arg 
 	return i, err
 }
 
+const finishAgentLookAroundRun = `-- name: FinishAgentLookAroundRun :exec
+UPDATE agent_look_around_runs
+SET status = $1::text,
+    finished_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE run_id = $2::text
+  AND tenant_id = $3::text
+  AND status IN ('queued', 'running')
+`
+
+type FinishAgentLookAroundRunParams struct {
+	Status   string `json:"status"`
+	RunID    string `json:"run_id"`
+	TenantID string `json:"tenant_id"`
+}
+
+func (q *Queries) FinishAgentLookAroundRun(ctx context.Context, arg FinishAgentLookAroundRunParams) error {
+	_, err := q.db.Exec(ctx, finishAgentLookAroundRun, arg.Status, arg.RunID, arg.TenantID)
+	return err
+}
+
 const getAgentLookAroundConfig = `-- name: GetAgentLookAroundConfig :one
 SELECT agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, weekdays_only,
        active_hours_start, active_hours_end, timezone, max_duration_sec,
@@ -315,6 +336,56 @@ func (q *Queries) HasDismissedAgentSuggestionDedupeKey(ctx context.Context, arg 
 	var exists bool
 	err := row.Scan(&exists)
 	return exists, err
+}
+
+const insertAgentLookAroundRun = `-- name: InsertAgentLookAroundRun :one
+INSERT INTO agent_look_around_runs (
+    run_id, tenant_id, agent_actor_id, agent_management_id, status, policy_mode, assignment_revision
+)
+VALUES (
+    $1::text,
+    $2::text,
+    $3::text,
+    $4::text,
+    'running',
+    'read_only_sweep',
+    $5::bigint
+)
+RETURNING run_id, tenant_id, agent_actor_id, agent_management_id, status, policy_mode,
+          assignment_revision, started_at, finished_at, created_at, updated_at
+`
+
+type InsertAgentLookAroundRunParams struct {
+	RunID              string `json:"run_id"`
+	TenantID           string `json:"tenant_id"`
+	AgentActorID       string `json:"agent_actor_id"`
+	AgentManagementID  string `json:"agent_management_id"`
+	AssignmentRevision int64  `json:"assignment_revision"`
+}
+
+func (q *Queries) InsertAgentLookAroundRun(ctx context.Context, arg InsertAgentLookAroundRunParams) (AgentLookAroundRun, error) {
+	row := q.db.QueryRow(ctx, insertAgentLookAroundRun,
+		arg.RunID,
+		arg.TenantID,
+		arg.AgentActorID,
+		arg.AgentManagementID,
+		arg.AssignmentRevision,
+	)
+	var i AgentLookAroundRun
+	err := row.Scan(
+		&i.RunID,
+		&i.TenantID,
+		&i.AgentActorID,
+		&i.AgentManagementID,
+		&i.Status,
+		&i.PolicyMode,
+		&i.AssignmentRevision,
+		&i.StartedAt,
+		&i.FinishedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const insertAgentSuggestion = `-- name: InsertAgentSuggestion :one

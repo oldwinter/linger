@@ -208,6 +208,10 @@ type AgentLocalRun struct {
 	VisibilityKind             pgtype.Text        `json:"visibility_kind"`
 	QueueAhead                 pgtype.Int4        `json:"queue_ahead"`
 	VisibilityTitle            pgtype.Text        `json:"visibility_title"`
+	ContextKind                pgtype.Text        `json:"context_kind"`
+	ContextID                  pgtype.Text        `json:"context_id"`
+	PolicyMode                 string             `json:"policy_mode"`
+	ExternalTaint              []byte             `json:"external_taint"`
 }
 
 type AgentLocalRunInput struct {
@@ -244,6 +248,20 @@ type AgentLookAroundConfig struct {
 	UpdatedByActorID         pgtype.Text        `json:"updated_by_actor_id"`
 	CreatedAt                pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+}
+
+type AgentLookAroundRun struct {
+	RunID              string             `json:"run_id"`
+	TenantID           string             `json:"tenant_id"`
+	AgentActorID       string             `json:"agent_actor_id"`
+	AgentManagementID  string             `json:"agent_management_id"`
+	Status             string             `json:"status"`
+	PolicyMode         string             `json:"policy_mode"`
+	AssignmentRevision int64              `json:"assignment_revision"`
+	StartedAt          pgtype.Timestamptz `json:"started_at"`
+	FinishedAt         pgtype.Timestamptz `json:"finished_at"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 }
 
 type AgentMcpServer struct {
@@ -2574,6 +2592,7 @@ type WorkItem struct {
 	WakeSource                    pgtype.Text        `json:"wake_source"`
 	SnoozedUntil                  pgtype.Timestamptz `json:"snoozed_until"`
 	ExternalLinks                 []byte             `json:"external_links"`
+	ExternalTaint                 []byte             `json:"external_taint"`
 }
 
 type WorkItemAccessGrant struct {

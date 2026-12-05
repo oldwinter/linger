@@ -139,4 +139,85 @@ describe("TeamHub Agent CLI credential issuer", () => {
     );
     expect(fetcher).not.toHaveBeenCalled();
   });
+
+  it("issues short-lived server-signed Run Tokens and validates responses", async () => {
+    const runToken = `th_run_eyJydW5faWQiOiJydW5fb25lIn0.${"r".repeat(43)}`;
+    const expiresAt = "2026-12-05T12:15:00.000Z";
+    const { fetcher, issuer } = subject();
+    fetcher.mockResolvedValueOnce(
+      Response.json(
+        {
+          token_id: "rtok_1",
+          access_token: runToken,
+          agent_id: "agent_one",
+          tenant_id: "tenant_one",
+          run_id: "run_one",
+          context_kind: "look_around",
+          context_id: "run_one",
+          policy_mode: "read_only_sweep",
+          external_non_owner: false,
+          expires_at: expiresAt,
+        },
+        { status: 201 },
+      ),
+    );
+    await expect(
+      issuer.issueRunToken!(identity, placement, {
+        runId: "run_one",
+        contextKind: "look_around",
+        contextId: "run_one",
+        policyMode: "read_only_sweep",
+      }),
+    ).resolves.toEqual({
+      tokenId: "rtok_1",
+      accessToken: runToken,
+      runId: "run_one",
+      contextKind: "look_around",
+      contextId: "run_one",
+      policyMode: "read_only_sweep",
+      externalNonOwner: false,
+      expiresAt,
+    });
+    const [url, init] = fetcher.mock.calls[0]!;
+    expect(requestUrlText(url)).toBe(
+      "https://teamhub.example/internal/agents/agent_one/run-tokens",
+    );
+    expect(JSON.parse(requestBodyText(init?.body))).toEqual({
+      run_id: "run_one",
+      computer_id: "computer_one",
+      workspace_grant_id: "grant_one",
+      context_kind: "look_around",
+      context_id: "run_one",
+      policy_mode: "read_only_sweep",
+    });
+
+    // Rejects malformed token or non-201 without echoing secrets.
+    fetcher.mockResolvedValueOnce(
+      Response.json(
+        {
+          token_id: "rtok_bad",
+          access_token: token,
+          agent_id: "agent_one",
+          tenant_id: "tenant_one",
+          run_id: "run_one",
+          context_kind: "room",
+          context_id: "room_1",
+          policy_mode: "default",
+          external_non_owner: false,
+          expires_at: expiresAt,
+        },
+        { status: 201 },
+      ),
+    );
+    await expect(
+      issuer.issueRunToken!(identity, placement, { runId: "run_one" }),
+    ).rejects.toThrow("TeamHub returned an invalid Run Token payload");
+
+    fetcher.mockRejectedValueOnce(new Error("service-secret leaked"));
+    const err = await issuer.issueRunToken!(identity, placement, {
+      runId: "run_one",
+    }).catch((reason: unknown) => reason);
+    expect(String(err)).toContain("TeamHub Run Token issuance failed");
+    expect(String(err)).not.toContain("service-secret");
+  });
 });

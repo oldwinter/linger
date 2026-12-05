@@ -7520,13 +7520,22 @@
         "run_id": {
           "$ref": "#/$defs/Id"
         },
+        "run_token": {
+          "type": "string",
+          "maxLength": 2056,
+          "pattern": "^th_run_[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{43}$",
+          "description": "Short-lived server-signed Run Token written privately to .teamhub/cli/token and never persisted into .teamhub/cli/run.json."
+        },
+        "run_token_expires_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
         "scope": {
           "type": "object",
           "additionalProperties": false,
           "required": ["kind", "id"],
           "properties": {
             "kind": {
-              "enum": ["room", "task", "document"]
+              "enum": ["room", "task", "document", "look_around"]
             },
             "id": {
               "$ref": "#/$defs/Id"

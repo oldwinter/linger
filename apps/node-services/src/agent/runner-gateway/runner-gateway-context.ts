@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import type {
   AgentCliCredentialIssuer,
   AgentCliProfile,
+  IssuedAgentRunToken,
 } from "./agent-cli-credential-issuer.js";
 import type { AgentRunnerLifecycle } from "./agent-runner-lifecycle.js";
 import { AgentRunnerConnectionReconciliation } from "./agent-runner-reconciliation.js";
@@ -109,8 +110,24 @@ export interface AgentCliCredentialEnsure {
   readonly signal?: AbortSignal;
 }
 
+/** Options for minting one short-lived server-signed Run Token for an active Run. */
+export interface AgentRunTokenIssueOptions {
+  readonly computerId: string;
+  readonly tenantId: string;
+  readonly agentId: string;
+  readonly workspaceGrantId: string;
+  readonly runId: string;
+  readonly contextKind?: "room" | "task" | "look_around" | "document";
+  readonly contextId?: string;
+  readonly policyMode?: "default" | "read_only_sweep";
+  readonly signal?: AbortSignal;
+}
+
 export interface RunnerAgentCliCredentialController {
   ensureAgentCliCredential(options: AgentCliCredentialEnsure): Promise<void>;
+  issueAgentRunToken?(
+    options: AgentRunTokenIssueOptions,
+  ): Promise<IssuedAgentRunToken | undefined>;
 }
 
 export interface DetachedLocalHistoryRequest {

@@ -110,6 +110,10 @@ func (a *App) publicReplaceAgentCLIDocumentBody(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if p.IsReadOnlySweep() {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Document writes are forbidden during a read-only sweep")
+		return
+	}
 	format := "html"
 	if params.Format != nil {
 		format = string(*params.Format)

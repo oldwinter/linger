@@ -123,6 +123,25 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/agents/{agentId}/run-tokens": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        agentId: string;
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** @description Trusted Agent Service configuration only. Mints a short-lived server-signed th_run_* Run Token bound to one active server-side Run, its immutable context, policy mode, and external non-owner taint. */
+    post: operations["issueManagedAgentRunToken"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/agent-runtime/agents/{agentId}/memory": {
     parameters: {
       query?: never;
@@ -1996,6 +2015,32 @@ export interface components {
       access_token: string;
       agent_id: string;
       tenant_id: string;
+    };
+    IssueAgentRunTokenRequest: {
+      run_id: string;
+      computer_id: string;
+      workspace_grant_id: string;
+      /** @enum {string} */
+      context_kind?: "room" | "task" | "look_around" | "document";
+      context_id?: string;
+      /** @enum {string} */
+      policy_mode?: "default" | "read_only_sweep";
+    };
+    AgentRunToken: {
+      token_id: string;
+      /** @description Short-lived server-signed Run Token bound to one active Run and its immutable security context. Never log or expose across runs. */
+      access_token: string;
+      agent_id: string;
+      tenant_id: string;
+      run_id: string;
+      /** @enum {string} */
+      context_kind: "room" | "task" | "look_around" | "document";
+      context_id: string;
+      /** @enum {string} */
+      policy_mode: "default" | "read_only_sweep";
+      external_non_owner: boolean;
+      /** Format: date-time */
+      expires_at: string;
     };
     AgentMemoryDocument: {
       revision: number;
@@ -4678,6 +4723,53 @@ export interface operations {
         content?: never;
       };
       /** @description Agent or grant denied */
+      403: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+    };
+  };
+  issueManagedAgentRunToken: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        agentId: string;
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["IssueAgentRunTokenRequest"];
+      };
+    };
+    responses: {
+      /** @description Short-lived Run Token minted for the active Run. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["AgentRunToken"];
+        };
+      };
+      /** @description Invalid Run Token request */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Service authentication required */
+      401: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      /** @description Agent */
       403: {
         headers: {
           [name: string]: unknown;

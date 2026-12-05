@@ -12,8 +12,41 @@ import (
 // MaxSignedLength bounds the signed values Sign returns and Verify accepts.
 const MaxSignedLength = 2048
 
+// RunTokenDomain separates HMAC signatures for server-signed Agent Run Tokens
+// from other signed values derived from the same TeamHub signing key.
+const RunTokenDomain = "teamhub.run_token.v1" //nolint:gosec // G101: HMAC domain separation label, not a credential
+
+// RunTokenPrefix identifies a server-signed short-lived Agent Run Token on the wire.
+const RunTokenPrefix = "th_run_"
+
 // ErrTooLong reports a payload whose signed value would exceed MaxSignedLength.
 var ErrTooLong = errors.New("signed value exceeds the maximum length")
+
+// ErrEmptyKey reports a signing attempt without an HMAC key.
+var ErrEmptyKey = errors.New("signing key is empty")
+
+// SignWithPrefix signs payload under domain and prepends prefix. Unlike Sign,
+// it refuses an empty key rather than producing a value Verify would reject.
+func SignWithPrefix(key []byte, domain, prefix string, payload any) (string, error) {
+	if len(key) == 0 {
+		return "", ErrEmptyKey
+	}
+	signed, err := Sign(key, domain, payload)
+	if err != nil {
+		return "", err
+	}
+	return prefix + signed, nil
+}
+
+// VerifyWithPrefix checks a prefixed signed token produced by SignWithPrefix
+// and decodes its payload.
+func VerifyWithPrefix(key []byte, domain, prefix, value string, payload any) bool {
+	raw, ok := strings.CutPrefix(value, prefix)
+	if !ok || raw == "" {
+		return false
+	}
+	return Verify(key, domain, raw, payload)
+}
 
 // Sign encodes payload as base64url(JSON) "." base64url(HMAC-SHA256). The
 // domain separates the uses of one key. The value has no "/" and fits one URL

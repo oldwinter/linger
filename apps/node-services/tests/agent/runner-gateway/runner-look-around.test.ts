@@ -428,4 +428,235 @@ describe("RunnerLookAround live sweep dispatch", () => {
     };
     expect(offlineJson.error.code).toBe("LOCAL_COMPUTER_OFFLINE");
   });
+
+  it("mints a read_only_sweep th_run_* Run Token and forwards cli_run_context on dev daemons, stripping it on older daemons", async () => {
+    const runToken = `th_run_eyJydW5faWQiOiJsb29rLXJ1bi10b2sifQ.${"s".repeat(43)}`;
+    const expiresAt = "2026-12-05T12:15:00.000Z";
+    const connectWithVersion = async (daemonVersion: string) => {
+      const computerRegistry = createTestLocalComputerRegistry();
+      computerRegistry.enroll({
+        computerId: target.computerId,
+        tenantId: target.tenantId,
+        ownerActorId: target.ownerActorId,
+      });
+      const issueRunToken = vi.fn(async () => ({
+        tokenId: "rtok_look_1",
+        accessToken: runToken,
+        runId: "look-run-tok",
+        contextKind: "look_around" as const,
+        contextId: "look-run-tok",
+        policyMode: "read_only_sweep" as const,
+        externalNonOwner: false,
+        expiresAt,
+      }));
+      const gateway = createTestRunnerGateway({
+        heartbeatIntervalMs: 60_000,
+        computerRegistry,
+        agentCliCredentialIssuer: {
+          profile: (id) => ({
+            url: "https://teamhub.example",
+            tenantId: id.tenantId,
+            agentId: id.agentId,
+          }),
+          issue: async () => "current",
+          issueRunToken,
+        },
+      });
+      const sent: AgentToDaemonEnvelope[] = [];
+      const connection = await gateway.acceptConnection(
+        {
+          runnerId: target.computerId,
+          credentialGeneration: 0,
+          tenantOwners: [
+            { tenantId: target.tenantId, ownerActorId: target.ownerActorId },
+          ],
+        },
+        {
+          type: "runner.hello",
+          platform: "darwin",
+          protocol_version: "2",
+          daemon_version: daemonVersion,
+          ...currentRunnerIdentity(),
+          capabilities: [...CURRENT_RUNNER_CAPABILITIES],
+          runner_id: target.computerId,
+          display_name: "Look Around Mac",
+          connection_nonce: `nonce-${daemonVersion}`,
+          sent_at: new Date().toISOString(),
+          runtimes: ["codex"],
+          runtime_diagnostics: runtimeDiagnostics(),
+          workspace_grants: [
+            {
+              grant_id: target.workspaceGrantId,
+              tenant_id: target.tenantId,
+              label: "Owner workspace",
+              mode: "workspace-write",
+              scope: "owner",
+            },
+          ],
+          agent_runners: [],
+          active_operations: [],
+        },
+        {
+          send: vi.fn(async (envelope: AgentToDaemonEnvelope) => {
+            sent.push(envelope);
+            if (envelope.type === "agent_runner.ensure") {
+              queueMicrotask(() => {
+                void connection.receive({
+                  type: "agent_runner.state",
+                  state: "ready",
+                  protocol_version: "2",
+                  command_id: envelope.command_id,
+                  tenant_id: envelope.tenant_id,
+                  registration_id: envelope.registration_id,
+                  assignment_revision: envelope.assignment_revision,
+                  runner_id: envelope.runner_id,
+                  agent_id: envelope.agent_id,
+                  connection_epoch: envelope.connection_epoch,
+                  runner_revision: envelope.runner_revision,
+                  runner_pid: 100,
+                  cli_credential: {
+                    assignment_revision: envelope.assignment_revision,
+                    sha256: "a".repeat(64),
+                    profile: {
+                      url: "https://teamhub.example",
+                      tenant_id: envelope.tenant_id,
+                      agent_id: envelope.agent_id,
+                    },
+                  },
+                });
+              });
+            }
+          }),
+          close: vi.fn(),
+        },
+      );
+      connections.push(connection);
+      return { gateway, connection, sent, issueRunToken };
+    };
+
+    // 1. Current/dev Daemon receives run_token and look_around scope in cli_run_context.
+    const devEnv = await connectWithVersion("dev");
+    const devPromise = devEnv.gateway.runLookAroundSweep({
+      tenantId: target.tenantId,
+      ownerActorId: target.ownerActorId,
+      computerId: target.computerId,
+      agentId: target.agentId,
+      runId: "look-run-tok",
+      runtimeType: "codex",
+      modelId: "codex-default",
+      workspaceGrantId: target.workspaceGrantId,
+      assignmentRevision: 1,
+      policyMode: "read_only_sweep",
+      prompt: "Inspect repo",
+      maxDurationSec: 60,
+    });
+    const devStart = await waitForOperationStart(devEnv.sent);
+    expect(devEnv.issueRunToken).toHaveBeenCalledWith(
+      { tenantId: target.tenantId, agentId: target.agentId },
+      {
+        computerId: target.computerId,
+        workspaceGrantId: target.workspaceGrantId,
+      },
+      {
+        runId: "look-run-tok",
+        contextKind: "look_around",
+        contextId: "look-run-tok",
+        policyMode: "read_only_sweep",
+      },
+      expect.any(AbortSignal),
+    );
+    expect(devStart.request.cli_run_context).toEqual({
+      run_id: "look-run-tok",
+      run_token: runToken,
+      run_token_expires_at: expiresAt,
+      scope: { kind: "look_around", id: "look-run-tok" },
+    });
+    const completeOperation = async (
+      conn: RunnerGatewayConnection,
+      start: OperationStart,
+      finalResponse: string,
+    ) => {
+      await conn.receive({
+        type: "operation.accepted",
+        protocol_version: start.protocol_version,
+        host_access: start.host_access,
+        tenant_id: start.tenant_id,
+        registration_id: start.registration_id,
+        assignment_revision: start.assignment_revision,
+        runner_id: start.runner_id,
+        agent_id: start.agent_id,
+        operation_id: start.operation_id,
+        connection_epoch: start.connection_epoch,
+        runner_revision: start.runner_revision,
+        generation: start.generation,
+        execution_lease_id: start.execution_lease_id,
+        workspace_grant_id: start.workspace_grant_id,
+        runtime_type: start.runtime_type,
+        execution_context_key: start.execution_context_key,
+        runtime_instance_id: start.runtime_instance_id,
+        context_view_ref: start.context_view_ref,
+        seq: 1,
+        command_id: start.command_id,
+        runner_pid: 4242,
+      });
+      await conn.receive({
+        type: "operation.completed",
+        protocol_version: start.protocol_version,
+        host_access: start.host_access,
+        tenant_id: start.tenant_id,
+        registration_id: start.registration_id,
+        assignment_revision: start.assignment_revision,
+        runner_id: start.runner_id,
+        agent_id: start.agent_id,
+        operation_id: start.operation_id,
+        connection_epoch: start.connection_epoch,
+        runner_revision: start.runner_revision,
+        generation: start.generation,
+        execution_lease_id: start.execution_lease_id,
+        workspace_grant_id: start.workspace_grant_id,
+        runtime_type: start.runtime_type,
+        execution_context_key: start.execution_context_key,
+        runtime_instance_id: start.runtime_instance_id,
+        context_view_ref: start.context_view_ref,
+        seq: 2,
+        result: {
+          type: "run",
+          final_response: finalResponse,
+          session: { threadId: "thread-look-tok" },
+        },
+      });
+    };
+
+    await completeOperation(devEnv.connection, devStart, "done");
+    await expect(devPromise).resolves.toMatchObject({
+      runId: "look-run-tok",
+      finalResponse: "done",
+    });
+
+    // 2. Older Daemon (0.76.0 < 0.77.0) has run_token and look_around scope stripped for wire compatibility.
+    const oldEnv = await connectWithVersion("0.76.0");
+    const oldPromise = oldEnv.gateway.runLookAroundSweep({
+      tenantId: target.tenantId,
+      ownerActorId: target.ownerActorId,
+      computerId: target.computerId,
+      agentId: target.agentId,
+      runId: "look-run-tok",
+      runtimeType: "codex",
+      modelId: "codex-default",
+      workspaceGrantId: target.workspaceGrantId,
+      assignmentRevision: 1,
+      policyMode: "read_only_sweep",
+      prompt: "Inspect repo",
+      maxDurationSec: 60,
+    });
+    const oldStart = await waitForOperationStart(oldEnv.sent);
+    expect(oldStart.request.cli_run_context).toEqual({
+      run_id: "look-run-tok",
+    });
+    await completeOperation(oldEnv.connection, oldStart, "done-old");
+    await expect(oldPromise).resolves.toMatchObject({
+      runId: "look-run-tok",
+      finalResponse: "done-old",
+    });
+  });
 });

@@ -995,6 +995,48 @@ func (e AgentRoutineWeekday) Valid() bool {
 	}
 }
 
+// Defines values for AgentRunTokenContextKind.
+const (
+	Document   AgentRunTokenContextKind = "document"
+	LookAround AgentRunTokenContextKind = "look_around"
+	Room       AgentRunTokenContextKind = "room"
+	Task       AgentRunTokenContextKind = "task"
+)
+
+// Valid indicates whether the value is a known member of the AgentRunTokenContextKind enum.
+func (e AgentRunTokenContextKind) Valid() bool {
+	switch e {
+	case Document:
+		return true
+	case LookAround:
+		return true
+	case Room:
+		return true
+	case Task:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for AgentRunTokenPolicyMode.
+const (
+	Default       AgentRunTokenPolicyMode = "default"
+	ReadOnlySweep AgentRunTokenPolicyMode = "read_only_sweep"
+)
+
+// Valid indicates whether the value is a known member of the AgentRunTokenPolicyMode enum.
+func (e AgentRunTokenPolicyMode) Valid() bool {
+	switch e {
+	case Default:
+		return true
+	case ReadOnlySweep:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for AgentSendDirectMessageRequestHandoffState.
 const (
 	AgentSendDirectMessageRequestHandoffStateCompleted      AgentSendDirectMessageRequestHandoffState = "completed"
@@ -4198,6 +4240,27 @@ type AgentRoutineScheduleWaitEventSource string
 // AgentRoutineWeekday defines model for AgentRoutineWeekday.
 type AgentRoutineWeekday string
 
+// AgentRunToken defines model for AgentRunToken.
+type AgentRunToken struct {
+	// AccessToken Short-lived server-signed Run Token bound to one active Run and its immutable security context. Never log or expose across runs.
+	AccessToken      string                   `json:"access_token"`
+	AgentId          string                   `json:"agent_id"`
+	ContextId        string                   `json:"context_id"`
+	ContextKind      AgentRunTokenContextKind `json:"context_kind"`
+	ExpiresAt        time.Time                `json:"expires_at"`
+	ExternalNonOwner bool                     `json:"external_non_owner"`
+	PolicyMode       AgentRunTokenPolicyMode  `json:"policy_mode"`
+	RunId            string                   `json:"run_id"`
+	TenantId         string                   `json:"tenant_id"`
+	TokenId          string                   `json:"token_id"`
+}
+
+// AgentRunTokenContextKind defines model for AgentRunToken.ContextKind.
+type AgentRunTokenContextKind string
+
+// AgentRunTokenPolicyMode defines model for AgentRunToken.PolicyMode.
+type AgentRunTokenPolicyMode string
+
 // AgentSearchAppToolsRequest defines model for AgentSearchAppToolsRequest.
 type AgentSearchAppToolsRequest struct {
 	AppKey       *string `json:"app_key,omitempty"`
@@ -5262,6 +5325,11 @@ type ReferenceSegment struct {
 // ReferenceSegmentTargetType user references a Human Actor; agent references an Agent Actor.
 type ReferenceSegmentTargetType string
 
+// RefreshAgentRunTokenRequest defines model for RefreshAgentRunTokenRequest.
+type RefreshAgentRunTokenRequest struct {
+	RunId string `json:"run_id"`
+}
+
 // SkillIdentifier Stable, case-sensitive logical Skill identifier.
 type SkillIdentifier = string
 
@@ -6323,6 +6391,9 @@ type RunAgentRoutineJSONRequestBody = AgentRoutineIdRequest
 
 // UpdateAgentRoutineJSONRequestBody defines body for UpdateAgentRoutine for application/json ContentType.
 type UpdateAgentRoutineJSONRequestBody = AgentUpdateRoutineRequest
+
+// RefreshAgentRunTokenJSONRequestBody defines body for RefreshAgentRunToken for application/json ContentType.
+type RefreshAgentRunTokenJSONRequestBody = RefreshAgentRunTokenRequest
 
 // CreateAgentTaskJSONRequestBody defines body for CreateAgentTask for application/json ContentType.
 type CreateAgentTaskJSONRequestBody = AgentCreateTaskRequest

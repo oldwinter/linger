@@ -240,6 +240,13 @@
 - A wire request never supplies a local path, executable, environment, or
   credential. Resolve canonical workspace grants before invoking an
   installed Runtime provider.
+- Durable Agent CLI bootstrap credentials (`th_agent_*`) live only in the
+  daemon-private `daemon-bootstrap/` store (`internal/linger/clicredential`) and
+  are never exposed to workspace subprocesses. Each Run's isolated
+  `.teamhub/cli/token` (`0600`) receives only the per-run server-signed
+  `th_run_*` token (`internal/linger/context`), rotated atomically by the
+  operation-scoped refresh loop (`internal/daemon/run_token_refresh.go`) via
+  `POST /api/agent/v1/run-tokens/refresh` while the Run stays active.
 - The `feishu_mail` Computer tool (`localtools.FeishuMail`) runs the owner's
   own lark-cli for TeamHub's Feishu Mail. It finds lark-cli where Runtime
   discovery looks (`provider.ExecutableCandidates`: PATH, `~/.local/bin`,

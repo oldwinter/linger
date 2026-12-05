@@ -359,7 +359,7 @@ func (a *App) writeAgentRoutineError(c *gin.Context, err error) bool {
 		}})
 	case errors.Is(err, reminder.ErrInvalid), errors.Is(err, agentauth.ErrInvalid):
 		a.writeAgentAPIError(c, http.StatusBadRequest, teamhubagentapi.AgentApiErrorCodeInvalidRequest, "Routine input is invalid")
-	case errors.Is(err, reminder.ErrForbidden):
+	case errors.Is(err, reminder.ErrForbidden), errors.Is(err, agentauth.ErrReadOnlySweepForbidden):
 		a.writeAgentAPIError(c, http.StatusForbidden, teamhubagentapi.AgentApiErrorCodeOperationForbidden, "Routine operation is forbidden for this target Agent or Context")
 	case errors.Is(err, reminder.ErrNotFound), errors.Is(err, agentauth.ErrForbidden):
 		a.writeAgentAPIError(c, http.StatusNotFound, teamhubagentapi.AgentApiErrorCodeNotFound, "Routine is not available in this room")

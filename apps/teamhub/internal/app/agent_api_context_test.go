@@ -7,9 +7,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 )
 
@@ -180,5 +182,141 @@ func TestAgentAPIContextKinds(t *testing.T) {
 				t.Errorf("Context %s=%q error code=%q", test.kind, test.id, code)
 			}
 		}
+	}
+}
+
+func TestAgentAPIRunTokenIgnoresClientContextAndRunHeaders(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Now().UTC()
+	runToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+		JTI:                "rtok_ctx_1",
+		TenantID:           "tenant_1",
+		AgentActorID:       "actor_agent_1",
+		AgentID:            "agent_mgmt_1",
+		RunID:              "run_real_task",
+		ContextKind:        agentcredential.ContextKindTask,
+		ContextID:          "task_real_1",
+		ParticipantTaskID:  "task_real_1",
+		PolicyMode:         agentcredential.PolicyModeDefault,
+		ExternalNonOwner:   true,
+		AskerDisplayName:   "External Mallory",
+		AssignmentRevision: 2,
+		IssuedAt:           now.Unix(),
+		ExpiresAt:          now.Add(15 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignRunToken: %v", err)
+	}
+
+	app := &App{signingKey: signingKey}
+	for name, headers := range map[string]map[string]string{
+		"tampered to room": {
+			"X-TeamHub-Context-Kind": "room",
+			"X-TeamHub-Context-Id":   "room_spoofed",
+			"X-TeamHub-Run-Id":       "run_spoofed",
+		},
+		"invalid garbage headers": {
+			"X-TeamHub-Context-Kind": "agent",
+			"X-TeamHub-Context-Id":   "../evil",
+			"X-TeamHub-Run-Id":       "bad run id",
+		},
+		"omitted headers": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			router := newAgentAPITargetRouter()
+			var gotTarget agentauth.Target
+			var gotRunClaim string
+			router.POST("/api/agent/v1/messages", app.agentAPITarget, func(c *gin.Context) {
+				gotTarget = agentauth.TargetFromContext(c.Request.Context())
+				gotRunClaim = messagecreation.RunClaim(c.Request.Context())
+				c.Status(http.StatusNoContent)
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/messages", strings.NewReader(`{"text":"hello"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+runToken)
+			for k, v := range headers {
+				req.Header.Set(k, v)
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			if response.Code != http.StatusNoContent {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+			if gotTarget != (agentauth.Target{Kind: "task", ID: "task_real_1"}) {
+				t.Fatalf("target=%+v, want task/task_real_1", gotTarget)
+			}
+			if gotRunClaim != "run_real_task" {
+				t.Fatalf("runClaim=%q, want run_real_task", gotRunClaim)
+			}
+		})
+	}
+}
+
+func TestAgentAPIRunTokenRejectsTamperedExpiredAndExecutionClaims(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Now().UTC()
+	validToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+		JTI:                "rtok_valid",
+		TenantID:           "tenant_1",
+		AgentActorID:       "actor_agent_1",
+		AgentID:            "agent_mgmt_1",
+		RunID:              "run_1",
+		ContextKind:        agentcredential.ContextKindRoom,
+		ContextID:          "room_1",
+		PolicyMode:         agentcredential.PolicyModeDefault,
+		AssignmentRevision: 1,
+		IssuedAt:           now.Unix(),
+		ExpiresAt:          now.Add(15 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+		JTI:                "rtok_expired",
+		TenantID:           "tenant_1",
+		AgentActorID:       "actor_agent_1",
+		AgentID:            "agent_mgmt_1",
+		RunID:              "run_1",
+		ContextKind:        agentcredential.ContextKindRoom,
+		ContextID:          "room_1",
+		PolicyMode:         agentcredential.PolicyModeDefault,
+		AssignmentRevision: 1,
+		IssuedAt:           now.Add(-20 * time.Minute).Unix(),
+		ExpiresAt:          now.Add(-5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := validToken[:len(validToken)-1] + "A"
+	if tampered == validToken {
+		tampered = validToken[:len(validToken)-1] + "B"
+	}
+
+	app := &App{signingKey: signingKey}
+	for name, tok := range map[string]string{
+		"expired":  expiredToken,
+		"tampered": tampered,
+	} {
+		router := newAgentAPITargetRouter()
+		router.POST("/api/agent/v1/messages", app.agentAPITarget, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/messages", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s run token status = %d, want 401", name, rec.Code)
+		}
+	}
+
+	// Execution claim fields in request body remain rejected on th_run_* tokens.
+	router := newAgentAPITargetRouter()
+	router.POST("/api/agent/v1/messages", app.agentAPITarget, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/messages", strings.NewReader(`{"execution_run_ref":"spoof"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+validToken)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("execution claim with th_run_* status = %d, want 400", rec.Code)
 	}
 }

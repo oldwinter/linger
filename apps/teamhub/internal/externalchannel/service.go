@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
@@ -95,7 +96,27 @@ func (s *Service) ResolveExternalAttribution(
 	if s == nil || s.pool == nil || tenantID == "" || agentActorID == "" || (roomID == "" && taskID == "") {
 		return agentconnectedapps.ExternalAttribution{}, nil
 	}
-	row, err := store.New(s.pool).FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+	queries := store.New(s.pool)
+	if taskID != "" {
+		workTaintRaw, err := queries.GetWorkItemExternalTaint(ctx, store.GetWorkItemExternalTaintParams{
+			WorkItemID: taskID,
+			TenantID:   tenantID,
+		})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return agentconnectedapps.ExternalAttribution{}, err
+		}
+		if err == nil {
+			if taint := agentcredential.ParseExternalTaint(workTaintRaw); taint.Tainted {
+				attr := taint.Attribution()
+				return agentconnectedapps.ExternalAttribution{
+					ExternalNonOwner: true,
+					AskerDisplayName: attr.AskerDisplayName,
+					AgentDisplayName: attr.AgentDisplayName,
+				}, nil
+			}
+		}
+	}
+	row, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
 		TenantID:     tenantID,
 		AgentActorID: agentActorID,
 		TaskID:       taskID,
@@ -818,7 +839,9 @@ func (s *Service) LeaveThread(
 	return s.linkFromRow(row), nil
 }
 
-// LeaveThreadForAgent mutes a linked external thread via Agent CLI.
+// LeaveThreadForAgent mutes a linked external thread via Agent CLI, refusing
+// calls from an externally triggered non-Owner context so a tainted Run cannot
+// self-mute and clear its own attribution.
 func (s *Service) LeaveThreadForAgent(
 	ctx context.Context,
 	authz agentauth.Authorizer,
@@ -826,6 +849,9 @@ func (s *Service) LeaveThreadForAgent(
 ) (ConversationLink, error) {
 	auth, err := authz.Authorize(ctx, token, ActionLeaveExternalThread)
 	if err != nil {
+		return ConversationLink{}, err
+	}
+	if err := s.rejectIfExternalNonOwnerContext(ctx, auth); err != nil {
 		return ConversationLink{}, err
 	}
 	row, err := store.New(s.pool).MuteExternalConversationLink(ctx, store.MuteExternalConversationLinkParams{
@@ -1244,6 +1270,28 @@ func (s *Service) routeVerifiedPayload(
 	if err != nil {
 		return InboundOutcome{}, err
 	}
+	// Update the external link sender metadata before inserting the message so
+	// the agent_local_runs trigger sees the exact sender of this inbound event
+	// rather than the historical first trigger of the thread.
+	linkRow, err := txQueries.UpsertExternalConversationLink(ctx, store.UpsertExternalConversationLinkParams{
+		ID:                    idgen.New("ecl"),
+		TenantID:              binding.TenantID,
+		BindingID:             pgtype.Text{String: binding.ID, Valid: true},
+		AgentActorID:          binding.AgentActorID,
+		Provider:              string(parsed.Provider),
+		WorkspaceID:           parsed.WorkspaceID,
+		ChannelID:             parsed.ChannelID,
+		ThreadID:              parsed.ThreadID,
+		RoomID:                targetRoomID,
+		TriggerExternalUserID: parsed.ExternalUserID,
+		TriggerDisplayName:    askerDisplayName,
+		TriggeredByOwner:      isOwner,
+		ExternalUrl:           safeExternalURL,
+	})
+	if err != nil {
+		return InboundOutcome{}, err
+	}
+
 	created, err := messagecreation.Create(ctx, txQueries, messagecreation.Draft{
 		TenantID: binding.TenantID,
 		RoomID:   targetRoomID,
@@ -1255,24 +1303,37 @@ func (s *Service) routeVerifiedPayload(
 		return InboundOutcome{}, err
 	}
 
-	linkRow, err := txQueries.UpsertExternalConversationLink(ctx, store.UpsertExternalConversationLinkParams{
-		ID:                    idgen.New("ecl"),
-		TenantID:              binding.TenantID,
-		BindingID:             pgtype.Text{String: binding.ID, Valid: true},
-		AgentActorID:          binding.AgentActorID,
-		Provider:              string(parsed.Provider),
-		WorkspaceID:           parsed.WorkspaceID,
-		ChannelID:             parsed.ChannelID,
-		ThreadID:              parsed.ThreadID,
-		RoomID:                targetRoomID,
-		ThreadRootMessageID:   pgtype.Text{String: created.Message.ID, Valid: true},
-		TriggerExternalUserID: parsed.ExternalUserID,
-		TriggerDisplayName:    askerDisplayName,
-		TriggeredByOwner:      isOwner,
-		ExternalUrl:           safeExternalURL,
-	})
-	if err != nil {
+	if err := txQueries.UpdateExternalConversationLinkRootMessage(ctx, store.UpdateExternalConversationLinkRootMessageParams{
+		ID:                  linkRow.ID,
+		TenantID:            binding.TenantID,
+		ThreadRootMessageID: created.Message.ID,
+	}); err != nil {
 		return InboundOutcome{}, err
+	}
+	if !isOwner {
+		askerName := strings.TrimSpace(askerDisplayName)
+		if askerName == "" {
+			askerName = parsed.ExternalUserID
+		}
+		taintJSON, err := json.Marshal(agentcredential.ExternalTaint{
+			Tainted:             true,
+			Provider:            string(parsed.Provider),
+			LinkID:              linkRow.ID,
+			AskerExternalUserID: parsed.ExternalUserID,
+			AskerDisplayName:    askerName,
+			AgentDisplayName:    agentInfo.AgentDisplayName,
+		})
+		if err != nil {
+			return InboundOutcome{}, err
+		}
+		if err := txQueries.StampAgentLocalRunsExternalTaintForMessage(ctx, store.StampAgentLocalRunsExternalTaintForMessageParams{
+			ExternalTaint: taintJSON,
+			TenantID:      binding.TenantID,
+			AgentActorID:  binding.AgentActorID,
+			MessageID:     created.Message.ID,
+		}); err != nil {
+			return InboundOutcome{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return InboundOutcome{}, err
@@ -1399,7 +1460,20 @@ func (s *Service) PrepareOutboundReplyForAgent(
 	if err != nil {
 		return OutboundReply{}, err
 	}
-	return s.PrepareOutboundReply(ctx, auth.TenantID, auth.AgentActorID, input)
+	reply, err := s.PrepareOutboundReply(ctx, auth.TenantID, auth.AgentActorID, input)
+	if err != nil {
+		return OutboundReply{}, err
+	}
+	if auth.IsExternalNonOwner() && !reply.AttributionApplied && !reply.SkippedMirrorPolicy {
+		askerName := strings.TrimSpace(auth.ExternalAttribution.AskerDisplayName)
+		agentName := strings.TrimSpace(auth.ExternalAttribution.AgentDisplayName)
+		if askerName != "" {
+			reply.AttributionFooter = FormatAttributionWatermark(askerName, agentName)
+			reply.Body = AppendAttributionWatermark(reply.Body, askerName, agentName)
+			reply.AttributionApplied = true
+		}
+	}
+	return reply, nil
 }
 
 const maxRoutedInboundBodyRunes = 16000
@@ -1491,6 +1565,9 @@ func (s *Service) resolveSponsorRoom(ctx context.Context, binding store.External
 }
 
 func (s *Service) rejectIfExternalNonOwnerContext(ctx context.Context, auth agentauth.Authorization) error {
+	if auth.IsExternalNonOwner() {
+		return ErrForbidden
+	}
 	attr, err := s.ResolveExternalAttribution(ctx, auth.TenantID, auth.AgentActorID, auth.RoomID, auth.ParticipantTaskID)
 	if err != nil {
 		return err

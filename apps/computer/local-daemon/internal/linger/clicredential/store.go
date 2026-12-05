@@ -1,7 +1,9 @@
-// Package clicredential stores Agent-level TeamHub CLI credentials privately
-// on this Computer. The Agent Service pushes one long-term credential per
-// (tenant, Agent) and Runtime Assignment; run.start points a Context
-// workspace's CLI configuration at the stored file.
+// Package clicredential stores Agent-level TeamHub CLI bootstrap credentials
+// privately on this Computer inside a daemon-only protected subdirectory.
+// The Agent Service pushes one long-term th_agent_* bootstrap credential per
+// (tenant, Agent) and Runtime Assignment; workspace subprocesses never receive
+// its path and instead receive short-lived per-run th_run_* tokens written to
+// `.teamhub/cli/token`.
 package clicredential
 
 import (
@@ -24,13 +26,15 @@ import (
 )
 
 const (
-	credentialFile = "credential"
-	stateFile      = "state.json"
-	profileFile    = "profile.json"
-	maxStateBytes  = 4 * 1024
-	maxProfileSize = 16 * 1024
+	daemonBootstrapSubdir = "daemon-bootstrap"
+	credentialFile        = "credential"
+	stateFile             = "state.json"
+	profileFile           = "profile.json"
+	maxStateBytes         = 4 * 1024
+	maxProfileSize        = 16 * 1024
 	// The TeamHub CLI reads token_file as raw text and rejects larger files.
 	maxCredentialBytes = 8 * 1024
+	maxRunTokenBytes   = 2056
 )
 
 // ErrNotInstalled means no credential was pushed for this Agent.
@@ -44,9 +48,16 @@ func Retryable(err error) bool {
 }
 
 var (
-	idPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
-	tokenPattern = regexp.MustCompile(`^th_agent_[A-Za-z0-9_-]{43}$`)
+	idPattern       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	tokenPattern    = regexp.MustCompile(`^th_agent_[A-Za-z0-9_-]{43}$`)
+	runTokenPattern = regexp.MustCompile(`^th_run_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$`)
 )
+
+// ValidateRunToken reports whether token has the canonical format of a
+// short-lived server-signed th_run_* Run Token.
+func ValidateRunToken(token string) bool {
+	return len(token) > 0 && len(token) <= maxRunTokenBytes && runTokenPattern.MatchString(token)
+}
 
 // Profile is the TeamHub endpoint and identity the credential belongs to.
 type Profile struct {
@@ -138,18 +149,27 @@ func (s *Store) Put(tenantID, agentID string, profile Profile, token string, ass
 			return PutResult{}, err
 		}
 	}
+	// Clean up any pre-isolation legacy directory under root/<hash> once
+	// the credential is safely written into daemon-bootstrap/<hash>.
+	legacyDir := s.legacyAgentDirectory(tenantID, agentID)
+	if legacyDir != agentDirectory {
+		_ = os.RemoveAll(legacyDir)
+	}
 	return PutResult{SHA256: digest}, nil
 }
 
-// Lookup returns the stored credential path and profile for an Agent.
+// Lookup returns the stored daemon-only bootstrap credential path and profile
+// for an Agent. Callers preparing workspace CLI configs must never expose
+// Installation.CredentialPath to workspace subprocesses; use LookupProfile
+// together with a per-run th_run_* token instead.
 func (s *Store) Lookup(tenantID, agentID string) (Installation, error) {
 	if !idPattern.MatchString(tenantID) || !idPattern.MatchString(agentID) {
 		return Installation{}, errors.New("TeamHub CLI credential identity is invalid")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	agentDirectory := s.agentDirectory(tenantID, agentID)
-	if err := s.checkDirectory(agentDirectory); err != nil {
+	agentDirectory, err := s.resolveExistingDirectory(tenantID, agentID)
+	if err != nil {
 		return Installation{}, err
 	}
 	if err := privatefs.EnsureDir(agentDirectory); err != nil {
@@ -184,6 +204,34 @@ func (s *Store) Lookup(tenantID, agentID string) (Installation, error) {
 	return Installation{CredentialPath: credentialPath, Profile: profile}, nil
 }
 
+// LookupProfile returns the TeamHub profile stored for an Agent without
+// returning the filesystem path of the daemon-only th_agent_* credential.
+func (s *Store) LookupProfile(tenantID, agentID string) (Profile, error) {
+	installation, err := s.Lookup(tenantID, agentID)
+	if err != nil {
+		return Profile{}, err
+	}
+	return installation.Profile, nil
+}
+
+// BootstrapToken reads the daemon-only durable th_agent_* token and profile
+// into Daemon memory for internal operations such as silent Run Token refresh.
+func (s *Store) BootstrapToken(tenantID, agentID string) (string, Profile, error) {
+	installation, err := s.Lookup(tenantID, agentID)
+	if err != nil {
+		return "", Profile{}, err
+	}
+	data, err := privatefs.ReadFile(installation.CredentialPath, maxCredentialBytes)
+	if err != nil {
+		return "", Profile{}, fmt.Errorf("read TeamHub CLI bootstrap credential: %w", err)
+	}
+	token := strings.TrimSpace(string(data))
+	if !tokenPattern.MatchString(token) {
+		return "", Profile{}, errors.New("TeamHub CLI bootstrap credential is invalid")
+	}
+	return token, installation.Profile, nil
+}
+
 // Current reports the credential stored for an Agent. ok is false when none
 // is stored, or when its state names no Runtime Assignment, which Put always
 // records.
@@ -193,10 +241,11 @@ func (s *Store) Current(tenantID, agentID string) (Stored, bool, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	agentDirectory := s.agentDirectory(tenantID, agentID)
-	if err := s.checkDirectory(agentDirectory); errors.Is(err, ErrNotInstalled) {
+	agentDirectory, err := s.resolveExistingDirectory(tenantID, agentID)
+	if errors.Is(err, ErrNotInstalled) {
 		return Stored{}, false, nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return Stored{}, false, err
 	}
 	if err := privatefs.EnsureDir(agentDirectory); err != nil {
@@ -239,12 +288,38 @@ func (s *Store) RemoveAgent(tenantID, agentID string) error {
 	if err := os.RemoveAll(s.agentDirectory(tenantID, agentID)); err != nil {
 		return fmt.Errorf("remove TeamHub CLI credentials: %w", err)
 	}
+	if err := os.RemoveAll(s.legacyAgentDirectory(tenantID, agentID)); err != nil {
+		return fmt.Errorf("remove legacy TeamHub CLI credentials: %w", err)
+	}
 	return nil
 }
 
 func (s *Store) agentDirectory(tenantID, agentID string) string {
 	sum := sha256.Sum256([]byte(tenantID + "\x00" + agentID))
+	return filepath.Join(s.root, daemonBootstrapSubdir, hex.EncodeToString(sum[:])[:32])
+}
+
+func (s *Store) legacyAgentDirectory(tenantID, agentID string) string {
+	sum := sha256.Sum256([]byte(tenantID + "\x00" + agentID))
 	return filepath.Join(s.root, hex.EncodeToString(sum[:])[:32])
+}
+
+func (s *Store) resolveExistingDirectory(tenantID, agentID string) (string, error) {
+	primary := s.agentDirectory(tenantID, agentID)
+	err := s.checkDirectory(primary)
+	if err == nil {
+		return primary, nil
+	}
+	if !errors.Is(err, ErrNotInstalled) {
+		return "", err
+	}
+	legacy := s.legacyAgentDirectory(tenantID, agentID)
+	if legacyErr := s.checkDirectory(legacy); legacyErr == nil {
+		return legacy, nil
+	} else if !errors.Is(legacyErr, ErrNotInstalled) {
+		return "", legacyErr
+	}
+	return "", ErrNotInstalled
 }
 
 // checkDirectory refuses symbolic links and non-directories between the root
@@ -291,6 +366,9 @@ func (s *Store) ensureDirectory(dir string) error {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return errors.New("TeamHub CLI credential directory is invalid")
 		}
+	}
+	if err := privatefs.EnsureDir(filepath.Join(s.root, daemonBootstrapSubdir)); err != nil {
+		return fmt.Errorf("prepare TeamHub CLI bootstrap directory: %w", err)
 	}
 	if err := privatefs.EnsureDir(dir); err != nil {
 		return fmt.Errorf("prepare TeamHub CLI credential directory: %w", err)

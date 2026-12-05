@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -25,20 +28,41 @@ var (
 	// ErrProviderKeyRequired is the ErrForbidden of a connected app action
 	// before the deployment has a Composio API key.
 	ErrProviderKeyRequired = fmt.Errorf("%w until a Composio API key is added", ErrForbidden)
+	// ErrReadOnlySweepForbidden is the ErrForbidden of a write action denied
+	// because the active Run is locked to policy_mode="read_only_sweep".
+	ErrReadOnlySweepForbidden = fmt.Errorf("%w in read_only_sweep mode", ErrForbidden)
 )
 
 type targetKey struct{}
 type connectedAppKeyContextKey struct{}
+type herdrCoreToolContextKey struct{}
+
+// Target names the business resource context an Agent command operates within.
 type Target struct{ Kind, ID string }
 
-// Authorization contains current Agent authority and resolved business facts.
-// A target chooses a resource; no Runtime Context or Run identity is manufactured.
+// Authorization contains current Agent authority, verified Run security bounds,
+// and resolved business facts.
 type Authorization struct {
 	*agentcredential.Principal
 	Target                                Target
 	RoomID, ParticipantTaskID, DocumentID string
+	RunID                                 string
+	PolicyMode                            string
+	ExternalAttribution                   agentcredential.ExternalAttribution
 	PersonalKnowledgeAgentID              string
 	SponsorAccountID                      string
+}
+
+// IsExternalNonOwner reports whether this authorization originates from an
+// externally triggered non-Owner context (immutable for the Run lifecycle).
+func (a Authorization) IsExternalNonOwner() bool {
+	return a.ExternalAttribution.ExternalNonOwner
+}
+
+// IsReadOnlySweep reports whether this authorization is locked to Look Around
+// read-only sweep mode.
+func (a Authorization) IsReadOnlySweep() bool {
+	return a.PolicyMode == agentcredential.PolicyModeReadOnlySweep
 }
 
 // AllowsRoomTarget confines a Room command to the caller's Context Room, which
@@ -98,6 +122,100 @@ func ConnectedAppKeyFromContext(ctx context.Context) string {
 	return strings.TrimSpace(appKey)
 }
 
+// WithHerdrCoreTool attaches the requested herdr_core tool name so server-side
+// read_only_sweep enforcement can distinguish read-only inspections from writes.
+func WithHerdrCoreTool(ctx context.Context, toolName string) context.Context {
+	trimmed := strings.TrimSpace(toolName)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, herdrCoreToolContextKey{}, trimmed)
+}
+
+// HerdrCoreToolFromContext returns the herdr_core tool name attached by WithHerdrCoreTool.
+func HerdrCoreToolFromContext(ctx context.Context) string {
+	toolName, _ := ctx.Value(herdrCoreToolContextKey{}).(string)
+	return strings.TrimSpace(toolName)
+}
+
+// IsReadOnlyHerdrCoreTool reports whether toolName is a read-only herdr_core inspection tool.
+func IsReadOnlyHerdrCoreTool(toolName string) bool {
+	switch strings.TrimSpace(toolName) {
+	case "status", "list", "get", "read", "templates", "machines", "file_read", "doc_get":
+		return true
+	default:
+		return false
+	}
+}
+
+// ReadOnlySweepAllowed reports whether action is permitted while a Run carries
+// policy_mode="read_only_sweep". Only read-only queries and Look Around
+// suggestion submission are permitted; all other mutations fail closed.
+func ReadOnlySweepAllowed(ctx context.Context, action string) bool {
+	switch action {
+	case "create_look_around_suggestion",
+		"get_look_around_config",
+		"list_look_around_suggestions",
+		"list_routines",
+		"list_agent_templates",
+		"list_available_agents",
+		"get_agent",
+		"list_connected_apps",
+		"search_app_tools",
+		"get_personal_profile",
+		"get_account_profile",
+		"read_computer_permissions",
+		"web_search",
+		"list_mcp_servers",
+		"list_proactive_subscriptions",
+		"list_webhooks",
+		"get_webhook",
+		"list_webhook_deliveries",
+		"list_subscription_accounts",
+		"read_subscription_accounts_usage",
+		"list_external_askers",
+		"list_external_channel_bindings",
+		"list_external_conversation_links",
+		"get_document_comment_thread",
+		"search_knowledge",
+		"read_knowledge",
+		"list_tracking_items":
+		return true
+	case "call_herdr_core":
+		return IsReadOnlyHerdrCoreTool(HerdrCoreToolFromContext(ctx))
+	default:
+		return false
+	}
+}
+
+// SensitiveLegacyWriteAction reports whether action is a sensitive write
+// operation that fails closed under Stage 1 when invoked with a legacy
+// placement-bound th_agent_* token lacking a verified active server-side Run.
+func SensitiveLegacyWriteAction(action string) bool {
+	if taskContextBlocked(action) {
+		return true
+	}
+	switch action {
+	case "execute_app_tool", "prepare_external_reply", "create_look_around_suggestion":
+		return true
+	default:
+		return false
+	}
+}
+
+func isExternalChannelWriteAction(action string) bool {
+	switch action {
+	case "allow_external_asker",
+		"revoke_external_asker",
+		"upsert_external_channel_binding",
+		"delete_external_channel_binding",
+		"leave_external_thread":
+		return true
+	default:
+		return false
+	}
+}
+
 // isNonComposioAppKey reports whether appKey can be served without a Composio
 // API key (Direct Google OAuth services or local Feishu Mail).
 func isNonComposioAppKey(appKey string) bool {
@@ -118,11 +236,54 @@ type ConnectedAppAccountChecker func(ctx context.Context, tenantID, accountID, a
 // Service authorizes Agent business commands against current database facts.
 type Service struct {
 	pool                *pgxpool.Pool
+	signingKey          []byte
+	now                 func() time.Time
 	connectedApps       func() bool
 	connectedAppAccount ConnectedAppAccountChecker
 }
 
-func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
+// New constructs a Service without a Run Token signing key (durable th_agent_* only).
+func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool, now: time.Now} }
+
+// NewWithSigningKey constructs a Service configured to verify th_run_* Run Tokens.
+func NewWithSigningKey(pool *pgxpool.Pool, signingKey []byte) *Service {
+	var keyCopy []byte
+	if len(signingKey) > 0 {
+		keyCopy = append([]byte(nil), signingKey...)
+	}
+	return &Service{pool: pool, signingKey: keyCopy, now: time.Now}
+}
+
+// SetSigningKey installs the HMAC signing key used to verify th_run_* Run Tokens.
+func (s *Service) SetSigningKey(key []byte) {
+	if s == nil {
+		return
+	}
+	if len(key) == 0 {
+		s.signingKey = nil
+		return
+	}
+	s.signingKey = append([]byte(nil), key...)
+}
+
+// SetClock overrides the clock used for Run Token expiry checks in tests.
+func (s *Service) SetClock(now func() time.Time) {
+	if s == nil {
+		return
+	}
+	if now == nil {
+		s.now = time.Now
+		return
+	}
+	s.now = now
+}
+
+func (s *Service) currentTime() time.Time {
+	if s == nil || s.now == nil {
+		return time.Now()
+	}
+	return s.now()
+}
 
 // SetConnectedApps makes the connected app actions depend on configured: while
 // it reports false they are outside the allowlist. Without it they are allowed.
@@ -155,17 +316,18 @@ func (s *Service) Authorize(ctx context.Context, token, action string) (Authoriz
 	return authorization, nil
 }
 
-// AuthorizeInTx is the shared business authority entry point. Runtime Context
-// credentials only identify resource sessions and cannot authorize Agent commands.
+// AuthorizeInTx is the shared business authority entry point. It accepts
+// server-signed short-lived th_run_* Run Tokens and Stage-1 legacy th_agent_*
+// credentials; Runtime Context credentials are never accepted.
 func (s *Service) AuthorizeInTx(ctx context.Context, tx pgx.Tx, token, action string) (Authorization, error) {
-	if tx == nil || !strings.HasPrefix(token, "th_agent_") {
+	if tx == nil || (!strings.HasPrefix(token, agentcredential.RunTokenPrefix) && !strings.HasPrefix(token, "th_agent_")) {
 		return Authorization{}, ErrCredentialInvalid
 	}
 	configured := s.actionConfigured(action)
 	if !configured && (s.connectedAppAccount == nil || !supportsDirectConnectedAppAction(action)) {
 		return Authorization{}, ErrProviderKeyRequired
 	}
-	authorization, err := authorizeAgentPrincipal(ctx, tx, token, action)
+	authorization, err := authorizeAgentPrincipalWithKey(ctx, tx, s.signingKey, s.currentTime(), token, action)
 	if err != nil {
 		return Authorization{}, err
 	}
@@ -222,11 +384,19 @@ func (s *Service) checkActionConfiguredForAccount(ctx context.Context, tenantID,
 	return nil
 }
 
-func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action string) (Authorization, error) {
+func authorizeAgentPrincipalWithKey(ctx context.Context, tx pgx.Tx, signingKey []byte, now time.Time, token, action string) (Authorization, error) {
 	if !businessAction(action) {
 		return Authorization{}, ErrForbidden
 	}
-	p, err := agentcredential.AuthenticateInTx(ctx, tx, token)
+	var (
+		p   agentcredential.Principal
+		err error
+	)
+	if agentcredential.IsRunToken(token) {
+		p, err = agentcredential.AuthenticateRunTokenInTx(ctx, tx, signingKey, token, now)
+	} else {
+		p, err = agentcredential.AuthenticateInTx(ctx, tx, token)
+	}
 	if errors.Is(err, agentcredential.ErrForbidden) {
 		return Authorization{}, ErrForbidden
 	}
@@ -239,10 +409,51 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 	if p.AgentType != "general" && p.AgentType != "anotherme" {
 		return Authorization{}, ErrForbidden
 	}
-	target := TargetFromContext(ctx)
-	i := Authorization{Principal: &p, Target: target}
+
+	var (
+		target     Target
+		runID      string
+		policyMode string
+		extAttr    agentcredential.ExternalAttribution
+	)
+	if p.Run != nil {
+		// Verified th_run_* tokens are the sole source of execution context,
+		// policy_mode, RunID, and external attribution. Client headers are ignored.
+		target = Target{Kind: p.Run.ContextKind, ID: p.Run.ContextID}
+		runID = p.Run.RunID
+		policyMode = p.Run.PolicyMode
+		extAttr = p.Run.ExternalAttribution
+	} else {
+		target = TargetFromContext(ctx)
+		runID = messagecreation.RunClaim(ctx)
+		resolvedTarget, resolvedPolicy, resolvedAttr, resolveErr := resolveLegacyAgentRunContextInTx(ctx, tx, p, target, runID, action)
+		if resolveErr != nil {
+			return Authorization{}, resolveErr
+		}
+		target = resolvedTarget
+		policyMode = resolvedPolicy
+		extAttr = resolvedAttr
+	}
+
+	if policyMode == agentcredential.PolicyModeReadOnlySweep && !ReadOnlySweepAllowed(ctx, action) {
+		return Authorization{}, ErrReadOnlySweepForbidden
+	}
+
+	i := Authorization{
+		Principal:           &p,
+		Target:              target,
+		RunID:               runID,
+		PolicyMode:          policyMode,
+		ExternalAttribution: extAttr,
+	}
 	switch target.Kind {
 	case "":
+	case "look_around":
+		// Look Around sweeps are bound to a synthetic sweep run and locked to
+		// read_only_sweep; they hold no Room, Task, or Document membership.
+		if policyMode != agentcredential.PolicyModeReadOnlySweep {
+			return Authorization{}, ErrForbidden
+		}
 	case "room":
 		err = tx.QueryRow(ctx, `SELECT room.id FROM active_room_members member JOIN rooms room
  ON room.id=member.room_id AND room.tenant_id=member.tenant_id AND room.deletion_started_at IS NULL
@@ -256,7 +467,7 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
  OR EXISTS(SELECT 1 FROM work_item_access_grants grant_row WHERE grant_row.work_item_id=item.id AND grant_row.actor_id=$3)
  OR EXISTS(SELECT 1 FROM task_execution_participants participant WHERE participant.task_id=item.id
  AND participant.generation=item.task_execution_generation AND participant.actor_id=$3)) FOR SHARE OF item`, target.ID, p.TenantID, p.AgentActorID).Scan(&i.RoomID, &participant)
-		if participant {
+		if participant || (p.Run != nil && p.Run.ContextKind == agentcredential.ContextKindTask) {
 			i.ParticipantTaskID = target.ID
 		}
 	case "thread":
@@ -314,6 +525,218 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 		return Authorization{}, ErrForbidden
 	}
 	return i, nil
+}
+
+// resolveLegacyAgentRunContextInTx enforces the Stage 1 fail-closed transition
+// for legacy th_agent_* tokens. Placement-bound Computer credentials cannot
+// invoke sensitive write actions without a verified active server-side Run,
+// and whenever a Run is located, its DB context, policy_mode, and external_taint
+// override client-asserted headers.
+func resolveLegacyAgentRunContextInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	p agentcredential.Principal,
+	clientTarget Target,
+	runID, action string,
+) (Target, string, agentcredential.ExternalAttribution, error) {
+	sensitive := SensitiveLegacyWriteAction(action)
+	if runID != "" {
+		found, target, policyMode, attr, err := lookupActiveRunByIDInTx(ctx, tx, p.TenantID, p.AgentActorID, runID)
+		if err != nil {
+			return Target{}, "", agentcredential.ExternalAttribution{}, err
+		}
+		if found {
+			return target, policyMode, attr, nil
+		}
+		if sensitive || p.PlacementBound {
+			return Target{}, "", agentcredential.ExternalAttribution{}, ErrForbidden
+		}
+		return clientTarget, agentcredential.PolicyModeDefault, agentcredential.ExternalAttribution{}, nil
+	}
+
+	if p.PlacementBound && sensitive {
+		if clientTarget.Kind == "" {
+			// A placement-bound Computer token that stripped context headers is
+			// denied fail-closed on sensitive write actions.
+			if action == "create_look_around_suggestion" {
+				found, target, policyMode, err := lookupActiveLookAroundRunInTx(ctx, tx, p.TenantID, p.AgentActorID)
+				if err != nil {
+					return Target{}, "", agentcredential.ExternalAttribution{}, err
+				}
+				if found {
+					return target, policyMode, agentcredential.ExternalAttribution{}, nil
+				}
+			}
+			return Target{}, "", agentcredential.ExternalAttribution{}, ErrForbidden
+		}
+		found, target, policyMode, attr, err := lookupActiveRunForContextInTx(ctx, tx, p.TenantID, p.AgentActorID, clientTarget)
+		if err != nil {
+			return Target{}, "", agentcredential.ExternalAttribution{}, err
+		}
+		if !found {
+			return Target{}, "", agentcredential.ExternalAttribution{}, ErrForbidden
+		}
+		return target, policyMode, attr, nil
+	}
+
+	if !p.PlacementBound && isExternalChannelWriteAction(action) && clientTarget.Kind == "" {
+		return Target{}, "", agentcredential.ExternalAttribution{}, ErrForbidden
+	}
+
+	// Best-effort DB lookup for active Run taint/policy when an in-process or
+	// read-only legacy request names a Room or Task context.
+	if clientTarget.Kind == "room" || clientTarget.Kind == "task" {
+		found, target, policyMode, attr, err := lookupActiveRunForContextInTx(ctx, tx, p.TenantID, p.AgentActorID, clientTarget)
+		if err != nil {
+			return Target{}, "", agentcredential.ExternalAttribution{}, err
+		}
+		if found {
+			return target, policyMode, attr, nil
+		}
+		if clientTarget.Kind == "task" && clientTarget.ID != "" {
+			var workTaint []byte
+			tErr := tx.QueryRow(ctx, `SELECT external_taint FROM work_items WHERE id = $1 AND tenant_id = $2`, clientTarget.ID, p.TenantID).Scan(&workTaint)
+			if tErr != nil && !errors.Is(tErr, pgx.ErrNoRows) {
+				return Target{}, "", agentcredential.ExternalAttribution{}, tErr
+			}
+			if parsed := agentcredential.ParseExternalTaint(workTaint); parsed.Tainted {
+				return clientTarget, agentcredential.PolicyModeDefault, parsed.Attribution(), nil
+			}
+		}
+	}
+	return clientTarget, agentcredential.PolicyModeDefault, agentcredential.ExternalAttribution{}, nil
+}
+
+func lookupActiveRunByIDInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, agentActorID, runID string,
+) (bool, Target, string, agentcredential.ExternalAttribution, error) {
+	var (
+		runKind, runCtxID     pgtype.Text
+		execKind              string
+		roomID, taskID, docID pgtype.Text
+		policyMode            string
+		taintRaw              []byte
+	)
+	err := tx.QueryRow(ctx, `SELECT run.context_kind, run.context_id, ctx.context_kind,
+ ctx.room_id, ctx.task_id, ctx.document_id, run.policy_mode, run.external_taint
+ FROM agent_local_runs run
+ JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+ WHERE run.run_id = $1 AND ctx.tenant_id = $2 AND ctx.agent_actor_id = $3
+   AND run.status IN ('queued', 'running')`, runID, tenantID, agentActorID).Scan(
+		&runKind, &runCtxID, &execKind, &roomID, &taskID, &docID, &policyMode, &taintRaw,
+	)
+	if err == nil {
+		target := deriveRunTarget(runKind, runCtxID, execKind, roomID, taskID, docID)
+		if policyMode == "" {
+			policyMode = agentcredential.PolicyModeDefault
+		}
+		attr := agentcredential.ParseExternalTaint(taintRaw).Attribution()
+		return target.Kind != "" && target.ID != "", target, policyMode, attr, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return false, Target{}, "", agentcredential.ExternalAttribution{}, err
+	}
+	var lookAroundID string
+	err = tx.QueryRow(ctx, `SELECT run_id FROM agent_look_around_runs
+ WHERE run_id = $1 AND tenant_id = $2 AND agent_actor_id = $3
+   AND status IN ('queued', 'running')`, runID, tenantID, agentActorID).Scan(&lookAroundID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, Target{}, "", agentcredential.ExternalAttribution{}, nil
+	}
+	if err != nil {
+		return false, Target{}, "", agentcredential.ExternalAttribution{}, err
+	}
+	return true, Target{Kind: agentcredential.ContextKindLookAround, ID: lookAroundID}, agentcredential.PolicyModeReadOnlySweep, agentcredential.ExternalAttribution{}, nil
+}
+
+func lookupActiveLookAroundRunInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, agentActorID string,
+) (bool, Target, string, error) {
+	var runID string
+	err := tx.QueryRow(ctx, `SELECT run_id FROM agent_look_around_runs
+ WHERE tenant_id = $1 AND agent_actor_id = $2 AND status IN ('queued', 'running')
+ ORDER BY started_at DESC, run_id DESC LIMIT 1`, tenantID, agentActorID).Scan(&runID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, Target{}, "", nil
+	}
+	if err != nil {
+		return false, Target{}, "", err
+	}
+	return true, Target{Kind: agentcredential.ContextKindLookAround, ID: runID}, agentcredential.PolicyModeReadOnlySweep, nil
+}
+
+func lookupActiveRunForContextInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, agentActorID string,
+	target Target,
+) (bool, Target, string, agentcredential.ExternalAttribution, error) {
+	if target.Kind == agentcredential.ContextKindLookAround {
+		found, resolved, policy, err := lookupActiveLookAroundRunInTx(ctx, tx, tenantID, agentActorID)
+		return found, resolved, policy, agentcredential.ExternalAttribution{}, err
+	}
+	var (
+		runKind, runCtxID     pgtype.Text
+		execKind              string
+		roomID, taskID, docID pgtype.Text
+		policyMode            string
+		taintRaw              []byte
+	)
+	err := tx.QueryRow(ctx, `SELECT run.context_kind, run.context_id, ctx.context_kind,
+ ctx.room_id, ctx.task_id, ctx.document_id, run.policy_mode, run.external_taint
+ FROM agent_local_runs run
+ JOIN agent_execution_contexts ctx ON ctx.context_key = run.context_key
+ WHERE ctx.tenant_id = $1 AND ctx.agent_actor_id = $2
+   AND run.status IN ('queued', 'running')
+   AND (
+       (run.context_kind = $3 AND run.context_id = $4)
+       OR ($3 = 'room' AND ctx.context_kind = 'meta' AND ctx.room_id = $4)
+       OR ($3 = 'task' AND ctx.context_kind = 'alter_ego' AND ctx.task_id = $4)
+       OR ($3 = 'document' AND ctx.context_kind = 'document' AND ctx.document_id = $4)
+   )
+ ORDER BY CASE WHEN run.status = 'running' THEN 0 ELSE 1 END, run.created_at DESC, run.run_id DESC
+ LIMIT 1`, tenantID, agentActorID, target.Kind, target.ID).Scan(
+		&runKind, &runCtxID, &execKind, &roomID, &taskID, &docID, &policyMode, &taintRaw,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, Target{}, "", agentcredential.ExternalAttribution{}, nil
+	}
+	if err != nil {
+		return false, Target{}, "", agentcredential.ExternalAttribution{}, err
+	}
+	resolved := deriveRunTarget(runKind, runCtxID, execKind, roomID, taskID, docID)
+	if resolved.Kind == "" || resolved.ID == "" {
+		resolved = target
+	}
+	if policyMode == "" {
+		policyMode = agentcredential.PolicyModeDefault
+	}
+	return true, resolved, policyMode, agentcredential.ParseExternalTaint(taintRaw).Attribution(), nil
+}
+
+func deriveRunTarget(runKind, runCtxID pgtype.Text, execKind string, roomID, taskID, docID pgtype.Text) Target {
+	if runKind.Valid && runCtxID.Valid && runKind.String != "" && runCtxID.String != "" {
+		return Target{Kind: runKind.String, ID: runCtxID.String}
+	}
+	switch execKind {
+	case "meta":
+		if roomID.Valid && roomID.String != "" {
+			return Target{Kind: agentcredential.ContextKindRoom, ID: roomID.String}
+		}
+	case "alter_ego":
+		if taskID.Valid && taskID.String != "" {
+			return Target{Kind: agentcredential.ContextKindTask, ID: taskID.String}
+		}
+	case "document":
+		if docID.Valid && docID.String != "" {
+			return Target{Kind: agentcredential.ContextKindDocument, ID: docID.String}
+		}
+	}
+	return Target{}
 }
 
 // This is an API action allowlist, not a transport inventory. Each owning

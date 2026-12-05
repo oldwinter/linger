@@ -810,21 +810,35 @@ func (s *Service) authorizeExecutionWithDetails(ctx context.Context, token strin
 		}
 		connection = virtualConn
 	}
-	var attribution ExternalAttribution
-	if s.externalAttribution != nil {
-		resolved, attrErr := s.externalAttribution.ResolveExternalAttribution(
-			ctx,
-			authorization.TenantID,
-			authorization.AgentActorID,
-			authorization.RoomID,
-			authorization.ParticipantTaskID,
-		)
-		if attrErr != nil {
-			return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", unavailableError(attrErr)
-		}
-		attribution = resolved
+	attribution, err := s.resolveExecutionAttribution(ctx, authorization)
+	if err != nil {
+		return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", err
 	}
 	return connection, attribution, authorization.TenantID, nil
+}
+
+func (s *Service) resolveExecutionAttribution(ctx context.Context, authorization agentauth.Authorization) (ExternalAttribution, error) {
+	if authorization.IsExternalNonOwner() {
+		return ExternalAttribution{
+			ExternalNonOwner: true,
+			AskerDisplayName: authorization.ExternalAttribution.AskerDisplayName,
+			AgentDisplayName: authorization.ExternalAttribution.AgentDisplayName,
+		}, nil
+	}
+	if s.externalAttribution == nil {
+		return ExternalAttribution{}, nil
+	}
+	resolved, attrErr := s.externalAttribution.ResolveExternalAttribution(
+		ctx,
+		authorization.TenantID,
+		authorization.AgentActorID,
+		authorization.RoomID,
+		authorization.ParticipantTaskID,
+	)
+	if attrErr != nil {
+		return ExternalAttribution{}, unavailableError(attrErr)
+	}
+	return resolved, nil
 }
 
 // searchTools searches once per app, not per toolkit: two apps can share a

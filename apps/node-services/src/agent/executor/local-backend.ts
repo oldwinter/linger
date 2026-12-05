@@ -63,6 +63,8 @@ export interface TeamHubCliConfigurationSource {
 
 export interface TeamHubCliRunContext {
   readonly run_id?: string;
+  readonly run_token?: string;
+  readonly run_token_expires_at?: string;
   /** The Context the CLI acts for; the Computer writes it to config.json. */
   readonly scope: CliRunContextScope;
 }
@@ -98,6 +100,20 @@ export function createRuntimeTeamHubCliConfiguration(options: {
   readonly buildRunContext?: (state: {
     readonly runId?: string;
   }) => TeamHubCliRunContext;
+  /** Mints a short-lived server-signed Run Token for the active Run. */
+  readonly issueRunToken?: (
+    input: {
+      readonly runId: string;
+      readonly scope: CliRunContextScope;
+    },
+    signal: AbortSignal,
+  ) => Promise<
+    | {
+        readonly accessToken: string;
+        readonly expiresAt: string;
+      }
+    | undefined
+  >;
 }) {
   let activeRunId: string | undefined;
   const refresh = async (signal: AbortSignal): Promise<void> => {
@@ -110,9 +126,25 @@ export function createRuntimeTeamHubCliConfiguration(options: {
       input: AgentInput,
       signal: AbortSignal,
     ): Promise<AgentInput> {
-      await refresh(signal);
       const cliRunContext = options.buildRunContext?.({ runId: activeRunId });
-      return cliRunContext ? { ...input, cliRunContext } : input;
+      const [, runToken] = await Promise.all([
+        refresh(signal),
+        cliRunContext && activeRunId && options.issueRunToken
+          ? options.issueRunToken(
+              { runId: activeRunId, scope: cliRunContext.scope },
+              signal,
+            )
+          : Promise.resolve(undefined),
+      ]);
+      if (!cliRunContext) return input;
+      const resolvedRunContext: TeamHubCliRunContext = runToken
+        ? {
+            ...cliRunContext,
+            run_token: runToken.accessToken,
+            run_token_expires_at: runToken.expiresAt,
+          }
+        : cliRunContext;
+      return { ...input, cliRunContext: resolvedRunContext };
     },
     setActiveRunContext(context: ToolRunContext | null): void {
       activeRunId = context?.runId;
@@ -201,6 +233,7 @@ export interface LocalContextRuntimeGateway
   readonly inspectDetachedLocalHistory?: RunnerContextDebugInspector["inspectDetachedLocalHistory"];
   readonly inspectLocalContext?: RunnerContextDebugInspector["inspectLocalContext"];
   readonly ensureAgentCliCredential?: RunnerAgentCliCredentialController["ensureAgentCliCredential"];
+  readonly issueAgentRunToken?: RunnerAgentCliCredentialController["issueAgentRunToken"];
   readonly ensureLocalModelLoaded?: RunnerGateway["ensureLocalModelLoaded"];
 }
 
@@ -431,6 +464,27 @@ async function activateLocalContextRuntime(
           buildRunContext: (state) =>
             buildTeamHubCliRunContext({ ref: request.ref, ...state }),
           ensure: ensureCliCredential,
+          ...(options.gateway.issueAgentRunToken
+            ? {
+                issueRunToken: (
+                  input: {
+                    readonly runId: string;
+                    readonly scope: CliRunContextScope;
+                  },
+                  signal: AbortSignal,
+                ) =>
+                  options.gateway.issueAgentRunToken!({
+                    computerId: contextIdentity.computerId,
+                    tenantId: contextIdentity.tenantId,
+                    agentId: contextIdentity.agentId,
+                    workspaceGrantId: contextIdentity.workspaceGrantId,
+                    runId: input.runId,
+                    contextKind: input.scope.kind,
+                    contextId: input.scope.id,
+                    signal,
+                  }),
+              }
+            : {}),
         })
       : undefined;
     // A start or input runs with one View, so a synchronization never swaps
