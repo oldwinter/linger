@@ -7,8 +7,8 @@ import {
   Shield01Icon,
 } from "@hugeicons/core-free-icons";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useCallback, useMemo, useState } from "react";
-import { useParams } from "react-router";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useInRouterContext, useParams, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { FormFeedback } from "@/components/ui/form-feedback";
@@ -20,6 +20,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { StatusPill } from "@/components/ui/status-pill";
 import { BotFmControls } from "@/features/bot-fm/bot-fm-controls";
+import { registerBotFmExclusiveAudioListener } from "@/features/bot-fm/store";
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
 import { createTeamHubMessageContent } from "@/features/teamhub/teamhub-message-content";
@@ -29,7 +30,7 @@ import type {
   TeamHubRoutine,
 } from "@/features/teamhub/teamhub-types";
 import { getLanguage } from "@/i18n/language";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { createVoiceCompanionClient, type VoiceCompanionClient } from "./api";
 import { CommutePodcastPlayer } from "./commute-podcast-player";
@@ -63,6 +64,13 @@ import { voiceCompanionStrings as m } from "./voice-companion.messages";
 
 type PrimaryWorkspaceTab = "briefing" | "bot-fm" | "studio";
 
+function parseWorkspaceTab(raw: string | null): PrimaryWorkspaceTab {
+  if (raw === "bot-fm" || raw === "studio" || raw === "briefing") {
+    return raw;
+  }
+  return "briefing";
+}
+
 type ServerBriefingContext =
   components["schemas"]["VoiceCompanionBriefingContextResponse"];
 
@@ -83,8 +91,7 @@ export interface VoiceCompanionPageProps {
   ) => Promise<BargeInReceipt | void> | BargeInReceipt | void;
 }
 
-const DEFAULT_BRIEFING_INPUT: BriefingInput = {
-  dateLabel: "Today",
+const EMPTY_BRIEFING_INPUT: BriefingInput = {
   awayRecap: [],
   calendarEvents: [],
   meetingFollowUps: [],
@@ -123,8 +130,9 @@ function countsFromInput(input: BriefingInput): BriefingContextCounts {
 function mapServerBriefingContext(
   ctx: ServerBriefingContext,
 ): HydratedBriefingContext {
+  const trimmedDateLabel = ctx.date_label?.trim();
   const input: BriefingInput = {
-    dateLabel: ctx.date_label || DEFAULT_BRIEFING_INPUT.dateLabel,
+    ...(trimmedDateLabel ? { dateLabel: trimmedDateLabel } : {}),
     ...(ctx.listener_name ? { listenerName: ctx.listener_name } : {}),
     awayRecap: ctx.away_recap.map((item) => ({
       roomName: item.room_name,
@@ -177,9 +185,10 @@ function mapServerBriefingContext(
 function mapPocketNotesFallback(
   page: TeamHubPocketNotePage,
 ): HydratedBriefingContext {
+  const trimmedDateLabel = page.today?.trim();
   const input: BriefingInput = {
-    ...DEFAULT_BRIEFING_INPUT,
-    dateLabel: page.today || DEFAULT_BRIEFING_INPUT.dateLabel,
+    ...EMPTY_BRIEFING_INPUT,
+    ...(trimmedDateLabel ? { dateLabel: trimmedDateLabel } : {}),
     pocketNotes: page.items
       .filter((item) => item.text.trim().length > 0)
       .slice(0, 5)
@@ -212,18 +221,20 @@ function formatError(error: unknown): string | null {
   return errorMessage(error);
 }
 
-/**
- * Lazy-loadable Bot FM & Offline Voice Companion page combining the Daily
- * Commute Briefing Podcast Player, Bot FM Three-Track Radio controls, Local
- * Voice Cloning Studio, and Private Live Meeting Coach Sidebar.
- */
-export function VoiceCompanionPage({
+interface VoiceCompanionPageContentProps extends VoiceCompanionPageProps {
+  readonly activeTab: PrimaryWorkspaceTab;
+  readonly onSelectTab: (nextTab: PrimaryWorkspaceTab) => void;
+}
+
+function VoiceCompanionPageContent({
+  activeTab,
   briefingInput: briefingInputProp,
   client: clientProp,
   onBargeInHandoff,
+  onSelectTab,
   scope: scopeProp,
-}: VoiceCompanionPageProps = {}) {
-  const t = useT();
+}: VoiceCompanionPageContentProps) {
+  const { language, t } = useTranslation();
   const runtime = useOptionalTeamHubRuntime();
   const queryClient = useQueryClient();
   const params = useParams();
@@ -233,7 +244,6 @@ export function VoiceCompanionPage({
     () => clientProp ?? createVoiceCompanionClient(),
     [clientProp],
   );
-  const [activeTab, setActiveTab] = useState<PrimaryWorkspaceTab>("briefing");
   const [handoffError, setHandoffError] = useState<string | null>(null);
   const [bargeInReceipt, setBargeInReceipt] = useState<BargeInReceipt | null>(
     null,
@@ -383,16 +393,30 @@ export function VoiceCompanionPage({
     },
   });
 
+  const defaultDateLabel = t(m.defaultDateLabel);
+  const briefingLocale = language.toLowerCase().startsWith("zh") ? "zh" : "en";
+
   const briefingInput = useMemo<BriefingInput>(() => {
-    if (briefingInputProp) return briefingInputProp;
-    return briefingContextQuery.data?.input ?? DEFAULT_BRIEFING_INPUT;
-  }, [briefingContextQuery.data, briefingInputProp]);
+    const base =
+      briefingInputProp ??
+      briefingContextQuery.data?.input ??
+      EMPTY_BRIEFING_INPUT;
+    return {
+      ...base,
+      dateLabel: base.dateLabel?.trim() || defaultDateLabel,
+      locale: base.locale ?? briefingLocale,
+    };
+  }, [
+    briefingContextQuery.data,
+    briefingInputProp,
+    briefingLocale,
+    defaultDateLabel,
+  ]);
 
   const contextCounts = useMemo<BriefingContextCounts>(() => {
     if (briefingInputProp) return countsFromInput(briefingInputProp);
     return (
-      briefingContextQuery.data?.counts ??
-      countsFromInput(DEFAULT_BRIEFING_INPUT)
+      briefingContextQuery.data?.counts ?? countsFromInput(EMPTY_BRIEFING_INPUT)
     );
   }, [briefingContextQuery.data, briefingInputProp]);
 
@@ -472,6 +496,7 @@ export function VoiceCompanionPage({
           return fallbackReceipt;
         } catch (fallbackError) {
           setHandoffError(errorMessage(fallbackError));
+          throw fallbackError;
         }
       }
     },
@@ -511,6 +536,47 @@ export function VoiceCompanionPage({
   const controlPlayback = usePlaybackControlMutation(client, scope);
   const toggleQuietMode = useToggleCoachQuietModeMutation(client, scope);
   const pinCoachCard = usePinCoachCardMutation(client, scope);
+
+  const backgroundBriefingRef = useRef<{
+    readonly activeTab: PrimaryWorkspaceTab;
+    readonly briefingId: string | null;
+    readonly isPlaying: boolean;
+    readonly pauseBriefing: (briefingId: string) => void;
+  }>({
+    activeTab,
+    briefingId: briefingQuery.data?.briefing?.manifest.id ?? null,
+    isPlaying: briefingQuery.data?.briefing?.playback.kind === "playing",
+    pauseBriefing: (briefingId) => {
+      controlPlayback.mutate({ briefingId, command: { action: "pause" } });
+    },
+  });
+
+  useEffect(() => {
+    backgroundBriefingRef.current = {
+      activeTab,
+      briefingId: briefingQuery.data?.briefing?.manifest.id ?? null,
+      isPlaying: briefingQuery.data?.briefing?.playback.kind === "playing",
+      pauseBriefing: (briefingId) => {
+        controlPlayback.mutate({ briefingId, command: { action: "pause" } });
+      },
+    };
+  }, [activeTab, briefingQuery.data?.briefing, controlPlayback]);
+
+  // When the user starts Bot FM from another tab while the briefing session is
+  // marked playing, pause the briefing session so returning to the Briefing tab
+  // never auto-resumes over Bot FM.
+  useEffect(() => {
+    return registerBotFmExclusiveAudioListener(() => {
+      const current = backgroundBriefingRef.current;
+      if (
+        current.activeTab !== "briefing" &&
+        current.isPlaying &&
+        current.briefingId
+      ) {
+        current.pauseBriefing(current.briefingId);
+      }
+    });
+  }, []);
 
   const workspaceTabs: readonly SegmentedTab<PrimaryWorkspaceTab>[] = [
     {
@@ -580,6 +646,7 @@ export function VoiceCompanionPage({
   }
 
   async function handleGenerateBriefing(style: BriefingPodcastStyle) {
+    setHandoffError(null);
     setBargeInReceipt(null);
     await generateBriefing.mutateAsync({
       style,
@@ -656,7 +723,7 @@ export function VoiceCompanionPage({
             <SegmentedTabs
               items={workspaceTabs}
               label={t(m.pageTitle)}
-              onChange={(next) => setActiveTab(next)}
+              onChange={onSelectTab}
               value={activeTab}
             />
 
@@ -678,7 +745,10 @@ export function VoiceCompanionPage({
                 }
                 morningRoutine={morningRoutineState}
                 onBargeInHandoff={resolvedBargeInHandoff}
-                onClearBargeInReceipt={() => setBargeInReceipt(null)}
+                onClearBargeInReceipt={() => {
+                  setBargeInReceipt(null);
+                  setHandoffError(null);
+                }}
                 onControlPlayback={handleControlPlayback}
                 onGenerateBriefing={handleGenerateBriefing}
                 onScheduleMorningRoutine={
@@ -733,6 +803,67 @@ export function VoiceCompanionPage({
         </div>
       )}
     </div>
+  );
+}
+
+function RouterAwareVoiceCompanionPage(props: VoiceCompanionPageProps) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab = parseWorkspaceTab(searchParams.get("tab"));
+  const handleSelectTab = useCallback(
+    (nextTab: PrimaryWorkspaceTab) => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (nextTab === "briefing") {
+            next.delete("tab");
+          } else {
+            next.set("tab", nextTab);
+          }
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
+  return (
+    <VoiceCompanionPageContent
+      {...props}
+      activeTab={activeTab}
+      onSelectTab={handleSelectTab}
+    />
+  );
+}
+
+function StandaloneVoiceCompanionPage(props: VoiceCompanionPageProps) {
+  const [activeTab, setActiveTab] = useState<PrimaryWorkspaceTab>(() =>
+    typeof window !== "undefined"
+      ? parseWorkspaceTab(
+          new URLSearchParams(window.location.search).get("tab"),
+        )
+      : "briefing",
+  );
+  return (
+    <VoiceCompanionPageContent
+      {...props}
+      activeTab={activeTab}
+      onSelectTab={setActiveTab}
+    />
+  );
+}
+
+/**
+ * Lazy-loadable Bot FM & Briefing workspace combining the Daily Commute
+ * Briefing Podcast Player, Bot FM Three-Track Radio controls, Local Voice
+ * Cloning Studio, and Private Live Meeting Coach Sidebar.
+ */
+export function VoiceCompanionPage(props: VoiceCompanionPageProps = {}) {
+  const inRouter = useInRouterContext();
+  return inRouter ? (
+    <RouterAwareVoiceCompanionPage {...props} />
+  ) : (
+    <StandaloneVoiceCompanionPage {...props} />
   );
 }
 

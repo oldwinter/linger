@@ -87,6 +87,7 @@ export interface BriefingHighlight {
 export interface BriefingInput {
   readonly dateLabel?: string;
   readonly listenerName?: string;
+  readonly locale?: string;
   readonly awayRecap: readonly BriefingAwayRecapItem[];
   readonly calendarEvents: readonly BriefingCalendarEvent[];
   readonly meetingFollowUps: readonly BriefingMeetingFollowUp[];

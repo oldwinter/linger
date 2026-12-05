@@ -7,7 +7,7 @@ import {
   VolumeHighIcon,
   VolumeMute01Icon,
 } from "@hugeicons/core-free-icons";
-import { Link } from "react-router";
+import { Link, useLocation } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
 import type { TeamHubRoomListItem } from "@/features/teamhub/teamhub-types";
@@ -42,6 +42,7 @@ export function BotFmMiniBar({
   tenantId,
 }: BotFmMiniBarProps) {
   const t = useT();
+  const location = useLocation();
   const botFm = useBotFmState();
 
   useBotFmEvents({
@@ -50,11 +51,20 @@ export function BotFmMiniBar({
     needsYouCount,
   });
 
-  if (!botFm.enabled && botFm.barDismissed) {
+  const shouldShowBar =
+    botFm.enabled ||
+    botFm.audioStatus === "suspended" ||
+    (botFm.hasActiveSession && !botFm.barDismissed);
+  if (!shouldShowBar) {
     return null;
   }
 
-  const briefingHref = `/t/${encodeURIComponent(tenantId)}/briefing`;
+  const briefingBasePath = `/t/${encodeURIComponent(tenantId)}/briefing`;
+  const briefingHref = `${briefingBasePath}?tab=bot-fm`;
+  const normalizedPathname = location.pathname.replace(/\/+$/u, "");
+  const isOnBriefingPage =
+    normalizedPathname === briefingBasePath ||
+    normalizedPathname === `/t/${tenantId}/briefing`;
 
   const statusText =
     botFm.audioStatus === "suspended"
@@ -67,7 +77,9 @@ export function BotFmMiniBar({
             ? t(m.statusMuted)
             : botFm.enabled
               ? (botFm.lastEvent?.label ?? t(m.statusOnAir))
-              : t(m.statusOff);
+              : botFm.hasActiveSession
+                ? t(m.statusPaused)
+                : t(m.statusOff);
 
   return (
     <section
@@ -127,13 +139,15 @@ export function BotFmMiniBar({
         )}
       </div>
 
-      <Link
-        className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
-        to={briefingHref}
-      >
-        <span>{t(m.openFullView)}</span>
-        <Icon icon={ArrowRight01Icon} size={12} />
-      </Link>
+      {!isOnBriefingPage ? (
+        <Link
+          className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+          to={briefingHref}
+        >
+          <span>{t(m.openFullView)}</span>
+          <Icon icon={ArrowRight01Icon} size={12} />
+        </Link>
+      ) : null}
 
       {!botFm.enabled ? (
         <button
