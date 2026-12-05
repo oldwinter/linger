@@ -174,10 +174,12 @@ func (s *AppStore) ClearLiveActivityGrant(ctx context.Context, tokenKind string)
 
 // SwitchHostByRelayOrID switches the active host asynchronously when hostID
 // matches a different saved host's profile ID or 32-char Relay Host ID.
-func (s *AppStore) SwitchHostByRelayOrID(ctx context.Context, hostID string) bool {
+// It returns (true, targetProfileID) when an asynchronous host switch was
+// started so callers can defer deep-link dispatch until the new host connects.
+func (s *AppStore) SwitchHostByRelayOrID(ctx context.Context, hostID string) (bool, string) {
 	target := strings.TrimSpace(hostID)
 	if target == "" {
-		return false
+		return false, ""
 	}
 	lowerTarget := strings.ToLower(target)
 	for _, host := range s.cfg.Hosts() {
@@ -187,12 +189,12 @@ func (s *AppStore) SwitchHostByRelayOrID(ctx context.Context, hostID string) boo
 				go func(id string) {
 					_ = s.ConnectHost(ctx, id)
 				}(host.ID)
-				return true
+				return true, host.ID
 			}
-			return false
+			return false, host.ID
 		}
 	}
-	return false
+	return false, ""
 }
 
 // QueueQuickAsk persists an offline Quick-Talk utterance into the SQLite outbox

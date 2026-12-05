@@ -51,6 +51,8 @@ var (
 	ErrEmptyRecording = errors.New("quicktalk: empty audio recording")
 	// ErrEmptyTranscript indicates local ASR returned an empty transcript.
 	ErrEmptyTranscript = errors.New("quicktalk: empty transcript")
+	// ErrVoiceCallActive indicates Quick-Talk audio capture is blocked while a Live Voice call owns audio focus.
+	ErrVoiceCallActive = errors.New("quicktalk: live voice call is active")
 )
 
 // Snapshot is an immutable thread-safe view of the Quick-Talk Intercom state.
@@ -80,6 +82,7 @@ type Deps struct {
 	Store              *state.AppStore
 	Audio              voicecore.AudioDevice
 	Permissions        voicecore.MicPermissionProvider
+	IsVoiceCallActive  func() bool
 	OnOpenRoom         func(roomID string)
 	ShowToast          func(string)
 	IdleDismissTimeout time.Duration
@@ -89,14 +92,15 @@ type Deps struct {
 
 // Screen owns the Quick-Talk / Lock-Screen Intercom modal sheet and audio lifecycle.
 type Screen struct {
-	store       *state.AppStore
-	audio       voicecore.AudioDevice
-	perms       voicecore.MicPermissionProvider
-	onOpenRoom  func(roomID string)
-	showToast   func(string)
-	idleTimeout time.Duration
-	chunkDur    time.Duration
-	askTimeout  int
+	store             *state.AppStore
+	audio             voicecore.AudioDevice
+	perms             voicecore.MicPermissionProvider
+	isVoiceCallActive func() bool
+	onOpenRoom        func(roomID string)
+	showToast         func(string)
+	idleTimeout       time.Duration
+	chunkDur          time.Duration
+	askTimeout        int
 
 	mu                sync.Mutex
 	closed            bool
@@ -157,19 +161,24 @@ func New(deps Deps) *Screen {
 		askTimeout = api.DefaultQuickAskTimeoutMs
 	}
 	return &Screen{
-		store:       deps.Store,
-		audio:       audioDev,
-		perms:       perms,
-		onOpenRoom:  deps.OnOpenRoom,
-		showToast:   deps.ShowToast,
-		idleTimeout: idleTimeout,
-		chunkDur:    chunkDur,
-		askTimeout:  askTimeout,
+		store:             deps.Store,
+		audio:             audioDev,
+		perms:             perms,
+		isVoiceCallActive: deps.IsVoiceCallActive,
+		onOpenRoom:        deps.OnOpenRoom,
+		showToast:         deps.ShowToast,
+		idleTimeout:       idleTimeout,
+		chunkDur:          chunkDur,
+		askTimeout:        askTimeout,
 		snap: Snapshot{
 			Beat:   BeatIdle,
 			Source: api.QuickAskSourceMobile,
 		},
 	}
+}
+
+func (s *Screen) voiceCallActive() bool {
+	return s.isVoiceCallActive != nil && s.isVoiceCallActive()
 }
 
 func (s *Screen) notifyStore() {
@@ -406,6 +415,20 @@ func (s *Screen) StartListening(ctx context.Context) error {
 	cleanupRec()
 	cleanupPlay()
 	cleanupReq()
+
+	if s.voiceCallActive() {
+		s.mu.Lock()
+		s.snap.Beat = BeatListening
+		s.snap.Recording = false
+		s.snap.ErrorCode = "VOICE_CALL_ACTIVE"
+		s.snap.ErrorText = i18n.T("quicktalk.err.voice_call_active")
+		if s.open {
+			s.armIdleTimerLocked()
+		}
+		s.mu.Unlock()
+		s.notifyStore()
+		return ErrVoiceCallActive
+	}
 
 	if err := s.ensureMicPermission(ctx); err != nil {
 		s.mu.Lock()
@@ -706,10 +729,11 @@ func (s *Screen) SubmitText(ctx context.Context, utterance string) (api.TenantQu
 		return s.queueOfflineAndShowMacAsleep(reqCtx, gen, utt, source)
 	}
 
+	includeAudio := !s.voiceCallActive()
 	resp, err := cl.SubmitQuickAsk(reqCtx, tid, api.TenantQuickAskRequest{
 		Utterance:    utt,
 		Source:       source,
-		IncludeAudio: true,
+		IncludeAudio: includeAudio,
 		TimeoutMs:    s.askTimeout,
 	})
 	if err != nil {
@@ -849,6 +873,17 @@ func (s *Screen) playReplyWAV(wav voicecore.WAVAudio) {
 	cleanupPrev := s.stopPlaybackOnly()
 	cleanupPrev()
 
+	if s.voiceCallActive() {
+		s.mu.Lock()
+		s.snap.AudioPlaying = false
+		if s.open {
+			s.armIdleTimerLocked()
+		}
+		s.mu.Unlock()
+		s.notifyStore()
+		return
+	}
+
 	s.mu.Lock()
 	if s.closed || !s.open {
 		s.mu.Unlock()
@@ -944,14 +979,13 @@ func (s *Screen) playReplyWAV(wav voicecore.WAVAudio) {
 }
 
 // FlushQueue triggers immediate delivery of persisted offline Quick-Talk items when online.
+// DrainQuickAskOutbox already invokes AppStore's onQuickAskFlushed toast callback,
+// so FlushQueue does not emit a duplicate toast here.
 func (s *Screen) FlushQueue(ctx context.Context) (int, error) {
 	if s.store == nil {
 		return 0, nil
 	}
 	sent, err := s.store.DrainQuickAskOutbox(ctx)
-	if sent > 0 && s.showToast != nil {
-		s.showToast(i18n.Tf("quicktalk.toast_flushed", map[string]any{"count": sent}))
-	}
 	s.notifyStore()
 	return sent, err
 }
@@ -1115,12 +1149,17 @@ func (s *Screen) ViewBody(c *ui.Context, appSnap state.Snapshot) {
 		contentMaxW = m.ReadableMaxWidth
 	}
 
+	voiceBusy := s.voiceCallActive()
+
 	ui.Column(c).FillWidth().Grow(1).Basis(0).Children(func() {
 		ui.Scroll(c.Key("quicktalk_scroll")).FillWidth().Grow(1).Basis(0).Children(func() {
 			layout.ReadableWrap(c, contentMaxW, func() {
 				ui.Column(c).FillWidth().Padding(12, 16, 18, 16).Gap(12).Children(func() {
 					s.viewHeader(c, qs)
 					s.viewPendingQueueStrip(c, appSnap, qs.PendingQueueCount)
+					if voiceBusy && qs.ErrorCode != "VOICE_CALL_ACTIVE" {
+						components.StatusBanner(c, components.ToneInfo, i18n.T("quicktalk.err.voice_call_active"), "", nil)
+					}
 					if qs.ErrorText != "" {
 						components.StatusBanner(c, components.ToneWarning, qs.ErrorText, "", nil)
 					}
@@ -1133,7 +1172,7 @@ func (s *Screen) ViewBody(c *ui.Context, appSnap state.Snapshot) {
 		layout.ReadableWrap(c, contentMaxW, func() {
 			ui.Column(c).FillWidth().Padding(10, 16, dockBottomPad, 16).Gap(8).
 				Background(t.Surface).BorderWidth(0.5, 0, 0, 0).BorderColor(ex.Divider).Shrink(0).Children(func() {
-				s.viewBottomDock(c, qs)
+				s.viewBottomDock(c, qs, voiceBusy)
 			})
 		})
 	})
@@ -1141,7 +1180,7 @@ func (s *Screen) ViewBody(c *ui.Context, appSnap state.Snapshot) {
 
 func (s *Screen) viewHeader(c *ui.Context, qs Snapshot) {
 	t := c.Theme()
-	beatLbl, beatTone := beatBadge(qs.Beat)
+	beatLbl, beatTone := beatBadge(qs)
 
 	ui.Column(c).FillWidth().Gap(6).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
@@ -1278,7 +1317,7 @@ func (s *Screen) viewBeatBody(c *ui.Context, qs Snapshot) {
 	}
 }
 
-func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot) {
+func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot, voiceBusy bool) {
 	switch qs.Beat {
 	case BeatConnectingMac:
 		ui.Row(c).FillWidth().Gap(8).Children(func() {
@@ -1365,9 +1404,9 @@ func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot) {
 		}
 
 		ui.Column(c).FillWidth().Gap(8).Children(func() {
-			micBtn := components.PrimaryTouchButton(c, i18n.T("quicktalk.btn.start_listen"), false)
+			micBtn := components.PrimaryTouchButton(c, i18n.T("quicktalk.btn.start_listen"), voiceBusy)
 			micBtn.FillWidth().MinHeight(primaryTalkButtonMinHeight)
-			if micBtn.Clicked() {
+			if micBtn.Clicked() && !voiceBusy {
 				components.HapticLight()
 				s.launchAsync(func() {
 					_ = s.StartListening(context.Background())
@@ -1393,8 +1432,8 @@ func (s *Screen) viewBottomDock(c *ui.Context, qs Snapshot) {
 	}
 }
 
-func beatBadge(b Beat) (string, components.Tone) {
-	switch b {
+func beatBadge(qs Snapshot) (string, components.Tone) {
+	switch qs.Beat {
 	case BeatConnectingMac:
 		return i18n.T("quicktalk.beat.connecting"), components.ToneInfo
 	case BeatSpeaking:
@@ -1402,7 +1441,10 @@ func beatBadge(b Beat) (string, components.Tone) {
 	case BeatQueued:
 		return i18n.T("quicktalk.beat.queued"), components.ToneWarning
 	default:
-		return i18n.T("quicktalk.beat.listening"), components.ToneBrand
+		if qs.Recording {
+			return i18n.T("quicktalk.beat.listening"), components.ToneBrand
+		}
+		return i18n.T("quicktalk.beat.ready"), components.ToneNeutral
 	}
 }
 

@@ -76,6 +76,12 @@ type Shell struct {
 	biometricAvail       biometrics.Kind
 	authenticateFn       func(context.Context, string) error
 
+	// Deferred cross-host deep link held until SwitchHostByRelayOrID finishes
+	// connecting and resetScreensForHostChange completes on the target host.
+	deferredDeepLink string
+	deferredHostID   string
+	deferredAt       time.Time
+
 	// Quick Host Switcher & Paired Device Revocation sheet state.
 	hostSwitcherOpen    bool
 	hostSwitcherBusy    bool
@@ -226,7 +232,10 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		ShowToast:  s.ShowToast,
 	})
 	s.quickTalkScr = quicktalk.New(quicktalk.Deps{
-		Store:      store,
+		Store: store,
+		IsVoiceCallActive: func() bool {
+			return s.voiceScr != nil && s.voiceScr.IsCallActive()
+		},
 		OnOpenRoom: s.OpenRoom,
 		ShowToast:  s.ShowToast,
 	})
@@ -436,15 +445,36 @@ func (s *Shell) OpenApprovalFocus(decisionID, roomID string) {
 }
 
 // HandleDeepLink parses and dispatches a lingerx:// or linger:// URI inside Shell.
-// Returns true when the URI was recognized and routed.
+// When the URI targets a different saved host, it initiates the host switch and
+// defers dispatch until the new host connects and host-scoped screens finish resetting.
 func (s *Shell) HandleDeepLink(rawURL string) bool {
 	link, err := deeplink.Parse(rawURL)
 	if err != nil {
 		return false
 	}
 	if link.HostID != "" && link.Kind != deeplink.KindPair {
-		s.store.SwitchHostByRelayOrID(s.shellCtx, link.HostID)
+		switching, targetHostID := s.store.SwitchHostByRelayOrID(s.shellCtx, link.HostID)
+		snap := s.store.Snapshot()
+		waitingConnect := targetHostID != "" && snap.Phase == state.PhaseConnecting && snap.TenantID == ""
+		if switching || waitingConnect {
+			s.mu.Lock()
+			s.deferredDeepLink = link.RawURI
+			s.deferredHostID = targetHostID
+			s.deferredAt = time.Now()
+			s.mu.Unlock()
+			s.store.Notify()
+			return true
+		}
 	}
+	s.mu.Lock()
+	s.deferredDeepLink = ""
+	s.deferredHostID = ""
+	s.deferredAt = time.Time{}
+	s.mu.Unlock()
+	return s.dispatchParsedDeepLink(link)
+}
+
+func (s *Shell) dispatchParsedDeepLink(link deeplink.Link) bool {
 	switch link.Kind {
 	case deeplink.KindPair:
 		s.store.SetPendingPairURI(link.RawURI)
@@ -465,6 +495,37 @@ func (s *Shell) HandleDeepLink(rawURL string) bool {
 	default:
 		return false
 	}
+}
+
+func (s *Shell) consumeReadyDeferredDeepLink(snap state.Snapshot) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.deferredDeepLink == "" {
+		return ""
+	}
+	if !s.deferredAt.IsZero() && time.Since(s.deferredAt) > 20*time.Second {
+		s.deferredDeepLink = ""
+		s.deferredHostID = ""
+		s.deferredAt = time.Time{}
+		return ""
+	}
+	if snap.ActiveHost == nil {
+		return ""
+	}
+	if s.deferredHostID != "" && snap.ActiveHost.ID != s.deferredHostID {
+		return ""
+	}
+	if snap.Phase == state.PhaseConnecting {
+		return ""
+	}
+	if snap.Phase == state.PhaseConnected && snap.TenantID == "" {
+		return ""
+	}
+	uri := s.deferredDeepLink
+	s.deferredDeepLink = ""
+	s.deferredHostID = ""
+	s.deferredAt = time.Time{}
+	return uri
 }
 
 // OpenBriefing presents the Bot FM & Commute Briefing player sheet.
@@ -882,15 +943,27 @@ func (s *Shell) maybeSyncTabsForConnection(snap state.Snapshot) {
 func (s *Shell) View(c *ui.Context) {
 	s.store.DrainUI()
 	snap := s.store.Snapshot()
+	// Sync connection & reset host-scoped screens BEFORE dispatching deep links so
+	// a cross-host switch never wipes out the newly opened Approval Focus or Quick-Talk sheet.
+	s.maybeSyncTabsForConnection(snap)
+	s.store.DrainUI()
+	snap = s.store.Snapshot()
 	// Consume queued lingerx:// deep links only once unlocked so incoming
 	// approval or talk links never bypass the Biometric Lock Gate.
-	if !snap.BiometricLocked && snap.PendingDeepLink != "" {
-		if pendingURI := s.store.ConsumePendingDeepLink(); pendingURI != "" {
-			s.HandleDeepLink(pendingURI)
-			snap = s.store.Snapshot()
+	if !snap.BiometricLocked {
+		if deferredURI := s.consumeReadyDeferredDeepLink(snap); deferredURI != "" {
+			if link, err := deeplink.Parse(deferredURI); err == nil {
+				s.dispatchParsedDeepLink(link)
+				snap = s.store.Snapshot()
+			}
+		}
+		if snap.PendingDeepLink != "" {
+			if pendingURI := s.store.ConsumePendingDeepLink(); pendingURI != "" {
+				s.HandleDeepLink(pendingURI)
+				snap = s.store.Snapshot()
+			}
 		}
 	}
-	s.maybeSyncTabsForConnection(snap)
 	livePath := s.store.Routers[state.TabLive].Path()
 	if snap.ActiveTab != state.TabLive || livePath != "/live" {
 		s.stopLiveTelemetry()

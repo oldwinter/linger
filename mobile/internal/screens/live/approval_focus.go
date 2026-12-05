@@ -52,6 +52,7 @@ func (ctl *Controller) OpenApprovalFocus(decisionID, roomID string) {
 		ctl.focusBusyAction = ""
 		ctl.focusErr = ""
 		ctl.focusTriageKey = ""
+		ctl.focusTriageEnrichKey = ""
 		ctl.focusTriage = nil
 		ctl.focusRefreshTried = false
 	}
@@ -149,33 +150,47 @@ func (ctl *Controller) triageFocusedCard(card api.DecisionRequestedMessageCard) 
 		ctl.mu.Unlock()
 		return res
 	}
+	// Run millisecond-level deterministic triage synchronously on frame 1 so the UI
+	// thread never stalls on local-model bridge inference while preserving the high-risk floor.
+	fast := edgemodel.TriageTeamHubDecisionFast(card)
+	cp := fast
+	ctl.focusTriageKey = key
+	ctl.focusTriage = &cp
+	shouldEnrich := ctl.focusTriageEnrichKey != key
+	if shouldEnrich {
+		ctl.focusTriageEnrichKey = key
+	}
 	ctl.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), approvalFocusTriageTimeout)
-	defer cancel()
-
-	var res edgemodel.DecisionTriageResult
-	if em := ctl.store.EdgeModel(); em != nil {
-		if computed, err := em.TriageTeamHubDecision(ctx, card); err == nil {
-			res = computed
-		} else {
-			res = edgemodel.DecisionTriageResult{Risk: edgemodel.RiskReview, Score: 50}
-		}
-	} else {
-		emFallback := edgemodel.New(ctl.store.Snapshot().Prefs.EdgeAI)
-		if computed, err := emFallback.TriageTeamHubDecision(ctx, card); err == nil {
-			res = computed
-		} else {
-			res = edgemodel.DecisionTriageResult{Risk: edgemodel.RiskReview, Score: 50}
+	if shouldEnrich {
+		if em := ctl.store.EdgeModel(); em != nil {
+			go func(targetKey string, targetCard api.DecisionRequestedMessageCard, baseline edgemodel.DecisionTriageResult) {
+				ctx, cancel := context.WithTimeout(context.Background(), approvalFocusTriageTimeout)
+				defer cancel()
+				enriched, err := em.TriageTeamHubDecision(ctx, targetCard)
+				if err != nil {
+					return
+				}
+				// Never allow async enrichment to downgrade a deterministic high-risk floor.
+				if baseline.Risk == edgemodel.RiskHigh && enriched.Risk != edgemodel.RiskHigh {
+					enriched.Risk = edgemodel.RiskHigh
+					if enriched.Score < baseline.Score {
+						enriched.Score = baseline.Score
+					}
+				}
+				ctl.mu.Lock()
+				if !ctl.approvalFocusOpen || ctl.focusTriageKey != targetKey {
+					ctl.mu.Unlock()
+					return
+				}
+				next := enriched
+				ctl.focusTriage = &next
+				ctl.mu.Unlock()
+				ctl.store.Notify()
+			}(key, card, fast)
 		}
 	}
-
-	ctl.mu.Lock()
-	ctl.focusTriageKey = key
-	cp := res
-	ctl.focusTriage = &cp
-	ctl.mu.Unlock()
-	return res
+	return fast
 }
 
 func (ctl *Controller) viewApprovalFocusSheet(c *ui.Context, snap state.Snapshot) {
@@ -324,20 +339,10 @@ func (ctl *Controller) viewApprovalFocusBody(c *ui.Context, snap state.Snapshot)
 						}
 					})
 
-					// High-Risk anti-blind-approve inspection gate.
+					// High-Risk anti-blind-approve inspection gate: full details stay hidden until
+					// the user explicitly taps "Inspect full details" in the pinned bottom dock.
 					if triage.Risk == edgemodel.RiskHigh {
-						if !inspected {
-							inspectBtn := components.SecondaryTouchButton(c, i18n.T("handoff.approval.inspect_btn"), false)
-							inspectBtn.FillWidth()
-							if inspectBtn.Clicked() {
-								components.HapticLight()
-								ctl.mu.Lock()
-								ctl.focusDetailsInspected = true
-								ctl.focusErr = ""
-								ctl.mu.Unlock()
-								ctl.store.Notify()
-							}
-						} else {
+						if inspected {
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 								components.StatusDotPill(c, i18n.T("handoff.approval.details_inspected"), components.ToneInfo)
 							})
@@ -521,18 +526,30 @@ func (ctl *Controller) viewApprovalFocusDock(
 
 	ui.Row(c).FillWidth().Gap(8).Children(func() {
 		if triage.Risk == edgemodel.RiskHigh {
-			approveLbl := i18n.T("handoff.approval.verify_approve_btn")
 			if !inspected {
-				approveLbl = i18n.T("handoff.approval.inspect_first_btn")
-			} else if busyAction == "approve" {
-				approveLbl = i18n.T("decision.approving")
-			}
-			// Anti-blind-approve: single-tap approval is disabled until details are inspected AND verified.
-			verifyBtn := components.PrimaryTouchButton(c, approveLbl, busy || !inspected)
-			verifyBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
-			if verifyBtn.Clicked() && inspected && !busy {
-				components.HapticWarning()
-				ctl.triggerHighRiskBiometricApprove(item)
+				// Anti-blind-approve: primary dock CTA is directly tappable on small screens,
+				// but ONLY expands full details — never submits approval or biometrics!
+				inspectBtn := components.PrimaryTouchButton(c, i18n.T("handoff.approval.inspect_btn"), busy)
+				inspectBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
+				if inspectBtn.Clicked() && !busy {
+					components.HapticLight()
+					ctl.mu.Lock()
+					ctl.focusDetailsInspected = true
+					ctl.focusErr = ""
+					ctl.mu.Unlock()
+					ctl.store.Notify()
+				}
+			} else {
+				approveLbl := i18n.T("handoff.approval.verify_approve_btn")
+				if busyAction == "approve" {
+					approveLbl = i18n.T("decision.approving")
+				}
+				verifyBtn := components.PrimaryTouchButton(c, approveLbl, busy)
+				verifyBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
+				if verifyBtn.Clicked() && !busy {
+					components.HapticWarning()
+					ctl.triggerHighRiskBiometricApprove(item)
+				}
 			}
 		} else {
 			appLbl := i18n.T("decision.approve")

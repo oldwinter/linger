@@ -169,7 +169,7 @@ func TestQuickTalkVoiceAndTextFourBeatFlow(t *testing.T) {
 		t.Fatalf("expected zero nodes on cold-launch idle QuickTalk sheet, got %v", ttIdle.Texts())
 	}
 
-	// Open Quick-Talk in BeatListening and verify primary CTAs visible on 390x844.
+	// Open Quick-Talk before recording -> badge shows "Ready" (NOT "Listening") and primary CTAs visible on 390x844.
 	scr.Open("", api.QuickAskSourceActionButton)
 	tt := testutil.NewPhoneTester(func(c *ui.Context) {
 		c.SetTheme(theme.TownLight())
@@ -177,16 +177,23 @@ func TestQuickTalkVoiceAndTextFourBeatFlow(t *testing.T) {
 	}, testutil.StandardMobileViewports[1])
 	tt.Frame()
 	tt.Advance(400 * time.Millisecond)
-	if !tt.HasText("Talk to Mac") || !tt.HasText("Tap to Speak") || !tt.HasText("Send") {
-		t.Fatalf("expected Quick-Talk listening UI on 390x844, texts=%v", tt.Texts())
+	if !tt.HasText("Talk to Mac") || !tt.HasText("Ready") || !tt.HasText("Tap to Speak") || !tt.HasText("Send") {
+		t.Fatalf("expected Quick-Talk Ready UI on 390x844, texts=%v", tt.Texts())
+	}
+	if tt.HasText("Listening") {
+		t.Fatalf("badge must not show Listening while Recording == false, texts=%v", tt.Texts())
 	}
 	if speakBtn, ok := tt.AccessByRole(ui.RoleButton, "Tap to Speak"); !ok || speakBtn.Bounds.H < 48 {
 		t.Fatalf("expected Tap to Speak button >= 48pt, ok=%v bounds=%+v", ok, speakBtn.Bounds)
 	}
 
-	// Start voice capture, push a real sine wave frame, and commit voice -> transcribe -> quick-ask -> WAV reply.
+	// Start voice capture, push a real sine wave frame, verify badge switches to "Listening", and commit voice.
 	if err := scr.StartListening(context.Background()); err != nil {
 		t.Fatalf("StartListening: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Listening") {
+		t.Fatalf("expected Listening badge once Recording == true, texts=%v", tt.Texts())
 	}
 	samples := make([]float32, voicecore.FrameSamples)
 	for i := range samples {
@@ -304,7 +311,13 @@ func TestQuickTalkOfflinePersistedQueueAndAutoFlush(t *testing.T) {
 		t.Fatalf("expected 1 persisted offline quick-ask item, got %+v", pending)
 	}
 
-	// Wake Mac back up and flush queued utterances cleanly.
+	// Wake Mac back up and flush queued utterances cleanly — verify exactly ONE toast callback (no duplicate).
+	toastCount := 0
+	store.SetOnQuickAskFlushed(func(count int) {
+		if count > 0 {
+			toastCount++
+		}
+	})
 	srv.ConfigureHandoff(func(st *testutil.HandoffServerState) {
 		st.FailQuickAskStatus = 0
 	})
@@ -314,6 +327,9 @@ func TestQuickTalkOfflinePersistedQueueAndAutoFlush(t *testing.T) {
 	}
 	if flushed != 1 || len(store.PendingQuickAskItems(context.Background())) != 0 {
 		t.Fatalf("expected 1 flushed item and 0 remaining, flushed=%d remaining=%d", flushed, len(store.PendingQuickAskItems(context.Background())))
+	}
+	if toastCount != 1 {
+		t.Fatalf("expected exactly 1 flushed toast notification, got %d", toastCount)
 	}
 	reqs := srv.SnapshotQuickAskRequests()
 	if len(reqs) != 1 || reqs[0].Utterance != "Check overnight build logs" {
@@ -353,4 +369,57 @@ func TestQuickTalkIdleAutoDismissAndLocaleThemes(t *testing.T) {
 	waitForCondition(t, 3*time.Second, func() bool {
 		return !shortScr.IsOpen()
 	}, "Quick-Talk idle auto-dismiss")
+}
+
+func TestQuickTalkLiveVoiceAudioFocusExclusivity(t *testing.T) {
+	srv, store, _, _, _ := setupQuickTalkHarness(t, 5*time.Second)
+	audioDev := &qtFakeAudio{}
+	voiceActive := true
+	scr := quicktalk.New(quicktalk.Deps{
+		Store:              store,
+		Audio:              audioDev,
+		Permissions:        qtFakePerm{status: voicecore.PermissionGranted},
+		IsVoiceCallActive:  func() bool { return voiceActive },
+		IdleDismissTimeout: 5 * time.Second,
+		ChunkInterval:      5 * time.Millisecond,
+	})
+	defer scr.Close()
+
+	scr.Open("", api.QuickAskSourceActionButton)
+
+	// 1. Live Voice active -> StartListening MUST refuse concurrent mic capture.
+	if err := scr.StartListening(context.Background()); err != quicktalk.ErrVoiceCallActive {
+		t.Fatalf("expected ErrVoiceCallActive while Live Voice call is active, got %v", err)
+	}
+	if audioDev.Capture() != nil {
+		t.Fatal("Quick-Talk MUST NOT open microphone capture while Live Voice call is active")
+	}
+
+	// 2. SubmitText while Live Voice active -> sends IncludeAudio: false and never opens playback.
+	resp, err := scr.SubmitText(context.Background(), "Silent status check")
+	if err != nil {
+		t.Fatalf("SubmitText during active Live Voice: %v", err)
+	}
+	if resp.ReplyText == "" {
+		t.Fatal("expected silent text reply during active Live Voice")
+	}
+	reqs := srv.SnapshotQuickAskRequests()
+	if len(reqs) != 1 || reqs[0].IncludeAudio {
+		t.Fatalf("expected IncludeAudio=false during active Live Voice, got %+v", reqs)
+	}
+	if audioDev.Playback() != nil || scr.Snapshot().AudioPlaying {
+		t.Fatal("Quick-Talk MUST NOT open audio playback while Live Voice call is active")
+	}
+
+	// 3. UI shows calm Live Voice notice banner and disables Tap to Speak while text remains usable.
+	scr.ResetForSpeakingAgain()
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		scr.ViewSheet(c, store.Snapshot())
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+	tt.Advance(400 * time.Millisecond)
+	if !tt.HasText(i18n.T("quicktalk.err.voice_call_active")) {
+		t.Fatalf("expected Live Voice audio-focus notice banner, texts=%v", tt.Texts())
+	}
 }

@@ -212,25 +212,20 @@ func TestPocketHandoffApprovalFocusLowRiskAndHighRiskAntiBlindApprove(t *testing
 	if highTriage == nil || highTriage.Risk != edgemodel.RiskHigh {
 		t.Fatalf("expected RiskHigh triage for dec_high_1, got %+v", highTriage)
 	}
-	if !tt.HasText("Inspect full details") || !tt.HasText("Inspect details to continue") {
-		t.Fatalf("expected High-Risk anti-blind-approve buttons before inspection, texts=%v", tt.Texts())
+	if !tt.HasText("Inspect full details") {
+		t.Fatalf("expected High-Risk pinned Inspect full details CTA before inspection, texts=%v", tt.Texts())
 	}
 	if tt.HasText("Verify & Approve") {
 		t.Fatal("Verify & Approve must NOT be active before full details are inspected")
 	}
 
-	// Clicking disabled dock button before inspecting must NEVER call DecideCard or biometrics.
-	_ = tt.Click("Inspect details to continue")
+	// Inspect full details via pinned bottom CTA -> ONLY reveals destructive shell input
+	// (zero auth/approve calls!) and transitions dock CTA to Verify & Approve.
+	clickTopmostVisibleButton(t, tt, "Inspect full details")
 	tt.Frame()
 	if getAuthCalls() != 0 || srv.SnapshotDecisionRequest("dec_high_1").Decision != "" {
-		t.Fatalf("expected zero auth/approve calls before inspection, authCalls=%d req=%+v", getAuthCalls(), srv.SnapshotDecisionRequest("dec_high_1"))
+		t.Fatalf("expected Inspect full details to never trigger auth/approve, authCalls=%d req=%+v", getAuthCalls(), srv.SnapshotDecisionRequest("dec_high_1"))
 	}
-
-	// Inspect full details -> reveals destructive shell input and enables Verify & Approve.
-	if err := tt.Click("Inspect full details"); err != nil {
-		t.Fatalf("expected Inspect full details button clickable on 390x844: %v", err)
-	}
-	tt.Frame()
 	if !tt.HasText("Verify & Approve") || !tt.HasText("sudo rm -rf /var/lib/data && git push --force") {
 		t.Fatalf("expected full details and Verify & Approve after inspect, texts=%v", tt.Texts())
 	}
@@ -373,4 +368,150 @@ func TestPocketHandoffBiometricLockGateAndDeepLinksAndLiveBanner(t *testing.T) {
 	if tt.HasText("Build Agent · Step 2/4") {
 		t.Fatal("expected Pocket Handoff live banner dismissed with zero zombies on end event")
 	}
+}
+
+type slowEdgeBridge struct {
+	delay time.Duration
+}
+
+func (b slowEdgeBridge) Name() edgemodel.BackendKind { return edgemodel.BackendLlamaCpp }
+func (b slowEdgeBridge) Probe(_ context.Context) (edgemodel.ProbeResult, error) {
+	return edgemodel.ProbeResult{
+		Reachable: true,
+		Backend:   edgemodel.BackendLlamaCpp,
+		Models:    []string{string(edgemodel.ModelTinyText05B)},
+	}, nil
+}
+func (b slowEdgeBridge) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return nil, nil
+}
+func (b slowEdgeBridge) GenerateText(ctx context.Context, _ edgemodel.TextRequest) (edgemodel.TextResponse, error) {
+	select {
+	case <-time.After(b.delay):
+		return edgemodel.TextResponse{Text: "Elevated recursive wipe and force push detected by local LLM."}, nil
+	case <-ctx.Done():
+		return edgemodel.TextResponse{}, ctx.Err()
+	}
+}
+
+func TestPocketHandoffCrossHostDeepLinkDefersAndFastTriageNonBlocking(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	srvA, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer A: %v", err)
+	}
+	srvA.HostID = "host_a"
+	srvA.HostName = "Mac Studio A"
+	srvA.SeedAllFixtures()
+	seedApprovalDecisionCards(srvA)
+	defer srvA.Close()
+
+	srvB, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer B: %v", err)
+	}
+	srvB.HostID = "host_b"
+	srvB.HostName = "MacBook Pro B"
+	srvB.SeedAllFixtures()
+	seedApprovalDecisionCards(srvB)
+	defer srvB.Close()
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	if err := cfgStore.UpsertHost(config.HostProfile{
+		ID:             "host_a",
+		Name:           "Mac Studio A",
+		Mode:           config.HostModeCompanion,
+		PrimaryURL:     srvA.URL,
+		TLS:            true,
+		TLSFingerprint: srvA.Fingerprint,
+	}); err != nil {
+		t.Fatalf("UpsertHost A: %v", err)
+	}
+	_ = cfgStore.SaveSecret("host_a", srvA.ValidToken)
+	if err := cfgStore.UpsertHost(config.HostProfile{
+		ID:             "host_b",
+		Name:           "MacBook Pro B",
+		Mode:           config.HostModeCompanion,
+		PrimaryURL:     srvB.URL,
+		TLS:            true,
+		TLSFingerprint: srvB.Fingerprint,
+	}); err != nil {
+		t.Fatalf("UpsertHost B: %v", err)
+	}
+	_ = cfgStore.SaveSecret("host_b", srvB.ValidToken)
+
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	defer store.Disconnect()
+
+	if err := store.ConnectHost(context.Background(), "host_a"); err != nil {
+		t.Fatalf("ConnectHost A: %v", err)
+	}
+
+	// Register a 220ms slow bridge on EdgeModel to prove Approval Focus never stalls the UI frame!
+	store.EdgeModel().SetBridgeEngine(slowEdgeBridge{delay: 220 * time.Millisecond})
+	store.EdgeModel().ProbeBridge(context.Background())
+
+	appShell := New(store, func() bool { return false })
+	defer appShell.Close()
+	tt := testutil.NewPhoneTester(appShell.View, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	// 1. Cross-host lingerx://talk?host_id=host_b&utterance=... must defer until host_b connects
+	// and NEVER send the utterance to host_a!
+	if !appShell.HandleDeepLink("lingerx://talk?host_id=host_b&utterance=Ping+Host+B&source=action_button") {
+		t.Fatal("HandleDeepLink(talk -> host_b) failed")
+	}
+	waitShellCondition(t, 4*time.Second, func() bool {
+		snap := store.Snapshot()
+		return snap.ActiveHost != nil && snap.ActiveHost.ID == "host_b" && snap.Phase == state.PhaseConnected
+	}, "host switch to host_b")
+
+	// Render frames after host_b connects so maybeSyncTabsForConnection resets first, then dispatches deferred deep link.
+	settleSheet(tt)
+	waitShellCondition(t, 3*time.Second, func() bool {
+		return len(srvB.SnapshotQuickAskRequests()) == 1
+	}, "deferred quick-ask delivered to host_b")
+	if gotA := srvA.SnapshotQuickAskRequests(); len(gotA) != 0 {
+		t.Fatalf("old host_a MUST receive 0 quick-ask requests on cross-host deep link, got %+v", gotA)
+	}
+	if !appShell.QuickTalkScreen().IsOpen() {
+		t.Fatal("expected Quick-Talk sheet to stay open on host_b after host switch reset")
+	}
+	appShell.QuickTalkScreen().Dismiss()
+	tt.Frame()
+
+	// 2. Cross-host lingerx://approval/dec_high_1?host_id=host_a -> defers until host_a connects,
+	// survives host reset, and frame 1 deterministic triage completes without blocking on 220ms bridge!
+	if !appShell.HandleDeepLink("lingerx://approval/dec_high_1?host_id=host_a&room_id=room_general") {
+		t.Fatal("HandleDeepLink(approval -> host_a) failed")
+	}
+	waitShellCondition(t, 4*time.Second, func() bool {
+		snap := store.Snapshot()
+		return snap.ActiveHost != nil && snap.ActiveHost.ID == "host_a" && snap.Phase == state.PhaseConnected
+	}, "host switch back to host_a")
+
+	frameStart := time.Now()
+	tt.Frame()
+	frameElapsed := time.Since(frameStart)
+	if frameElapsed >= 150*time.Millisecond {
+		t.Fatalf("Approval Focus UI frame blocked for %v (slow bridge is 220ms); expected non-blocking fast triage", frameElapsed)
+	}
+	if !appShell.Live().IsApprovalFocusOpen() {
+		t.Fatal("expected Approval Focus sheet to stay open after switching to host_a")
+	}
+	triage := appShell.Live().FocusedApprovalTriage()
+	if triage == nil || triage.Risk != edgemodel.RiskHigh {
+		t.Fatalf("expected immediate deterministic RiskHigh floor on frame 1, got %+v", triage)
+	}
+	// Background enrichment updates bullets asynchronously while preserving RiskHigh!
+	waitShellCondition(t, 2*time.Second, func() bool {
+		tr := appShell.Live().FocusedApprovalTriage()
+		return tr != nil && tr.Risk == edgemodel.RiskHigh && len(tr.Bullets) > 0 &&
+			tr.Bullets[0] == "Elevated recursive wipe and force push detected by local LLM."
+	}, "async EdgeModel enrichment preserving RiskHigh")
 }

@@ -2099,7 +2099,6 @@
   "handoff.approval.not_found_title": "Approval already settled",
   "handoff.approval.not_found_body": "This request is no longer pending on your Mac.",
   "handoff.approval.inspect_btn": "Inspect full details",
-  "handoff.approval.inspect_first_btn": "Inspect details to continue",
   "handoff.approval.details_inspected": "Full details reviewed",
   "handoff.approval.risk_safe_title": "Low risk",
   "handoff.approval.risk_review_title": "Medium risk · Review summary",
@@ -2123,6 +2122,7 @@
   "quicktalk.title": "Talk to Mac",
   "quicktalk.subtitle": "Direct intercom to Another Me on your Mac",
   "quicktalk.sheet_a11y": "Quick-Talk Intercom",
+  "quicktalk.beat.ready": "Ready",
   "quicktalk.beat.listening": "Listening",
   "quicktalk.beat.connecting": "Connecting Mac",
   "quicktalk.beat.speaking": "Speaking",
@@ -2148,6 +2148,7 @@
   "quicktalk.queued_count": "{count} queued for when your Mac wakes",
   "quicktalk.toast_flushed": "Delivered {count} queued request(s) to Another Me.",
   "quicktalk.err.mic_denied": "Microphone access is unavailable. You can type your request below.",
+  "quicktalk.err.voice_call_active": "Live Voice call is active. Replies stay silent here, or type your request below.",
   "quicktalk.err.empty_audio": "No speech was captured. Try speaking again or type below.",
   "quicktalk.err.empty_transcript": "Could not hear clear speech. Try again or type below.",
   "quicktalk.err.request_failed": "Could not reach Another Me right now. Try again in a moment."

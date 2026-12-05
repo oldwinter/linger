@@ -2099,7 +2099,6 @@
   "handoff.approval.not_found_title": "该审批已处理",
   "handoff.approval.not_found_body": "这条待办已不在电脑的待批列表中。",
   "handoff.approval.inspect_btn": "查看完整详情",
-  "handoff.approval.inspect_first_btn": "先查看详情后再继续",
   "handoff.approval.details_inspected": "已核对完整详情",
   "handoff.approval.risk_safe_title": "低风险",
   "handoff.approval.risk_review_title": "中风险 · 建议核对摘要",
@@ -2123,6 +2122,7 @@
   "quicktalk.title": "直呼电脑",
   "quicktalk.subtitle": "直连家中电脑上的 Another Me",
   "quicktalk.sheet_a11y": "锁屏对讲",
+  "quicktalk.beat.ready": "待命",
   "quicktalk.beat.listening": "正在聆听",
   "quicktalk.beat.connecting": "连线电脑",
   "quicktalk.beat.speaking": "正在播报",
@@ -2148,6 +2148,7 @@
   "quicktalk.queued_count": "已暂存 {count} 条，电脑唤醒后自动发送",
   "quicktalk.toast_flushed": "已将暂存的 {count} 条对讲内容送达 Another Me。",
   "quicktalk.err.mic_denied": "当前无法使用麦克风，仍可在下方输入文字。",
+  "quicktalk.err.voice_call_active": "实时语音通话进行中，此处将保持静音文字回复，你也可以直接在下方输入。",
   "quicktalk.err.empty_audio": "没有采集到语音，请重试或改用文字输入。",
   "quicktalk.err.empty_transcript": "未能识别清晰语音，请重试或改用文字输入。",
   "quicktalk.err.request_failed": "暂时未能连上 Another Me，请稍后再试。"

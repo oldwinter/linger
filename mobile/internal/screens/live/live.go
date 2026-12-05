@@ -185,6 +185,7 @@ type Controller struct {
 	focusRefreshing          bool
 	focusRefreshTried        bool
 	focusTriageKey           string
+	focusTriageEnrichKey     string
 	focusTriage              *edgemodel.DecisionTriageResult
 	focusDetailsInspected    bool
 	focusAuthBusy            bool
@@ -239,6 +240,7 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.focusRefreshing = false
 	ctl.focusRefreshTried = false
 	ctl.focusTriageKey = ""
+	ctl.focusTriageEnrichKey = ""
 	ctl.focusTriage = nil
 	ctl.focusDetailsInspected = false
 	ctl.focusAuthBusy = false
@@ -302,6 +304,7 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.focusRefreshing = false
 	ctl.focusRefreshTried = false
 	ctl.focusTriageKey = ""
+	ctl.focusTriageEnrichKey = ""
 	ctl.focusTriage = nil
 	ctl.focusDetailsInspected = false
 	ctl.focusAuthBusy = false
