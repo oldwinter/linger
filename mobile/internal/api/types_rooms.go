@@ -477,3 +477,33 @@ type TenantRoomActivity struct {
 	FailedRoomIDs  []string            `json:"failed_room_ids"`
 	RunningTasks   []TenantRunningTask `json:"running_tasks,omitempty"`
 }
+
+// RoomSidebarCustomSection represents one user-defined collapsible Room group
+// on TeamHub's /v0/tenants/:tenantId/sidebar-organization wire contract.
+type RoomSidebarCustomSection struct {
+	ID      string   `json:"id"`
+	Name    string   `json:"name"`
+	RoomIDs []string `json:"room_ids"`
+}
+
+// RoomSidebarOrganization represents the tenant+account sidebar Room sorting,
+// manual order, custom sections, and collapsed state payload.
+type RoomSidebarOrganization struct {
+	SortMode          string                     `json:"sort_mode"`
+	PinnedOrder       []string                   `json:"pinned_order"`
+	ManualOrder       []string                   `json:"manual_order"`
+	CustomSections    []RoomSidebarCustomSection `json:"custom_sections"`
+	CollapsedSections map[string]bool            `json:"collapsed_sections"`
+}
+
+// RoomSidebarOrganizationState wraps GET and PUT /v0/tenants/:tenantId/sidebar-organization.
+// UpdatedAt is an RFC 3339 timestamp once persisted, or empty before first save.
+type RoomSidebarOrganizationState struct {
+	Organization RoomSidebarOrganization `json:"organization"`
+	UpdatedAt    string                  `json:"updated_at,omitempty"`
+}
+
+// UpdateRoomSidebarOrganizationRequest is sent to PUT /v0/tenants/:tenantId/sidebar-organization.
+type UpdateRoomSidebarOrganizationRequest struct {
+	Organization RoomSidebarOrganization `json:"organization"`
+}

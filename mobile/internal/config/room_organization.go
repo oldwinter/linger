@@ -280,6 +280,49 @@ func IsDefaultRoomSidebarOrganization(org RoomSidebarOrganization) bool {
 		len(norm.CollapsedSections) == 0
 }
 
+// RoomSidebarOrganizationsEqual reports whether a and b represent the exact
+// same normalized Room sidebar organization.
+func RoomSidebarOrganizationsEqual(a, b RoomSidebarOrganization) bool {
+	na := NormalizeRoomSidebarOrganization(a)
+	nb := NormalizeRoomSidebarOrganization(b)
+	if na.SortMode != nb.SortMode {
+		return false
+	}
+	if !equalStringSlices(na.PinnedOrder, nb.PinnedOrder) || !equalStringSlices(na.ManualOrder, nb.ManualOrder) {
+		return false
+	}
+	if len(na.CustomSections) != len(nb.CustomSections) {
+		return false
+	}
+	for i := range na.CustomSections {
+		sa, sb := na.CustomSections[i], nb.CustomSections[i]
+		if sa.ID != sb.ID || sa.Name != sb.Name || !equalStringSlices(sa.RoomIDs, sb.RoomIDs) {
+			return false
+		}
+	}
+	if len(na.CollapsedSections) != len(nb.CollapsedSections) {
+		return false
+	}
+	for k, va := range na.CollapsedSections {
+		if vb, ok := nb.CollapsedSections[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // RoomOrganizationScopeKey builds a stable local persistence scope key bound to
 // the active host and account.
 func RoomOrganizationScopeKey(hostID, accountID string) string {

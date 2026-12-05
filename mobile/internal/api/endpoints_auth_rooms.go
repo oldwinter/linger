@@ -3,10 +3,12 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -112,6 +114,70 @@ func (c *Client) GetRoomActivity(ctx context.Context, tenantID string) (TenantRo
 	var out TenantRoomActivity
 	err := c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/tenants/%s/room-activity", url.PathEscape(tenantID)), nil, &out)
 	return out, err
+}
+
+// GetSidebarOrganization fetches GET /v0/tenants/:tenantId/sidebar-organization.
+func (c *Client) GetSidebarOrganization(ctx context.Context, tenantID string) (RoomSidebarOrganizationState, error) {
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return RoomSidebarOrganizationState{}, errors.New("api: tenant ID is required")
+	}
+	var out RoomSidebarOrganizationState
+	err := c.DoJSON(ctx, http.MethodGet, fmt.Sprintf("/v0/tenants/%s/sidebar-organization", url.PathEscape(tid)), nil, &out)
+	if err != nil {
+		return RoomSidebarOrganizationState{}, err
+	}
+	out.Organization = ensureWireSidebarOrganizationNonNil(out.Organization)
+	out.UpdatedAt = strings.TrimSpace(out.UpdatedAt)
+	return out, nil
+}
+
+// PutSidebarOrganization replaces the caller's sidebar organization via
+// PUT /v0/tenants/:tenantId/sidebar-organization and returns the server-normalized state.
+func (c *Client) PutSidebarOrganization(ctx context.Context, tenantID string, org RoomSidebarOrganization) (RoomSidebarOrganizationState, error) {
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return RoomSidebarOrganizationState{}, errors.New("api: tenant ID is required")
+	}
+	req := UpdateRoomSidebarOrganizationRequest{
+		Organization: ensureWireSidebarOrganizationNonNil(org),
+	}
+	var out RoomSidebarOrganizationState
+	err := c.DoJSON(ctx, http.MethodPut, fmt.Sprintf("/v0/tenants/%s/sidebar-organization", url.PathEscape(tid)), req, &out)
+	if err != nil {
+		return RoomSidebarOrganizationState{}, err
+	}
+	out.Organization = ensureWireSidebarOrganizationNonNil(out.Organization)
+	out.UpdatedAt = strings.TrimSpace(out.UpdatedAt)
+	return out, nil
+}
+
+func ensureWireSidebarOrganizationNonNil(in RoomSidebarOrganization) RoomSidebarOrganization {
+	out := RoomSidebarOrganization{
+		SortMode:          strings.TrimSpace(in.SortMode),
+		PinnedOrder:       make([]string, 0, len(in.PinnedOrder)),
+		ManualOrder:       make([]string, 0, len(in.ManualOrder)),
+		CustomSections:    make([]RoomSidebarCustomSection, 0, len(in.CustomSections)),
+		CollapsedSections: make(map[string]bool, len(in.CollapsedSections)),
+	}
+	if out.SortMode == "" {
+		out.SortMode = "default"
+	}
+	out.PinnedOrder = append(out.PinnedOrder, in.PinnedOrder...)
+	out.ManualOrder = append(out.ManualOrder, in.ManualOrder...)
+	for _, sec := range in.CustomSections {
+		roomIDs := make([]string, 0, len(sec.RoomIDs))
+		roomIDs = append(roomIDs, sec.RoomIDs...)
+		out.CustomSections = append(out.CustomSections, RoomSidebarCustomSection{
+			ID:      sec.ID,
+			Name:    sec.Name,
+			RoomIDs: roomIDs,
+		})
+	}
+	for k, v := range in.CollapsedSections {
+		out.CollapsedSections[k] = v
+	}
+	return out
 }
 
 // CreateRoom creates a group Room via POST /v0/tenants/:tenantId/rooms matching

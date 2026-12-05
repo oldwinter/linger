@@ -119,15 +119,16 @@ type Snapshot struct {
 
 // Options configures AppStore construction.
 type Options struct {
-	ConfigStore      *config.Store
-	DataDir          string
-	OnNotify         func() // invokes Window.Update / redraw on state mutation
-	ThemeOverride    *config.ThemePreference
-	LanguageOverride *config.LanguagePreference
-	Updater          *updater.Manager
-	PushProvider     pushbridge.Provider
-	PushHTTPClient   *http.Client
-	PushExchanger    pushbridge.TokenExchanger
+	ConfigStore         *config.Store
+	DataDir             string
+	OnNotify            func() // invokes Window.Update / redraw on state mutation
+	ThemeOverride       *config.ThemePreference
+	LanguageOverride    *config.LanguagePreference
+	Updater             *updater.Manager
+	PushProvider        pushbridge.Provider
+	PushHTTPClient      *http.Client
+	PushExchanger       pushbridge.TokenExchanger
+	RoomOrgSyncDebounce time.Duration
 }
 
 // AppStore owns all runtime services and thread-safe application state.
@@ -188,6 +189,7 @@ type AppStore struct {
 	discovered          []discovery.DiscoveredHost
 	companionStatus     *api.CompanionStatus
 	identity            *api.CurrentIdentity
+	identityHostID      string
 	tenants             []api.Tenant
 	tenantID            string
 	rooms               []api.RoomListItem
@@ -223,6 +225,20 @@ type AppStore struct {
 	memHandoffs         []edgeHandoffJob
 	updaterMgr          *updater.Manager
 	pushMgr             *pushbridge.Manager
+
+	orgSyncDebounce      time.Duration
+	orgSyncGen           uint64
+	orgRevision          uint64
+	orgLastAppliedPutRev uint64
+	orgCloudDisabled     bool
+	orgSyncTenantID      string
+	orgPendingPush       bool
+	orgPutInFlight       bool
+	orgPutRerun          bool
+	orgPutTimer          *time.Timer
+	orgPutCancel         context.CancelFunc
+	orgGetCancel         context.CancelFunc
+	orgSyncWG            sync.WaitGroup
 }
 
 // NewAppStore initializes an AppStore with 5 independent per-tab routers.
@@ -248,12 +264,17 @@ func NewAppStore(opts Options) *AppStore {
 		i18n.SetPreference(prefs.Language)
 	}
 	components.SetHapticsEnabled(prefs.HapticsEnabled())
+	orgDebounce := opts.RoomOrgSyncDebounce
+	if orgDebounce <= 0 {
+		orgDebounce = DefaultRoomOrgSyncDebounce
+	}
 	s := &AppStore{
 		cfg:               cfgStore,
 		dataDir:           opts.DataDir,
 		onNotify:          opts.OnNotify,
 		sessionTheme:      sessTheme,
 		sessionLang:       sessLang,
+		orgSyncDebounce:   orgDebounce,
 		phase:             PhaseDisconnected,
 		sseState:          realtime.StateDisconnected,
 		online:            true,
@@ -790,6 +811,7 @@ func (s *AppStore) SetOnline(online bool) {
 		stream.SetOnline(online)
 	}
 	if online && client != nil {
+		s.onRoomOrgOnlineRecovered()
 		go func() {
 			s.TryLANUpgrade(context.Background())
 			_, _ = s.DrainMessageOutbox(context.Background())
@@ -813,6 +835,7 @@ func (s *AppStore) SetSuspended(suspended bool) {
 		stream.SetSuspended(suspended)
 	}
 	if !suspended && client != nil {
+		s.onRoomOrgOnlineRecovered()
 		go s.TryLANUpgrade(context.Background())
 	}
 	s.notify()
@@ -1159,6 +1182,8 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.mu.Lock()
 	s.connGen++
 	myGen := s.connGen
+	orgCancels := s.resetRoomOrgSyncLocked()
+	s.identityHostID = ""
 	prevConnectCancel := s.connectCancel
 	s.connectCancel = connCancel
 	prevSessionCancel := s.connSessionCancel
@@ -1179,6 +1204,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	s.companionDevices = nil
 	s.mu.Unlock()
 
+	invokeCancelFuncs(orgCancels)
 	if prevConnectCancel != nil {
 		prevConnectCancel()
 	}
@@ -1378,6 +1404,8 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 func (s *AppStore) Disconnect() {
 	s.mu.Lock()
 	s.connGen++
+	orgCancels := s.resetRoomOrgSyncLocked()
+	s.identityHostID = ""
 	connectCancel := s.connectCancel
 	s.connectCancel = nil
 	sessionCancel := s.connSessionCancel
@@ -1409,6 +1437,7 @@ func (s *AppStore) Disconnect() {
 	s.runningTasksByRoom = nil
 	s.mu.Unlock()
 
+	invokeCancelFuncs(orgCancels)
 	if connectCancel != nil {
 		connectCancel()
 	}
@@ -1430,7 +1459,7 @@ func (s *AppStore) Disconnect() {
 // RefreshActiveHost fetches identity, companion status, rooms, work items,
 // routines, pocket notes, documents, computers, and updates SQLite cache.
 func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
-	client := s.Client()
+	client, connGen := s.activeClientAndGen()
 	if client == nil {
 		return errors.New(i18n.T("state.err.not_connected"))
 	}
@@ -1555,6 +1584,13 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 
 	s.mu.Lock()
 	s.identity = &me
+	if s.connGen == connGen && s.client == client {
+		if ah, ok := s.cfg.ActiveHost(); ok {
+			s.identityHostID = strings.TrimSpace(ah.ID)
+		} else {
+			s.identityHostID = ""
+		}
+	}
 	s.tenants = tenants
 	s.tenantID = tenantID
 	s.companionStatus = compStatus
@@ -1617,6 +1653,10 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 		if ah, ok := s.cfg.ActiveHost(); ok && ah.AccountID != strings.TrimSpace(me.Account.ID) {
 			_, _ = s.cfg.UpdateHostAccountID(ah.ID, me.Account.ID)
 		}
+	}
+
+	if tenantID != "" {
+		s.triggerRoomOrgCloudSync(client, connGen, tenantID)
 	}
 
 	if stream != nil {

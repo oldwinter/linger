@@ -751,7 +751,8 @@ func (s *AppStore) roomOrgScopeKeysLocked() (primaryKey, fallbackHostKey string)
 		hostID = strings.TrimSpace(ah.ID)
 		accountID = strings.TrimSpace(ah.AccountID)
 	}
-	if s.identity != nil && strings.TrimSpace(s.identity.Account.ID) != "" {
+	if s.identity != nil && strings.TrimSpace(s.identity.Account.ID) != "" &&
+		(hostID == "" || s.identityHostID == hostID) {
 		accountID = strings.TrimSpace(s.identity.Account.ID)
 	}
 	primaryKey = config.RoomOrganizationScopeKey(hostID, accountID)
@@ -793,6 +794,9 @@ func (s *AppStore) mutateRoomOrganization(fn func(cur config.RoomSidebarOrganiza
 	saveErr := s.cfg.SetRoomSidebarOrganization(primary, next)
 	if saveErr == nil && fallback != "" && fallback != primary {
 		_ = s.cfg.DeleteRoomSidebarOrganization(fallback)
+	}
+	if saveErr == nil {
+		s.noteLocalRoomOrgMutationLocked()
 	}
 	s.mu.Unlock()
 	if saveErr != nil {
