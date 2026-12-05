@@ -1,4 +1,6 @@
 import { createHmac } from "node:crypto";
+import { request as httpRequest } from "node:http";
+import { createConnection } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import type {
@@ -19,6 +21,7 @@ function grant(
   options: {
     secret?: string;
     expiresInSeconds?: number;
+    notBeforeOffsetSeconds?: number;
     purpose?: string;
     phoneId?: string;
   } = {},
@@ -26,10 +29,14 @@ function grant(
   const encode = (value: unknown) =>
     Buffer.from(JSON.stringify(value)).toString("base64url");
   const head = encode({ alg: "HS256", typ: "JWT" });
+  const nowSec = Math.floor(Date.now() / 1_000);
   const body = encode({
     iss: apiKey,
     sub: `publisher-${voiceSessionId}`,
-    exp: Math.floor(Date.now() / 1_000) + (options.expiresInSeconds ?? 600),
+    exp: nowSec + (options.expiresInSeconds ?? 600),
+    ...(options.notBeforeOffsetSeconds !== undefined
+      ? { nbf: nowSec + options.notBeforeOffsetSeconds }
+      : {}),
     video: { room: `voice-${voiceSessionId}`, roomJoin: true },
     attributes: {
       "linger.voice_generation": String(generation),
@@ -582,5 +589,137 @@ describe("Voice Bridge", () => {
     await test.server.close();
     expect(test.media.every((entry) => entry.closed)).toBe(true);
     expect(test.server.bridge.sessionCount).toBe(0);
+  });
+
+  it("blocks DNS rebinding Host headers, browser Origin headers, malformed upgrade URLs, and future nbf grants", async () => {
+    const test = await bridge();
+
+    // 1. HTTP health rejects non-loopback Host and any Origin header with 403.
+    const rawHealth = (headers: Record<string, string>) =>
+      new Promise<number>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: test.server.port,
+            method: "GET",
+            path: "/",
+            headers,
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+    expect(await rawHealth({ host: `127.0.0.1:${test.server.port}` })).toBe(
+      200,
+    );
+    expect(await rawHealth({ host: `evil.example:${test.server.port}` })).toBe(
+      403,
+    );
+    expect(
+      await rawHealth({
+        host: `127.0.0.1:${test.server.port}`,
+        origin: "https://evil.example",
+      }),
+    ).toBe(403);
+
+    // 2. WebSocket upgrade rejects non-loopback Host, browser Origin, and protocol-relative URL without crashing.
+    const rawUpgrade = (requestLine: string, extraHeaders: string) =>
+      new Promise<string>((resolve, reject) => {
+        const socket = createConnection(test.server.port, "127.0.0.1", () => {
+          socket.write(
+            `${requestLine}\r\n` +
+              `Connection: Upgrade\r\n` +
+              `Upgrade: websocket\r\n` +
+              `Sec-WebSocket-Version: 13\r\n` +
+              `Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n` +
+              `Authorization: Bearer ${token}\r\n` +
+              `X-Linger-Phone-Id: phone_1\r\n` +
+              `${extraHeaders}\r\n`,
+          );
+        });
+        let data = "";
+        socket.on("data", (chunk) => {
+          data += chunk.toString("utf8");
+        });
+        socket.on("end", () => resolve(data));
+        socket.on("error", reject);
+      });
+
+    const badHostUpgrade = await rawUpgrade(
+      "GET /v1/voice-bridge HTTP/1.1",
+      `Host: evil.example:${test.server.port}\r\n`,
+    );
+    expect(badHostUpgrade).toContain("HTTP/1.1 403 Forbidden");
+
+    const originUpgrade = await rawUpgrade(
+      "GET /v1/voice-bridge HTTP/1.1",
+      `Host: 127.0.0.1:${test.server.port}\r\nOrigin: http://127.0.0.1:3000\r\n`,
+    );
+    expect(originUpgrade).toContain("HTTP/1.1 403 Forbidden");
+
+    const protoRelUpgrade = await rawUpgrade(
+      "GET //evil.example/v1/voice-bridge HTTP/1.1",
+      `Host: 127.0.0.1:${test.server.port}\r\n`,
+    );
+    expect(protoRelUpgrade).toContain("HTTP/1.1 400 Bad Request");
+
+    // 3. Future nbf grant and non-base64url malleable JWT signature are rejected.
+    const futureSocket = await test.open("phone_1");
+    futureSocket.start({
+      voice_session_id: id,
+      credential: grant(id, 1, { notBeforeOffsetSeconds: 600 }),
+      purpose: "chat_dictation",
+    });
+    expect((await futureSocket.text("error")).code).toBe("CREDENTIAL_INVALID");
+
+    const malleableSocket = await test.open("phone_1");
+    malleableSocket.start({
+      voice_session_id: id,
+      credential: `${grant(id, 1)}=`,
+      purpose: "chat_dictation",
+    });
+    expect((await malleableSocket.text("error")).code).toBe(
+      "CREDENTIAL_INVALID",
+    );
+
+    // 4. LiveKit connect errors redact JWT credential and API secret from structured logs.
+    const livekitCredential = grant(id, 1);
+    test.connect.mockRejectedValueOnce(
+      new Error(
+        `LiveKit failed with Bearer ${livekitCredential} and secret ${apiSecret}`,
+      ),
+    );
+    const failSocket = await test.open("phone_1");
+    failSocket.start({
+      voice_session_id: id,
+      credential: livekitCredential,
+      purpose: "chat_dictation",
+    });
+    expect((await failSocket.text("error")).code).toBe("CONNECT_FAILED");
+    const serializedLogs = JSON.stringify(test.logged);
+    expect(serializedLogs).not.toContain(livekitCredential);
+    expect(serializedLogs).not.toContain(apiSecret);
+
+    // 5. Empty bridge token is refused on startup.
+    await expect(
+      startBridgeServer({
+        port: 0,
+        token: "   ",
+        livekitUrl,
+        livekitApiKey: apiKey,
+        livekitApiSecret: apiSecret,
+        connect: test.connect,
+        logger: {
+          log: () => undefined,
+          child() {
+            return this;
+          },
+        },
+      }),
+    ).rejects.toThrow("VOICE_BRIDGE_TOKEN is required");
   });
 });

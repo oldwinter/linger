@@ -276,5 +276,19 @@ describe("loadConfig", () => {
         VOICE_LOCAL_LLM_URL: "https://llm.remote.example",
       }),
     ).toThrow(/loopback/iu);
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_LOCAL_TTS_URL: "http://127.0.0.1:0/v1/audio/speech",
+      }),
+    ).toThrow("VOICE_LOCAL_TTS_URL is invalid");
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_COMPANION_STORAGE_DIR: "/tmp/bad\0dir",
+      }),
+    ).toThrow("VOICE_COMPANION_STORAGE_DIR is required");
   });
 });

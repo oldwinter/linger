@@ -70,6 +70,26 @@ export interface LoopbackValidationOptions {
 }
 
 const DEFAULT_HTTP_PROTOCOLS: readonly string[] = ["http:", "https:"];
+const RAW_PORT_PATTERN = /^[1-9]\d{0,4}$/u;
+const DANGEROUS_JSON_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const BEARER_SECRET_PATTERN = /\bBearer\s+[^\s"',;)]+/giu;
+const JWT_TOKEN_PATTERN =
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu;
+const SENSITIVE_QUERY_PARAM_PATTERN =
+  /([?&](?:access_token|token|api_key|apikey|secret|password|key)=)[^&#\s"']+/giu;
+
+/** Reports whether a string contains ASCII control characters (0x00-0x1F or 0x7F). */
+export function hasAsciiControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
 
 function stripIpv6Brackets(hostname: string): string {
   if (hostname.startsWith("[") && hostname.endsWith("]")) {
@@ -139,7 +159,8 @@ export function isLoopbackHostname(hostname: string): boolean {
 
 /**
  * Validates that an endpoint URL targets a loopback address over an allowed
- * protocol, rejecting any remote or LAN destination before network I/O occurs.
+ * protocol, rejecting any remote, LAN, credentialed, query/fragment-injected,
+ * or malformed destination before network I/O occurs.
  */
 export function assertLoopbackEndpoint(
   endpointUrl: string,
@@ -147,6 +168,18 @@ export function assertLoopbackEndpoint(
 ): URL {
   const label = options.label ?? "local endpoint";
   const allowedProtocols = options.allowedProtocols ?? DEFAULT_HTTP_PROTOCOLS;
+  if (
+    typeof endpointUrl !== "string" ||
+    endpointUrl.trim() === "" ||
+    endpointUrl.includes("\\") ||
+    hasAsciiControlChars(endpointUrl)
+  ) {
+    throw new VoiceCompanionError({
+      code: "privacy_non_loopback_endpoint",
+      message: `${label} must be a valid loopback URL.`,
+      details: { label },
+    });
+  }
   let parsed: URL;
   try {
     parsed = new URL(endpointUrl);
@@ -175,6 +208,25 @@ export function assertLoopbackEndpoint(
     });
   }
 
+  if (parsed.search !== "" || parsed.hash !== "") {
+    throw new VoiceCompanionError({
+      code: "privacy_non_loopback_endpoint",
+      message: `${label} must not include query parameters or fragments.`,
+      details: { label },
+    });
+  }
+
+  if (parsed.port !== "") {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new VoiceCompanionError({
+        code: "privacy_non_loopback_endpoint",
+        message: `${label} specifies an invalid port.`,
+        details: { label },
+      });
+    }
+  }
+
   if (!isLoopbackHostname(parsed.hostname)) {
     throw new VoiceCompanionError({
       code: "privacy_non_loopback_endpoint",
@@ -184,6 +236,432 @@ export function assertLoopbackEndpoint(
   }
 
   return parsed;
+}
+
+/**
+ * Validates an incoming HTTP `Host` header against strict loopback hostnames
+ * (`localhost`, `127.0.0.0/8`, or `[::1]`) with an optional valid port to
+ * block browser DNS rebinding attacks.
+ */
+export function isLoopbackHostHeader(
+  hostHeader: string | readonly string[] | undefined,
+): boolean {
+  if (typeof hostHeader !== "string") return false;
+  if (
+    hostHeader.length === 0 ||
+    hostHeader.length > 256 ||
+    hostHeader !== hostHeader.trim() ||
+    hasAsciiControlChars(hostHeader) ||
+    /[\s/@?#,\\]/u.test(hostHeader)
+  ) {
+    return false;
+  }
+
+  let rawHost: string;
+  let rawPort: string | undefined;
+  if (hostHeader.startsWith("[")) {
+    const closingBracket = hostHeader.indexOf("]");
+    if (closingBracket < 2) return false;
+    rawHost = hostHeader.slice(0, closingBracket + 1);
+    const remainder = hostHeader.slice(closingBracket + 1);
+    if (remainder.length > 0) {
+      if (!remainder.startsWith(":")) return false;
+      rawPort = remainder.slice(1);
+    }
+  } else {
+    const colonIdx = hostHeader.indexOf(":");
+    if (colonIdx >= 0) {
+      if (hostHeader.indexOf(":", colonIdx + 1) >= 0) return false;
+      rawHost = hostHeader.slice(0, colonIdx);
+      rawPort = hostHeader.slice(colonIdx + 1);
+    } else {
+      rawHost = hostHeader;
+    }
+  }
+
+  if (rawPort !== undefined) {
+    if (!RAW_PORT_PATTERN.test(rawPort)) return false;
+    const portNum = Number(rawPort);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return false;
+    }
+  }
+
+  if (!isLoopbackHostname(rawHost)) return false;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${hostHeader}`);
+  } catch {
+    return false;
+  }
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.pathname !== "/" ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    return false;
+  }
+  return isLoopbackHostname(parsed.hostname);
+}
+
+/**
+ * Validates an incoming HTTP `Origin` header as a strict loopback HTTP(S)
+ * origin, rejecting `null`, remote origins, and malformed values.
+ */
+export function isLoopbackOriginHeader(
+  originHeader: string | readonly string[] | undefined,
+): boolean {
+  if (typeof originHeader !== "string") return false;
+  const raw = originHeader.trim();
+  if (
+    !raw ||
+    raw !== originHeader ||
+    raw.toLowerCase() === "null" ||
+    raw.includes("\\") ||
+    hasAsciiControlChars(raw)
+  ) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  if (
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.pathname !== "/" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    parsed.origin !== raw
+  ) {
+    return false;
+  }
+  if (parsed.port !== "") {
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return false;
+    }
+  }
+  return isLoopbackHostname(parsed.hostname);
+}
+
+/**
+ * Parses JSON while rejecting prototype-pollution keys (`__proto__`,
+ * `constructor`, `prototype`) at any object nesting depth.
+ */
+export function parseSafeJson(
+  raw: string,
+  errorOptions?: {
+    readonly code?: VoiceCompanionErrorCode;
+    readonly message?: string;
+    readonly statusCode?: number;
+  },
+): unknown {
+  try {
+    return JSON.parse(raw, (key, value: unknown) => {
+      if (DANGEROUS_JSON_KEYS.has(key)) {
+        throw new VoiceCompanionError({
+          code: errorOptions?.code ?? "invalid_input",
+          statusCode: errorOptions?.statusCode,
+          message: `Disallowed property name "${key}" in JSON payload.`,
+        });
+      }
+      return value;
+    });
+  } catch (cause) {
+    if (cause instanceof VoiceCompanionError) {
+      throw cause;
+    }
+    throw new VoiceCompanionError({
+      code: errorOptions?.code ?? "invalid_input",
+      statusCode: errorOptions?.statusCode,
+      message: errorOptions?.message ?? "Payload must be valid JSON.",
+      cause,
+    });
+  }
+}
+
+/**
+ * Redacts Bearer credentials, JWT tokens, sensitive query parameters, and
+ * explicit secret strings from error objects before logging.
+ */
+export function sanitizeErrorForLog(
+  error: unknown,
+  secrets: readonly (string | undefined)[] = [],
+): Record<string, unknown> {
+  const redact = (input: string): string => {
+    let output = input
+      .replace(BEARER_SECRET_PATTERN, "Bearer [REDACTED]")
+      .replace(JWT_TOKEN_PATTERN, "[REDACTED_JWT]")
+      .replace(SENSITIVE_QUERY_PARAM_PATTERN, "$1[REDACTED]");
+    for (const secret of secrets) {
+      if (secret && secret.length > 0) {
+        output = output.split(secret).join("[REDACTED]");
+      }
+    }
+    return output.length > 512 ? `${output.slice(0, 509)}...` : output;
+  };
+  if (error instanceof Error) {
+    const record: Record<string, unknown> = {
+      name: error.name,
+      message: redact(error.message),
+    };
+    const code = (error as NodeJS.ErrnoException).code;
+    if (typeof code === "string" && code.length > 0) {
+      record.code = code;
+    }
+    return record;
+  }
+  if (typeof error === "string") {
+    return { message: redact(error) };
+  }
+  if (error && typeof error === "object") {
+    const source = error as Record<string, unknown>;
+    const record: Record<string, unknown> = {};
+    if (typeof source.code === "string" || typeof source.code === "number") {
+      record.code = source.code;
+    }
+    if (typeof source.message === "string") {
+      record.message = redact(source.message);
+    }
+    if (Object.keys(record).length > 0) {
+      return record;
+    }
+  }
+  return { message: redact(String(error)) };
+}
+
+export interface LoopbackFetchOptions {
+  readonly url: string;
+  readonly label: string;
+  readonly errorCode:
+    | "local_asr_failed"
+    | "local_tts_failed"
+    | "local_llm_failed";
+  readonly failureStatusCode?: number;
+  readonly init: Omit<RequestInit, "redirect" | "signal">;
+  readonly fetchImpl: typeof fetch;
+  readonly timeoutMs: number;
+  readonly maxResponseBytes: number;
+  readonly callerSignal?: AbortSignal;
+  readonly onUnreachable?: (endpointHost: string, cause: unknown) => void;
+}
+
+export interface LoopbackFetchBufferResult {
+  readonly response: Response;
+  readonly body: Buffer;
+}
+
+/**
+ * Reads a `Response` body into a `Buffer` while enforcing a strict maximum
+ * decoded byte limit both from `Content-Length` and while streaming chunks.
+ */
+export async function readResponseBufferWithLimit(
+  response: Response,
+  maxBytes: number,
+  options: {
+    readonly errorCode: VoiceCompanionErrorCode;
+    readonly statusCode?: number;
+    readonly label: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<Buffer> {
+  options.signal?.throwIfAborted();
+  const declaredLengthHeader = response.headers.get("content-length");
+  if (declaredLengthHeader !== null) {
+    const declaredLength = Number(declaredLengthHeader.trim());
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new VoiceCompanionError({
+        code: options.errorCode,
+        statusCode: options.statusCode,
+        message: `${options.label} response exceeded the ${maxBytes} byte limit.`,
+      });
+    }
+  }
+
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const readChunk = async (): Promise<
+      ReadableStreamReadResult<Uint8Array>
+    > => {
+      if (!options.signal) {
+        return reader.read();
+      }
+      options.signal.throwIfAborted();
+      let onAbort: (() => void) | undefined;
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        onAbort = () => {
+          void reader.cancel().catch(() => undefined);
+          reject(options.signal?.reason ?? new Error("Request aborted"));
+        };
+        options.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      try {
+        return await Promise.race([reader.read(), abortPromise]);
+      } finally {
+        if (onAbort) {
+          options.signal.removeEventListener("abort", onAbort);
+        }
+      }
+    };
+    try {
+      while (true) {
+        const { done, value } = await readChunk();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new VoiceCompanionError({
+            code: options.errorCode,
+            statusCode: options.statusCode,
+            message: `${options.label} response exceeded the ${maxBytes} byte limit.`,
+          });
+        }
+        chunks.push(
+          Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+        );
+      }
+      return Buffer.concat(chunks, totalBytes);
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore if reader already released.
+      }
+    }
+  }
+
+  const raw = Buffer.from(await response.arrayBuffer());
+  options.signal?.throwIfAborted();
+  if (raw.byteLength > maxBytes) {
+    throw new VoiceCompanionError({
+      code: options.errorCode,
+      statusCode: options.statusCode,
+      message: `${options.label} response exceeded the ${maxBytes} byte limit.`,
+    });
+  }
+  return raw;
+}
+
+function isRedirectFetchError(error: unknown): boolean {
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 4 && cursor !== undefined; depth += 1) {
+    if (cursor instanceof Error) {
+      const msg = cursor.message.toLowerCase();
+      if (msg.includes("redirect")) {
+        return true;
+      }
+      cursor = cursor.cause;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
+/**
+ * Executes a loopback-only HTTP request with `redirect: "error"`, explicit
+ * 3xx redirect blocking (anti-SSRF), a full-lifecycle timeout covering both
+ * headers and response body streaming, and a hard response byte cap.
+ */
+export async function fetchLoopbackWithLimit(
+  options: LoopbackFetchOptions,
+): Promise<LoopbackFetchBufferResult> {
+  const validated = assertLoopbackEndpoint(options.url, {
+    label: options.label,
+  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs);
+  timer.unref?.();
+  const onCallerAbort = (): void => controller.abort();
+  if (options.callerSignal?.aborted) {
+    controller.abort();
+  } else {
+    options.callerSignal?.addEventListener("abort", onCallerAbort, {
+      once: true,
+    });
+  }
+
+  try {
+    let response: Response;
+    try {
+      response = await options.fetchImpl(options.url, {
+        ...options.init,
+        redirect: "error",
+        signal: controller.signal,
+      });
+    } catch (cause) {
+      if (isRedirectFetchError(cause)) {
+        throw new VoiceCompanionError({
+          code: "privacy_non_loopback_endpoint",
+          message: `${options.label} attempted an HTTP redirect, which is blocked for loopback-only traffic.`,
+          details: { label: options.label },
+          cause,
+        });
+      }
+      options.onUnreachable?.(validated.host, cause);
+      throw new VoiceCompanionError({
+        code: options.errorCode,
+        statusCode: options.failureStatusCode,
+        message: `Failed to reach loopback ${options.label}.`,
+        cause,
+      });
+    }
+
+    if (
+      response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new VoiceCompanionError({
+        code: "privacy_non_loopback_endpoint",
+        message: `${options.label} attempted an HTTP redirect (${response.status}), which is blocked for loopback-only traffic.`,
+        details: { label: options.label, status: response.status },
+      });
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return { response, body: Buffer.alloc(0) };
+    }
+
+    const body = await readResponseBufferWithLimit(
+      response,
+      options.maxResponseBytes,
+      {
+        errorCode: options.errorCode,
+        statusCode: options.failureStatusCode,
+        label: options.label,
+        signal: controller.signal,
+      },
+    );
+    return { response, body };
+  } catch (error) {
+    if (error instanceof VoiceCompanionError) {
+      throw error;
+    }
+    throw new VoiceCompanionError({
+      code: options.errorCode,
+      statusCode: options.failureStatusCode,
+      message: `Failed while reading response from loopback ${options.label}.`,
+      cause: error,
+    });
+  } finally {
+    clearTimeout(timer);
+    options.callerSignal?.removeEventListener("abort", onCallerAbort);
+  }
 }
 
 /** Reports whether `endpointUrl` passes loopback-only endpoint validation. */

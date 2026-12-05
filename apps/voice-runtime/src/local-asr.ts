@@ -1126,6 +1126,7 @@ function createRelayTranscribe(
         authorization: `Bearer ${relay.token}`,
         "content-type": "application/json",
       },
+      redirect: "error",
       body: JSON.stringify({
         tenant_id: relay.tenantId,
         owner_actor_id: relay.ownerActorId,
@@ -1140,6 +1141,13 @@ function createRelayTranscribe(
       }),
       signal: input.signal,
     });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new VoiceFailure(
+        `${LOCAL_ASR_FAILURE_PREFIX}redirect_blocked`,
+        `Local ASR relay redirect blocked (${response.status})`,
+      );
+    }
     if (!response.ok) {
       const detail = await readErrorCode(response);
       throw new VoiceFailure(
@@ -1189,9 +1197,17 @@ function createDirectTranscribe(
     form.append("response_format", "json");
     const response = await fetchImpl(endpoint, {
       method: "POST",
+      redirect: "error",
       body: form,
       signal: input.signal,
     });
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new VoiceFailure(
+        `${LOCAL_ASR_FAILURE_PREFIX}redirect_blocked`,
+        `Local ASR sidecar redirect blocked (${response.status})`,
+      );
+    }
     if (!response.ok) {
       const detail = await readErrorCode(response);
       throw new VoiceFailure(

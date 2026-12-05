@@ -1455,4 +1455,71 @@ describe("DictationBargeInGate", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("rejects malformed local TTS WAV rates/chunks/NaN floats and blocks HTTP redirects on relay calls", async () => {
+    // 1 Hz sample rate would cause gigabyte allocation during 24 kHz resampling.
+    const lowRateWav = encodePcm16Wav(new Int16Array(1_000), 1);
+    expect(() => decodeWavToMonoPcm16(lowRateWav)).toThrow(VoiceFailure);
+
+    // Zero-size chunk flood (> 256 chunks) is rejected.
+    const floodWav = Buffer.alloc(12 + 300 * 8 + 44);
+    floodWav.write("RIFF", 0, 4, "ascii");
+    floodWav.writeUInt32LE(floodWav.length - 8, 4);
+    floodWav.write("WAVE", 8, 4, "ascii");
+    for (let i = 0; i < 300; i += 1) {
+      floodWav.write("JUNK", 12 + i * 8, 4, "ascii");
+      floodWav.writeUInt32LE(0, 12 + i * 8 + 4);
+    }
+    expect(() => decodeWavToMonoPcm16(floodWav)).toThrow(VoiceFailure);
+
+    // Non-finite IEEE float32 sample is rejected.
+    const nanFloatWav = Buffer.alloc(48);
+    nanFloatWav.write("RIFF", 0, 4, "ascii");
+    nanFloatWav.writeUInt32LE(40, 4);
+    nanFloatWav.write("WAVE", 8, 4, "ascii");
+    nanFloatWav.write("fmt ", 12, 4, "ascii");
+    nanFloatWav.writeUInt32LE(16, 16);
+    nanFloatWav.writeUInt16LE(3, 20);
+    nanFloatWav.writeUInt16LE(1, 22);
+    nanFloatWav.writeUInt32LE(24_000, 24);
+    nanFloatWav.writeUInt32LE(96_000, 28);
+    nanFloatWav.writeUInt16LE(4, 32);
+    nanFloatWav.writeUInt16LE(32, 34);
+    nanFloatWav.write("data", 36, 4, "ascii");
+    nanFloatWav.writeUInt32LE(4, 40);
+    nanFloatWav.writeFloatLE(Number.NaN, 44);
+    expect(() => decodeWavToMonoPcm16(nanFloatWav)).toThrow(VoiceFailure);
+
+    // Both batch synthesizer and streamer pass redirect: "error" and reject 3xx responses.
+    const seenRedirects: Array<RequestRedirect | undefined> = [];
+    const redirectFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      seenRedirects.push(init?.redirect);
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://evil.example/steal" },
+      });
+    });
+    const target = {
+      url: "http://127.0.0.1:4319",
+      token: "relay-secret-token",
+      tenantId: "tenant_1",
+      ownerActorId: "actor_1",
+      computerId: "computer_1",
+    };
+    const synthesize = createLocalTtsSynthesizer(target, {
+      fetchImpl: redirectFetch,
+    });
+    await expect(
+      synthesize({ text: "Hi", signal: new AbortController().signal }),
+    ).rejects.toThrowError(
+      expect.objectContaining({ code: "local_tts_redirect_blocked" }),
+    );
+
+    const stream = createLocalTtsStreamer(target, { fetchImpl: redirectFetch });
+    const iter = stream({ text: "Hi", signal: new AbortController().signal });
+    await expect(iter[Symbol.asyncIterator]().next()).rejects.toThrowError(
+      expect.objectContaining({ code: "local_tts_redirect_blocked" }),
+    );
+    expect(seenRedirects).toEqual(["error", "error"]);
+  });
 });

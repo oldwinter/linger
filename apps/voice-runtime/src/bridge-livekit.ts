@@ -17,11 +17,14 @@ import {
   type BridgeMedia,
   type ConnectBridgeMedia,
 } from "./bridge.js";
+import { parseSafeJson } from "./local-companion/loopback.js";
 
 /** The Live worker publishes its reply under this track name. */
 const liveReplyTrackName = "linger-live-reply";
 /** Reply audio reaches the phone in 20 ms messages. */
 const replyFrameMs = 20;
+/** Hard cap on incoming LiveKit data packets decoded into JSON. */
+const maxLiveDataPayloadBytes = 64 * 1024;
 
 /**
  * Joins the VoiceSession's Room with the phone's grant and publishes the
@@ -72,10 +75,15 @@ export async function connectLiveKitMedia(
         void readReply(track).catch(() => undefined);
     });
     room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
-      if (topic !== liveTopic || !fromRuntime(participant)) return;
+      if (
+        topic !== liveTopic ||
+        !fromRuntime(participant) ||
+        payload.byteLength > maxLiveDataPayloadBytes
+      )
+        return;
       let event: unknown;
       try {
-        event = JSON.parse(new TextDecoder().decode(payload));
+        event = parseSafeJson(new TextDecoder().decode(payload));
       } catch {
         return;
       }
@@ -125,19 +133,22 @@ export async function connectLiveKitMedia(
       async close() {
         if (closed) return;
         closed = true;
+        room.removeAllListeners();
         for (const reader of readers) await reader.cancel().catch(() => {});
         if (publication.sid)
           await local.unpublishTrack(publication.sid).catch(() => {});
         await track.close().catch(() => {});
         await source.close().catch(() => {});
-        await room.disconnect();
+        await room.disconnect().catch(() => {});
       },
     };
     return media;
   } catch (error) {
     closed = true;
-    await room.disconnect().catch(() => {});
+    room.removeAllListeners();
+    await track.close().catch(() => {});
     await source.close().catch(() => {});
+    await room.disconnect().catch(() => {});
     throw error;
   }
 }

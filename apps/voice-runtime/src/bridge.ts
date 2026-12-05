@@ -1,7 +1,11 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { isRecord } from "@linger/service-kit";
-import type { JsonLogger } from "@linger/service-kit/node";
+import { tokensEqual, type JsonLogger } from "@linger/service-kit/node";
 import WebSocket, { type RawData } from "ws";
+import {
+  parseSafeJson,
+  sanitizeErrorForLog,
+} from "./local-companion/loopback.js";
 
 /**
  * The Voice Bridge joins a VoiceSession's LiveKit Room in the phone's place:
@@ -24,7 +28,9 @@ const maxTextMessageBytes = 64 * 1024;
 /** Reply audio a slow phone socket has not taken is dropped beyond this. */
 const maxDownlinkBufferedBytes = 512 * 1024;
 const sessionIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+const base64UrlSegmentPattern = /^[A-Za-z0-9_-]+$/;
 const maxSequence = 0xffff_ffff;
+const grantClockSkewMs = 60_000;
 
 export type BridgePurpose = "hardware_control" | "chat_dictation" | "chat_live";
 const purposes = new Set<BridgePurpose>([
@@ -107,6 +113,7 @@ interface StartMessage {
 interface Grant {
   readonly generation: number;
   readonly expiresAtMs: number;
+  readonly notBeforeMs?: number;
   readonly purpose?: string;
   readonly phoneId?: string;
 }
@@ -131,6 +138,7 @@ export class VoiceBridge {
   readonly #limits: BridgeLimits;
   readonly #sessions = new Map<string, BridgeSession>();
   readonly #sessionLocks = new Map<string, Promise<void>>();
+  readonly #pendingSockets = new Set<WebSocket>();
   #closing = false;
 
   constructor(options: BridgeOptions) {
@@ -162,15 +170,32 @@ export class VoiceBridge {
 
   /** Serves one phone socket: its first text message must be `start`. */
   accept(socket: WebSocket, phoneId: string) {
+    if (this.#closing) {
+      sendError(socket, "SHUTTING_DOWN");
+      socket.close(1001, "shutting down");
+      return;
+    }
+    const maxPendingSockets = Math.max(16, this.#limits.maxSessions * 4);
+    if (this.#pendingSockets.size >= maxPendingSockets) {
+      sendError(socket, "TOO_MANY_SESSIONS");
+      socket.close(errorClose, "too many pending sockets");
+      return;
+    }
+    this.#pendingSockets.add(socket);
     const phone = new PhoneSocket(socket);
     const timer = setTimeout(
       () => socket.close(errorClose, "start timed out"),
       this.#limits.startTimeoutMs,
     );
-    socket.once("close", () => clearTimeout(timer));
+    timer.unref?.();
+    const clearPending = () => {
+      clearTimeout(timer);
+      this.#pendingSockets.delete(socket);
+    };
+    socket.once("close", clearPending);
     phone.route((data, isBinary) => {
       phone.route(undefined);
-      clearTimeout(timer);
+      clearPending();
       const start = isBinary ? undefined : parseStart(data);
       if (!start) {
         sendError(socket, "BAD_START");
@@ -180,7 +205,10 @@ export class VoiceBridge {
       void this.#start(phone, phoneId, start).catch((error: unknown) => {
         this.#options.logger.log("error", "voice_bridge.start_failed", {
           voice_session_id: start.voiceSessionId,
-          error,
+          error: sanitizeErrorForLog(error, [
+            this.#options.livekitApiSecret,
+            start.credential,
+          ]),
         });
         sendError(socket, "CONNECT_FAILED");
         socket.close(errorClose, "start failed");
@@ -190,6 +218,11 @@ export class VoiceBridge {
 
   async close() {
     this.#closing = true;
+    for (const socket of [...this.#pendingSockets]) {
+      sendError(socket, "SHUTTING_DOWN");
+      socket.close(1001, "shutting down");
+    }
+    this.#pendingSockets.clear();
     await Promise.all([...this.#sessionLocks.values()]);
     while (this.#sessions.size > 0) {
       await Promise.all(
@@ -221,8 +254,16 @@ export class VoiceBridge {
       // A held session accepts the very grant it joined with even after it
       // expired: the Room connection outlives the grant, and a fresh grant
       // would advance the publisher generation.
-      const sameGrant = session?.credential === start.credential;
-      if (!grant || (!sameGrant && grant.expiresAtMs <= now)) {
+      const sameGrant =
+        session?.credential !== undefined &&
+        tokensEqual(session.credential, start.credential);
+      if (
+        !grant ||
+        (!sameGrant &&
+          (grant.expiresAtMs <= now ||
+            (grant.notBeforeMs !== undefined &&
+              grant.notBeforeMs > now + grantClockSkewMs)))
+      ) {
         sendError(socket, "CREDENTIAL_INVALID");
         socket.close(errorClose, "credential invalid");
         return;
@@ -466,7 +507,10 @@ class BridgeSession {
         },
         liveEvent: (payload) => {
           const socket = this.#phone?.socket;
-          if (socket?.readyState === WebSocket.OPEN)
+          if (
+            socket?.readyState === WebSocket.OPEN &&
+            socket.bufferedAmount <= maxDownlinkBufferedBytes
+          )
             send(socket, { type: "live", payload });
         },
         disconnected: () => {
@@ -502,7 +546,7 @@ class BridgeSession {
     if (text === undefined || text.length > maxTextMessageBytes) return;
     let message: unknown;
     try {
-      message = JSON.parse(text);
+      message = parseSafeJson(text);
     } catch {
       return;
     }
@@ -522,7 +566,10 @@ class BridgeSession {
         .catch((error: unknown) => {
           this.#bridge.logger.log("warn", "voice_bridge.live_publish_failed", {
             voice_session_id: this.id,
-            error,
+            error: sanitizeErrorForLog(error, [
+              this.#bridge.livekitApiSecret,
+              this.credential,
+            ]),
           });
         });
     }
@@ -646,7 +693,10 @@ class BridgeSession {
           if (this.#closed || (await this.#media) !== media) continue;
           this.#bridge.logger.log("error", "voice_bridge.capture_failed", {
             voice_session_id: this.id,
-            error,
+            error: sanitizeErrorForLog(error, [
+              this.#bridge.livekitApiSecret,
+              this.credential,
+            ]),
           });
           void this.close("ROOM_CLOSED");
           return;
@@ -690,7 +740,7 @@ function parseStart(data: RawData): StartMessage | undefined {
   if (text === undefined || text.length > maxTextMessageBytes) return;
   let message: unknown;
   try {
-    message = JSON.parse(text);
+    message = parseSafeJson(text);
   } catch {
     return;
   }
@@ -738,6 +788,13 @@ export function verifyGrant(
   const parts = token.split(".");
   if (parts.length !== 3) return;
   const [header, payload, signature] = parts as [string, string, string];
+  if (
+    !base64UrlSegmentPattern.test(header) ||
+    !base64UrlSegmentPattern.test(payload) ||
+    !base64UrlSegmentPattern.test(signature)
+  ) {
+    return;
+  }
   const expected = createHmac("sha256", apiSecret)
     .update(`${header}.${payload}`)
     .digest();
@@ -747,12 +804,13 @@ export function verifyGrant(
   let claims: unknown;
   let head: unknown;
   try {
-    head = JSON.parse(Buffer.from(header, "base64url").toString("utf8"));
-    claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    head = parseSafeJson(Buffer.from(header, "base64url").toString("utf8"));
+    claims = parseSafeJson(Buffer.from(payload, "base64url").toString("utf8"));
   } catch {
     return;
   }
   if (!isRecord(head) || head.alg !== "HS256" || !isRecord(claims)) return;
+  if (claims.nbf !== undefined && typeof claims.nbf !== "number") return;
   const video = claims.video;
   const attributes = claims.attributes;
   const generation = Number(
@@ -782,6 +840,9 @@ export function verifyGrant(
   return {
     generation,
     expiresAtMs: claims.exp * 1_000,
+    ...(typeof claims.nbf === "number"
+      ? { notBeforeMs: claims.nbf * 1_000 }
+      : {}),
     ...(purpose ? { purpose } : {}),
     ...(phoneId ? { phoneId } : {}),
   };

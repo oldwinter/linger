@@ -104,4 +104,36 @@ describe("negative-persona guardrails", () => {
     expect(detectTextLocale("\u65e9\u5b89")).toBe("zh");
     expect(detectTextLocale("Morning update")).toBe("en");
   });
+
+  it("defeats zero-width, fullwidth ASCII, and Unicode exclamation obfuscation without ReDoS", () => {
+    const obfuscated =
+      "W\u200Belcome to your briefing\u203C \uFF27\uFF52\uFF45\uFF41\uFF54 news\u2757 Commit 28d1\u200Bc3365 touched /Users/\u200Balice/app.ts after \uFF28\uFF34\uFF34\uFF30 \uFF15\uFF10\uFF10\uFE57 Core tests passed\u2049";
+    const cleaned = sanitizeNegativePersonaText(obfuscated);
+    expect(cleaned.toLowerCase()).not.toContain("welcome");
+    expect(cleaned.toLowerCase()).not.toContain("great news");
+    expect(cleaned).not.toContain("28d1c3365");
+    expect(cleaned).not.toContain("/Users/");
+    expect(cleaned).not.toContain("500");
+    expect(cleaned).not.toMatch(/[!\uFF01\u203C\u2757\uFE57\u2049]/u);
+    expect(cleaned).toContain("Core tests passed?");
+
+    const zhObfuscated =
+      "\u6b22\u200B\u8fce\u6536\u542c\uff01\u597d\u200C\u6d88\u606f\uff0c\u4efb\u52a1\u5df2\u5b8c\u6210\u2757";
+    const zhCleaned = sanitizeNegativePersonaText(zhObfuscated, {
+      locale: "zh",
+    });
+    expect(zhCleaned).toBe("\u4efb\u52a1\u5df2\u5b8c\u6210.");
+
+    // Adversarial ReDoS inputs must settle quickly in linear time.
+    const startMs = Date.now();
+    const adversarial = [
+      "Awesome! ".repeat(2_000),
+      `/Users${"/a".repeat(500)} `,
+      `apps/${"a.".repeat(500)}123456789 `,
+      `at fn (${"a:1".repeat(500)} `,
+      "x".repeat(50_000),
+    ].join(" ");
+    sanitizeNegativePersonaText(adversarial);
+    expect(Date.now() - startMs).toBeLessThan(250);
+  });
 });

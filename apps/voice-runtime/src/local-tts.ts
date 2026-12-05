@@ -6,6 +6,13 @@ const DEFAULT_SYNTHESIZE_TIMEOUT_MS = 30_000;
 const DEFAULT_STREAM_FIRST_CHUNK_TIMEOUT_MS = 60_000;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 30_000;
 const DEFAULT_STREAM_ERROR_BODY_TIMEOUT_MS = 2_000;
+const MAX_LOCAL_TTS_WAV_BYTES = 32 * 1024 * 1024;
+const MAX_LOCAL_TTS_WAV_BASE64_CHARS =
+  Math.ceil((MAX_LOCAL_TTS_WAV_BYTES * 4) / 3) + 64;
+const MAX_LOCAL_TTS_WAV_CHUNKS = 256;
+const MIN_LOCAL_TTS_SAMPLE_RATE = 8_000;
+const MAX_LOCAL_TTS_SAMPLE_RATE = 192_000;
+const MAX_LOCAL_TTS_CHANNELS = 8;
 
 export interface LocalTTSRelayTarget {
   readonly url: string;
@@ -62,6 +69,7 @@ export interface DecodedWavAudio {
 export function decodeWavToMonoPcm16(wav: Buffer): DecodedWavAudio {
   if (
     wav.byteLength < 44 ||
+    wav.byteLength > MAX_LOCAL_TTS_WAV_BYTES ||
     wav.toString("ascii", 0, 4) !== "RIFF" ||
     wav.toString("ascii", 8, 12) !== "WAVE"
   ) {
@@ -76,7 +84,15 @@ export function decodeWavToMonoPcm16(wav: Buffer): DecodedWavAudio {
   let dataSize = 0;
 
   let offset = 12;
+  let chunkCount = 0;
   while (offset + 8 <= wav.byteLength) {
+    chunkCount += 1;
+    if (chunkCount > MAX_LOCAL_TTS_WAV_CHUNKS) {
+      throw new VoiceFailure(
+        "local_tts_invalid_wav",
+        "WAV audio contains too many chunks",
+      );
+    }
     const chunkId = wav.toString("ascii", offset, offset + 4);
     const chunkSize = wav.readUInt32LE(offset + 4);
     const bodyStart = offset + 8;
@@ -94,15 +110,17 @@ export function decodeWavToMonoPcm16(wav: Buffer): DecodedWavAudio {
     }
 
     // RIFF chunks are word-aligned (padded to an even byte boundary).
-    const nextOffset = bodyStart + chunkSize + (chunkSize & 1);
-    if (nextOffset <= offset) break;
+    const nextOffset = bodyStart + chunkSize + (chunkSize % 2);
+    if (!Number.isSafeInteger(nextOffset) || nextOffset <= offset) break;
     offset = nextOffset;
   }
 
   if (
     dataOffset < 0 ||
-    sampleRate <= 0 ||
-    numChannels <= 0 ||
+    sampleRate < MIN_LOCAL_TTS_SAMPLE_RATE ||
+    sampleRate > MAX_LOCAL_TTS_SAMPLE_RATE ||
+    numChannels < 1 ||
+    numChannels > MAX_LOCAL_TTS_CHANNELS ||
     (audioFormat !== 1 && audioFormat !== 3)
   ) {
     throw new VoiceFailure(
@@ -150,7 +168,14 @@ export function decodeWavToMonoPcm16(wav: Buffer): DecodedWavAudio {
     let sum = 0;
     const frameBase = dataOffset + i * frameStride;
     for (let ch = 0; ch < numChannels; ch += 1) {
-      sum += wav.readFloatLE(frameBase + ch * 4);
+      const sample = wav.readFloatLE(frameBase + ch * 4);
+      if (!Number.isFinite(sample)) {
+        throw new VoiceFailure(
+          "local_tts_invalid_wav",
+          "WAV float PCM contains non-finite sample values",
+        );
+      }
+      sum += sample;
     }
     const mixed = Math.max(-1, Math.min(1, sum / numChannels));
     pcm[i] = Math.round(mixed * 32_767);
@@ -485,6 +510,7 @@ export function createLocalTtsStreamer(
           authorization: `Bearer ${target.token}`,
           "content-type": "application/json",
         },
+        redirect: "error",
         body: JSON.stringify(payload),
         signal: requestController.signal,
       });
@@ -509,6 +535,15 @@ export function createLocalTtsStreamer(
     }
 
     clearTimeout(firstChunkTimer);
+
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined);
+      input.signal.removeEventListener("abort", onInputAbort);
+      throw new VoiceFailure(
+        `${LOCAL_TTS_FAILURE_PREFIX}redirect_blocked`,
+        `Local TTS stream redirect blocked (${response.status})`,
+      );
+    }
 
     if (!response.ok) {
       // Cancel still aborts the request while the error body is read, and its
@@ -647,6 +682,7 @@ export function createLocalTtsSynthesizer(
           authorization: `Bearer ${target.token}`,
           "content-type": "application/json",
         },
+        redirect: "error",
         body: JSON.stringify(payload),
         signal,
       });
@@ -658,6 +694,14 @@ export function createLocalTtsSynthesizer(
         `${LOCAL_TTS_FAILURE_PREFIX}relay_unreachable`,
         "Local TTS relay request failed",
         { cause: error, recoverable: true },
+      );
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new VoiceFailure(
+        `${LOCAL_TTS_FAILURE_PREFIX}redirect_blocked`,
+        `Local TTS synthesis redirect blocked (${response.status})`,
       );
     }
 
@@ -690,6 +734,12 @@ export function createLocalTtsSynthesizer(
       throw new VoiceFailure(
         `${LOCAL_TTS_FAILURE_PREFIX}empty_audio`,
         "Local TTS synthesis returned empty audio",
+      );
+    }
+    if (body.audio_wav_base64.length > MAX_LOCAL_TTS_WAV_BASE64_CHARS) {
+      throw new VoiceFailure(
+        `${LOCAL_TTS_FAILURE_PREFIX}invalid_wav`,
+        "Local TTS synthesis audio exceeds maximum size",
       );
     }
 
