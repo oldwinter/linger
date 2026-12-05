@@ -207,6 +207,7 @@ if (args.includes("--check-byok")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_APP_VERSION: process.env.LINGER_APP_VERSION,
       LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
@@ -263,6 +264,7 @@ if (args.includes("--prefetch-bifrost")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_APP_VERSION: process.env.LINGER_APP_VERSION,
       LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
@@ -386,6 +388,7 @@ if (args.includes("--resume")) {
       NODE_OPTIONS: process.env.NODE_OPTIONS,
       PGHOST: process.env.PGHOST,
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+      LINGER_APP_VERSION: process.env.LINGER_APP_VERSION,
       LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
     }),
   );
@@ -5633,6 +5636,112 @@ describe("LocalServerModule after a restart", () => {
     await f.host.stop("quit");
   });
 
+  it("forwards effectiveAppVersion as LINGER_APP_VERSION in stopLocalModelsOnQuit and inspect without mutating active.json", async () => {
+    const calls: Array<{ home: string; options: Record<string, unknown> }> = [];
+    const stopLocalModels = vi.fn(
+      async (home: string, opts: Record<string, unknown>) => {
+        calls.push({ home, options: opts });
+        return { ok: true, errors: [] };
+      },
+    );
+    const bundledTool = {
+      url: "https://cdn.example/kits/0.1.0.dev112/kit.tgz",
+      sha256: "b".repeat(64),
+      bytes: 1024,
+      version: "0.1.0.dev112",
+      sourceCommit: "a".repeat(40),
+      manifestSha256: "c".repeat(64),
+    };
+    let currentV2Version = "0.17.0";
+    const f = fixture(
+      {
+        version: "0.16.20",
+        effectiveAppVersion: async () => currentV2Version,
+        platform: process.platform,
+        arch: process.arch,
+        daemonDirectory: "/tmp/linger-daemon",
+        daemonExecutable: "/bin/linger-computer-daemon",
+        stopLocalModels: stopLocalModels as never,
+      },
+      enrolled,
+      (home) => {
+        record(home);
+        const activeFile = path.join(
+          home,
+          "tools",
+          "localmodels",
+          "active.json",
+        );
+        mkdirSync(path.dirname(activeFile), { recursive: true });
+        writeFileSync(
+          activeFile,
+          JSON.stringify({
+            schema: "linger.localmodels-active/v1",
+            manifestRaw: '{"tampered":true}',
+            signature: "invalid",
+            target: `${process.platform}-${process.arch}`,
+            kitDir: path.join(home, "tools", "localmodels", "d".repeat(64)),
+            updatedAt: "2026-12-06T00:00:00Z",
+          }),
+          { mode: 0o600 },
+        );
+      },
+    );
+    writeFileSync(
+      path.join(f.root, "installer", "distribution.json"),
+      JSON.stringify({
+        platform: process.platform,
+        arch: process.arch,
+        localmodelsTool: bundledTool,
+      }),
+    );
+    await f.host.start();
+    await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
+    await f.module.stopLocalModelsOnQuit("/tmp/linger-daemon/state");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      home: path.resolve(f.home),
+      options: {
+        toolSource: bundledTool,
+        platform: process.platform,
+        arch: process.arch,
+        env: expect.objectContaining({ LINGER_APP_VERSION: "0.17.0" }),
+      },
+    });
+    // Quit runs read-only and never deletes active.json.
+    expect(
+      existsSync(path.join(f.home, "tools", "localmodels", "active.json")),
+    ).toBe(true);
+    await f.host.stop("quit");
+
+    // Setup inspect also forwards effectiveAppVersion in #inspectEnv().
+    currentV2Version = "0.18.1";
+    const inspectFixture = fixture({
+      checkout: "/src",
+      version: "0.16.20",
+      effectiveAppVersion: async () => currentV2Version,
+      platform: process.platform,
+      arch: process.arch,
+      daemonExecutable: "/bin/linger-computer-daemon",
+    });
+    await inspectFixture.host.start();
+    inspectFixture.module.inspect();
+    await waitForInstaller(() =>
+      expect(inspectFixture.module.status().localModels).toMatchObject({
+        state: "checked",
+        eligible: true,
+      }),
+    );
+    const seenInspect = JSON.parse(
+      readFileSync(
+        path.join(inspectFixture.home, "runtime", "inspect-env.json"),
+        "utf8",
+      ),
+    ) as { LINGER_APP_VERSION?: string };
+    expect(seenInspect.LINGER_APP_VERSION).toBe("0.18.1");
+    await inspectFixture.host.stop("quit");
+  });
+
   it("omits --skip-localmodels in stopLocalServicesOnQuit when stopLocalModelsOnQuit fails for any home", async () => {
     const stopped = (home: string) => path.join(home, "stop-services.json");
 
@@ -7684,6 +7793,78 @@ describe("LocalServerModule after a restart", () => {
     } finally {
       info.mockRestore();
     }
+  });
+
+  it("stages incoming Shell bundled kit during prepareUpdateTool without mutating running active.json", async () => {
+    const root = tempDirectory();
+    const tool = buildLocalmodelsArchive(root);
+    const { staged, installerDir } = buildStagedUpdateBundle(root, {
+      toolBytes: tool.bytes,
+      toolSha256: tool.sha256,
+      toolManifestSha256: tool.manifestSha256,
+    });
+    writeFileSync(
+      path.join(installerDir, "bundled-localmodels-kit.tgz"),
+      tool.bytes,
+    );
+
+    let kitFetchCalls = 0;
+    const fetcher = (async (input: string | URL | Request) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url.startsWith("https://cdn.example/")) {
+        kitFetchCalls += 1;
+      }
+      return new Response(null, { status: 500 });
+    }) as typeof fetch;
+
+    const customHome = path.join(tempDirectory(), "custom-home");
+    const toolsRoot = path.join(customHome, "tools", "localmodels");
+    mkdirSync(toolsRoot, { recursive: true });
+    const activeFile = path.join(toolsRoot, "active.json");
+    const activeContent = JSON.stringify({
+      schema: "linger.localmodels-active/v1",
+      manifestRaw: "{}",
+      signature: "placeholder",
+      target: `${process.platform}-${process.arch}`,
+      kitDir: path.join(toolsRoot, "e".repeat(64)),
+      updatedAt: "2026-12-06T00:00:00Z",
+    });
+    writeFileSync(activeFile, activeContent, { mode: 0o600 });
+    writeFileSync(
+      path.join(customHome, "region.json"),
+      JSON.stringify({
+        schema: 1,
+        region: "global",
+        resolved_at: new Date().toISOString(),
+        method: "probe",
+      }),
+    );
+
+    const f = fixture(
+      { platform: process.platform, arch: process.arch, fetch: fetcher },
+      enrolled,
+      (home) => {
+        mkdirSync(path.join(home, "desktop"), { recursive: true });
+        writeFileSync(
+          path.join(home, "desktop", "local-server.json"),
+          JSON.stringify({
+            home: customHome,
+            repo: "/source",
+            origin: "http://localhost:3000",
+          }),
+        );
+      },
+    );
+    await f.host.start();
+    await waitForInstaller(() => expect(f.module.status().phase).toBe("ready"));
+    await f.module.prepareUpdateTool(staged, new AbortController().signal);
+    expect(kitFetchCalls).toBe(0);
+    expect(existsSync(path.join(toolsRoot, tool.sha256, "tool.json"))).toBe(
+      true,
+    );
+    // Running Shell's active.json stays intact until the incoming Shell actually launches.
+    expect(readFileSync(activeFile, "utf8")).toBe(activeContent);
+    await f.host.stop("quit");
   });
 
   const deferred = <T = void>() => {

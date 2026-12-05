@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, type KeyObject } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, readdir, readFile, rm, chmod } from "node:fs/promises";
 import os from "node:os";
@@ -24,10 +24,7 @@ import {
   type Instance,
 } from "./instance.js";
 import { runProcess, type ProcessOptions } from "./process.js";
-import {
-  validatePublishedServiceSource,
-  type PublishedServiceSource,
-} from "./published-source.js";
+import { validatePublishedServiceSource } from "./published-source.js";
 import type { InstallerEvent, ProgressSubject } from "./events.js";
 import { renameRetrying } from "./fs-retry.js";
 import { preserveKitBytecode } from "./kit-bytecode.js";
@@ -43,14 +40,13 @@ import {
   windowsProcesses,
   type WindowsProcess,
 } from "./native-process-identity.js";
+import {
+  resolveEffectiveToolSource,
+  type LocalmodelsToolSource,
+} from "./localmodels-active.js";
 const TOOL_VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 
-export type LocalmodelsToolSource = PublishedServiceSource & {
-  version?: string;
-  sourceCommit: string;
-  manifestSha256: string;
-  runtimeBaselines?: Partial<Record<"codex" | "claude" | "pi", string>>;
-};
+export type { LocalmodelsToolSource };
 interface ToolManifest {
   schemaVersion: number;
   platform: string;
@@ -539,24 +535,50 @@ async function verifyBundledToolArchive(
 
 export interface ToolPrepareDependencies {
   source?: LocalmodelsToolSource;
+  origin?: "active" | "bundled";
   bundledArchivePath?: string | null;
   fetcher?: typeof fetch;
   lockPollMs?: number;
   lockWaitMs?: number;
+  publicKeys?: Readonly<Record<string, KeyObject | string>>;
 }
 const KIT_LOCK_POLL_MS = 250;
 const KIT_LOCK_WAIT_MS = 10 * 60_000;
+
+async function resolveToolForPrepare(
+  home: string,
+  dependencies: ToolPrepareDependencies,
+): Promise<{ source: LocalmodelsToolSource; origin: "active" | "bundled" }> {
+  if (dependencies.source !== undefined && dependencies.origin !== undefined) {
+    return {
+      source: validateToolSource(dependencies.source),
+      origin: dependencies.origin,
+    };
+  }
+  const baseline = dependencies.source ?? pinnedToolSource();
+  const resolved = await resolveEffectiveToolSource(home, baseline, {
+    retireStale: true,
+    ...(dependencies.publicKeys ? { publicKeys: dependencies.publicKeys } : {}),
+  });
+  if (!resolved.source) {
+    throw new Error(
+      "Upstream tool distribution metadata is unavailable. Download the current Linger installer.",
+    );
+  }
+  return {
+    source: validateToolSource(resolved.source),
+    origin: resolved.origin,
+  };
+}
+
 async function prepareLocalmodelsTool(
   home: string,
   options: Options = {},
   dependencies: ToolPrepareDependencies = {},
+  resolved?: { source: LocalmodelsToolSource; origin: "active" | "bundled" },
 ) {
-  const pinned = dependencies.source ?? pinnedToolSource();
-  if (!pinned)
-    throw new Error(
-      "Upstream tool distribution metadata is unavailable. Download the current Linger installer.",
-    );
-  const source = validateToolSource(pinned);
+  const { source, origin: effectiveOrigin } =
+    resolved ?? (await resolveToolForPrepare(home, dependencies));
   const directory = kitDirectory(home, source);
   const base = path.dirname(directory);
   await privateDirectory(base);
@@ -620,12 +642,16 @@ async function prepareLocalmodelsTool(
               : "Preparing the model and Harness installation tool…",
           });
           const downloadStartedAt = Date.now();
+          // The Shell-bundled archive only matches the Shell's bundled baseline,
+          // never an independently upgraded active kit.
           const bundledArchive =
-            dependencies.bundledArchivePath !== undefined
-              ? (dependencies.bundledArchivePath ?? undefined)
-              : dependencies.source === undefined
-                ? bundledToolArchivePath()
-                : undefined;
+            effectiveOrigin === "bundled"
+              ? dependencies.bundledArchivePath !== undefined
+                ? (dependencies.bundledArchivePath ?? undefined)
+                : dependencies.source === undefined
+                  ? bundledToolArchivePath()
+                  : undefined
+              : undefined;
           if (
             bundledArchive &&
             (await verifyBundledToolArchive(bundledArchive, source))
@@ -833,7 +859,8 @@ export async function ensureLocalmodelsTool(
       dependencies.source.url.startsWith("https://dev.invalid/"))
   )
     return devTool;
-  const key = `${path.resolve(home)}:${JSON.stringify(dependencies.source ?? pinnedToolSource())}`;
+  const resolved = await resolveToolForPrepare(home, dependencies);
+  const key = `${path.resolve(home)}:${resolved.origin}:${JSON.stringify(resolved.source)}`;
   const sessionCache = verifiedToolSession.getStore();
   const cached = sessionCache?.get(key);
   if (cached && existsSync(cached.python)) return cached;
@@ -859,6 +886,7 @@ export async function ensureLocalmodelsTool(
           },
         },
         dependencies,
+        resolved,
       ),
       controller,
       waiters: 0,
@@ -2152,10 +2180,29 @@ async function hasPinnedTool(home: string): Promise<boolean> {
 export async function installedPinnedTool(
   home: string,
   pinnedSource?: LocalmodelsToolSource,
+  options: {
+    lingerVersion?: string;
+    platform?: NodeJS.Platform;
+    arch?: string;
+    publicKeys?: Readonly<Record<string, KeyObject | string>>;
+  } = {},
 ): Promise<LocalmodelsToolLocation | undefined> {
   const devTool = configuredDevTool();
   if (devTool) return devTool;
-  const source = pinnedSource ?? pinnedToolSource();
+  const resolved = await resolveEffectiveToolSource(
+    home,
+    pinnedSource ?? pinnedToolSource(),
+    {
+      retireStale: false,
+      ...(options.lingerVersion !== undefined
+        ? { lingerVersion: options.lingerVersion }
+        : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+      ...(options.arch ? { arch: options.arch } : {}),
+      ...(options.publicKeys ? { publicKeys: options.publicKeys } : {}),
+    },
+  );
+  const source = resolved.source;
   if (!source) return;
   const directory = kitDirectory(home, source);
   try {
