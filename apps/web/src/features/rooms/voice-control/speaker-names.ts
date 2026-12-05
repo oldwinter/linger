@@ -4,9 +4,23 @@ import type { VoiceTranscriptItem } from "./voice-control-context";
 
 /** Speaker ids are anonymous clusters for one recording, so a name stays with that capture. */
 const storagePrefix = "linger.voice-speaker-names.";
+const MAX_SPEAKER_NAME_CACHE_ENTRIES = 128;
 const emptyNames: SpeakerNameMap = {};
 const listeners = new Set<() => void>();
 const cache = new Map<string, { names: SpeakerNameMap; raw: string }>();
+
+function setCachedSpeakerNames(
+  captureId: string,
+  entry: { names: SpeakerNameMap; raw: string },
+) {
+  cache.delete(captureId);
+  cache.set(captureId, entry);
+  while (cache.size > MAX_SPEAKER_NAME_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
 
 export interface SpeakerNameMap {
   [speakerId: string]: string;
@@ -62,16 +76,19 @@ export function readSpeakerNames(
   if (!captureId) return emptyNames;
   const raw = readRaw(captureId);
   const cached = cache.get(captureId);
-  if (cached && cached.raw === raw) return cached.names;
+  if (cached && cached.raw === raw) {
+    setCachedSpeakerNames(captureId, cached);
+    return cached.names;
+  }
   const names = parseSpeakerNames(raw);
-  cache.set(captureId, { names, raw });
+  setCachedSpeakerNames(captureId, { names, raw });
   return names;
 }
 
 export function writeSpeakerNames(captureId: string, names: SpeakerNameMap) {
   const clean = parseSpeakerNames(JSON.stringify(names));
   const raw = JSON.stringify(clean);
-  cache.set(captureId, { names: clean, raw });
+  setCachedSpeakerNames(captureId, { names: clean, raw });
   try {
     localStorage.setItem(storageKey(captureId), raw);
   } catch {

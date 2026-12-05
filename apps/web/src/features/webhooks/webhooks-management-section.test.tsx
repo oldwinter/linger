@@ -1,6 +1,7 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -12,6 +13,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { WebhooksManagementSection } from "./webhooks-management-section";
@@ -115,6 +117,7 @@ describe("WebhooksManagementSection", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     restoreClipboard();
   });
 
@@ -427,5 +430,40 @@ describe("WebhooksManagementSection", () => {
     ).toBeVisible();
     expect(within(deliveriesPanel).getByText("HTTP 401")).toBeVisible();
     expect(within(deliveriesPanel).getByText("Routed to Room")).toBeVisible();
+  });
+
+  it("does not leak a copy-feedback timer when unmounted while clipboard write is pending", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const existing = makeEndpoint({ tenant_id: runtime.seed.tenant.id });
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/webhooks", () => ({
+      items: [existing],
+    }));
+
+    let resolveCopy!: () => void;
+    const writeText = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCopy = resolve;
+        }),
+    );
+    defineGlobalProperty(navigator, "clipboard", { value: { writeText } });
+
+    const { unmount } = renderWebhooks(runtime);
+    const copyButton = await screen.findByTestId(
+      `webhook-copy-url-${existing.id}`,
+    );
+
+    fireEvent.click(copyButton);
+    expect(writeText).toHaveBeenCalledTimes(1);
+
+    unmount();
+
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    await act(async () => {
+      resolveCopy();
+      await Promise.resolve();
+    });
+
+    expect(setTimeoutSpy).not.toHaveBeenCalled();
   });
 });

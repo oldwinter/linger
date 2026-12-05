@@ -1,7 +1,7 @@
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { translate } from "@/i18n/language";
 
-import { authMessages as m } from "./auth.messages";
+import { authenticationOperationMessages as m } from "./authentication-operation.messages";
 
 // The race also bounds adapters that ignore AbortSignal (including response-body reads).
 export async function authenticationOperation<T>(

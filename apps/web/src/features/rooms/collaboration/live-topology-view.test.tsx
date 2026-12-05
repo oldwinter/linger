@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
@@ -421,5 +427,95 @@ describe("CollaborationPanel Live Topology View", () => {
     expect(screen.queryByRole("link", { name: /Unsafe link/i })).toBeNull();
 
     queryClient.clear();
+  });
+
+  it("avoids recomputing topology layout on scroll/zoom/selection and disconnects ResizeObserver on unmount", async () => {
+    const observe = vi.fn();
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe = observe;
+        disconnect = disconnect;
+        unobserve = vi.fn();
+      },
+    );
+
+    const model = await import("./live-topology-model");
+    const buildSpy = vi.spyOn(model, "buildLiveTopologyGraph");
+    const { LiveTopologyView } = await import("./live-topology-view");
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({
+      items: [],
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/work-items", () => ({
+      items: [],
+      page: { has_more: false },
+    }));
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+      generated_at: "2026-12-04T10:00:00Z",
+      counts: {
+        total: 0,
+        decisions: 0,
+        waiting_work_items: 0,
+        herdr_terminals: 0,
+        snoozed: 0,
+      },
+      decisions: [],
+      waiting_work_items: [],
+      herdr_terminals: [],
+    }));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const actors = [
+      {
+        id: seedTeamMd.orchestrator.actor_id,
+        tenant_id: "tenant-1",
+        kind: "agent" as const,
+        display_name: "Codex Lead",
+      },
+    ];
+
+    try {
+      const { container, unmount } = render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <LiveTopologyView
+              actors={actors}
+              document={seedTeamMd}
+              hidden={false}
+              roomId="room-1"
+              tenantId="tenant-1"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => expect(observe).toHaveBeenCalledTimes(1));
+      const initialCalls = buildSpy.mock.calls.length;
+
+      // Repeated scroll events, zoom toggles, and node selection must not rebuild the graph.
+      const view = within(container);
+      const scroller = view.getByRole("group", {
+        name: "Live multi-agent collaboration topology",
+      });
+      for (let i = 0; i < 5; i += 1) {
+        fireEvent.scroll(scroller);
+      }
+      fireEvent.click(view.getByRole("button", { name: "Zoom out topology" }));
+      fireEvent.click(
+        view.getByRole("button", { name: /Codex Lead · Coordinator/i }),
+      );
+      expect(buildSpy.mock.calls.length).toBe(initialCalls);
+
+      unmount();
+      expect(disconnect).toHaveBeenCalledTimes(1);
+    } finally {
+      buildSpy.mockRestore();
+      queryClient.clear();
+      vi.unstubAllGlobals();
+    }
   });
 });

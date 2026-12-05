@@ -1,6 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 
-import { teamHubSessionQueryKey } from "@/features/rooms/room-queries";
+import { teamHubSessionQueryKey } from "@/features/rooms/bootstrap-queries";
 import { reportTeamHubAuthenticationRequired } from "@/features/teamhub/teamhub-authentication";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import type { TeamHubSession } from "@/features/teamhub/teamhub-types";

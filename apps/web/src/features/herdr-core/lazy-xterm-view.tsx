@@ -617,7 +617,9 @@ function startXtermAttachSession(
       }
       if (typeof Blob !== "undefined" && event.data instanceof Blob) {
         void event.data.arrayBuffer().then((buf) => {
-          if (!disposed) term?.write(new Uint8Array(buf));
+          if (!disposed && wsRef.current === ws) {
+            term?.write(new Uint8Array(buf));
+          }
         });
         return;
       }

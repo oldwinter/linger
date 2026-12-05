@@ -146,6 +146,19 @@ export function DesktopMobileCompanionSection({
   const [draftTls, setDraftTls] = useState(true);
   const [draftMdns, setDraftMdns] = useState(true);
   const draftInitializedRef = useRef(false);
+  const mountedRef = useRef(true);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -190,23 +203,23 @@ export function DesktopMobileCompanionSection({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge]);
 
+  const livePairing = Boolean(
+    state?.running && state.pairing && state.pairing.expiresAt > nowMs,
+  );
   const activePairingId = state?.pairing?.pairId ?? null;
   useEffect(() => {
-    if (!activePairingId) return undefined;
+    if (!activePairingId || !livePairing) return undefined;
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1_000);
     return () => window.clearInterval(timer);
-  }, [activePairingId]);
+  }, [activePairingId, livePairing]);
 
   const reachableUrls = useMemo(
     () => (state ? computeCompanionReachableUrls(state) : []),
     [state],
   );
   const hasReachableAddress = reachableUrls.length > 0;
-  const livePairing = Boolean(
-    state?.running && state.pairing && state.pairing.expiresAt > nowMs,
-  );
   const parsedQr = useMemo(
     () =>
       livePairing && state?.pairing?.qrSvg
@@ -229,6 +242,7 @@ export function DesktopMobileCompanionSection({
     setLocalError(null);
     try {
       const next = await bridge.run(command);
+      if (!mountedRef.current) return;
       setState(next);
       setNowMs(Date.now());
       if (command.op === "config.update") {
@@ -244,6 +258,7 @@ export function DesktopMobileCompanionSection({
         setConfirmRevokeAll(false);
       }
     } catch (error) {
+      if (!mountedRef.current) return;
       setLocalError(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
@@ -256,9 +271,11 @@ export function DesktopMobileCompanionSection({
     setLocalError(null);
     try {
       const next = await bridge.getState();
+      if (!mountedRef.current) return;
       setState(next);
       setNowMs(Date.now());
     } catch (error) {
+      if (!mountedRef.current) return;
       setLocalError(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
@@ -266,8 +283,15 @@ export function DesktopMobileCompanionSection({
   }
 
   function markCopied(key: string) {
+    if (!mountedRef.current) return;
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
     setCopiedKey(key);
-    window.setTimeout(() => {
+    copiedTimerRef.current = window.setTimeout(() => {
+      copiedTimerRef.current = null;
+      if (!mountedRef.current) return;
       setCopiedKey((current) => (current === key ? null : current));
     }, 1_600);
   }
@@ -278,6 +302,7 @@ export function DesktopMobileCompanionSection({
       await copyText(value);
       markCopied(key);
     } catch {
+      if (!mountedRef.current) return;
       setLocalError(t(m.companionCopyFailed));
     }
   }
@@ -287,9 +312,11 @@ export function DesktopMobileCompanionSection({
     setLocalError(null);
     try {
       const next = await bridge.run({ op: "pairing.copyUri" });
+      if (!mountedRef.current) return;
       setState(next);
       markCopied("uri");
     } catch (error) {
+      if (!mountedRef.current) return;
       setLocalError(error instanceof Error ? error.message : String(error));
     }
   }

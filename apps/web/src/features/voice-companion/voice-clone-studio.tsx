@@ -61,6 +61,8 @@ export interface VoiceCloneStudioProps {
 interface ActiveCaptureSession {
   readonly stream: MediaStream;
   readonly audioContext: AudioContext;
+  readonly source: MediaStreamAudioSourceNode;
+  readonly processor: ScriptProcessorNode;
   readonly chunks: Float32Array[];
   readonly sampleRate: number;
   readonly intervalId: number;
@@ -95,6 +97,29 @@ function roleLabel(t: ReturnType<typeof useT>, role: VoiceProfileRole): string {
   }
 }
 
+function stopStreamTracks(stream: MediaStream) {
+  for (const track of stream.getTracks()) {
+    track.stop();
+  }
+}
+
+function teardownCaptureSession(session: ActiveCaptureSession) {
+  window.clearInterval(session.intervalId);
+  session.processor.onaudioprocess = null;
+  try {
+    session.source.disconnect();
+  } catch {
+    // Node may already be disconnected.
+  }
+  try {
+    session.processor.disconnect();
+  } catch {
+    // Node may already be disconnected.
+  }
+  stopStreamTracks(session.stream);
+  void session.audioContext.close().catch(() => {});
+}
+
 /**
  * Local Voice Cloning Studio: 10-second reference clip recorder/uploader with
  * live quality score meter, active voice assignment for Another Me & Podcast
@@ -114,6 +139,8 @@ export function VoiceCloneStudio({
   const t = useT();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const captureRef = useRef<ActiveCaptureSession | null>(null);
+  const mountedRef = useRef(true);
+  const startingCaptureRef = useRef(false);
 
   const [name, setName] = useState("");
   const [role, setRole] = useState<VoiceProfileRole>("another_me");
@@ -124,25 +151,23 @@ export function VoiceCloneStudio({
   const [deleteTarget, setDeleteTarget] = useState<VoiceProfile | null>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      startingCaptureRef.current = false;
       const active = captureRef.current;
       if (!active) return;
-      window.clearInterval(active.intervalId);
-      for (const track of active.stream.getTracks()) {
-        track.stop();
-      }
-      void active.audioContext.close().catch(() => {});
       captureRef.current = null;
+      teardownCaptureSession(active);
     };
   }, []);
 
   function finalizeRecordedClip(session: ActiveCaptureSession) {
-    window.clearInterval(session.intervalId);
-    for (const track of session.stream.getTracks()) {
-      track.stop();
+    if (captureRef.current === session) {
+      captureRef.current = null;
     }
-    void session.audioContext.close().catch(() => {});
-    captureRef.current = null;
+    teardownCaptureSession(session);
+    if (!mountedRef.current) return;
     setIsRecording(false);
 
     const totalLength = session.chunks.reduce(
@@ -178,6 +203,7 @@ export function VoiceCloneStudio({
   }
 
   async function handleStartRecording() {
+    if (startingCaptureRef.current || captureRef.current) return;
     setClipError(null);
     if (
       typeof navigator === "undefined" ||
@@ -188,8 +214,13 @@ export function VoiceCloneStudio({
       return;
     }
 
+    startingCaptureRef.current = true;
+    let stream: MediaStream | null = null;
+    let audioContext: AudioContext | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    let processor: ScriptProcessorNode | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           echoCancellation: false,
@@ -197,9 +228,13 @@ export function VoiceCloneStudio({
           autoGainControl: false,
         },
       });
-      const audioContext = new AudioContext();
-      const source = audioContext.createMediaStreamSource(stream);
-      const processor = audioContext.createScriptProcessor(4_096, 1, 1);
+      if (!mountedRef.current || !startingCaptureRef.current) {
+        stopStreamTracks(stream);
+        return;
+      }
+      audioContext = new AudioContext();
+      source = audioContext.createMediaStreamSource(stream);
+      processor = audioContext.createScriptProcessor(4_096, 1, 1);
       const chunks: Float32Array[] = [];
 
       processor.onaudioprocess = (event) => {
@@ -224,12 +259,35 @@ export function VoiceCloneStudio({
       captureRef.current = {
         stream,
         audioContext,
+        source,
+        processor,
         chunks,
         sampleRate: audioContext.sampleRate,
         intervalId,
       };
     } catch {
-      setClipError(t(m.recordingUnsupported));
+      if (processor) {
+        processor.onaudioprocess = null;
+        try {
+          processor.disconnect();
+        } catch {
+          // Ignore disconnect errors on partial setup.
+        }
+      }
+      if (source) {
+        try {
+          source.disconnect();
+        } catch {
+          // Ignore disconnect errors on partial setup.
+        }
+      }
+      if (stream) stopStreamTracks(stream);
+      if (audioContext) void audioContext.close().catch(() => {});
+      if (mountedRef.current) {
+        setClipError(t(m.recordingUnsupported));
+      }
+    } finally {
+      startingCaptureRef.current = false;
     }
   }
 
@@ -243,6 +301,7 @@ export function VoiceCloneStudio({
     event.target.value = "";
     if (!file) return;
     const buffer = await file.arrayBuffer();
+    if (!mountedRef.current) return;
     applyClipBytes(new Uint8Array(buffer), file.name);
     if (!name.trim()) {
       const base = file.name.replace(/\.wav$/iu, "").trim();
@@ -260,6 +319,7 @@ export function VoiceCloneStudio({
       audioWavBase64: pendingClip.wavBase64,
       activateForRole: true,
     });
+    if (!mountedRef.current) return;
     setName("");
     setPendingClip(null);
   }

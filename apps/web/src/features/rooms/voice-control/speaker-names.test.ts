@@ -42,4 +42,25 @@ describe("speaker names", () => {
     ).toBe("Speaker 1");
     localStorage.clear();
   });
+
+  it("evicts least-recently-used capture entries once the cache exceeds its cap", () => {
+    try {
+      writeSpeakerNames("cap-evict-0", { spk_1: "Alice" });
+      const initialFirstRef = readSpeakerNames("cap-evict-0");
+      expect(readSpeakerNames("cap-evict-0")).toBe(initialFirstRef);
+
+      for (let i = 1; i <= 128; i += 1) {
+        writeSpeakerNames(`cap-evict-${i}`, { spk_1: `User ${i}` });
+      }
+
+      const newestRef = readSpeakerNames("cap-evict-128");
+      expect(readSpeakerNames("cap-evict-128")).toBe(newestRef);
+
+      const reloadedFirstRef = readSpeakerNames("cap-evict-0");
+      expect(reloadedFirstRef).toEqual({ spk_1: "Alice" });
+      expect(reloadedFirstRef).not.toBe(initialFirstRef);
+    } finally {
+      localStorage.clear();
+    }
+  });
 });

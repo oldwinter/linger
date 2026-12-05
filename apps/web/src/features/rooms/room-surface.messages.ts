@@ -28,8 +28,6 @@ export const roomSurfaceMessages = defineMessages("chat", {
   roomOutsideScope: "TeamHub returned a Room outside the active scope.",
   roomRefreshFailed: "Room refresh failed.",
   // Loading surfaces.
-  loadingConversation: "Loading conversation",
-  loadingConversationStatus: "Loading conversation…",
   loadingRoute: "Loading {name}",
   loadingRouteStatus: "Loading {name}...",
   loadingDocumentBody: "Loading Document body",

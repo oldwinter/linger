@@ -1,5 +1,7 @@
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 
+import { registerTeamHubCacheCleaner } from "../teamhub-cache-cleanup";
+
 export interface ArtifactReadingPosition {
   pageNumber?: number;
   scale?: number;
@@ -146,3 +148,7 @@ function retainedSize(content: CachedArtifactContent) {
 }
 
 export const artifactPreviewCache = new ArtifactPreviewCache();
+
+registerTeamHubCacheCleaner(() => {
+  artifactPreviewCache.clear();
+});

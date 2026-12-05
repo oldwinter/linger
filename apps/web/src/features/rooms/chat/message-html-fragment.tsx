@@ -190,21 +190,41 @@ function FragmentHostActions({ html, title }: { html: string; title: string }) {
     "idle",
   );
   const resetTimerRef = useRef<number | undefined>(undefined);
+  const mountedRef = useRef(true);
+  const copyRequestIdRef = useRef(0);
 
-  useEffect(() => () => window.clearTimeout(resetTimerRef.current), []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = undefined;
+    };
+  }, []);
 
   function handleCopy() {
+    const requestId = ++copyRequestIdRef.current;
     window.clearTimeout(resetTimerRef.current);
+    resetTimerRef.current = undefined;
     setCopyState("idle");
     void writeClipboardText(html).then(
       () => {
+        if (!mountedRef.current || copyRequestIdRef.current !== requestId) {
+          return;
+        }
         setCopyState("copied");
-        resetTimerRef.current = window.setTimeout(
-          () => setCopyState("idle"),
-          copiedFeedbackMs,
-        );
+        resetTimerRef.current = window.setTimeout(() => {
+          resetTimerRef.current = undefined;
+          if (!mountedRef.current || copyRequestIdRef.current !== requestId) {
+            return;
+          }
+          setCopyState("idle");
+        }, copiedFeedbackMs);
       },
       () => {
+        if (!mountedRef.current || copyRequestIdRef.current !== requestId) {
+          return;
+        }
         setCopyState("failed");
       },
     );

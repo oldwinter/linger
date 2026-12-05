@@ -1,0 +1,483 @@
+import {
+  type InfiniteData,
+  infiniteQueryOptions,
+  queryOptions,
+  replaceEqualDeep,
+} from "@tanstack/react-query";
+
+import {
+  startSilentAuthenticationRequest,
+  teamHubData,
+} from "@/features/teamhub/teamhub-api";
+import {
+  TeamHubError,
+  type TeamHubClient,
+} from "@/features/teamhub/teamhub-client";
+import { teamHubClientErrorMessages } from "@/features/teamhub/teamhub-client-errors.messages";
+import { collectTeamHubCursorPages } from "@/features/teamhub/teamhub-cursor-pages";
+import type {
+  TeamHubMessage,
+  TeamHubMessagePage,
+  TeamHubRoom,
+  TeamHubRoomMemberPage,
+  TeamHubTenantAgentPage,
+} from "@/features/teamhub/teamhub-types";
+import { translate } from "@/i18n/language";
+
+import { runTeamHubCacheCleaners } from "./teamhub-cache-cleanup";
+
+export const teamHubQueryRoot = ["teamhub"] as const;
+
+export const teamHubSessionQueryKey = [...teamHubQueryRoot, "session"] as const;
+export const teamHubIdentityQueryKey = [
+  ...teamHubQueryRoot,
+  "identity",
+] as const;
+export const teamHubTenantsQueryKey = [...teamHubQueryRoot, "tenants"] as const;
+
+type RoomMessagesInfiniteData = InfiniteData<
+  TeamHubMessagePage,
+  string | undefined
+>;
+type RoomMessageCard = NonNullable<TeamHubMessagePage["items"][number]["card"]>;
+
+export interface AuthProbeOptions {
+  silentAuth?: boolean;
+}
+
+export function teamHubTenantQueryKey(tenantId: string) {
+  return [...teamHubQueryRoot, tenantId, "tenant"] as const;
+}
+
+export function tenantAgentsQueryKey(tenantId: string) {
+  return [...teamHubQueryRoot, tenantId, "agents"] as const;
+}
+
+export function anotherMeQueryKey(tenantId: string) {
+  return [...teamHubQueryRoot, tenantId, "another-me"] as const;
+}
+
+export function tenantRoomsQueryKey(tenantId: string) {
+  return [...teamHubQueryRoot, tenantId, "rooms"] as const;
+}
+
+export function roomQueriesKey(tenantId: string) {
+  return [...teamHubQueryRoot, tenantId, "room"] as const;
+}
+
+export function roomQueryKey(tenantId: string, roomId: string) {
+  return [...roomQueriesKey(tenantId), roomId] as const;
+}
+
+export function roomMembersQueryKey(tenantId: string, roomId: string) {
+  return [...teamHubQueryRoot, tenantId, "room", roomId, "members"] as const;
+}
+
+export function roomMessagesQueryKey(tenantId: string, roomId: string) {
+  return [...teamHubQueryRoot, tenantId, "room", roomId, "messages"] as const;
+}
+
+export function teamHubSessionQueryOptions(client: TeamHubClient) {
+  return queryOptions({
+    queryFn: ({ signal }) =>
+      teamHubData(client.api.GET("/v0/session", { signal })),
+    queryKey: teamHubSessionQueryKey,
+    retry: false,
+    staleTime: 30_000,
+  });
+}
+
+function runAuthProbe<T>(
+  options: AuthProbeOptions | undefined,
+  run: () => T,
+): T {
+  return options?.silentAuth ? startSilentAuthenticationRequest(run) : run();
+}
+
+export function teamHubIdentityQueryOptions(
+  client: TeamHubClient,
+  options?: AuthProbeOptions,
+) {
+  return queryOptions({
+    queryFn: () =>
+      teamHubData(runAuthProbe(options, () => client.api.GET("/v0/me"))),
+    queryKey: teamHubIdentityQueryKey,
+    staleTime: 30_000,
+  });
+}
+
+export function teamHubTenantsQueryOptions(
+  client: TeamHubClient,
+  options?: AuthProbeOptions,
+) {
+  return queryOptions({
+    queryFn: () =>
+      teamHubData(runAuthProbe(options, () => client.api.GET("/v0/tenants"))),
+    queryKey: teamHubTenantsQueryKey,
+    staleTime: 30_000,
+  });
+}
+
+export function teamHubTenantQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  options?: AuthProbeOptions,
+) {
+  return queryOptions({
+    queryFn: async () => {
+      const tenant = await teamHubData(
+        runAuthProbe(options, () =>
+          client.api.GET("/v0/tenants/{tenantId}", {
+            params: { path: { tenantId } },
+          }),
+        ),
+      );
+      return requireScope(tenant.id === tenantId, tenant);
+    },
+    queryKey: teamHubTenantQueryKey(tenantId),
+    staleTime: 30_000,
+  });
+}
+
+export function tenantAgentsQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+) {
+  return queryOptions({
+    queryFn: () =>
+      collectTeamHubCursorPages(async (page) =>
+        requireTenantAgentPageScope(
+          await teamHubData(
+            client.api.GET("/v0/tenants/{tenantId}/agents", {
+              params: { path: { tenantId }, query: page },
+            }),
+          ),
+          tenantId,
+        ),
+      ),
+    queryKey: tenantAgentsQueryKey(tenantId),
+    staleTime: 30_000,
+  });
+}
+
+export function anotherMeQueryOptions(client: TeamHubClient, tenantId: string) {
+  return queryOptions({
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/another-me", {
+          params: { path: { tenantId } },
+        }),
+      ),
+    queryKey: anotherMeQueryKey(tenantId),
+    staleTime: 30_000,
+  });
+}
+
+export function tenantRoomsQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  options?: AuthProbeOptions,
+) {
+  return queryOptions({
+    queryFn: () =>
+      collectTeamHubCursorPages(async (page) => {
+        const rooms = await teamHubData(
+          runAuthProbe(options, () =>
+            client.api.GET("/v0/tenants/{tenantId}/rooms", {
+              params: { path: { tenantId }, query: page },
+            }),
+          ),
+        );
+        return requireScope(
+          rooms.items.every((room) => room.tenant_id === tenantId),
+          rooms,
+        );
+      }),
+    queryKey: tenantRoomsQueryKey(tenantId),
+    staleTime: 10_000,
+  });
+}
+
+export function roomQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  roomId: string,
+) {
+  return queryOptions({
+    queryFn: async () =>
+      requireRoomScope(
+        await teamHubData(
+          client.api.GET("/v0/rooms/{roomId}", {
+            params: { path: { roomId } },
+          }),
+        ),
+        tenantId,
+        roomId,
+      ),
+    queryKey: roomQueryKey(tenantId, roomId),
+    staleTime: 10_000,
+  });
+}
+
+export function roomMembersQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  roomId: string,
+) {
+  return queryOptions({
+    queryFn: async () => {
+      let snapshotRoomSeq: number | undefined;
+      let firstPage = true;
+      const result = await collectTeamHubCursorPages(async (page) => {
+        const current = requireMemberPageScope(
+          await teamHubData(
+            client.api.GET("/v0/rooms/{roomId}/members", {
+              params: { path: { roomId }, query: page },
+            }),
+          ),
+          tenantId,
+          roomId,
+        );
+        // A later page cannot move the watermark past changes to earlier pages.
+        snapshotRoomSeq = firstPage
+          ? current.snapshot_room_seq
+          : snapshotRoomSeq !== undefined &&
+              current.snapshot_room_seq !== undefined
+            ? Math.min(snapshotRoomSeq, current.snapshot_room_seq)
+            : undefined;
+        firstPage = false;
+        return current;
+      });
+      return { ...result, snapshot_room_seq: snapshotRoomSeq };
+    },
+    queryKey: roomMembersQueryKey(tenantId, roomId),
+    staleTime: 10_000,
+  });
+}
+
+export function roomMessagesInfiniteQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+  roomId: string,
+) {
+  return infiniteQueryOptions<
+    TeamHubMessagePage,
+    Error,
+    RoomMessagesInfiniteData,
+    ReturnType<typeof roomMessagesQueryKey>,
+    string | undefined
+  >({
+    getNextPageParam: resolveNextMessagePageParam,
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) =>
+      requireMessagePageScope(
+        await teamHubData(
+          client.api.GET("/v0/rooms/{roomId}/messages", {
+            params: {
+              path: { roomId },
+              query: { cursor: pageParam, limit: 50 },
+            },
+          }),
+        ),
+        tenantId,
+        roomId,
+      ),
+    queryKey: roomMessagesQueryKey(tenantId, roomId),
+    // Bootstrap + event catch-up own navigation recovery. Avoid a second
+    // snapshot request when the same history mounts again moments later.
+    staleTime: 10_000,
+    structuralSharing: (cached, incoming) =>
+      replaceEqualDeep(
+        cached,
+        reconcileRoomMessages(
+          cached as RoomMessagesInfiniteData | undefined,
+          incoming as RoomMessagesInfiniteData,
+        ),
+      ),
+  });
+}
+
+export function clearTeamHubQueries(queryClient: {
+  removeQueries: (filters: { queryKey: readonly unknown[] }) => void;
+}) {
+  runTeamHubCacheCleaners();
+  queryClient.removeQueries({ queryKey: teamHubQueryRoot });
+}
+
+export function requireRoomScope(
+  room: TeamHubRoom,
+  tenantId: string,
+  roomId: string,
+) {
+  return requireScope(room.id === roomId && room.tenant_id === tenantId, room);
+}
+
+export function requireScope<T>(matches: boolean, value: T): T {
+  if (!matches) {
+    throw new TeamHubError({
+      code: "RESOURCE_NOT_FOUND",
+      message: translate(teamHubClientErrorMessages.resourceUnavailable),
+      status: 404,
+    });
+  }
+
+  return value;
+}
+
+function requireMemberPageScope(
+  page: TeamHubRoomMemberPage,
+  tenantId: string,
+  roomId: string,
+) {
+  return requireScope(
+    page.items.every(
+      (member) =>
+        member.room_id === roomId && member.actor.tenant_id === tenantId,
+    ),
+    page,
+  );
+}
+
+function requireTenantAgentPageScope(
+  page: TeamHubTenantAgentPage,
+  tenantId: string,
+) {
+  return requireScope(
+    page.items.every(
+      (agent) =>
+        agent.actor.tenant_id === tenantId &&
+        agent.created_by.tenant_id === tenantId,
+    ),
+    page,
+  );
+}
+
+function requireMessagePageScope(
+  page: TeamHubMessagePage,
+  tenantId: string,
+  roomId: string,
+) {
+  return requireScope(
+    page.items.every(
+      (message) =>
+        message.room_id === roomId &&
+        message.tenant_id === tenantId &&
+        message.author.tenant_id === tenantId,
+    ),
+    page,
+  );
+}
+
+function reconcileRoomMessages(
+  cached: RoomMessagesInfiniteData | undefined,
+  incoming: RoomMessagesInfiniteData,
+) {
+  if (!cached) return incoming;
+
+  const cachedCards = new Map<string, RoomMessageCard>();
+  const incomingMessageIds = new Set(
+    incoming.pages.flatMap((page) => page.items.map((message) => message.id)),
+  );
+  const newestIncomingMessage = incoming.pages[0]?.items.at(-1);
+  const concurrentMessages = new Map<string, TeamHubMessage>();
+  for (const page of cached.pages) {
+    for (const message of page.items) {
+      if (
+        !incomingMessageIds.has(message.id) &&
+        (!newestIncomingMessage ||
+          compareMessages(message, newestIncomingMessage) > 0)
+      ) {
+        concurrentMessages.set(message.id, message);
+      }
+      if (!message.card) continue;
+      const current = cachedCards.get(message.id);
+      if (!current || message.card.version > current.version) {
+        cachedCards.set(message.id, message.card);
+      }
+    }
+  }
+
+  const pages = incoming.pages.map((page) => ({
+    ...page,
+    items: page.items.map((message) => {
+      const cachedCard = cachedCards.get(message.id);
+      if (
+        !cachedCard ||
+        (message.card && message.card.version >= cachedCard.version)
+      ) {
+        return message;
+      }
+      return { ...message, card: cachedCard };
+    }),
+  }));
+  const newestPage = pages[0];
+  if (newestPage && concurrentMessages.size > 0) {
+    pages[0] = {
+      ...newestPage,
+      items: [
+        ...newestPage.items,
+        ...Array.from(concurrentMessages.values()).sort(compareMessages),
+      ],
+    };
+  }
+
+  return {
+    ...incoming,
+    pages,
+  };
+}
+
+function compareMessages(left: TeamHubMessage, right: TeamHubMessage) {
+  if (left.created_at !== right.created_at) {
+    return left.created_at < right.created_at ? -1 : 1;
+  }
+  if (left.id === right.id) return 0;
+  return left.id < right.id ? -1 : 1;
+}
+
+const maximumMessagePageCount = 100;
+const maximumMessageCount = 20_000;
+
+function resolveNextMessagePageParam(
+  lastPage: TeamHubMessagePage,
+  allPages: TeamHubMessagePage[],
+  lastPageParam: string | undefined,
+  allPageParams: Array<string | undefined>,
+) {
+  const messageCount = allPages.reduce(
+    (total, page) => total + page.items.length,
+    0,
+  );
+  if (
+    allPages.length > maximumMessagePageCount ||
+    messageCount > maximumMessageCount ||
+    (lastPage.page.has_more &&
+      (allPages.length === maximumMessagePageCount ||
+        messageCount === maximumMessageCount))
+  ) {
+    throw new TeamHubError({
+      code: "PAGINATION_LIMIT_EXCEEDED",
+      message: translate(teamHubClientErrorMessages.roomHistoryTooLong),
+      status: 502,
+    });
+  }
+
+  if (!lastPage.page.has_more) {
+    return undefined;
+  }
+
+  const nextCursor = lastPage.page.next_cursor;
+  if (
+    !nextCursor?.trim() ||
+    nextCursor === lastPageParam ||
+    allPageParams.includes(nextCursor)
+  ) {
+    throw new TeamHubError({
+      code: "INVALID_PAGINATION",
+      message: translate(teamHubClientErrorMessages.invalidRoomMessageCursor),
+      status: 502,
+    });
+  }
+
+  return nextCursor;
+}

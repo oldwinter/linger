@@ -3,7 +3,7 @@ import { TeamHubError } from "@/features/teamhub/teamhub-error";
 
 import { safeAuthenticationReturnTo } from "@/features/auth/authentication-return-to";
 import { rememberInterruptedPage } from "@/features/auth/interrupted-page";
-import { clearTeamHubQueries } from "@/features/rooms/room-queries";
+import { clearTeamHubQueries } from "@/features/rooms/bootstrap-queries";
 import {
   subscribeTeamHubSignOut,
   teamHubAuthenticationSignals,

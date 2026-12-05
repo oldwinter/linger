@@ -1,7 +1,7 @@
 import { Skeleton } from "@/components/ui/skeleton";
 import { useT } from "@/i18n/use-translation";
 
-import { roomSurfaceMessages } from "./room-surface.messages";
+import { roomChatLoadingMessages } from "./room-chat-loading.messages";
 
 /**
  * The chat column while the lazy Room chat module loads (the header is already
@@ -16,12 +16,12 @@ export function RoomChatLoading() {
   return (
     <div
       aria-busy="true"
-      aria-label={t(roomSurfaceMessages.loadingConversation)}
+      aria-label={t(roomChatLoadingMessages.loadingConversation)}
       className="absolute inset-0 z-[12] flex min-h-0 flex-col bg-app-surface"
       role="status"
     >
       <span className="sr-only">
-        {t(roomSurfaceMessages.loadingConversationStatus)}
+        {t(roomChatLoadingMessages.loadingConversationStatus)}
       </span>
       <RoomHeaderLoading />
       <ChatLoading />
