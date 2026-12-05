@@ -38,7 +38,7 @@ const (
 	InboxFilterSnoozed  = 3
 )
 
-// NavigationHooks connects Tab 2 Live actions cleanly to Rooms, Terminals, Workspaces, and Settings.
+// NavigationHooks connects Tab 2 Live actions cleanly to Rooms, Terminals, Workspaces, Briefing, and Settings.
 type NavigationHooks struct {
 	OnOpenConnect     func()
 	OnOpenRoom        func(roomID string)
@@ -46,6 +46,7 @@ type NavigationHooks struct {
 	OnOpenSettingsKey func(kind, key string)
 	OnOpenTerminals   func(computerID string)
 	OnOpenWorkspaces  func(preferredCwd string)
+	OnOpenBriefing    func()
 }
 
 // Controller manages Tab 2 Live Ops state, sheets, busy locks, and sub-segments.
@@ -446,7 +447,41 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	ctl.viewSpeechSheet(c, snap)
 }
 
+func (ctl *Controller) viewBriefingEntryCard(c *ui.Context) {
+	if ctl.nav.OnOpenBriefing == nil {
+		return
+	}
+	t := c.Theme()
+	ex := theme.Extra(t)
+	title := i18n.T("briefing.title")
+	sub := i18n.T("briefing.live_entry_subtitle")
+
+	card := ui.Row(c.Key("live_open_briefing")).FillWidth().MinHeight(56).Padding(10, 14).Gap(12).
+		Radius(18).Background(t.Surface).AlignItems(ui.Center).
+		Role(ui.RoleButton).Label(title)
+	components.ApplyCardElevation(card, t)
+	if card.Pressed() {
+		card.Background(t.SurfacePressed).Scale(0.99, 0.99)
+	}
+	card.Children(func() {
+		ui.Row(c).Size(36, 36).Radius(18).Background(ex.BrandTint).
+			AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+			theme.IconBox(c, 18, ex.BrandText, theme.IconHeadphones)
+		})
+		ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+			ui.Text(c, title).FontSize(14.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+			ui.Text(c, sub).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
+		})
+		theme.IconBox(c, 16, ex.TextSubtle, theme.IconChevronRight)
+	})
+	if card.Clicked() {
+		components.HapticLight()
+		ctl.nav.OnOpenBriefing()
+	}
+}
+
 func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
+	ctl.viewBriefingEntryCard(c)
 	if len(snap.ActiveRuns) == 0 && len(snap.RunningTasks) == 0 {
 		components.EmptyState(c, theme.IconLive, i18n.T("live.runs_idle_title"),
 			i18n.T("live.runs_idle_body"),
