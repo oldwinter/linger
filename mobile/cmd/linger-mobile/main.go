@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/deeplink"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/shell"
 	"github.com/oldwinter/linger/mobile/internal/state"
@@ -32,7 +33,8 @@ func main() {
 		flagDataDir   = flag.String("data-dir", "", "Isolated data directory for preferences, secrets, and SQLite cache")
 		flagTheme     = flag.String("theme", "", "Force theme preference: system, light, or dark")
 		flagLang      = flag.String("lang", "", "Force language preference: system, en, or zh-Hans")
-		flagPairURI   = flag.String("pair-uri", "", "Open Connection Hub directly with a linger://pair?... URI")
+		flagPairURI   = flag.String("pair-uri", "", "Open Connection Hub directly with a lingerx://pair?... URI")
+		flagDeepLink  = flag.String("deep-link", "", "Open LingerX directly with a lingerx:// deep link (approval, talk, briefing, room, or pair)")
 		flagPlainHTTP = flag.Bool("plain-http", false, "Explicitly opt in to plain HTTP for --host-url (Tailscale/dev)")
 	)
 	flag.Parse()
@@ -80,10 +82,7 @@ func main() {
 	})
 
 	mygo.App.OnOpenURL(func(rawURL string) {
-		lower := strings.ToLower(strings.TrimSpace(rawURL))
-		if strings.HasPrefix(lower, "lingerx://pair") || strings.HasPrefix(lower, "linger://pair") {
-			appStore.SetPendingPairURI(rawURL)
-		}
+		routeIncomingDeepLink(appStore, rawURL)
 	})
 
 	mygo.Power.OnSuspend(func() {
@@ -212,6 +211,10 @@ func main() {
 		if pairURI != "" {
 			appStore.SetPendingPairURI(pairURI)
 		}
+		deepLinkURI := strings.TrimSpace(*flagDeepLink)
+		if deepLinkURI != "" {
+			routeIncomingDeepLink(appStore, deepLinkURI)
+		}
 		hostURL := strings.TrimSpace(*flagHostURL)
 		token := strings.TrimSpace(*flagToken)
 		tlsFP := strings.TrimSpace(*flagTLSFP)
@@ -262,4 +265,19 @@ func main() {
 	})
 
 	mygo.App.Run()
+}
+
+func routeIncomingDeepLink(appStore *state.AppStore, rawURL string) {
+	if appStore == nil {
+		return
+	}
+	link, err := deeplink.Parse(rawURL)
+	if err != nil {
+		return
+	}
+	if link.Kind == deeplink.KindPair {
+		appStore.SetPendingPairURI(link.RawURI)
+		return
+	}
+	appStore.SetPendingDeepLink(link.RawURI)
 }

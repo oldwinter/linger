@@ -100,6 +100,9 @@ type Snapshot struct {
 	CacheStats          cache.CacheStats
 	StreamCursors       map[string]int64
 	PendingPairURI      string
+	PendingDeepLink     string
+	LiveHandoff         *pushbridge.LiveHandoffState
+	PendingQuickAsks    int
 	ComposerReturnSends bool
 	OfflineViewingCache bool
 	Actors              []api.Actor
@@ -119,16 +122,17 @@ type Snapshot struct {
 
 // Options configures AppStore construction.
 type Options struct {
-	ConfigStore         *config.Store
-	DataDir             string
-	OnNotify            func() // invokes Window.Update / redraw on state mutation
-	ThemeOverride       *config.ThemePreference
-	LanguageOverride    *config.LanguagePreference
-	Updater             *updater.Manager
-	PushProvider        pushbridge.Provider
-	PushHTTPClient      *http.Client
-	PushExchanger       pushbridge.TokenExchanger
-	RoomOrgSyncDebounce time.Duration
+	ConfigStore             *config.Store
+	DataDir                 string
+	OnNotify                func() // invokes Window.Update / redraw on state mutation
+	ThemeOverride           *config.ThemePreference
+	LanguageOverride        *config.LanguagePreference
+	Updater                 *updater.Manager
+	PushProvider            pushbridge.Provider
+	PushHTTPClient          *http.Client
+	PushExchanger           pushbridge.TokenExchanger
+	AndroidProgressNotifier pushbridge.AndroidProgressNotifier
+	RoomOrgSyncDebounce     time.Duration
 }
 
 // AppStore owns all runtime services and thread-safe application state.
@@ -178,6 +182,11 @@ type AppStore struct {
 	statusMessage     string
 	transientError    string
 	pendingPairURI    string
+	pendingDeepLink   string
+	liveHandoff       *pushbridge.LiveHandoffState
+	pendingQuickAsks  int
+	memQuickAsks      []quickAskMemJob
+	onQuickAskFlushed func(count int)
 
 	client              *api.Client
 	stream              *realtime.StreamManager
@@ -290,10 +299,11 @@ func NewAppStore(opts Options) *AppStore {
 		hostProbes:        map[string]HostProbeResult{},
 		edgeModel:         edgemodel.New(prefs.EdgeAI),
 		pushMgr: pushbridge.NewManager(pushbridge.Options{
-			ConfigStore: cfgStore,
-			Provider:    opts.PushProvider,
-			HTTPClient:  opts.PushHTTPClient,
-			Exchanger:   opts.PushExchanger,
+			ConfigStore:             cfgStore,
+			Provider:                opts.PushProvider,
+			HTTPClient:              opts.PushHTTPClient,
+			Exchanger:               opts.PushExchanger,
+			AndroidProgressNotifier: opts.AndroidProgressNotifier,
 		}),
 		Routers: [5]*ui.Router{
 			ui.NewRouter("/rooms"),
@@ -492,6 +502,12 @@ func (s *AppStore) Snapshot() Snapshot {
 		healthCopy = &hc
 	}
 
+	var liveHandoffCopy *pushbridge.LiveHandoffState
+	if s.liveHandoff != nil {
+		lh := *s.liveHandoff
+		liveHandoffCopy = &lh
+	}
+
 	return Snapshot{
 		ActiveTab:           s.activeTab,
 		Hosts:               hosts,
@@ -538,6 +554,9 @@ func (s *AppStore) Snapshot() Snapshot {
 		CacheStats:          s.cacheStats,
 		StreamCursors:       cursors,
 		PendingPairURI:      s.pendingPairURI,
+		PendingDeepLink:     s.pendingDeepLink,
+		LiveHandoff:         liveHandoffCopy,
+		PendingQuickAsks:    s.pendingQuickAsks + len(s.memQuickAsks),
 		ComposerReturnSends: prefs.ComposerReturnSends,
 		OfflineViewingCache: s.offlineViewingCache,
 		Actors:              append([]api.Actor(nil), s.actors...),
@@ -816,6 +835,7 @@ func (s *AppStore) SetOnline(online bool) {
 			s.TryLANUpgrade(context.Background())
 			_, _ = s.DrainMessageOutbox(context.Background())
 			_, _ = s.DrainEdgeHandoffOutbox(context.Background())
+			_, _ = s.DrainQuickAskOutbox(context.Background())
 		}()
 	}
 	s.notify()
@@ -1366,6 +1386,7 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 	go func() {
 		_, _ = s.DrainMessageOutbox(context.Background())
 		_, _ = s.DrainEdgeHandoffOutbox(context.Background())
+		_, _ = s.DrainQuickAskOutbox(context.Background())
 		if profile.PushEnabled {
 			_, _ = s.SyncPushGrant(sessCtx)
 		}
@@ -1956,6 +1977,7 @@ func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realti
 		go func() {
 			_, _ = s.DrainMessageOutbox(ctx)
 			_, _ = s.DrainEdgeHandoffOutbox(ctx)
+			_, _ = s.DrainQuickAskOutbox(ctx)
 		}()
 	}
 	if changed {
@@ -1995,6 +2017,7 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	stats, _ := cs.Stats(ctx)
 	handoffs, _ := cs.ListOutboxByKind(ctx, OutboxKindEdgeHandoff)
+	quickAsks, _ := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
 
 	s.mu.Lock()
 	if len(rooms) > 0 && len(s.rooms) == 0 {
@@ -2014,6 +2037,7 @@ func (s *AppStore) hydrateFromCache(ctx context.Context, cs *cache.Store, tenant
 	}
 	s.cacheStats = stats
 	s.pendingHandoffs = len(handoffs)
+	s.pendingQuickAsks = len(quickAsks)
 	s.mu.Unlock()
 	s.notify()
 }

@@ -1,0 +1,356 @@
+package quicktalk_test
+
+import (
+	"context"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/screens/quicktalk"
+	"github.com/oldwinter/linger/mobile/internal/state"
+	"github.com/oldwinter/linger/mobile/internal/testutil"
+	"github.com/oldwinter/linger/mobile/internal/theme"
+	voicecore "github.com/oldwinter/linger/mobile/internal/voice"
+)
+
+type qtFakeCapture struct {
+	ch   chan voicecore.AudioFrame
+	done chan struct{}
+	once sync.Once
+}
+
+func newQTFakeCapture() *qtFakeCapture {
+	return &qtFakeCapture{ch: make(chan voicecore.AudioFrame, 16), done: make(chan struct{})}
+}
+
+func (c *qtFakeCapture) ReadFrame(ctx context.Context) (voicecore.AudioFrame, error) {
+	select {
+	case <-ctx.Done():
+		return voicecore.AudioFrame{}, ctx.Err()
+	case <-c.done:
+		return voicecore.AudioFrame{}, context.Canceled
+	case f := <-c.ch:
+		return f, nil
+	}
+}
+
+func (c *qtFakeCapture) Close() error {
+	c.once.Do(func() { close(c.done) })
+	return nil
+}
+
+type qtFakePlayback struct {
+	mu      sync.Mutex
+	samples int
+	closed  bool
+}
+
+func (p *qtFakePlayback) WriteSamples(s []float32, _, _ int) error {
+	p.mu.Lock()
+	p.samples += len(s)
+	p.mu.Unlock()
+	return nil
+}
+func (p *qtFakePlayback) SetMuted(_ bool) {}
+func (p *qtFakePlayback) Close() error {
+	p.mu.Lock()
+	p.closed = true
+	p.mu.Unlock()
+	return nil
+}
+
+type qtFakeAudio struct {
+	mu       sync.Mutex
+	cap      *qtFakeCapture
+	playback *qtFakePlayback
+}
+
+func (a *qtFakeAudio) OpenCapture(_ context.Context, _, _, _ int) (voicecore.AudioCapture, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cap = newQTFakeCapture()
+	return a.cap, nil
+}
+
+func (a *qtFakeAudio) OpenPlayback(_ context.Context, _, _ int) (voicecore.AudioPlayback, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.playback = &qtFakePlayback{}
+	return a.playback, nil
+}
+
+func (a *qtFakeAudio) Capture() *qtFakeCapture {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.cap
+}
+
+func (a *qtFakeAudio) Playback() *qtFakePlayback {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.playback
+}
+
+type qtFakePerm struct{ status voicecore.PermissionStatus }
+
+func (p qtFakePerm) Check(_ context.Context) (voicecore.PermissionStatus, error) {
+	return p.status, nil
+}
+func (p qtFakePerm) Request(_ context.Context) (voicecore.PermissionStatus, error) {
+	return p.status, nil
+}
+func (p qtFakePerm) OpenSettings() error { return nil }
+
+func setupQuickTalkHarness(t *testing.T, idleTimeout time.Duration) (*testutil.FakeServer, *state.AppStore, *quicktalk.Screen, *qtFakeAudio, *string) {
+	t.Helper()
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	srv.SeedAllFixtures()
+	t.Cleanup(srv.Close)
+
+	cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+	store := state.NewAppStore(state.Options{
+		ConfigStore: cfgStore,
+		DataDir:     t.TempDir(),
+	})
+	t.Cleanup(store.Disconnect)
+
+	if err := store.ConfigurePreviewHost(context.Background(), srv.URL, srv.ValidToken, srv.Fingerprint, false); err != nil {
+		t.Fatalf("ConfigurePreviewHost: %v", err)
+	}
+
+	audioDev := &qtFakeAudio{}
+	var openedRoom string
+	scr := quicktalk.New(quicktalk.Deps{
+		Store:              store,
+		Audio:              audioDev,
+		Permissions:        qtFakePerm{status: voicecore.PermissionGranted},
+		OnOpenRoom:         func(roomID string) { openedRoom = roomID },
+		IdleDismissTimeout: idleTimeout,
+		ChunkInterval:      5 * time.Millisecond,
+	})
+	t.Cleanup(scr.Close)
+	return srv, store, scr, audioDev, &openedRoom
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, pred func() bool, desc string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if pred() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+func TestQuickTalkVoiceAndTextFourBeatFlow(t *testing.T) {
+	srv, store, scr, audioDev, openedRoom := setupQuickTalkHarness(t, 5*time.Second)
+
+	// Cold-launch idle guard: ViewSheet mounts zero nodes when closed.
+	ttIdle := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		scr.ViewSheet(c, store.Snapshot())
+	}, testutil.StandardMobileViewports[1])
+	ttIdle.Frame()
+	if len(ttIdle.Texts()) != 0 {
+		t.Fatalf("expected zero nodes on cold-launch idle QuickTalk sheet, got %v", ttIdle.Texts())
+	}
+
+	// Open Quick-Talk in BeatListening and verify primary CTAs visible on 390x844.
+	scr.Open("", api.QuickAskSourceActionButton)
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		scr.ViewSheet(c, store.Snapshot())
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+	tt.Advance(400 * time.Millisecond)
+	if !tt.HasText("Talk to Mac") || !tt.HasText("Tap to Speak") || !tt.HasText("Send") {
+		t.Fatalf("expected Quick-Talk listening UI on 390x844, texts=%v", tt.Texts())
+	}
+	if speakBtn, ok := tt.AccessByRole(ui.RoleButton, "Tap to Speak"); !ok || speakBtn.Bounds.H < 48 {
+		t.Fatalf("expected Tap to Speak button >= 48pt, ok=%v bounds=%+v", ok, speakBtn.Bounds)
+	}
+
+	// Start voice capture, push a real sine wave frame, and commit voice -> transcribe -> quick-ask -> WAV reply.
+	if err := scr.StartListening(context.Background()); err != nil {
+		t.Fatalf("StartListening: %v", err)
+	}
+	samples := make([]float32, voicecore.FrameSamples)
+	for i := range samples {
+		samples[i] = float32(0.4 * math.Sin(2*math.Pi*440*float64(i)/float64(voicecore.SampleRate)))
+	}
+	audioDev.Capture().ch <- voicecore.AudioFrame{
+		Samples:    samples,
+		SampleRate: voicecore.SampleRate,
+		Channels:   1,
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return scr.Snapshot().RecordingDurationMs > 0
+	}, "recorded duration > 0")
+
+	resp, err := scr.CommitVoice(context.Background(), "en")
+	if err != nil {
+		t.Fatalf("CommitVoice: %v", err)
+	}
+	if resp.Status != api.QuickAskStatusAnswered || resp.ReplyText == "" {
+		t.Fatalf("unexpected voice quick-ask response: %+v", resp)
+	}
+
+	waitForCondition(t, 2*time.Second, func() bool {
+		s := scr.Snapshot()
+		return s.Beat == quicktalk.BeatSpeaking && (s.AudioPlayedCount > 0 || s.AudioPlaying)
+	}, "reply audio playback")
+
+	// Verify Stop Audio / Open chat controls are visible and clickable on 390x844.
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	if !tt.HasText(resp.ReplyText) || !tt.HasText("Open chat") {
+		t.Fatalf("expected reply text and Open chat CTA visible, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Open chat"); err != nil {
+		t.Fatalf("expected Open chat button clickable on 390x844: %v", err)
+	}
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	if *openedRoom != "room_general" || scr.IsOpen() {
+		t.Fatalf("expected Open chat to route to room_general and dismiss sheet, room=%q open=%v", *openedRoom, scr.IsOpen())
+	}
+
+	// Verify async queued beat displays warm friendly status.
+	srv.ConfigureHandoff(func(st *testutil.HandoffServerState) {
+		st.QuickAskMode = api.QuickAskStatusQueued
+		st.QuickAskFriendlyQueued = ""
+	})
+	scr.Open("", api.QuickAskSourceMobile)
+	qResp, err := scr.SubmitText(context.Background(), "Rebuild release artifacts")
+	if err != nil {
+		t.Fatalf("SubmitText(queued): %v", err)
+	}
+	if qResp.Status != api.QuickAskStatusQueued || scr.Snapshot().Beat != quicktalk.BeatQueued {
+		t.Fatalf("expected BeatQueued, resp=%+v snap=%+v", qResp, scr.Snapshot())
+	}
+	tt.Frame()
+	if !tt.HasText("Still working on your Mac. I will push the reply when ready.") {
+		t.Fatalf("expected warm async queued copy, texts=%v", tt.Texts())
+	}
+}
+
+func TestQuickTalkOfflinePersistedQueueAndAutoFlush(t *testing.T) {
+	srv, store, scr, audioDev, _ := setupQuickTalkHarness(t, 5*time.Second)
+
+	// Simulate Mac asleep / host unreachable.
+	srv.ConfigureHandoff(func(st *testutil.HandoffServerState) {
+		st.FailQuickAskStatus = 503
+	})
+	scr.Open("", api.QuickAskSourceActionButton)
+
+	// 1. Offline voice commit cannot transcribe when Mac is unreachable, so it must stay
+	// honest (BeatListening + mac_asleep_voice) and NOT claim an untranscribed clip was queued.
+	if err := scr.StartListening(context.Background()); err != nil {
+		t.Fatalf("StartListening(offline): %v", err)
+	}
+	samples := make([]float32, voicecore.FrameSamples)
+	for i := range samples {
+		samples[i] = 0.25
+	}
+	audioDev.Capture().ch <- voicecore.AudioFrame{
+		Samples:    samples,
+		SampleRate: voicecore.SampleRate,
+		Channels:   1,
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return scr.Snapshot().RecordingDurationMs > 0
+	}, "offline voice duration > 0")
+	srv.ConfigureBriefing(func(st *testutil.BriefingServerState) {
+		st.FailTranscribeStatus = 503
+	})
+	if _, err := scr.CommitVoice(context.Background(), "en"); err == nil {
+		t.Fatal("expected CommitVoice error when Mac is unreachable")
+	}
+	if snap := scr.Snapshot(); snap.Beat != quicktalk.BeatListening || snap.ErrorCode != "MAC_ASLEEP_VOICE" {
+		t.Fatalf("expected honest MAC_ASLEEP_VOICE fallback on BeatListening, got %+v", snap)
+	}
+	if pending := store.PendingQuickAskItems(context.Background()); len(pending) != 0 {
+		t.Fatalf("expected 0 queued items for untranscribed offline voice, got %+v", pending)
+	}
+	srv.ConfigureBriefing(func(st *testutil.BriefingServerState) {
+		st.FailTranscribeStatus = 0
+	})
+
+	// 2. Offline text submission genuinely persists to SQLite outbox and shows MacAsleep BeatQueued.
+	resp, err := scr.SubmitText(context.Background(), "Check overnight build logs")
+	if err != nil {
+		t.Fatalf("SubmitText(offline): %v", err)
+	}
+	if resp.Status != api.QuickAskStatusQueued || !scr.Snapshot().MacAsleep {
+		t.Fatalf("expected MacAsleep BeatQueued, resp=%+v snap=%+v", resp, scr.Snapshot())
+	}
+
+	pending := store.PendingQuickAskItems(context.Background())
+	if len(pending) != 1 || pending[0].Utterance != "Check overnight build logs" {
+		t.Fatalf("expected 1 persisted offline quick-ask item, got %+v", pending)
+	}
+
+	// Wake Mac back up and flush queued utterances cleanly.
+	srv.ConfigureHandoff(func(st *testutil.HandoffServerState) {
+		st.FailQuickAskStatus = 0
+	})
+	flushed, err := scr.FlushQueue(context.Background())
+	if err != nil {
+		t.Fatalf("FlushQueue: %v", err)
+	}
+	if flushed != 1 || len(store.PendingQuickAskItems(context.Background())) != 0 {
+		t.Fatalf("expected 1 flushed item and 0 remaining, flushed=%d remaining=%d", flushed, len(store.PendingQuickAskItems(context.Background())))
+	}
+	reqs := srv.SnapshotQuickAskRequests()
+	if len(reqs) != 1 || reqs[0].Utterance != "Check overnight build logs" {
+		t.Fatalf("expected flushed request delivered to FakeServer, got %+v", reqs)
+	}
+}
+
+func TestQuickTalkIdleAutoDismissAndLocaleThemes(t *testing.T) {
+	_, store, scr, _, _ := setupQuickTalkHarness(t, 5*time.Second)
+
+	// Verify zh-Hans + Dark theme + foldable viewport render cleanly with no exclamation marks.
+	i18n.SetPreference(config.LanguageZhHans)
+	scr.Open("", api.QuickAskSourceMobile)
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownDark())
+		scr.ViewSheet(c, store.Snapshot())
+	}, testutil.FoldableViewports[2])
+	tt.Frame()
+	for _, txt := range tt.Texts() {
+		if strings.ContainsAny(txt, "!\uFF01") {
+			t.Fatalf("Quick-Talk copy must not contain exclamation marks, got %q", txt)
+		}
+	}
+	if !tt.HasText(i18n.T("quicktalk.title")) || !tt.HasText(i18n.T("quicktalk.btn.start_listen")) {
+		t.Fatalf("expected localized zh-Hans Quick-Talk controls, texts=%v", tt.Texts())
+	}
+
+	// Verify short idle timeout auto-dismisses deterministically without racing first frame rasterization.
+	shortScr := quicktalk.New(quicktalk.Deps{
+		Store:              store,
+		Audio:              &qtFakeAudio{},
+		Permissions:        qtFakePerm{status: voicecore.PermissionGranted},
+		IdleDismissTimeout: 120 * time.Millisecond,
+	})
+	defer shortScr.Close()
+	shortScr.Open("", api.QuickAskSourceMobile)
+	waitForCondition(t, 3*time.Second, func() bool {
+		return !shortScr.IsOpen()
+	}, "Quick-Talk idle auto-dismiss")
+}

@@ -16,12 +16,15 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/deeplink"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
+	"github.com/oldwinter/linger/mobile/internal/pushbridge"
 	"github.com/oldwinter/linger/mobile/internal/screens/briefing"
 	"github.com/oldwinter/linger/mobile/internal/screens/connect"
 	"github.com/oldwinter/linger/mobile/internal/screens/library"
 	"github.com/oldwinter/linger/mobile/internal/screens/live"
+	"github.com/oldwinter/linger/mobile/internal/screens/quicktalk"
 	"github.com/oldwinter/linger/mobile/internal/screens/rooms"
 	"github.com/oldwinter/linger/mobile/internal/screens/settings"
 	"github.com/oldwinter/linger/mobile/internal/screens/terminals"
@@ -52,6 +55,7 @@ type Shell struct {
 	settingsScr  *settings.Screen
 	voiceScr     *voiceScreen.Screen
 	briefingScr  *briefing.Screen
+	quickTalkScr *quicktalk.Screen
 	systemDark   func() bool
 
 	mu                   sync.Mutex
@@ -143,6 +147,8 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenTerminals:  s.OpenTerminals,
 		OnOpenWorkspaces: s.OpenWorkspaces,
 		OnOpenBriefing:   s.OpenBriefing,
+		OnAuthenticate:   s.authenticateBiometric,
+		ShowToast:        s.ShowToast,
 	})
 	s.terminalsScr = terminals.New(terminals.Deps{
 		Store:           store,
@@ -219,6 +225,16 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 		OnOpenRoom: s.OpenRoom,
 		ShowToast:  s.ShowToast,
 	})
+	s.quickTalkScr = quicktalk.New(quicktalk.Deps{
+		Store:      store,
+		OnOpenRoom: s.OpenRoom,
+		ShowToast:  s.ShowToast,
+	})
+	store.SetOnQuickAskFlushed(func(count int) {
+		if count > 0 {
+			s.ShowToast(i18n.Tf("quicktalk.toast_flushed", map[string]any{"count": count}))
+		}
+	})
 	return s
 }
 
@@ -261,6 +277,9 @@ func (s *Shell) Close() {
 	}
 	if s.briefingScr != nil {
 		s.briefingScr.Close()
+	}
+	if s.quickTalkScr != nil {
+		s.quickTalkScr.Close()
 	}
 }
 
@@ -358,11 +377,104 @@ func (s *Shell) Voice() *voiceScreen.Screen { return s.voiceScr }
 // BriefingScreen returns the Bot FM & Commute Briefing player screen controller.
 func (s *Shell) BriefingScreen() *briefing.Screen { return s.briefingScr }
 
+// QuickTalkScreen returns the Pocket Handoff Quick-Talk intercom screen controller.
+func (s *Shell) QuickTalkScreen() *quicktalk.Screen { return s.quickTalkScr }
+
+func (s *Shell) authenticateBiometric(ctx context.Context, reason string) error {
+	s.mu.Lock()
+	authFn := s.authenticateFn
+	s.mu.Unlock()
+	if authFn == nil {
+		authFn = biometrics.Authenticate
+	}
+	return authFn(ctx, reason)
+}
+
+// OpenQuickTalk presents the Lock-Screen / Action Button Quick-Talk Intercom sheet.
+// Automatically pauses and minimizes any active Briefing playback and avoids
+// stacking sheets with Live Voice or Approval Focus.
+func (s *Shell) OpenQuickTalk(utterance, source string) {
+	if s.briefingScr != nil {
+		s.briefingScr.Pause()
+		s.briefingScr.MinimizeIfOpen()
+	}
+	if s.voiceScr != nil {
+		if s.voiceScr.IsCallActive() {
+			if s.voiceScr.IsOpen() {
+				s.voiceScr.Minimize()
+			}
+		} else if s.voiceScr.IsOpen() {
+			s.voiceScr.Dismiss()
+		}
+	}
+	if s.liveCtl != nil && s.liveCtl.IsApprovalFocusOpen() {
+		s.liveCtl.CloseApprovalFocus()
+	}
+	if s.quickTalkScr != nil {
+		s.quickTalkScr.Open(utterance, source)
+	}
+}
+
+// OpenApprovalFocus routes to Tab 2 Live > Approvals > Needs You and opens the
+// Pocket Handoff risk-triaged Approval Focus sheet for decisionID.
+func (s *Shell) OpenApprovalFocus(decisionID, roomID string) {
+	s.stopLiveTelemetry()
+	s.stopTerminalAttach()
+	if s.quickTalkScr != nil && s.quickTalkScr.IsOpen() {
+		s.quickTalkScr.Dismiss()
+	}
+	if s.briefingScr != nil {
+		s.briefingScr.MinimizeIfOpen()
+	}
+	s.store.SetActiveTab(state.TabLive)
+	if s.store.Routers[state.TabLive].Path() != "/live" {
+		s.store.Routers[state.TabLive].Replace("/live")
+	}
+	if s.liveCtl != nil {
+		s.liveCtl.OpenApprovalFocus(decisionID, roomID)
+	}
+}
+
+// HandleDeepLink parses and dispatches a lingerx:// or linger:// URI inside Shell.
+// Returns true when the URI was recognized and routed.
+func (s *Shell) HandleDeepLink(rawURL string) bool {
+	link, err := deeplink.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	if link.HostID != "" && link.Kind != deeplink.KindPair {
+		s.store.SwitchHostByRelayOrID(s.shellCtx, link.HostID)
+	}
+	switch link.Kind {
+	case deeplink.KindPair:
+		s.store.SetPendingPairURI(link.RawURI)
+		s.OpenConnect()
+		return true
+	case deeplink.KindBriefing:
+		s.OpenBriefing()
+		return true
+	case deeplink.KindRoom:
+		s.OpenRoom(link.RoomID)
+		return true
+	case deeplink.KindTalk:
+		s.OpenQuickTalk(link.Utterance, link.Source)
+		return true
+	case deeplink.KindApproval:
+		s.OpenApprovalFocus(link.DecisionID, link.RoomID)
+		return true
+	default:
+		return false
+	}
+}
+
 // OpenBriefing presents the Bot FM & Commute Briefing player sheet.
 // To prevent stacked modal sheets or competing audio streams with Live Voice,
 // an idle Live Voice sheet is dismissed and an active Live Voice call keeps
 // audio focus (minimized while briefing stays paused).
 func (s *Shell) OpenBriefing() {
+	if s.quickTalkScr != nil && s.quickTalkScr.IsOpen() {
+		s.quickTalkScr.Dismiss()
+	}
 	if s.voiceScr != nil {
 		if s.voiceScr.IsCallActive() {
 			if s.voiceScr.IsOpen() {
@@ -384,6 +496,9 @@ func (s *Shell) OpenBriefing() {
 // Automatically pauses and minimizes any active Commute Briefing session so
 // Live Voice and Bot FM audio never play simultaneously or stack sheets.
 func (s *Shell) OpenVoice(roomID, roomName string) {
+	if s.quickTalkScr != nil && s.quickTalkScr.IsOpen() {
+		s.quickTalkScr.Dismiss()
+	}
 	if s.briefingScr != nil {
 		s.briefingScr.Pause()
 		s.briefingScr.MinimizeIfOpen()
@@ -403,6 +518,9 @@ func (s *Shell) SetSuspended(suspended bool) {
 	}
 	if s.briefingScr != nil {
 		s.briefingScr.SetSuspended(suspended)
+	}
+	if s.quickTalkScr != nil {
+		s.quickTalkScr.SetSuspended(suspended)
 	}
 }
 
@@ -449,6 +567,9 @@ func (s *Shell) resetScreensForHostChange() {
 	}
 	if s.briefingScr != nil {
 		s.briefingScr.ResetForHostChange()
+	}
+	if s.quickTalkScr != nil {
+		s.quickTalkScr.ResetForHostChange()
 	}
 }
 
@@ -761,6 +882,14 @@ func (s *Shell) maybeSyncTabsForConnection(snap state.Snapshot) {
 func (s *Shell) View(c *ui.Context) {
 	s.store.DrainUI()
 	snap := s.store.Snapshot()
+	// Consume queued lingerx:// deep links only once unlocked so incoming
+	// approval or talk links never bypass the Biometric Lock Gate.
+	if !snap.BiometricLocked && snap.PendingDeepLink != "" {
+		if pendingURI := s.store.ConsumePendingDeepLink(); pendingURI != "" {
+			s.HandleDeepLink(pendingURI)
+			snap = s.store.Snapshot()
+		}
+	}
 	s.maybeSyncTabsForConnection(snap)
 	livePath := s.store.Routers[state.TabLive].Path()
 	if snap.ActiveTab != state.TabLive || livePath != "/live" {
@@ -798,12 +927,14 @@ func (s *Shell) View(c *ui.Context) {
 		// Editorial top navigation bar with live connection health beacon.
 		s.viewTopBar(c, snap, activeTab, router, m)
 
-		// Persistent minimized audio bar: never stack Live Voice and Briefing mini-bars vertically;
-		// prioritize active Live Voice call when both are minimized.
+		// Persistent minimized bar: never stack Live Voice, Briefing, and Pocket Handoff
+		// banners vertically; prioritize Live Voice > Briefing > Pocket Handoff progress.
 		if s.voiceScr != nil && s.voiceScr.IsMinimizedActive() {
 			s.viewMinimizedVoiceBanner(c)
 		} else if s.briefingScr != nil && s.briefingScr.IsMinimizedActive() {
 			s.viewMinimizedBriefingBanner(c)
+		} else if snap.LiveHandoff != nil && snap.LiveHandoff.Active && !unpairedOnboarding {
+			s.viewLiveHandoffBanner(c, snap.LiveHandoff)
 		}
 
 		// Global Offline / Reconnecting status banner with direct one-tap Ask Offline Assistant CTA.
@@ -899,6 +1030,9 @@ func (s *Shell) View(c *ui.Context) {
 		if s.briefingScr != nil {
 			s.briefingScr.ViewSheet(c, snap)
 		}
+		if s.quickTalkScr != nil {
+			s.quickTalkScr.ViewSheet(c, snap)
+		}
 		s.viewHostSwitcherSheet(c, snap)
 		s.viewEdgeAssistantSheet(c, snap)
 		return
@@ -920,6 +1054,9 @@ func (s *Shell) View(c *ui.Context) {
 	}
 	if s.briefingScr != nil {
 		s.briefingScr.ViewSheet(c, snap)
+	}
+	if s.quickTalkScr != nil {
+		s.quickTalkScr.ViewSheet(c, snap)
 	}
 	s.viewHostSwitcherSheet(c, snap)
 	s.viewEdgeAssistantSheet(c, snap)
@@ -1634,6 +1771,86 @@ func (s *Shell) viewMinimizedBriefingBanner(c *ui.Context) {
 			if closeBtn.Clicked() {
 				components.HapticLight()
 				s.briefingScr.StopMiniBar()
+			}
+		})
+	})
+}
+
+func (s *Shell) viewLiveHandoffBanner(c *ui.Context, handoff *pushbridge.LiveHandoffState) {
+	if handoff == nil || !handoff.Active {
+		return
+	}
+	t := c.Theme()
+	ex := theme.Extra(t)
+	pl := handoff.Payload
+
+	agent := strings.TrimSpace(pl.PrimaryAgentLabel)
+	if agent == "" {
+		agent = "LingerX"
+	}
+	var primaryLine string
+	if pl.ProgressTotal > 0 {
+		primaryLine = i18n.Tf("handoff.banner.active_summary", map[string]any{
+			"agent":   agent,
+			"current": pl.ProgressCurrent,
+			"total":   pl.ProgressTotal,
+		})
+	} else {
+		primaryLine = i18n.Tf("handoff.banner.active_simple", map[string]any{
+			"agent": agent,
+		})
+	}
+
+	bg := ex.BrandTint
+	borderCol := ex.Brand.Alpha(0.30)
+	dotCol := ex.Brand
+	switch pl.RiskTier {
+	case "high":
+		bg = ex.DangerTint
+		borderCol = t.Danger.Alpha(0.35)
+		dotCol = t.Danger
+	case "medium":
+		bg = ex.WarnTint
+		borderCol = t.Warning.Alpha(0.35)
+		dotCol = t.Warning
+	case "low":
+		bg = ex.OKTint
+		borderCol = t.Success.Alpha(0.35)
+		dotCol = t.Success
+	}
+
+	openA11y := i18n.Tf("handoff.banner.open_a11y", map[string]any{"title": primaryLine})
+	ui.Box(c).FillWidth().Padding(4, 14, 4, 14).Shrink(0).Children(func() {
+		ui.Row(c.Key("pocket_handoff_banner")).FillWidth().MinHeight(theme.TouchTarget).
+			Padding(4, 6, 4, 12).Gap(8).Radius(16).
+			Background(bg).Border(0.75, borderCol).AlignItems(ui.Center).Children(func() {
+			openBtn := ui.Row(c.Key("pocket_handoff_banner_open")).Grow(1).Basis(0).
+				MinHeight(theme.TouchTarget).AlignItems(ui.Center).Gap(8).
+				Role(ui.RoleButton).Label(openA11y)
+			openBtn.Children(func() {
+				ui.Box(c).Size(8, 8).Radius(4).Background(dotCol).Shrink(0)
+				ui.Column(c).Grow(1).Basis(0).Gap(1).Children(func() {
+					ui.Text(c, primaryLine).FontSize(12.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+					if pl.NeedsYouCount > 0 {
+						ui.Text(c, i18n.Tf("handoff.banner.needs_you_badge", map[string]any{"count": pl.NeedsYouCount})).
+							FontSize(11).TextColor(t.TextMuted).MaxLines(1)
+					}
+				})
+				ui.Text(c, i18n.T("handoff.banner.open_btn")).FontSize(12).FontWeight(600).TextColor(ex.BrandText).Shrink(0)
+			})
+			if openBtn.Clicked() {
+				components.HapticLight()
+				target := strings.TrimSpace(handoff.DeepLinkURI)
+				if target == "" {
+					target = pl.DeepLinkURI()
+				}
+				s.HandleDeepLink(target)
+			}
+
+			dismissBtn := components.CompactIconButton(c, i18n.T("handoff.banner.dismiss_a11y"), theme.IconClose, false)
+			if dismissBtn.Clicked() {
+				components.HapticLight()
+				s.store.ClearLiveHandoff(pl.HostID)
 			}
 		})
 	})
