@@ -13,6 +13,9 @@ import {
 } from "./escalation.js";
 import {
   HYBRID_TASK_KINDS,
+  isHybridTaskKind,
+  isRoutingTier,
+  sanitizeLogIdentifier,
   type EscalationDecision,
   type HybridRouterConfig,
   type HybridTaskKind,
@@ -122,6 +125,9 @@ export interface HybridTaskRouterOptions {
   readonly logger?: JsonLogger;
 }
 
+const MAX_LATENCY_BUDGET_MS = 3_600_000;
+const MAX_RETRY_OR_ERROR_THRESHOLD = 100;
+
 /**
  * Maps Linger's native ModelCallKind / RunKind identifiers into the corresponding
  * HybridTaskKind used by the task-granularity policy matrix.
@@ -195,16 +201,25 @@ export function defaultQueuePriorityForTask(taskKind: HybridTaskKind): number {
   }
 }
 
+function assertValidTaskKind(
+  taskKind: unknown,
+): asserts taskKind is HybridTaskKind {
+  if (!isHybridTaskKind(taskKind)) {
+    throw new Error("Unsupported hybrid task kind");
+  }
+}
+
 function buildInitialPolicies(
   overrides?: Partial<
     Readonly<Record<HybridTaskKind, Partial<TaskRoutingPolicy>>>
   >,
-): Record<HybridTaskKind, TaskRoutingPolicy> {
-  const result = {} as Record<HybridTaskKind, TaskRoutingPolicy>;
+): Map<HybridTaskKind, TaskRoutingPolicy> {
+  const result = new Map<HybridTaskKind, TaskRoutingPolicy>();
   for (const kind of HYBRID_TASK_KINDS) {
     const base = DEFAULT_ROUTING_POLICIES[kind];
-    const patch = overrides?.[kind];
-    result[kind] = patch ? mergePolicy(base, patch) : { ...base };
+    const patch =
+      overrides && Object.hasOwn(overrides, kind) ? overrides[kind] : undefined;
+    result.set(kind, patch ? mergePolicy(base, patch) : { ...base });
   }
   return result;
 }
@@ -213,32 +228,52 @@ function mergePolicy(
   base: TaskRoutingPolicy,
   patch: TaskRoutingPolicyPatch,
 ): TaskRoutingPolicy {
-  const tier = patch.tier ?? base.tier;
+  const tier =
+    patch.tier !== undefined && isRoutingTier(patch.tier)
+      ? patch.tier
+      : base.tier;
+  // Fail-closed: cloud_with_airlock always enforces the Privacy Airlock.
   const requireAirlock =
-    patch.requirePrivacyAirlockOnCloud ??
-    (tier === "cloud_direct" ? false : true);
+    tier === "cloud_with_airlock"
+      ? true
+      : typeof patch.requirePrivacyAirlockOnCloud === "boolean"
+        ? patch.requirePrivacyAirlockOnCloud
+        : tier === "cloud_direct"
+          ? false
+          : true;
   return {
     taskKind: base.taskKind,
     tier,
     latencyBudgetMs:
-      patch.latencyBudgetMs !== undefined && patch.latencyBudgetMs > 0
-        ? Math.round(patch.latencyBudgetMs)
+      typeof patch.latencyBudgetMs === "number" &&
+      Number.isFinite(patch.latencyBudgetMs) &&
+      patch.latencyBudgetMs > 0
+        ? Math.min(MAX_LATENCY_BUDGET_MS, Math.round(patch.latencyBudgetMs))
         : base.latencyBudgetMs,
     minConfidence:
-      patch.minConfidence !== undefined &&
+      typeof patch.minConfidence === "number" &&
       Number.isFinite(patch.minConfidence) &&
       patch.minConfidence >= 0 &&
       patch.minConfidence <= 1
         ? patch.minConfidence
         : base.minConfidence,
     maxConsecutiveToolErrors:
-      patch.maxConsecutiveToolErrors !== undefined &&
+      typeof patch.maxConsecutiveToolErrors === "number" &&
+      Number.isFinite(patch.maxConsecutiveToolErrors) &&
       patch.maxConsecutiveToolErrors >= 0
-        ? Math.round(patch.maxConsecutiveToolErrors)
+        ? Math.min(
+            MAX_RETRY_OR_ERROR_THRESHOLD,
+            Math.round(patch.maxConsecutiveToolErrors),
+          )
         : base.maxConsecutiveToolErrors,
     maxSchemaRetries:
-      patch.maxSchemaRetries !== undefined && patch.maxSchemaRetries >= 0
-        ? Math.round(patch.maxSchemaRetries)
+      typeof patch.maxSchemaRetries === "number" &&
+      Number.isFinite(patch.maxSchemaRetries) &&
+      patch.maxSchemaRetries >= 0
+        ? Math.min(
+            MAX_RETRY_OR_ERROR_THRESHOLD,
+            Math.round(patch.maxSchemaRetries),
+          )
         : base.maxSchemaRetries,
     requirePrivacyAirlockOnCloud: requireAirlock,
   };
@@ -246,10 +281,10 @@ function mergePolicy(
 
 /**
  * Decides per-workload local vs cloud execution target, Privacy Airlock engagement,
- * queue priority, and local-first escalation behavior.
+ * queue priority, and local-first escalation behavior with fail-closed privacy boundaries.
  */
 export class HybridTaskRouter {
-  #policies: Record<HybridTaskKind, TaskRoutingPolicy>;
+  readonly #policies: Map<HybridTaskKind, TaskRoutingPolicy>;
   #localModelAvailable: boolean;
   #privacyAirlockEnabled: boolean;
   #defaultCloudReferenceModel: string;
@@ -273,7 +308,7 @@ export class HybridTaskRouter {
   getConfig(): HybridRouterConfig {
     const policies = {} as Record<HybridTaskKind, TaskRoutingPolicy>;
     for (const kind of HYBRID_TASK_KINDS) {
-      policies[kind] = { ...this.#policies[kind] };
+      policies[kind] = { ...this.#policies.get(kind)! };
     }
     return {
       policies,
@@ -285,7 +320,8 @@ export class HybridTaskRouter {
 
   /** Returns the active routing policy for a single task kind. */
   getPolicy(taskKind: HybridTaskKind): TaskRoutingPolicy {
-    return { ...this.#policies[taskKind] };
+    assertValidTaskKind(taskKind);
+    return { ...this.#policies.get(taskKind)! };
   }
 
   /** Updates policy fields for a single workload kind and logs the change. */
@@ -293,36 +329,47 @@ export class HybridTaskRouter {
     taskKind: HybridTaskKind,
     patch: TaskRoutingPolicyPatch,
   ): TaskRoutingPolicy {
-    const updated = mergePolicy(this.#policies[taskKind], patch);
-    this.#policies[taskKind] = updated;
+    assertValidTaskKind(taskKind);
+    if (patch.tier !== undefined && !isRoutingTier(patch.tier)) {
+      throw new Error("Unsupported routing tier");
+    }
+    const updated = mergePolicy(this.#policies.get(taskKind)!, patch);
+    this.#policies.set(taskKind, updated);
     this.#logger.log("info", "hybrid_router.policy_updated", {
       task_kind: taskKind,
       tier: updated.tier,
       latency_budget_ms: updated.latencyBudgetMs,
       min_confidence: updated.minConfidence,
       max_consecutive_tool_errors: updated.maxConsecutiveToolErrors,
+      require_privacy_airlock: updated.requirePrivacyAirlockOnCloud,
     });
     return { ...updated };
   }
 
   /** Updates runtime availability of the local model pool. */
   setLocalModelAvailable(available: boolean): void {
-    this.#localModelAvailable = available;
+    this.#localModelAvailable = Boolean(available);
   }
 
   /** Updates whether the Privacy Airlock is enabled globally for cloud routes. */
   setPrivacyAirlockEnabled(enabled: boolean): void {
-    this.#privacyAirlockEnabled = enabled;
+    this.#privacyAirlockEnabled = Boolean(enabled);
   }
 
   /** Evaluates the initial execution route for a Linger workload request. */
   route(request: RouteRequest): RouteDecision {
-    const policy = this.#policies[request.taskKind];
-    const queuePriority =
+    assertValidTaskKind(request.taskKind);
+    const policy = this.#policies.get(request.taskKind)!;
+    const rawPriority =
       request.priority instanceof RunPriority
         ? request.priority.value
-        : (request.priority ?? defaultQueuePriorityForTask(request.taskKind));
+        : request.priority;
+    const queuePriority =
+      typeof rawPriority === "number" && Number.isFinite(rawPriority)
+        ? rawPriority
+        : defaultQueuePriorityForTask(request.taskKind);
     const localReady = request.localModelReady ?? this.#localModelAvailable;
+    const privacySensitive = request.privacySensitive === true;
 
     let decision: RouteDecision;
 
@@ -344,7 +391,10 @@ export class HybridTaskRouter {
         };
         break;
 
-      case "local_first_escalate":
+      case "local_first_escalate": {
+        const needsAirlock =
+          policy.requirePrivacyAirlockOnCloud || privacySensitive;
+        const canEscalateToCloud = !needsAirlock || this.#privacyAirlockEnabled;
         if (localReady) {
           decision = {
             taskKind: request.taskKind,
@@ -352,10 +402,24 @@ export class HybridTaskRouter {
             target: "local",
             available: true,
             usePrivacyAirlock: false,
-            fallbackAllowed: true,
+            fallbackAllowed: canEscalateToCloud,
             latencyBudgetMs: policy.latencyBudgetMs,
             queuePriority,
             reason: "policy_local_first",
+            policy: { ...policy },
+          };
+        } else if (!canEscalateToCloud) {
+          // Fail closed: never escalate to cloud unredacted when airlock is required but disabled.
+          decision = {
+            taskKind: request.taskKind,
+            tier: policy.tier,
+            target: "local",
+            available: false,
+            usePrivacyAirlock: false,
+            fallbackAllowed: false,
+            latencyBudgetMs: policy.latencyBudgetMs,
+            queuePriority,
+            reason: "privacy_airlock_required_but_disabled",
             policy: { ...policy },
           };
         } else {
@@ -364,9 +428,7 @@ export class HybridTaskRouter {
             tier: policy.tier,
             target: "cloud",
             available: true,
-            usePrivacyAirlock:
-              this.#privacyAirlockEnabled &&
-              policy.requirePrivacyAirlockOnCloud,
+            usePrivacyAirlock: needsAirlock,
             fallbackAllowed: false,
             latencyBudgetMs: policy.latencyBudgetMs,
             queuePriority,
@@ -375,41 +437,94 @@ export class HybridTaskRouter {
           };
         }
         break;
+      }
 
       case "cloud_with_airlock":
-        decision = {
-          taskKind: request.taskKind,
-          tier: policy.tier,
-          target: "cloud",
-          available: true,
-          usePrivacyAirlock: this.#privacyAirlockEnabled,
-          fallbackAllowed: false,
-          latencyBudgetMs: policy.latencyBudgetMs,
-          queuePriority,
-          reason: "policy_cloud_with_airlock",
-          policy: { ...policy },
-        };
+        if (!this.#privacyAirlockEnabled) {
+          // Fail closed: cloud_with_airlock must never bypass the airlock to raw cloud.
+          decision = {
+            taskKind: request.taskKind,
+            tier: policy.tier,
+            target: "local",
+            available: false,
+            usePrivacyAirlock: false,
+            fallbackAllowed: false,
+            latencyBudgetMs: policy.latencyBudgetMs,
+            queuePriority,
+            reason: "privacy_airlock_required_but_disabled",
+            policy: { ...policy },
+          };
+        } else {
+          decision = {
+            taskKind: request.taskKind,
+            tier: policy.tier,
+            target: "cloud",
+            available: true,
+            usePrivacyAirlock: true,
+            fallbackAllowed: false,
+            latencyBudgetMs: policy.latencyBudgetMs,
+            queuePriority,
+            reason: "policy_cloud_with_airlock",
+            policy: { ...policy },
+          };
+        }
         break;
 
       case "cloud_direct":
+        if (privacySensitive && !this.#privacyAirlockEnabled) {
+          // Fail closed: privacy-sensitive prompts cannot bypass a disabled airlock.
+          decision = {
+            taskKind: request.taskKind,
+            tier: policy.tier,
+            target: "local",
+            available: false,
+            usePrivacyAirlock: false,
+            fallbackAllowed: false,
+            latencyBudgetMs: policy.latencyBudgetMs,
+            queuePriority,
+            reason: "privacy_airlock_required_but_disabled",
+            policy: { ...policy },
+          };
+        } else {
+          decision = {
+            taskKind: request.taskKind,
+            tier: policy.tier,
+            target: "cloud",
+            available: true,
+            usePrivacyAirlock: privacySensitive,
+            fallbackAllowed: false,
+            latencyBudgetMs: policy.latencyBudgetMs,
+            queuePriority,
+            reason: privacySensitive
+              ? "policy_cloud_direct_sensitive_airlock"
+              : "policy_cloud_direct",
+            policy: { ...policy },
+          };
+        }
+        break;
+
+      default:
         decision = {
           taskKind: request.taskKind,
-          tier: policy.tier,
-          target: "cloud",
-          available: true,
-          usePrivacyAirlock:
-            this.#privacyAirlockEnabled && request.privacySensitive === true,
+          tier: "local_only",
+          target: "local",
+          available: false,
+          usePrivacyAirlock: false,
           fallbackAllowed: false,
           latencyBudgetMs: policy.latencyBudgetMs,
           queuePriority,
-          reason:
-            request.privacySensitive === true
-              ? "policy_cloud_direct_sensitive_airlock"
-              : "policy_cloud_direct",
+          reason: "unsupported_routing_tier",
           policy: { ...policy },
         };
         break;
     }
+
+    const safeRequestId = request.requestId
+      ? sanitizeLogIdentifier(request.requestId, 128)
+      : undefined;
+    const safeSessionId = request.sessionId
+      ? sanitizeLogIdentifier(request.sessionId, 128)
+      : undefined;
 
     this.#logger.log("debug", "hybrid_router.routed", {
       task_kind: decision.taskKind,
@@ -419,8 +534,8 @@ export class HybridTaskRouter {
       use_privacy_airlock: decision.usePrivacyAirlock,
       queue_priority: decision.queuePriority,
       reason: decision.reason,
-      ...(request.requestId ? { request_id: request.requestId } : {}),
-      ...(request.sessionId ? { session_id: request.sessionId } : {}),
+      ...(safeRequestId ? { request_id: safeRequestId } : {}),
+      ...(safeSessionId ? { session_id: safeSessionId } : {}),
     });
 
     return decision;
@@ -432,17 +547,11 @@ export class HybridTaskRouter {
     taskKind: HybridTaskKind,
     outcome: LocalAttemptOutcome,
   ): EscalationDecision {
-    const policy = this.#policies[taskKind];
-    const effectivePolicy: TaskRoutingPolicy = {
-      ...policy,
-      requirePrivacyAirlockOnCloud:
-        this.#privacyAirlockEnabled && policy.requirePrivacyAirlockOnCloud,
-    };
-    return this.#escalation.evaluateAttempt(
-      requestKey,
-      effectivePolicy,
-      outcome,
-    );
+    assertValidTaskKind(taskKind);
+    const policy = this.#policies.get(taskKind)!;
+    return this.#escalation.evaluateAttempt(requestKey, policy, outcome, {
+      privacyAirlockAvailable: this.#privacyAirlockEnabled,
+    });
   }
 
   /** Clears per-request escalation tracking state after completion or abort. */

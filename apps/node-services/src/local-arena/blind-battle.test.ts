@@ -202,4 +202,108 @@ describe("BlindBattleManager", () => {
     expect(bad.nextRatingA).toBe(1520);
     expect(bad.nextRatingB).toBe(1480);
   });
+
+  it("evicts pending/ledger entries at cap, aborts sibling LLM call on failure, and blocks prototype keys and symlinks", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "linger-arena-sec-"));
+    tempDirs.push(dir);
+    const outsideDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "linger-arena-outside-"),
+    );
+    tempDirs.push(outsideDir);
+
+    // Partial failure aborts sibling call immediately.
+    let siblingAborted = false;
+    const failingManager = new BlindBattleManager({
+      coinFlip: () => 0,
+      logger: silentLogger(),
+      llmCaller: (request, signal) => {
+        if (request.modelId === "m1") {
+          return Promise.reject(new Error("slot A crashed"));
+        }
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener(
+            "abort",
+            () => {
+              siblingAborted = true;
+              reject(new Error("aborted"));
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+    await expect(
+      failingManager.startBattle({
+        prompt: "Test prompt",
+        category: "coding",
+        modelIds: ["m1", "m2"],
+      }),
+    ).rejects.toThrow(/slot A crashed/i);
+    expect(siblingAborted).toBe(true);
+
+    // Bounded pending queue + bounded ledger + prototype-key rejection.
+    let currentTimeMs = Date.UTC(2026, 11, 5, 0, 0, 0);
+    const bounded = new BlindBattleManager({
+      maxPendingBattles: 2,
+      pendingBattleTtlMs: 60_000,
+      maxLedgerEntries: 2,
+      now: () => new Date(currentTimeMs),
+      coinFlip: () => 0,
+      logger: silentLogger(),
+      llmCaller: async (req) => ({
+        modelId: req.modelId,
+        content: `out-${req.modelId}`,
+        latencyMs: 10,
+      }),
+    });
+
+    await expect(
+      bounded.startBattle({
+        prompt: "Proto model",
+        category: "coding",
+        modelIds: ["__proto__", "m2"],
+      }),
+    ).rejects.toThrow(/reserved property/i);
+
+    const p1 = await bounded.startBattle({
+      prompt: "p1",
+      category: "coding",
+      modelIds: ["m1", "m2"],
+      maxTokens: Number.NaN,
+    });
+    const p2 = await bounded.startBattle({
+      prompt: "p2",
+      category: "coding",
+      modelIds: ["m1", "m2"],
+    });
+    const p3 = await bounded.startBattle({
+      prompt: "p3",
+      category: "coding",
+      modelIds: ["m1", "m2"],
+    });
+    // p1 was evicted by maxPendingBattles=2.
+    expect(await bounded.getPublicBattle(p1.battleId)).toBeNull();
+    expect(await bounded.getPublicBattle(p2.battleId)).not.toBeNull();
+
+    // Advance past TTL -> p2 and p3 expire.
+    currentTimeMs += 120_000;
+    expect(await bounded.getPublicBattle(p2.battleId)).toBeNull();
+    expect(await bounded.getPublicBattle(p3.battleId)).toBeNull();
+
+    // Symlink ledgerPath is rejected.
+    const symlinkLedger = path.join(dir, "linked-ledger.json");
+    await fs.symlink(path.join(outsideDir, "victim.json"), symlinkLedger);
+    const symlinkManager = new BlindBattleManager({
+      ledgerPath: symlinkLedger,
+      logger: silentLogger(),
+      llmCaller: async (req) => ({
+        modelId: req.modelId,
+        content: "ok",
+        latencyMs: 5,
+      }),
+    });
+    await expect(symlinkManager.listLedgerEntries()).rejects.toThrow(
+      /symbolic link/i,
+    );
+  });
 });

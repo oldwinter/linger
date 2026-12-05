@@ -1,6 +1,7 @@
 export {
   createEscalationTracker,
   EscalationTracker,
+  type EscalationEvaluateOptions,
   type EscalationRequestState,
   type EscalationTrackerOptions,
 } from "./escalation.js";
@@ -26,6 +27,7 @@ export {
 } from "./savings-ledger.js";
 export {
   HYBRID_TASK_KINDS,
+  HybridRouterPayloadTooLargeError,
   isHybridTaskKind,
   isRoutingTier,
   ROUTING_TIERS,

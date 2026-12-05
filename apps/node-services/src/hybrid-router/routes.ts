@@ -1,12 +1,18 @@
-import { errorMessage, isRecord } from "@linger/service-kit";
+import { isRecord } from "@linger/service-kit";
 import { Hono } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
 import type { HybridTaskRouter } from "./router.js";
 import type { SavingsLedger } from "./savings-ledger.js";
 import {
+  hasAsciiControlChars,
+  HybridRouterPayloadTooLargeError,
+  isDangerousKey,
   isHybridTaskKind,
   isRoutingTier,
+  MAX_ROUTER_HTTP_BODY_BYTES,
+  readBoundedRouterJson,
+  sanitizeRouterErrorMessage,
   type TaskRoutingPolicyPatch,
 } from "./types.js";
 
@@ -15,12 +21,49 @@ export interface HybridRouterRouteServices {
   readonly ledger: SavingsLedger;
 }
 
+const MAX_LATENCY_BUDGET_MS = 3_600_000;
+const MAX_RETRY_OR_ERROR_THRESHOLD = 100;
+const MAX_MODEL_ID_LENGTH = 128;
+
 function jsonError(
   status: ContentfulStatusCode,
   code: string,
   message: string,
 ): Response {
-  return Response.json({ error: { code, message } }, { status });
+  return Response.json(
+    { error: { code, message: sanitizeRouterErrorMessage(message) } },
+    { status },
+  );
+}
+
+async function parseJsonBody(
+  request: Request,
+): Promise<
+  | { readonly ok: true; readonly data: unknown }
+  | { readonly ok: false; readonly response: Response }
+> {
+  try {
+    const data = await readBoundedRouterJson(
+      request,
+      MAX_ROUTER_HTTP_BODY_BYTES,
+    );
+    return { ok: true, data };
+  } catch (error) {
+    if (error instanceof HybridRouterPayloadTooLargeError) {
+      return {
+        ok: false,
+        response: jsonError(413, "payload_too_large", error.message),
+      };
+    }
+    return {
+      ok: false,
+      response: jsonError(
+        400,
+        "invalid_json",
+        "Request body must be valid JSON",
+      ),
+    };
+  }
 }
 
 /**
@@ -35,37 +78,46 @@ export function createHybridRouterApp(
   const app = new Hono();
 
   app.get(`${prefix}/overview`, async (context) => {
-    const requestedModel = context.req.query("reference_model_id")?.trim();
-    if (requestedModel) {
-      try {
-        await services.ledger.setDefaultReferenceModel(requestedModel);
-      } catch {
-        // Ignore unknown query overrides and return the active reference model.
+    try {
+      const requestedModel = context.req.query("reference_model_id")?.trim();
+      if (
+        requestedModel &&
+        requestedModel.length <= MAX_MODEL_ID_LENGTH &&
+        !hasAsciiControlChars(requestedModel) &&
+        !isDangerousKey(requestedModel)
+      ) {
+        const currentModel = services.ledger.getSnapshot().referenceModelId;
+        if (requestedModel !== currentModel) {
+          try {
+            await services.ledger.setDefaultReferenceModel(requestedModel);
+          } catch {
+            // Ignore unknown query overrides and return the active reference model.
+          }
+        }
       }
+      const config = services.router.getConfig();
+      return context.json({
+        routing_policies: config.policies,
+        savings: services.ledger.getSnapshot(),
+        pricing_models: services.ledger.listPricingRates(),
+      });
+    } catch (error) {
+      return jsonError(
+        500,
+        "hybrid_router_overview_failed",
+        sanitizeRouterErrorMessage(error),
+      );
     }
-    const config = services.router.getConfig();
-    return context.json({
-      routing_policies: config.policies,
-      savings: services.ledger.getSnapshot(),
-      pricing_models: services.ledger.listPricingRates(),
-    });
   });
 
   app.patch(`${prefix}/routing/:taskKind`, async (context) => {
     const taskKind = context.req.param("taskKind");
     if (!isHybridTaskKind(taskKind)) {
-      return jsonError(
-        400,
-        "invalid_task_kind",
-        `Unknown taskKind: ${taskKind}`,
-      );
+      return jsonError(400, "invalid_task_kind", "Unknown hybrid taskKind");
     }
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
-    }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (!isRecord(body)) {
       return jsonError(
         400,
@@ -76,6 +128,82 @@ export function createHybridRouterApp(
     if (body.tier !== undefined && !isRoutingTier(body.tier)) {
       return jsonError(400, "invalid_tier", "Unsupported routing tier");
     }
+    if (
+      body.latencyBudgetMs !== undefined &&
+      (typeof body.latencyBudgetMs !== "number" ||
+        !Number.isFinite(body.latencyBudgetMs) ||
+        body.latencyBudgetMs <= 0 ||
+        body.latencyBudgetMs > MAX_LATENCY_BUDGET_MS)
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        `latencyBudgetMs must be a finite number in (0, ${String(MAX_LATENCY_BUDGET_MS)}]`,
+      );
+    }
+    if (
+      body.minConfidence !== undefined &&
+      (typeof body.minConfidence !== "number" ||
+        !Number.isFinite(body.minConfidence) ||
+        body.minConfidence < 0 ||
+        body.minConfidence > 1)
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        "minConfidence must be a finite number in [0, 1]",
+      );
+    }
+    if (
+      body.maxConsecutiveToolErrors !== undefined &&
+      (typeof body.maxConsecutiveToolErrors !== "number" ||
+        !Number.isFinite(body.maxConsecutiveToolErrors) ||
+        body.maxConsecutiveToolErrors < 0 ||
+        body.maxConsecutiveToolErrors > MAX_RETRY_OR_ERROR_THRESHOLD)
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        `maxConsecutiveToolErrors must be a finite number in [0, ${String(MAX_RETRY_OR_ERROR_THRESHOLD)}]`,
+      );
+    }
+    if (
+      body.maxSchemaRetries !== undefined &&
+      (typeof body.maxSchemaRetries !== "number" ||
+        !Number.isFinite(body.maxSchemaRetries) ||
+        body.maxSchemaRetries < 0 ||
+        body.maxSchemaRetries > MAX_RETRY_OR_ERROR_THRESHOLD)
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        `maxSchemaRetries must be a finite number in [0, ${String(MAX_RETRY_OR_ERROR_THRESHOLD)}]`,
+      );
+    }
+    if (
+      body.requirePrivacyAirlockOnCloud !== undefined &&
+      typeof body.requirePrivacyAirlockOnCloud !== "boolean"
+    ) {
+      return jsonError(
+        400,
+        "invalid_request",
+        "requirePrivacyAirlockOnCloud must be a boolean",
+      );
+    }
+
+    const currentPolicy = services.router.getPolicy(taskKind);
+    const effectiveTier = body.tier ?? currentPolicy.tier;
+    if (
+      effectiveTier === "cloud_with_airlock" &&
+      body.requirePrivacyAirlockOnCloud === false
+    ) {
+      return jsonError(
+        400,
+        "airlock_required_for_tier",
+        "cloud_with_airlock requires Privacy Airlock to remain enabled",
+      );
+    }
+
     const patch: TaskRoutingPolicyPatch = {
       ...(body.tier !== undefined ? { tier: body.tier } : {}),
       ...(typeof body.latencyBudgetMs === "number"
@@ -99,20 +227,34 @@ export function createHybridRouterApp(
   });
 
   app.put(`${prefix}/savings/reference-model`, async (context) => {
-    let body: unknown;
-    try {
-      body = await context.req.json();
-    } catch {
-      return jsonError(400, "invalid_json", "Request body must be valid JSON");
-    }
+    const parsed = await parseJsonBody(context.req.raw);
+    if (!parsed.ok) return parsed.response;
+    const body = parsed.data;
     if (!isRecord(body) || typeof body.model_id !== "string") {
       return jsonError(400, "invalid_request", "model_id is required");
     }
+    const modelId = body.model_id.trim();
+    if (
+      modelId.length === 0 ||
+      modelId.length > MAX_MODEL_ID_LENGTH ||
+      hasAsciiControlChars(modelId) ||
+      isDangerousKey(modelId)
+    ) {
+      return jsonError(
+        400,
+        "invalid_reference_model",
+        "model_id must be a valid model identifier",
+      );
+    }
     try {
-      await services.ledger.setDefaultReferenceModel(body.model_id.trim());
+      await services.ledger.setDefaultReferenceModel(modelId);
       return context.json(services.ledger.getSnapshot(), 200);
     } catch (error) {
-      return jsonError(400, "invalid_reference_model", errorMessage(error));
+      return jsonError(
+        400,
+        "invalid_reference_model",
+        sanitizeRouterErrorMessage(error),
+      );
     }
   });
 

@@ -5,7 +5,17 @@ import path from "node:path";
 import { isNodeError, isRecord } from "@linger/service-kit";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
-import { throwIfAborted, type LocalLlmCaller } from "./types.js";
+import {
+  hasAsciiControlChars,
+  hasDisallowedMultilineControlChars,
+  isDangerousKey,
+  throwIfAborted,
+  validateArenaIdentifier,
+  validateLocalModelId,
+  type LocalLlmCaller,
+  type LocalLlmRequest,
+  type LocalLlmResponse,
+} from "./types.js";
 
 export type BattleCategory = "coding" | "writing" | "reasoning" | "general";
 
@@ -122,6 +132,14 @@ export interface BlindBattleManagerOptions {
   readonly ledgerPath?: string;
   readonly initialRating?: number;
   readonly kFactor?: number;
+  /** Maximum unvoted pending battles held in memory (default 200). */
+  readonly maxPendingBattles?: number;
+  /** Retention TTL for unvoted pending battles in ms (default 24h). */
+  readonly pendingBattleTtlMs?: number;
+  /** Maximum voted battles retained in memory and on disk (default 5,000). */
+  readonly maxLedgerEntries?: number;
+  /** Per-battle parallel LLM call timeout in ms (default 120s). */
+  readonly callTimeoutMs?: number;
   readonly logger?: JsonLogger;
   readonly now?: () => Date;
   readonly createId?: () => string;
@@ -134,6 +152,7 @@ interface PendingBattleInternal {
   readonly prompt: string;
   readonly category: BattleCategory;
   readonly createdAt: string;
+  readonly storedAtMs: number;
   readonly slotAModelId: string;
   readonly slotBModelId: string;
   readonly slotAResponse: string;
@@ -168,6 +187,14 @@ interface PersistedLedgerDocument {
 const DEFAULT_INITIAL_RATING = 1500;
 const DEFAULT_K_FACTOR = 32;
 const DEFAULT_BATTLE_MAX_TOKENS = 768;
+const MAX_BATTLE_TOKENS = 4_096;
+const MAX_BATTLE_PROMPT_CHARS = 32_000;
+const MAX_BATTLE_SYSTEM_PROMPT_CHARS = 8_000;
+const DEFAULT_MAX_PENDING_BATTLES = 200;
+const DEFAULT_PENDING_BATTLE_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_LEDGER_ENTRIES = 5_000;
+const DEFAULT_CALL_TIMEOUT_MS = 120_000;
+const MAX_LEDGER_FILE_BYTES = 16 * 1024 * 1024;
 
 const VALID_CATEGORIES = new Set<BattleCategory>([
   "coding",
@@ -182,6 +209,16 @@ const VALID_VOTES = new Set<BattleVote>([
   "tie",
   "both_bad",
 ]);
+
+function clampFiniteInt(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
 
 function isBattleCategory(value: unknown): value is BattleCategory {
   return (
@@ -383,10 +420,19 @@ function parseLedgerEntry(raw: unknown): BattleLedgerEntry | null {
     typeof raw.slotAResponse !== "string" ||
     typeof raw.slotBResponse !== "string" ||
     typeof raw.slotALatencyMs !== "number" ||
+    !Number.isFinite(raw.slotALatencyMs) ||
     typeof raw.slotBLatencyMs !== "number" ||
+    !Number.isFinite(raw.slotBLatencyMs) ||
     !isBattleVote(raw.vote) ||
     typeof raw.createdAt !== "string" ||
     typeof raw.votedAt !== "string"
+  ) {
+    return null;
+  }
+  if (
+    isDangerousKey(raw.slotAModelId) ||
+    isDangerousKey(raw.slotBModelId) ||
+    isDangerousKey(raw.battleId)
   ) {
     return null;
   }
@@ -398,8 +444,8 @@ function parseLedgerEntry(raw: unknown): BattleLedgerEntry | null {
     slotBModelId: raw.slotBModelId,
     slotAResponse: raw.slotAResponse,
     slotBResponse: raw.slotBResponse,
-    slotALatencyMs: raw.slotALatencyMs,
-    slotBLatencyMs: raw.slotBLatencyMs,
+    slotALatencyMs: Math.max(0, raw.slotALatencyMs),
+    slotBLatencyMs: Math.max(0, raw.slotBLatencyMs),
     vote: raw.vote,
     createdAt: raw.createdAt,
     votedAt: raw.votedAt,
@@ -407,14 +453,18 @@ function parseLedgerEntry(raw: unknown): BattleLedgerEntry | null {
 }
 
 /**
- * Manages concurrent blind A/B local model battles, persistent Elo scoreboards,
- * and preference-pair export for personal LoRA fine-tuning.
+ * Manages concurrent blind A/B local model battles, bounded persistent Elo
+ * scoreboards, and preference-pair export for personal LoRA fine-tuning.
  */
 export class BlindBattleManager {
   readonly #llmCaller: LocalLlmCaller;
   readonly #ledgerPath: string | undefined;
   readonly #initialRating: number;
   readonly #kFactor: number;
+  readonly #maxPendingBattles: number;
+  readonly #pendingBattleTtlMs: number;
+  readonly #maxLedgerEntries: number;
+  readonly #callTimeoutMs: number;
   readonly #logger: JsonLogger;
   readonly #now: () => Date;
   readonly #createId: () => string;
@@ -422,12 +472,55 @@ export class BlindBattleManager {
   readonly #pending = new Map<string, PendingBattleInternal>();
   readonly #entries: BattleLedgerEntry[] = [];
   #loaded = false;
+  #loadPromise: Promise<void> | undefined;
+  #persistQueue: Promise<void> = Promise.resolve();
 
   constructor(options: BlindBattleManagerOptions) {
     this.#llmCaller = options.llmCaller;
-    this.#ledgerPath = options.ledgerPath;
-    this.#initialRating = options.initialRating ?? DEFAULT_INITIAL_RATING;
-    this.#kFactor = options.kFactor ?? DEFAULT_K_FACTOR;
+    if (options.ledgerPath !== undefined) {
+      const trimmed = options.ledgerPath.trim();
+      if (trimmed.length === 0 || hasAsciiControlChars(trimmed)) {
+        throw new Error("Invalid battle ledgerPath");
+      }
+      this.#ledgerPath = path.resolve(trimmed);
+    } else {
+      this.#ledgerPath = undefined;
+    }
+    this.#initialRating =
+      options.initialRating !== undefined &&
+      Number.isFinite(options.initialRating)
+        ? options.initialRating
+        : DEFAULT_INITIAL_RATING;
+    this.#kFactor =
+      options.kFactor !== undefined &&
+      Number.isFinite(options.kFactor) &&
+      options.kFactor > 0
+        ? options.kFactor
+        : DEFAULT_K_FACTOR;
+    this.#maxPendingBattles = clampFiniteInt(
+      options.maxPendingBattles,
+      DEFAULT_MAX_PENDING_BATTLES,
+      1,
+      2_000,
+    );
+    this.#pendingBattleTtlMs = clampFiniteInt(
+      options.pendingBattleTtlMs,
+      DEFAULT_PENDING_BATTLE_TTL_MS,
+      1_000,
+      7 * 24 * 60 * 60 * 1000,
+    );
+    this.#maxLedgerEntries = clampFiniteInt(
+      options.maxLedgerEntries,
+      DEFAULT_MAX_LEDGER_ENTRIES,
+      1,
+      50_000,
+    );
+    this.#callTimeoutMs = clampFiniteInt(
+      options.callTimeoutMs,
+      DEFAULT_CALL_TIMEOUT_MS,
+      50,
+      10 * 60 * 1000,
+    );
     this.#logger =
       options.logger ??
       createJsonLogger({ service: "node-services" }).child({
@@ -442,19 +535,43 @@ export class BlindBattleManager {
   /** Loads existing battle ledger entries from disk if configured. */
   async load(): Promise<void> {
     if (this.#loaded) return;
-    this.#loaded = true;
+    if (this.#loadPromise) {
+      await this.#loadPromise;
+      return;
+    }
+    this.#loadPromise = this.#performLoad();
+    try {
+      await this.#loadPromise;
+      this.#loaded = true;
+    } finally {
+      this.#loadPromise = undefined;
+    }
+  }
+
+  async #performLoad(): Promise<void> {
     if (!this.#ledgerPath) return;
 
-    let raw: string;
+    let stat: Awaited<ReturnType<typeof fs.lstat>>;
     try {
-      raw = await fs.readFile(this.#ledgerPath, "utf8");
+      stat = await fs.lstat(this.#ledgerPath);
     } catch (error) {
       if (isNodeError(error, "ENOENT")) {
         return;
       }
       throw error;
     }
+    if (stat.isSymbolicLink()) {
+      throw new Error(
+        `Battle ledger path "${this.#ledgerPath}" must not be a symbolic link`,
+      );
+    }
+    if (stat.size > MAX_LEDGER_FILE_BYTES) {
+      throw new Error(
+        `Battle ledger exceeds maximum allowed file size of ${String(MAX_LEDGER_FILE_BYTES)} bytes`,
+      );
+    }
 
+    const raw = await fs.readFile(this.#ledgerPath, "utf8");
     const parsed: unknown = JSON.parse(raw);
     if (!isRecord(parsed) || !Array.isArray(parsed.entries)) {
       throw new Error(`Malformed battle ledger at ${this.#ledgerPath}`);
@@ -466,23 +583,118 @@ export class BlindBattleManager {
         this.#entries.push(entry);
       }
     }
+    if (this.#entries.length > this.#maxLedgerEntries) {
+      this.#entries.splice(0, this.#entries.length - this.#maxLedgerEntries);
+    }
   }
 
-  async #persist(): Promise<void> {
-    if (!this.#ledgerPath) return;
-    const directory = path.dirname(this.#ledgerPath);
-    await fs.mkdir(directory, { recursive: true });
-    const payload: PersistedLedgerDocument = {
-      version: 1,
-      entries: this.#entries,
+  #persist(): Promise<void> {
+    if (!this.#ledgerPath) return Promise.resolve();
+    const ledgerPath = this.#ledgerPath;
+    const next = this.#persistQueue.then(async () => {
+      try {
+        const existingStat = await fs.lstat(ledgerPath);
+        if (existingStat.isSymbolicLink()) {
+          throw new Error("Battle ledger path must not be a symbolic link");
+        }
+      } catch (error) {
+        if (!isNodeError(error, "ENOENT")) {
+          throw error;
+        }
+      }
+      const directory = path.dirname(ledgerPath);
+      await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+      const payload: PersistedLedgerDocument = {
+        version: 1,
+        entries: [...this.#entries],
+      };
+      const serialized = `${JSON.stringify(payload, null, 2)}\n`;
+      if (Buffer.byteLength(serialized, "utf8") > MAX_LEDGER_FILE_BYTES) {
+        throw new Error(
+          `Serialized battle ledger exceeds limit of ${String(MAX_LEDGER_FILE_BYTES)} bytes`,
+        );
+      }
+      const tempPath = `${ledgerPath}.${this.#createId()}.tmp`;
+      try {
+        await fs.writeFile(tempPath, serialized, {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+        await fs.rename(tempPath, ledgerPath);
+      } catch (error) {
+        await fs.unlink(tempPath).catch(() => undefined);
+        throw error;
+      }
+    });
+    this.#persistQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  #prunePending(nowMs: number): void {
+    for (const [id, item] of this.#pending.entries()) {
+      if (nowMs - item.storedAtMs > this.#pendingBattleTtlMs) {
+        this.#pending.delete(id);
+      }
+    }
+  }
+
+  #storePending(item: PendingBattleInternal): void {
+    this.#prunePending(item.storedAtMs);
+    this.#pending.delete(item.battleId);
+    while (this.#pending.size >= this.#maxPendingBattles) {
+      const oldestKey = this.#pending.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#pending.delete(oldestKey);
+    }
+    this.#pending.set(item.battleId, item);
+  }
+
+  async #runPairCalls(
+    requestA: LocalLlmRequest,
+    requestB: LocalLlmRequest,
+    externalSignal?: AbortSignal,
+  ): Promise<readonly [LocalLlmResponse, LocalLlmResponse]> {
+    const pairController = new AbortController();
+    const onExternalAbort = (): void => {
+      pairController.abort(
+        externalSignal?.reason ?? new Error("Blind battle aborted"),
+      );
     };
-    const tempPath = `${this.#ledgerPath}.${this.#createId()}.tmp`;
-    await fs.writeFile(
-      tempPath,
-      `${JSON.stringify(payload, null, 2)}\n`,
-      "utf8",
-    );
-    await fs.rename(tempPath, this.#ledgerPath);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, {
+          once: true,
+        });
+      }
+    }
+    const timer = setTimeout(() => {
+      pairController.abort(
+        new Error(
+          `Blind battle model call timed out after ${String(this.#callTimeoutMs)}ms`,
+        ),
+      );
+    }, this.#callTimeoutMs);
+    timer.unref?.();
+
+    const invoke = async (req: LocalLlmRequest): Promise<LocalLlmResponse> => {
+      try {
+        return await this.#llmCaller(req, pairController.signal);
+      } catch (error) {
+        if (!pairController.signal.aborted) {
+          pairController.abort(error);
+        }
+        throw error;
+      }
+    };
+
+    try {
+      return await Promise.all([invoke(requestA), invoke(requestB)]);
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
   }
 
   /**
@@ -495,15 +707,40 @@ export class BlindBattleManager {
     await this.load();
     throwIfAborted(input.signal);
 
+    if (!isBattleCategory(input.category)) {
+      throw new Error("Unsupported battle category");
+    }
     const prompt = input.prompt.trim();
     if (prompt.length === 0) {
       throw new Error("Battle prompt must not be empty");
     }
-    const modelFirst = input.modelIds[0].trim();
-    const modelSecond = input.modelIds[1].trim();
-    if (modelFirst.length === 0 || modelSecond.length === 0) {
-      throw new Error("Blind battle requires two non-empty local model IDs");
+    if (prompt.length > MAX_BATTLE_PROMPT_CHARS) {
+      throw new Error(
+        `Battle prompt exceeds maximum length of ${String(MAX_BATTLE_PROMPT_CHARS)} characters`,
+      );
     }
+    if (hasDisallowedMultilineControlChars(prompt)) {
+      throw new Error("Battle prompt contains disallowed control characters");
+    }
+    let systemPrompt: string | undefined;
+    if (
+      input.systemPrompt !== undefined &&
+      input.systemPrompt.trim().length > 0
+    ) {
+      const trimmedSystem = input.systemPrompt.trim();
+      if (trimmedSystem.length > MAX_BATTLE_SYSTEM_PROMPT_CHARS) {
+        throw new Error(
+          `systemPrompt exceeds maximum length of ${String(MAX_BATTLE_SYSTEM_PROMPT_CHARS)} characters`,
+        );
+      }
+      if (hasDisallowedMultilineControlChars(trimmedSystem)) {
+        throw new Error("systemPrompt contains disallowed control characters");
+      }
+      systemPrompt = trimmedSystem;
+    }
+
+    const modelFirst = validateLocalModelId(input.modelIds[0], "modelIds[0]");
+    const modelSecond = validateLocalModelId(input.modelIds[1], "modelIds[1]");
     if (modelFirst === modelSecond) {
       throw new Error("Blind battle requires two distinct local model IDs");
     }
@@ -513,46 +750,49 @@ export class BlindBattleManager {
     const slotBModelId = flip === 0 ? modelSecond : modelFirst;
 
     const messages = [
-      ...(input.systemPrompt?.trim()
-        ? [{ role: "system" as const, content: input.systemPrompt.trim() }]
+      ...(systemPrompt
+        ? [{ role: "system" as const, content: systemPrompt }]
         : []),
       { role: "user" as const, content: prompt },
     ];
-    const maxTokens = Math.max(
+    const maxTokens = clampFiniteInt(
+      input.maxTokens,
+      DEFAULT_BATTLE_MAX_TOKENS,
       32,
-      Math.trunc(input.maxTokens ?? DEFAULT_BATTLE_MAX_TOKENS),
+      MAX_BATTLE_TOKENS,
+    );
+    const temperature =
+      input.temperature !== undefined && Number.isFinite(input.temperature)
+        ? Math.min(2, Math.max(0, input.temperature))
+        : 0.7;
+
+    const [responseA, responseB] = await this.#runPairCalls(
+      {
+        modelId: slotAModelId,
+        messages,
+        maxTokens,
+        temperature,
+        responseFormat: "text",
+      },
+      {
+        modelId: slotBModelId,
+        messages,
+        maxTokens,
+        temperature,
+        responseFormat: "text",
+      },
+      input.signal,
     );
 
-    const [responseA, responseB] = await Promise.all([
-      this.#llmCaller(
-        {
-          modelId: slotAModelId,
-          messages,
-          maxTokens,
-          temperature: input.temperature ?? 0.7,
-          responseFormat: "text",
-        },
-        input.signal,
-      ),
-      this.#llmCaller(
-        {
-          modelId: slotBModelId,
-          messages,
-          maxTokens,
-          temperature: input.temperature ?? 0.7,
-          responseFormat: "text",
-        },
-        input.signal,
-      ),
-    ]);
-
     const battleId = this.#createId();
-    const createdAt = this.#now().toISOString();
+    const nowDate = this.#now();
+    const createdAt = nowDate.toISOString();
     const internal: PendingBattleInternal = {
       battleId,
       prompt,
       category: input.category,
       createdAt,
+      storedAtMs: nowDate.getTime(),
       slotAModelId,
       slotBModelId,
       slotAResponse: responseA.content.trim(),
@@ -560,7 +800,7 @@ export class BlindBattleManager {
       slotALatencyMs: responseA.latencyMs,
       slotBLatencyMs: responseB.latencyMs,
     };
-    this.#pending.set(battleId, internal);
+    this.#storePending(internal);
 
     this.#logger.log("info", "local_arena.battle_started", {
       battle_id: battleId,
@@ -593,6 +833,7 @@ export class BlindBattleManager {
     battleId: string,
   ): Promise<BlindBattlePublicView | null> {
     await this.load();
+    this.#prunePending(this.#now().getTime());
     const pending = this.#pending.get(battleId);
     if (pending) {
       return {
@@ -625,20 +866,24 @@ export class BlindBattleManager {
     vote: BattleVote,
   ): Promise<BlindBattleRevealedView> {
     await this.load();
+    const safeBattleId = validateArenaIdentifier(battleId, "battleId");
     if (!isBattleVote(vote)) {
       throw new Error(`Unsupported battle vote "${String(vote)}"`);
     }
 
+    const nowDate = this.#now();
+    this.#prunePending(nowDate.getTime());
+
     const existingCompleted = this.#entries.find(
-      (item) => item.battleId === battleId,
+      (item) => item.battleId === safeBattleId,
     );
     if (existingCompleted) {
-      throw new Error(`Battle "${battleId}" has already been voted`);
+      throw new Error(`Battle "${safeBattleId}" has already been voted`);
     }
 
-    const pending = this.#pending.get(battleId);
+    const pending = this.#pending.get(safeBattleId);
     if (!pending) {
-      throw new Error(`Battle "${battleId}" was not found`);
+      throw new Error(`Battle "${safeBattleId}" was not found`);
     }
 
     const priorBoard = computeCategoryScoreboard({
@@ -672,20 +917,22 @@ export class BlindBattleManager {
       slotBLatencyMs: pending.slotBLatencyMs,
       vote,
       createdAt: pending.createdAt,
-      votedAt: this.#now().toISOString(),
+      votedAt: nowDate.toISOString(),
     };
 
-    this.#pending.delete(battleId);
+    this.#pending.delete(safeBattleId);
     this.#entries.push(entry);
+    if (this.#entries.length > this.#maxLedgerEntries) {
+      this.#entries.splice(0, this.#entries.length - this.#maxLedgerEntries);
+    }
     await this.#persist();
 
-    const eloDeltas: Record<string, number> = {
-      [entry.slotAModelId]: elo.deltaA,
-      [entry.slotBModelId]: elo.deltaB,
-    };
+    const eloDeltas = Object.create(null) as Record<string, number>;
+    eloDeltas[entry.slotAModelId] = elo.deltaA;
+    eloDeltas[entry.slotBModelId] = elo.deltaB;
 
     this.#logger.log("info", "local_arena.battle_voted", {
-      battle_id: battleId,
+      battle_id: safeBattleId,
       category: entry.category,
       vote,
       slot_a_model: entry.slotAModelId,
@@ -694,7 +941,7 @@ export class BlindBattleManager {
       delta_b: elo.deltaB,
     });
 
-    return this.#toRevealedView(entry, eloDeltas);
+    return this.#toRevealedView(entry, { ...eloDeltas });
   }
 
   #toRevealedView(

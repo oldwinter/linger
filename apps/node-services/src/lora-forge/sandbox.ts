@@ -6,6 +6,7 @@ import type {
   LoraAdapterRegistry,
   LoraAdapterVersion,
 } from "./adapter-registry.js";
+import { validateForgeIdentifier, validateLocalForgePath } from "./types.js";
 
 export type SandboxComparisonVote = "lora_better" | "base_better" | "tie";
 
@@ -68,6 +69,12 @@ export interface SandboxEvaluationRun {
 export interface BaseVsLoraSandboxOptions {
   readonly adapterRegistry: LoraAdapterRegistry;
   readonly modelCaller: SandboxModelCaller;
+  /** Maximum sandbox runs kept in memory (default 100). */
+  readonly maxStoredRuns?: number;
+  /** Retention TTL for stored sandbox runs in ms (default 24h). */
+  readonly runTtlMs?: number;
+  /** Per-prompt-pair inference timeout in ms (default 120s). */
+  readonly callTimeoutMs?: number;
   readonly logger?: JsonLogger;
   readonly now?: () => Date;
   readonly createId?: () => string;
@@ -80,7 +87,28 @@ export interface RunSandboxEvaluationInput {
   readonly signal?: AbortSignal;
 }
 
+interface StoredSandboxRun {
+  readonly run: SandboxEvaluationRun;
+  readonly storedAtMs: number;
+}
+
 const DEFAULT_SANDBOX_MAX_TOKENS = 512;
+const MAX_SANDBOX_TOKENS = 4_096;
+const MAX_SANDBOX_PROMPTS = 20;
+const MAX_SANDBOX_PROMPT_CHARS = 16_000;
+const DEFAULT_MAX_STORED_RUNS = 100;
+const DEFAULT_RUN_TTL_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_CALL_TIMEOUT_MS = 120_000;
+
+function clampFiniteInt(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
 
 /** Computes aggregate Base-vs-LoRA win rate, latency delta, and activation guidance. */
 export function summarizeSandboxRun(
@@ -137,14 +165,35 @@ export function summarizeSandboxRun(
 export class BaseVsLoraSandbox {
   readonly #adapterRegistry: LoraAdapterRegistry;
   readonly #modelCaller: SandboxModelCaller;
+  readonly #maxStoredRuns: number;
+  readonly #runTtlMs: number;
+  readonly #callTimeoutMs: number;
   readonly #logger: JsonLogger;
   readonly #now: () => Date;
   readonly #createId: () => string;
-  readonly #runs = new Map<string, SandboxEvaluationRun>();
+  readonly #runs = new Map<string, StoredSandboxRun>();
 
   constructor(options: BaseVsLoraSandboxOptions) {
     this.#adapterRegistry = options.adapterRegistry;
     this.#modelCaller = options.modelCaller;
+    this.#maxStoredRuns = clampFiniteInt(
+      options.maxStoredRuns,
+      DEFAULT_MAX_STORED_RUNS,
+      1,
+      1_000,
+    );
+    this.#runTtlMs = clampFiniteInt(
+      options.runTtlMs,
+      DEFAULT_RUN_TTL_MS,
+      1_000,
+      7 * 24 * 60 * 60 * 1000,
+    );
+    this.#callTimeoutMs = clampFiniteInt(
+      options.callTimeoutMs,
+      DEFAULT_CALL_TIMEOUT_MS,
+      50,
+      10 * 60 * 1000,
+    );
     this.#logger =
       options.logger ??
       createJsonLogger({ service: "node-services" }).child({
@@ -158,10 +207,23 @@ export class BaseVsLoraSandbox {
   async runComparison(
     input: RunSandboxEvaluationInput,
   ): Promise<SandboxEvaluationRun> {
+    const adapterId = validateForgeIdentifier(input.adapterId, "adapterId", {
+      maxLength: 128,
+    });
     const adapter: LoraAdapterVersion | null =
-      await this.#adapterRegistry.getAdapter(input.adapterId);
+      await this.#adapterRegistry.getAdapter(adapterId);
     if (!adapter) {
-      throw new Error(`LoRA adapter "${input.adapterId}" was not found`);
+      throw new Error(`LoRA adapter "${adapterId}" was not found`);
+    }
+    const safeWeightsPath = validateLocalForgePath(
+      adapter.weightsPath,
+      "adapterWeightsPath",
+    );
+
+    if (input.prompts.length > MAX_SANDBOX_PROMPTS) {
+      throw new Error(
+        `Sandbox comparison accepts at most ${String(MAX_SANDBOX_PROMPTS)} prompts`,
+      );
     }
     const cleanPrompts = input.prompts
       .map((prompt) => prompt.trim())
@@ -171,10 +233,19 @@ export class BaseVsLoraSandbox {
         "Sandbox comparison requires at least one non-empty prompt",
       );
     }
+    for (const prompt of cleanPrompts) {
+      if (prompt.length > MAX_SANDBOX_PROMPT_CHARS) {
+        throw new Error(
+          `Sandbox prompt exceeds maximum length of ${String(MAX_SANDBOX_PROMPT_CHARS)} characters`,
+        );
+      }
+    }
 
-    const maxTokens = Math.max(
+    const maxTokens = clampFiniteInt(
+      input.maxTokens,
+      DEFAULT_SANDBOX_MAX_TOKENS,
       32,
-      Math.trunc(input.maxTokens ?? DEFAULT_SANDBOX_MAX_TOKENS),
+      MAX_SANDBOX_TOKENS,
     );
 
     const items: SandboxPromptItem[] = [];
@@ -185,25 +256,13 @@ export class BaseVsLoraSandbox {
           : new Error("Sandbox comparison aborted");
       }
 
-      const [baseResponse, loraResponse] = await Promise.all([
-        this.#modelCaller(
-          {
-            modelId: adapter.baseModelId,
-            prompt,
-            maxTokens,
-          },
-          input.signal,
-        ),
-        this.#modelCaller(
-          {
-            modelId: adapter.baseModelId,
-            adapterWeightsPath: adapter.weightsPath,
-            prompt,
-            maxTokens,
-          },
-          input.signal,
-        ),
-      ]);
+      const [baseResponse, loraResponse] = await this.#runPromptPair(
+        adapter.baseModelId,
+        safeWeightsPath,
+        prompt,
+        maxTokens,
+        input.signal,
+      );
 
       items.push({
         promptId: this.#createId(),
@@ -215,6 +274,7 @@ export class BaseVsLoraSandbox {
       });
     }
 
+    const nowDate = this.#now();
     const run: SandboxEvaluationRun = {
       runId: `sbx_${this.#createId().slice(0, 12)}`,
       adapterId: adapter.id,
@@ -223,9 +283,9 @@ export class BaseVsLoraSandbox {
       baseModelId: adapter.baseModelId,
       items,
       summary: summarizeSandboxRun(items),
-      createdAt: this.#now().toISOString(),
+      createdAt: nowDate.toISOString(),
     };
-    this.#runs.set(run.runId, run);
+    this.#storeRun(run, nowDate.getTime());
 
     this.#logger.log("info", "lora_forge.sandbox_run_completed", {
       run_id: run.runId,
@@ -235,16 +295,102 @@ export class BaseVsLoraSandbox {
     return run;
   }
 
+  async #runPromptPair(
+    baseModelId: string,
+    adapterWeightsPath: string,
+    prompt: string,
+    maxTokens: number,
+    externalSignal?: AbortSignal,
+  ): Promise<readonly [SandboxInferenceResponse, SandboxInferenceResponse]> {
+    const pairController = new AbortController();
+    const onExternalAbort = (): void => {
+      pairController.abort(
+        externalSignal?.reason ?? new Error("Sandbox comparison aborted"),
+      );
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, {
+          once: true,
+        });
+      }
+    }
+    const timer = setTimeout(() => {
+      pairController.abort(
+        new Error(
+          `Sandbox model call timed out after ${String(this.#callTimeoutMs)}ms`,
+        ),
+      );
+    }, this.#callTimeoutMs);
+    timer.unref?.();
+
+    const invoke = async (
+      request: SandboxInferenceRequest,
+    ): Promise<SandboxInferenceResponse> => {
+      try {
+        return await this.#modelCaller(request, pairController.signal);
+      } catch (error) {
+        if (!pairController.signal.aborted) {
+          pairController.abort(error);
+        }
+        throw error;
+      }
+    };
+
+    try {
+      return await Promise.all([
+        invoke({
+          modelId: baseModelId,
+          prompt,
+          maxTokens,
+        }),
+        invoke({
+          modelId: baseModelId,
+          adapterWeightsPath,
+          prompt,
+          maxTokens,
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  #pruneExpired(nowMs: number): void {
+    for (const [runId, entry] of this.#runs.entries()) {
+      if (nowMs - entry.storedAtMs > this.#runTtlMs) {
+        this.#runs.delete(runId);
+      }
+    }
+  }
+
+  #storeRun(run: SandboxEvaluationRun, nowMs: number): void {
+    this.#pruneExpired(nowMs);
+    this.#runs.delete(run.runId);
+    while (this.#runs.size >= this.#maxStoredRuns) {
+      const oldestKey = this.#runs.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#runs.delete(oldestKey);
+    }
+    this.#runs.set(run.runId, { run, storedAtMs: nowMs });
+  }
+
   /** Records a human quality vote on one prompt pair and recomputes recommendation. */
   ratePrompt(
     runId: string,
     promptId: string,
     rating: SandboxComparisonVote,
   ): SandboxEvaluationRun {
-    const existing = this.#runs.get(runId);
-    if (!existing) {
+    const nowMs = this.#now().getTime();
+    this.#pruneExpired(nowMs);
+    const existingEntry = this.#runs.get(runId);
+    if (!existingEntry) {
       throw new Error(`Sandbox run "${runId}" was not found`);
     }
+    const existing = existingEntry.run;
     let found = false;
     const updatedItems = existing.items.map((item) => {
       if (item.promptId !== promptId) return item;
@@ -262,11 +408,13 @@ export class BaseVsLoraSandbox {
       items: updatedItems,
       summary: summarizeSandboxRun(updatedItems),
     };
-    this.#runs.set(runId, updated);
+    this.#storeRun(updated, nowMs);
     return updated;
   }
 
   getRun(runId: string): SandboxEvaluationRun | null {
-    return this.#runs.get(runId) ?? null;
+    const nowMs = this.#now().getTime();
+    this.#pruneExpired(nowMs);
+    return this.#runs.get(runId)?.run ?? null;
   }
 }

@@ -8,13 +8,17 @@ import { afterEach, describe, expect, it } from "vitest";
 import { LoraAdapterRegistry } from "./adapter-registry.js";
 import { IdleGateMonitor, type HostTelemetrySnapshot } from "./idle-gate.js";
 import {
+  buildSanitizedChildEnv,
   buildTrainingCommandSpec,
+  createNodeProcessRunner,
   LoraTrainer,
+  LoraTrainerBusyError,
   parseTrainingProgressLine,
   type LocalProcessRunner,
   type LoraTrainingJobConfig,
   type TrainingProgressSnapshot,
 } from "./trainer.js";
+import { assertLoopbackForgeUrl, validateLocalForgePath } from "./types.js";
 
 const GIB = 1024 ** 3;
 const tempDirs: string[] = [];
@@ -333,5 +337,258 @@ describe("LoraTrainer", () => {
     expect(result.tripGate?.permitted).toBe(false);
     expect(result.registeredAdapter).toBeUndefined();
     expect(await registry.listAdapters()).toHaveLength(0);
+  });
+
+  it("enforces single-job concurrency mutex and rejects symlink escapes before launching", async () => {
+    const rootDir = await makeTempDir();
+    const outsideDir = await makeTempDir();
+    const symlinkAdapters = path.join(rootDir, "symlink-adapters");
+    await fs.symlink(outsideDir, symlinkAdapters);
+
+    let releaseFirstRun: (() => void) | undefined;
+    let markRunnerStarted: (() => void) | undefined;
+    const runnerStarted = new Promise<void>((resolve) => {
+      markRunnerStarted = resolve;
+    });
+    let runnerCalls = 0;
+    const blockingRunner: LocalProcessRunner = {
+      run() {
+        runnerCalls += 1;
+        return new Promise((resolve) => {
+          releaseFirstRun = () => resolve({ exitCode: 0, signal: null });
+          markRunnerStarted?.();
+        });
+      },
+    };
+
+    const trainer = new LoraTrainer({
+      idleGateMonitor: new IdleGateMonitor({
+        telemetryProvider: () => healthyTelemetry(),
+        pollIntervalMs: 500,
+        logger: silentLogger(),
+      }),
+      adapterRegistry: new LoraAdapterRegistry({
+        registryPath: path.join(rootDir, "registry.json"),
+        allowedRootDir: rootDir,
+        logger: silentLogger(),
+      }),
+      processRunner: blockingRunner,
+      logger: silentLogger(),
+    });
+
+    // Symlink escaping allowedRootDir must be blocked before launching any process.
+    await expect(
+      trainer.runTrainingJob(
+        makeJobConfig(rootDir, {
+          outputAdapterDir: path.join(symlinkAdapters, "escaped-v1"),
+        }),
+      ),
+    ).rejects.toThrow(/symbolic link/i);
+    expect(runnerCalls).toBe(0);
+
+    // First job acquires the concurrency lock; concurrent second job is rejected.
+    const firstPromise = trainer.runTrainingJob(makeJobConfig(rootDir));
+    await expect(
+      trainer.runTrainingJob(
+        makeJobConfig(rootDir, {
+          outputAdapterDir: path.join(rootDir, "adapters", "v2"),
+        }),
+      ),
+    ).rejects.toBeInstanceOf(LoraTrainerBusyError);
+    expect(trainer.getActiveJobCount()).toBe(1);
+
+    await runnerStarted;
+    releaseFirstRun?.();
+    const firstResult = await firstPromise;
+    expect(firstResult.status).toBe("completed");
+    expect(trainer.getActiveJobCount()).toBe(0);
+    expect(runnerCalls).toBe(1);
+  });
+});
+
+describe("lora-forge security hardening: option injection, env isolation, subprocess limits, loopback URL", () => {
+  it("blocks option injection, non-python executables, UNC paths, Windows reserved names, and prototype keys", async () => {
+    const rootDir = await makeTempDir();
+
+    expect(() =>
+      buildTrainingCommandSpec(
+        makeJobConfig(rootDir, { pythonExecutable: "/bin/sh" }),
+      ),
+    ).toThrow(/Python interpreter/i);
+
+    expect(() =>
+      buildTrainingCommandSpec(
+        makeJobConfig(rootDir, { pythonExecutable: "-c" }),
+      ),
+    ).toThrow(/Invalid python executable/i);
+
+    expect(() =>
+      buildTrainingCommandSpec(
+        makeJobConfig(rootDir, { pythonExecutable: "../python3" }),
+      ),
+    ).toThrow(/Invalid python executable/i);
+
+    expect(() =>
+      buildTrainingCommandSpec(
+        makeJobConfig(rootDir, { baseModelId: "--evil-flag" }),
+      ),
+    ).toThrow(/must not start with/i);
+
+    expect(() =>
+      buildTrainingCommandSpec(
+        makeJobConfig(rootDir, { baseModelId: "__proto__" }),
+      ),
+    ).toThrow(/reserved property/i);
+
+    expect(() =>
+      buildTrainingCommandSpec(
+        makeJobConfig(rootDir, {
+          datasetFormat: "--inject" as unknown as "sft",
+        }),
+      ),
+    ).toThrow(/Unsupported LoRA dataset format/i);
+
+    expect(() => validateLocalForgePath("-flag", "baseModelPath")).toThrow(
+      /must not start with/i,
+    );
+    expect(() =>
+      validateLocalForgePath("\\\\fileserver\\share\\model", "baseModelPath"),
+    ).toThrow(/UNC/i);
+    expect(() =>
+      validateLocalForgePath(
+        path.join(rootDir, "CON.txt"),
+        "outputAdapterDir",
+        rootDir,
+      ),
+    ).toThrow(/reserved Windows device name/i);
+    expect(() =>
+      validateLocalForgePath("C:relative\\path", "baseModelPath"),
+    ).toThrow(/drive-relative/i);
+
+    expect(() =>
+      assertLoopbackForgeUrl("http://user:pass@127.0.0.1:8080"),
+    ).toThrow(/credentials/i);
+    expect(() =>
+      assertLoopbackForgeUrl("http://127.0.0.1:8080/v1?token=abc"),
+    ).toThrow(/query/i);
+    expect(() => assertLoopbackForgeUrl("http://0.0.0.0:8080")).toThrow(
+      /non-loopback/i,
+    );
+    expect(() =>
+      assertLoopbackForgeUrl("http://[::ffff:127.0.0.1]:8080"),
+    ).toThrow(/non-loopback/i);
+  });
+
+  it("strips host secrets and loader hooks from child process environment", () => {
+    const fakeEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin:/bin",
+      HOME: "/tmp/home",
+      TMPDIR: "/tmp",
+      LINGER_SECRET_SEED: "synthetic-seed-value",
+      OPENAI_API_KEY: "synthetic-key-value",
+      DATABASE_URL: "postgres://user:pass@localhost/db",
+      PYTHONPATH: "/tmp/hijack",
+      LD_PRELOAD: "/tmp/evil.so",
+      DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+      NODE_OPTIONS: "--require=/tmp/evil.js",
+    };
+    const childEnv = buildSanitizedChildEnv(
+      { HF_HUB_OFFLINE: "1", PYTHONNOUSERSITE: "1" },
+      fakeEnv,
+    );
+    expect(childEnv.PATH).toBe("/usr/bin:/bin");
+    expect(childEnv.HF_HUB_OFFLINE).toBe("1");
+    expect(childEnv.PYTHONNOUSERSITE).toBe("1");
+    expect(childEnv.LINGER_SECRET_SEED).toBeUndefined();
+    expect(childEnv.OPENAI_API_KEY).toBeUndefined();
+    expect(childEnv.DATABASE_URL).toBeUndefined();
+    expect(childEnv.PYTHONPATH).toBeUndefined();
+    expect(childEnv.LD_PRELOAD).toBeUndefined();
+    expect(childEnv.DYLD_INSERT_LIBRARIES).toBeUndefined();
+    expect(childEnv.NODE_OPTIONS).toBeUndefined();
+  });
+
+  it("bounds child stdout/stderr memory, enforces timeout, and escalates SIGTERM to SIGKILL", async () => {
+    const rootDir = await makeTempDir();
+    const lines: string[] = [];
+    const outputRunner = createNodeProcessRunner({
+      maxLineBytes: 256,
+      maxOutputBytes: 4096,
+      maxDurationMs: 10_000,
+      killGraceMs: 200,
+      baseEnv: {
+        PATH: process.env.PATH,
+        SYNTHETIC_SECRET_TOKEN: "should-never-appear",
+      },
+    });
+
+    // Verify bounded output & secret exclusion with a short-lived node script.
+    const outLines: string[] = [];
+    const okResult = await outputRunner.run(
+      {
+        backend: "mlx",
+        executable: process.execPath,
+        args: [
+          "-e",
+          "console.log('SECRET=' + (process.env.SYNTHETIC_SECRET_TOKEN || 'MISSING')); console.log('X'.repeat(2000));",
+        ],
+        cwd: rootDir,
+        env: { HF_HUB_OFFLINE: "1" },
+      },
+      {
+        onStdoutLine: (line) => outLines.push(line),
+        onStderrLine: (line) => lines.push(line),
+      },
+      new AbortController().signal,
+    );
+    expect(okResult.exitCode).toBe(0);
+    expect(outLines[0]).toBe("SECRET=MISSING");
+    expect((outLines[1] ?? "").length).toBeLessThanOrEqual(256);
+
+    // Verify timeout + SIGKILL escalation when a process ignores SIGTERM.
+    const timeoutRunner = createNodeProcessRunner({
+      maxLineBytes: 256,
+      maxOutputBytes: 4096,
+      maxDurationMs: 400,
+      killGraceMs: 120,
+      baseEnv: { PATH: process.env.PATH },
+    });
+    await expect(
+      timeoutRunner.run(
+        {
+          backend: "mlx",
+          executable: process.execPath,
+          args: [
+            "-e",
+            "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);",
+          ],
+          cwd: rootDir,
+          env: {},
+        },
+        {
+          onStdoutLine: () => {},
+          onStderrLine: () => {},
+        },
+        new AbortController().signal,
+      ),
+    ).rejects.toThrow(/timed out/i);
+  });
+
+  it("rejects non-finite metrics and avoids ReDoS in parseTrainingProgressLine", () => {
+    expect(
+      parseTrainingProgressLine(
+        JSON.stringify({ step: 10, loss: Number.NaN }),
+        "unsloth_peft",
+        100,
+      ),
+    ).toBeNull();
+    expect(
+      parseTrainingProgressLine("Iter 5: Train loss NaN", "mlx", 100),
+    ).toBeNull();
+
+    const start = performance.now();
+    const hugeAdversarial = `Step 1/10 ${"loss= ".repeat(20_000)} eta=5s`;
+    parseTrainingProgressLine(hugeAdversarial, "unsloth_peft", 10);
+    expect(performance.now() - start).toBeLessThan(100);
   });
 });

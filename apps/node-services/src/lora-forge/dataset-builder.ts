@@ -8,7 +8,11 @@ import {
   type JsonLogger,
 } from "@linger/service-kit/node";
 
-import { validateLocalForgePath, type DatasetFormat } from "./types.js";
+import {
+  assertSafeLocalForgePath,
+  validateForgeIdentifier,
+  type DatasetFormat,
+} from "./types.js";
 
 export type ScrubCategory =
   | "private_key"
@@ -109,6 +113,10 @@ export interface BuildDatasetOptions {
   /** Deterministic seed used to shuffle records prior to splitting. */
   readonly splitSeed?: string;
   readonly datasetId?: string;
+  /** Maximum number of input records accepted per dataset build (default 50,000). */
+  readonly maxRecords?: number;
+  /** Maximum total serialized output bytes written to disk (default 64 MiB). */
+  readonly maxOutputBytes?: number;
   readonly logger?: JsonLogger;
   readonly now?: () => Date;
 }
@@ -155,41 +163,54 @@ interface ScrubRule {
   readonly replacement: string;
 }
 
+const DEFAULT_MAX_DATASET_RECORDS = 50_000;
+const DEFAULT_MAX_DATASET_OUTPUT_BYTES = 64 * 1024 * 1024;
+const MAX_FIELD_CHARS = 65_536;
+const MAX_SCRUB_INPUT_CHARS = 512 * 1024;
+
+// Strip zero-width, directional-override, and soft-hyphen characters so
+// attackers cannot bypass secret/PII scrubbing by splitting tokens invisibly.
+const INVISIBLE_EVASION_CHARS =
+  /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/gu;
+
 // Order matters: strip multi-line PEM blocks and structured tokens before
-// generic key=value credentials or email/phone matchers.
+// generic key=value credentials or email/phone matchers. Every quantifier is
+// tightly bounded to prevent catastrophic regex backtracking (ReDoS).
 const SCRUB_RULES: readonly ScrubRule[] = [
   {
     category: "private_key",
     pattern:
-      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu,
+      /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----(?:[\s\S]{0,16384}?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|[\r\n]+[A-Za-z0-9+/=\r\n]{16,16384})/gu,
     replacement: "[REDACTED_PRIVATE_KEY]",
   },
   {
     category: "jwt",
-    pattern: /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/gu,
+    pattern:
+      /\beyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,1024}\.[A-Za-z0-9_-]{8,512}\b/gu,
     replacement: "[REDACTED_JWT]",
   },
   {
     category: "api_key",
     pattern:
-      /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|xox[baprs]-[0-9A-Za-z-]{16,}|hf_[A-Za-z0-9]{20,}|pk_(?:live|test)_[A-Za-z0-9]{16,})\b/gu,
+      /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,256}|gh[pousr]_[A-Za-z0-9]{20,256}|github_pat_[A-Za-z0-9_]{20,256}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,128}|xox[baprs]-[0-9A-Za-z-]{16,256}|hf_[A-Za-z0-9]{20,256}|pk_(?:live|test)_[A-Za-z0-9]{16,256})\b/gu,
     replacement: "[REDACTED_API_KEY]",
   },
   {
     category: "credential",
     pattern:
-      /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|https?):\/\/[^\s:/@]+:[^\s/@]+@[^\s]+/giu,
+      /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp|https?):\/\/[^\s:/@]{1,128}:[^\s/@]{1,256}@[^\s]{1,256}/giu,
     replacement: "[REDACTED_CREDENTIAL]",
   },
   {
     category: "credential",
     pattern:
-      /\b(?:authorization\s*:\s*bearer\s+[A-Za-z0-9._~+/=-]{8,}|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|password|passwd|secret[_-]?key)\s*[:=]\s*["']?[^\s"',;]{6,}["']?)/giu,
+      /\b(?:authorization[ \t]*:[ \t]*bearer[ \t]+[A-Za-z0-9._~+/=-]{8,512}|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|auth[_-]?token|password|passwd|secret[_-]?key)[ \t]*[:=][ \t]*["']?[^\s"',;]{6,256}["']?)/giu,
     replacement: "[REDACTED_CREDENTIAL]",
   },
   {
     category: "email",
-    pattern: /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/gu,
+    pattern:
+      /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b/gu,
     replacement: "[REDACTED_EMAIL]",
   },
   {
@@ -217,7 +238,10 @@ function emptyScrubCounts(): Record<ScrubCategory, number> {
  */
 export function scrubSensitiveText(input: string): ScrubResult {
   const counts = emptyScrubCounts();
-  let current = input;
+  const normalized = input
+    .slice(0, MAX_SCRUB_INPUT_CHARS)
+    .replaceAll(INVISIBLE_EVASION_CHARS, "");
+  let current = normalized;
 
   for (const rule of SCRUB_RULES) {
     let ruleHits = 0;
@@ -303,10 +327,27 @@ function serializeRecordForJsonl(record: DatasetRecord): string {
 async function writeAtomicFile(
   targetPath: string,
   content: string,
+  allowedRootDir?: string,
 ): Promise<void> {
+  await assertSafeLocalForgePath(targetPath, "datasetFile", allowedRootDir);
   const tempPath = `${targetPath}.${randomUUID()}.tmp`;
-  await fs.writeFile(tempPath, content, "utf8");
-  await fs.rename(tempPath, targetPath);
+  try {
+    await fs.writeFile(tempPath, content, { encoding: "utf8", mode: 0o600 });
+    await fs.rename(tempPath, targetPath);
+  } catch (error) {
+    await fs.unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+}
+
+function clampFiniteInt(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
 }
 
 /**
@@ -316,7 +357,10 @@ async function writeAtomicFile(
 export async function buildPersonalDataset(
   options: BuildDatasetOptions,
 ): Promise<BuiltDatasetResult> {
-  const outputDir = validateLocalForgePath(
+  if (options.format !== "sft" && options.format !== "dpo") {
+    throw new Error(`Unsupported dataset format "${String(options.format)}"`);
+  }
+  const outputDir = await assertSafeLocalForgePath(
     options.outputDir,
     "outputDir",
     options.allowedRootDir,
@@ -329,13 +373,29 @@ export async function buildPersonalDataset(
     });
   const now = options.now ?? (() => new Date());
   const datasetId =
-    options.datasetId?.trim() || `ds_${randomUUID().slice(0, 12)}`;
+    options.datasetId !== undefined && options.datasetId.trim().length > 0
+      ? validateForgeIdentifier(options.datasetId, "datasetId", {
+          maxLength: 128,
+        })
+      : `ds_${randomUUID().slice(0, 12)}`;
   const evalRatio = Math.min(
     0.5,
     Math.max(
       0,
       Number.isFinite(options.evalRatio) ? (options.evalRatio ?? 0.1) : 0.1,
     ),
+  );
+  const maxRecords = clampFiniteInt(
+    options.maxRecords,
+    DEFAULT_MAX_DATASET_RECORDS,
+    1,
+    200_000,
+  );
+  const maxOutputBytes = clampFiniteInt(
+    options.maxOutputBytes,
+    DEFAULT_MAX_DATASET_OUTPUT_BYTES,
+    1024,
+    256 * 1024 * 1024,
   );
   const splitSeed = options.splitSeed ?? datasetId;
 
@@ -344,27 +404,45 @@ export async function buildPersonalDataset(
   const scrubField = (
     raw: string,
   ): { readonly text: string; readonly hit: boolean } => {
-    const result = scrubSensitiveText(raw);
+    const bounded =
+      raw.length > MAX_FIELD_CHARS ? raw.slice(0, MAX_FIELD_CHARS) : raw;
+    const result = scrubSensitiveText(bounded);
     mergeScrubCounts(totalScrubCounts, result.byCategory);
     return { text: result.text.trim(), hit: result.totalRedactions > 0 };
   };
 
   const candidates: DatasetRecord[] = [];
+  const pushCandidate = (record: DatasetRecord): void => {
+    if (candidates.length >= maxRecords) {
+      throw new Error(
+        `Personal dataset exceeds maximum record limit of ${String(maxRecords)}`,
+      );
+    }
+    candidates.push(record);
+  };
 
   if (options.format === "sft") {
     for (const wiki of options.sources.wikiExcerpts ?? []) {
       const title = scrubField(wiki.title);
       const content = scrubField(wiki.content);
       if (title.text.length === 0 || content.text.length === 0) continue;
-      if (title.hit || content.hit) redactedRecords += 1;
+      let tagsHit = false;
+      const scrubbedTags: string[] = [];
+      for (const rawTag of (wiki.tags ?? []).slice(0, 20)) {
+        const tag = scrubField(rawTag);
+        if (tag.hit) tagsHit = true;
+        if (tag.text.length > 0) scrubbedTags.push(tag.text);
+      }
+      const sourceId = scrubField(wiki.id);
+      if (title.hit || content.hit || tagsHit || sourceId.hit) {
+        redactedRecords += 1;
+      }
       const tagNote =
-        wiki.tags && wiki.tags.length > 0
-          ? ` (tags: ${wiki.tags.join(", ")})`
-          : "";
-      candidates.push({
+        scrubbedTags.length > 0 ? ` (tags: ${scrubbedTags.join(", ")})` : "";
+      pushCandidate({
         format: "sft",
         source: "wiki",
-        sourceId: wiki.id,
+        sourceId: sourceId.text || "wiki_item",
         messages: [
           {
             role: "system",
@@ -383,11 +461,13 @@ export async function buildPersonalDataset(
     for (const note of options.sources.pocketNotes ?? []) {
       const content = scrubField(note.content);
       if (content.text.length === 0) continue;
-      if (content.hit) redactedRecords += 1;
-      candidates.push({
+      const date = scrubField(note.date);
+      const sourceId = scrubField(note.id);
+      if (content.hit || date.hit || sourceId.hit) redactedRecords += 1;
+      pushCandidate({
         format: "sft",
         source: "pocket_note",
-        sourceId: note.id,
+        sourceId: sourceId.text || "pocket_note_item",
         messages: [
           {
             role: "system",
@@ -396,7 +476,7 @@ export async function buildPersonalDataset(
           },
           {
             role: "user",
-            content: `Capture the owner's key takeaway from pocket note (${note.date}).`,
+            content: `Capture the owner's key takeaway from pocket note (${date.text || "undated"}).`,
           },
           { role: "assistant", content: content.text },
         ],
@@ -408,11 +488,14 @@ export async function buildPersonalDataset(
       const prompt = scrubField(correction.prompt);
       const corrected = scrubField(correction.correctedReply);
       if (prompt.text.length === 0 || corrected.text.length === 0) continue;
-      if (rule.hit || prompt.hit || corrected.hit) redactedRecords += 1;
-      candidates.push({
+      const sourceId = scrubField(correction.id);
+      if (rule.hit || prompt.hit || corrected.hit || sourceId.hit) {
+        redactedRecords += 1;
+      }
+      pushCandidate({
         format: "sft",
         source: "my_rules",
-        sourceId: correction.id,
+        sourceId: sourceId.text || "rule_item",
         messages: [
           {
             role: "system",
@@ -437,11 +520,14 @@ export async function buildPersonalDataset(
       const prompt = scrubField(pair.prompt);
       const chosen = scrubField(pair.chosen);
       if (prompt.text.length === 0 || chosen.text.length === 0) continue;
-      if (prompt.hit || chosen.hit) redactedRecords += 1;
-      candidates.push({
+      const sourceId = pair.battleId
+        ? scrubField(pair.battleId)
+        : { text: `battle_${String(index + 1)}`, hit: false };
+      if (prompt.hit || chosen.hit || sourceId.hit) redactedRecords += 1;
+      pushCandidate({
         format: "sft",
         source: "blind_battle",
-        sourceId: pair.battleId ?? `battle_${String(index + 1)}`,
+        sourceId: sourceId.text || `battle_${String(index + 1)}`,
         messages: [
           {
             role: "system",
@@ -466,11 +552,14 @@ export async function buildPersonalDataset(
       ) {
         continue;
       }
-      if (prompt.hit || chosen.hit || rejected.hit) redactedRecords += 1;
-      candidates.push({
+      const sourceId = scrubField(correction.id);
+      if (prompt.hit || chosen.hit || rejected.hit || sourceId.hit) {
+        redactedRecords += 1;
+      }
+      pushCandidate({
         format: "dpo",
         source: "my_rules",
-        sourceId: correction.id,
+        sourceId: sourceId.text || "rule_item",
         prompt: prompt.text,
         chosen: chosen.text,
         rejected: rejected.text,
@@ -495,11 +584,16 @@ export async function buildPersonalDataset(
       ) {
         continue;
       }
-      if (prompt.hit || chosen.hit || rejected.hit) redactedRecords += 1;
-      candidates.push({
+      const sourceId = pair.battleId
+        ? scrubField(pair.battleId)
+        : { text: `battle_${String(index + 1)}`, hit: false };
+      if (prompt.hit || chosen.hit || rejected.hit || sourceId.hit) {
+        redactedRecords += 1;
+      }
+      pushCandidate({
         format: "dpo",
         source: "blind_battle",
-        sourceId: pair.battleId ?? `battle_${String(index + 1)}`,
+        sourceId: sourceId.text || `battle_${String(index + 1)}`,
         prompt: prompt.text,
         chosen: chosen.text,
         rejected: rejected.text,
@@ -566,13 +660,22 @@ export async function buildPersonalDataset(
       ? `${evalRecords.map(serializeRecordForJsonl).join("\n")}\n`
       : "";
 
-  await fs.mkdir(outputDir, { recursive: true });
+  const totalBytes =
+    Buffer.byteLength(trainJsonl, "utf8") +
+    Buffer.byteLength(validJsonl, "utf8");
+  if (totalBytes > maxOutputBytes) {
+    throw new Error(
+      `Serialized dataset size (${String(totalBytes)} bytes) exceeds limit of ${String(maxOutputBytes)} bytes`,
+    );
+  }
+
+  await fs.mkdir(outputDir, { recursive: true, mode: 0o700 });
   const trainPath = path.join(outputDir, "train.jsonl");
   const validPath = path.join(outputDir, "valid.jsonl");
   const manifestPath = path.join(outputDir, "manifest.json");
 
-  await writeAtomicFile(trainPath, trainJsonl);
-  await writeAtomicFile(validPath, validJsonl);
+  await writeAtomicFile(trainPath, trainJsonl, options.allowedRootDir);
+  await writeAtomicFile(validPath, validJsonl, options.allowedRootDir);
 
   const totalRedactions =
     totalScrubCounts.private_key +
@@ -612,7 +715,11 @@ export async function buildPersonalDataset(
     manifestSha256,
   };
 
-  await writeAtomicFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  await writeAtomicFile(
+    manifestPath,
+    `${JSON.stringify(manifest, null, 2)}\n`,
+    options.allowedRootDir,
+  );
 
   logger.log("info", "lora_forge.dataset_built", {
     dataset_id: datasetId,

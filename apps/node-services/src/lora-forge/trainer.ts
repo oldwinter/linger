@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import path from "node:path";
 
-import { errorMessage } from "@linger/service-kit";
+import { errorMessage, isWindowsReservedName } from "@linger/service-kit";
 import { createJsonLogger, type JsonLogger } from "@linger/service-kit/node";
 
 import type {
@@ -12,6 +13,10 @@ import type {
 } from "./adapter-registry.js";
 import type { IdleGateEvaluation, IdleGateMonitor } from "./idle-gate.js";
 import {
+  assertSafeLocalForgePath,
+  hasAsciiControlChars,
+  sanitizeForgeErrorMessage,
+  validateForgeIdentifier,
   validateLocalForgePath,
   type DatasetFormat,
   type LoraBackendKind,
@@ -85,6 +90,19 @@ export interface LocalProcessRunner {
   ): Promise<ProcessRunResult>;
 }
 
+export interface NodeProcessRunnerOptions {
+  /** Maximum buffered characters per stdout/stderr line (default 16 KiB). */
+  readonly maxLineBytes?: number;
+  /** Maximum total stdout+stderr bytes processed per run (default 16 MiB). */
+  readonly maxOutputBytes?: number;
+  /** Hard execution timeout in ms (default 4 hours). */
+  readonly maxDurationMs?: number;
+  /** Grace period in ms after SIGTERM before escalating to SIGKILL (default 5s). */
+  readonly killGraceMs?: number;
+  /** Optional parent environment override for deterministic testing. */
+  readonly baseEnv?: NodeJS.ProcessEnv;
+}
+
 export type TrainingJobStatus =
   | "completed"
   | "blocked_by_idle_gate"
@@ -113,6 +131,15 @@ export interface LoraTrainerOptions {
   readonly logger?: JsonLogger;
   readonly now?: () => Date;
   readonly createId?: () => string;
+  /** Maximum concurrent local LoRA training processes (default 1 for 24GB unified memory safety). */
+  readonly maxConcurrentJobs?: number;
+}
+
+export class LoraTrainerBusyError extends Error {
+  constructor(message = "A local LoRA training job is already in progress") {
+    super(message);
+    this.name = "LoraTrainerBusyError";
+  }
 }
 
 const DEFAULT_HYPERPARAMETERS: Required<LoraTrainingHyperparameters> = {
@@ -125,6 +152,68 @@ const DEFAULT_HYPERPARAMETERS: Required<LoraTrainingHyperparameters> = {
   reportInterval: 10,
   saveEvery: 50,
 };
+
+const DEFAULT_MAX_LINE_BYTES = 16 * 1024;
+const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_DURATION_MS = 4 * 60 * 60 * 1000;
+const DEFAULT_KILL_GRACE_MS = 5_000;
+const MAX_PROGRESS_LINE_CHARS = 4_096;
+
+const PYTHON_BASENAME_PATTERN = /^python(?:3(?:\.\d{1,2})?)?(?:\.exe)?$/iu;
+const SHELL_META_PATTERN = /[\s;&|`$<>'"*?[\]{}()!~]/u;
+
+// Strict non-secret OS and ML runtime environment allowlist. Host secrets,
+// API keys, tokens, proxy credentials, and dynamic-loader hooks (LD_PRELOAD,
+// DYLD_INSERT_LIBRARIES, PYTHONPATH, PYTHONSTARTUP, NODE_OPTIONS) are excluded.
+const ALLOWED_CHILD_ENV_KEYS: readonly string[] = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "VIRTUAL_ENV",
+  "CONDA_PREFIX",
+  "CONDA_DEFAULT_ENV",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "WINDIR",
+  "LOCALAPPDATA",
+  "CUDA_VISIBLE_DEVICES",
+  "PYTORCH_ENABLE_MPS_FALLBACK",
+  "METAL_DEVICE_WRAPPER_TYPE",
+  "MLX_USE_DEFAULT_MEMORY_LIMIT",
+  "OMP_NUM_THREADS",
+  "OPENBLAS_NUM_THREADS",
+  "MKL_NUM_THREADS",
+];
+
+/**
+ * Builds a minimal, secret-free child environment by copying only allowlisted
+ * non-secret runtime variables from `parentEnv` and overlaying `specEnv`.
+ */
+export function buildSanitizedChildEnv(
+  specEnv: Readonly<Record<string, string>>,
+  parentEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  const sanitized = Object.create(null) as Record<string, string>;
+  for (const key of ALLOWED_CHILD_ENV_KEYS) {
+    const value = parentEnv[key];
+    if (typeof value === "string" && !value.includes("\0")) {
+      sanitized[key] = value;
+    }
+  }
+  for (const [key, value] of Object.entries(specEnv)) {
+    if (typeof value === "string" && !value.includes("\0")) {
+      sanitized[key] = value;
+    }
+  }
+  return { ...sanitized };
+}
 
 function validatePositiveInt(
   value: number,
@@ -151,8 +240,40 @@ function validateLearningRate(value: number): number {
 
 function validatePythonExecutable(raw: string | undefined): string {
   const executable = raw?.trim() || "python3";
-  if (executable.includes("\0") || /[\s;&|`$<>]/u.test(executable)) {
+  if (
+    executable.length > 512 ||
+    hasAsciiControlChars(executable) ||
+    executable.startsWith("-") ||
+    SHELL_META_PATTERN.test(executable)
+  ) {
     throw new Error(`Invalid python executable "${executable}"`);
+  }
+  if (executable.startsWith("\\\\") || executable.startsWith("//")) {
+    throw new Error(`Invalid python executable "${executable}"`);
+  }
+  const hasSeparator = executable.includes("/") || executable.includes("\\");
+  if (hasSeparator) {
+    const segments = executable.split(/[/\\]+/u);
+    if (
+      segments.includes("..") ||
+      segments.some(
+        (segment) => segment !== "" && isWindowsReservedName(segment),
+      )
+    ) {
+      throw new Error(`Invalid python executable "${executable}"`);
+    }
+    const isAbsoluteWin = /^[a-zA-Z]:[/\\]/u.test(executable);
+    if (!path.isAbsolute(executable) && !isAbsoluteWin) {
+      throw new Error(
+        `Python executable path must be absolute or a bare python binary name, got "${executable}"`,
+      );
+    }
+  }
+  const baseName = path.basename(executable.replaceAll("\\", "/"));
+  if (!PYTHON_BASENAME_PATTERN.test(baseName)) {
+    throw new Error(
+      `Executable "${baseName}" is not a permitted Python interpreter binary`,
+    );
   }
   return executable;
 }
@@ -164,6 +285,28 @@ function validatePythonExecutable(raw: string | undefined): string {
 export function buildTrainingCommandSpec(
   config: LoraTrainingJobConfig,
 ): ValidatedCommandSpec {
+  if (config.backend !== "mlx" && config.backend !== "unsloth_peft") {
+    throw new Error(`Unsupported LoRA backend "${String(config.backend)}"`);
+  }
+  if (config.datasetFormat !== "sft" && config.datasetFormat !== "dpo") {
+    throw new Error(
+      `Unsupported LoRA dataset format "${String(config.datasetFormat)}"`,
+    );
+  }
+  validateForgeIdentifier(config.baseModelId, "baseModelId", {
+    maxLength: 200,
+    allowColon: true,
+    allowSlash: true,
+  });
+  validateForgeIdentifier(config.adapterName, "adapterName", {
+    maxLength: 120,
+    allowSpaces: true,
+    allowColon: true,
+  });
+  if (config.jobId !== undefined && config.jobId.trim().length > 0) {
+    validateForgeIdentifier(config.jobId, "jobId", { maxLength: 128 });
+  }
+
   const executable = validatePythonExecutable(config.pythonExecutable);
   const baseModelPath = validateLocalForgePath(
     config.baseModelPath,
@@ -250,8 +393,11 @@ export function buildTrainingCommandSpec(
       cwd: outputAdapterDir,
       env: {
         PYTHONUNBUFFERED: "1",
+        PYTHONNOUSERSITE: "1",
         HF_HUB_OFFLINE: "1",
+        HF_HUB_DISABLE_TELEMETRY: "1",
         TRANSFORMERS_OFFLINE: "1",
+        DO_NOT_TRACK: "1",
       },
     };
   }
@@ -295,21 +441,31 @@ export function buildTrainingCommandSpec(
     cwd: outputAdapterDir,
     env: {
       PYTHONUNBUFFERED: "1",
+      PYTHONNOUSERSITE: "1",
       HF_HUB_OFFLINE: "1",
+      HF_HUB_DISABLE_TELEMETRY: "1",
       TRANSFORMERS_OFFLINE: "1",
       TOKENIZERS_PARALLELISM: "false",
+      DO_NOT_TRACK: "1",
     },
   };
 }
 
 const MLX_TRAIN_LINE =
-  /^Iter\s+(\d+):\s+Train loss\s+([0-9.eE+-]+)(?:,\s+Learning Rate\s+([0-9.eE+-]+))?(?:,\s+It\/sec\s+([0-9.eE+-]+))?(?:,\s+Tokens\/sec\s+([0-9.eE+-]+))?/u;
-const MLX_VAL_LINE = /^Iter\s+(\d+):\s+Val loss\s+([0-9.eE+-]+)/u;
-const PEFT_KV_LINE =
-  /Step\s+(\d+)\/(\d+)[^\n]*loss[=:]\s*([0-9.eE+-]+)(?:[^\n]*eta[=:]\s*(\d+)s)?/iu;
+  /^Iter\s+(\d{1,9}):\s+Train loss\s+([0-9.eE+-]{1,32})(?:,\s+Learning Rate\s+([0-9.eE+-]{1,32}))?(?:,\s+It\/sec\s+([0-9.eE+-]{1,32}))?(?:,\s+Tokens\/sec\s+([0-9.eE+-]{1,32}))?/u;
+const MLX_VAL_LINE = /^Iter\s+(\d{1,9}):\s+Val loss\s+([0-9.eE+-]{1,32})/u;
+const PEFT_STEP_PATTERN = /\bStep\s+(\d{1,9})\/(\d{1,9})\b/iu;
+const PEFT_LOSS_PATTERN = /\bloss\s*[=:]\s*([0-9.eE+-]{1,32})\b/iu;
+const PEFT_ETA_PATTERN = /\beta\s*[=:]\s*(\d{1,9})s\b/iu;
 
 function toProgressPercent(step: number, totalSteps: number): number {
-  if (totalSteps <= 0) return 0;
+  if (
+    !Number.isFinite(step) ||
+    !Number.isFinite(totalSteps) ||
+    totalSteps <= 0
+  ) {
+    return 0;
+  }
   return Math.min(
     100,
     Math.max(0, Number(((step / totalSteps) * 100).toFixed(1))),
@@ -326,7 +482,7 @@ export function parseTrainingProgressLine(
   totalSteps: number,
   previous?: TrainingProgressSnapshot,
 ): TrainingProgressSnapshot | null {
-  const trimmed = line.trim();
+  const trimmed = line.slice(0, MAX_PROGRESS_LINE_CHARS).trim();
   if (trimmed.length === 0) return null;
 
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
@@ -334,27 +490,43 @@ export function parseTrainingProgressLine(
       const parsed: unknown = JSON.parse(trimmed);
       if (typeof parsed === "object" && parsed !== null) {
         const record = parsed as Record<string, unknown>;
-        const step = typeof record.step === "number" ? record.step : undefined;
-        const loss = typeof record.loss === "number" ? record.loss : undefined;
+        const step =
+          typeof record.step === "number" &&
+          Number.isFinite(record.step) &&
+          record.step >= 0
+            ? Math.trunc(record.step)
+            : undefined;
+        const loss =
+          typeof record.loss === "number" && Number.isFinite(record.loss)
+            ? record.loss
+            : undefined;
         if (step !== undefined && loss !== undefined) {
           const stepsGoal =
-            typeof record.total_steps === "number" && record.total_steps > 0
-              ? record.total_steps
+            typeof record.total_steps === "number" &&
+            Number.isFinite(record.total_steps) &&
+            record.total_steps > 0
+              ? Math.trunc(record.total_steps)
               : totalSteps;
           const valLoss =
-            typeof record.val_loss === "number"
+            typeof record.val_loss === "number" &&
+            Number.isFinite(record.val_loss)
               ? record.val_loss
               : previous?.valLoss;
           const etaSeconds =
-            typeof record.eta_seconds === "number"
+            typeof record.eta_seconds === "number" &&
+            Number.isFinite(record.eta_seconds)
               ? Math.max(0, Math.round(record.eta_seconds))
               : undefined;
           const tokensPerSec =
-            typeof record.tokens_per_sec === "number"
+            typeof record.tokens_per_sec === "number" &&
+            Number.isFinite(record.tokens_per_sec) &&
+            record.tokens_per_sec >= 0
               ? record.tokens_per_sec
               : undefined;
           const learningRate =
-            typeof record.learning_rate === "number"
+            typeof record.learning_rate === "number" &&
+            Number.isFinite(record.learning_rate) &&
+            record.learning_rate > 0
               ? record.learning_rate
               : undefined;
           return {
@@ -380,6 +552,9 @@ export function parseTrainingProgressLine(
     if (trainMatch?.[1] && trainMatch[2]) {
       const step = Number.parseInt(trainMatch[1], 10);
       const loss = Number.parseFloat(trainMatch[2]);
+      if (!Number.isFinite(step) || !Number.isFinite(loss)) {
+        return null;
+      }
       const learningRate = trainMatch[3]
         ? Number.parseFloat(trainMatch[3])
         : undefined;
@@ -390,7 +565,10 @@ export function parseTrainingProgressLine(
         ? Number.parseFloat(trainMatch[5])
         : undefined;
       const etaSeconds =
-        itPerSec && itPerSec > 0 && step < totalSteps
+        itPerSec !== undefined &&
+        Number.isFinite(itPerSec) &&
+        itPerSec > 0 &&
+        step < totalSteps
           ? Math.max(0, Math.round((totalSteps - step) / itPerSec))
           : step >= totalSteps
             ? 0
@@ -418,6 +596,9 @@ export function parseTrainingProgressLine(
     if (valMatch?.[1] && valMatch[2]) {
       const step = Number.parseInt(valMatch[1], 10);
       const valLoss = Number.parseFloat(valMatch[2]);
+      if (!Number.isFinite(step) || !Number.isFinite(valLoss)) {
+        return null;
+      }
       return {
         step,
         totalSteps,
@@ -435,22 +616,29 @@ export function parseTrainingProgressLine(
     }
   }
 
-  const kvMatch = PEFT_KV_LINE.exec(trimmed);
-  if (kvMatch?.[1] && kvMatch[2] && kvMatch[3]) {
-    const step = Number.parseInt(kvMatch[1], 10);
-    const parsedTotal = Number.parseInt(kvMatch[2], 10);
-    const loss = Number.parseFloat(kvMatch[3]);
-    const etaSeconds = kvMatch[4] ? Number.parseInt(kvMatch[4], 10) : undefined;
+  const stepMatch = PEFT_STEP_PATTERN.exec(trimmed);
+  const lossMatch = stepMatch ? PEFT_LOSS_PATTERN.exec(trimmed) : null;
+  if (stepMatch?.[1] && stepMatch[2] && lossMatch?.[1]) {
+    const step = Number.parseInt(stepMatch[1], 10);
+    const parsedTotal = Number.parseInt(stepMatch[2], 10);
+    const loss = Number.parseFloat(lossMatch[1]);
+    if (!Number.isFinite(step) || !Number.isFinite(loss)) {
+      return null;
+    }
+    const etaMatch = PEFT_ETA_PATTERN.exec(trimmed);
+    const etaSeconds = etaMatch?.[1]
+      ? Number.parseInt(etaMatch[1], 10)
+      : undefined;
+    const effectiveTotal = parsedTotal > 0 ? parsedTotal : totalSteps;
     return {
       step,
-      totalSteps: parsedTotal > 0 ? parsedTotal : totalSteps,
-      progressPercent: toProgressPercent(
-        step,
-        parsedTotal > 0 ? parsedTotal : totalSteps,
-      ),
+      totalSteps: effectiveTotal,
+      progressPercent: toProgressPercent(step, effectiveTotal),
       loss,
       ...(previous?.valLoss !== undefined ? { valLoss: previous.valLoss } : {}),
-      ...(etaSeconds !== undefined ? { etaSeconds } : {}),
+      ...(etaSeconds !== undefined && Number.isFinite(etaSeconds)
+        ? { etaSeconds }
+        : {}),
       rawLine: trimmed,
     };
   }
@@ -458,11 +646,49 @@ export function parseTrainingProgressLine(
   return null;
 }
 
+function clampFiniteInt(
+  value: number | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+
 /**
- * Default OS child-process runner executing validated specs with `shell: false`
- * and graceful SIGTERM cancellation.
+ * Default OS child-process runner executing validated specs with `shell: false`,
+ * an allowlisted secret-free environment, bounded stdout/stderr buffers,
+ * execution timeout, and SIGTERM -> SIGKILL escalation.
  */
-export function createNodeProcessRunner(): LocalProcessRunner {
+export function createNodeProcessRunner(
+  options: NodeProcessRunnerOptions = {},
+): LocalProcessRunner {
+  const maxLineBytes = clampFiniteInt(
+    options.maxLineBytes,
+    DEFAULT_MAX_LINE_BYTES,
+    256,
+    1024 * 1024,
+  );
+  const maxOutputBytes = clampFiniteInt(
+    options.maxOutputBytes,
+    DEFAULT_MAX_OUTPUT_BYTES,
+    1024,
+    128 * 1024 * 1024,
+  );
+  const maxDurationMs = clampFiniteInt(
+    options.maxDurationMs,
+    DEFAULT_MAX_DURATION_MS,
+    100,
+    24 * 60 * 60 * 1000,
+  );
+  const killGraceMs = clampFiniteInt(
+    options.killGraceMs,
+    DEFAULT_KILL_GRACE_MS,
+    50,
+    60_000,
+  );
+
   return {
     run(spec, callbacks, signal): Promise<ProcessRunResult> {
       return new Promise((resolve, reject) => {
@@ -471,26 +697,85 @@ export function createNodeProcessRunner(): LocalProcessRunner {
           return;
         }
 
+        const childEnv = buildSanitizedChildEnv(
+          spec.env,
+          options.baseEnv ?? process.env,
+        );
         const child = spawn(spec.executable, [...spec.args], {
           cwd: spec.cwd,
-          env: { ...process.env, ...spec.env },
+          env: childEnv,
           shell: false,
           stdio: ["ignore", "pipe", "pipe"],
         });
 
+        let settled = false;
+        let terminating = false;
+        let timedOut = false;
+        let totalOutputBytes = 0;
         let stdoutBuffer = "";
         let stderrBuffer = "";
+        let killTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const cleanup = (): void => {
+          signal.removeEventListener("abort", onAbort);
+          clearTimeout(durationTimer);
+          if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = undefined;
+          }
+        };
+
+        const terminateChild = (): void => {
+          if (terminating || settled) return;
+          terminating = true;
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // Child may already have exited.
+          }
+          killTimer = setTimeout(() => {
+            if (settled) return;
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Ignore if already gone.
+            }
+            child.stdout.destroy();
+            child.stderr.destroy();
+          }, killGraceMs);
+          killTimer.unref?.();
+        };
+
+        const durationTimer = setTimeout(() => {
+          timedOut = true;
+          terminateChild();
+        }, maxDurationMs);
+        durationTimer.unref?.();
 
         const flushLines = (
           chunk: Buffer,
           buffer: string,
           emit: (line: string) => void,
         ): string => {
-          const combined = buffer + chunk.toString("utf8");
+          if (totalOutputBytes >= maxOutputBytes) {
+            // Keep draining stream without retaining unbounded memory.
+            return "";
+          }
+          const remaining = maxOutputBytes - totalOutputBytes;
+          const boundedChunk =
+            chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+          totalOutputBytes += boundedChunk.byteLength;
+
+          const combined = buffer + boundedChunk.toString("utf8");
           const parts = combined.split(/\r?\n/u);
-          const trailing = parts.pop() ?? "";
+          let trailing = parts.pop() ?? "";
           for (const line of parts) {
-            emit(line);
+            emit(
+              line.length > maxLineBytes ? line.slice(0, maxLineBytes) : line,
+            );
+          }
+          if (trailing.length > maxLineBytes) {
+            trailing = trailing.slice(0, maxLineBytes);
           }
           return trailing;
         };
@@ -511,19 +796,31 @@ export function createNodeProcessRunner(): LocalProcessRunner {
         });
 
         const onAbort = (): void => {
-          child.kill("SIGTERM");
+          terminateChild();
         };
         signal.addEventListener("abort", onAbort, { once: true });
 
         child.on("error", (error) => {
-          signal.removeEventListener("abort", onAbort);
+          if (settled) return;
+          settled = true;
+          cleanup();
           reject(error);
         });
 
         child.on("close", (exitCode, termSignal) => {
-          signal.removeEventListener("abort", onAbort);
+          if (settled) return;
+          settled = true;
+          cleanup();
           if (stdoutBuffer.length > 0) callbacks.onStdoutLine(stdoutBuffer);
           if (stderrBuffer.length > 0) callbacks.onStderrLine(stderrBuffer);
+          if (timedOut) {
+            reject(
+              new Error(
+                `Local LoRA training process timed out after ${String(maxDurationMs)}ms`,
+              ),
+            );
+            return;
+          }
           resolve({ exitCode, signal: termSignal });
         });
       });
@@ -543,6 +840,8 @@ export class LoraTrainer {
   readonly #logger: JsonLogger;
   readonly #now: () => Date;
   readonly #createId: () => string;
+  readonly #maxConcurrentJobs: number;
+  #activeJobs = 0;
 
   constructor(options: LoraTrainerOptions) {
     this.#idleGateMonitor = options.idleGateMonitor;
@@ -556,6 +855,17 @@ export class LoraTrainer {
       });
     this.#now = options.now ?? (() => new Date());
     this.#createId = options.createId ?? randomUUID;
+    this.#maxConcurrentJobs = clampFiniteInt(
+      options.maxConcurrentJobs,
+      1,
+      1,
+      4,
+    );
+  }
+
+  /** Returns the count of currently executing training jobs. */
+  getActiveJobCount(): number {
+    return this.#activeJobs;
   }
 
   async runTrainingJob(
@@ -565,196 +875,229 @@ export class LoraTrainer {
       readonly onProgress?: (progress: TrainingProgressSnapshot) => void;
     },
   ): Promise<LoraTrainingJobResult> {
-    const jobId =
-      config.jobId?.trim() || `job_${this.#createId().slice(0, 12)}`;
-    const startedAt = this.#now().toISOString();
-
-    // Validate paths and command specification before consulting or running processes.
+    // Validate paths and command specification synchronously before reserving a slot.
     const commandSpec = buildTrainingCommandSpec(config);
-    const totalSteps =
-      config.hyperparameters?.maxSteps ?? DEFAULT_HYPERPARAMETERS.maxSteps;
 
-    const preflightGate = await this.#idleGateMonitor.checkNow();
-    if (!preflightGate.permitted) {
-      this.#logger.log("info", "lora_forge.training_blocked_by_idle_gate", {
-        job_id: jobId,
-        blocking_reasons: preflightGate.blockingReasons,
-      });
-      return {
-        jobId,
-        status: "blocked_by_idle_gate",
-        backend: config.backend,
-        commandSpec,
-        preflightGate,
-        finishedAt: this.#now().toISOString(),
-        startedAt,
-      };
+    if (this.#activeJobs >= this.#maxConcurrentJobs) {
+      throw new LoraTrainerBusyError();
     }
-
-    await fs.mkdir(commandSpec.cwd, { recursive: true });
-
-    const runController = new AbortController();
-    let tripGate: IdleGateEvaluation | undefined;
-    let userCancelled = false;
-
-    const onExternalAbort = (): void => {
-      userCancelled = true;
-      runController.abort(
-        options?.signal?.reason ??
-          new Error("Training job cancelled by caller"),
-      );
-    };
-    if (options?.signal) {
-      if (options.signal.aborted) {
-        onExternalAbort();
-      } else {
-        options.signal.addEventListener("abort", onExternalAbort, {
-          once: true,
-        });
-      }
-    }
-
-    const stopWatching = this.#idleGateMonitor.watch(
-      runController,
-      (evaluation) => {
-        tripGate = evaluation;
-      },
-    );
-
-    let lastProgress: TrainingProgressSnapshot | undefined;
-    const handleLine = (line: string): void => {
-      const parsed = parseTrainingProgressLine(
-        line,
-        config.backend,
-        totalSteps,
-        lastProgress,
-      );
-      if (parsed) {
-        lastProgress = parsed;
-        options?.onProgress?.(parsed);
-      }
-    };
-
-    this.#logger.log("info", "lora_forge.training_started", {
-      job_id: jobId,
-      backend: config.backend,
-      base_model_id: config.baseModelId,
-      total_steps: totalSteps,
-    });
+    this.#activeJobs += 1;
 
     try {
-      const result = await this.#processRunner.run(
-        commandSpec,
-        {
-          onStdoutLine: handleLine,
-          onStderrLine: handleLine,
+      const jobId =
+        config.jobId?.trim() || `job_${this.#createId().slice(0, 12)}`;
+      const startedAt = this.#now().toISOString();
+      const totalSteps =
+        config.hyperparameters?.maxSteps ?? DEFAULT_HYPERPARAMETERS.maxSteps;
+
+      // Enforce live symlink confinement before creating directories or launching processes.
+      await assertSafeLocalForgePath(
+        config.baseModelPath,
+        "baseModelPath",
+        config.allowedRootDir,
+      );
+      await assertSafeLocalForgePath(
+        config.datasetDir,
+        "datasetDir",
+        config.allowedRootDir,
+      );
+      await assertSafeLocalForgePath(
+        config.outputAdapterDir,
+        "outputAdapterDir",
+        config.allowedRootDir,
+      );
+      if (config.resumeAdapterFile) {
+        await assertSafeLocalForgePath(
+          config.resumeAdapterFile,
+          "resumeAdapterFile",
+          config.allowedRootDir,
+        );
+      }
+
+      const preflightGate = await this.#idleGateMonitor.checkNow();
+      if (!preflightGate.permitted) {
+        this.#logger.log("info", "lora_forge.training_blocked_by_idle_gate", {
+          job_id: jobId,
+          blocking_reasons: preflightGate.blockingReasons,
+        });
+        return {
+          jobId,
+          status: "blocked_by_idle_gate",
+          backend: config.backend,
+          commandSpec,
+          preflightGate,
+          finishedAt: this.#now().toISOString(),
+          startedAt,
+        };
+      }
+
+      await fs.mkdir(commandSpec.cwd, { recursive: true, mode: 0o700 });
+
+      const runController = new AbortController();
+      let tripGate: IdleGateEvaluation | undefined;
+      let userCancelled = false;
+
+      const onExternalAbort = (): void => {
+        userCancelled = true;
+        runController.abort(
+          options?.signal?.reason ??
+            new Error("Training job cancelled by caller"),
+        );
+      };
+      if (options?.signal) {
+        if (options.signal.aborted) {
+          onExternalAbort();
+        } else {
+          options.signal.addEventListener("abort", onExternalAbort, {
+            once: true,
+          });
+        }
+      }
+
+      const stopWatching = this.#idleGateMonitor.watch(
+        runController,
+        (evaluation) => {
+          tripGate = evaluation;
         },
-        runController.signal,
       );
 
-      if (tripGate) {
-        this.#logger.log("warn", "lora_forge.training_paused_by_idle_gate", {
-          job_id: jobId,
-          step: lastProgress?.step ?? 0,
-          blocking_reasons: tripGate.blockingReasons,
-        });
-        return {
-          jobId,
-          status: "paused_by_idle_gate",
-          backend: config.backend,
-          commandSpec,
-          preflightGate,
-          tripGate,
-          ...(lastProgress ? { lastProgress } : {}),
-          startedAt,
-          finishedAt: this.#now().toISOString(),
-        };
-      }
+      let lastProgress: TrainingProgressSnapshot | undefined;
+      const handleLine = (line: string): void => {
+        const parsed = parseTrainingProgressLine(
+          line,
+          config.backend,
+          totalSteps,
+          lastProgress,
+        );
+        if (parsed) {
+          lastProgress = parsed;
+          options?.onProgress?.(parsed);
+        }
+      };
 
-      if (userCancelled || options?.signal?.aborted) {
-        return {
-          jobId,
-          status: "cancelled",
-          backend: config.backend,
-          commandSpec,
-          preflightGate,
-          ...(lastProgress ? { lastProgress } : {}),
-          startedAt,
-          finishedAt: this.#now().toISOString(),
-        };
-      }
-
-      if (result.exitCode !== 0) {
-        const message = `Local LoRA trainer exited with code ${String(result.exitCode ?? "null")}`;
-        this.#logger.log("error", "lora_forge.training_failed", {
-          job_id: jobId,
-          exit_code: result.exitCode,
-          signal: result.signal,
-        });
-        return {
-          jobId,
-          status: "failed",
-          backend: config.backend,
-          commandSpec,
-          preflightGate,
-          ...(lastProgress ? { lastProgress } : {}),
-          errorMessage: message,
-          startedAt,
-          finishedAt: this.#now().toISOString(),
-        };
-      }
-
-      const registeredAdapter = await this.#adapterRegistry.registerAdapter({
-        name: config.adapterName,
-        backend: config.backend,
-        baseModelId: config.baseModelId,
-        weightsPath: commandSpec.cwd,
-        datasetProvenance: config.datasetProvenance,
-        finalTrainLoss: lastProgress?.loss ?? 0,
-        ...(lastProgress?.valLoss !== undefined
-          ? { finalEvalLoss: lastProgress.valLoss }
-          : {}),
-        totalSteps: lastProgress?.step ?? totalSteps,
-        activateImmediately: false,
-      });
-
-      this.#logger.log("info", "lora_forge.training_completed", {
+      this.#logger.log("info", "lora_forge.training_started", {
         job_id: jobId,
-        adapter_id: registeredAdapter.id,
-        final_train_loss: registeredAdapter.finalTrainLoss,
+        backend: config.backend,
+        base_model_id: config.baseModelId,
+        total_steps: totalSteps,
       });
 
-      return {
-        jobId,
-        status: "completed",
-        backend: config.backend,
-        commandSpec,
-        preflightGate,
-        ...(lastProgress ? { lastProgress } : {}),
-        registeredAdapter,
-        startedAt,
-        finishedAt: this.#now().toISOString(),
-      };
-    } catch (error) {
-      return {
-        jobId,
-        status: tripGate
-          ? "paused_by_idle_gate"
-          : userCancelled
-            ? "cancelled"
-            : "failed",
-        backend: config.backend,
-        commandSpec,
-        preflightGate,
-        ...(tripGate ? { tripGate } : {}),
-        ...(lastProgress ? { lastProgress } : {}),
-        errorMessage: errorMessage(error),
-        startedAt,
-        finishedAt: this.#now().toISOString(),
-      };
+      try {
+        const result = await this.#processRunner.run(
+          commandSpec,
+          {
+            onStdoutLine: handleLine,
+            onStderrLine: handleLine,
+          },
+          runController.signal,
+        );
+
+        if (tripGate) {
+          this.#logger.log("warn", "lora_forge.training_paused_by_idle_gate", {
+            job_id: jobId,
+            step: lastProgress?.step ?? 0,
+            blocking_reasons: tripGate.blockingReasons,
+          });
+          return {
+            jobId,
+            status: "paused_by_idle_gate",
+            backend: config.backend,
+            commandSpec,
+            preflightGate,
+            tripGate,
+            ...(lastProgress ? { lastProgress } : {}),
+            startedAt,
+            finishedAt: this.#now().toISOString(),
+          };
+        }
+
+        if (userCancelled || options?.signal?.aborted) {
+          return {
+            jobId,
+            status: "cancelled",
+            backend: config.backend,
+            commandSpec,
+            preflightGate,
+            ...(lastProgress ? { lastProgress } : {}),
+            startedAt,
+            finishedAt: this.#now().toISOString(),
+          };
+        }
+
+        if (result.exitCode !== 0) {
+          const message = `Local LoRA trainer exited with code ${String(result.exitCode ?? "null")}`;
+          this.#logger.log("error", "lora_forge.training_failed", {
+            job_id: jobId,
+            exit_code: result.exitCode,
+            signal: result.signal,
+          });
+          return {
+            jobId,
+            status: "failed",
+            backend: config.backend,
+            commandSpec,
+            preflightGate,
+            ...(lastProgress ? { lastProgress } : {}),
+            errorMessage: message,
+            startedAt,
+            finishedAt: this.#now().toISOString(),
+          };
+        }
+
+        const registeredAdapter = await this.#adapterRegistry.registerAdapter({
+          name: config.adapterName,
+          backend: config.backend,
+          baseModelId: config.baseModelId,
+          weightsPath: commandSpec.cwd,
+          datasetProvenance: config.datasetProvenance,
+          finalTrainLoss: lastProgress?.loss ?? 0,
+          ...(lastProgress?.valLoss !== undefined
+            ? { finalEvalLoss: lastProgress.valLoss }
+            : {}),
+          totalSteps: lastProgress?.step ?? totalSteps,
+          activateImmediately: false,
+        });
+
+        this.#logger.log("info", "lora_forge.training_completed", {
+          job_id: jobId,
+          adapter_id: registeredAdapter.id,
+          final_train_loss: registeredAdapter.finalTrainLoss,
+        });
+
+        return {
+          jobId,
+          status: "completed",
+          backend: config.backend,
+          commandSpec,
+          preflightGate,
+          ...(lastProgress ? { lastProgress } : {}),
+          registeredAdapter,
+          startedAt,
+          finishedAt: this.#now().toISOString(),
+        };
+      } catch (error) {
+        return {
+          jobId,
+          status: tripGate
+            ? "paused_by_idle_gate"
+            : userCancelled
+              ? "cancelled"
+              : "failed",
+          backend: config.backend,
+          commandSpec,
+          preflightGate,
+          ...(tripGate ? { tripGate } : {}),
+          ...(lastProgress ? { lastProgress } : {}),
+          errorMessage: sanitizeForgeErrorMessage(errorMessage(error)),
+          startedAt,
+          finishedAt: this.#now().toISOString(),
+        };
+      } finally {
+        stopWatching();
+        options?.signal?.removeEventListener("abort", onExternalAbort);
+      }
     } finally {
-      stopWatching();
-      options?.signal?.removeEventListener("abort", onExternalAbort);
+      this.#activeJobs = Math.max(0, this.#activeJobs - 1);
     }
   }
 }
