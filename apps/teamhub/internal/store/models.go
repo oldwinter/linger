@@ -587,6 +587,15 @@ type Decision struct {
 	DecidedByActorID    pgtype.Text        `json:"decided_by_actor_id"`
 }
 
+type DesktopHandoffState struct {
+	AccountID     string             `json:"account_id"`
+	ComputerID    string             `json:"computer_id"`
+	LockState     string             `json:"lock_state"`
+	HandoffActive bool               `json:"handoff_active"`
+	ContentState  []byte             `json:"content_state"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+}
+
 type Document struct {
 	ID                          string             `json:"id"`
 	TenantID                    string             `json:"tenant_id"`
@@ -1572,22 +1581,27 @@ type NeedsYouInboxSnooze struct {
 }
 
 type PairedPhone struct {
-	ID               string             `json:"id"`
-	AccountID        string             `json:"account_id"`
-	PublicKey        []byte             `json:"public_key"`
-	Name             string             `json:"name"`
-	Platform         string             `json:"platform"`
-	ConfirmationCode string             `json:"confirmation_code"`
-	ApprovedAt       pgtype.Timestamptz `json:"approved_at"`
-	SessionID        pgtype.Text        `json:"session_id"`
-	PushGrant        pgtype.Text        `json:"push_grant"`
-	PushServiceUrl   pgtype.Text        `json:"push_service_url"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-	LastSeenAt       pgtype.Timestamptz `json:"last_seen_at"`
-	RemovedAt        pgtype.Timestamptz `json:"removed_at"`
-	PushReplies      bool               `json:"push_replies"`
-	PushDecisions    bool               `json:"push_decisions"`
-	PushWhenActive   bool               `json:"push_when_active"`
+	ID                    string             `json:"id"`
+	AccountID             string             `json:"account_id"`
+	PublicKey             []byte             `json:"public_key"`
+	Name                  string             `json:"name"`
+	Platform              string             `json:"platform"`
+	ConfirmationCode      string             `json:"confirmation_code"`
+	ApprovedAt            pgtype.Timestamptz `json:"approved_at"`
+	SessionID             pgtype.Text        `json:"session_id"`
+	PushGrant             pgtype.Text        `json:"push_grant"`
+	PushServiceUrl        pgtype.Text        `json:"push_service_url"`
+	CreatedAt             pgtype.Timestamptz `json:"created_at"`
+	LastSeenAt            pgtype.Timestamptz `json:"last_seen_at"`
+	RemovedAt             pgtype.Timestamptz `json:"removed_at"`
+	PushReplies           bool               `json:"push_replies"`
+	PushDecisions         bool               `json:"push_decisions"`
+	PushWhenActive        bool               `json:"push_when_active"`
+	PushToStartGrant      string             `json:"push_to_start_grant"`
+	ActiveActivityGrant   string             `json:"active_activity_grant"`
+	ActivityID            string             `json:"activity_id"`
+	HandoffEnabled        bool               `json:"handoff_enabled"`
+	LiveActivityUpdatedAt pgtype.Timestamptz `json:"live_activity_updated_at"`
 }
 
 type PersonalInsight struct {

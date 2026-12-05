@@ -7,10 +7,9 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-// Gate-0 contract scaffolds for remaining Top 3 features (#01 Pocket Handoff,
-// #03 Live Studio & Overnight Timelapse). Wave 1-3 PRs replace these handlers
-// with full implementations without changing OpenAPI routes or generated
-// contracts.
+// Gate-0 contract scaffolds for remaining Top 3 features (#03 Live Studio &
+// Overnight Timelapse). Wave 3 PRs replace these handlers with full
+// implementations without changing OpenAPI routes or generated contracts.
 
 func (a *App) getLiveStudioSnapshot(c *gin.Context) {
 	a.writeError(c, http.StatusNotImplemented, "NOT_IMPLEMENTED", "Live Studio snapshot endpoint is not yet implemented")
@@ -23,25 +22,4 @@ func (a *App) getLiveStudioTimelapse(c *gin.Context) {
 		return
 	}
 	a.writeError(c, http.StatusNotImplemented, "NOT_IMPLEMENTED", "Live Studio timelapse endpoint is not yet implemented")
-}
-
-func (a *App) putPhoneLiveActivityGrant(c *gin.Context) {
-	a.writeError(c, http.StatusNotImplemented, "NOT_IMPLEMENTED", "Live Activity grant registration endpoint is not yet implemented")
-}
-
-func (a *App) deletePhoneLiveActivityGrant(c *gin.Context) {
-	params := contractParams[httpapi.DeletePhoneLiveActivityGrantParams](c)
-	if params.TokenKind != nil && !params.TokenKind.Valid() {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "token_kind must be push_to_start or activity_update")
-		return
-	}
-	a.writeError(c, http.StatusNotImplemented, "NOT_IMPLEMENTED", "Live Activity grant removal endpoint is not yet implemented")
-}
-
-func (a *App) reportDesktopHandoffState(c *gin.Context) {
-	a.writeError(c, http.StatusNotImplemented, "NOT_IMPLEMENTED", "Desktop handoff state endpoint is not yet implemented")
-}
-
-func (a *App) submitTenantQuickAsk(c *gin.Context) {
-	a.writeError(c, http.StatusNotImplemented, "NOT_IMPLEMENTED", "Tenant Quick-Ask endpoint is not yet implemented")
 }

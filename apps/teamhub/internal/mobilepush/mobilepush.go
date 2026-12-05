@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -47,6 +48,7 @@ const (
 	KindMessage         = "message"
 	KindDecision        = "decision"
 	KindTerminalBlocked = "terminal_blocked"
+	KindLiveActivity    = "liveactivity"
 )
 
 // Store supplies the database queries used by Worker and TerminalBlockedWorker.
@@ -106,15 +108,17 @@ func (tw *TerminalBlockedWorker) Work(ctx context.Context, job *river.Job[Termin
 
 // Handle tells the phone what to open; it names no content.
 type Handle struct {
-	HostID  string `json:"host_id"`
-	RoomID  string `json:"room_id"`
-	EventID string `json:"event_id"`
+	HostID     string `json:"host_id"`
+	RoomID     string `json:"room_id"`
+	EventID    string `json:"event_id"`
+	DecisionID string `json:"decision_id,omitempty"`
 }
 
 type sendRequest struct {
-	Grant  string `json:"grant"`
-	Kind   string `json:"kind"`
-	Handle Handle `json:"handle"`
+	Grant        string               `json:"grant"`
+	Kind         string               `json:"kind"`
+	Handle       Handle               `json:"handle"`
+	LiveActivity *LiveActivityPayload `json:"live_activity,omitempty"`
 }
 
 // ReplyDelay is how long a reply waits before it may alert, so a Human who
@@ -133,12 +137,19 @@ type Presence func(accountID, roomID string) bool
 // Worker works push jobs.
 type Worker struct {
 	river.WorkerDefaults[Args]
-	queries Store
-	hostID  string
-	client  *http.Client
-	logger  *slog.Logger
-	present Presence
-	now     func() time.Time
+	queries               Store
+	liveActivityStore     LiveActivityStore
+	hostID                string
+	hostName              string
+	defaultPushServiceURL string
+	client                *http.Client
+	logger                *slog.Logger
+	present               Presence
+	now                   func() time.Time
+
+	throttleMu               sync.Mutex
+	liveActivityMinUpdateGap time.Duration
+	liveActivityThrottle     map[string]liveActivityThrottleEntry
 }
 
 // NewWorker builds the worker. hostID names this computer to the phone;
@@ -158,15 +169,41 @@ func NewWorkerWithStore(queries Store, hostID string, client *http.Client, logge
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
-	return &Worker{queries: queries, hostID: hostID, client: client, logger: logger, present: present, now: time.Now}
+	laStore, _ := queries.(LiveActivityStore)
+	return &Worker{
+		queries:                  queries,
+		liveActivityStore:        laStore,
+		hostID:                   hostID,
+		client:                   client,
+		logger:                   logger,
+		present:                  present,
+		now:                      time.Now,
+		liveActivityMinUpdateGap: DefaultLiveActivityMinUpdateGap,
+		liveActivityThrottle:     make(map[string]liveActivityThrottleEntry),
+	}
+}
+
+// SetDefaultPushServiceURL configures the fallback HTTPS Push Service URL used
+// for phones that registered a Live Activity grant without a primary push grant.
+func (w *Worker) SetDefaultPushServiceURL(serviceURL string) *Worker {
+	w.defaultPushServiceURL = strings.TrimSpace(serviceURL)
+	return w
+}
+
+// SetHostName configures the default sanitized host display name sent in
+// Live Activity start attributes when a job does not supply one.
+func (w *Worker) SetHostName(hostName string) *Worker {
+	w.hostName = SanitizeLiveActivityLabel(hostName)
+	return w
 }
 
 // AddWorker registers the message/decision push job, blocked-terminal push job,
-// and their shared queue.
+// Live Activity push job, and their shared queue.
 func AddWorker(workers *river.Workers, queues map[string]river.QueueConfig, worker *Worker) {
 	queues[Queue] = river.QueueConfig{MaxWorkers: 2}
 	river.AddWorker(workers, worker)
 	river.AddWorker(workers, &TerminalBlockedWorker{parent: worker})
+	river.AddWorker(workers, &LiveActivityWorker{parent: worker})
 }
 
 // Timeout bounds one delivery round to every phone.
