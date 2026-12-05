@@ -5,7 +5,12 @@ JOIN actors caller ON caller.tenant_id=registration.tenant_id
 WHERE registration.actor_id=$1 AND registration.tenant_id=$2
   AND registration.status='active'
   AND registration.agent_type IN ('general','anotherme')
-  AND caller.account_id=$3 AND caller.kind='human';
+  AND caller.account_id=$3 AND caller.kind='human'
+  AND (
+      registration.created_by_actor_id=caller.id
+      OR registration.represented_human_actor_id=caller.id
+      OR (registration.agent_type='general' AND registration.visibility_scope='workspace')
+  );
 
 -- name: AuthorizeAgentSkillBindingWrite :one
 SELECT registration.actor_id,registration.tenant_id,caller.id AS caller_actor_id
