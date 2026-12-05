@@ -56,6 +56,8 @@ func TestLoadRejectsDevelopmentSeedOnPublicOrigin(t *testing.T) {
 	}
 
 	t.Setenv("LINGER_SECRET_SEED", testSecretSeed)
+	t.Setenv("LIVEKIT_API_KEY", "custom-livekit-key")
+	t.Setenv("LIVEKIT_API_SECRET", "custom-livekit-secret-value-12345")
 	if _, err := Load(); err != nil {
 		t.Fatalf("private seed rejected for public origin: %v", err)
 	}
