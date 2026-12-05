@@ -280,43 +280,78 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				recordPIDs(pids)
 
 				scanLabels := LocalizedLabels("connect.scan_qr")
-				scanNode, _, err := r.waitForNode(ctx, NodeQuery{
+				scanQuery := NodeQuery{
 					ExactTexts:       scanLabels,
 					PreferClickable:  true,
 					RequireClickable: true,
-				}, r.Cfg.StepTimeout)
-				if err != nil {
-					return StepResult{}, fmt.Errorf("find Scan QR button (revoked state): %w", err)
 				}
+				scanNode, failXML, err := r.waitForNode(ctx, scanQuery, r.Cfg.StepTimeout)
+				if err != nil {
+					artsFail, _ := r.captureArtifact(ctx, "02a-camera-revoked-find-failed", failXML)
+					artifacts = append(artifacts, artsFail...)
+					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("find Scan QR button (revoked state): %w", err)
+				}
+				tappedRevokedBounds := scanNode.Bounds
 				cx, cy := scanNode.Bounds.Center()
 				if err := r.ADB.Tap(ctx, cx, cy); err != nil {
-					return StepResult{}, fmt.Errorf("tap Scan QR (revoked state): %w", err)
+					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("tap Scan QR (revoked state): %w", err)
 				}
 
-				uiWait := r.SettleDelay * 8
+				uiWait := r.SettleDelay * 12
 				if uiWait < 10*time.Millisecond {
 					uiWait = 10 * time.Millisecond
 				}
-				if uiWait > 6*time.Second {
-					uiWait = 6 * time.Second
+				if uiWait > 10*time.Second {
+					uiWait = 10 * time.Second
 				}
 
-				// Wait deterministically for Android's runtime permission dialog or an
-				// in-app modal to replace Connect Hub rather than relying on a fixed sleep.
+				// Wait deterministically for Android's runtime permission dialog or a settled
+				// in-app modal to replace Connect Hub. Ignore transient dump failures,
+				// mid-transition empty accessibility trees (e.g. Null child dumps while
+				// GrantPermissionsActivity launches), and the intermediate
+				// PhaseRequestingPermission spinner. Re-tap if an async banner (such as the
+				// update banner) shifted Scan QR Code before the initial tap landed.
+				requestingPermLabels := LocalizedLabels("connect.qr_requesting_perm")
 				var nodesAfterRevokedTap []UINode
 				var xmlAfterRevokedTap string
+				revokedLayoutRetries := 0
 				dialogDeadline := time.Now().Add(uiWait)
 				for {
-					nodesAfterRevokedTap, xmlAfterRevokedTap, _ = r.dumpNodes(ctx)
-					_, stillOnHub := FindNode(nodesAfterRevokedTap, NodeQuery{
-						ExactTexts:       scanLabels,
-						PreferClickable:  true,
-						RequireClickable: true,
-					})
-					if IsPermissionDialogVisible(nodesAfterRevokedTap) || !stillOnHub || !time.Now().Before(dialogDeadline) {
+					r.sleep(ctx, r.PollInterval)
+					nodes, rawXML, dumpErr := r.dumpNodes(ctx)
+					if dumpErr == nil {
+						if IsANRDialogVisible(nodes) {
+							artsFail, _ := r.captureArtifact(ctx, "02a-camera-revoked-anr", rawXML)
+							artifacts = append(artifacts, artsFail...)
+							return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("Android ANR dialog visible after Scan QR (revoked): %v", VisibleLabels(nodes, 15))
+						}
+						if IsPermissionDialogVisible(nodes) {
+							nodesAfterRevokedTap = nodes
+							xmlAfterRevokedTap = rawXML
+							break
+						}
+						if HasVisibleContent(nodes) {
+							nodesAfterRevokedTap = nodes
+							xmlAfterRevokedTap = rawXML
+							curScan, stillOnHub := FindNode(nodes, scanQuery)
+							if !stillOnHub {
+								if _, requesting := FindNode(nodes, NodeQuery{ContainsTexts: requestingPermLabels}); !requesting {
+									break
+								}
+							} else if curScan.Bounds != tappedRevokedBounds && revokedLayoutRetries < 2 {
+								tappedRevokedBounds = curScan.Bounds
+								revokedLayoutRetries++
+								rx, ry := curScan.Bounds.Center()
+								_ = r.ADB.Tap(ctx, rx, ry)
+							}
+						} else if len(nodesAfterRevokedTap) == 0 {
+							nodesAfterRevokedTap = nodes
+							xmlAfterRevokedTap = rawXML
+						}
+					}
+					if !time.Now().Before(dialogDeadline) {
 						break
 					}
-					r.sleep(ctx, r.PollInterval)
 				}
 
 				arts, _, capErr := r.captureAndVerify(ctx, "02a-camera-revoked-tap", xmlAfterRevokedTap)
@@ -362,17 +397,23 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				if dismissTimeout > 15*time.Second {
 					dismissTimeout = 15 * time.Second
 				}
-				modalObserved, modalArts := r.dismissScannerOverlayToHub(ctx, scanLabels, closeLabels, "02a-camera-recovery-modal", dismissTimeout, true)
-				artifacts = append(artifacts, modalArts...)
-				if modalObserved {
+				dismissRes, dismissErr := r.dismissScannerOverlayToHub(ctx, scanLabels, closeLabels, "02a-camera-recovery-modal", dismissTimeout, true)
+				artifacts = append(artifacts, dismissRes.artifacts...)
+				if dismissRes.permissionDialogObserved {
+					metrics["permission_dialog_observed"] = "true"
+				}
+				if dismissRes.overlayObserved {
 					metrics["recovery_modal_observed"] = "true"
 				} else {
 					metrics["recovery_modal_observed"] = "false"
 				}
+				if dismissErr != nil {
+					return StepResult{Artifacts: artifacts, Metrics: metrics}, dismissErr
+				}
 
 				// Step 4b: Grant CAMERA permission and verify Scan QR works without crash.
 				if err := r.ADB.GrantPermission(ctx, r.Cfg.PackageID, "android.permission.CAMERA"); err != nil {
-					return StepResult{}, fmt.Errorf("grant CAMERA permission: %w", err)
+					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("grant CAMERA permission: %w", err)
 				}
 				dumpsysGranted, err := r.ADB.DumpsysPackage(ctx, r.Cfg.PackageID)
 				if err != nil {
@@ -382,32 +423,59 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("after pm grant: %w", err)
 				}
 
-				scanNode, _, err = r.waitForNode(ctx, NodeQuery{
-					ExactTexts:       scanLabels,
-					PreferClickable:  true,
-					RequireClickable: true,
-				}, r.Cfg.StepTimeout)
+				// Ensure the app is alive and foregrounded before looking for Scan QR Code
+				// (Android permission changes or modal teardown can leave the Activity
+				// backgrounded or recreated with an empty accessibility window).
+				if err := r.ensureAppForeground(ctx, r.Cfg.StepTimeout, recordPIDs); err != nil {
+					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("foreground app after pm grant: %w", err)
+				}
+
+				scanNode, failXML, err = r.waitForNode(ctx, scanQuery, r.Cfg.StepTimeout)
 				if err != nil {
+					artsFail, _ := r.captureArtifact(ctx, "02b-camera-granted-find-failed", failXML)
+					artifacts = append(artifacts, artsFail...)
 					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("find Scan QR button (granted state): %w", err)
 				}
+				tappedGrantedBounds := scanNode.Bounds
 				cx, cy = scanNode.Bounds.Center()
 				if err := r.ADB.Tap(ctx, cx, cy); err != nil {
 					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("tap Scan QR (granted state): %w", err)
 				}
 
-				// Wait briefly for the live QR scanner overlay to mount (or stay on hub in stub builds).
+				// Wait briefly for the live QR scanner overlay to mount (or stay on hub in stub builds),
+				// ignoring transient dump errors and mid-transition empty accessibility trees.
 				var nodesAfterGrantedTap []UINode
 				var xmlAfterGrantedTap string
+				grantedLayoutRetries := 0
 				overlayDeadline := time.Now().Add(uiWait)
 				for {
 					r.sleep(ctx, r.PollInterval)
-					nodesAfterGrantedTap, xmlAfterGrantedTap, _ = r.dumpNodes(ctx)
-					_, stillOnHub := FindNode(nodesAfterGrantedTap, NodeQuery{
-						ExactTexts:       scanLabels,
-						PreferClickable:  true,
-						RequireClickable: true,
-					})
-					if !stillOnHub || !time.Now().Before(overlayDeadline) {
+					nodes, rawXML, dumpErr := r.dumpNodes(ctx)
+					if dumpErr == nil {
+						if IsANRDialogVisible(nodes) {
+							artsFail, _ := r.captureArtifact(ctx, "02b-camera-granted-anr", rawXML)
+							artifacts = append(artifacts, artsFail...)
+							return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("Android ANR dialog visible after Scan QR (granted): %v", VisibleLabels(nodes, 15))
+						}
+						if HasVisibleContent(nodes) {
+							nodesAfterGrantedTap = nodes
+							xmlAfterGrantedTap = rawXML
+							curScan, stillOnHub := FindNode(nodes, scanQuery)
+							if !stillOnHub {
+								break
+							}
+							if curScan.Bounds != tappedGrantedBounds && grantedLayoutRetries < 2 {
+								tappedGrantedBounds = curScan.Bounds
+								grantedLayoutRetries++
+								rx, ry := curScan.Bounds.Center()
+								_ = r.ADB.Tap(ctx, rx, ry)
+							}
+						} else if len(nodesAfterGrantedTap) == 0 {
+							nodesAfterGrantedTap = nodes
+							xmlAfterGrantedTap = rawXML
+						}
+					}
+					if !time.Now().Before(overlayDeadline) {
 						break
 					}
 				}
@@ -425,14 +493,13 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 
 				// Forward-compatible cleanup: if a full-screen QR scanner sheet is open,
 				// close it reliably so subsequent deep-link pairing starts from Connect Hub.
-				if _, stillOnHub := FindNode(nodesAfterGrantedTap, NodeQuery{
-					ExactTexts:       scanLabels,
-					PreferClickable:  true,
-					RequireClickable: true,
-				}); !stillOnHub {
+				if _, stillOnHub := FindNode(nodesAfterGrantedTap, scanQuery); !stillOnHub {
 					metrics["scanner_overlay_opened"] = "true"
-					_, overlayArts := r.dismissScannerOverlayToHub(ctx, scanLabels, closeLabels, "", dismissTimeout, false)
-					artifacts = append(artifacts, overlayArts...)
+					overlayRes, overlayErr := r.dismissScannerOverlayToHub(ctx, scanLabels, closeLabels, "", dismissTimeout, false)
+					artifacts = append(artifacts, overlayRes.artifacts...)
+					if overlayErr != nil {
+						return StepResult{Artifacts: artifacts, Metrics: metrics}, overlayErr
+					}
 				} else {
 					metrics["scanner_overlay_opened"] = "false"
 				}
@@ -739,7 +806,11 @@ func (r *Runner) waitForAnyNode(ctx context.Context, q NodeQuery, timeout time.D
 		r.sleep(ctx, r.PollInterval)
 	}
 	if len(lastNodes) > 0 {
-		return lastNodes, lastXML, fmt.Errorf("timed out waiting for %v (visible: %v)", append(q.ExactTexts, q.ContainsTexts...), VisibleLabels(lastNodes, 15))
+		vis := VisibleLabels(lastNodes, 15)
+		if len(vis) == 0 {
+			return lastNodes, lastXML, fmt.Errorf("timed out waiting for %v (visible: %v, packages: %v)", append(q.ExactTexts, q.ContainsTexts...), vis, VisiblePackages(lastNodes, 5))
+		}
+		return lastNodes, lastXML, fmt.Errorf("timed out waiting for %v (visible: %v)", append(q.ExactTexts, q.ContainsTexts...), vis)
 	}
 	if lastErr != nil {
 		return nil, lastXML, fmt.Errorf("timed out dumping UI hierarchy: %w", lastErr)
@@ -806,66 +877,137 @@ func (r *Runner) tapNavTab(ctx context.Context, tabKey string, screenH int) erro
 	return fmt.Errorf("navigation tab %s (%v) not found (visible: %v)", tabKey, labels, VisibleLabels(nodes, 15))
 }
 
-func (r *Runner) dismissScannerOverlayToHub(ctx context.Context, scanLabels, closeLabels []string, capturePrefix string, timeout time.Duration, checkDelayedAppear bool) (bool, []string) {
+// ensureAppForeground verifies that the target app process is alive and its
+// window is currently foregrounded with visible accessibility content,
+// relaunching the main Activity via `am start` if it was restarted, backgrounded,
+// or left on an empty window.
+func (r *Runner) ensureAppForeground(ctx context.Context, timeout time.Duration, recordPIDs func([]string)) error {
+	pids, pidErr := r.ADB.PIDOf(ctx, r.Cfg.PackageID)
+	if pidErr == nil && len(pids) > 0 {
+		recordPIDs(pids)
+		if nodes, _, err := r.dumpNodes(ctx); err == nil && HasPackage(nodes, r.Cfg.PackageID) && HasVisibleContent(nodes) {
+			return nil
+		}
+	}
+	if _, err := r.ADB.StartMain(ctx, r.Cfg.Component(), r.Cfg.AutomationSocket); err != nil {
+		return fmt.Errorf("start main activity: %w", err)
+	}
+	pids, err := r.waitForProcess(ctx, timeout)
+	if err != nil {
+		return err
+	}
+	recordPIDs(pids)
+	return nil
+}
+
+type dismissOverlayResult struct {
+	overlayObserved          bool
+	permissionDialogObserved bool
+	reachedHub               bool
+	artifacts                []string
+}
+
+func (r *Runner) dismissScannerOverlayToHub(ctx context.Context, scanLabels, closeLabels []string, capturePrefix string, timeout time.Duration, checkDelayedAppear bool) (dismissOverlayResult, error) {
 	if timeout < 2*time.Second {
 		timeout = 2 * time.Second
 	}
-	var artifacts []string
-	observed := false
+	var res dismissOverlayResult
 	captured := false
 	confirmedHubOnce := false
+	closeTapsSinceBack := 0
+	backKeyAttempts := 0
+	relaunchAttempts := 0
+	scanQuery := NodeQuery{
+		ExactTexts:       scanLabels,
+		PreferClickable:  true,
+		RequireClickable: true,
+	}
 	deadline := time.Now().Add(timeout)
 
-	for attempt := 0; ; attempt++ {
+	for {
 		nodes, rawXML, err := r.dumpNodes(ctx)
 		if err == nil {
+			if IsANRDialogVisible(nodes) {
+				return res, fmt.Errorf("Android ANR dialog visible while dismissing scanner overlay (visible: %v)", VisibleLabels(nodes, 15))
+			}
+
 			if IsPermissionDialogVisible(nodes) {
+				res.permissionDialogObserved = true
+				closeTapsSinceBack = 0
 				if denyBtn, ok := FindPermissionDenyButton(nodes); ok {
 					dx, dy := denyBtn.Bounds.Center()
 					_ = r.ADB.Tap(ctx, dx, dy)
 				} else {
 					_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
 				}
-				r.sleep(ctx, r.PollInterval)
 				if !time.Now().Before(deadline) {
 					break
 				}
+				r.sleep(ctx, r.PollInterval)
 				continue
 			}
 
-			_, onHub := FindNode(nodes, NodeQuery{
-				ExactTexts:       scanLabels,
-				PreferClickable:  true,
-				RequireClickable: true,
-			})
-			if onHub {
-				if !observed && checkDelayedAppear && !confirmedHubOnce {
+			// If another package (such as Android Home / Launcher) is foregrounded,
+			// never send KEYCODE_BACK; bring our Activity back to the foreground.
+			if !HasPackage(nodes, r.Cfg.PackageID) {
+				if relaunchAttempts < 3 {
+					relaunchAttempts++
+					_, _ = r.ADB.StartMain(ctx, r.Cfg.Component(), r.Cfg.AutomationSocket)
+				}
+				if !time.Now().Before(deadline) {
+					break
+				}
+				r.sleep(ctx, r.SettleDelay)
+				continue
+			}
+
+			// Ignore transient empty accessibility trees dumped while the overlay or
+			// window is mid-transition (e.g. Null child dumps); sending KEYCODE_BACK
+			// blindly here can finish the root Activity to Home.
+			if !HasVisibleContent(nodes) {
+				if !time.Now().Before(deadline) {
+					break
+				}
+				r.sleep(ctx, r.PollInterval)
+				continue
+			}
+
+			if _, onHub := FindNode(nodes, scanQuery); onHub {
+				if !res.overlayObserved && checkDelayedAppear && !confirmedHubOnce {
 					// Give Android's permission-denial callback one settle beat to mount
 					// the in-app recovery modal before concluding none appeared.
 					confirmedHubOnce = true
 					r.sleep(ctx, r.SettleDelay)
 					continue
 				}
+				res.reachedHub = true
 				break
 			}
 
-			observed = true
+			res.overlayObserved = true
 			if !captured && capturePrefix != "" {
 				captured = true
 				if artsModal, _, modalErr := r.captureAndVerify(ctx, capturePrefix, rawXML); modalErr == nil {
-					artifacts = append(artifacts, artsModal...)
+					res.artifacts = append(res.artifacts, artsModal...)
 				}
 				// Re-dump fresh bounds after screencap so layout transitions during
 				// capture never cause a tap at stale Close button coordinates.
 				if freshNodes, _, freshErr := r.dumpNodes(ctx); freshErr == nil {
-					nodes = freshNodes
-					if _, nowOnHub := FindNode(nodes, NodeQuery{
-						ExactTexts:       scanLabels,
-						PreferClickable:  true,
-						RequireClickable: true,
-					}); nowOnHub {
+					if IsANRDialogVisible(freshNodes) {
+						return res, fmt.Errorf("Android ANR dialog visible while dismissing scanner overlay (visible: %v)", VisibleLabels(freshNodes, 15))
+					}
+					if IsPermissionDialogVisible(freshNodes) || !HasPackage(freshNodes, r.Cfg.PackageID) || !HasVisibleContent(freshNodes) {
+						if !time.Now().Before(deadline) {
+							break
+						}
+						r.sleep(ctx, r.PollInterval)
+						continue
+					}
+					if _, nowOnHub := FindNode(freshNodes, scanQuery); nowOnHub {
+						res.reachedHub = true
 						break
 					}
+					nodes = freshNodes
 				}
 			}
 
@@ -880,14 +1022,23 @@ func (r *Runner) dismissScannerOverlayToHub(ctx context.Context, scanLabels, clo
 					PreferClickable: true,
 				})
 			}
+			// Never send KEYCODE_BACK blindly in the same iteration after tapping Close:
+			// if the Close tap succeeded, a trailing KEYCODE_BACK hits the root Connect
+			// Hub Activity and exits the app to Home. Only fall back to KEYCODE_BACK on a
+			// subsequent fresh dump confirming the in-app overlay is still visible after
+			// prior Close taps failed to dismiss it.
 			if ok {
-				bx, by := closeBtn.Bounds.Center()
-				_ = r.ADB.Tap(ctx, bx, by)
-			} else {
-				_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
-			}
-			if ok && attempt > 0 && attempt%2 == 1 {
-				r.sleep(ctx, r.SettleDelay)
+				if closeTapsSinceBack >= 2 && backKeyAttempts < 2 {
+					closeTapsSinceBack = 0
+					backKeyAttempts++
+					_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
+				} else {
+					closeTapsSinceBack++
+					bx, by := closeBtn.Bounds.Center()
+					_ = r.ADB.Tap(ctx, bx, by)
+				}
+			} else if backKeyAttempts < 2 {
+				backKeyAttempts++
 				_ = r.ADB.KeyEvent(ctx, "KEYCODE_BACK")
 			}
 		}
@@ -897,7 +1048,7 @@ func (r *Runner) dismissScannerOverlayToHub(ctx context.Context, scanLabels, clo
 		}
 		r.sleep(ctx, r.SettleDelay)
 	}
-	return observed, artifacts
+	return res, nil
 }
 
 func (r *Runner) captureArtifact(ctx context.Context, name, rawXML string) ([]string, error) {
