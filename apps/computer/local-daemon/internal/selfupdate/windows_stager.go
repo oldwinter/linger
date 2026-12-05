@@ -1,8 +1,10 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -10,11 +12,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -25,8 +30,12 @@ const (
 	maxDepsArchiveLen       = 512 << 20
 	windowsUpgradePrefix    = ".upgrade-"
 	windowsInstallerName    = "linger-computer.ps1"
+	windowsInstallerEntry   = "installer/linger-computer.ps1"
 	windowsMetadataStart    = "FromBase64String('"
+	maxSameOriginRedirects  = 5
 )
+
+var releaseTargetPattern = regexp.MustCompile(`^[a-z0-9]+-[a-z0-9]+$`)
 
 // WindowsStager downloads both archives and the PowerShell installer the Web
 // origin renders, and checks that the installer names the welcome's digests.
@@ -72,18 +81,39 @@ func (s WindowsStager) Prepare(ctx context.Context, request StageRequest) (*Prep
 }
 
 func (s WindowsStager) prepare(ctx context.Context, request StageRequest, directory string) (*Prepared, error) {
-	script := filepath.Join(directory, windowsInstallerName)
-	if err := download(ctx, s.HTTPClient, request.WebOrigin+"/install/"+windowsInstallerName, script, maxInstallerLen, ""); err != nil {
-		return nil, err
-	}
-	content, err := os.ReadFile(script)
-	if err != nil {
+	if err := validateWebOrigin(request.WebOrigin); err != nil {
 		return nil, &StageError{Stage: "verify", Err: err}
 	}
-	archives, err := windowsInstallerArchives(string(content), request)
-	if err != nil {
-		return nil, &StageError{Stage: "verify", Err: err}
+	if !releaseTargetPattern.MatchString(request.Target) ||
+		!digestPattern.MatchString(request.App.SHA256) || request.App.Size <= 0 ||
+		!digestPattern.MatchString(request.Deps.SHA256) || request.Deps.Size <= 0 {
+		return nil, &StageError{Stage: "verify", Err: errors.New("windows upgrade request is invalid")}
 	}
+	if request.InstallerSHA256 != "" && !digestPattern.MatchString(request.InstallerSHA256) {
+		return nil, &StageError{Stage: "verify", Err: errors.New("windows installer sha256 is invalid")}
+	}
+
+	// Download and verify both release archives against the welcome's SHA-256
+	// digests first, using deterministic filenames derived from request.
+	archives := []windowsDownload{
+		{
+			file: windowsArchive{
+				File:   "deps-" + request.Target + "-" + request.Deps.SHA256 + ".tar.gz",
+				SHA256: request.Deps.SHA256,
+				Size:   request.Deps.Size,
+			},
+			limit: maxDepsArchiveLen,
+		},
+		{
+			file: windowsArchive{
+				File:   "app-" + request.Target + "-" + request.App.SHA256 + ".tar.gz",
+				SHA256: request.App.SHA256,
+				Size:   request.App.Size,
+			},
+			limit: maxAppArchiveLen,
+		},
+	}
+	var appArchivePath string
 	for _, archive := range archives {
 		limit := min(archive.file.Size, archive.limit)
 		destination := filepath.Join(directory, "files", archive.file.File)
@@ -93,8 +123,47 @@ func (s WindowsStager) prepare(ctx context.Context, request StageRequest, direct
 		if err := download(ctx, s.HTTPClient, request.WebOrigin+"/install/files/"+archive.file.File, destination, limit, archive.file.SHA256); err != nil {
 			return nil, err
 		}
+		if strings.HasPrefix(archive.file.File, "app-") {
+			appArchivePath = destination
+		}
 	}
-	return &Prepared{request: request, directory: directory}, nil
+
+	// Prefer extracting the PowerShell installer from the SHA-256-verified app
+	// archive (matching Unix ScriptStager) when the archive embeds one; fall
+	// back to the deployment's HTTPS-enforced /install/linger-computer.ps1
+	// endpoint when upgrading from releases that ship the script separately.
+	script := filepath.Join(directory, windowsInstallerName)
+	var content []byte
+	if embedded, extractErr := extractArchiveEntry(appArchivePath, windowsInstallerEntry, maxInstallerLen); extractErr == nil {
+		if request.InstallerSHA256 != "" && sha256Hex(embedded) != request.InstallerSHA256 {
+			return nil, &StageError{Stage: "verify", Err: errors.New("embedded installer sha256 does not match target_release")}
+		}
+		if err := writeExclusivePrivateFile(script, embedded); err != nil {
+			return nil, &StageError{Stage: "install", Err: err}
+		}
+		content = embedded
+	} else {
+		if err := download(ctx, s.HTTPClient, request.WebOrigin+"/install/"+windowsInstallerName, script, maxInstallerLen, request.InstallerSHA256); err != nil {
+			return nil, err
+		}
+		var readErr error
+		content, readErr = os.ReadFile(script)
+		if readErr != nil {
+			return nil, &StageError{Stage: "verify", Err: readErr}
+		}
+	}
+
+	if len(content) == 0 || bytes.IndexByte(content, 0) >= 0 || !utf8.Valid(content) {
+		return nil, &StageError{Stage: "verify", Err: errors.New("windows installer script is not valid UTF-8 text")}
+	}
+	if _, err := windowsInstallerArchives(string(content), request); err != nil {
+		return nil, &StageError{Stage: "verify", Err: err}
+	}
+	return &Prepared{
+		request:         request,
+		directory:       directory,
+		installerSHA256: sha256Hex(content),
+	}, nil
 }
 
 type windowsDownload struct {
@@ -141,13 +210,18 @@ func windowsInstallerArchives(script string, request StageRequest) ([]windowsDow
 // An installer that exits while the daemon still runs did not switch.
 func (s WindowsStager) Activate(ctx context.Context, prepared *Prepared) error {
 	directory := prepared.directory
+	scriptPath := filepath.Join(directory, windowsInstallerName)
+	if err := verifyStagedWindowsInstaller(scriptPath, prepared.installerSHA256); err != nil {
+		_ = os.RemoveAll(directory)
+		return &StageError{Stage: "verify", Err: err}
+	}
 	log, err := os.OpenFile(filepath.Join(directory, "installer.log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return &StageError{Stage: "activate", Err: err}
 	}
 	defer func() { _ = log.Close() }()
 	command, err := startInstaller(func() *exec.Cmd {
-		command := s.command(filepath.Join(directory, windowsInstallerName))
+		command := s.command(scriptPath)
 		command.Env = append(os.Environ(),
 			"LINGER_COMPUTER_DATA_DIR="+prepared.request.Root,
 			"LINGER_COMPUTER_DOWNLOAD_BASE_URL="+directory,
@@ -217,17 +291,100 @@ func tailOf(path string) string {
 	return string(content[max(len(content)-outputTailBytes, 0):])
 }
 
-// download writes source to destination. More than limit bytes, or another
-// sha256 when one is given, fail verification.
-func download(ctx context.Context, client *http.Client, source, destination string, limit int64, digest string) error {
-	if client == nil {
-		client = &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
+func sha256Hex(content []byte) string {
+	sum := sha256.Sum256(content)
+	return hex.EncodeToString(sum[:])
+}
+
+func writeExclusivePrivateFile(destination string, content []byte) error {
+	file, err := os.OpenFile(destination, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
 	}
+	if _, err := file.Write(content); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+func verifyStagedWindowsInstaller(scriptPath, expectedSHA256 string) error {
+	if !digestPattern.MatchString(expectedSHA256) {
+		return errors.New("staged windows installer has no verified digest")
+	}
+	info, err := os.Lstat(scriptPath)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxInstallerLen {
+		return errors.New("staged windows installer is not a regular file within size limits")
+	}
+	content, err := os.ReadFile(scriptPath)
+	if err != nil {
+		return err
+	}
+	actual := sha256Hex(content)
+	if subtle.ConstantTimeCompare([]byte(actual), []byte(expectedSHA256)) != 1 {
+		return errors.New("staged windows installer digest changed before activation")
+	}
+	return nil
+}
+
+func sameURLOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func hardenedDownloadClient(base *http.Client, sourceURL *url.URL) *http.Client {
+	var client http.Client
+	if base != nil {
+		client = *base
+	}
+	switch tr := client.Transport.(type) {
+	case nil:
+		baseTransport := http.DefaultTransport.(*http.Transport).Clone()
+		baseTransport.Proxy = nil
+		client.Transport = baseTransport
+	case *http.Transport:
+		cloned := tr.Clone()
+		cloned.Proxy = nil
+		client.Transport = cloned
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= maxSameOriginRedirects {
+			return errors.New("too many redirects")
+		}
+		if strings.EqualFold(sourceURL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return errors.New("redirect downgrade from https to http is not allowed")
+		}
+		if !sameURLOrigin(req.URL, sourceURL) {
+			return errors.New("cross-origin redirect is not allowed")
+		}
+		return nil
+	}
+	return &client
+}
+
+// download writes source to destination. More than limit bytes, or another
+// sha256 when one is given, fail verification. Ambient proxy env vars,
+// HTTPS->HTTP downgrades, and cross-origin redirects are always blocked.
+func download(ctx context.Context, client *http.Client, source, destination string, limit int64, digest string) error {
+	sourceURL, err := url.Parse(source)
+	if err != nil || sourceURL.Host == "" || sourceURL.User != nil {
+		return &StageError{Stage: "download", Err: errors.New("download URL is invalid")}
+	}
+	originOnly := sourceURL.Scheme + "://" + sourceURL.Host
+	if err := validateWebOrigin(originOnly); err != nil {
+		return &StageError{Stage: "verify", Err: err}
+	}
+	httpClient := hardenedDownloadClient(client, sourceURL)
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
 		return &StageError{Stage: "download", Err: err}
 	}
-	response, err := client.Do(request)
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return &StageError{Stage: stageFor(ctx, "download"), Err: err}
 	}
