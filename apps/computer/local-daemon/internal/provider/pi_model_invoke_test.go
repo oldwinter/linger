@@ -484,3 +484,48 @@ func TestPiModelInvokeUsageSumsCacheAndReasoning(t *testing.T) {
 		t.Fatalf("usage = %+v, want %+v", got, want)
 	}
 }
+
+func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
+	for _, tc := range []struct {
+		model string
+		want  bool
+	}{
+		{"localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", true},
+		{"localmodels-library/localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", true},
+		{"localmodels-lib-mlx-gemma/Gemma-4-26B", true},
+		{"omlx/qwen3.5-9b", true},
+		{"mlx/qwen3.5-9b", true},
+		{"localmodels-lib-llama/Qwen3.5-9B", false},
+		{"anthropic/claude-sonnet", false},
+		{"", false},
+	} {
+		if got := native.IsOMLXPiModel(tc.model); got != tc.want {
+			t.Fatalf("IsOMLXPiModel(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+
+	scratch := t.TempDir()
+	extPath, err := native.WritePiOMLXCacheStoreOffExtension(scratch)
+	if err != nil {
+		t.Fatalf("WritePiOMLXCacheStoreOffExtension: %v", err)
+	}
+	raw, err := os.ReadFile(extPath)
+	if err != nil {
+		t.Fatalf("read extension: %v", err)
+	}
+	if !strings.Contains(string(raw), "X-oMLX-Cache-Store") || !strings.Contains(string(raw), `"off"`) {
+		t.Fatalf("unexpected oMLX cache-off extension contents:\n%s", raw)
+	}
+
+	structuredExt, err := native.WritePiStructuredOutputExtension(scratch, json.RawMessage(`{"type":"object"}`))
+	if err != nil {
+		t.Fatalf("WritePiStructuredOutputExtension: %v", err)
+	}
+	rawStructured, err := os.ReadFile(structuredExt)
+	if err != nil {
+		t.Fatalf("read structured extension: %v", err)
+	}
+	if !strings.Contains(string(rawStructured), "LINGER_PI_OMLX_CACHE_STORE_OFF") || !strings.Contains(string(rawStructured), "X-oMLX-Cache-Store") {
+		t.Fatalf("structured output extension missing oMLX cache-store-off hook:\n%s", rawStructured)
+	}
+}

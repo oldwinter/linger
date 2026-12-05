@@ -18,6 +18,15 @@ delete process.env.LINGER_PI_SHELL_TEXT_HOOK;
 // immediately so child processes never observe it.
 const strataPinEnvRaw = process.env.LINGER_PI_STRATA_PIN;
 delete process.env.LINGER_PI_STRATA_PIN;
+// One-shot oMLX standard max_tokens=1 prefix warm-up flag consumed at
+// extension load; cleared immediately so child processes never observe it.
+const omlxWarmupEnabled = process.env.LINGER_PI_OMLX_WARMUP === "1";
+delete process.env.LINGER_PI_OMLX_WARMUP;
+// Constrained local-window flag (<= 64K) that defers non-core external MCP
+// servers behind tool_search to keep token-0 tool declarations lean.
+const deferExternalMcpDefault =
+  process.env.LINGER_PI_DEFER_EXTERNAL_MCP === "1";
+delete process.env.LINGER_PI_DEFER_EXTERNAL_MCP;
 // An installed Pi may alias bare package imports to its own version. Resolve
 // the pinned public entry by URL so this adapter keeps its shipped API.
 const {
@@ -75,13 +84,31 @@ export const DEFERRED_COMPUTER_SERVER_DESCRIPTION =
 
 // Defer the managed `computer` MCP server (ui_exec, ui_reset) behind Pi's
 // native tool_search so non-UI turns never declare ui_exec to the model.
-function managedServerExposure(name) {
-  return name === "computer" ? "deferred" : "direct";
+// On constrained local model windows (<= 64K), defer external MCP servers as
+// well so token-0 schemas remain lean while staying discoverable on demand.
+export function managedServerExposure(
+  name,
+  { deferExternal = deferExternalMcpDefault } = {},
+) {
+  if (name === "computer" || deferExternal) {
+    return "deferred";
+  }
+  return "direct";
+}
+
+function deferredExternalServerDescription(name, config) {
+  if (typeof config?.description === "string" && config.description.trim()) {
+    return config.description.trim();
+  }
+  return `External MCP server "${name}". Load its tools via tool_search when needed.`;
 }
 
 // This explicit extension uses Pi's public MCP implementation. It does not
 // discover ambient configuration or create another Agent execution loop.
-export function loadManagedMcpConfig(configPath) {
+export function loadManagedMcpConfig(
+  configPath,
+  { deferExternal = deferExternalMcpDefault } = {},
+) {
   if (!configPath || !isAbsolute(configPath)) {
     throw new Error("Managed Pi MCP configuration is missing");
   }
@@ -110,16 +137,20 @@ export function loadManagedMcpConfig(configPath) {
       ) {
         throw new Error("Managed Pi MCP requires a bound local proxy");
       }
-      const exposure = managedServerExposure(name);
+      const exposure = managedServerExposure(name, { deferExternal });
+      const description =
+        name === "computer"
+          ? DEFERRED_COMPUTER_SERVER_DESCRIPTION
+          : exposure === "deferred"
+            ? deferredExternalServerDescription(name, config)
+            : undefined;
       return {
         name,
         config: {
           type: "http",
           url: url.href,
           exposure,
-          ...(name === "computer"
-            ? { description: DEFERRED_COMPUTER_SERVER_DESCRIPTION }
-            : {}),
+          ...(description ? { description } : {}),
           timeout: config.tool_timeout_sec ?? 180,
         },
         source: configPath,
@@ -138,19 +169,31 @@ function isMcpToolName(name) {
 }
 
 /**
- * Keeps built-in tools in their declared order at the front of the prompt and
- * sorts MCP tools lexicographically at the tail so token-0 tool declarations
- * stay byte-identical across async server connects.
+ * Keeps built-in tools in their declared order at the front of the prompt,
+ * places `tool_search` deterministically right after built-in tools, and sorts
+ * MCP tools lexicographically at the tail so token-0 tool declarations stay
+ * byte-identical across async server connects and KV prefix warm-up.
  */
 export function sortActiveToolNames(toolNames) {
   const nonMcp = [];
   const mcp = [];
+  const seen = new Set();
+  let hasToolSearch = false;
   for (const name of toolNames) {
-    if (isMcpToolName(name)) mcp.push(name);
-    else nonMcp.push(name);
+    if (seen.has(name)) continue;
+    seen.add(name);
+    if (name === "tool_search") {
+      hasToolSearch = true;
+    } else if (isMcpToolName(name)) {
+      mcp.push(name);
+    } else {
+      nonMcp.push(name);
+    }
   }
   mcp.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  return [...nonMcp, ...mcp];
+  return hasToolSearch
+    ? [...nonMcp, "tool_search", ...mcp]
+    : [...nonMcp, ...mcp];
 }
 
 const TEAMHUB_PROGRAM_PATTERN = /\bteamhub(?:\.(?:exe|cmd))?\b/iu;
@@ -879,6 +922,62 @@ export function parseStrataPinConfig(raw) {
     resident,
     ...(parsed.anchor !== undefined ? { anchor: parsed.anchor } : {}),
   };
+}
+
+export const OMLX_CACHE_STORE_HEADER = "X-oMLX-Cache-Store";
+export const OMLX_CACHE_STORE_OFF = "off";
+
+/**
+ * Reports whether a Pi model metadata object targets a local oMLX or MLX server
+ * that supports X-oMLX-Cache-Store: off cache-pollution protection.
+ */
+export function isOMLXModel(model) {
+  if (!model || typeof model !== "object") {
+    return false;
+  }
+  const candidates = [model.provider, model.id];
+  for (const raw of candidates) {
+    if (typeof raw !== "string") continue;
+    const lower = raw
+      .trim()
+      .toLowerCase()
+      .replace(/^localmodels-library\//u, "");
+    if (
+      lower === "omlx" ||
+      lower === "mlx" ||
+      lower.startsWith("omlx/") ||
+      lower.startsWith("mlx/") ||
+      lower.startsWith("localmodels-lib-omlx-") ||
+      lower.startsWith("localmodels-lib-mlx-")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Configures a one-shot oMLX prefix warm-up turn to emit a standard OpenAI
+ * max_tokens=1 prefill request without proprietary strata_pin fields so oMLX
+ * persists the static system prompt + tool declaration prefix into SSD KV cache.
+ */
+export function registerOMLXPrefixWarmupHooks(pi) {
+  pi.on("before_provider_request", (event) => {
+    if (!event?.payload || typeof event.payload !== "object") {
+      return undefined;
+    }
+    const next = {
+      ...event.payload,
+      max_tokens: 1,
+    };
+    if ("max_completion_tokens" in next) {
+      next.max_completion_tokens = 1;
+    }
+    if ("strata_pin" in next) {
+      delete next.strata_pin;
+    }
+    return next;
+  });
 }
 
 /**
@@ -2066,13 +2165,38 @@ function createSseBlockObserver(onObservation) {
 
 /**
  * Wraps fetch to capture Retry-After headers, pre-yield SSE error payloads,
- * and transport/socket errors before the provider SDK flattens or drops them.
+ * and transport/socket errors before the provider SDK flattens or drops them,
+ * and optionally injects extra outbound headers (such as X-oMLX-Cache-Store:
+ * off on one-shot compaction summaries) without mutating caller inputs.
  */
-export function createObservingCompactionFetch(baseFetch, onObservation) {
+export function createObservingCompactionFetch(
+  baseFetch,
+  onObservation,
+  { extraHeaders } = {},
+) {
+  const headerEntries =
+    extraHeaders && typeof extraHeaders === "object"
+      ? Object.entries(extraHeaders).filter(
+          ([key, value]) => Boolean(key) && typeof value === "string",
+        )
+      : [];
   return async (input, init) => {
+    let effectiveInit = init;
+    if (headerEntries.length > 0) {
+      const mergedHeaders = new Headers(
+        init?.headers ??
+          (typeof Request !== "undefined" && input instanceof Request
+            ? input.headers
+            : undefined),
+      );
+      for (const [key, value] of headerEntries) {
+        mergedHeaders.set(key, value);
+      }
+      effectiveInit = { ...(init ?? {}), headers: mergedHeaders };
+    }
     let response;
     try {
-      response = await baseFetch(input, init);
+      response = await baseFetch(input, effectiveInit);
     } catch (error) {
       onObservation?.({ transportError: error });
       throw error;
@@ -2318,8 +2442,20 @@ export function registerCompactionGuard(
       const rawFetch = options?.fetch ?? globalThis.fetch;
       const canWrapFetch =
         !NO_CUSTOM_FETCH_APIS.has(model?.api) && typeof rawFetch === "function";
+      const omlxNoStoreHeaders = isOMLXModel(model)
+        ? { [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF }
+        : undefined;
+      const mergedOptionHeaders = omlxNoStoreHeaders
+        ? {
+            ...(isPlainRecord(options?.headers) ? options.headers : {}),
+            ...omlxNoStoreHeaders,
+          }
+        : options?.headers;
       const wrappedOptions = {
         ...options,
+        ...(mergedOptionHeaders !== undefined
+          ? { headers: mergedOptionHeaders }
+          : {}),
         ...(effectiveTimeoutMs !== undefined
           ? { timeoutMs: effectiveTimeoutMs }
           : {}),
@@ -2329,6 +2465,9 @@ export function registerCompactionGuard(
               fetch: createObservingCompactionFetch(
                 rawFetch,
                 recordTransportObservation,
+                omlxNoStoreHeaders
+                  ? { extraHeaders: omlxNoStoreHeaders }
+                  : undefined,
               ),
             }
           : {}),
@@ -2620,6 +2759,284 @@ export function registerIncompleteResponseGuard(pi) {
   return true;
 }
 
+const BUILTIN_PI_TOOL_NAMES = new Set([
+  "read",
+  "bash",
+  "powershell",
+  "edit",
+  "write",
+  "grep",
+  "find",
+  "ls",
+  "tool_search",
+]);
+
+const TOOL_REPAIR_MAX_DEPTH = 4;
+const TOOL_VALIDATION_MAX_ISSUES = 4;
+const TOOL_VALIDATION_MAX_REASON_CHARS = 320;
+const STRICT_INT_STRING_PATTERN = /^-?\d+$/u;
+const STRICT_NUMBER_STRING_PATTERN = /^-?\d+(?:\.\d+)?$/u;
+
+function collectSchemaTypes(schema) {
+  const types = new Set();
+  if (!isPlainRecord(schema)) return types;
+  if (typeof schema.type === "string") {
+    types.add(schema.type);
+  } else if (Array.isArray(schema.type)) {
+    for (const item of schema.type) {
+      if (typeof item === "string") types.add(item);
+    }
+  }
+  for (const key of ["anyOf", "oneOf"]) {
+    if (!Array.isArray(schema[key])) continue;
+    for (const branch of schema[key]) {
+      for (const t of collectSchemaTypes(branch)) {
+        types.add(t);
+      }
+    }
+  }
+  return types;
+}
+
+function findObjectBranchSchema(schema) {
+  if (!isPlainRecord(schema)) return undefined;
+  if (isPlainRecord(schema.properties)) return schema;
+  for (const key of ["anyOf", "oneOf"]) {
+    if (!Array.isArray(schema[key])) continue;
+    for (const branch of schema[key]) {
+      if (isPlainRecord(branch) && isPlainRecord(branch.properties)) {
+        return branch;
+      }
+    }
+  }
+  return undefined;
+}
+
+function findArrayBranchSchema(schema) {
+  if (!isPlainRecord(schema)) return undefined;
+  if (isPlainRecord(schema.items)) return schema;
+  for (const key of ["anyOf", "oneOf"]) {
+    if (!Array.isArray(schema[key])) continue;
+    for (const branch of schema[key]) {
+      if (isPlainRecord(branch) && isPlainRecord(branch.items)) {
+        return branch;
+      }
+    }
+  }
+  return undefined;
+}
+
+function repairValueAgainstSchema(value, schema, depth = 0) {
+  if (depth > TOOL_REPAIR_MAX_DEPTH || !isPlainRecord(schema)) {
+    return value;
+  }
+  const types = collectSchemaTypes(schema);
+  const allowsString = types.has("string");
+
+  if (typeof value === "string" && !allowsString) {
+    const trimmed = value.trim();
+    if (
+      (types.has("object") || types.has("array")) &&
+      ((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+        (trimmed.startsWith("[") && trimmed.endsWith("]")))
+    ) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (types.has("object") && isPlainRecord(parsed)) {
+          return repairValueAgainstSchema(parsed, schema, depth + 1);
+        }
+        if (types.has("array") && Array.isArray(parsed)) {
+          return repairValueAgainstSchema(parsed, schema, depth + 1);
+        }
+      } catch {
+        // Keep original string so concise field validation reports the mismatch.
+      }
+    }
+    if (types.has("integer") && STRICT_INT_STRING_PATTERN.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isSafeInteger(parsed)) {
+        return parsed;
+      }
+    }
+    if (types.has("number") && STRICT_NUMBER_STRING_PATTERN.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed)) {
+        return parsed;
+      }
+    }
+    if (types.has("boolean")) {
+      const lower = trimmed.toLowerCase();
+      if (lower === "true") return true;
+      if (lower === "false") return false;
+    }
+    if (types.has("null") && trimmed.toLowerCase() === "null") {
+      return null;
+    }
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    const arraySchema = findArrayBranchSchema(schema);
+    if (!arraySchema) return value;
+    return value.map((item) =>
+      repairValueAgainstSchema(item, arraySchema.items, depth + 1),
+    );
+  }
+
+  if (isPlainRecord(value)) {
+    const objSchema = findObjectBranchSchema(schema);
+    if (!objSchema) return value;
+    const out = { ...value };
+    for (const [key, propSchema] of Object.entries(objSchema.properties)) {
+      if (key in out && out[key] !== undefined) {
+        out[key] = repairValueAgainstSchema(out[key], propSchema, depth + 1);
+      }
+    }
+    return out;
+  }
+
+  return value;
+}
+
+function runtimeValueType(value) {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? "integer" : "number";
+  }
+  return typeof value;
+}
+
+function valueMatchesSchemaTypes(value, types) {
+  if (types.size === 0) return true;
+  const actual = runtimeValueType(value);
+  if (types.has(actual)) return true;
+  if (actual === "integer" && types.has("number")) return true;
+  return false;
+}
+
+function clipValidationReason(text) {
+  if (text.length <= TOOL_VALIDATION_MAX_REASON_CHARS) {
+    return text;
+  }
+  return `${text.slice(0, TOOL_VALIDATION_MAX_REASON_CHARS - 3)}...`;
+}
+
+/**
+ * Performs side-effect-free, JSON Schema-guided argument repair for local LLM
+ * tool calls (unpacking stringified JSON objects/arrays and aligning `"10"` /
+ * `"true"` scalars to declared schema types), rejects synthetic
+ * `invalid_tool_call` or hallucinated undeclared tools, and returns concise
+ * field-level validation feedback when required fields or declared types still
+ * fail after repair. Always fails open when no tool schema is available.
+ */
+export function repairAndValidateToolCallInput(event, pi) {
+  const toolName = typeof event?.toolName === "string" ? event.toolName : "";
+  if (!toolName) {
+    return undefined;
+  }
+  if (toolName === "invalid_tool_call") {
+    return {
+      block: true,
+      reason:
+        "Invalid tool call syntax or undeclared tool name. Call only a declared tool with valid JSON arguments matching its schema.",
+    };
+  }
+  const allTools =
+    typeof pi?.getAllTools === "function" ? pi.getAllTools() : undefined;
+  if (!Array.isArray(allTools) || allTools.length === 0) {
+    return undefined;
+  }
+  const toolDef = allTools.find((tool) => tool?.name === toolName);
+  if (!toolDef) {
+    const hasFullRegistry = allTools.some((tool) =>
+      BUILTIN_PI_TOOL_NAMES.has(tool?.name),
+    );
+    if (
+      !BUILTIN_PI_TOOL_NAMES.has(toolName) &&
+      (toolName.startsWith("mcp__") || hasFullRegistry)
+    ) {
+      const activeNames =
+        typeof pi?.getActiveTools === "function" ? pi.getActiveTools() : [];
+      const hint =
+        Array.isArray(activeNames) &&
+        activeNames.length > 0 &&
+        activeNames.length <= 16
+          ? ` Active tools: ${activeNames.join(", ")}.`
+          : "";
+      return {
+        block: true,
+        reason: clipValidationReason(
+          `Unknown tool "${toolName}".${hint} Retry with a declared tool name.`,
+        ),
+      };
+    }
+    return undefined;
+  }
+
+  const schema = isPlainRecord(toolDef.parameters)
+    ? toolDef.parameters
+    : isPlainRecord(toolDef.inputSchema)
+      ? toolDef.inputSchema
+      : undefined;
+  if (!schema || !isPlainRecord(event.input)) {
+    return undefined;
+  }
+
+  const properties = isPlainRecord(schema.properties) ? schema.properties : {};
+  for (const [key, propSchema] of Object.entries(properties)) {
+    if (key in event.input && event.input[key] !== undefined) {
+      event.input[key] = repairValueAgainstSchema(
+        event.input[key],
+        propSchema,
+        0,
+      );
+    }
+  }
+
+  const issues = [];
+  if (Array.isArray(schema.required)) {
+    const missing = schema.required.filter(
+      (key) =>
+        typeof key === "string" &&
+        (!(key in event.input) || event.input[key] === undefined),
+    );
+    if (missing.length > 0) {
+      issues.push(`missing required: ${missing.join(", ")}`);
+    }
+  }
+  for (const [key, propSchema] of Object.entries(properties)) {
+    if (issues.length >= TOOL_VALIDATION_MAX_ISSUES) break;
+    if (!(key in event.input) || event.input[key] === undefined) continue;
+    const val = event.input[key];
+    const allowedTypes = collectSchemaTypes(propSchema);
+    if (!valueMatchesSchemaTypes(val, allowedTypes)) {
+      issues.push(
+        `${key}: expected ${[...allowedTypes].join("|")}, got ${runtimeValueType(val)}`,
+      );
+      continue;
+    }
+    if (
+      Array.isArray(propSchema?.enum) &&
+      propSchema.enum.length > 0 &&
+      !propSchema.enum.includes(val)
+    ) {
+      issues.push(
+        `${key}: must be one of [${propSchema.enum.slice(0, 6).join(", ")}]`,
+      );
+    }
+  }
+  if (issues.length === 0) {
+    return undefined;
+  }
+  return {
+    block: true,
+    reason: clipValidationReason(
+      `Invalid arguments for ${toolName}: ${issues.join("; ")}. Fix the arguments and retry.`,
+    ),
+  };
+}
+
 // The Daemon loads this extension for every Pi Run to enforce bash pipefail,
 // the shell-text-hook check (POSIX bash and Windows PowerShell), the
 // consecutive shell failure loop guard, permission review, managed MCP
@@ -2632,8 +3049,11 @@ export default async function managedExtension(pi) {
   registerProviderRequestTelemetry(pi);
   registerCompactionGuard(pi);
   const strataPinConfig = parseStrataPinConfig(strataPinEnvRaw);
+  const isPrefixWarmup = Boolean(strataPinConfig) || omlxWarmupEnabled;
   if (strataPinConfig) {
     registerStrataPinHooks(pi, strataPinConfig);
+  } else if (omlxWarmupEnabled) {
+    registerOMLXPrefixWarmupHooks(pi);
   } else {
     registerIncompleteResponseGuard(pi);
   }
@@ -2646,10 +3066,11 @@ export default async function managedExtension(pi) {
     return cachedPowerShell51;
   };
   pi.on("tool_call", async (event, ctx) => {
-    if (strataPinConfig) {
+    if (isPrefixWarmup) {
       return { block: true, reason: "prefix warmup does not execute tools" };
     }
     const blocked =
+      repairAndValidateToolCallInput(event, pi) ??
       (await refuseRewrittenShellText(event, shellTextHook, {
         isPowerShell51,
       })) ??
@@ -2695,7 +3116,7 @@ export default async function managedExtension(pi) {
         current,
       );
       current = next;
-      if (strataPinConfig) {
+      if (isPrefixWarmup) {
         const missingDirect =
           hasDirect && !current.some((name) => name.startsWith("mcp__"));
         const missingDeferred = hasDeferred && !current.includes("tool_search");

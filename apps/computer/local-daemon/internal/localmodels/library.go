@@ -95,6 +95,11 @@ type Options struct {
 	// IdleSweepInterval controls how often the idle sweeper ticks. Zero uses
 	// defaultIdleSweepInterval (30s).
 	IdleSweepInterval time.Duration
+	// HostTotalMemoryBytes and HostMetalWorkingSetBytes carry optional host
+	// unified-memory limits (from sysctl / Metal on Darwin) for 24 GiB safety
+	// ceilings when pool metadata omits total bytes.
+	HostTotalMemoryBytes     uint64
+	HostMetalWorkingSetBytes uint64
 	// ManagedPiRoots caches verified managed Pi roots for Run startup sync.
 	ManagedPiRoots *ManagedPiRootCache
 	// WithPiSettingsSync coordinates managed Pi settings.json writes with an
@@ -123,26 +128,28 @@ type Options struct {
 // reads the job records localmodels keeps on disk, and polls it while a job
 // it did not start is running.
 type Library struct {
-	tool               *Tool
-	stateDir           string
-	backends           []LocalModelBackend
-	environment        map[string]string
-	jobDirectory       string
-	publish            func(wire.LocalModelsSnapshot)
-	runtimeChanged     func()
-	catalogChanged     func()
-	progressInterval   time.Duration
-	statusTimeout      time.Duration
-	actionTimeout      time.Duration
-	ensureLoadTimeout  time.Duration
-	idleUnloadTTL      time.Duration
-	idleSweepInterval  time.Duration
-	managedPiRoots     *ManagedPiRootCache
-	withPiSettingsSync func(func())
-	now                func() time.Time
-	healthCheck        func(ctx context.Context, healthURL string) bool
-	ctx                context.Context
-	stop               context.CancelFunc
+	tool                     *Tool
+	stateDir                 string
+	backends                 []LocalModelBackend
+	environment              map[string]string
+	jobDirectory             string
+	publish                  func(wire.LocalModelsSnapshot)
+	runtimeChanged           func()
+	catalogChanged           func()
+	progressInterval         time.Duration
+	statusTimeout            time.Duration
+	actionTimeout            time.Duration
+	ensureLoadTimeout        time.Duration
+	idleUnloadTTL            time.Duration
+	idleSweepInterval        time.Duration
+	hostTotalMemoryBytes     uint64
+	hostMetalWorkingSetBytes uint64
+	managedPiRoots           *ManagedPiRootCache
+	withPiSettingsSync       func(func())
+	now                      func() time.Time
+	healthCheck              func(ctx context.Context, healthURL string) bool
+	ctx                      context.Context
+	stop                     context.CancelFunc
 
 	// refreshMu serializes status reads so an older read never replaces a
 	// newer one.
@@ -292,13 +299,16 @@ func New(options Options) *Library {
 		tool: options.Tool, stateDir: strings.TrimSpace(options.StateDirectory), backends: backends, environment: options.Environment, jobDirectory: options.JobDirectory,
 		publish: options.Publish, runtimeChanged: options.RuntimeChanged, catalogChanged: options.CatalogChanged,
 		progressInterval: options.ProgressInterval, statusTimeout: options.StatusTimeout, actionTimeout: options.ActionTimeout,
-		ensureLoadTimeout: options.EnsureLoadTimeout,
-		warmupPrefix:      options.WarmupPrefix,
-		warmupOMLXPrefix:  options.WarmupOMLXPrefix,
-		idleUnloadTTL:     idleUnloadTTL, idleSweepInterval: idleSweepInterval,
-		managedPiRoots:     options.ManagedPiRoots,
-		withPiSettingsSync: options.WithPiSettingsSync,
-		now:                nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeFingerprint),
+		ensureLoadTimeout:        options.EnsureLoadTimeout,
+		warmupPrefix:             options.WarmupPrefix,
+		warmupOMLXPrefix:         options.WarmupOMLXPrefix,
+		idleUnloadTTL:            idleUnloadTTL,
+		idleSweepInterval:        idleSweepInterval,
+		hostTotalMemoryBytes:     options.HostTotalMemoryBytes,
+		hostMetalWorkingSetBytes: options.HostMetalWorkingSetBytes,
+		managedPiRoots:           options.ManagedPiRoots,
+		withPiSettingsSync:       options.WithPiSettingsSync,
+		now:                      nowFunc, healthCheck: gatewayAnswers, ctx: ctx, stop: stop, jobs: make(map[string]*job), probes: make(map[string]*activeProbe), probeUnknown: make(map[string]probeFingerprint),
 		prefixWarmups: make(map[string]*activePrefixWarmup), prefixWarmed: make(map[string]prefixWarmupFingerprint),
 		causes:            make(map[string]*wire.LocalModelError),
 		installerLockWait: defaultInstallerLockWait, installerLockRetry: defaultInstallerLockRetry, settledCh: make(chan struct{}),
@@ -321,6 +331,7 @@ func New(options Options) *Library {
 		probeCacheDir = toolStateDir
 	}
 	library.prober = newConcurrencyProber(probeCacheDir, toolStateDir)
+	library.prober.authLookup = library.lookupProbeAuth
 	if library.ensureLoadTimeout <= 0 {
 		library.ensureLoadTimeout = defaultEnsureLoadTimeout
 	}
@@ -346,7 +357,7 @@ func New(options Options) *Library {
 		// Output files of jobs a previous Daemon started are no longer read.
 		_ = os.RemoveAll(library.jobDirectory)
 	}
-	if library.tool != nil && library.idleUnloadTTL > 0 && library.track(1) {
+	if (library.tool != nil || len(library.backends) > 0) && library.idleUnloadTTL > 0 && library.track(1) {
 		go func() {
 			defer library.wg.Done()
 			library.runIdleSweeper()
@@ -3086,7 +3097,7 @@ func (l *Library) WillLoad(piModel string) bool {
 // be read, true when the library model is loaded and healthy, and false when
 // the library model is unloaded or unhealthy. Never starts a load.
 func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
-	if piModel == "" || l.tool == nil || !l.tool.installed() {
+	if piModel == "" || ((l.tool == nil || !l.tool.installed()) && len(l.backends) == 0) {
 		return true
 	}
 	l.mu.Lock()
@@ -3112,11 +3123,13 @@ func (l *Library) IsLoadedHealthy(ctx context.Context, piModel string) bool {
 	// Cold cache: inspect runtime-index.json (with fallback to
 	// library/models/*.json) + loopback /health directly in Go without spawning
 	// a 5s Python status call.
-	if l.tool.StateDirectory != "" {
+	if l.tool != nil && l.tool.StateDirectory != "" {
 		if scan, rec, found := findDiskModelByPiModel(l.tool.StateDirectory, piModel); found {
 			return l.tryDiskLoadedFastPath(ctx, scan, rec, diskLoadedFastPathOptions{})
 		}
-		return !IsLocalRuntimeModel(piModel)
+		if len(l.backends) == 0 {
+			return !IsLocalRuntimeModel(piModel)
+		}
 	}
 
 	if !IsLocalRuntimeModel(piModel) {
@@ -3171,10 +3184,21 @@ func (l *Library) ManagedPiDirFor(piModel string) string {
 	return ""
 }
 
+// EngineSupportsNativeJSONSchema reports whether an inference engine natively
+// enforces OpenAI-compatible response_format json_schema output without
+// injecting schema text into the user prompt.
+func EngineSupportsNativeJSONSchema(engine string) bool {
+	switch strings.ToLower(strings.TrimSpace(engine)) {
+	case "llama.cpp", EngineOMLX, EngineMLX:
+		return true
+	default:
+		return false
+	}
+}
+
 // SupportsNativeJSONSchema reports whether piModel names a known local library
-// model backed by an engine that natively enforces response_format json_schema
-// (llama.cpp or oMLX, or a registered pluggable backend declaring support)
-// without mutating the prompt prefix.
+// model backed by an engine or registered pluggable backend that natively
+// enforces response_format json_schema without mutating the prompt prefix.
 func (l *Library) SupportsNativeJSONSchema(piModel string) bool {
 	if piModel == "" {
 		return false
@@ -3188,15 +3212,63 @@ func (l *Library) SupportsNativeJSONSchema(piModel string) bool {
 	if row == nil {
 		return false
 	}
-	if row.Engine == "llama.cpp" || row.Engine == EngineOMLX {
-		return true
-	}
 	for _, backend := range l.backends {
 		if backend.SupportsNativeJSONSchema(*row) {
 			return true
 		}
 	}
+	return EngineSupportsNativeJSONSchema(row.Engine)
+}
+
+func (l *Library) lookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool) {
+	for _, backend := range l.backends {
+		if provider, supported := backend.(BackendAuthProvider); supported {
+			if reqModel, key, found := provider.LookupProbeAuth(model, baseURL); found {
+				return reqModel, key, true
+			}
+		}
+	}
+	normalizedBase := normalizeEndpointURL(baseURL)
+	l.mu.Lock()
+	specs := slices.Clone(l.specs)
+	l.mu.Unlock()
+	for _, spec := range specs {
+		matchesPi := model.PiModel != "" && sameLocalPiModel(spec.PiModel, model.PiModel)
+		matchesURL := normalizedBase != "" && normalizeEndpointURL(spec.BaseURL) == normalizedBase
+		if !matchesPi && !matchesURL {
+			continue
+		}
+		reqModel := strings.TrimSpace(spec.Model)
+		if reqModel == "" {
+			reqModel = model.ID
+		}
+		var key string
+		if strings.TrimSpace(spec.APIKeyFile) != "" {
+			if resolved := readLocalAPIKey(spec.APIKeyFile); resolved != defaultDirectAPIKey {
+				key = resolved
+			}
+		}
+		return reqModel, key, true
+	}
+	return "", "", false
+}
+
+func (l *Library) hasIdleUnloadableBackend() bool {
+	for _, backend := range l.backends {
+		if _, ok := backend.(IdleUnloadableBackend); ok {
+			return true
+		}
+	}
 	return false
+}
+
+func (l *Library) idleUnloadBackendFor(row wire.LocalModel) IdleUnloadableBackend {
+	for _, backend := range l.backends {
+		if unloadable, ok := backend.(IdleUnloadableBackend); ok && unloadable.HandlesModel(row) {
+			return unloadable
+		}
+	}
+	return nil
 }
 
 func (l *Library) touchActivity(id string) {
@@ -3263,7 +3335,8 @@ func (l *Library) runIdleSweeper() {
 }
 
 func (l *Library) sweepIdleModels() {
-	if l.tool == nil || !l.tool.installed() || l.idleUnloadTTL <= 0 {
+	hasLegacyTool := l.tool != nil && l.tool.installed()
+	if (!hasLegacyTool && !l.hasIdleUnloadableBackend()) || l.idleUnloadTTL <= 0 {
 		return
 	}
 	type candidate struct {
@@ -3338,6 +3411,7 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 		l.mu.Unlock()
 		return
 	}
+	targetRow := *row
 	l.cancelPrefixWarmupLocked(id)
 	l.unloading[id] = struct{}{}
 	l.mu.Unlock()
@@ -3348,6 +3422,27 @@ func (l *Library) idleUnloadOne(id string, ensure *ensureLoad) {
 	}()
 
 	unloadCtx, cancel := context.WithTimeout(l.ctx, l.actionTimeout)
+	if backend := l.idleUnloadBackendFor(targetRow); backend != nil {
+		err := backend.UnloadModel(unloadCtx, id)
+		cancel()
+		if l.ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			slog.Warn("local_models.idle_unload_failed", "model", id, "engine", targetRow.Engine, "error", err)
+			l.Refresh(l.ctx)
+			return
+		}
+		snap := l.Refresh(l.ctx)
+		l.persistStandbyResumeIfIdle(snap)
+		l.runtimeChanged()
+		slog.Info("local_models.idle_unloaded", "model", id, "engine", targetRow.Engine, "idle_seconds", int64(idleFor.Seconds()))
+		return
+	}
+	if l.tool == nil || !l.tool.installed() {
+		cancel()
+		return
+	}
 	stdout, exitCode, err := l.runOnce(unloadCtx, Action{Name: ActionUnload, Model: id})
 	cancel()
 	if l.ctx.Err() != nil {

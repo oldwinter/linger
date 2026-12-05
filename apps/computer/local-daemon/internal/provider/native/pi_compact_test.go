@@ -1247,6 +1247,39 @@ func TestPiCompactionThresholds(t *testing.T) {
 	}
 }
 
+func TestPiCompactionThresholdsForModel24GBLocalSoftWindow(t *testing.T) {
+	cases := []struct {
+		modelID       string
+		contextWindow int
+		wantReserve   int
+		wantKeep      int
+		wantTrigger   int
+	}{
+		// Local 32K triggers gently at 20K (reserve 12K, keep 4K).
+		{modelID: "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", contextWindow: 32768, wantReserve: 12288, wantKeep: 4096, wantTrigger: 20480},
+		// Local 48K interpolates smoothly to 22K trigger.
+		{modelID: "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", contextWindow: 49152, wantReserve: 26624, wantKeep: 6144, wantTrigger: 22528},
+		// Local 64K triggers gently at 24K instead of 48K (reserve 40K, keep 6K).
+		{modelID: "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", contextWindow: 65536, wantReserve: 40960, wantKeep: 6144, wantTrigger: 24576},
+		// Local 16K and 128K stay on standard curve.
+		{modelID: "local-llama/qwen3.5-4b", contextWindow: 16384, wantReserve: 6144, wantKeep: 2048, wantTrigger: 10240},
+		{modelID: "localmodels-lib-omlx-gpt-oss/gpt-oss-20b", contextWindow: 131072, wantReserve: 16384, wantKeep: 16384, wantTrigger: 114688},
+		// Cloud models remain completely unchanged across all windows.
+		{modelID: "anthropic/claude-sonnet", contextWindow: 65536, wantReserve: 16384, wantKeep: 8192, wantTrigger: 49152},
+		{modelID: "openrouter/anthropic/claude-sonnet", contextWindow: 200000, wantReserve: 16384, wantKeep: 20000, wantTrigger: 183616},
+	}
+	for _, tc := range cases {
+		gotReserve, gotKeep := PiCompactionThresholdsForModel(tc.modelID, tc.contextWindow)
+		if gotReserve != tc.wantReserve || gotKeep != tc.wantKeep {
+			t.Fatalf("PiCompactionThresholdsForModel(%q, %d) = (%d, %d), want (%d, %d)",
+				tc.modelID, tc.contextWindow, gotReserve, gotKeep, tc.wantReserve, tc.wantKeep)
+		}
+		if trigger := tc.contextWindow - gotReserve; trigger != tc.wantTrigger {
+			t.Fatalf("trigger for (%q, %d) = %d, want %d", tc.modelID, tc.contextWindow, trigger, tc.wantTrigger)
+		}
+	}
+}
+
 func TestSyncPiCompactionModelOverridesAndSafetyBoundary(t *testing.T) {
 	t.Run("atomically merges managed gateway and byok settings while preserving existing keys", func(t *testing.T) {
 		root := t.TempDir()

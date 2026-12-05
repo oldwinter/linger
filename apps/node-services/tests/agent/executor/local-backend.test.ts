@@ -290,8 +290,9 @@ describe("Local Context Runtime backend", () => {
   it.each([
     [8_192, "minimal"],
     [16_384, "minimal"],
-    [16_385, "compact"],
-    [32_768, "compact"],
+    [32_768, "minimal"],
+    [65_536, "minimal"],
+    [65_537, "compact"],
     [131_072, "compact"],
     [262_144, "full"],
     [undefined, "full"],

@@ -49,12 +49,13 @@ func init() {
 }
 
 type piFakeProcess struct {
-	mode       string
-	sessionDir string
-	sessionID  string
-	thinking   string
-	out        sync.Mutex
-	cleared    bool
+	mode        string
+	sessionDir  string
+	sessionID   string
+	thinking    string
+	out         sync.Mutex
+	cleared     bool
+	promptCount int
 }
 
 func (f *piFakeProcess) send(value any) {
@@ -276,6 +277,7 @@ func (f *piFakeProcess) handle(id, kind, message, level string) int {
 		f.thinking = level
 		f.reply(id, kind, nil)
 	case "prompt":
+		f.promptCount++
 		if path := os.Getenv(piFakeRecordEnv); path != "" {
 			_ = os.WriteFile(path, []byte(message), 0o600)
 		}
@@ -376,6 +378,21 @@ func (f *piFakeProcess) act() int {
 		}
 	case "model-error":
 		f.assistantEnd("", "error", "Request was aborted")
+		f.send(map[string]any{"type": "agent_settled", "aborted": false})
+	case "invalid-tool-call-recover":
+		if f.promptCount == 1 {
+			f.assistantEnd("", "error", `{"error":{"code":"invalid_tool_call","message":"invalid JSON arguments"}}`)
+		} else {
+			cwd, _ := os.Getwd()
+			header, _ := json.Marshal(map[string]any{"type": "session", "id": f.sessionID, "cwd": cwd})
+			_ = os.WriteFile(filepath.Join(f.sessionDir, "fixture_"+f.sessionID+".jsonl"), append(header, '\n'), 0o600)
+			f.assistantEnd("Recovered cleanly after invalid_tool_call.", "stop", "")
+		}
+		f.send(map[string]any{"type": "agent_end"})
+		f.send(map[string]any{"type": "agent_settled", "aborted": false})
+	case "invalid-tool-call-exhaust":
+		f.assistantEnd("", "error", `{"error":{"code":"invalid_tool_call","message":"malformed tool call"}}`)
+		f.send(map[string]any{"type": "agent_end"})
 		f.send(map[string]any{"type": "agent_settled", "aborted": false})
 	case "model-error-diagnostics":
 		f.assistantEndWithDiagnostics("", "error", "Quota exceeded", []any{
@@ -807,6 +824,8 @@ func piFakePrefixWarmup(mode string, args []string) int {
 		encoded, _ := json.Marshal(map[string]any{
 			"prompt":              prompt,
 			"strata_pin":          os.Getenv(piStrataPinEnvKey),
+			"omlx_warmup":         os.Getenv(piOMLXWarmupEnvKey),
+			"defer_external_mcp":  os.Getenv(piDeferExternalMCPEnvKey),
 			"node_path":           os.Getenv(piNodePathKey),
 			"inherited_node_path": os.Getenv(piInheritedNodePathKey),
 			"mcp_config_path":     mcpConfigPath,

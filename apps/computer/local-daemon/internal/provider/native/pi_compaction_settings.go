@@ -28,6 +28,15 @@ const (
 	piMinCompactionKeepRecentTokens = 1024
 	// piMaxCompactionKeepRecentTokens matches Pi's built-in compaction.keepRecentTokens cap.
 	piMaxCompactionKeepRecentTokens = 20000
+	// Local 24 GB Apple Silicon compaction soft-threshold constants: for 32K-64K
+	// local models, trigger gentle rolling compaction at 20K-24K tokens so long
+	// sessions compact before hitting KV cache / prefill latency walls.
+	piLocalSoftCompactionMinWindow     = 16 * 1024
+	piLocalSoftCompactionMaxWindow     = 64 * 1024
+	piLocalSoftCompaction32KWindow     = 32 * 1024
+	piLocalSoftCompaction32KTrigger    = 20 * 1024
+	piLocalSoftCompaction64KTrigger    = 24 * 1024
+	piLocalSoftCompactionMaxKeepRecent = 6144
 	// piMaxSafeJSInt is Number.MAX_SAFE_INTEGER in JavaScript.
 	piMaxSafeJSInt = 9007199254740991
 	// piSettingsLockRetries and piSettingsLockRetryGap bound lock contention (~500ms)
@@ -56,6 +65,56 @@ func PiCompactionThresholds(contextWindow int) (reserveTokens, keepRecentTokens 
 	}
 	keepRecentTokens = min(max(contextWindow/8, piMinCompactionKeepRecentTokens), piMaxCompactionKeepRecentTokens)
 	if maxKeep := max(0, contextWindow-reserveTokens) / 2; keepRecentTokens > maxKeep {
+		keepRecentTokens = maxKeep
+	}
+	return reserveTokens, keepRecentTokens
+}
+
+// IsLocalPiCompactionModel reports whether modelID targets a Linger-managed
+// local inference model (llama.cpp, oMLX, MLX, or local library alias) that
+// benefits from 24 GB Apple Silicon soft compaction triggers in the 32K-64K
+// context window band. Cloud models return false and keep standard thresholds.
+func IsLocalPiCompactionModel(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	if lower == "" {
+		return false
+	}
+	return strings.HasPrefix(lower, "localmodels-lib-") ||
+		strings.HasPrefix(lower, "localmodels-library/") ||
+		strings.HasPrefix(lower, "local-llama/") ||
+		strings.HasPrefix(lower, "omlx/") ||
+		strings.HasPrefix(lower, "mlx/")
+}
+
+// PiCompactionThresholdsForModel returns Pi's compaction.reserveTokens and
+// compaction.keepRecentTokens for modelID. For local models in the 32K-64K
+// window band, compaction triggers gently at 20K-24K tokens to avoid hitting
+// KV/prefill walls on 24 GB unified memory; <=16K, >64K, and all cloud models
+// preserve PiCompactionThresholds unchanged.
+func PiCompactionThresholdsForModel(modelID string, contextWindow int) (reserveTokens, keepRecentTokens int) {
+	if contextWindow <= 0 {
+		return 0, 0
+	}
+	if !IsLocalPiCompactionModel(modelID) ||
+		contextWindow <= piLocalSoftCompactionMinWindow ||
+		contextWindow > piLocalSoftCompactionMaxWindow {
+		return PiCompactionThresholds(contextWindow)
+	}
+	var softTrigger int
+	if contextWindow <= piLocalSoftCompaction32KWindow {
+		softTrigger = min(piLocalSoftCompaction32KTrigger, max(contextWindow/2, contextWindow-piMinCompactionReserveTokens))
+	} else {
+		span := piLocalSoftCompactionMaxWindow - piLocalSoftCompaction32KWindow
+		triggerDelta := piLocalSoftCompaction64KTrigger - piLocalSoftCompaction32KTrigger
+		softTrigger = piLocalSoftCompaction32KTrigger + ((contextWindow-piLocalSoftCompaction32KWindow)*triggerDelta)/span
+	}
+	reserveTokens = contextWindow - softTrigger
+	if reserveTokens < piMinCompactionReserveTokens {
+		reserveTokens = min(piMinCompactionReserveTokens, contextWindow/2)
+	}
+	headroom := max(0, contextWindow-reserveTokens)
+	keepRecentTokens = min(max(contextWindow/8, piMinCompactionKeepRecentTokens), piLocalSoftCompactionMaxKeepRecent)
+	if maxKeep := headroom / 2; keepRecentTokens > maxKeep {
 		keepRecentTokens = maxKeep
 	}
 	return reserveTokens, keepRecentTokens
@@ -317,7 +376,7 @@ func SyncPiCompactionModelOverrides(agentDir string, modelContextWindows map[str
 	}
 	sort.Strings(keys)
 	for _, modelID := range keys {
-		reserveTokens, keepRecentTokens := PiCompactionThresholds(updates[modelID])
+		reserveTokens, keepRecentTokens := PiCompactionThresholdsForModel(modelID, updates[modelID])
 		entry, err := piEnsureNestedObject(overrides, modelID)
 		if err != nil {
 			return err
@@ -366,7 +425,7 @@ func piSettingsOverridesUpToDate(settingsPath string, updates map[string]int) bo
 		return false
 	}
 	for modelID, contextWindow := range updates {
-		reserveTokens, keepRecentTokens := PiCompactionThresholds(contextWindow)
+		reserveTokens, keepRecentTokens := PiCompactionThresholdsForModel(modelID, contextWindow)
 		entry, ok := overrides[modelID].(map[string]any)
 		if !ok {
 			return false

@@ -23,6 +23,7 @@ type PrefixWarmupTarget struct {
 	EngineLabel     string
 	WarmupMode      string
 	Pool            string
+	PoolTotalBytes  uint64
 	ContextTokens   uint64
 	EndpointBaseURL string
 }
@@ -32,6 +33,7 @@ type prefixWarmupFingerprint struct {
 	PiModel         string
 	Engine          string
 	EngineLabel     string
+	WarmupMode      string
 	Pool            string
 	ContextTokens   uint64
 	EndpointBaseURL string
@@ -53,7 +55,7 @@ func PrefixWarmupModeForEngine(engine string) string {
 	switch {
 	case isPolyStrataEngine(engine):
 		return PrefixWarmupModeStrataPin
-	case engine == EngineOMLX:
+	case engine == EngineOMLX || engine == EngineMLX:
 		return PrefixWarmupModeOMLXPrefill
 	default:
 		return PrefixWarmupModeNone
@@ -66,6 +68,7 @@ func prefixWarmupFingerprintFor(toolVersion string, target PrefixWarmupTarget) p
 		PiModel:         target.PiModel,
 		Engine:          target.Engine,
 		EngineLabel:     target.EngineLabel,
+		WarmupMode:      target.WarmupMode,
 		Pool:            target.Pool,
 		ContextTokens:   target.ContextTokens,
 		EndpointBaseURL: target.EndpointBaseURL,
@@ -106,6 +109,16 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot) {
 		if model.Endpoint != nil {
 			endpointURL = model.Endpoint.BaseURL
 		}
+		poolTotalBytes := uint64(0)
+		for _, pool := range snapshot.Pools {
+			if pool.ID == model.Pool && pool.TotalBytes > 0 {
+				poolTotalBytes = pool.TotalBytes
+				break
+			}
+		}
+		if poolTotalBytes == 0 && model.Pool == "unified" {
+			poolTotalBytes = l.hostTotalMemoryBytes
+		}
 		target := PrefixWarmupTarget{
 			ModelID:         model.ID,
 			PiModel:         model.PiModel,
@@ -113,6 +126,7 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot) {
 			EngineLabel:     model.EngineLabel,
 			WarmupMode:      mode,
 			Pool:            model.Pool,
+			PoolTotalBytes:  poolTotalBytes,
 			ContextTokens:   effectiveContextTokens(*model),
 			EndpointBaseURL: endpointURL,
 		}

@@ -16,6 +16,9 @@ const (
 	piInheritedNodePathKey = "LINGER_PI_INHERITED_NODE_PATH"
 	// The Daemon executable the managed extension runs as shell-text-hook.
 	piShellTextHookEnvKey = "LINGER_PI_SHELL_TEXT_HOOK"
+	// Tells the managed Pi extension to defer external MCP servers behind
+	// tool_search on constrained (<= 64K) local model context windows.
+	piDeferExternalMCPEnvKey = "LINGER_PI_DEFER_EXTERNAL_MCP"
 )
 
 // piMCPWiring is the managed MCP set prepared for one Pi process. A zero

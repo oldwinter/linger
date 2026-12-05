@@ -8,12 +8,47 @@ import (
 	"log/slog"
 	"maps"
 	"path/filepath"
+	"strings"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 )
 
+// PiOMLXCacheStoreOffEnvKey instructs one-shot Pi background extensions to set
+// X-oMLX-Cache-Store: off so auxiliary calls do not evict hot dialog KV blocks.
+const PiOMLXCacheStoreOffEnvKey = "LINGER_PI_OMLX_CACHE_STORE_OFF"
+
 //go:embed pi_structured_output.mjs
 var piStructuredOutputExtensionSource []byte
+
+//go:embed pi_omlx_cache_off.mjs
+var piOMLXCacheOffExtensionSource []byte
+
+// IsOMLXPiModel reports whether model names an oMLX- or MLX-backed Pi model ID.
+func IsOMLXPiModel(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	if lower == "" {
+		return false
+	}
+	lower = strings.TrimPrefix(lower, "localmodels-library/")
+	return strings.HasPrefix(lower, "localmodels-lib-omlx-") ||
+		strings.HasPrefix(lower, "localmodels-lib-mlx-") ||
+		strings.HasPrefix(lower, "omlx/") ||
+		strings.HasPrefix(lower, "mlx/")
+}
+
+// WritePiOMLXCacheStoreOffExtension writes a minimal Pi extension into
+// scratchDir that attaches X-oMLX-Cache-Store: off to outbound provider headers
+// for one-shot background calls (summaries, title generation, extraction).
+func WritePiOMLXCacheStoreOffExtension(scratchDir string) (string, error) {
+	if err := privatefs.EnsureDir(scratchDir); err != nil {
+		return "", err
+	}
+	extPath := filepath.Join(scratchDir, "pi_omlx_cache_off.mjs")
+	if err := privatefs.WriteFile(extPath, piOMLXCacheOffExtensionSource, true); err != nil {
+		return "", err
+	}
+	return extPath, nil
+}
 
 // WritePiStructuredOutputExtension writes schema.json and the embedded minimal
 // before_provider_request extension into scratchDir and returns the extension
@@ -44,7 +79,8 @@ func InvokePiModel(ctx context.Context, profile Profile, dir, scratchDir, instru
 
 // InvokePiModelWithExtension runs a single tool-free RPC turn on Pi and
 // optionally loads extensionFile (used to inject native response_format
-// json_schema for managed local llama.cpp models).
+// json_schema for managed local models such as llama.cpp, oMLX, and MLX, or
+// X-oMLX-Cache-Store: off for one-shot auxiliary calls).
 func InvokePiModelWithExtension(ctx context.Context, profile Profile, dir, scratchDir, instructionsFile, extensionFile, model, prompt, effort string) (outcome Outcome, reportedModel string, err error) {
 	thinking, err := piThinkingLevel(effort)
 	if err != nil {

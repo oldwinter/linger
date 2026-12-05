@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-const piStrataPinEnvKey = "LINGER_PI_STRATA_PIN"
+const (
+	piStrataPinEnvKey  = "LINGER_PI_STRATA_PIN"
+	piOMLXWarmupEnvKey = "LINGER_PI_OMLX_WARMUP"
+)
 
 // StrataPinSpec describes the PolyStrata `strata_pin` payload attached to a
 // one-shot Pi prefix warm-up turn via LINGER_PI_STRATA_PIN. Only fields
@@ -23,11 +26,51 @@ type StrataPinSpec struct {
 	Anchor      string `json:"anchor,omitempty"`
 }
 
+// PiOMLXWarmupOptions configures an oMLX standard OpenAI max_tokens=1 Pi prefix
+// warm-up turn so its deferred MCP exposure matches real Runs on the model.
+type PiOMLXWarmupOptions struct {
+	ContextWindow int
+}
+
 // WarmupPiPrefix runs one tool-0-matching Pi RPC turn with prefill-only KV
 // pinning enabled through the managed Pi extension, without writing a session
 // file on disk. When mcpConfig configures managed MCP servers, Pi loads them
 // and exposes mcp__* tools in the warm-up turn's tool declarations.
 func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model string, pin StrataPinSpec, mcpConfig json.RawMessage) error {
+	if strings.TrimSpace(pin.Name) == "" {
+		return errors.New("Pi prefix warm-up requires a pin name")
+	}
+	pinJSON, err := json.Marshal(pin)
+	if err != nil {
+		return fmt.Errorf("encode Pi strata_pin payload: %w", err)
+	}
+	return warmupPiPrefixCore(ctx, profile, dir, instructionsFile, model, mcpConfig, map[string]string{
+		piStrataPinEnvKey: string(pinJSON),
+	}, pin.PrefillOnly)
+}
+
+// WarmupPiOMLXPrefix runs one tool-0-matching Pi RPC turn for oMLX using
+// standard OpenAI max_tokens=1 prefill (without PolyStrata strata_pin) so oMLX
+// persists the static system prompt + tool declaration prefix into its paged
+// RAM / SSD KV cache.
+func WarmupPiOMLXPrefix(ctx context.Context, profile Profile, dir, instructionsFile, model string, mcpConfig json.RawMessage, opts ...PiOMLXWarmupOptions) error {
+	extraEnv := map[string]string{
+		piOMLXWarmupEnvKey: "1",
+	}
+	if len(opts) > 0 && opts[0].ContextWindow > 0 && opts[0].ContextWindow <= piMinimalSkillsMaxContextWindow {
+		extraEnv[piDeferExternalMCPEnvKey] = "1"
+	}
+	return warmupPiPrefixCore(ctx, profile, dir, instructionsFile, model, mcpConfig, extraEnv, true)
+}
+
+func warmupPiPrefixCore(
+	ctx context.Context,
+	profile Profile,
+	dir, instructionsFile, model string,
+	mcpConfig json.RawMessage,
+	extraEnv map[string]string,
+	prefillOnly bool,
+) error {
 	if err := piCheckExtension(profile.ManagedMCPExtension); err != nil {
 		return err
 	}
@@ -37,17 +80,11 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 	if strings.TrimSpace(model) == "" || model == piDefaultModel {
 		return errors.New("Pi prefix warm-up requires a resolved model")
 	}
-	if strings.TrimSpace(pin.Name) == "" {
-		return errors.New("Pi prefix warm-up requires a pin name")
-	}
 	if strings.TrimSpace(dir) == "" {
 		return errors.New("Pi prefix warm-up requires a working directory")
 	}
-	pinJSON, err := json.Marshal(pin)
-	if err != nil {
-		return fmt.Errorf("encode Pi strata_pin payload: %w", err)
-	}
 	var mcp piMCPWiring
+	var err error
 	if len(bytes.TrimSpace(mcpConfig)) > 0 {
 		if mcp, err = piPrepareMCP(mcpConfig, profile.ManagedMCPExtension, dir); err != nil {
 			return err
@@ -62,11 +99,13 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 		profile.Logger = slog.Default()
 	}
 
-	env := make(map[string]string, len(profile.Env)+4)
+	env := make(map[string]string, len(profile.Env)+len(extraEnv)+4)
 	for key, value := range profile.Env {
 		env[key] = value
 	}
-	env[piStrataPinEnvKey] = string(pinJSON)
+	for key, value := range extraEnv {
+		env[key] = value
+	}
 	piExtensionNodePath(env, profile.ManagedMCPExtension)
 	tools := piBaseToolsFor(runtime.GOOS)
 	if mcp.wired() {
@@ -109,7 +148,7 @@ func WarmupPiPrefix(ctx context.Context, profile Profile, dir, instructionsFile,
 	turn.oneShot = true
 	// Prefill-only warm-up stops generation right after prefilling the static
 	// prefix, so backends may legitimately emit stopReason="length".
-	turn.prefillOnly = pin.PrefillOnly
+	turn.prefillOnly = prefillOnly
 	if err := proc.bind(turn); err != nil {
 		return err
 	}

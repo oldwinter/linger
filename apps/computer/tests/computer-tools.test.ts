@@ -5318,3 +5318,261 @@ it("stops and omits length-truncated Pi responses without executing tool calls",
     await rm(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+it("supports oMLX prefix warmup, cache-store-off compaction headers, deferred external MCPs, and tool call parameter repair", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "linger-pi-omlx-"));
+  try {
+    const mcpPath = path.join(root, "mcp.json");
+    await writeFile(
+      mcpPath,
+      JSON.stringify({
+        mcpServers: {
+          computer: { type: "http", url: "http://127.0.0.1:4321/mcp/computer" },
+          github: { type: "http", url: "http://127.0.0.1:4321/mcp/github" },
+          notion: {
+            type: "http",
+            url: "http://127.0.0.1:4321/mcp/notion",
+            description: "Notion workspace docs",
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const result = await run(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        `
+      import assert from "node:assert/strict";
+      import {
+        OMLX_CACHE_STORE_HEADER,
+        OMLX_CACHE_STORE_OFF,
+        createObservingCompactionFetch,
+        isOMLXModel,
+        loadManagedMcpConfig,
+        managedServerExposure,
+        registerCompactionGuard,
+        registerOMLXPrefixWarmupHooks,
+        repairAndValidateToolCallInput,
+        sortActiveToolNames,
+      } from ${JSON.stringify(new URL("../tools/pi-mcp.mjs", import.meta.url).href)};
+
+      // 1. External MCP deferral for <= 64K local windows + deterministic sortActiveToolNames.
+      assert.equal(managedServerExposure("computer", { deferExternal: false }), "deferred");
+      assert.equal(managedServerExposure("github", { deferExternal: false }), "direct");
+      assert.equal(managedServerExposure("github", { deferExternal: true }), "deferred");
+
+      const deferredConfig = loadManagedMcpConfig(${JSON.stringify(mcpPath)}, {
+        deferExternal: true,
+      });
+      const deferredByName = Object.fromEntries(
+        deferredConfig.servers.map((s) => [s.name, s.config]),
+      );
+      assert.equal(deferredByName.computer.exposure, "deferred");
+      assert.equal(deferredByName.github.exposure, "deferred");
+      assert.match(deferredByName.github.description, /tool_search/);
+      assert.equal(deferredByName.notion.exposure, "deferred");
+      assert.equal(deferredByName.notion.description, "Notion workspace docs");
+
+      assert.deepEqual(
+        sortActiveToolNames([
+          "tool_search",
+          "read",
+          "mcp__z__b",
+          "bash",
+          "tool_search",
+          "mcp__a__a",
+          "bash",
+        ]),
+        ["read", "bash", "tool_search", "mcp__a__a", "mcp__z__b"],
+      );
+
+      // 2. oMLX standard max_tokens=1 warmup hook (no strata_pin).
+      const warmupHandlers = new Map();
+      registerOMLXPrefixWarmupHooks({
+        on: (event, fn) => warmupHandlers.set(event, fn),
+      });
+      const warmPayload = warmupHandlers.get("before_provider_request")({
+        payload: {
+          model: "Qwen3.5-9B-oQ4e",
+          max_tokens: 4096,
+          max_completion_tokens: 4096,
+          strata_pin: { name: "stale" },
+          messages: [{ role: "system", content: "static" }],
+        },
+      });
+      assert.equal(warmPayload.max_tokens, 1);
+      assert.equal(warmPayload.max_completion_tokens, 1);
+      assert.equal("strata_pin" in warmPayload, false);
+
+      // 3. isOMLXModel + X-oMLX-Cache-Store: off on compaction calls only.
+      assert.equal(isOMLXModel({ provider: "localmodels-lib-omlx-qwen35", id: "Qwen3.5-9B-oQ4e" }), true);
+      assert.equal(isOMLXModel({ provider: "localmodels-lib-mlx-gemma", id: "Gemma-4-26B" }), true);
+      assert.equal(isOMLXModel({ provider: "anthropic", id: "claude-sonnet-4" }), false);
+
+      const seenHeaders = [];
+      const observedFetch = createObservingCompactionFetch(
+        async (_input, init) => {
+          seenHeaders.push(new Headers(init?.headers).get(OMLX_CACHE_STORE_HEADER));
+          return new Response("ok", { status: 200 });
+        },
+        () => {},
+        { extraHeaders: { [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF } },
+      );
+      const origHeaders = { Authorization: "Bearer test" };
+      await observedFetch("http://127.0.0.1:8000/v1/chat/completions", {
+        method: "POST",
+        headers: origHeaders,
+      });
+      assert.deepEqual(seenHeaders, ["off"]);
+      assert.equal(OMLX_CACHE_STORE_HEADER in origHeaders, false);
+
+      const compactHandlers = new Map();
+      let capturedStreamOptions;
+      registerCompactionGuard(
+        {
+          on: (event, fn) => compactHandlers.set(event, fn),
+          getSettings: () => ({}),
+        },
+        {
+          compactFn: async (_prep, model, _a, _b, _c, _d, _e, streamFn) => {
+            const s = await streamFn(model, {}, { headers: { "X-Existing": "1" }, fetch: async () => new Response("ok") });
+            await s.result();
+            return { summary: "ok", firstKeptEntryId: "e1", tokensBefore: 100 };
+          },
+        },
+      );
+      const beforeCompact = compactHandlers.get("session_before_compact");
+      await beforeCompact(
+        {
+          reason: "threshold",
+          preparation: {
+            messagesToSummarize: [{ role: "user", content: "hello" }],
+            turnPrefixMessages: [],
+            previousSummary: "",
+            tokensBefore: 24000,
+          },
+        },
+        {
+          model: {
+            provider: "localmodels-lib-omlx-qwen35",
+            id: "Qwen3.5-9B-oQ4e",
+            api: "openai-completions",
+            contextWindow: 32768,
+            maxTokens: 4096,
+          },
+          thinkingLevel: "off",
+          modelRegistry: {
+            streamSimple: async (_model, _ctx, opts) => {
+              capturedStreamOptions = opts;
+              return {
+                async *[Symbol.asyncIterator]() {},
+                result: async () => ({ stopReason: "stop" }),
+              };
+            },
+          },
+        },
+      );
+      assert.equal(capturedStreamOptions?.headers?.[OMLX_CACHE_STORE_HEADER], "off");
+      assert.equal(capturedStreamOptions?.headers?.["X-Existing"], "1");
+
+      // 4. Side-effect-free tool call parameter repair + concise validation + invalid_tool_call guard.
+      const toolRegistryPi = {
+        getAllTools: () => [
+          { name: "read", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
+          {
+            name: "mcp__docs__search",
+            parameters: {
+              type: "object",
+              required: ["query"],
+              properties: {
+                query: { type: "string" },
+                limit: { type: "integer" },
+                threshold: { type: "number" },
+                includeDrafts: { type: "boolean" },
+                filters: {
+                  type: "object",
+                  properties: {
+                    strict: { type: "boolean" },
+                    tags: { type: "array", items: { type: "integer" } },
+                  },
+                },
+                mode: { type: "string", enum: ["fast", "deep"] },
+              },
+            },
+          },
+        ],
+        getActiveTools: () => ["read", "mcp__docs__search"],
+      };
+
+      // Repairs stringified JSON object/array and scalar strings cleanly.
+      const repairEvent = {
+        toolName: "mcp__docs__search",
+        input: {
+          query: "omlx",
+          limit: "10",
+          threshold: "0.75",
+          includeDrafts: "true",
+          filters: '{"strict":"false","tags":["1","2"]}',
+          mode: "fast",
+        },
+      };
+      assert.equal(repairAndValidateToolCallInput(repairEvent, toolRegistryPi), undefined);
+      assert.deepEqual(repairEvent.input, {
+        query: "omlx",
+        limit: 10,
+        threshold: 0.75,
+        includeDrafts: true,
+        filters: { strict: false, tags: [1, 2] },
+        mode: "fast",
+      });
+
+      // Blocks synthetic invalid_tool_call and hallucinated undeclared tools with concise guidance.
+      const invalidCall = repairAndValidateToolCallInput(
+        { toolName: "invalid_tool_call", input: {} },
+        toolRegistryPi,
+      );
+      assert.equal(invalidCall?.block, true);
+      assert.match(invalidCall.reason, /declared tool/i);
+
+      const unknownTool = repairAndValidateToolCallInput(
+        { toolName: "mcp__docs__nonexistent", input: {} },
+        toolRegistryPi,
+      );
+      assert.equal(unknownTool?.block, true);
+      assert.match(unknownTool.reason, /Unknown tool/);
+
+      // Blocks invalid arguments with concise field-level feedback.
+      const badArgs = repairAndValidateToolCallInput(
+        {
+          toolName: "mcp__docs__search",
+          input: { limit: "not-an-int", mode: "turbo" },
+        },
+        toolRegistryPi,
+      );
+      assert.equal(badArgs?.block, true);
+      assert.match(badArgs.reason, /missing required: query/);
+      assert.match(badArgs.reason, /limit: expected integer/);
+      assert.match(badArgs.reason, /mode: must be one of/);
+      assert.ok(badArgs.reason.length <= 320);
+
+      // Fails open when no schema is present.
+      assert.equal(
+        repairAndValidateToolCallInput({ toolName: "bash", input: { command: "ls" } }, {}),
+        undefined,
+      );
+      console.log("omlx co-optimization checks passed");
+    `,
+      ],
+      {
+        cwd: path.resolve(import.meta.dirname, ".."),
+        env: { ...process.env, LINGER_PI_MANAGED_MCP_CONFIG: "" },
+        timeout: 30_000,
+      },
+    );
+    expect(result.stdout).toContain("omlx co-optimization checks passed");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 30_000);

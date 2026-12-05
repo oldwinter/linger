@@ -11,9 +11,11 @@ import (
 )
 
 const (
-	piStatusCancelled = "cancelled"
-	piStartupBudget   = 30 * time.Second
-	piProbeBudget     = 2 * time.Second
+	piStatusCancelled           = "cancelled"
+	piStartupBudget             = 30 * time.Second
+	piProbeBudget               = 2 * time.Second
+	piMaxInvalidToolCallRetries = 2
+	piInvalidToolCallRetryText  = "Your previous tool call failed validation (invalid_tool_call). Retry using only a declared tool name and strictly valid JSON arguments matching its schema, or answer directly without calling a tool."
 )
 
 var piAbortBudget = 2 * time.Second
@@ -29,6 +31,7 @@ func (t *piTurn) drive(prompt string) {
 		status, failure = statusFailed, err.Error()
 	} else {
 		stopHookActive := false
+		invalidToolCallRetries := 0
 		for {
 			settled = false
 			settledCh := t.settledCh()
@@ -47,6 +50,22 @@ func (t *piTurn) drive(prompt string) {
 				break
 			}
 			t.timing("pi.agent_settled")
+			if !t.oneShot && t.runCtx.Err() == nil && t.proc.alive() && invalidToolCallRetries < piMaxInvalidToolCallRetries {
+				t.mu.Lock()
+				retryToolCall := t.invalidToolCall && !t.aborted && t.steering == nil
+				t.mu.Unlock()
+				if retryToolCall {
+					invalidToolCallRetries++
+					t.timing("pi.invalid_tool_call_retry", "attempt", invalidToolCallRetries)
+					t.resetForContinuation()
+					if err := t.sendPrompt(piInvalidToolCallRetryText); err != nil {
+						settled = false
+						status, failure = statusFailed, err.Error()
+						break
+					}
+					continue
+				}
+			}
 			if t.stopHook == nil || t.oneShot {
 				break
 			}

@@ -296,12 +296,15 @@ func (p *piRuntime) launchProcess(ctx context.Context, plan piLaunchPlan, lock *
 	// The session flags sit right after "--mode rpc".
 	tail := p.args(plan, instructions, mcp.wired())
 	args := append([]string{tail[0], tail[1], "--session-dir", plan.sessionDir, "--session-id", plan.sessionID}, tail[2:]...)
-	env := make(map[string]string, len(p.profile.Env)+1)
+	env := make(map[string]string, len(p.profile.Env)+4)
 	for key, value := range p.profile.Env {
 		env[key] = value
 	}
 	if mcp.wired() {
 		env[piMCPConfigEnvKey] = mcp.configPath
+	}
+	if usesMinimalSkillIndex(spec) {
+		env[piDeferExternalMCPEnvKey] = "1"
 	}
 	if p.profile.ManagedMCPExtension != "" {
 		piExtensionNodePath(env, p.profile.ManagedMCPExtension)

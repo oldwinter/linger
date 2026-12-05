@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,6 +69,21 @@ type LocalModelBackend interface {
 	Healthy(ctx context.Context) bool
 	SupportsNativeJSONSchema(model wire.LocalModel) bool
 	Close(ctx context.Context) error
+}
+
+// BackendAuthProvider is an optional interface implemented by pluggable
+// backends that can supply loopback probe credentials and served model IDs
+// directly without reading legacy library/models/*.json files.
+type BackendAuthProvider interface {
+	LookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool)
+}
+
+// IdleUnloadableBackend is an optional interface implemented by pluggable
+// backends that support unloading idle model weights from RAM while keeping
+// engine-managed caches (such as oMLX paged SSD KV blocks) intact on disk.
+type IdleUnloadableBackend interface {
+	HandlesModel(model wire.LocalModel) bool
+	UnloadModel(ctx context.Context, modelID string) error
 }
 
 // OMLXMemoryGuard specifies adaptive memory-guard and cache limits derived for
@@ -159,6 +175,12 @@ func (c OMLXConfig) Validate() error {
 	}
 	if c.MaxConcurrentRequests < 0 {
 		return errors.New("omlx max_concurrent_requests must be non-negative")
+	}
+	for _, extra := range c.ExtraArgs {
+		trimmed := strings.TrimSpace(extra)
+		if trimmed == "--mcp-config" || strings.HasPrefix(trimmed, "--mcp-config=") {
+			return errors.New("omlx server-side --mcp-config is forbidden; MCP tools are managed solely by Pi Harness")
+		}
 	}
 	return nil
 }
@@ -316,10 +338,11 @@ type OMLXBackend struct {
 	telemetry *OMLXTelemetryClient
 	now       func() time.Time
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	exited  chan struct{}
-	running bool
+	mu           sync.Mutex
+	cmd          *exec.Cmd
+	exited       chan struct{}
+	running      bool
+	servedModels map[string]string
 }
 
 // NewOMLXBackend constructs an OMLXBackend validated for direct loopback use.
@@ -358,12 +381,13 @@ func NewOMLXBackend(cfg OMLXConfig) (*OMLXBackend, error) {
 		return nil, err
 	}
 	return &OMLXBackend{
-		cfg:       cfg,
-		baseURL:   baseURL,
-		apiKey:    apiKey,
-		client:    httpClient,
-		telemetry: telemetryClient,
-		now:       nowFunc,
+		cfg:          cfg,
+		baseURL:      baseURL,
+		apiKey:       apiKey,
+		client:       httpClient,
+		telemetry:    telemetryClient,
+		now:          nowFunc,
+		servedModels: make(map[string]string),
 	}, nil
 }
 
@@ -509,10 +533,146 @@ func (b *OMLXBackend) AssessHealth(ctx context.Context) OMLXHealthAssessment {
 	return b.telemetry.AssessHealth(ctx)
 }
 
-// SupportsNativeJSONSchema reports whether an oMLX-backed model supports
-// OpenAI-compatible structured json_schema output.
+// SupportsNativeJSONSchema reports whether an oMLX- or MLX-backed model
+// supports OpenAI-compatible structured json_schema output.
 func (b *OMLXBackend) SupportsNativeJSONSchema(model wire.LocalModel) bool {
-	return model.Engine == EngineOMLX
+	return model.Engine == EngineOMLX || model.Engine == EngineMLX
+}
+
+// HandlesModel reports whether model is served by this oMLX backend instance.
+func (b *OMLXBackend) HandlesModel(model wire.LocalModel) bool {
+	if b == nil {
+		return false
+	}
+	if model.Engine != EngineOMLX && model.Engine != EngineMLX {
+		return false
+	}
+	if model.Endpoint != nil && normalizeEndpointURL(model.Endpoint.BaseURL) == normalizeEndpointURL(b.baseURL+"/v1") {
+		return true
+	}
+	b.mu.Lock()
+	_, known := b.servedModels[model.ID]
+	b.mu.Unlock()
+	return known
+}
+
+// LookupProbeAuth resolves the served model ID and bearer key for an oMLX model
+// directly from in-memory backend state without reading legacy deploy records.
+func (b *OMLXBackend) LookupProbeAuth(model wire.LocalModel, baseURL string) (requestModel, apiKey string, ok bool) {
+	if b == nil {
+		return "", "", false
+	}
+	wantBase := normalizeEndpointURL(b.baseURL + "/v1")
+	gotBase := normalizeEndpointURL(baseURL)
+	matchesURL := gotBase != "" && (gotBase == wantBase || gotBase == normalizeEndpointURL(b.baseURL))
+	b.mu.Lock()
+	served, known := b.servedModels[model.ID]
+	b.mu.Unlock()
+	if !known && !matchesURL {
+		return "", "", false
+	}
+	if served == "" {
+		served = model.ID
+		if _, suffix, hasSlash := strings.Cut(strings.TrimSpace(model.PiModel), "/"); hasSlash && suffix != "" {
+			served = suffix
+		}
+	}
+	return served, b.apiKey, true
+}
+
+func (b *OMLXBackend) resolveServedModelID(modelID string) string {
+	trimmed := strings.TrimSpace(modelID)
+	if trimmed == "" {
+		return ""
+	}
+	b.mu.Lock()
+	served := b.servedModels[trimmed]
+	b.mu.Unlock()
+	if served != "" {
+		return served
+	}
+	return trimmed
+}
+
+// UnloadModel requests oMLX to unload model weights from unified RAM while
+// preserving paged SSD KV prefix cache blocks on disk for fast reload.
+func (b *OMLXBackend) UnloadModel(ctx context.Context, modelID string) error {
+	if b == nil {
+		return errors.New("omlx backend is nil")
+	}
+	served := b.resolveServedModelID(modelID)
+	if served == "" {
+		return errors.New("omlx unload requires a model ID")
+	}
+	endpoint := b.baseURL + "/admin/api/models/" + url.PathEscape(served) + "/unload"
+	if validatedLoopbackURL(endpoint) == "" {
+		return errors.New("refusing non-loopback omlx unload request")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return errors.New("build omlx unload request")
+	}
+	if b.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+b.apiKey)
+	}
+	ApplyOMLXCacheStoreOffHeader(req.Header)
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return errors.New("omlx unload request failed")
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("omlx unload returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// ConfigureModelIdleTTL pushes an engine-level idle_ttl setting (in seconds) to
+// oMLX's loopback admin API so oMLX unloads idle weights while preserving SSD KV.
+func (b *OMLXBackend) ConfigureModelIdleTTL(ctx context.Context, modelID string, ttl time.Duration) error {
+	if b == nil {
+		return errors.New("omlx backend is nil")
+	}
+	served := b.resolveServedModelID(modelID)
+	if served == "" {
+		return errors.New("omlx idle ttl requires a model ID")
+	}
+	seconds := max(0, int(ttl.Seconds()))
+	endpoint := b.baseURL + "/admin/api/models/" + url.PathEscape(served) + "/settings"
+	if validatedLoopbackURL(endpoint) == "" {
+		return errors.New("refusing non-loopback omlx settings request")
+	}
+	encoded, err := json.Marshal(map[string]int{"idle_ttl": seconds})
+	if err != nil {
+		return errors.New("encode omlx idle ttl settings")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint, bytes.NewReader(encoded))
+	if err != nil {
+		return errors.New("build omlx settings request")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if b.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+b.apiKey)
+	}
+	ApplyOMLXCacheStoreOffHeader(req.Header)
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return errors.New("omlx settings request failed")
+	}
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("omlx settings returned HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 // MicroProbe runs a minimal 1-token chat completion with X-oMLX-Cache-Store: off
@@ -634,6 +794,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	models := make([]wire.LocalModel, 0, len(entries))
 	specs := make([]DirectPiModelSpec, 0, len(entries))
 	seenIDs := make(map[string]struct{}, len(entries))
+	servedByWireID := make(map[string]string, len(entries))
 	var usedPoolBytes uint64
 
 	for _, entry := range entries {
@@ -737,6 +898,7 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 			continue
 		}
 		models = append(models, row)
+		servedByWireID[wireID] = servedID
 
 		spec := DirectPiModelSpec{
 			Provider:      providerID,
@@ -755,6 +917,10 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 		}
 		specs = append(specs, spec)
 	}
+
+	b.mu.Lock()
+	b.servedModels = servedByWireID
+	b.mu.Unlock()
 
 	var pools []wire.LocalModelPool
 	if b.cfg.TotalMemoryBytes > 0 {
