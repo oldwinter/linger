@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -25,13 +26,33 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
+// Service owns managed Task execution state transitions, worker leases, and
+// quota-recovery sweeps backed by PostgreSQL.
 type Service struct {
 	pool               *pgxpool.Pool
 	quotaWaitScheduler QuotaWaitScheduler
+	logger             *slog.Logger
 }
 
+// New constructs a Task execution service backed by pool.
 func New(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool}
+}
+
+// SetLogger configures the structured logger used for Task execution
+// background diagnostics such as the quota auto-resume watchdog.
+func (s *Service) SetLogger(logger *slog.Logger) {
+	if s == nil || logger == nil {
+		return
+	}
+	s.logger = logger
+}
+
+func (s *Service) log() *slog.Logger {
+	if s != nil && s.logger != nil {
+		return s.logger
+	}
+	return slog.Default()
 }
 
 func (s *Service) CreateManagedGeneration(ctx context.Context, input CreateManagedGenerationInput) (CreateManagedGenerationResult, error) {

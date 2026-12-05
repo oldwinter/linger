@@ -328,3 +328,54 @@ WHERE item.tenant_id=sqlc.arg(tenant_id)::text
   AND item.archived_at IS NULL
   AND item.task_execution_status='running'
   AND generation.result_agent_actor_id=sqlc.arg(agent_actor_id)::text;
+
+-- name: ListQuotaWaitingTasksForWatchdog :many
+-- Lists non-archived managed Tasks currently paused in waiting state for a
+-- subscription quota reset, along with the latest quota-pause fact payload
+-- and any active once_wait Routine schedule, so the watchdog can recover
+-- overdue Tasks safely without relying on a live Routine or River job.
+SELECT item.id AS task_id,
+       item.tenant_id,
+       item.title,
+       item.task_execution_generation::bigint AS generation,
+       item.task_execution_revision::bigint AS execution_revision,
+       COALESCE(item.wait_reason, '')::text AS wait_reason,
+       item.task_execution_updated_at,
+       item.updated_at,
+       latest_fact.payload AS latest_quota_fact_payload,
+       latest_fact.created_at AS latest_quota_fact_created_at,
+       active_routine.next_run_at AS active_routine_next_run_at
+FROM work_items item
+LEFT JOIN LATERAL (
+  SELECT fact.payload, fact.created_at
+  FROM task_execution_facts fact
+  WHERE fact.task_id=item.id
+    AND fact.tenant_id=item.tenant_id
+    AND fact.generation=item.task_execution_generation
+    AND fact.reason_code='quota_rate_limited'
+  ORDER BY fact.execution_revision DESC
+  LIMIT 1
+) latest_fact ON true
+LEFT JOIN LATERAL (
+  SELECT reminder.next_run_at
+  FROM room_reminders reminder
+  JOIN rooms room
+    ON room.id=reminder.room_id
+   AND room.tenant_id=reminder.tenant_id
+   AND room.deleted_at IS NULL
+  WHERE reminder.tenant_id=item.tenant_id
+    AND reminder.cadence_kind='once_wait'
+    AND reminder.enabled
+    AND reminder.wait_event_source='quota_reset'
+    AND reminder.wait_event_key=lower(item.id)
+  ORDER BY reminder.next_run_at ASC NULLS LAST, reminder.id ASC
+  LIMIT 1
+) active_routine ON true
+WHERE item.kind='task'
+  AND item.archived_at IS NULL
+  AND item.state='waiting'
+  AND item.wake_source='quota_reset'
+  AND item.task_execution_generation IS NOT NULL
+  AND item.task_execution_status='idle'
+ORDER BY COALESCE(item.task_execution_updated_at, item.updated_at) ASC, item.id ASC
+LIMIT sqlc.arg(batch_limit)::int;

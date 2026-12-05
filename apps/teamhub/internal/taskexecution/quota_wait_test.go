@@ -1,8 +1,10 @@
 package taskexecution
 
 import (
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
@@ -189,5 +191,173 @@ func TestDetectSoftQuotaLimitReply(t *testing.T) {
 				t.Fatalf("WaitReason = %q, want %q", got.WaitReason, wantReason)
 			}
 		})
+	}
+}
+
+func TestCountConsecutiveAutoQuotaResumes(t *testing.T) {
+	pauseFact := QuotaFactRecord{
+		ExecutionStatus: "idle",
+		ReasonCode:      QuotaStopReasonCode,
+		Payload:         []byte(`{"runtime":"claude","wake_source":"quota_reset"}`),
+	}
+	taggedResumeFact := QuotaFactRecord{
+		ExecutionStatus: "running",
+		ReasonCode:      TaskInputSystem,
+		Payload:         []byte(`{"quota_auto_resume":true,"quota_auto_resume_source":"watchdog"}`),
+	}
+	legacyResumeFact := QuotaFactRecord{
+		ExecutionStatus: "running",
+		ReasonCode:      TaskInputSystem,
+		Payload:         []byte(`{"delivery":"started"}`),
+	}
+
+	tests := []struct {
+		name  string
+		facts []QuotaFactRecord
+		want  int
+	}{
+		{
+			name:  "empty history",
+			facts: nil,
+			want:  0,
+		},
+		{
+			name: "first quota pause has zero prior auto resumes",
+			facts: []QuotaFactRecord{
+				{ExecutionStatus: "running"},
+				pauseFact,
+			},
+			want: 0,
+		},
+		{
+			name: "counts six consecutive structured auto resumes",
+			facts: []QuotaFactRecord{
+				{ExecutionStatus: "running"},
+				pauseFact, taggedResumeFact,
+				pauseFact, taggedResumeFact,
+				pauseFact, taggedResumeFact,
+				pauseFact, taggedResumeFact,
+				pauseFact, taggedResumeFact,
+				pauseFact, taggedResumeFact,
+				pauseFact,
+			},
+			want: MaxAutoQuotaResumes,
+		},
+		{
+			name: "counts legacy untagged system wakes after quota pause",
+			facts: []QuotaFactRecord{
+				{ExecutionStatus: "running"},
+				pauseFact, legacyResumeFact,
+				pauseFact, legacyResumeFact,
+				pauseFact,
+			},
+			want: 2,
+		},
+		{
+			name: "non-quota approval system wake does not increment streak",
+			facts: []QuotaFactRecord{
+				{ExecutionStatus: "running"},
+				{ExecutionStatus: "waiting_for_approval", ReasonCode: "pending_approval"},
+				legacyResumeFact,
+				pauseFact,
+			},
+			want: 0,
+		},
+		{
+			name: "human or meta message resets consecutive streak",
+			facts: []QuotaFactRecord{
+				{ExecutionStatus: "running"},
+				pauseFact, taggedResumeFact,
+				pauseFact, taggedResumeFact,
+				pauseFact,
+				{ExecutionStatus: "running", ReasonCode: TaskInputMetaMessage},
+				pauseFact, taggedResumeFact,
+				pauseFact,
+			},
+			want: 1,
+		},
+		{
+			name: "succeeded turn resets consecutive streak",
+			facts: []QuotaFactRecord{
+				{ExecutionStatus: "running"},
+				pauseFact, taggedResumeFact,
+				pauseFact, taggedResumeFact,
+				{ExecutionStatus: "idle", ReasonCode: "run_succeeded"},
+				{ExecutionStatus: "running", ReasonCode: TaskInputMetaMessage},
+				pauseFact,
+			},
+			want: 0,
+		},
+		{
+			name: "non-quota failure resets consecutive streak",
+			facts: []QuotaFactRecord{
+				{ExecutionStatus: "running"},
+				pauseFact, taggedResumeFact,
+				pauseFact, taggedResumeFact,
+				{ExecutionStatus: "failed", ReasonCode: "agent_run_failed"},
+				{ExecutionStatus: "running", ReasonCode: TaskInputMetaMessage},
+				pauseFact,
+			},
+			want: 0,
+		},
+		{
+			name: "escalation preserves count without incrementing",
+			facts: []QuotaFactRecord{
+				{ExecutionStatus: "running"},
+				pauseFact, taggedResumeFact,
+				pauseFact, taggedResumeFact,
+				pauseFact,
+				{ExecutionStatus: "idle", ReasonCode: QuotaResumeLimitReasonCode},
+			},
+			want: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CountConsecutiveAutoQuotaResumes(tc.facts); got != tc.want {
+				t.Fatalf("CountConsecutiveAutoQuotaResumes() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLatestQuotaRuntimeAndFilter(t *testing.T) {
+	facts := []QuotaFactRecord{
+		{ExecutionStatus: "idle", ReasonCode: QuotaStopReasonCode, Payload: []byte(`{"runtime":"claude"}`)},
+		{ExecutionStatus: "running", ReasonCode: TaskInputSystem, Payload: []byte(`{"quota_auto_resume":true,"runtime":"ignored"}`)},
+		{ExecutionStatus: "idle", ReasonCode: QuotaStopReasonCode, Payload: []byte(`{"runtime":"Antigravity"}`)},
+		{ExecutionStatus: "idle", ReasonCode: "run_succeeded", Payload: []byte(`{"runtime":"codex"}`)},
+	}
+	if got := LatestQuotaRuntime(facts); got != "antigravity" {
+		t.Fatalf("LatestQuotaRuntime = %q, want antigravity", got)
+	}
+	if got := LatestQuotaRuntime([]QuotaFactRecord{{ReasonCode: QuotaStopReasonCode, Payload: []byte(`not-json`)}}); got != "" {
+		t.Fatalf("LatestQuotaRuntime(invalid json) = %q, want empty", got)
+	}
+
+	if !quotaRuntimeMatchesFilter("claude", "") || !quotaRuntimeMatchesFilter("", "claude") {
+		t.Fatal("empty runtime or empty filter must match")
+	}
+	if !quotaRuntimeMatchesFilter("Claude", "claude") {
+		t.Fatal("matching runtimes must match case-insensitively")
+	}
+	if quotaRuntimeMatchesFilter("claude", "codex") {
+		t.Fatal("mismatched runtimes must not match")
+	}
+}
+
+func TestFormatQuotaEscalatedWaitReason(t *testing.T) {
+	named := FormatQuotaEscalatedWaitReason("claude", MaxAutoQuotaResumes)
+	if !strings.Contains(named, "6 consecutive attempts") || !strings.Contains(named, "Claude") || !strings.Contains(named, "manual intervention") {
+		t.Fatalf("FormatQuotaEscalatedWaitReason(claude) = %q", named)
+	}
+	if utf8.RuneCountInString(named) > maxQuotaWaitReasonRunes {
+		t.Fatalf("reason exceeds %d runes", maxQuotaWaitReasonRunes)
+	}
+
+	generic := FormatQuotaEscalatedWaitReason("", 0)
+	if !strings.Contains(generic, "6 consecutive attempts") || !strings.Contains(generic, "manual intervention") {
+		t.Fatalf("FormatQuotaEscalatedWaitReason(empty, 0) = %q", generic)
 	}
 }

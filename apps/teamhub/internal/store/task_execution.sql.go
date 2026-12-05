@@ -743,6 +743,104 @@ func (q *Queries) InsertTaskRuntimeCleanupEffect(ctx context.Context, arg Insert
 	return result.RowsAffected(), nil
 }
 
+const listQuotaWaitingTasksForWatchdog = `-- name: ListQuotaWaitingTasksForWatchdog :many
+SELECT item.id AS task_id,
+       item.tenant_id,
+       item.title,
+       item.task_execution_generation::bigint AS generation,
+       item.task_execution_revision::bigint AS execution_revision,
+       COALESCE(item.wait_reason, '')::text AS wait_reason,
+       item.task_execution_updated_at,
+       item.updated_at,
+       latest_fact.payload AS latest_quota_fact_payload,
+       latest_fact.created_at AS latest_quota_fact_created_at,
+       active_routine.next_run_at AS active_routine_next_run_at
+FROM work_items item
+LEFT JOIN LATERAL (
+  SELECT fact.payload, fact.created_at
+  FROM task_execution_facts fact
+  WHERE fact.task_id=item.id
+    AND fact.tenant_id=item.tenant_id
+    AND fact.generation=item.task_execution_generation
+    AND fact.reason_code='quota_rate_limited'
+  ORDER BY fact.execution_revision DESC
+  LIMIT 1
+) latest_fact ON true
+LEFT JOIN LATERAL (
+  SELECT reminder.next_run_at
+  FROM room_reminders reminder
+  JOIN rooms room
+    ON room.id=reminder.room_id
+   AND room.tenant_id=reminder.tenant_id
+   AND room.deleted_at IS NULL
+  WHERE reminder.tenant_id=item.tenant_id
+    AND reminder.cadence_kind='once_wait'
+    AND reminder.enabled
+    AND reminder.wait_event_source='quota_reset'
+    AND reminder.wait_event_key=lower(item.id)
+  ORDER BY reminder.next_run_at ASC NULLS LAST, reminder.id ASC
+  LIMIT 1
+) active_routine ON true
+WHERE item.kind='task'
+  AND item.archived_at IS NULL
+  AND item.state='waiting'
+  AND item.wake_source='quota_reset'
+  AND item.task_execution_generation IS NOT NULL
+  AND item.task_execution_status='idle'
+ORDER BY COALESCE(item.task_execution_updated_at, item.updated_at) ASC, item.id ASC
+LIMIT $1::int
+`
+
+type ListQuotaWaitingTasksForWatchdogRow struct {
+	TaskID                   string             `json:"task_id"`
+	TenantID                 string             `json:"tenant_id"`
+	Title                    string             `json:"title"`
+	Generation               int64              `json:"generation"`
+	ExecutionRevision        int64              `json:"execution_revision"`
+	WaitReason               string             `json:"wait_reason"`
+	TaskExecutionUpdatedAt   pgtype.Timestamptz `json:"task_execution_updated_at"`
+	UpdatedAt                pgtype.Timestamptz `json:"updated_at"`
+	LatestQuotaFactPayload   []byte             `json:"latest_quota_fact_payload"`
+	LatestQuotaFactCreatedAt pgtype.Timestamptz `json:"latest_quota_fact_created_at"`
+	ActiveRoutineNextRunAt   pgtype.Timestamptz `json:"active_routine_next_run_at"`
+}
+
+// Lists non-archived managed Tasks currently paused in waiting state for a
+// subscription quota reset, along with the latest quota-pause fact payload
+// and any active once_wait Routine schedule, so the watchdog can recover
+// overdue Tasks safely without relying on a live Routine or River job.
+func (q *Queries) ListQuotaWaitingTasksForWatchdog(ctx context.Context, batchLimit int32) ([]ListQuotaWaitingTasksForWatchdogRow, error) {
+	rows, err := q.db.Query(ctx, listQuotaWaitingTasksForWatchdog, batchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListQuotaWaitingTasksForWatchdogRow{}
+	for rows.Next() {
+		var i ListQuotaWaitingTasksForWatchdogRow
+		if err := rows.Scan(
+			&i.TaskID,
+			&i.TenantID,
+			&i.Title,
+			&i.Generation,
+			&i.ExecutionRevision,
+			&i.WaitReason,
+			&i.TaskExecutionUpdatedAt,
+			&i.UpdatedAt,
+			&i.LatestQuotaFactPayload,
+			&i.LatestQuotaFactCreatedAt,
+			&i.ActiveRoutineNextRunAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listTaskAttempts = `-- name: ListTaskAttempts :many
 SELECT id, task_id, tenant_id, generation, attempt_number, runtime_generation_key, status, current_input_revision, deadline_at, stop_reason_code, created_at, updated_at, finished_at FROM task_attempts
 WHERE task_id=$1 AND generation=$2
