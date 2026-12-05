@@ -148,8 +148,7 @@ func defaultLoadLiveStudioSnapshot(
 	a *App,
 	accountID, tenantID, humanActorID string,
 ) (httpapi.LiveStudioSnapshotResponse, error) {
-	svc := studio.New(a.pool, a.needsYouInbox, a.logger)
-	return svc.Snapshot(ctx, accountID, tenantID, humanActorID)
+	return a.liveStudioService().Snapshot(ctx, accountID, tenantID, humanActorID)
 }
 
 func defaultLoadLiveStudioTimelapse(
@@ -159,6 +158,5 @@ func defaultLoadLiveStudioTimelapse(
 	windowStart, windowEnd time.Time,
 	redact bool,
 ) (httpapi.LiveStudioTimelapseResponse, error) {
-	svc := studio.New(a.pool, a.needsYouInbox, a.logger)
-	return svc.Timelapse(ctx, accountID, tenantID, humanActorID, windowStart, windowEnd, redact)
+	return a.liveStudioService().Timelapse(ctx, accountID, tenantID, humanActorID, windowStart, windowEnd, redact)
 }
