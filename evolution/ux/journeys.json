@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "rubric_dimensions": [
+    "hierarchy_clarity",
+    "signal_to_noise",
+    "visual_consistency",
+    "affordance_discoverability",
+    "task_completion_clarity"
+  ],
+  "journeys": [
+    {
+      "id": "room-send-and-reply",
+      "name": "Room Send and Reply",
+      "feature_area": "rooms-and-messaging",
+      "route_entry": "/t/:tenantId/rooms/:roomId/chat",
+      "verify_feature_doc": ".agents/skills/verify/features/rooms-and-messaging.md",
+      "max_steps_budget": 6,
+      "max_duration_ms_budget": 12000,
+      "require_keyboard_reachable": true,
+      "require_zero_console_errors": true,
+      "require_zero_a11y_critical": true,
+      "rubric_focus": [
+        "hierarchy_clarity",
+        "signal_to_noise",
+        "task_completion_clarity"
+      ]
+    },
+    {
+      "id": "task-delegate-and-inspect",
+      "name": "Task Delegate and Inspect",
+      "feature_area": "work-items-dashboard",
+      "route_entry": "/t/:tenantId/rooms/:roomId/hand-off",
+      "verify_feature_doc": ".agents/skills/verify/features/work-items-dashboard.md",
+      "max_steps_budget": 8,
+      "max_duration_ms_budget": 18000,
+      "require_keyboard_reachable": true,
+      "require_zero_console_errors": true,
+      "require_zero_a11y_critical": true,
+      "rubric_focus": [
+        "affordance_discoverability",
+        "hierarchy_clarity",
+        "task_completion_clarity"
+      ]
+    },
+    {
+      "id": "approval-card-decision",
+      "name": "Approval Card Decision",
+      "feature_area": "rooms-and-messaging",
+      "route_entry": "/t/:tenantId/rooms/:roomId/chat",
+      "verify_feature_doc": ".agents/skills/verify/features/rooms-and-messaging.md",
+      "max_steps_budget": 5,
+      "max_duration_ms_budget": 10000,
+      "require_keyboard_reachable": true,
+      "require_zero_console_errors": true,
+      "require_zero_a11y_critical": true,
+      "rubric_focus": [
+        "signal_to_noise",
+        "affordance_discoverability",
+        "task_completion_clarity"
+      ]
+    },
+    {
+      "id": "collaborative-document-edit-save",
+      "name": "Collaborative Document Edit and Save",
+      "feature_area": "documents-and-library",
+      "route_entry": "/t/:tenantId/documents/:documentId",
+      "verify_feature_doc": ".agents/skills/verify/features/documents-and-library.md",
+      "max_steps_budget": 8,
+      "max_duration_ms_budget": 20000,
+      "require_keyboard_reachable": true,
+      "require_zero_console_errors": true,
+      "require_zero_a11y_critical": true,
+      "rubric_focus": [
+        "visual_consistency",
+        "hierarchy_clarity",
+        "task_completion_clarity"
+      ]
+    },
+    {
+      "id": "global-search-jump-thread",
+      "name": "Global Search and Jump to Thread",
+      "feature_area": "navigation-search-and-settings",
+      "route_entry": "/t/:tenantId/jump",
+      "verify_feature_doc": ".agents/skills/verify/features/navigation-search-and-settings.md",
+      "max_steps_budget": 5,
+      "max_duration_ms_budget": 10000,
+      "require_keyboard_reachable": true,
+      "require_zero_console_errors": true,
+      "require_zero_a11y_critical": true,
+      "rubric_focus": [
+        "affordance_discoverability",
+        "signal_to_noise",
+        "hierarchy_clarity"
+      ]
+    },
+    {
+      "id": "work-items-triage-and-filter",
+      "name": "Work Items Triage and Filter",
+      "feature_area": "work-items-dashboard",
+      "route_entry": "/t/:tenantId/dashboard",
+      "verify_feature_doc": ".agents/skills/verify/features/work-items-dashboard.md",
+      "max_steps_budget": 9,
+      "max_duration_ms_budget": 18000,
+      "require_keyboard_reachable": true,
+      "require_zero_console_errors": true,
+      "require_zero_a11y_critical": true,
+      "rubric_focus": [
+        "hierarchy_clarity",
+        "signal_to_noise",
+        "visual_consistency"
+      ]
+    },
+    {
+      "id": "proactive-rules-and-look-around",
+      "name": "Proactive Rules and Look Around",
+      "feature_area": "proactive-rules",
+      "route_entry": "/t/:tenantId/settings/my-rules",
+      "verify_feature_doc": ".agents/skills/verify/features/proactive-rules.md",
+      "max_steps_budget": 9,
+      "max_duration_ms_budget": 20000,
+      "require_keyboard_reachable": true,
+      "require_zero_console_errors": true,
+      "require_zero_a11y_critical": true,
+      "rubric_focus": [
+        "signal_to_noise",
+        "affordance_discoverability",
+        "visual_consistency"
+      ]
+    },
+    {
+      "id": "local-models-and-mobile-pairing",
+      "name": "Local Models and Mobile Pairing",
+      "feature_area": "navigation-search-and-settings",
+      "route_entry": "/t/:tenantId/settings/models",
+      "verify_feature_doc": ".agents/skills/verify/features/navigation-search-and-settings.md",
+      "max_steps_budget": 10,
+      "max_duration_ms_budget": 22000,
+      "require_keyboard_reachable": true,
+      "require_zero_console_errors": true,
+      "require_zero_a11y_critical": true,
+      "rubric_focus": [
+        "affordance_discoverability",
+        "visual_consistency",
+        "task_completion_clarity"
+      ]
+    }
+  ]
+}
