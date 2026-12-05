@@ -170,7 +170,7 @@ func findPendingDecision(items []state.PendingDecisionItem, decisionID string) (
 }
 
 func (ctl *Controller) triageFocusedCard(card api.DecisionRequestedMessageCard) edgemodel.DecisionTriageResult {
-	key := fmt.Sprintf("%s:%d:%s", card.DecisionID, card.Version, card.Status)
+	key := fmt.Sprintf("%s:%d:%s:%s", card.DecisionID, card.Version, card.Status, i18n.ActiveLocale())
 	ctl.mu.Lock()
 	if ctl.focusTriageKey == key && ctl.focusTriage != nil {
 		res := *ctl.focusTriage
@@ -315,6 +315,21 @@ func (ctl *Controller) viewApprovalFocusBody(c *ui.Context, snap state.Snapshot)
 	if m.Width >= 669 && contentMaxW == 0 {
 		contentMaxW = m.ReadableMaxWidth
 	}
+	narrowHeader := m.Width > 0 && m.Width < 360
+	titleSize := float32(20)
+	if m.Width > 0 && m.Width < 380 {
+		titleSize = 18
+	}
+	availCardInnerW := m.Width
+	if contentMaxW > 0 && (availCardInnerW <= 0 || contentMaxW < availCardInnerW) {
+		availCardInnerW = contentMaxW
+	}
+	if availCardInnerW > 0 {
+		availCardInnerW -= 60 // outer padding (32) + card horizontal padding (28)
+		if availCardInnerW < 180 {
+			availCardInnerW = 180
+		}
+	}
 
 	var triage *edgemodel.DecisionTriageResult
 	if found {
@@ -329,14 +344,19 @@ func (ctl *Controller) viewApprovalFocusBody(c *ui.Context, snap state.Snapshot)
 					// Header row with title, optional Open Room button, and Close button.
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
 						ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-							ui.Text(c, i18n.T("handoff.approval.title")).FontSize(20).FontWeight(700).
+							ui.Text(c, i18n.T("handoff.approval.title")).FontSize(titleSize).FontWeight(700).
 								LetterSpacing(-0.35).TextColor(t.Text).MaxLines(1)
 							if found && strings.TrimSpace(item.RoomName) != "" {
 								ui.Text(c, item.RoomName).FontSize(12.5).TextColor(t.TextMuted).MaxLines(1)
 							}
 						})
 						if effectiveRoomID != "" && ctl.nav.OnOpenRoom != nil {
-							rmBtn := components.CompactSecondaryButton(c, i18n.T("handoff.approval.open_room"), theme.IconRooms, false)
+							var rmBtn ui.Element
+							if narrowHeader {
+								rmBtn = components.CompactIconButton(c, i18n.T("handoff.approval.open_room"), theme.IconRooms, false)
+							} else {
+								rmBtn = components.CompactSecondaryButton(c, i18n.T("handoff.approval.open_room"), theme.IconRooms, false)
+							}
 							if rmBtn.Clicked() {
 								components.HapticLight()
 								ctl.CloseApprovalFocus()
@@ -366,7 +386,7 @@ func (ctl *Controller) viewApprovalFocusBody(c *ui.Context, snap state.Snapshot)
 					}
 
 					// Traffic-light Edge Risk Triage banner (<500ms).
-					ctl.viewApprovalRiskBanner(c, *triage)
+					ctl.viewApprovalRiskBanner(c, *triage, availCardInnerW)
 
 					// Decision summary card header.
 					card := item.Card
@@ -397,11 +417,11 @@ func (ctl *Controller) viewApprovalFocusBody(c *ui.Context, snap state.Snapshot)
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 								components.StatusDotPill(c, i18n.T("handoff.approval.details_inspected"), components.ToneInfo)
 							})
-							ctl.viewDecisionFullDetails(c, card)
+							ctl.viewDecisionFullDetails(c, card, availCardInnerW)
 						}
 					} else {
 						// Green & Yellow decisions show structured details directly.
-						ctl.viewDecisionFullDetails(c, card)
+						ctl.viewDecisionFullDetails(c, card, availCardInnerW)
 					}
 				})
 			})
@@ -415,31 +435,31 @@ func (ctl *Controller) viewApprovalFocusBody(c *ui.Context, snap state.Snapshot)
 					if errMsg != "" {
 						components.StatusBanner(c, components.ToneDanger, errMsg, "", nil)
 					}
-					ctl.viewApprovalFocusDock(c, item, *triage, inspected, authBusy, busyAction)
+					ctl.viewApprovalFocusDock(c, item, *triage, inspected, authBusy, busyAction, m.Width)
 				})
 			})
 		}
 	})
 }
 
-func (ctl *Controller) viewApprovalRiskBanner(c *ui.Context, res edgemodel.DecisionTriageResult) {
+func (ctl *Controller) viewApprovalRiskBanner(c *ui.Context, res edgemodel.DecisionTriageResult, availW float32) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 
-	tone := components.ToneSuccess
 	title := i18n.T("handoff.approval.risk_safe_title")
 	bg := ex.OKTint
+	fg := t.Success
 	borderCol := t.Success.Alpha(0.35)
 	switch res.Risk {
 	case edgemodel.RiskHigh:
-		tone = components.ToneDanger
 		title = i18n.T("handoff.approval.risk_high_title")
 		bg = ex.DangerTint
+		fg = t.Danger
 		borderCol = t.Danger.Alpha(0.45)
 	case edgemodel.RiskReview:
-		tone = components.ToneWarning
 		title = i18n.T("handoff.approval.risk_review_title")
 		bg = ex.WarnTint
+		fg = t.Warning
 		borderCol = t.Warning.Alpha(0.40)
 	}
 
@@ -448,12 +468,26 @@ func (ctl *Controller) viewApprovalRiskBanner(c *ui.Context, res edgemodel.Decis
 		ms = 1
 	}
 
-	ui.Column(c).FillWidth().Padding(12, 14).Radius(16).Background(bg).Border(1, borderCol).Gap(6).
+	ui.Column(c).FillWidth().Padding(12, 14).Radius(16).Background(bg).Border(1, borderCol).Gap(6).Clip().
 		Role(ui.RoleStatus).Label(i18n.Tf("edge.triage.a11y", map[string]any{"risk": title})).Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
-			components.StatusDotPill(c, title, tone)
+		ui.Row(c).FillWidth().Wrap().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).Children(func() {
+			// Render the risk capsule on opaque t.Surface rather than double-tinting
+			// over the tinted banner so semantic risk text stays >= WCAG AA in both themes.
+			pill := ui.Row(c).Padding(4, 10).Radius(12).Background(t.Surface).
+				AlignItems(ui.Center).Gap(6).Clip().
+				Role(ui.RoleStatus).Label(title)
+			if availW > 0 {
+				pill.MaxWidth(availW)
+			}
+			pill.Children(func() {
+				ui.Box(c).Size(6, 6).Radius(3).Background(fg).Shrink(0)
+				txt := ui.Text(c, title).FontSize(11.5).FontWeight(600).LineHeight(1.25).TextColor(fg)
+				if availW > 40 {
+					txt.MaxWidth(availW - 32)
+				}
+			})
 			ui.Text(c, i18n.Tf("edge.triage.meta", map[string]any{"ms": ms})).
-				FontSize(11).FontWeight(500).TextColor(ex.TextSubtle).NoWrap()
+				FontSize(11).FontWeight(500).TextColor(t.TextMuted).NoWrap()
 		})
 		if res.Risk == edgemodel.RiskHigh {
 			ui.Text(c, i18n.T("handoff.approval.risk_high_guard")).
@@ -472,7 +506,42 @@ func (ctl *Controller) viewApprovalRiskBanner(c *ui.Context, res edgemodel.Decis
 	})
 }
 
-func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionRequestedMessageCard) {
+func runtimePermissionKindLabel(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "code":
+		return i18n.T("decision.runtime_kind.code")
+	case "shell":
+		return i18n.T("decision.runtime_kind.shell")
+	case "browser":
+		return i18n.T("decision.runtime_kind.browser")
+	case "network":
+		return i18n.T("decision.runtime_kind.network")
+	case "file":
+		return i18n.T("decision.runtime_kind.file")
+	case "computer_use":
+		return i18n.T("decision.runtime_kind.computer_use")
+	default:
+		return strings.TrimSpace(kind)
+	}
+}
+
+func viewWrappedDetailPill(c *ui.Context, label string, maxW float32) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	pill := ui.Row(c).Padding(4, 9).Radius(12).Background(ex.InfoTint).
+		AlignItems(ui.Center).Clip().Role(ui.RoleStatus).Label(label)
+	if maxW > 0 {
+		pill.MaxWidth(maxW)
+	}
+	pill.Children(func() {
+		txt := ui.Text(c, label).FontSize(11.5).FontWeight(600).LineHeight(1.28).TextColor(ex.Info)
+		if maxW > 24 {
+			txt.MaxWidth(maxW - 18)
+		}
+	})
+}
+
+func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionRequestedMessageCard, availW float32) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 
@@ -501,7 +570,7 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 				pills = append(pills, i18n.Tf("decision.tool", map[string]any{"name": v.Tool}))
 			}
 			if v.Kind != "" {
-				pills = append(pills, v.Kind)
+				pills = append(pills, runtimePermissionKindLabel(v.Kind))
 			}
 			if v.ComputerApp != nil {
 				appLabel := strings.TrimSpace(v.ComputerApp.AppName)
@@ -750,13 +819,13 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 		return
 	}
 
-	box := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(12, 14).Gap(8)
+	box := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(12, 14).Gap(8).Clip()
 	components.ApplyCardElevation(box, t)
 	box.Children(func() {
 		if len(pills) > 0 {
 			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 				for _, p := range pills {
-					components.StatusPill(c, p, components.ToneInfo)
+					viewWrappedDetailPill(c, p, availW)
 				}
 			})
 		}
@@ -764,9 +833,13 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 			ui.Text(c, blk).FontSize(13).LineHeight(1.4).TextColor(t.Text)
 		}
 		for i, cb := range codeBlocks {
-			ui.Column(c.Key(fmt.Sprintf("code_%d", i))).FillWidth().Padding(10, 12).Radius(12).Background(ex.MutedBg).Gap(4).Children(func() {
+			codeWell := ui.Column(c.Key(fmt.Sprintf("code_%d", i))).FillWidth().Padding(10, 12).Radius(12).Background(ex.MutedBg).Gap(4).Clip()
+			if t.Dark {
+				codeWell.Border(0.5, ex.SubtleBorder)
+			}
+			codeWell.Children(func() {
 				if cb.Label != "" {
-					ui.Text(c, cb.Label).FontSize(11).FontWeight(600).TextColor(ex.TextSubtle)
+					ui.Text(c, cb.Label).FontSize(11).FontWeight(600).TextColor(t.TextMuted)
 				}
 				// Render untruncated monospace payload so security-critical lines are never hidden.
 				ui.Text(c, cb.Body).Font("monospace").FontSize(12).LineHeight(1.38).TextColor(t.Text)
@@ -781,16 +854,22 @@ func (ctl *Controller) viewApprovalFocusDock(
 	triage edgemodel.DecisionTriageResult,
 	inspected, authBusy bool,
 	busyAction string,
+	viewportW float32,
 ) {
 	busy := authBusy || busyAction != ""
+	stackHighRisk := triage.Risk == edgemodel.RiskHigh && viewportW > 0 && viewportW < 370
 
-	ui.Row(c).FillWidth().Gap(8).Children(func() {
+	renderButtons := func() {
 		if triage.Risk == edgemodel.RiskHigh {
 			if !inspected {
 				// Anti-blind-approve: primary dock CTA is directly tappable on small screens,
 				// but ONLY expands full details — never submits approval or biometrics!
 				inspectBtn := components.PrimaryTouchButton(c, i18n.T("handoff.approval.inspect_btn"), busy)
-				inspectBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
+				if stackHighRisk {
+					inspectBtn.FillWidth().MinHeight(approvalDockButtonMinH)
+				} else {
+					inspectBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
+				}
 				if inspectBtn.Clicked() && !busy {
 					components.HapticLight()
 					ctl.mu.Lock()
@@ -805,7 +884,11 @@ func (ctl *Controller) viewApprovalFocusDock(
 					approveLbl = i18n.T("decision.approving")
 				}
 				verifyBtn := components.PrimaryTouchButton(c, approveLbl, busy)
-				verifyBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
+				if stackHighRisk {
+					verifyBtn.FillWidth().MinHeight(approvalDockButtonMinH)
+				} else {
+					verifyBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
+				}
 				if verifyBtn.Clicked() && !busy {
 					components.HapticWarning()
 					ctl.triggerHighRiskBiometricApprove(item)
@@ -829,12 +912,22 @@ func (ctl *Controller) viewApprovalFocusDock(
 			denyLbl = i18n.T("decision.denying")
 		}
 		denyBtn := components.DangerTouchButton(c, denyLbl, busy)
-		denyBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
+		if stackHighRisk {
+			denyBtn.FillWidth().MinHeight(approvalDockButtonMinH)
+		} else {
+			denyBtn.Grow(1).Basis(0).MinHeight(approvalDockButtonMinH)
+		}
 		if denyBtn.Clicked() && !busy {
 			components.HapticWarning()
 			ctl.submitFocusedDecision(item, "deny")
 		}
-	})
+	}
+
+	if stackHighRisk {
+		ui.Column(c).FillWidth().Gap(8).Children(renderButtons)
+		return
+	}
+	ui.Row(c).FillWidth().Gap(8).Children(renderButtons)
 }
 
 func (ctl *Controller) triggerHighRiskBiometricApprove(item state.PendingDecisionItem) {

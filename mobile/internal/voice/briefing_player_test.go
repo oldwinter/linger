@@ -666,3 +666,158 @@ func TestBriefingPlayerAudioCacheLRUBudgetAndOversizedBase64Guard(t *testing.T) 
 		t.Fatalf("expected oversized inline AudioBase64 rejected pre-decode, got snap=%+v", snap)
 	}
 }
+
+func TestBriefingPlayerAntiDoubleTriggerAndHostResetCancellation(t *testing.T) {
+	srv, err := testutil.NewFakeServer(true)
+	if err != nil {
+		t.Fatalf("NewFakeServer: %v", err)
+	}
+	defer srv.Close()
+
+	cl, err := api.NewClient(api.ClientConfig{
+		BaseURL:        srv.URL,
+		Mode:           api.AuthModeCompanion,
+		Token:          srv.ValidToken,
+		TLSFingerprint: srv.Fingerprint,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	defer cl.Close()
+
+	audio := &briefingFakeAudio{}
+	player := voice.NewBriefingPlayer(voice.BriefingPlayerDeps{
+		Client:        func() *api.Client { return cl },
+		TenantID:      func() string { return srv.TenantID },
+		Audio:         audio,
+		Permissions:   &briefingFakePerm{status: voice.PermissionGranted},
+		ChunkInterval: 5 * time.Millisecond,
+	})
+	defer player.Close()
+
+	ctx := context.Background()
+	sess := srv.SeedBriefingSession(api.BriefingStyleDuo, true)
+	player.SetSession(&sess)
+
+	// 1. Rapid double-tap on Generate while first generation is in flight -> second returns ErrBriefingBusy.
+	genStarted := make(chan struct{}, 1)
+	genRelease := make(chan struct{})
+	srv.SetBeforeServe(func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/voice-companion/briefings/generate" {
+			select {
+			case genStarted <- struct{}{}:
+			default:
+			}
+			<-genRelease
+		}
+		return false
+	})
+	var genWG sync.WaitGroup
+	genWG.Add(1)
+	go func() {
+		defer genWG.Done()
+		_, _ = player.Generate(ctx, api.BriefingStyleDuo)
+	}()
+	<-genStarted
+	if _, err := player.Generate(ctx, api.BriefingStyleSolo); !errors.Is(err, voice.ErrBriefingBusy) {
+		close(genRelease)
+		genWG.Wait()
+		t.Fatalf("expected ErrBriefingBusy on concurrent Generate, got %v", err)
+	}
+	close(genRelease)
+	genWG.Wait()
+	srv.SetBeforeServe(nil)
+
+	// 2. Rapid double-tap on StartVoiceBargeIn & CommitVoiceBargeIn + chapter seek guard while recording.
+	if err := player.StartVoiceBargeIn(ctx); err != nil {
+		t.Fatalf("StartVoiceBargeIn: %v", err)
+	}
+	if err := player.StartVoiceBargeIn(ctx); !errors.Is(err, voice.ErrBriefingBusy) {
+		t.Fatalf("expected ErrBriefingBusy on duplicate StartVoiceBargeIn, got %v", err)
+	}
+	if err := player.NextChapter(ctx); !errors.Is(err, voice.ErrBriefingBusy) {
+		t.Fatalf("expected ErrBriefingBusy on NextChapter during voice barge-in recording, got %v", err)
+	}
+	tone := make([]float32, voice.FrameSamples)
+	for i := range tone {
+		tone[i] = 0.3
+	}
+	audio.Capture().ch <- voice.AudioFrame{Samples: tone, SampleRate: voice.SampleRate, Channels: 1}
+	waitPlayerCond(t, 2*time.Second, func() bool {
+		return player.Snapshot().RecordingDurationMs > 0
+	})
+
+	transStarted := make(chan struct{}, 1)
+	transRelease := make(chan struct{})
+	srv.SetBeforeServe(func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/voice-companion/audio/transcribe" {
+			select {
+			case transStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-transRelease:
+			case <-r.Context().Done():
+			}
+		}
+		return false
+	})
+	var commitErr error
+	var commitWG sync.WaitGroup
+	commitWG.Add(1)
+	go func() {
+		defer commitWG.Done()
+		_, commitErr = player.CommitVoiceBargeIn(ctx, "en")
+	}()
+	<-transStarted
+
+	// Second rapid CommitVoiceBargeIn must return ErrBriefingBusy and NEVER clobber with EMPTY_RECORDING.
+	if _, err := player.CommitVoiceBargeIn(ctx, "en"); !errors.Is(err, voice.ErrBriefingBusy) {
+		close(transRelease)
+		commitWG.Wait()
+		t.Fatalf("expected ErrBriefingBusy on duplicate CommitVoiceBargeIn, got %v", err)
+	}
+	if st := player.Snapshot(); st.Status != voice.BriefingStatusSubmittingBargeIn || st.ErrorCode != "" {
+		close(transRelease)
+		commitWG.Wait()
+		t.Fatalf("duplicate CommitVoiceBargeIn corrupted in-flight barge-in state: %+v", st)
+	}
+	close(transRelease)
+	commitWG.Wait()
+	srv.SetBeforeServe(nil)
+	if commitErr != nil {
+		t.Fatalf("first CommitVoiceBargeIn failed unexpectedly: %v", commitErr)
+	}
+
+	// 3. ResetForHostChange mid-SubmitBargeIn must cancel in-flight request and never leak stale receipt.
+	bargeStarted := make(chan struct{}, 1)
+	bargeRelease := make(chan struct{})
+	srv.SetBeforeServe(func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/barge-in") {
+			select {
+			case bargeStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-bargeRelease:
+			case <-r.Context().Done():
+			}
+		}
+		return false
+	})
+	var resetWG sync.WaitGroup
+	resetWG.Add(1)
+	go func() {
+		defer resetWG.Done()
+		_, _ = player.SubmitBargeIn(ctx, "Stale host utterance")
+	}()
+	<-bargeStarted
+	player.ResetForHostChange()
+	close(bargeRelease)
+	resetWG.Wait()
+	srv.SetBeforeServe(nil)
+
+	if st := player.Snapshot(); st.Receipt != nil || st.Status != voice.BriefingStatusIdle {
+		t.Fatalf("ResetForHostChange leaked stale barge-in receipt or status: %+v", st)
+	}
+}

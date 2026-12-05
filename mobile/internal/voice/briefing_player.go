@@ -53,6 +53,8 @@ var (
 	ErrEmptyBargeInRecording = errors.New("voice: empty barge-in audio recording")
 	// ErrEmptyBargeInTranscript indicates local ASR returned an empty transcript.
 	ErrEmptyBargeInTranscript = errors.New("voice: empty barge-in transcript")
+	// ErrBriefingBusy indicates a duplicate briefing generation, capture, or barge-in is already in flight.
+	ErrBriefingBusy = errors.New("voice: briefing operation already in progress")
 )
 
 // NextBriefingPlaybackRate cycles 1.0x -> 1.25x -> 1.5x -> 2.0x -> 0.75x -> 1.0x.
@@ -171,7 +173,8 @@ type BriefingPlayer struct {
 	ackPlay   AudioPlayback
 	ackWG     sync.WaitGroup
 
-	// Active Voice Barge-In microphone capture state.
+	// Active Voice Barge-In microphone capture & submission state.
+	recStarting   bool
 	recGen        uint64
 	recCancel     context.CancelFunc
 	recCapture    AudioCapture
@@ -179,6 +182,8 @@ type BriefingPlayer struct {
 	recSampleRate int
 	recDone       chan struct{}
 	recWG         sync.WaitGroup
+	bargeInGen    uint64
+	bargeInCancel context.CancelFunc
 
 	// Lifecycle context for fire-and-forget playback state syncs.
 	baseCtx    context.Context
@@ -388,6 +393,10 @@ func (p *BriefingPlayer) Refresh(ctx context.Context) error {
 		p.mu.Unlock()
 		return context.Canceled
 	}
+	if p.snap.ContextLoading {
+		p.mu.Unlock()
+		return nil
+	}
 	p.snap.ContextLoading = true
 	p.snap.HostOffline = false
 	p.snap.ErrorCode = ""
@@ -535,15 +544,14 @@ func (p *BriefingPlayer) Generate(ctx context.Context, style string) (api.Briefi
 		return api.BriefingSessionView{}, ErrBriefingHostOffline
 	}
 
-	cleanupPlay, cleanupAck, cleanupRec := p.stopAllActiveHandles()
-	cleanupPlay()
-	cleanupAck()
-	cleanupRec()
-
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return api.BriefingSessionView{}, context.Canceled
+	}
+	if p.snap.Generating {
+		p.mu.Unlock()
+		return api.BriefingSessionView{}, ErrBriefingBusy
 	}
 	p.snap.Generating = true
 	p.snap.HostOffline = false
@@ -551,6 +559,11 @@ func (p *BriefingPlayer) Generate(ctx context.Context, style string) (api.Briefi
 	p.snap.ErrorMessage = ""
 	existingCtx := p.snap.Context
 	p.mu.Unlock()
+
+	cleanupPlay, cleanupAck, cleanupRec := p.stopAllActiveHandles()
+	cleanupPlay()
+	cleanupAck()
+	cleanupRec()
 	p.notify()
 
 	var ctxData api.BriefingContextResponse
@@ -748,6 +761,10 @@ func (p *BriefingPlayer) SelectChapter(ctx context.Context, chapterIndex int) er
 		p.mu.Unlock()
 		return ErrBriefingNoManifest
 	}
+	if p.snap.Status == BriefingStatusRecordingBargeIn || p.snap.Status == BriefingStatusSubmittingBargeIn {
+		p.mu.Unlock()
+		return ErrBriefingBusy
+	}
 	wasPlaying := p.snap.Status == BriefingStatusPlaying || p.snap.Status == BriefingStatusLoading
 	idx := clampChapterIndex(chapterIndex, len(p.snap.Manifest.Chapters))
 	ch := p.snap.Manifest.Chapters[idx]
@@ -808,6 +825,10 @@ func (p *BriefingPlayer) SeekMs(ctx context.Context, positionMs int64) error {
 	if p.snap.Manifest == nil || len(p.snap.Manifest.Chapters) == 0 {
 		p.mu.Unlock()
 		return ErrBriefingNoManifest
+	}
+	if p.snap.Status == BriefingStatusRecordingBargeIn || p.snap.Status == BriefingStatusSubmittingBargeIn {
+		p.mu.Unlock()
+		return ErrBriefingBusy
 	}
 	wasPlaying := p.snap.Status == BriefingStatusPlaying || p.snap.Status == BriefingStatusLoading
 	p.setGlobalPositionLocked(positionMs)
@@ -878,6 +899,23 @@ func (p *BriefingPlayer) DismissReceipt() {
 // StartVoiceBargeIn pauses playback immediately (<500ms), verifies microphone permission,
 // opens native audio capture, and begins recording a short spoken barge-in clip (capped at 60s).
 func (p *BriefingPlayer) StartVoiceBargeIn(ctx context.Context) error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return context.Canceled
+	}
+	if p.recStarting || p.snap.Status == BriefingStatusRecordingBargeIn || p.snap.Status == BriefingStatusSubmittingBargeIn {
+		p.mu.Unlock()
+		return ErrBriefingBusy
+	}
+	p.recStarting = true
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.recStarting = false
+		p.mu.Unlock()
+	}()
+
 	cleanupPlay, cleanupAck, cleanupRec := p.stopAllActiveHandles()
 	cleanupPlay()
 	cleanupAck()
@@ -888,6 +926,7 @@ func (p *BriefingPlayer) StartVoiceBargeIn(ctx context.Context) error {
 		p.mu.Unlock()
 		return context.Canceled
 	}
+	recGenBefore := p.recGen
 	p.snap.ErrorCode = ""
 	p.snap.ErrorMessage = ""
 	p.snap.HostOffline = false
@@ -926,7 +965,7 @@ func (p *BriefingPlayer) StartVoiceBargeIn(ctx context.Context) error {
 	}
 
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || p.recGen != recGenBefore {
 		p.mu.Unlock()
 		_ = capture.Close()
 		return context.Canceled
@@ -1050,13 +1089,35 @@ func (p *BriefingPlayer) CancelVoiceBargeIn() {
 // CommitVoiceBargeIn finalizes microphone recording, encodes PCM16 WAV, calls local ASR
 // (/v1/voice-companion/audio/transcribe), and hands off the transcript via SubmitBargeIn.
 func (p *BriefingPlayer) CommitVoiceBargeIn(ctx context.Context, language string) (BargeInReceipt, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return BargeInReceipt{}, context.Canceled
+	}
+	if p.snap.Status == BriefingStatusSubmittingBargeIn {
+		p.mu.Unlock()
+		return BargeInReceipt{}, ErrBriefingBusy
+	}
+	p.mu.Unlock()
+
 	cleanupRec, recDone := p.stopCaptureOnly()
 	cleanupRec()
 	if recDone != nil {
 		<-recDone
 	}
 
+	bargeCtx, cancel := context.WithCancel(ctx)
 	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		cancel()
+		return BargeInReceipt{}, context.Canceled
+	}
+	if p.snap.Status == BriefingStatusSubmittingBargeIn {
+		p.mu.Unlock()
+		cancel()
+		return BargeInReceipt{}, ErrBriefingBusy
+	}
 	samples := append([]float32(nil), p.recSamples...)
 	sampleRate := p.recSampleRate
 	if sampleRate <= 0 {
@@ -1074,41 +1135,64 @@ func (p *BriefingPlayer) CommitVoiceBargeIn(ctx context.Context, language string
 		p.snap.ErrorCode = "EMPTY_RECORDING"
 		p.snap.ErrorMessage = ""
 		p.mu.Unlock()
+		cancel()
 		p.notify()
 		return BargeInReceipt{}, ErrEmptyBargeInRecording
 	}
+	prevCancel := p.bargeInCancel
+	p.bargeInGen++
+	gen := p.bargeInGen
+	p.bargeInCancel = cancel
 	p.snap.Status = BriefingStatusSubmittingBargeIn
 	p.snap.HostOffline = false
 	p.snap.ErrorCode = ""
 	p.snap.ErrorMessage = ""
 	p.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	defer func() {
+		cancel()
+		p.mu.Lock()
+		if p.bargeInGen == gen {
+			p.bargeInCancel = nil
+		}
+		p.mu.Unlock()
+	}()
 	p.notify()
 
 	wavBytes, err := EncodeMonoWAV16(samples, sampleRate)
 	if err != nil {
-		p.failBargeIn(err, "ENCODE_WAV_FAILED")
+		p.failBargeInForGen(gen, err, "ENCODE_WAV_FAILED")
 		return BargeInReceipt{}, err
 	}
 
 	cl := p.client()
 	if cl == nil {
-		p.failBargeIn(ErrBriefingHostOffline, "")
+		p.failBargeInForGen(gen, ErrBriefingHostOffline, "")
 		return BargeInReceipt{}, ErrBriefingHostOffline
 	}
 
-	tr, err := cl.TranscribeCompanionAudio(ctx, api.CompanionAudioTranscribeRequest{
+	tr, err := cl.TranscribeCompanionAudio(bargeCtx, api.CompanionAudioTranscribeRequest{
 		AudioWAVBase64: base64.StdEncoding.EncodeToString(wavBytes),
 		Language:       strings.TrimSpace(language),
 		MimeType:       api.BriefingAudioFormatWAV,
 	})
 	if err != nil {
-		p.failBargeIn(err, "")
+		if bargeCtx.Err() != nil {
+			return BargeInReceipt{}, bargeCtx.Err()
+		}
+		p.failBargeInForGen(gen, err, "")
 		return BargeInReceipt{}, err
 	}
 
 	transcript := strings.TrimSpace(tr.Transcript)
 	if transcript == "" {
 		p.mu.Lock()
+		if p.closed || p.bargeInGen != gen {
+			p.mu.Unlock()
+			return BargeInReceipt{}, context.Canceled
+		}
 		if p.snap.Manifest != nil {
 			p.snap.Status = BriefingStatusPaused
 		} else {
@@ -1121,7 +1205,7 @@ func (p *BriefingPlayer) CommitVoiceBargeIn(ctx context.Context, language string
 		return BargeInReceipt{}, ErrEmptyBargeInTranscript
 	}
 
-	return p.SubmitBargeIn(ctx, transcript)
+	return p.submitBargeInWithGen(bargeCtx, gen, transcript)
 }
 
 // SubmitBargeIn sends an utterance (spoken transcript or typed text) to Another Me,
@@ -1132,13 +1216,52 @@ func (p *BriefingPlayer) SubmitBargeIn(ctx context.Context, utterance string) (B
 		return BargeInReceipt{}, errors.New("voice: barge-in utterance is empty")
 	}
 
-	cleanupPlay, cleanupAck, cleanupRec := p.stopAllActiveHandles()
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return BargeInReceipt{}, context.Canceled
+	}
+	if p.snap.Status == BriefingStatusSubmittingBargeIn {
+		p.mu.Unlock()
+		return BargeInReceipt{}, ErrBriefingBusy
+	}
+	p.snap.Status = BriefingStatusSubmittingBargeIn
+	p.snap.LastUtterance = utterance
+	p.snap.HostOffline = false
+	p.snap.ErrorCode = ""
+	p.snap.ErrorMessage = ""
+	bargeCtx, cancel := context.WithCancel(ctx)
+	prevCancel := p.bargeInCancel
+	p.bargeInGen++
+	gen := p.bargeInGen
+	p.bargeInCancel = cancel
+	p.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+	defer func() {
+		cancel()
+		p.mu.Lock()
+		if p.bargeInGen == gen {
+			p.bargeInCancel = nil
+		}
+		p.mu.Unlock()
+	}()
+
+	cleanupPlay, _, _ := p.stopPlaybackOnly()
+	cleanupAck := p.stopAckOnly()
+	cleanupRec, _ := p.stopCaptureOnly()
 	cleanupPlay()
 	cleanupAck()
 	cleanupRec()
+	p.notify()
 
+	return p.submitBargeInWithGen(bargeCtx, gen, utterance)
+}
+
+func (p *BriefingPlayer) submitBargeInWithGen(ctx context.Context, gen uint64, utterance string) (BargeInReceipt, error) {
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || p.bargeInGen != gen {
 		p.mu.Unlock()
 		return BargeInReceipt{}, context.Canceled
 	}
@@ -1156,18 +1279,13 @@ func (p *BriefingPlayer) SubmitBargeIn(ctx context.Context, utterance string) (B
 	if chapterTitle == "" {
 		chapterTitle = "Commute Briefing"
 	}
-	p.snap.Status = BriefingStatusSubmittingBargeIn
 	p.snap.LastUtterance = utterance
-	p.snap.HostOffline = false
-	p.snap.ErrorCode = ""
-	p.snap.ErrorMessage = ""
 	p.mu.Unlock()
-	p.notify()
 
 	cl := p.client()
 	tid := p.tenantID()
 	if cl == nil || tid == "" {
-		p.failBargeIn(ErrBriefingHostOffline, "")
+		p.failBargeInForGen(gen, ErrBriefingHostOffline, "")
 		return BargeInReceipt{}, ErrBriefingHostOffline
 	}
 
@@ -1186,7 +1304,10 @@ func (p *BriefingPlayer) SubmitBargeIn(ctx context.Context, utterance string) (B
 		IncludeAudio: true,
 	})
 	if err != nil {
-		p.failBargeIn(err, "")
+		if ctx.Err() != nil {
+			return BargeInReceipt{}, ctx.Err()
+		}
+		p.failBargeInForGen(gen, err, "")
 		return BargeInReceipt{}, err
 	}
 
@@ -1201,7 +1322,7 @@ func (p *BriefingPlayer) SubmitBargeIn(ctx context.Context, utterance string) (B
 	}
 
 	p.mu.Lock()
-	if p.closed {
+	if p.closed || p.bargeInGen != gen {
 		p.mu.Unlock()
 		return receipt, nil
 	}
@@ -1399,11 +1520,28 @@ func (p *BriefingPlayer) stopCaptureOnly() (func(), chan struct{}) {
 	}, done
 }
 
+func (p *BriefingPlayer) stopBargeInOnly() func() {
+	p.mu.Lock()
+	p.bargeInGen++
+	cancel := p.bargeInCancel
+	p.bargeInCancel = nil
+	p.mu.Unlock()
+	return func() {
+		if cancel != nil {
+			cancel()
+		}
+	}
+}
+
 func (p *BriefingPlayer) stopAllActiveHandles() (func(), func(), func()) {
 	cleanupPlay, _, _ := p.stopPlaybackOnly()
 	cleanupAck := p.stopAckOnly()
 	cleanupRec, _ := p.stopCaptureOnly()
-	return cleanupPlay, cleanupAck, cleanupRec
+	cleanupBarge := p.stopBargeInOnly()
+	return cleanupPlay, cleanupAck, func() {
+		cleanupRec()
+		cleanupBarge()
+	}
 }
 
 func (p *BriefingPlayer) setError(code, msg string) {
@@ -1414,8 +1552,12 @@ func (p *BriefingPlayer) setError(code, msg string) {
 	p.notify()
 }
 
-func (p *BriefingPlayer) failBargeIn(err error, fallbackCode string) {
+func (p *BriefingPlayer) failBargeInForGen(gen uint64, err error, fallbackCode string) {
 	p.mu.Lock()
+	if p.closed || p.bargeInGen != gen {
+		p.mu.Unlock()
+		return
+	}
 	if p.snap.Manifest != nil {
 		p.snap.Status = BriefingStatusPaused
 	} else {

@@ -1,6 +1,8 @@
 package deeplink_test
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -187,7 +189,166 @@ func TestBuildersRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse(BuildBriefingURI): %v", err)
 	}
-	if gotBrief.Kind != deeplink.KindBriefing || gotBrief.HostID != "host_1" {
+	if gotBrief.Kind != deeplink.KindBriefing || gotBrief.HostID != "host_1" || gotBrief.BriefingID != "" {
 		t.Fatalf("unexpected briefing round-trip: %+v", gotBrief)
+	}
+
+	briefSessURI := deeplink.BuildBriefingSessionURI("brf_2026_am", "host_1")
+	gotBriefSess, err := deeplink.Parse(briefSessURI)
+	if err != nil {
+		t.Fatalf("Parse(BuildBriefingSessionURI): %v", err)
+	}
+	if gotBriefSess.Kind != deeplink.KindBriefing || gotBriefSess.BriefingID != "brf_2026_am" || gotBriefSess.HostID != "host_1" {
+		t.Fatalf("unexpected briefing session round-trip: %+v", gotBriefSess)
+	}
+
+	// BuildTalkURI with a long multi-byte CJK utterance must stay within MaxURILength and round-trip cleanly.
+	longCJK := strings.Repeat("检查发布流水线状态", 250)
+	longTalkURI := deeplink.BuildTalkURI("host_1", longCJK, "action_button")
+	if len(longTalkURI) > deeplink.MaxURILength {
+		t.Fatalf("BuildTalkURI exceeded MaxURILength: %d > %d", len(longTalkURI), deeplink.MaxURILength)
+	}
+	gotLongTalk, err := deeplink.Parse(longTalkURI)
+	if err != nil {
+		t.Fatalf("Parse(BuildTalkURI long CJK): %v", err)
+	}
+	if gotLongTalk.Kind != deeplink.KindTalk || gotLongTalk.HostID != "host_1" || gotLongTalk.Utterance == "" {
+		t.Fatalf("unexpected long CJK talk round-trip: %+v", gotLongTalk)
+	}
+}
+
+func TestParseBriefingIDVariants(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+		want deeplink.Link
+	}{
+		{
+			name: "briefing_path_id",
+			raw:  "lingerx://briefing/brf_42?host_id=host_mac_1",
+			want: deeplink.Link{
+				Kind:       deeplink.KindBriefing,
+				RawURI:     "lingerx://briefing/brf_42?host_id=host_mac_1",
+				HostID:     "host_mac_1",
+				BriefingID: "brf_42",
+			},
+		},
+		{
+			name: "briefing_query_id",
+			raw:  "lingerx://briefing?briefing_id=brf_99&host_id=host_mac_1",
+			want: deeplink.Link{
+				Kind:       deeplink.KindBriefing,
+				RawURI:     "lingerx://briefing?briefing_id=brf_99&host_id=host_mac_1",
+				HostID:     "host_mac_1",
+				BriefingID: "brf_99",
+			},
+		},
+		{
+			name: "briefing_matching_path_and_query_id",
+			raw:  "lingerx://briefing/brf_7?briefing_id=brf_7",
+			want: deeplink.Link{
+				Kind:       deeplink.KindBriefing,
+				RawURI:     "lingerx://briefing/brf_7?briefing_id=brf_7",
+				BriefingID: "brf_7",
+			},
+		},
+		{
+			name: "talk_empty_utterance_allowed",
+			raw:  "lingerx://talk?source=action_button&utterance=",
+			want: deeplink.Link{
+				Kind:      deeplink.KindTalk,
+				RawURI:    "lingerx://talk?source=action_button&utterance=",
+				Source:    "action_button",
+				Utterance: "",
+			},
+		},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := deeplink.Parse(tc.raw)
+			if err != nil {
+				t.Fatalf("Parse(%q) unexpected error: %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("Parse(%q) = %+v, want %+v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseFailClosedEdgeCasesAndErrorReasons(t *testing.T) {
+	t.Parallel()
+
+	manyParams := make([]string, 0, deeplink.MaxQueryParams+1)
+	for i := range deeplink.MaxQueryParams + 1 {
+		manyParams = append(manyParams, fmt.Sprintf("k%d=v%d", i, i))
+	}
+
+	cases := []struct {
+		name       string
+		raw        string
+		wantReason deeplink.Reason
+		wantKey    string
+	}{
+		{"fragment_disallowed", "lingerx://approval/dec_1#frag", deeplink.ReasonMalformed, "handoff.deeplink.invalid"},
+		{"opaque_uri", "lingerx:approval/dec_1", deeplink.ReasonMalformed, "handoff.deeplink.invalid"},
+		{"double_slash_path", "lingerx://room//room_1", deeplink.ReasonMalformed, "handoff.deeplink.invalid"},
+		{"malformed_percent_query", "lingerx://pair?code=%ZZ", deeplink.ReasonMalformed, "handoff.deeplink.invalid"},
+		{"semicolon_query_separator", "lingerx://approval/dec_1?room_id=r1;host_id=h1", deeplink.ReasonMalformed, "handoff.deeplink.invalid"},
+		{"too_many_query_params", "lingerx://pair?" + strings.Join(manyParams, "&"), deeplink.ReasonOversized, "handoff.deeplink.invalid"},
+		{"oversized_query_key", "lingerx://pair?" + strings.Repeat("k", deeplink.MaxQueryKeyLength+1) + "=1", deeplink.ReasonOversized, "handoff.deeplink.invalid"},
+		{"oversized_query_value", "lingerx://talk?utterance=" + strings.Repeat("a", deeplink.MaxQueryValueLength+1), deeplink.ReasonOversized, "handoff.deeplink.invalid"},
+		{"encoded_nul_in_pair", "lingerx://pair?code=ABC%00DEF", deeplink.ReasonUnsafeChars, "handoff.deeplink.invalid"},
+		{"encoded_crlf_in_pair", "lingerx://pair?code=ABC%0D%0ADEF", deeplink.ReasonUnsafeChars, "handoff.deeplink.invalid"},
+		{"encoded_bidi_in_talk", "lingerx://talk?utterance=safe%E2%80%AEevil", deeplink.ReasonUnsafeChars, "handoff.deeplink.invalid"},
+		{"encoded_c1_control", "lingerx://talk?utterance=safe%C2%85evil", deeplink.ReasonUnsafeChars, "handoff.deeplink.invalid"},
+		{"encoded_invalid_utf8", "lingerx://talk?utterance=%FF%FE", deeplink.ReasonUnsafeChars, "handoff.deeplink.invalid"},
+		{"bom_in_utterance", "lingerx://talk?utterance=\uFEFFhello", deeplink.ReasonUnsafeChars, "handoff.deeplink.invalid"},
+		{"encoded_control_in_key", "lingerx://pair?bad%00key=1", deeplink.ReasonUnsafeChars, "handoff.deeplink.invalid"},
+		{"pair_missing_params", "lingerx://pair", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"room_trailing_slash_missing_id", "lingerx://room/", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"empty_host_id", "lingerx://approval/dec_1?host_id=", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"empty_room_id", "lingerx://approval/dec_1?room_id=%20", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"empty_decision_id_query", "lingerx://approval?decision_id=", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"empty_briefing_id_query", "lingerx://briefing?briefing_id=", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"bad_briefing_id_path", "lingerx://briefing/bad$briefing", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"bad_host_id_too_long", "lingerx://briefing?host_id=" + strings.Repeat("h", 130), deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"empty_source", "lingerx://talk?source=", deeplink.ReasonInvalidID, "handoff.deeplink.invalid_target"},
+		{"duplicate_host_id", "lingerx://approval/dec_1?host_id=h1&host_id=h2", deeplink.ReasonDuplicateParam, "handoff.deeplink.invalid_target"},
+		{"duplicate_case_variant_key", "lingerx://approval/dec_1?host_id=h1&HOST_ID=h1", deeplink.ReasonDuplicateParam, "handoff.deeplink.invalid_target"},
+		{"duplicate_decision_id_query", "lingerx://approval?decision_id=d1&decision_id=d2", deeplink.ReasonDuplicateParam, "handoff.deeplink.invalid_target"},
+		{"conflicting_briefing_ids", "lingerx://briefing/brf_1?briefing_id=brf_2", deeplink.ReasonDuplicateParam, "handoff.deeplink.invalid_target"},
+		{"duplicate_pair_param", "lingerx://pair?code=A&code=B", deeplink.ReasonDuplicateParam, "handoff.deeplink.invalid_target"},
+		{"duplicate_utterance", "lingerx://talk?utterance=hi&utterance=bye", deeplink.ReasonDuplicateParam, "handoff.deeplink.invalid_target"},
+		{"unknown_route", "lingerx://autopilot/run", deeplink.ReasonUnknownRoute, "handoff.deeplink.unknown_action"},
+		{"unknown_action_param_approval", "lingerx://approval/dec_1?action=auto_approve", deeplink.ReasonUnknownRoute, "handoff.deeplink.unknown_action"},
+		{"unknown_action_param_briefing", "lingerx://briefing?action=delete", deeplink.ReasonUnknownRoute, "handoff.deeplink.unknown_action"},
+		{"unknown_param_talk", "lingerx://talk?auto_send=true", deeplink.ReasonUnknownParam, "handoff.deeplink.invalid_target"},
+		{"unknown_param_room", "lingerx://room/room_1?extra=1", deeplink.ReasonUnknownParam, "handoff.deeplink.invalid_target"},
+		{"briefing_extra_segments", "lingerx://briefing/brf_1/extra", deeplink.ReasonMalformed, "handoff.deeplink.invalid"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := deeplink.Parse(tc.raw)
+			if err == nil {
+				t.Fatalf("Parse(%q) succeeded with %+v, expected fail-closed error", tc.raw, got)
+			}
+			if !errors.Is(err, deeplink.ErrInvalidURI) {
+				t.Fatalf("Parse(%q) error %v does not wrap ErrInvalidURI", tc.raw, err)
+			}
+			if reason := deeplink.ErrorReason(err); reason != tc.wantReason {
+				t.Fatalf("Parse(%q) reason = %q, want %q (err=%v)", tc.raw, reason, tc.wantReason, err)
+			}
+			if key := deeplink.ErrorI18nKey(err); key != tc.wantKey {
+				t.Fatalf("Parse(%q) i18n key = %q, want %q", tc.raw, key, tc.wantKey)
+			}
+		})
 	}
 }

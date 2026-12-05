@@ -2,7 +2,10 @@ package quicktalk_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -422,4 +425,237 @@ func TestQuickTalkLiveVoiceAudioFocusExclusivity(t *testing.T) {
 	if !tt.HasText(i18n.T("quicktalk.err.voice_call_active")) {
 		t.Fatalf("expected Live Voice audio-focus notice banner, texts=%v", tt.Texts())
 	}
+}
+
+func assertQuickTalkViewportClean(t *testing.T, tag string, vp testutil.MobileViewport, tt *ui.Tester, requiredButtons ...string) {
+	t.Helper()
+	var buttons []ui.AccessInfo
+	for _, a := range tt.AccessAll() {
+		if a.Offscreen || a.Bounds.W <= 0 || a.Bounds.H <= 0 {
+			continue
+		}
+		if a.Bounds.X < -0.5 || a.Bounds.X+a.Bounds.W > float32(vp.Width)+0.5 {
+			t.Fatalf("%s: element role=%v name=%q overflows %dpx viewport: %+v", tag, a.Role, a.Name, vp.Width, a.Bounds)
+		}
+		if a.Role == ui.RoleButton {
+			buttons = append(buttons, a)
+		}
+	}
+	for _, wantBtn := range requiredButtons {
+		info, ok := tt.AccessByRole(ui.RoleButton, wantBtn)
+		if !ok || info.Bounds.W <= 0 || info.Bounds.H <= 0 {
+			t.Fatalf("%s: missing visible button %q, texts=%v", tag, wantBtn, tt.Texts())
+		}
+		if info.Bounds.H < theme.TouchTarget-0.5 || info.Bounds.W < theme.TouchTarget-0.5 {
+			t.Fatalf("%s: button %q touch target %.1fx%.1f < %.1fpt", tag, wantBtn, info.Bounds.W, info.Bounds.H, theme.TouchTarget)
+		}
+	}
+	for i := 0; i < len(buttons); i++ {
+		for j := i + 1; j < len(buttons); j++ {
+			a, b := buttons[i].Bounds, buttons[j].Bounds
+			if a.X < b.X+b.W-1 && a.X+a.W-1 > b.X && a.Y < b.Y+b.H-1 && a.Y+a.H-1 > b.Y {
+				t.Fatalf("%s: overlapping buttons %q (%+v) and %q (%+v)", tag, buttons[i].Name, a, buttons[j].Name, b)
+			}
+		}
+	}
+	for _, txt := range tt.Texts() {
+		if strings.ContainsAny(txt, "!\uFF01") {
+			t.Fatalf("%s: Quick-Talk copy must not contain exclamation marks: %q", tag, txt)
+		}
+		if r, ok := tt.Find(txt); ok && r.W > 0 {
+			if r.X < -0.5 || r.X+r.W > float32(vp.Width)+0.5 {
+				t.Fatalf("%s: text %q horizontally overflows %dpx viewport: %+v", tag, txt, vp.Width, r)
+			}
+		}
+	}
+}
+
+func TestQuickTalkMultiViewportThemeLocaleAndStatesMatrix(t *testing.T) {
+	viewports := []testutil.MobileViewport{
+		{Name: "320x640", Width: 320, Height: 640, Top: 44, Bottom: 24},
+		{Name: "360x640", Width: 360, Height: 640, Top: 44, Bottom: 24},
+		{Name: "390x844", Width: 390, Height: 844, Top: 59, Bottom: 34},
+		{Name: "768x1024", Width: 768, Height: 1024, Top: 24, Bottom: 20},
+	}
+	locales := []config.LanguagePreference{config.LanguageEN, config.LanguageZhHans}
+
+	_, store, scr, _, _ := setupQuickTalkHarness(t, 10*time.Second)
+	var curDark bool
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		if curDark {
+			c.SetTheme(theme.TownDark())
+		} else {
+			c.SetTheme(theme.TownLight())
+		}
+		snap := store.Snapshot()
+		snap.PendingQuickAsks = 2
+		scr.ViewSheet(c, snap)
+	}, viewports[0])
+
+	for _, loc := range locales {
+		for _, dark := range []bool{false, true} {
+			for _, vp := range viewports {
+				mode := "light"
+				if dark {
+					mode = "dark"
+				}
+				name := fmt.Sprintf("%s_%s_%s", loc, mode, vp.Name)
+				t.Run(name, func(t *testing.T) {
+					i18n.SetPreference(loc)
+					curDark = dark
+					testutil.ResizeViewport(tt, vp)
+
+					scr.Open("Check deployment status for mobile v0.3.3", api.QuickAskSourceActionButton)
+					testutil.SettleAnimations(tt)
+
+					// 1. Ready + prefill + pending queue flush strip.
+					if !tt.HasText(i18n.T("quicktalk.prefill_confirm_hint")) {
+						t.Fatalf("%s: expected prefill confirmation banner in Ready state, texts=%v", name, tt.Texts())
+					}
+					assertQuickTalkViewportClean(t, name+"/ready", vp, tt,
+						i18n.T("common.close"),
+						i18n.T("quicktalk.btn.flush_queue"),
+						i18n.T("quicktalk.btn.start_listen"),
+						i18n.T("quicktalk.btn.send_text"),
+					)
+
+					// 2. Recording state: prefill banner must hide while text composer is hidden.
+					if err := scr.StartListening(context.Background()); err != nil {
+						t.Fatalf("%s: StartListening: %v", name, err)
+					}
+					tt.Frame()
+					if tt.HasText(i18n.T("quicktalk.prefill_confirm_hint")) {
+						t.Fatalf("%s: prefill confirm banner must stay hidden during voice recording", name)
+					}
+					assertQuickTalkViewportClean(t, name+"/recording", vp, tt,
+						i18n.T("quicktalk.btn.stop_send"),
+						i18n.T("common.cancel"),
+					)
+					scr.CancelListening()
+
+					// 3. Speaking state with reply + Open chat.
+					if _, err := scr.SubmitText(context.Background(), "Summarize build health"); err != nil {
+						t.Fatalf("%s: SubmitText: %v", name, err)
+					}
+					tt.Frame()
+					assertQuickTalkViewportClean(t, name+"/speaking", vp, tt,
+						i18n.T("quicktalk.btn.open_chat"),
+					)
+				})
+			}
+		}
+	}
+}
+
+func TestQuickTalkAntiDoubleTriggerAndCancelMidTranscribe(t *testing.T) {
+	srv, store, scr, audioDev, _ := setupQuickTalkHarness(t, 10*time.Second)
+	scr.Open("", api.QuickAskSourceActionButton)
+
+	// 1. Duplicate StartListening while already recording returns ErrBusy without tearing down capture.
+	if err := scr.StartListening(context.Background()); err != nil {
+		t.Fatalf("StartListening: %v", err)
+	}
+	firstCap := audioDev.Capture()
+	if err := scr.StartListening(context.Background()); !errors.Is(err, quicktalk.ErrBusy) {
+		t.Fatalf("expected ErrBusy on duplicate StartListening, got %v", err)
+	}
+	if audioDev.Capture() != firstCap {
+		t.Fatal("duplicate StartListening must not replace active capture handle")
+	}
+
+	samples := make([]float32, voicecore.FrameSamples)
+	for i := range samples {
+		samples[i] = 0.35
+	}
+	firstCap.ch <- voicecore.AudioFrame{Samples: samples, SampleRate: voicecore.SampleRate, Channels: 1}
+	waitForCondition(t, 2*time.Second, func() bool {
+		return scr.Snapshot().RecordingDurationMs > 0
+	}, "recorded duration > 0")
+
+	// 2. Duplicate CommitVoice during in-flight transcription returns ErrBusy and never clobbers BeatConnectingMac,
+	// AND canceling mid-transcribe prevents any phantom POST /quick-ask submission!
+	transStarted := make(chan struct{}, 1)
+	transRelease := make(chan struct{})
+	srv.SetBeforeServe(func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/voice-companion/audio/transcribe" {
+			select {
+			case transStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-transRelease:
+			case <-r.Context().Done():
+			}
+		}
+		return false
+	})
+
+	var commitWG sync.WaitGroup
+	commitWG.Add(1)
+	go func() {
+		defer commitWG.Done()
+		_, _ = scr.CommitVoice(context.Background(), "en")
+	}()
+	<-transStarted
+
+	if _, err := scr.CommitVoice(context.Background(), "en"); !errors.Is(err, quicktalk.ErrBusy) {
+		close(transRelease)
+		commitWG.Wait()
+		t.Fatalf("expected ErrBusy on duplicate CommitVoice, got %v", err)
+	}
+	if snap := scr.Snapshot(); snap.Beat != quicktalk.BeatConnectingMac || snap.ErrorCode != "" {
+		close(transRelease)
+		commitWG.Wait()
+		t.Fatalf("duplicate CommitVoice corrupted BeatConnectingMac: %+v", snap)
+	}
+
+	// Cancel mid-transcription -> cancels HTTP transcribe and submits ZERO quick-ask requests.
+	scr.ResetForSpeakingAgain()
+	close(transRelease)
+	commitWG.Wait()
+	srv.SetBeforeServe(nil)
+
+	if reqs := srv.SnapshotQuickAskRequests(); len(reqs) != 0 {
+		t.Fatalf("canceled CommitVoice must submit 0 quick-ask requests, got %+v", reqs)
+	}
+	if snap := scr.Snapshot(); snap.Beat != quicktalk.BeatListening || snap.ErrorCode != "" {
+		t.Fatalf("expected clean BeatListening after cancel mid-transcribe, got %+v", snap)
+	}
+
+	// 3. Duplicate SubmitText while request is in flight returns ErrBusy and sends only 1 request.
+	askStarted := make(chan struct{}, 1)
+	askRelease := make(chan struct{})
+	srv.SetBeforeServe(func(_ http.ResponseWriter, r *http.Request) bool {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/quick-ask") {
+			select {
+			case askStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-askRelease:
+			case <-r.Context().Done():
+			}
+		}
+		return false
+	})
+	var subWG sync.WaitGroup
+	subWG.Add(1)
+	go func() {
+		defer subWG.Done()
+		_, _ = scr.SubmitText(context.Background(), "Single delivery check")
+	}()
+	<-askStarted
+	if _, err := scr.SubmitText(context.Background(), "Single delivery check"); !errors.Is(err, quicktalk.ErrBusy) {
+		close(askRelease)
+		subWG.Wait()
+		t.Fatalf("expected ErrBusy on duplicate SubmitText, got %v", err)
+	}
+	close(askRelease)
+	subWG.Wait()
+	srv.SetBeforeServe(nil)
+
+	if reqs := srv.SnapshotQuickAskRequests(); len(reqs) != 1 {
+		t.Fatalf("expected exactly 1 quick-ask request, got %d (%+v)", len(reqs), reqs)
+	}
+	_ = store
 }
