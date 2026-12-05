@@ -29,8 +29,16 @@
     },
     "memory": {
       "owner": "docs",
-      "description": "Role selection for node-services; see apps/node-services/AGENTS.md. The default value runs as-is, and it is not listed in .env.example.",
-      "names": ["NODE_SERVICES_ROLES"]
+      "description": "Role selection and optional local oMLX embedding/reranker hybrid retrieval configuration for node-services; see apps/node-services/AGENTS.md. Defaults run as-is (local retrieval disabled unless enabled), and they are not listed in .env.example.",
+      "names": [
+        "MEMORY_LOCAL_EMBEDDING_MODEL",
+        "MEMORY_LOCAL_RERANK_MODEL",
+        "MEMORY_LOCAL_RETRIEVAL_API_KEY",
+        "MEMORY_LOCAL_RETRIEVAL_BASE_URL",
+        "MEMORY_LOCAL_RETRIEVAL_ENABLED",
+        "MEMORY_LOCAL_RETRIEVAL_TIMEOUT_MS",
+        "NODE_SERVICES_ROLES"
+      ]
     },
     "web": {
       "owner": "code-default",

@@ -792,7 +792,7 @@ func managedPiMatchesLocalSpec(stateDir string, spec DirectPiModelSpec) bool {
 	}
 	expectedCompat := piModelCompatForEndpoint(expectedAPI, expectedBaseURL)
 	expectedReasoning := len(spec.Efforts) > 0
-	expectedMap := piThinkingLevelMap(spec.Efforts)
+	expectedMap := thinkingLevelMapForSpec(spec)
 	matchedModel := slices.ContainsFunc(entry.Models, func(model piModelEntry) bool {
 		return model.ID == spec.Model &&
 			samePiModelCompat(model.Compat, expectedCompat) &&

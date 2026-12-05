@@ -5,6 +5,11 @@ import path from "node:path";
 import type postgres from "postgres";
 
 import { memoryDatabase } from "./database.js";
+import {
+  createLocalRetrievalClientFromEnvironment,
+  formatHalfvecLiteral,
+  type LocalRetrievalClient,
+} from "./local-retrieval-client.js";
 import { agentWorkspaceRoot } from "./paths.js";
 import { writeMemoryLog, memoryLogger } from "./run-telemetry.js";
 import { syncMyPagesChunkSources } from "./my-pages-chunk-sources.js";
@@ -139,6 +144,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   /** Runs after an Agent's Raw sources are indexed, such as Session facts. */
   afterAgentSync?: (agentId: string) => Promise<unknown>;
   readonly #sql: postgres.Sql;
+  readonly #localRetrieval?: LocalRetrievalClient;
   readonly #coordinator: ChunkSyncCoordinator;
   readonly #pendingAfterSync = new Set<Promise<unknown>>();
   #queue = Promise.resolve<ChunkIndexSyncResult>({
@@ -154,12 +160,15 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     /** Memory's shared pool; the role ends it, not the index. */
     sql: postgres.Sql;
     sourceConcurrency?: number;
+    /** Optional local oMLX embedding/rerank client; degrades to pure lexical when absent. */
+    localRetrieval?: LocalRetrievalClient;
   }) {
     this.#dataRoot = options.dataRoot;
     this.#coordinator = new ChunkSyncCoordinator(
       options.sourceConcurrency ?? DEFAULT_SOURCE_CONCURRENCY,
     );
     this.#sql = options.sql;
+    this.#localRetrieval = options.localRetrieval;
   }
 
   /**
@@ -352,16 +361,31 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
           : [],
       ),
     );
-    const [[lexical = [], ...alternates], temporal] = await Promise.all([
-      Promise.all(lexicalRoutes),
-      temporalPromise,
-    ]);
-    return rankChunkCandidates(
+    const vectorPromise = this.#localRetrieval?.embeddingEnabled
+      ? this.#vectorCandidates(input, sourceIds)
+      : Promise.resolve<ChunkCandidateRow[]>([]);
+    const [[lexical = [], ...alternates], temporal, vector] = await Promise.all(
+      [Promise.all(lexicalRoutes), temporalPromise, vectorPromise],
+    );
+    const limit = input.limit ?? DEFAULT_RESULT_LIMIT;
+    const extraBranches = [
+      ...temporal,
+      ...alternates,
+      ...(vector.length > 0 ? [vector] : []),
+    ];
+    const candidateLimit = this.#localRetrieval?.rerankEnabled
+      ? Math.max(limit, this.#localRetrieval.rerankCandidateLimit)
+      : limit;
+    const fused = rankChunkCandidates(
       lexical,
-      input.limit ?? DEFAULT_RESULT_LIMIT,
-      [...temporal, ...alternates],
+      candidateLimit,
+      extraBranches,
       input.as_of,
     );
+    if (this.#localRetrieval?.rerankEnabled && fused.length > 1) {
+      return this.#rerankMatches(input, fused, limit);
+    }
+    return fused.slice(0, limit);
   }
 
   /**
@@ -827,7 +851,175 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
       `;
       return true;
     });
+    if (
+      committed &&
+      this.#localRetrieval?.embeddingEnabled &&
+      prepared.length > 0
+    ) {
+      await this.#indexChunkEmbeddings(source, sourceId, prepared);
+    }
     return committed;
+  }
+
+  async #indexChunkEmbeddings(
+    source: IndexableChunkSource,
+    sourceId: string,
+    prepared: readonly {
+      chunk: { id: string; content: string; headingPath: string[] };
+      chunkNo: number;
+      contentSha256: string;
+    }[],
+  ): Promise<void> {
+    const client = this.#localRetrieval;
+    if (!client?.embeddingEnabled || prepared.length === 0) return;
+    try {
+      const texts = prepared.map((item) => {
+        const heading = item.chunk.headingPath.join(" > ").trim();
+        return heading
+          ? `${source.title}\n${heading}\n${item.chunk.content}`
+          : `${source.title}\n${item.chunk.content}`;
+      });
+      const vectors = await client.embedTexts(texts);
+      if (!vectors || vectors.length !== prepared.length) return;
+      for (let i = 0; i < prepared.length; i += 1) {
+        const item = prepared[i]!;
+        const literal = formatHalfvecLiteral(vectors[i]!);
+        await this.#sql`
+          INSERT INTO memory_index.memory_chunk_embeddings(
+            source_id, chunk_id, tenant_id, owner_id, agent_id,
+            content_sha256, model_id, dimensions, embedding
+          ) VALUES(
+            ${sourceId}, ${item.chunk.id}, ${source.identity.tenant_id},
+            ${source.identity.user_artifact_owner_actor_id}, ${source.identity.agent_id},
+            ${item.contentSha256}, ${client.embeddingModel},
+            ${client.embeddingDimensions}, ${literal}::halfvec(1024)
+          )
+          ON CONFLICT (source_id, chunk_id, model_id) DO UPDATE
+          SET content_sha256 = EXCLUDED.content_sha256,
+              dimensions = EXCLUDED.dimensions,
+              embedding = EXCLUDED.embedding,
+              updated_at = now()
+        `;
+      }
+    } catch (error) {
+      memoryLogger().log("warn", "memory.chunk_embedding_write_degraded", {
+        source_id: source.documentId,
+        error,
+      });
+    }
+  }
+
+  async #vectorCandidates(
+    input: FactSearchInput,
+    sourceIds: string[] | undefined,
+  ): Promise<ChunkCandidateRow[]> {
+    const client = this.#localRetrieval;
+    if (!client?.embeddingEnabled) return [];
+    const queryVector = await client.embedQuery(input.query);
+    if (!queryVector) return [];
+    try {
+      const literal = formatHalfvecLiteral(queryVector);
+      const rows = await this.#sql<ChunkCandidateRow[]>`
+        SELECT
+          chunk.id AS chunk_id,
+          chunk.chunk_no,
+          source.document_id,
+          chunk.heading_path,
+          chunk.line_start,
+          chunk.line_end,
+          CASE WHEN ${this.#datedSource()} THEN version.manifest->>'date' END AS source_date,
+          (1.0 - (emb.embedding <=> ${literal}::halfvec(1024)))::float8 AS score
+        FROM memory_index.memory_chunk_embeddings emb
+        JOIN memory_index.chunks chunk
+          ON chunk.source_id = emb.source_id
+          AND chunk.id = emb.chunk_id
+        JOIN memory_index.sources source
+          ON source.id = chunk.source_id
+        JOIN memory_index.source_versions version
+          ON version.source_id = source.id
+          AND version.sha256 = source.active_sha256
+        WHERE emb.tenant_id = ${input.tenant_id}
+          AND emb.owner_id = ${input.user_artifact_owner_actor_id}
+          AND emb.agent_id = ${input.agent_id}
+          AND emb.model_id = ${client.embeddingModel}
+          AND emb.content_sha256 = chunk.content_sha256
+          AND source.active_sha256 = chunk.source_sha256
+          AND (${sourceIds === undefined} OR source.document_id = ANY(${sourceIds ?? []}::text[]))
+          AND (${input.originKinds === undefined} OR source.origin_kind = ANY(${[...(input.originKinds ?? [])]}::text[]))
+        ORDER BY emb.embedding <=> ${literal}::halfvec(1024) ASC, chunk.id
+        LIMIT ${HYBRID_SEARCH_CANDIDATES}
+      `;
+      return rows;
+    } catch (error) {
+      memoryLogger().log("warn", "memory.vector_search_degraded", { error });
+      return [];
+    }
+  }
+
+  async #rerankMatches(
+    input: FactSearchInput,
+    candidates: readonly IndexedChunkMatch[],
+    limit: number,
+  ): Promise<IndexedChunkMatch[]> {
+    const client = this.#localRetrieval;
+    if (!client?.rerankEnabled || candidates.length <= 1) {
+      return candidates.slice(0, limit);
+    }
+    try {
+      const documentIds = [...new Set(candidates.map((c) => c.sourceId))];
+      const chunkIds = [...new Set(candidates.map((c) => c.chunkId))];
+      const rows = await this.#sql<
+        { document_id: string; chunk_id: string; content: string }[]
+      >`
+        SELECT source.document_id, chunk.id AS chunk_id, chunk.content
+        FROM memory_index.chunks chunk
+        JOIN memory_index.sources source ON source.id = chunk.source_id
+        WHERE chunk.tenant_id = ${input.tenant_id}
+          AND chunk.owner_id = ${input.user_artifact_owner_actor_id}
+          AND chunk.agent_id = ${input.agent_id}
+          AND source.active_sha256 = chunk.source_sha256
+          AND source.document_id = ANY(${documentIds}::text[])
+          AND chunk.id = ANY(${chunkIds}::text[])
+      `;
+      const textByKey = new Map(
+        rows.map((row) => [`${row.document_id}:${row.chunk_id}`, row.content]),
+      );
+      const passages = candidates.map(
+        (candidate) =>
+          textByKey.get(`${candidate.sourceId}:${candidate.chunkId}`) ?? "",
+      );
+      if (passages.filter((text) => text.length > 0).length < 2) {
+        return candidates.slice(0, limit);
+      }
+      const reranked = await client.rerank(input.query, passages, limit);
+      if (!reranked || reranked.length === 0) {
+        return candidates.slice(0, limit);
+      }
+      const selected: IndexedChunkMatch[] = [];
+      const used = new Set<number>();
+      for (const item of reranked) {
+        const match = candidates[item.index];
+        if (!match || used.has(item.index)) continue;
+        used.add(item.index);
+        selected.push({ ...match, score: item.score });
+        if (selected.length >= limit) break;
+      }
+      if (selected.length < limit) {
+        for (
+          let i = 0;
+          i < candidates.length && selected.length < limit;
+          i += 1
+        ) {
+          if (!used.has(i)) {
+            selected.push(candidates[i]!);
+          }
+        }
+      }
+      return selected;
+    } catch (error) {
+      memoryLogger().log("warn", "memory.rerank_degraded", { error });
+      return candidates.slice(0, limit);
+    }
   }
 
   async #lexicalCandidates(
@@ -987,7 +1179,11 @@ export function createMemoryChunkIndexFromEnvironment(
   dataRoot: string,
   environment: NodeJS.ProcessEnv = process.env,
 ): MemoryChunkIndex {
-  return new MemoryChunkIndex({ dataRoot, sql: memoryDatabase(environment) });
+  return new MemoryChunkIndex({
+    dataRoot,
+    sql: memoryDatabase(environment),
+    localRetrieval: createLocalRetrievalClientFromEnvironment(environment),
+  });
 }
 
 export function rankChunkCandidates(

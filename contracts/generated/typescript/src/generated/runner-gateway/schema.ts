@@ -4410,13 +4410,13 @@ export const runnerGatewayEnvelopeSchema = {
       description:
         "Inference engine family that runs this model entry. Never inferred from name or description.",
       type: "string",
-      enum: ["llama.cpp", "polystrata", "strata"],
+      enum: ["llama.cpp", "polystrata", "strata", "omlx", "mlx"],
     },
     LocalModelEngineDisplayName: {
       description:
         "Display name of the inference engine serving this model row.",
       type: "string",
-      enum: ["llama.cpp", "PolyStrata", "Strata", "MLX"],
+      enum: ["llama.cpp", "PolyStrata", "Strata", "oMLX", "MLX"],
     },
     LocalModelQuantMethod: {
       description:

@@ -609,6 +609,10 @@ export function engineHintCopy(
       );
     case "strata":
       return t(unified ? m.engineHintStrataUnified : m.engineHintStrata);
+    case "omlx":
+      return t(m.engineHintOmlx);
+    case "mlx":
+      return t(m.engineHintMlx);
     case "llama.cpp":
       if (fit === "gpu") return t(m.engineHintLlamaCpp);
       if (fit === "unified") return t(m.engineHintLlamaCppUnified);

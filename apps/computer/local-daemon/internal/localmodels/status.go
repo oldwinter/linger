@@ -43,7 +43,7 @@ var (
 	families           = []string{"qwen", "gemma", "llama", "openai", "deepseek", "mistral", "phi", "glm", "kimi", "claude", "grok", "other"}
 	architectures      = []string{"dense", "moe"}
 	capabilities       = []string{"vision", "tool_use", "reasoning", "coding", "multilingual"}
-	engines            = []string{"llama.cpp", "polystrata", "strata"}
+	engines            = []string{"llama.cpp", "polystrata", "strata", "omlx", "mlx"}
 	kvCacheQuants      = []string{"f16", "q8_0", "q4_0"}
 	degradationReasons = []string{"reduced_slots", "reduced_context", "above_soft_budget", "oom_retry", "forced_overcommit"}
 	pressureLevels     = []string{"soft", "high"}

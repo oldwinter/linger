@@ -7,6 +7,13 @@ import (
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
 
+// Supported prefix warm-up modes selected from a model's inference engine.
+const (
+	PrefixWarmupModeNone        = ""
+	PrefixWarmupModeStrataPin   = "strata_pin"
+	PrefixWarmupModeOMLXPrefill = "omlx_prefill"
+)
+
 // PrefixWarmupTarget identifies a loaded local model eligible for post-load
 // static system-prompt prefix warm-up and KV pinning.
 type PrefixWarmupTarget struct {
@@ -14,6 +21,7 @@ type PrefixWarmupTarget struct {
 	PiModel         string
 	Engine          string
 	EngineLabel     string
+	WarmupMode      string
 	Pool            string
 	ContextTokens   uint64
 	EndpointBaseURL string
@@ -39,6 +47,19 @@ func isPolyStrataEngine(engine string) bool {
 	return engine == "polystrata" || engine == "strata"
 }
 
+// PrefixWarmupModeForEngine maps an inference engine identifier to its
+// supported post-load prefix warm-up protocol, or PrefixWarmupModeNone.
+func PrefixWarmupModeForEngine(engine string) string {
+	switch {
+	case isPolyStrataEngine(engine):
+		return PrefixWarmupModeStrataPin
+	case engine == EngineOMLX:
+		return PrefixWarmupModeOMLXPrefill
+	default:
+		return PrefixWarmupModeNone
+	}
+}
+
 func prefixWarmupFingerprintFor(toolVersion string, target PrefixWarmupTarget) prefixWarmupFingerprint {
 	return prefixWarmupFingerprint{
 		ModelID:         target.ModelID,
@@ -53,19 +74,32 @@ func prefixWarmupFingerprintFor(toolVersion string, target PrefixWarmupTarget) p
 }
 
 // reconcilePrefixWarmups schedules one-shot background prefix warm-ups for
-// loaded PolyStrata models without delaying availability or changing model.State.
+// loaded PolyStrata and oMLX models without delaying availability or changing
+// model.State.
 func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot) {
-	if l.warmupPrefix == nil || !snapshot.Available {
+	if (l.warmupPrefix == nil && l.warmupOMLXPrefix == nil) || !snapshot.Available {
 		return
 	}
 	type pendingWarmup struct {
 		target PrefixWarmupTarget
 		fp     prefixWarmupFingerprint
+		runner func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
 	}
 	desired := make(map[string]pendingWarmup)
 	for i := range snapshot.Models {
 		model := &snapshot.Models[i]
-		if model.State != "loaded" || !isPolyStrataEngine(model.Engine) || model.PiModel == "" {
+		if model.State != "loaded" || model.PiModel == "" {
+			continue
+		}
+		mode := PrefixWarmupModeForEngine(model.Engine)
+		var runner func(ctx context.Context, target PrefixWarmupTarget) (bool, error)
+		switch mode {
+		case PrefixWarmupModeStrataPin:
+			runner = l.warmupPrefix
+		case PrefixWarmupModeOMLXPrefill:
+			runner = l.warmupOMLXPrefix
+		}
+		if runner == nil {
 			continue
 		}
 		endpointURL := ""
@@ -77,6 +111,7 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot) {
 			PiModel:         model.PiModel,
 			Engine:          model.Engine,
 			EngineLabel:     model.EngineLabel,
+			WarmupMode:      mode,
 			Pool:            model.Pool,
 			ContextTokens:   effectiveContextTokens(*model),
 			EndpointBaseURL: endpointURL,
@@ -84,6 +119,7 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot) {
 		desired[model.ID] = pendingWarmup{
 			target: target,
 			fp:     prefixWarmupFingerprintFor(snapshot.ToolVersion, target),
+			runner: runner,
 		}
 	}
 
@@ -115,7 +151,7 @@ func (l *Library) reconcilePrefixWarmups(snapshot *wire.LocalModelsSnapshot) {
 		warmupCtx, warmupCancel := context.WithCancel(l.ctx)
 		active := &activePrefixWarmup{fp: pending.fp, cancel: warmupCancel}
 		l.prefixWarmups[id] = active
-		go l.runPrefixWarmup(warmupCtx, active, pending.target, pending.fp)
+		go l.runPrefixWarmup(warmupCtx, active, pending.target, pending.fp, pending.runner)
 	}
 	l.mu.Unlock()
 }
@@ -125,11 +161,12 @@ func (l *Library) runPrefixWarmup(
 	active *activePrefixWarmup,
 	target PrefixWarmupTarget,
 	fp prefixWarmupFingerprint,
+	runner func(ctx context.Context, target PrefixWarmupTarget) (bool, error),
 ) {
 	defer l.wg.Done()
 	defer active.cancel()
 
-	done, err := l.warmupPrefix(ctx, target)
+	done, err := runner(ctx, target)
 
 	l.mu.Lock()
 	current := l.prefixWarmups[target.ModelID]

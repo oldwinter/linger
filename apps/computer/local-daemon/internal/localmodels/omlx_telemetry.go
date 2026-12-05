@@ -1,0 +1,512 @@
+package localmodels
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultOMLXTelemetryTimeout = 2 * time.Second
+	defaultOMLXStallTimeout     = 60 * time.Second
+	maxOMLXAdminResponseBytes   = 256 << 10
+)
+
+// Closed reason codes emitted by OMLXHealthAssessment. Raw upstream bodies and
+// credentials are never placed into reason fields or errors.
+const (
+	OMLXHealthReasonOK              = "ok"
+	OMLXHealthReasonInvalidEndpoint = "invalid_endpoint"
+	OMLXHealthReasonUnreachable     = "unreachable"
+	OMLXHealthReasonHTTPError       = "http_error"
+	OMLXHealthReasonActivityStalled = "activity_stalled"
+	OMLXHealthReasonMicroProbeFail  = "micro_probe_failed"
+)
+
+// OMLXStatsSnapshot holds sanitized numeric metrics decoded from oMLX's
+// GET /admin/api/stats endpoint. Raw admin JSON is never preserved or forwarded.
+type OMLXStatsSnapshot struct {
+	CacheEfficiency     float64   `json:"cache_efficiency"`
+	AvgPrefillTPS       float64   `json:"avg_prefill_tps"`
+	AvgGenerationTPS    float64   `json:"avg_generation_tps"`
+	PreflightRejections uint64    `json:"preflight_rejections"`
+	LoadedModelCount    int       `json:"loaded_model_count"`
+	NativeKernelActive  *bool     `json:"native_kernel_active,omitempty"`
+	ObservedAt          time.Time `json:"observed_at"`
+}
+
+// OMLXActivitySnapshot holds sanitized active-request counters decoded from
+// oMLX's GET /admin/api/activity endpoint for secondary stall detection.
+type OMLXActivitySnapshot struct {
+	WaitingRequests      int       `json:"waiting_requests"`
+	PrefillingRequests   int       `json:"prefilling_requests"`
+	GeneratingRequests   int       `json:"generating_requests"`
+	ActiveRequests       int       `json:"active_requests"`
+	OldestActiveSeconds  float64   `json:"oldest_active_seconds"`
+	CompletedRequests    uint64    `json:"completed_requests"`
+	TotalGeneratedTokens uint64    `json:"total_generated_tokens"`
+	ObservedAt           time.Time `json:"observed_at"`
+}
+
+// OMLXHealthAssessment is the result of a two-level health evaluation combining
+// GET /health with secondary GET /admin/api/activity stall detection.
+type OMLXHealthAssessment struct {
+	Healthy          bool                  `json:"healthy"`
+	HealthEndpointOK bool                  `json:"health_endpoint_ok"`
+	ActivityChecked  bool                  `json:"activity_checked"`
+	Stalled          bool                  `json:"stalled"`
+	StallDuration    time.Duration         `json:"stall_duration"`
+	Reason           string                `json:"reason"`
+	Activity         *OMLXActivitySnapshot `json:"activity,omitempty"`
+	Stats            *OMLXStatsSnapshot    `json:"stats,omitempty"`
+	ObservedAt       time.Time             `json:"observed_at"`
+}
+
+// OMLXTelemetryOptions configures an OMLXTelemetryClient.
+type OMLXTelemetryOptions struct {
+	BaseURL      string
+	APIKey       string
+	HTTPClient   *http.Client
+	Timeout      time.Duration
+	StallTimeout time.Duration
+	Now          func() time.Time
+}
+
+// OMLXStallDetector tracks consecutive /admin/api/activity polls to detect
+// wedged inference loops where /health still returns HTTP 200.
+type OMLXStallDetector struct {
+	mu                    sync.Mutex
+	stallTimeout          time.Duration
+	activeSince           time.Time
+	lastCompletedRequests uint64
+	lastGeneratedTokens   uint64
+	hasProgressWatermark  bool
+}
+
+// NewOMLXStallDetector returns a detector that flags an inference loop as
+// stalled once active requests make no progress for stallTimeout.
+func NewOMLXStallDetector(stallTimeout time.Duration) *OMLXStallDetector {
+	if stallTimeout <= 0 {
+		stallTimeout = defaultOMLXStallTimeout
+	}
+	return &OMLXStallDetector{stallTimeout: stallTimeout}
+}
+
+// Observe updates stall tracking with a fresh activity sample and reports
+// whether the engine appears stalled along with the observed stall duration.
+func (d *OMLXStallDetector) Observe(activity OMLXActivitySnapshot, now time.Time) (stalled bool, duration time.Duration) {
+	if d == nil {
+		return false, 0
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if activity.ActiveRequests <= 0 {
+		d.activeSince = time.Time{}
+		d.hasProgressWatermark = false
+		return false, 0
+	}
+
+	// If oMLX reports the oldest in-flight request duration directly, honor it
+	// immediately when it exceeds the stall threshold and progress has not moved.
+	reportedDuration := time.Duration(activity.OldestActiveSeconds * float64(time.Second))
+	if !d.hasProgressWatermark {
+		d.activeSince = now
+		d.lastCompletedRequests = activity.CompletedRequests
+		d.lastGeneratedTokens = activity.TotalGeneratedTokens
+		d.hasProgressWatermark = true
+		if reportedDuration >= d.stallTimeout {
+			return true, reportedDuration
+		}
+		return false, reportedDuration
+	}
+
+	progressed := activity.CompletedRequests > d.lastCompletedRequests ||
+		activity.TotalGeneratedTokens > d.lastGeneratedTokens
+	if progressed {
+		d.activeSince = now
+		d.lastCompletedRequests = activity.CompletedRequests
+		d.lastGeneratedTokens = activity.TotalGeneratedTokens
+		return false, 0
+	}
+
+	elapsed := now.Sub(d.activeSince)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	if reportedDuration > elapsed {
+		elapsed = reportedDuration
+	}
+	return elapsed >= d.stallTimeout, elapsed
+}
+
+// Reset clears accumulated stall state.
+func (d *OMLXStallDetector) Reset() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.activeSince = time.Time{}
+	d.hasProgressWatermark = false
+	d.lastCompletedRequests = 0
+	d.lastGeneratedTokens = 0
+	d.mu.Unlock()
+}
+
+// OMLXTelemetryClient reads sanitized health, activity, and stats telemetry
+// from a loopback oMLX instance without exposing raw admin payloads or keys.
+type OMLXTelemetryClient struct {
+	baseURL  string
+	apiKey   string
+	client   *http.Client
+	timeout  time.Duration
+	now      func() time.Time
+	detector *OMLXStallDetector
+}
+
+var errOMLXAdminNotSupported = errors.New("omlx admin endpoint not supported")
+
+// NewOMLXTelemetryClient constructs a loopback-only oMLX telemetry client.
+func NewOMLXTelemetryClient(opts OMLXTelemetryOptions) (*OMLXTelemetryClient, error) {
+	normalized := validatedLoopbackURL(opts.BaseURL)
+	if normalized == "" {
+		return nil, errors.New("omlx telemetry requires a loopback HTTP URL with an explicit port")
+	}
+	normalized = strings.TrimSuffix(normalized, "/v1")
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = defaultOMLXTelemetryTimeout
+	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = newDirectLoopbackHTTPClient(timeout)
+	}
+	nowFunc := opts.Now
+	if nowFunc == nil {
+		nowFunc = time.Now
+	}
+	return &OMLXTelemetryClient{
+		baseURL:  normalized,
+		apiKey:   strings.TrimSpace(opts.APIKey),
+		client:   httpClient,
+		timeout:  timeout,
+		now:      nowFunc,
+		detector: NewOMLXStallDetector(opts.StallTimeout),
+	}, nil
+}
+
+// BaseURL returns the normalized loopback root URL without trailing slash or /v1.
+func (c *OMLXTelemetryClient) BaseURL() string {
+	if c == nil {
+		return ""
+	}
+	return c.baseURL
+}
+
+// FetchStats retrieves and sanitizes GET /admin/api/stats from oMLX.
+func (c *OMLXTelemetryClient) FetchStats(ctx context.Context) (OMLXStatsSnapshot, error) {
+	if c == nil {
+		return OMLXStatsSnapshot{}, errors.New("omlx telemetry client is nil")
+	}
+	body, statusCode, err := c.getLoopback(ctx, c.baseURL+"/admin/api/stats")
+	if err != nil {
+		return OMLXStatsSnapshot{}, err
+	}
+	if statusCode == http.StatusNotFound || statusCode == http.StatusNotImplemented {
+		return OMLXStatsSnapshot{}, errOMLXAdminNotSupported
+	}
+	if statusCode != http.StatusOK {
+		return OMLXStatsSnapshot{}, fmt.Errorf("omlx stats request returned HTTP %d", statusCode)
+	}
+	return decodeOMLXStats(body, c.now().UTC())
+}
+
+// FetchActivity retrieves and sanitizes GET /admin/api/activity from oMLX.
+func (c *OMLXTelemetryClient) FetchActivity(ctx context.Context) (OMLXActivitySnapshot, error) {
+	if c == nil {
+		return OMLXActivitySnapshot{}, errors.New("omlx telemetry client is nil")
+	}
+	body, statusCode, err := c.getLoopback(ctx, c.baseURL+"/admin/api/activity")
+	if err != nil {
+		return OMLXActivitySnapshot{}, err
+	}
+	if statusCode == http.StatusNotFound || statusCode == http.StatusNotImplemented {
+		return OMLXActivitySnapshot{}, errOMLXAdminNotSupported
+	}
+	if statusCode != http.StatusOK {
+		return OMLXActivitySnapshot{}, fmt.Errorf("omlx activity request returned HTTP %d", statusCode)
+	}
+	return decodeOMLXActivity(body, c.now().UTC())
+}
+
+// AssessHealth runs a two-level health probe: GET /health followed by secondary
+// stall detection via GET /admin/api/activity. If /admin/api/activity is absent
+// (HTTP 404/501), /health 200 remains authoritative; if activity indicates a
+// stalled inference loop, AssessHealth reports Healthy=false and Stalled=true.
+func (c *OMLXTelemetryClient) AssessHealth(ctx context.Context) OMLXHealthAssessment {
+	now := time.Now().UTC()
+	if c != nil && c.now != nil {
+		now = c.now().UTC()
+	}
+	if c == nil {
+		return OMLXHealthAssessment{
+			Healthy:    false,
+			Reason:     OMLXHealthReasonInvalidEndpoint,
+			ObservedAt: now,
+		}
+	}
+	_, statusCode, err := c.getLoopback(ctx, c.baseURL+"/health")
+	if err != nil {
+		c.detector.Reset()
+		return OMLXHealthAssessment{
+			Healthy:    false,
+			Reason:     OMLXHealthReasonUnreachable,
+			ObservedAt: now,
+		}
+	}
+	if statusCode != http.StatusOK {
+		c.detector.Reset()
+		return OMLXHealthAssessment{
+			Healthy:    false,
+			Reason:     OMLXHealthReasonHTTPError,
+			ObservedAt: now,
+		}
+	}
+
+	assessment := OMLXHealthAssessment{
+		Healthy:          true,
+		HealthEndpointOK: true,
+		Reason:           OMLXHealthReasonOK,
+		ObservedAt:       now,
+	}
+
+	activity, actErr := c.FetchActivity(ctx)
+	if actErr == nil {
+		assessment.ActivityChecked = true
+		assessment.Activity = &activity
+		stalled, stallDur := c.detector.Observe(activity, now)
+		if stalled {
+			assessment.Healthy = false
+			assessment.Stalled = true
+			assessment.StallDuration = stallDur
+			assessment.Reason = OMLXHealthReasonActivityStalled
+		}
+	}
+	return assessment
+}
+
+// ResetStallDetector clears the internal stall watermark.
+func (c *OMLXTelemetryClient) ResetStallDetector() {
+	if c != nil && c.detector != nil {
+		c.detector.Reset()
+	}
+}
+
+func (c *OMLXTelemetryClient) getLoopback(ctx context.Context, rawURL string) ([]byte, int, error) {
+	if validatedLoopbackURL(rawURL) == "" {
+		return nil, 0, errors.New("refusing non-loopback omlx telemetry request")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, 0, errors.New("failed to construct omlx telemetry request")
+	}
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	ApplyOMLXCacheStoreOffHeader(req.Header)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		// Never wrap raw transport error strings that might echo credentials or headers.
+		return nil, 0, errors.New("omlx telemetry endpoint unreachable")
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXAdminResponseBytes))
+	if err != nil {
+		return nil, resp.StatusCode, errors.New("failed reading omlx telemetry response")
+	}
+	return body, resp.StatusCode, nil
+}
+
+func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
+	var raw struct {
+		CacheEfficiency     *float64 `json:"cache_efficiency"`
+		CacheHitRatio       *float64 `json:"cache_hit_ratio"`
+		AvgPrefillTPS       *float64 `json:"avg_prefill_tps"`
+		AvgGenerationTPS    *float64 `json:"avg_generation_tps"`
+		PreflightRejections *float64 `json:"preflight_rejections"`
+		LoadedModels        *int     `json:"loaded_models"`
+		LoadedModelCount    *int     `json:"loaded_model_count"`
+		NativeKernelStatus  *struct {
+			Available *bool `json:"available"`
+			Enabled   *bool `json:"enabled"`
+		} `json:"native_kernel_status"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return OMLXStatsSnapshot{}, errors.New("invalid omlx stats payload")
+	}
+	snap := OMLXStatsSnapshot{ObservedAt: now}
+	if raw.CacheEfficiency != nil {
+		snap.CacheEfficiency = clampUnitFloat(*raw.CacheEfficiency)
+	} else if raw.CacheHitRatio != nil {
+		snap.CacheEfficiency = clampUnitFloat(*raw.CacheHitRatio)
+	}
+	if raw.AvgPrefillTPS != nil {
+		snap.AvgPrefillTPS = sanitizeNonNegativeFloat(*raw.AvgPrefillTPS)
+	}
+	if raw.AvgGenerationTPS != nil {
+		snap.AvgGenerationTPS = sanitizeNonNegativeFloat(*raw.AvgGenerationTPS)
+	}
+	if raw.PreflightRejections != nil && !math.IsNaN(*raw.PreflightRejections) && !math.IsInf(*raw.PreflightRejections, 0) && *raw.PreflightRejections > 0 {
+		snap.PreflightRejections = uint64(*raw.PreflightRejections)
+	}
+	if raw.LoadedModelCount != nil && *raw.LoadedModelCount >= 0 {
+		snap.LoadedModelCount = *raw.LoadedModelCount
+	} else if raw.LoadedModels != nil && *raw.LoadedModels >= 0 {
+		snap.LoadedModelCount = *raw.LoadedModels
+	}
+	if raw.NativeKernelStatus != nil {
+		if raw.NativeKernelStatus.Enabled != nil {
+			v := *raw.NativeKernelStatus.Enabled
+			snap.NativeKernelActive = &v
+		} else if raw.NativeKernelStatus.Available != nil {
+			v := *raw.NativeKernelStatus.Available
+			snap.NativeKernelActive = &v
+		}
+	}
+	return snap, nil
+}
+
+func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error) {
+	var raw struct {
+		Waiting              int      `json:"waiting"`
+		WaitingRequests      int      `json:"waiting_requests"`
+		Prefilling           int      `json:"prefilling"`
+		PrefillingRequests   int      `json:"prefilling_requests"`
+		Generating           int      `json:"generating"`
+		GeneratingRequests   int      `json:"generating_requests"`
+		ActiveRequests       int      `json:"active_requests"`
+		OldestActiveSeconds  *float64 `json:"oldest_active_seconds"`
+		CompletedRequests    *float64 `json:"completed_requests"`
+		TotalGeneratedTokens *float64 `json:"total_generated_tokens"`
+		Requests             []struct {
+			State          string   `json:"state"`
+			Status         string   `json:"status"`
+			ElapsedSeconds *float64 `json:"elapsed_seconds"`
+			DurationS      *float64 `json:"duration_s"`
+			Tokens         *float64 `json:"generated_tokens"`
+		} `json:"requests"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
+	}
+
+	snap := OMLXActivitySnapshot{
+		WaitingRequests:    max(raw.Waiting, raw.WaitingRequests, 0),
+		PrefillingRequests: max(raw.Prefilling, raw.PrefillingRequests, 0),
+		GeneratingRequests: max(raw.Generating, raw.GeneratingRequests, 0),
+		ObservedAt:         now,
+	}
+	if raw.OldestActiveSeconds != nil {
+		snap.OldestActiveSeconds = sanitizeNonNegativeFloat(*raw.OldestActiveSeconds)
+	}
+	if raw.CompletedRequests != nil && !math.IsNaN(*raw.CompletedRequests) && !math.IsInf(*raw.CompletedRequests, 0) && *raw.CompletedRequests > 0 {
+		snap.CompletedRequests = uint64(*raw.CompletedRequests)
+	}
+	if raw.TotalGeneratedTokens != nil && !math.IsNaN(*raw.TotalGeneratedTokens) && !math.IsInf(*raw.TotalGeneratedTokens, 0) && *raw.TotalGeneratedTokens > 0 {
+		snap.TotalGeneratedTokens = uint64(*raw.TotalGeneratedTokens)
+	}
+
+	var listTokens uint64
+	if len(raw.Requests) > 0 {
+		listWaiting, listPrefilling, listGenerating := 0, 0, 0
+		for _, item := range raw.Requests {
+			state := strings.ToLower(strings.TrimSpace(item.State))
+			if state == "" {
+				state = strings.ToLower(strings.TrimSpace(item.Status))
+			}
+			switch state {
+			case "waiting", "queued", "pending":
+				listWaiting++
+			case "prefilling", "prefill":
+				listPrefilling++
+			case "generating", "decoding", "running", "streaming":
+				listGenerating++
+			}
+			if item.ElapsedSeconds != nil {
+				v := sanitizeNonNegativeFloat(*item.ElapsedSeconds)
+				if v > snap.OldestActiveSeconds {
+					snap.OldestActiveSeconds = v
+				}
+			}
+			if item.DurationS != nil {
+				v := sanitizeNonNegativeFloat(*item.DurationS)
+				if v > snap.OldestActiveSeconds {
+					snap.OldestActiveSeconds = v
+				}
+			}
+			if item.Tokens != nil && !math.IsNaN(*item.Tokens) && !math.IsInf(*item.Tokens, 0) && *item.Tokens > 0 {
+				listTokens += uint64(*item.Tokens)
+			}
+		}
+		if snap.WaitingRequests == 0 {
+			snap.WaitingRequests = listWaiting
+		}
+		if snap.PrefillingRequests == 0 {
+			snap.PrefillingRequests = listPrefilling
+		}
+		if snap.GeneratingRequests == 0 {
+			snap.GeneratingRequests = listGenerating
+		}
+		if snap.TotalGeneratedTokens == 0 && listTokens > 0 {
+			snap.TotalGeneratedTokens = listTokens
+		}
+	}
+
+	sumActive := snap.WaitingRequests + snap.PrefillingRequests + snap.GeneratingRequests
+	snap.ActiveRequests = max(raw.ActiveRequests, sumActive, len(raw.Requests), 0)
+	return snap, nil
+}
+
+func sanitizeNonNegativeFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func clampUnitFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	if v > 1 && v <= 100 {
+		return v / 100
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func newDirectLoopbackHTTPClient(timeout time.Duration) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}

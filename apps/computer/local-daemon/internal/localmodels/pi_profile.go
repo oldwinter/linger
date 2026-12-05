@@ -71,6 +71,8 @@ type DirectPiModelSpec struct {
 	Efforts       []string `json:"efforts"`
 	DefaultEffort string   `json:"default_effort"`
 	APIKeyFile    string   `json:"api_key_file"`
+	Engine        string   `json:"engine,omitempty"`
+	Family        string   `json:"family,omitempty"`
 }
 
 // ManagedPiDir returns the unified isolated Pi agent configuration directory
@@ -673,17 +675,18 @@ func syncLocalPiProfileWithMode(stateDir string, specs []DirectPiModelSpec, pref
 			API:     api,
 			APIKey:  escapePiConfigLiteral(readLocalAPIKey(spec.APIKeyFile)),
 			// Local llama-server closes idle keep-alive sockets after ~5s;
-			// Connection: close prevents stale-socket resets on Windows.
-			Headers: map[string]string{"Connection": "close"},
+			// Connection: close prevents stale-socket resets on Windows while
+			// preserving HTTP keep-alive on macOS and Linux.
+			Headers: localProviderHeadersForOS(runtime.GOOS),
 			Models: []piModelEntry{
 				{
 					ID:               spec.Model,
 					Name:             displayName,
 					Reasoning:        len(spec.Efforts) > 0,
-					ThinkingLevelMap: piThinkingLevelMap(spec.Efforts),
+					ThinkingLevelMap: thinkingLevelMapForSpec(spec),
 					Input:            input,
 					ContextWindow:    contextWindow,
-					MaxTokens:        piMaxTokens(contextWindow),
+					MaxTokens:        maxTokensForSpec(spec, contextWindow),
 					Compat:           piModelCompatForEndpoint(api, baseURL),
 				},
 			},

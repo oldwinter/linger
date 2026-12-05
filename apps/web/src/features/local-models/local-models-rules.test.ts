@@ -960,6 +960,8 @@ describe("hostBlocker, RAM reclaimability, and diagnostics copy", () => {
     expect(engineBadgeCopy("polystrata")).toBe("PolyStrata");
     expect(engineBadgeCopy("llama.cpp")).toBe("llama.cpp");
     expect(engineBadgeCopy("strata")).toBe("Strata");
+    expect(engineBadgeCopy("omlx")).toBe("oMLX");
+    expect(engineBadgeCopy("mlx")).toBe("MLX");
     expect(engineBadgeCopy(undefined)).toBeUndefined();
 
     expect(engineHintCopy("polystrata", "gpu", translate)).toBe(
@@ -976,6 +978,12 @@ describe("hostBlocker, RAM reclaimability, and diagnostics copy", () => {
     );
     expect(engineHintCopy("strata", "unified", translate)).toBe(
       "Apple Silicon Metal scheduling",
+    );
+    expect(engineHintCopy("omlx", "unified", translate)).toBe(
+      "Apple Silicon MLX engine with paged KV cache",
+    );
+    expect(engineHintCopy("mlx", "unified", translate)).toBe(
+      "Apple Silicon MLX native engine",
     );
     expect(engineHintCopy("llama.cpp", "gpu", translate)).toBe(
       "All-in-VRAM native engine",

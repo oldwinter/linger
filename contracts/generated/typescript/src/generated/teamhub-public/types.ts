@@ -7605,7 +7605,7 @@ export interface components {
      * @description Inference engine family that runs this model entry. Never inferred from name or description.
      * @enum {string}
      */
-    LocalModelEngine: "llama.cpp" | "polystrata" | "strata";
+    LocalModelEngine: "llama.cpp" | "polystrata" | "strata" | "omlx" | "mlx";
     /** @description One local weight or companion file belonging to a model on disk. Omitted for non-owners in the public view. */
     LocalModelStorageFile: {
       /** @description Absolute native OS path to the file on the Computer. */
@@ -7695,7 +7695,12 @@ export interface components {
      * @description Display name of the inference engine serving this model row.
      * @enum {string}
      */
-    LocalModelEngineDisplayName: "llama.cpp" | "PolyStrata" | "Strata" | "MLX";
+    LocalModelEngineDisplayName:
+      | "llama.cpp"
+      | "PolyStrata"
+      | "Strata"
+      | "oMLX"
+      | "MLX";
     /**
      * @description How the planned or loaded deployment uses memory: all in VRAM, VRAM plus host RAM, unified memory, or CPU only.
      * @enum {string}
