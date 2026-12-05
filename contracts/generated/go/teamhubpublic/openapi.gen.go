@@ -6503,6 +6503,24 @@ func (e TenantAgentAvailabilityStatus) Valid() bool {
 	}
 }
 
+// Defines values for TenantRunningTaskStatus.
+const (
+	TenantRunningTaskStatusRunning            TenantRunningTaskStatus = "running"
+	TenantRunningTaskStatusWaitingForApproval TenantRunningTaskStatus = "waiting_for_approval"
+)
+
+// Valid indicates whether the value is a known member of the TenantRunningTaskStatus enum.
+func (e TenantRunningTaskStatus) Valid() bool {
+	switch e {
+	case TenantRunningTaskStatusRunning:
+		return true
+	case TenantRunningTaskStatusWaitingForApproval:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for UnifiedDocumentFromBindingKind.
 const (
 	UnifiedDocumentFromBindingKindRoom       UnifiedDocumentFromBindingKind = "room"
@@ -15481,7 +15499,40 @@ type TenantRoomActivity struct {
 
 	// RunningRoomIds Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working.
 	RunningRoomIds []string `json:"running_room_ids"`
+
+	// RunningTasks Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients.
+	RunningTasks *[]TenantRunningTask `json:"running_tasks,omitempty"`
 }
+
+// TenantRunningTask defines model for TenantRunningTask.
+type TenantRunningTask struct {
+	// AssigneeAgentId Actor ID of the Agent executing this Task, or empty when no execution generation is active.
+	AssigneeAgentId string `json:"assignee_agent_id"`
+
+	// AssigneeName Display name of the executing Agent, when known.
+	AssigneeName *string `json:"assignee_name,omitempty"`
+
+	// AssigneeRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	AssigneeRoomId *Id `json:"assignee_room_id,omitempty"`
+
+	// LatestSummary Latest public activity or progress step summary reported by the Task's active Run, omitted when none is recorded.
+	LatestSummary *string `json:"latest_summary,omitempty"`
+
+	// OriginRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OriginRoomId Id                      `json:"origin_room_id"`
+	StartedAt    time.Time               `json:"started_at"`
+	Status       TenantRunningTaskStatus `json:"status"`
+
+	// TaskId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TaskId Id     `json:"task_id"`
+	Title  string `json:"title"`
+
+	// WorkItemId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	WorkItemId Id `json:"work_item_id"`
+}
+
+// TenantRunningTaskStatus defines model for TenantRunningTask.Status.
+type TenantRunningTaskStatus string
 
 // TenantSharedMcpServerListResponse defines model for TenantSharedMcpServerListResponse.
 type TenantSharedMcpServerListResponse struct {

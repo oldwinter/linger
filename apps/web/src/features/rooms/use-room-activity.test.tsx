@@ -14,7 +14,11 @@ import {
 } from "@/test/teamhub-test-server";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import { tenantRoomActivityQueryKey } from "./room-queries";
-import { useRoomActivity } from "./use-room-activity";
+import {
+  groupRunningTasksByRoom,
+  useRoomActivity,
+  type TenantRunningTask,
+} from "./use-room-activity";
 
 afterEach(() => {
   focusManager.setFocused(undefined);
@@ -24,10 +28,12 @@ afterEach(() => {
 function activitySnapshot(
   runningRoomIds: readonly string[] = [],
   failedRoomIds: readonly string[] = [],
+  runningTasks: readonly TenantRunningTask[] = [],
 ) {
   return {
     failed_room_ids: [...failedRoomIds],
     running_room_ids: [...runningRoomIds],
+    running_tasks: [...runningTasks],
   };
 }
 
@@ -163,5 +169,55 @@ describe("Room activity batch polling", () => {
     );
     await waitFor(() => expect(result.current.runningRoomIds).toEqual([]));
     queryClient.clear();
+  });
+
+  it("exposes runningTasks and groups them across origin_room_id and assignee_room_id without duplicates", async () => {
+    const delegatedTask: TenantRunningTask = {
+      assignee_agent_id: "actor-specialist",
+      assignee_name: "Code Reviewer",
+      assignee_room_id: "room-specialist-dm",
+      latest_summary: "Running unit tests",
+      origin_room_id: "room-another-me",
+      started_at: "2026-07-24T10:00:00Z",
+      status: "running",
+      task_id: "task-1",
+      title: "Review PR #337",
+      work_item_id: "task-1",
+    };
+    const selfDirectTask: TenantRunningTask = {
+      assignee_agent_id: "actor-another-me",
+      assignee_name: "Another Me",
+      assignee_room_id: "room-another-me",
+      origin_room_id: "room-another-me",
+      started_at: "2026-07-24T10:01:00Z",
+      status: "waiting_for_approval",
+      task_id: "task-2",
+      title: "Confirm deployment",
+      work_item_id: "task-2",
+    };
+    const { read, wrapper } = setup();
+    read.mockReturnValue(
+      activitySnapshot([], [], [delegatedTask, selfDirectTask]),
+    );
+    const { result } = renderHook(() => useRoomActivity("tenant-a", true), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.runningTasks).toHaveLength(2));
+    expect(
+      result.current.runningTasksByRoom
+        .get("room-another-me")
+        ?.map((item) => item.task_id),
+    ).toEqual(["task-1", "task-2"]);
+    expect(
+      result.current.runningTasksByRoom
+        .get("room-specialist-dm")
+        ?.map((item) => item.task_id),
+    ).toEqual(["task-1"]);
+    expect(result.current.isHealthy).toBe(true);
+
+    // Deduplicate identical task_ids even if repeated in raw input.
+    const deduped = groupRunningTasksByRoom([delegatedTask, delegatedTask]);
+    expect(deduped.get("room-another-me")).toHaveLength(1);
+    expect(deduped.get("room-specialist-dm")).toHaveLength(1);
   });
 });

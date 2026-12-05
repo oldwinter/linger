@@ -196,6 +196,7 @@
   "actionCenter": {
     "actionFailed": "无法完成该收件箱操作。",
     "activeRunsTitle": "进行中的运行",
+    "backgroundTasksTitle": "后台任务",
     "blockKindAuth": "认证",
     "blockKindPermission": "权限",
     "blockKindQuestion": "提问",
@@ -249,14 +250,19 @@
     "openComputer": "打开电脑",
     "openComputerAria": "打开电脑 {name}",
     "openInRoom": "在 Room 中打开",
+    "openOriginRoom": "发起 Room",
     "openRoom": "打开",
     "openRoomAria": "打开 {name}",
+    "openTaskDetails": "任务详情",
     "openTerminal": "打开终端",
     "openTerminalAria": "打开终端 {name}",
     "openWorkItem": "查看工作项",
+    "originRoomLabel": "来自 {name}",
     "resumeWorkItem": "恢复进行",
     "retrying": "正在重试…",
     "runFailed": "运行失败",
+    "runningFor": "运行中 · {duration}",
+    "runningTaskBadge": "运行中",
     "snooze": "暂缓",
     "snooze1h": "1 小时后",
     "snoozeFor": "暂缓至{preset}",
@@ -267,6 +273,8 @@
     "stopRun": "停止",
     "stopRunAria": "停止 {name} 中的运行",
     "stopRunFailed": "无法停止当前运行。",
+    "stopTaskAria": "停止后台任务 {title}",
+    "stopTaskFailed": "无法停止该后台任务。",
     "stoppingRun": "正在停止…",
     "subtitle": "跨工作区的待决策事项、等待中工作与进行中的运行。",
     "summaryCounts": "{running} 个运行中 · {attention} 个需要处理",
@@ -5411,6 +5419,8 @@
     "endQuiet": "结束免打扰",
     "filterAll": "全部",
     "filterMentions": "提及",
+    "filterRunning": "运行中",
+    "filterRunningWithCount": "运行中（{count}）",
     "filterUnread": "未读",
     "finishVoiceInput": "请先完成语音输入",
     "hideChatList": "隐藏对话列表",
@@ -5435,6 +5445,7 @@
     "muted": "已静音",
     "navigation": "Room 导航",
     "newMeeting": "新会议",
+    "noRunningRooms": "当前没有运行中的 Room",
     "noUnreadMentions": "没有未读提及",
     "noUnreadRooms": "没有未读 Room",
     "personalAgent": "你的专属 Agent",
@@ -5442,6 +5453,29 @@
     "pinChat": "置顶 {name}",
     "pinned": "已置顶",
     "pocketNotes": "随手记",
+    "pulseActiveItems": {
+      "other": "{count} 项运行中"
+    },
+    "pulseChatsWorking": {
+      "other": "{count} 个对话处理中"
+    },
+    "pulseCollapse": "收起",
+    "pulseDismissCompleted": "关闭 {title} 的完成提示",
+    "pulseExpand": "展开",
+    "pulseJustCompleted": "刚完成",
+    "pulseOpenChat": "跳转对话",
+    "pulsePendingConfirm": {
+      "other": "{count} 个待确认"
+    },
+    "pulseStopTask": "停止",
+    "pulseStopTaskAria": "停止任务 {title}",
+    "pulseStopTaskFailed": "无法停止该后台任务。",
+    "pulseStoppingTask": "停止中…",
+    "pulseTasksRunning": {
+      "other": "{count} 个任务运行中"
+    },
+    "pulseViewTask": "查看",
+    "pulseWaitingApproval": "待批准",
     "quickAccess": "快捷入口",
     "quietForHour": "免打扰 1 小时",
     "quietReminders": "静音提醒",
@@ -5462,11 +5496,21 @@
     "roomFilter": "Room 筛选",
     "roomListActions": "Room 列表操作",
     "roomShortcuts": "快捷入口",
+    "runningTasksBadgeAria": {
+      "other": "{name} 有 {count} 个后台任务运行中"
+    },
+    "runningTasksMore": {
+      "other": "还有 {count} 个任务"
+    },
+    "runningTasksPreviewTitle": {
+      "other": "{count} 个后台任务运行中"
+    },
     "search": "搜索",
     "searchChats": "搜索对话",
     "searchShortcut": "搜索（{shortcut}）",
     "showAllRooms": "显示全部 Room",
     "showMentionRooms": "仅显示有未读提及的 Room",
+    "showRunningRooms": "仅显示运行中的 Room",
     "showUnreadRooms": "仅显示未读 Room",
     "snoozeMentionsFor1Hour": "将提及稍后提醒 1 小时",
     "snoozeMentionsUntilTomorrowMorning": "将提及稍后提醒至明早",

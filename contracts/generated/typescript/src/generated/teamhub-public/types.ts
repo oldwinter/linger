@@ -9879,11 +9879,31 @@ export interface components {
       item_kind: components["schemas"]["NeedsYouInboxItemKind"];
       item_id: string;
     };
+    TenantRunningTask: {
+      task_id: components["schemas"]["Id"];
+      title: string;
+      origin_room_id: components["schemas"]["Id"];
+      /** @description Actor ID of the Agent executing this Task, or empty when no execution generation is active. */
+      assignee_agent_id: string;
+      /** @description Display name of the executing Agent, when known. */
+      assignee_name?: string;
+      /** @description Direct Room ID between the signed-in Human and the executing Agent, when a live Direct Room exists. */
+      assignee_room_id?: components["schemas"]["Id"];
+      /** Format: date-time */
+      started_at: string;
+      /** @description Latest public activity or progress step summary reported by the Task's active Run, omitted when none is recorded. */
+      latest_summary?: string;
+      work_item_id: components["schemas"]["Id"];
+      /** @enum {string} */
+      status: "running" | "waiting_for_approval";
+    };
     TenantRoomActivity: {
       /** @description Room IDs with at least one visible active (queued or running) Local Run in an active Room Agent membership that has not replied (see RoomRunStatus.replied). Work in a Thread counts for its parent Room. An empty array means no visible Room is working. */
       running_room_ids: string[];
       /** @description Room IDs whose latest visible Local Run in the last 7 days is failed and that have no running Local Run. An empty array means no visible Room has a current failed run. */
       failed_room_ids: string[];
+      /** @description Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients. */
+      running_tasks?: components["schemas"]["TenantRunningTask"][];
     };
     RoomBackgroundTask: {
       id: components["schemas"]["Id"];

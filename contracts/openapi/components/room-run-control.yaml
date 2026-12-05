@@ -17,6 +17,54 @@ components:
           description: Room IDs whose latest visible Local Run in the last 7 days is failed and that have no running Local Run. An empty array means no visible Room has a current failed run.
           items:
             type: string
+        running_tasks:
+          type: array
+          description: Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients.
+          items:
+            $ref: "#/components/schemas/TenantRunningTask"
+    TenantRunningTask:
+      type: object
+      additionalProperties: false
+      required:
+        - task_id
+        - title
+        - origin_room_id
+        - assignee_agent_id
+        - started_at
+        - work_item_id
+        - status
+      properties:
+        task_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+        origin_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        assignee_agent_id:
+          type: string
+          description: Actor ID of the Agent executing this Task, or empty when no execution generation is active.
+        assignee_name:
+          type: string
+          description: Display name of the executing Agent, when known.
+        assignee_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Direct Room ID between the signed-in Human and the executing Agent, when a live Direct Room exists.
+        started_at:
+          type: string
+          format: date-time
+        latest_summary:
+          type: string
+          description: Latest public activity or progress step summary reported by the Task's active Run, omitted when none is recorded.
+        work_item_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          type: string
+          enum: [running, waiting_for_approval]
+          x-enum-varnames:
+            [
+              TenantRunningTaskStatusRunning,
+              TenantRunningTaskStatusWaitingForApproval,
+            ]
     RoomBackgroundTask:
       type: object
       additionalProperties: false

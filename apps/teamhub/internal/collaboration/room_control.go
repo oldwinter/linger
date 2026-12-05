@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -13,6 +14,59 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
+
+const maxTenantRunningTaskSummaryRunes = 160
+
+func normalizeTenantRunningTaskSummary(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	collapsed := strings.Join(fields, " ")
+	runes := []rune(collapsed)
+	if len(runes) <= maxTenantRunningTaskSummaryRunes {
+		return collapsed
+	}
+	return string(runes[:maxTenantRunningTaskSummaryRunes-1]) + "…"
+}
+
+func tenantRunningTaskStatus(raw string) httpapi.TenantRunningTaskStatus {
+	if raw == string(httpapi.TenantRunningTaskStatusWaitingForApproval) {
+		return httpapi.TenantRunningTaskStatusWaitingForApproval
+	}
+	return httpapi.TenantRunningTaskStatusRunning
+}
+
+func tenantRunningTaskModels(rows []store.ListTenantRunningTasksRow) []httpapi.TenantRunningTask {
+	items := make([]httpapi.TenantRunningTask, 0, len(rows))
+	for _, row := range rows {
+		// Mirror RoomBackgroundTasks: quiet proactive or Routine tasks never
+		// surface in sidebar or Action Center running indicators.
+		if row.Quiet {
+			continue
+		}
+		item := httpapi.TenantRunningTask{
+			TaskId:          row.TaskID,
+			Title:           row.Title,
+			OriginRoomId:    row.OriginRoomID,
+			AssigneeAgentId: row.AssigneeAgentID,
+			StartedAt:       row.StartedAt.Time,
+			WorkItemId:      row.WorkItemID,
+			Status:          tenantRunningTaskStatus(row.Status),
+		}
+		if name := strings.TrimSpace(row.AssigneeName); name != "" {
+			item.AssigneeName = &name
+		}
+		if roomID := strings.TrimSpace(row.AssigneeRoomID); roomID != "" {
+			item.AssigneeRoomId = &roomID
+		}
+		if summary := normalizeTenantRunningTaskSummary(row.LatestSummary); summary != "" {
+			item.LatestSummary = &summary
+		}
+		items = append(items, item)
+	}
+	return items
+}
 
 func subtractRoomIDs(ids, exclude []string) []string {
 	if len(ids) == 0 || len(exclude) == 0 {
@@ -117,7 +171,8 @@ func (s *Service) AuthorizedRoom(ctx context.Context, accountID, roomID string) 
 }
 
 // TenantRoomActivity lists the Account's Rooms with a running or failed
-// Agent Run; a Room that is running is not also reported failed.
+// Agent Run together with non-quiet background Tasks currently running for
+// visible Rooms; a Room that is running is not also reported failed.
 func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
 	workingIDs, err := s.queries.ListRunningRoomIDsForTenantAccount(ctx, store.ListRunningRoomIDsForTenantAccountParams{TenantID: tenantID, AccountID: accountID})
 	if err != nil {
@@ -127,9 +182,15 @@ func (s *Service) TenantRoomActivity(ctx context.Context, accountID, tenantID st
 	if err != nil {
 		return httpapi.TenantRoomActivity{}, internal("load failed Room activity", err)
 	}
+	taskRows, err := s.queries.ListTenantRunningTasks(ctx, store.ListTenantRunningTasksParams{TenantID: tenantID, AccountID: accountID})
+	if err != nil {
+		return httpapi.TenantRoomActivity{}, internal("load running Tasks activity", err)
+	}
+	runningTasks := tenantRunningTaskModels(taskRows)
 	return httpapi.TenantRoomActivity{
 		RunningRoomIds: workingIDs,
 		FailedRoomIds:  subtractRoomIDs(failedIDs, workingIDs),
+		RunningTasks:   &runningTasks,
 	}, nil
 }
 
