@@ -97,6 +97,16 @@ func (s *Service) SaveMailCanvasDraft(ctx context.Context, token, connectionID, 
 	if s == nil || s.pool == nil {
 		return composio.GmailDraft{}, unavailableError(nil)
 	}
+	// Verify connection grant, write policy (rejecting always_ask), and
+	// external non-Owner attribution BEFORE acquiring the draft lease or
+	// invalidating an existing Outlook canvas binding.
+	authorizedTarget, authErr := s.MailCanvasTargetOf(ctx, token, connectionID)
+	if authErr != nil {
+		return composio.GmailDraft{}, authErr
+	}
+	if target != "" && authorizedTarget != target {
+		return composio.GmailDraft{}, ErrInvalid
+	}
 	// Saves of one connection run one at a time, so the binding always names
 	// what the mailbox holds. The lease holds no database connection while
 	// the upload runs; the upload ends before the lease can expire.
@@ -113,14 +123,6 @@ func (s *Service) SaveMailCanvasDraft(ctx context.Context, token, connectionID, 
 	var draft composio.GmailDraft
 	var err error
 	if target == MailCanvasOutlook {
-		authorizedTarget, authErr := s.MailCanvasTargetOf(ctx, token, connectionID)
-		if authErr != nil || authorizedTarget != target {
-			cancel()
-			if authErr != nil {
-				return composio.GmailDraft{}, authErr
-			}
-			return composio.GmailDraft{}, ErrInvalid
-		}
 		// Invalidate the old binding before a multi-request replacement, so a
 		// partial attachment upload cannot be sent through an earlier confirmation.
 		if draftID != "" {
