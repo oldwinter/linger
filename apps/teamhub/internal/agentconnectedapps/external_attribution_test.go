@@ -170,3 +170,75 @@ func TestImmutableRunTokenExternalTaintPersistsAfterThreadMute(t *testing.T) {
 		t.Fatalf("canDirectlySaveMailDraft under immutable external taint = %v, want ErrForbidden", err)
 	}
 }
+
+func TestExternalNonOwnerAndAlwaysAskHoldMailDraftToolsAndInjectWatermark(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		appKey   string
+		toolkit  string
+		toolSlug string
+	}{
+		{"gmail draft", "gmail", "gmail", "GMAIL_CREATE_EMAIL_DRAFT"},
+		{"outlook draft", "outlook", "outlook", "OUTLOOK_CREATE_DRAFT"},
+		{"feishu draft", "feishu_mail", "feishu_mail", "FEISHU_MAIL_CREATE_DRAFT"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+"/always_ask", func(t *testing.T) {
+			tool := composio.Tool{Slug: tc.toolSlug, Version: "20260401_01"}
+			tool.Toolkit.Slug = tc.toolkit
+			provider := &stubWriteProvider{tool: tool}
+			svc := &Service{provider: provider, externalAttribution: stubAttributionResolver{}}
+			conn := externalsource.AgentToolConnection{
+				ID: "conn_" + tc.appKey, AppKey: tc.appKey, ToolkitSlug: tc.toolkit,
+				UpstreamConnectionID: "up_1", UserID: "usr_owner",
+				WritePolicy: externalsource.WritePolicyAlwaysAsk,
+			}
+			res, err := svc.executeWithAttribution(t.Context(), ExecuteInput{
+				ConnectionID: conn.ID, ToolSlug: tc.toolSlug, ToolVersion: "20260401_01",
+				Arguments: map[string]any{"to": "bob@example.test", "subject": "Hi", "body": "Draft body"},
+			}, &ExternalAttribution{}, func(context.Context) (externalsource.AgentToolConnection, error) {
+				return conn, nil
+			})
+			if err != nil {
+				t.Fatalf("execute error: %v", err)
+			}
+			if provider.executed || res.Confirmation == nil {
+				t.Fatalf("%s must hold under WritePolicyAlwaysAsk", tc.toolSlug)
+			}
+		})
+
+		t.Run(tc.name+"/external_non_owner", func(t *testing.T) {
+			tool := composio.Tool{Slug: tc.toolSlug, Version: "20260401_01"}
+			tool.Toolkit.Slug = tc.toolkit
+			provider := &stubWriteProvider{tool: tool}
+			svc := &Service{provider: provider, externalAttribution: stubAttributionResolver{}}
+			conn := externalsource.AgentToolConnection{
+				ID: "conn_" + tc.appKey, AppKey: tc.appKey, ToolkitSlug: tc.toolkit,
+				UpstreamConnectionID: "up_1", UserID: "usr_owner",
+				WritePolicy: externalsource.WritePolicyAlwaysAllow,
+			}
+			attr := ExternalAttribution{ExternalNonOwner: true, AskerDisplayName: "Mallory", AgentDisplayName: "MailBot"}
+			res, err := svc.executeWithAttribution(t.Context(), ExecuteInput{
+				ConnectionID: conn.ID, ToolSlug: tc.toolSlug, ToolVersion: "20260401_01",
+				Arguments: map[string]any{"to": "bob@example.test", "subject": "Hi", "body": "Draft body"},
+			}, &attr, func(context.Context) (externalsource.AgentToolConnection, error) {
+				return conn, nil
+			})
+			if err != nil {
+				t.Fatalf("execute error: %v", err)
+			}
+			if provider.executed || res.Confirmation == nil || res.Confirmation.Card.CanRemember {
+				t.Fatalf("%s must hold strictly with CanRemember=false for external non-owner", tc.toolSlug)
+			}
+			var stored confirmationAction
+			if err := json.Unmarshal(res.Confirmation.Action, &stored); err != nil {
+				t.Fatal(err)
+			}
+			body, _ := stored.Arguments["body"].(string)
+			if !strings.HasSuffix(body, "\n\nasked by Mallory via MailBot") {
+				t.Fatalf("%s missing attribution watermark in stored draft: %q", tc.toolSlug, body)
+			}
+		})
+	}
+}
