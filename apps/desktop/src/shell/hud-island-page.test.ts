@@ -171,28 +171,89 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function hexLuminance(hex: string): number {
+  const clean = hex.replace("#", "");
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const lin = (c: number) =>
+    c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+function contrastRatio(hexA: string, hexB: string): number {
+  const l1 = hexLuminance(hexA);
+  const l2 = hexLuminance(hexB);
+  const lighter = Math.max(l1, l2);
+  const darker = Math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
 describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/theme rules", () => {
-  it("defines Town Light/Dark tokens, spring easing, and prefers-reduced-motion safeguards", () => {
+  it("defines Town Light/Dark tokens, non-shrinking typography, WCAG-compliant btn-danger contrast, and prefers-reduced-motion safeguards", () => {
     expect(rawPage).toContain(
       "--app-ease-spring: cubic-bezier(0.16, 1, 0.3, 1)",
     );
     expect(rawPage).toContain("@media (prefers-reduced-motion: reduce)");
     expect(rawPage).toContain(':root[data-theme="dark"]');
+
+    // Prevent vertical flex compression on Needs You text rows.
+    for (const selector of [
+      ".ny-title",
+      ".ny-summary",
+      ".ny-meta",
+      ".inline-feedback",
+      ".shortcut-hint",
+    ]) {
+      const rule = new RegExp(
+        `${selector.replace(".", "\\.")}\\s*\\{[^}]*flex:\\s*none`,
+        "u",
+      );
+      expect(rawPage).toMatch(rule);
+    }
+
+    // Verify Light and Dark .btn-danger contrast ratios against WCAG AA/AAA.
+    const lightBlock = /:root\s*\{([^}]*)\}/u.exec(rawPage)?.[1] ?? "";
+    const darkBlock =
+      /:root\[data-theme="dark"\]\s*\{([^}]*)\}/u.exec(rawPage)?.[1] ?? "";
+    const lightBg =
+      /--hud-risk-high-strip:\s*(#[0-9a-fA-F]{6})/u.exec(lightBlock)?.[1] ?? "";
+    const lightFg =
+      /--hud-danger-ink:\s*(#[0-9a-fA-F]{6})/u.exec(lightBlock)?.[1] ?? "";
+    const darkBg =
+      /--hud-risk-high-strip:\s*(#[0-9a-fA-F]{6})/u.exec(darkBlock)?.[1] ?? "";
+    const darkFg =
+      /--hud-danger-ink:\s*(#[0-9a-fA-F]{6})/u.exec(darkBlock)?.[1] ?? "";
+
+    expect(lightBg).toBe("#c92a2a");
+    expect(lightFg).toBe("#ffffff");
+    expect(contrastRatio(lightBg, lightFg)).toBeGreaterThanOrEqual(4.5);
+
+    expect(darkBg).toBe("#ff7a66");
+    expect(darkFg).toBe("#161614");
+    expect(contrastRatio(darkBg, darkFg)).toBeGreaterThanOrEqual(7.0);
   });
 
-  it("renders ambient, live_pulse (+N badge), and handoff_ghost states cleanly", async () => {
+  it("renders ambient, live_pulse (+N badge), handoff_ghost, and hides reset-position button at default position", async () => {
     const hud = mountHudIsland({
-      initialSnapshot: defaultSnapshot({ state: "ambient", theme: "dark" }),
+      initialSnapshot: defaultSnapshot({
+        state: "ambient",
+        theme: "dark",
+        hasCustomPosition: false,
+      }),
     });
     await Promise.resolve();
 
     expect(document.documentElement.dataset.theme).toBe("dark");
     expect(document.getElementById("island")?.dataset.state).toBe("ambient");
     expect(document.getElementById("drawer")?.hidden).toBe(true);
+    expect(document.getElementById("reset-pos-btn")?.hidden).toBe(true);
+    expect(document.getElementById("open-drop-btn")?.hidden).toBe(false);
 
     hud.pushState(
       defaultSnapshot({
         state: "live_pulse",
+        hasCustomPosition: true,
         livePulse: {
           activeCount: 3,
           primaryAgentLabel: "Builder",
@@ -206,11 +267,15 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     );
 
     expect(document.getElementById("island")?.dataset.state).toBe("live_pulse");
+    expect(document.getElementById("reset-pos-btn")?.hidden).toBe(false);
     expect(document.getElementById("pill-primary")?.textContent).toBe(
       "Builder · Running",
     );
     expect(document.getElementById("pill-secondary")?.textContent).toBe("1/4");
     expect(document.getElementById("count-pill")?.textContent).toBe("+2");
+
+    document.getElementById("reset-pos-btn")!.click();
+    expect(hud.resetPosition).toHaveBeenCalledOnce();
 
     hud.pushState(defaultSnapshot({ state: "handoff_ghost" }));
     expect(document.getElementById("island")?.dataset.state).toBe(
@@ -221,23 +286,30 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     );
   });
 
-  it("supports drag-and-drop file handoff with 1.5s confirmation and zh-CN copy", async () => {
+  it("routes drag-and-drop directly to an Agent pill slot and handles drop errors with close button + 3s auto-collapse", async () => {
     vi.useFakeTimers();
     const hud = mountHudIsland({
       language: "zh-CN",
       initialSnapshot: defaultSnapshot({ state: "drop_hungry" }),
+      handoffResult: { ok: true, targetName: "Reviewer", count: 1 },
     });
     await Promise.resolve();
 
-    const select = document.getElementById("drop-target") as HTMLSelectElement;
-    expect(select.value).toBe("room-am");
+    // No unreachable <select id="drop-target">; direct pill slots are rendered.
+    expect(document.getElementById("drop-target")).toBeNull();
+    const pills = [
+      ...document.querySelectorAll<HTMLButtonElement>(".drop-target-pill"),
+    ];
+    expect(pills.map((p) => p.dataset.roomId)).toEqual(["room-am", "room-rev"]);
+    expect(pills[0]?.dataset.selected).toBe("true");
 
-    const dragEnter = new Event("dragenter", {
-      bubbles: true,
-      cancelable: true,
-    });
-    document.dispatchEvent(dragEnter);
-    expect(hud.setDropActive).toHaveBeenCalledWith(true);
+    // Drag over the specialist Agent pill and drop directly onto it.
+    const reviewerPill = pills[1]!;
+    reviewerPill.dispatchEvent(
+      new Event("dragover", { bubbles: true, cancelable: true }),
+    );
+    expect(reviewerPill.dataset.selected).toBe("true");
+    expect(reviewerPill.dataset.dragHover).toBe("true");
 
     const dropEvent = new Event("drop", {
       bubbles: true,
@@ -248,54 +320,102 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     Object.defineProperty(dropEvent, "dataTransfer", {
       value: { files: [new File(["hi"], "demo.png", { type: "image/png" })] },
     });
-    document.dispatchEvent(dropEvent);
+    reviewerPill.dispatchEvent(dropEvent);
     await Promise.resolve();
     await Promise.resolve();
 
     expect(hud.handoffFiles).toHaveBeenCalledWith({
-      targetRoomId: "room-am",
+      targetRoomId: "room-rev",
       filePaths: ["/tmp/demo.png"],
     });
     expect(document.getElementById("drop-status")?.textContent).toBe(
-      zhCN.hudIsland.handedOffTo.replace("{name}", "Another Me"),
+      zhCN.hudIsland.handedOffTo.replace("{name}", "Reviewer"),
     );
 
     vi.advanceTimersByTime(1_500);
     expect(hud.setDropActive).toHaveBeenLastCalledWith(false);
   });
 
-  it("requires explicit two-step confirmation for high-risk decisions and supports keyboard controls", async () => {
+  it("shows explicit close button and auto-collapses after 3s on drop validation/upload errors", async () => {
+    vi.useFakeTimers();
+    const hud = mountHudIsland({
+      initialSnapshot: defaultSnapshot({ state: "drop_hungry" }),
+      handoffResult: {
+        ok: false,
+        message: "Files must be 20 MB or smaller.",
+      },
+    });
+    await Promise.resolve();
+
+    const dropEvent = new Event("drop", {
+      bubbles: true,
+      cancelable: true,
+    }) as Event & {
+      dataTransfer: { files: File[] };
+    };
+    Object.defineProperty(dropEvent, "dataTransfer", {
+      value: { files: [new File(["x"], "huge.zip")] },
+    });
+    document.dispatchEvent(dropEvent);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const status = document.getElementById("drop-status");
+    const closeBtn = document.getElementById(
+      "drop-close-btn",
+    ) as HTMLButtonElement;
+    expect(status?.textContent).toBe("Files must be 20 MB or smaller.");
+    expect(status?.dataset.tone).toBe("error");
+    expect(closeBtn.hidden).toBe(false);
+    expect(closeBtn.disabled).toBe(false);
+
+    // Auto-collapses after 3s so the HUD never stays stuck expanded.
+    vi.advanceTimersByTime(2_999);
+    expect(hud.setDropActive).not.toHaveBeenCalledWith(false);
+    vi.advanceTimersByTime(1);
+    expect(hud.setDropActive).toHaveBeenLastCalledWith(false);
+
+    // Explicit close button also dismisses immediately on a subsequent error.
+    hud.setDropActive.mockClear();
+    document.dispatchEvent(dropEvent);
+    await Promise.resolve();
+    await Promise.resolve();
+    closeBtn.click();
+    expect(hud.setDropActive).toHaveBeenCalledWith(false);
+  });
+
+  it("blocks Cmd+Enter on high-risk items, renders Open in LingerX + Decline, syncs collapse signature, and renders confirmation feedback", async () => {
+    const lowItem = {
+      decisionId: "dec-low",
+      expectedVersion: 1,
+      roomId: "room-1",
+      roomName: "Code",
+      requesterName: "Reviewer",
+      kind: "runtime_permission",
+      title: "Read git log",
+      riskTier: "low" as const,
+      canInlineApprove: true,
+      requiresSecondStepConfirm: false,
+    };
+    const highItem = {
+      decisionId: "dec-high",
+      expectedVersion: 2,
+      roomId: "room-2",
+      roomName: "Deploy",
+      requesterName: "Ops",
+      kind: "runtime_permission",
+      title: "Apply production diff",
+      actionSummary: "Modifies database schema",
+      riskTier: "high" as const,
+      canInlineApprove: true,
+      requiresSecondStepConfirm: true,
+    };
+
     const hud = mountHudIsland({
       platform: "darwin",
       initialSnapshot: defaultSnapshot({
         state: "needs_you",
-        needsYouItems: [
-          {
-            decisionId: "dec-low",
-            expectedVersion: 1,
-            roomId: "room-1",
-            roomName: "Code",
-            requesterName: "Reviewer",
-            kind: "runtime_permission",
-            title: "Read git log",
-            riskTier: "low",
-            canInlineApprove: true,
-            requiresSecondStepConfirm: false,
-          },
-          {
-            decisionId: "dec-high",
-            expectedVersion: 2,
-            roomId: "room-2",
-            roomName: "Deploy",
-            requesterName: "Ops",
-            kind: "runtime_permission",
-            title: "Apply production diff",
-            actionSummary: "Modifies database schema",
-            riskTier: "high",
-            canInlineApprove: true,
-            requiresSecondStepConfirm: true,
-          },
-        ],
+        needsYouItems: [lowItem, highItem],
       }),
     });
     await Promise.resolve();
@@ -307,6 +427,7 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     expect(document.getElementById("ny-pager-count")?.textContent).toBe(
       "1 / 2",
     );
+    expect(document.getElementById("ny-approve-btn")?.hidden).toBe(false);
 
     // Cycle right to high-risk item #2.
     document.dispatchEvent(
@@ -316,49 +437,84 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
       "high",
     );
     expect(document.getElementById("ny-action-summary")?.hidden).toBe(false);
-    expect(document.getElementById("ny-action-summary")?.textContent).toBe(
-      "Modifies database schema",
+    expect(document.getElementById("ny-high-risk-banner")?.hidden).toBe(false);
+    // High-risk item hides blind Approve and shows Open in LingerX (primary) + Decline (btn-danger).
+    expect(document.getElementById("ny-approve-btn")?.hidden).toBe(true);
+    expect(document.getElementById("ny-high-open-btn")?.hidden).toBe(false);
+    expect(document.getElementById("ny-decline-btn")?.hidden).toBe(false);
+    expect(document.getElementById("ny-decline-btn")?.className).toBe(
+      "btn btn-danger",
+    );
+    expect(document.getElementById("shortcut-hint")?.textContent).toBe(
+      "Esc to collapse · Open in LingerX to review full diff",
     );
 
-    // 1st click on high-risk Approve MUST arm confirmation banner, NOT submit blindly!
-    document.getElementById("ny-approve-btn")!.click();
+    // Repeated Cmd+Enter or Ctrl+Enter MUST NEVER submit an approval for high-risk items!
+    for (const mods of [
+      { metaKey: true },
+      { metaKey: true },
+      { ctrlKey: true },
+    ]) {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", bubbles: true, ...mods }),
+      );
+    }
+    await Promise.resolve();
     expect(hud.decide).not.toHaveBeenCalled();
-    expect(document.getElementById("ny-high-risk-banner")?.hidden).toBe(false);
 
-    // Pressing Esc cancels high-risk confirmation before collapsing.
+    // Open in LingerX opens the target room and decision.
+    document.getElementById("ny-high-open-btn")!.click();
+    expect(hud.openInLinger).toHaveBeenCalledWith({
+      roomId: "room-2",
+      decisionId: "dec-high",
+    });
+
+    // Pressing Esc collapses Needs You and syncs sorted signature to main process.
     document.dispatchEvent(
       new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
     );
-    expect(document.getElementById("ny-high-risk-banner")?.hidden).toBe(true);
-    expect(document.getElementById("drawer")?.hidden).toBe(false);
+    expect(document.getElementById("drawer")?.hidden).toBe(true);
+    expect(hud.setExpanded).toHaveBeenLastCalledWith(false, undefined, {
+      collapsedNeedsYouSignature: "dec-high,dec-low",
+    });
 
-    // Arm again via Cmd+Enter (never blind submit!), then confirm via 2nd click.
-    document.dispatchEvent(
-      new KeyboardEvent("keydown", {
-        key: "Enter",
-        metaKey: true,
-        bubbles: true,
+    // Polling with same items keeps drawer collapsed; unseen item re-expands.
+    hud.pushState(
+      defaultSnapshot({
+        state: "needs_you",
+        needsYouItems: [lowItem, highItem],
       }),
     );
-    expect(hud.decide).not.toHaveBeenCalled();
-    expect(document.getElementById("ny-high-risk-banner")?.hidden).toBe(false);
+    expect(document.getElementById("drawer")?.hidden).toBe(true);
 
-    document.getElementById("ny-confirm-high-btn")!.click();
+    hud.pushState(
+      defaultSnapshot({
+        state: "needs_you",
+        needsYouItems: [
+          lowItem,
+          highItem,
+          { ...lowItem, decisionId: "dec-new", title: "New item" },
+        ],
+      }),
+    );
+    expect(document.getElementById("drawer")?.hidden).toBe(false);
+
+    // Declining high-risk item works cleanly.
+    document.getElementById("ny-decline-btn")!.click();
     await Promise.resolve();
     expect(hud.decide).toHaveBeenCalledWith({
       decisionId: "dec-high",
       expectedVersion: 2,
-      decision: "approve",
-      confirmedHighRisk: true,
+      decision: "deny",
     });
 
-    // Cycle back to low-risk item #1 and verify Cmd+Backspace declines directly.
+    // Cycle back to low-risk item #1 and verify Cmd+Enter approves directly.
     document.dispatchEvent(
       new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
     );
     document.dispatchEvent(
       new KeyboardEvent("keydown", {
-        key: "Backspace",
+        key: "Enter",
         metaKey: true,
         bubbles: true,
       }),
@@ -367,25 +523,45 @@ describe("hud-island.html 5-state UI, risk gating, drag-and-drop, and motion/the
     expect(hud.decide).toHaveBeenLastCalledWith({
       decisionId: "dec-low",
       expectedVersion: 1,
-      decision: "deny",
-      confirmedHighRisk: false,
+      decision: "approve",
     });
 
-    // Clicking Open in LingerX and Reset Position invokes expected IPC actions.
-    document.getElementById("ny-open-btn")!.click();
-    expect(hud.openInLinger).toHaveBeenCalledWith({
-      roomId: "room-1",
-      decisionId: "dec-low",
-    });
-
-    document.getElementById("reset-pos-btn")!.click();
-    expect(hud.resetPosition).toHaveBeenCalledOnce();
+    // Confirmation feedback panel stays visible during the 1.2s hold state.
+    hud.pushState(
+      defaultSnapshot({
+        state: "needs_you",
+        needsYouItems: [],
+        decisionFeedback: {
+          decisionId: "dec-low",
+          decision: "approve",
+          title: "Read git log",
+          requesterName: "Reviewer",
+        },
+      }),
+    );
+    expect(document.getElementById("drawer")?.hidden).toBe(false);
+    expect(document.getElementById("decision-confirm-panel")?.hidden).toBe(
+      false,
+    );
+    expect(document.getElementById("confirm-title")?.textContent).toBe(
+      "Approved",
+    );
 
     // Live language update translates labels cleanly in place.
     hud.pushLanguage("zh-CN");
     expect(document.documentElement.lang).toBe("zh-CN");
-    expect(document.getElementById("ny-risk-badge")?.textContent).toBe(
-      zhCN.hudIsland.riskLow,
+    expect(document.getElementById("confirm-title")?.textContent).toBe(
+      zhCN.hudIsland.approvedDone,
+    );
+
+    hud.pushState(
+      defaultSnapshot({
+        state: "needs_you",
+        needsYouItems: [highItem],
+      }),
+    );
+    expect(document.getElementById("shortcut-hint")?.textContent).toBe(
+      zhCN.hudIsland.shortcutHintHighMac,
     );
   });
 });

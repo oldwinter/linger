@@ -10,8 +10,10 @@ export const hudIslandMessages = defineMessages("hudIsland", {
   completedAction: "Completed",
   extraCountBadge: "+{count}",
   dropTitle: "Drop to hand off",
-  dropSubtitle: "Drop files or screenshots for the selected Agent",
+  dropSubtitle: "Drop onto an Agent pill above or anywhere here",
   dropTargetLabel: "Target Agent",
+  openDropPanel: "Drop files",
+  closeDropPanel: "Close drop zone",
   dropUploading: "Uploading…",
   handedOffTo: "Handed off to {name}",
   dropFailed: "Couldn't hand off files. Try again.",
@@ -24,12 +26,9 @@ export const hudIslandMessages = defineMessages("hudIsland", {
   riskMedium: "Medium risk",
   riskHigh: "High risk",
   approve: "Approve",
-  reviewApprove: "Review & Approve",
-  confirmHighRisk: "Confirm Approve",
   highRiskNotice:
-    "High-risk action. Review full details in LingerX or confirm again to proceed.",
+    "High-risk action. Open in LingerX to review full diff before approving.",
   decline: "Decline",
-  cancel: "Cancel",
   openInLinger: "Open in LingerX",
   deciding: "Submitting…",
   approvedDone: "Approved",
@@ -49,6 +48,7 @@ export const hudIslandMessages = defineMessages("hudIsland", {
   shortcutHintMac: "⌘↵ Approve · ⌘⌫ Decline · ←/→ Cycle · Esc Collapse",
   shortcutHintOther:
     "Ctrl+Enter Approve · Ctrl+Backspace Decline · ←/→ Cycle · Esc Collapse",
-  shortcutHintHighMac: "Esc Cancel · Open in LingerX for full diff",
-  shortcutHintHighOther: "Esc Cancel · Open in LingerX for full diff",
+  shortcutHintHighMac: "Esc to collapse · Open in LingerX to review full diff",
+  shortcutHintHighOther:
+    "Esc to collapse · Open in LingerX to review full diff",
 });

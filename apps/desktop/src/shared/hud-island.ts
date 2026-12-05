@@ -50,6 +50,13 @@ export interface HudLivePulse {
   readonly completedRecently: boolean;
 }
 
+export interface HudDecisionFeedback {
+  readonly decisionId: string;
+  readonly decision: "approve" | "deny";
+  readonly title: string;
+  readonly requesterName: string;
+}
+
 export interface HudSnapshot {
   readonly state: HudIslandVisualState;
   readonly theme: HudThemeMode;
@@ -61,8 +68,20 @@ export interface HudSnapshot {
   readonly statusLabel: string;
   readonly livePulse?: HudLivePulse;
   readonly needsYouItems: readonly HudNeedsYouItem[];
+  readonly decisionFeedback?: HudDecisionFeedback;
   readonly dropTargets: readonly HudDropTarget[];
   readonly selectedDropTargetId?: string;
+}
+
+export interface HudSetExpandedOptions {
+  readonly collapsedNeedsYouSignature?: string | null;
+}
+
+export function needsYouSignature(
+  items: readonly Pick<HudNeedsYouItem, "decisionId">[],
+): string {
+  if (items.length === 0) return "";
+  return [...new Set(items.map((item) => item.decisionId))].sort().join(",");
 }
 
 export interface HudDecisionRequest {
@@ -101,7 +120,11 @@ export interface LingerHudIslandApi {
   getSnapshot(): Promise<HudSnapshot>;
   onStateChanged(callback: (snapshot: HudSnapshot) => void): () => void;
   onLanguageChanged(callback: (payload: HudLocalePayload) => void): () => void;
-  setExpanded(expanded: boolean, height?: number): void;
+  setExpanded(
+    expanded: boolean,
+    height?: number,
+    options?: HudSetExpandedOptions,
+  ): void;
   setDropActive(active: boolean): void;
   focusSelf(): void;
   hide(): void;

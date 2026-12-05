@@ -40,6 +40,7 @@
         --hud-risk-high-strip: #c92a2a;
         --hud-risk-high-bg: rgba(201, 42, 42, 0.12);
         --hud-risk-high-ink: #a61e1e;
+        --hud-danger-ink: #ffffff;
         color-scheme: light;
       }
 
@@ -74,6 +75,7 @@
           --hud-risk-high-strip: #ff7a66;
           --hud-risk-high-bg: rgba(255, 122, 102, 0.18);
           --hud-risk-high-ink: #ffa899;
+          --hud-danger-ink: #161614;
           color-scheme: dark;
         }
       }
@@ -108,6 +110,7 @@
         --hud-risk-high-strip: #ff7a66;
         --hud-risk-high-bg: rgba(255, 122, 102, 0.18);
         --hud-risk-high-ink: #ffa899;
+        --hud-danger-ink: #161614;
         color-scheme: dark;
       }
 
@@ -325,7 +328,7 @@
 
       .icon-btn:focus-visible,
       .btn:focus-visible,
-      select:focus-visible {
+      .drop-target-pill:focus-visible {
         outline: 2px solid var(--hud-focus);
         outline-offset: 1px;
       }
@@ -343,45 +346,115 @@
       /* Drop-hungry panel */
       .drop-panel {
         flex: 1;
+        min-height: 0;
         display: flex;
         flex-direction: column;
-        justify-content: space-between;
-        gap: 8px;
-        padding: 10px 14px 12px;
+        gap: 7px;
+        padding: 9px 14px 11px;
       }
 
-      .drop-row {
+      .drop-header {
+        flex: none;
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
       }
 
-      .drop-row label {
+      .drop-target-label {
         color: var(--hud-muted);
         font-size: 11.5px;
         font-weight: 500;
+        line-height: 1.4;
       }
 
-      .drop-select {
-        max-width: 196px;
-        padding: 4px 8px;
+      .drop-close-btn {
+        width: 22px;
+        height: 22px;
+      }
+
+      .drop-targets {
+        flex: none;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .drop-target-pill {
+        flex: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        max-width: 158px;
+        padding: 4px 9px 4px 6px;
         border: 1px solid var(--hud-border-strong);
-        border-radius: 8px;
+        border-radius: 999px;
         background: var(--hud-bg-elevated);
         color: var(--hud-ink);
         font: inherit;
-        font-size: 12px;
+        font-size: 11.5px;
+        font-weight: 500;
+        line-height: 1.3;
+        cursor: pointer;
+        transition:
+          background-color 120ms ease,
+          border-color 120ms ease,
+          box-shadow 120ms ease,
+          transform 120ms ease;
+      }
+
+      .drop-target-pill:hover {
+        background: var(--hud-control-hover);
+      }
+
+      .drop-target-pill[data-selected="true"] {
+        border-color: var(--hud-dot-drop);
+        background: rgba(28, 109, 208, 0.12);
+      }
+
+      :root[data-theme="dark"] .drop-target-pill[data-selected="true"] {
+        background: rgba(116, 192, 252, 0.16);
+      }
+
+      .drop-target-pill[data-drag-hover="true"] {
+        border-color: var(--hud-dot-drop);
+        background: rgba(28, 109, 208, 0.22);
+        box-shadow: 0 0 0 2px rgba(28, 109, 208, 0.25);
+        transform: scale(1.03);
+      }
+
+      :root[data-theme="dark"] .drop-target-pill[data-drag-hover="true"] {
+        background: rgba(116, 192, 252, 0.26);
+        box-shadow: 0 0 0 2px rgba(116, 192, 252, 0.3);
+      }
+
+      .drop-target-pill-avatar {
+        flex: none;
+        display: grid;
+        place-items: center;
+        width: 16px;
+        height: 16px;
+        border-radius: 999px;
+        background: var(--hud-control);
+        font-size: 9.5px;
+        font-weight: 600;
+      }
+
+      .drop-target-pill-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
 
       .drop-zone {
         flex: 1;
+        min-height: 58px;
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 4px;
-        padding: 12px;
+        gap: 3px;
+        padding: 8px 10px;
         border: 1.5px dashed var(--hud-dot-drop);
         border-radius: 12px;
         background: var(--hud-bg-elevated);
@@ -389,20 +462,26 @@
       }
 
       .drop-zone-title {
+        flex: none;
         font-weight: 600;
         color: var(--hud-ink);
         font-size: 13px;
+        line-height: 1.4;
       }
 
       .drop-zone-sub {
+        flex: none;
         color: var(--hud-muted);
         font-size: 11.5px;
+        line-height: 1.4;
       }
 
       .inline-feedback {
-        min-height: 16px;
+        flex: none;
+        min-height: 17px;
         margin: 0;
         font-size: 11.5px;
+        line-height: 1.4;
         color: var(--hud-muted);
         overflow: hidden;
         text-overflow: ellipsis;
@@ -419,6 +498,66 @@
         font-weight: 500;
       }
 
+      /* Decision confirmation hold panel */
+      .decision-confirm-panel {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 14px 16px;
+      }
+
+      .confirm-icon {
+        flex: none;
+        display: grid;
+        place-items: center;
+        width: 28px;
+        height: 28px;
+        border-radius: 999px;
+        background: var(--hud-risk-low-bg);
+        color: var(--hud-risk-low-ink);
+        font-size: 14px;
+        font-weight: 700;
+      }
+
+      .decision-confirm-panel[data-decision="deny"] .confirm-icon {
+        background: var(--hud-risk-high-bg);
+        color: var(--hud-risk-high-ink);
+      }
+
+      .confirm-copy {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .confirm-title {
+        flex: none;
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.4;
+        font-weight: 600;
+        color: var(--hud-risk-low-ink);
+      }
+
+      .decision-confirm-panel[data-decision="deny"] .confirm-title {
+        color: var(--hud-risk-high-ink);
+      }
+
+      .confirm-subtitle {
+        flex: none;
+        margin: 0;
+        font-size: 11.5px;
+        line-height: 1.4;
+        color: var(--hud-muted);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
       /* Needs You panel */
       .needs-you-panel {
         position: relative;
@@ -426,8 +565,8 @@
         min-height: 0;
         display: flex;
         flex-direction: column;
-        gap: 7px;
-        padding: 10px 14px 10px 18px;
+        gap: 6px;
+        padding: 9px 14px 11px 18px;
       }
 
       .risk-strip {
@@ -453,6 +592,7 @@
       }
 
       .ny-header {
+        flex: none;
         display: flex;
         align-items: center;
         justify-content: space-between;
@@ -460,10 +600,12 @@
       }
 
       .ny-meta {
+        flex: none;
         display: flex;
         align-items: center;
         gap: 6px;
         min-width: 0;
+        max-width: 100%;
       }
 
       .risk-badge {
@@ -509,8 +651,10 @@
       }
 
       .ny-title {
+        flex: none;
         margin: 0;
         font-size: 13px;
+        line-height: 1.45;
         font-weight: 600;
         color: var(--hud-ink);
         overflow: hidden;
@@ -519,6 +663,7 @@
       }
 
       .ny-summary {
+        flex: none;
         margin: 0;
         padding: 5px 8px;
         border-radius: 8px;
@@ -526,29 +671,34 @@
         border: 1px solid var(--hud-border);
         color: var(--hud-body);
         font-size: 11.5px;
+        line-height: 1.4;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
 
       .high-risk-banner {
+        flex: none;
         display: flex;
         flex-direction: column;
-        gap: 6px;
-        padding: 7px 9px;
+        gap: 4px;
+        padding: 6px 9px;
         border-radius: 9px;
         background: var(--hud-risk-high-bg);
         border: 1px solid var(--hud-risk-high-strip);
       }
 
       .high-risk-text {
+        flex: none;
         margin: 0;
         font-size: 11.5px;
+        line-height: 1.38;
         color: var(--hud-risk-high-ink);
         font-weight: 500;
       }
 
       .ny-actions {
+        flex: none;
         display: flex;
         align-items: center;
         gap: 6px;
@@ -586,7 +736,7 @@
 
       .btn-danger {
         background: var(--hud-risk-high-strip);
-        color: #ffffff;
+        color: var(--hud-danger-ink);
       }
 
       .btn-danger:hover:not(:disabled) {
@@ -616,8 +766,10 @@
       }
 
       .shortcut-hint {
+        flex: none;
         color: var(--hud-muted);
         font-size: 10.5px;
+        line-height: 1.4;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
@@ -663,6 +815,7 @@
         .drawer,
         .icon-btn,
         .btn,
+        .drop-target-pill,
         .status-dot {
           animation: none !important;
           transition: none !important;
@@ -720,8 +873,32 @@
           </button>
           <button
             class="icon-btn"
+            id="open-drop-btn"
+            type="button"
+            data-t-title="openDropPanel"
+            data-t-aria-label="openDropPanel"
+          >
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M8 10.5V3M8 3L5.25 5.75M8 3L10.75 5.75M3 12.5H13"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+          <button
+            class="icon-btn"
             id="reset-pos-btn"
             type="button"
+            hidden
             data-t-title="resetPosition"
             data-t-aria-label="resetPosition"
           >
@@ -768,10 +945,37 @@
 
       <div class="drawer" id="drawer" hidden>
         <div class="drop-panel" id="drop-panel" hidden>
-          <div class="drop-row">
-            <label for="drop-target" data-t="dropTargetLabel"></label>
-            <select class="drop-select" id="drop-target"></select>
+          <div class="drop-header">
+            <span class="drop-target-label" data-t="dropTargetLabel"></span>
+            <button
+              class="icon-btn drop-close-btn"
+              id="drop-close-btn"
+              type="button"
+              data-t-title="closeDropPanel"
+              data-t-aria-label="closeDropPanel"
+            >
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </button>
           </div>
+          <div
+            class="drop-targets"
+            id="drop-targets"
+            role="group"
+            data-t-aria-label="dropTargetLabel"
+          ></div>
           <div class="drop-zone" id="drop-zone">
             <div
               class="drop-zone-title"
@@ -790,6 +994,21 @@
             role="status"
             aria-live="polite"
           ></p>
+        </div>
+
+        <div
+          class="decision-confirm-panel"
+          id="decision-confirm-panel"
+          data-decision="approve"
+          hidden
+        >
+          <span class="confirm-icon" id="confirm-icon" aria-hidden="true"
+            >✓</span
+          >
+          <div class="confirm-copy">
+            <p class="confirm-title" id="confirm-title"></p>
+            <p class="confirm-subtitle" id="confirm-subtitle" hidden></p>
+          </div>
         </div>
 
         <div
@@ -860,26 +1079,6 @@
 
           <div class="high-risk-banner" id="ny-high-risk-banner" hidden>
             <p class="high-risk-text" data-t="highRiskNotice"></p>
-            <div class="ny-actions">
-              <button
-                class="btn btn-danger"
-                id="ny-confirm-high-btn"
-                type="button"
-                data-t="confirmHighRisk"
-              ></button>
-              <button
-                class="btn btn-secondary"
-                id="ny-cancel-high-btn"
-                type="button"
-                data-t="cancel"
-              ></button>
-              <button
-                class="btn btn-link"
-                id="ny-high-open-btn"
-                type="button"
-                data-t="openInLinger"
-              ></button>
-            </div>
           </div>
 
           <div class="ny-actions" id="ny-primary-actions">
@@ -888,6 +1087,13 @@
               id="ny-approve-btn"
               type="button"
               data-t="approve"
+            ></button>
+            <button
+              class="btn btn-primary"
+              id="ny-high-open-btn"
+              type="button"
+              hidden
+              data-t="openInLinger"
             ></button>
             <button
               class="btn btn-secondary"
@@ -917,7 +1123,9 @@
 
     <script>
       const DROP_CONFIRM_MS = 1_500;
-      const DECISION_COLLAPSE_MS = 1_000;
+      const DROP_ERROR_COLLAPSE_MS = 3_000;
+      const DECISION_CONFIRM_MS = 1_200;
+      const MAX_DROP_TARGET_PILLS = 5;
 
       const island = document.getElementById("island");
       const statusDot = document.getElementById("status-dot");
@@ -926,12 +1134,20 @@
       const pillSecondary = document.getElementById("pill-secondary");
       const countPill = document.getElementById("count-pill");
       const toggleExpandBtn = document.getElementById("toggle-expand-btn");
+      const openDropBtn = document.getElementById("open-drop-btn");
       const resetPosBtn = document.getElementById("reset-pos-btn");
       const hideBtn = document.getElementById("hide-btn");
       const drawer = document.getElementById("drawer");
       const dropPanel = document.getElementById("drop-panel");
-      const dropTargetSelect = document.getElementById("drop-target");
+      const dropCloseBtn = document.getElementById("drop-close-btn");
+      const dropTargetsEl = document.getElementById("drop-targets");
       const dropStatus = document.getElementById("drop-status");
+      const decisionConfirmPanel = document.getElementById(
+        "decision-confirm-panel",
+      );
+      const confirmIcon = document.getElementById("confirm-icon");
+      const confirmTitle = document.getElementById("confirm-title");
+      const confirmSubtitle = document.getElementById("confirm-subtitle");
       const needsYouPanel = document.getElementById("needs-you-panel");
       const nyRiskBadge = document.getElementById("ny-risk-badge");
       const nyRequester = document.getElementById("ny-requester");
@@ -942,10 +1158,7 @@
       const nyTitle = document.getElementById("ny-title");
       const nyActionSummary = document.getElementById("ny-action-summary");
       const nyHighRiskBanner = document.getElementById("ny-high-risk-banner");
-      const nyConfirmHighBtn = document.getElementById("ny-confirm-high-btn");
-      const nyCancelHighBtn = document.getElementById("ny-cancel-high-btn");
       const nyHighOpenBtn = document.getElementById("ny-high-open-btn");
-      const nyPrimaryActions = document.getElementById("ny-primary-actions");
       const nyApproveBtn = document.getElementById("ny-approve-btn");
       const nyDeclineBtn = document.getElementById("ny-decline-btn");
       const nyOpenBtn = document.getElementById("ny-open-btn");
@@ -965,13 +1178,14 @@
         dropTargets: [],
       };
       let activeIndex = 0;
-      let highRiskArmedFor = null;
       let deciding = false;
       let uploading = false;
       let dragDepth = 0;
       let dropConfirmTimer = null;
-      let decisionCollapseTimer = null;
+      let dropErrorTimer = null;
+      let decisionFeedbackTimer = null;
       let userCollapsedNeedsYou = false;
+      let collapsedNeedsYouIds = new Set();
       let selectedTargetRoomId = "";
 
       const isMac = () =>
@@ -983,6 +1197,17 @@
         return (trimmed[0] || "A").toUpperCase();
       };
 
+      const isHighRiskItem = (item) =>
+        Boolean(item) &&
+        (item.riskTier === "high" || item.requiresSecondStepConfirm);
+
+      const needsYouSignature = (items) => {
+        if (!Array.isArray(items) || items.length === 0) return "";
+        return [...new Set(items.map((item) => item.decisionId))]
+          .sort()
+          .join(",");
+      };
+
       const currentItem = () => {
         const items = snapshot.needsYouItems || [];
         if (items.length === 0) return null;
@@ -991,14 +1216,22 @@
         return items[activeIndex] || null;
       };
 
-      const clearTimers = () => {
+      const clearDropTimers = () => {
         if (dropConfirmTimer) {
           clearTimeout(dropConfirmTimer);
           dropConfirmTimer = null;
         }
-        if (decisionCollapseTimer) {
-          clearTimeout(decisionCollapseTimer);
-          decisionCollapseTimer = null;
+        if (dropErrorTimer) {
+          clearTimeout(dropErrorTimer);
+          dropErrorTimer = null;
+        }
+      };
+
+      const clearTimers = () => {
+        clearDropTimers();
+        if (decisionFeedbackTimer) {
+          clearTimeout(decisionFeedbackTimer);
+          decisionFeedbackTimer = null;
         }
       };
 
@@ -1015,29 +1248,142 @@
         else delete nyStatus.dataset.tone;
       };
 
+      const updateSelectedDropPill = () => {
+        for (const pill of dropTargetsEl.querySelectorAll(
+          ".drop-target-pill",
+        )) {
+          const selected =
+            (pill.dataset.roomId || "") === (selectedTargetRoomId || "");
+          pill.dataset.selected = selected ? "true" : "false";
+          pill.setAttribute("aria-pressed", selected ? "true" : "false");
+        }
+      };
+
+      const clearDropPillHover = () => {
+        for (const pill of dropTargetsEl.querySelectorAll(
+          ".drop-target-pill",
+        )) {
+          delete pill.dataset.dragHover;
+        }
+      };
+
+      const dismissDropPanel = () => {
+        if (uploading) return;
+        clearDropTimers();
+        dragDepth = 0;
+        clearDropPillHover();
+        setDropFeedback("", "");
+        window.lingerHudIsland?.setDropActive?.(false);
+      };
+
+      const armDropErrorCollapse = () => {
+        if (dropErrorTimer) clearTimeout(dropErrorTimer);
+        dropErrorTimer = setTimeout(() => {
+          dropErrorTimer = null;
+          dragDepth = 0;
+          clearDropPillHover();
+          setDropFeedback("", "");
+          window.lingerHudIsland?.setDropActive?.(false);
+        }, DROP_ERROR_COLLAPSE_MS);
+      };
+
       const syncDropTargets = () => {
-        const targets = snapshot.dropTargets || [];
-        const previous = selectedTargetRoomId || dropTargetSelect.value;
-        dropTargetSelect.innerHTML = "";
-        if (targets.length === 0) {
-          const fallback = document.createElement("option");
-          fallback.value = "";
-          fallback.textContent = "Another Me";
-          dropTargetSelect.appendChild(fallback);
-          selectedTargetRoomId = "";
+        const targets = (snapshot.dropTargets || []).slice(
+          0,
+          MAX_DROP_TARGET_PILLS,
+        );
+        const list =
+          targets.length > 0
+            ? targets
+            : [{ roomId: "", label: "Another Me", isDefault: true }];
+        const previous = selectedTargetRoomId;
+        const matched = list.find((item) => item.roomId === previous);
+        const preferred =
+          matched || list.find((item) => item.isDefault) || list[0];
+        selectedTargetRoomId = preferred ? preferred.roomId : "";
+
+        const signature = list
+          .map((item) => `${item.roomId}\0${item.label}`)
+          .join("\n");
+        if (dropTargetsEl.dataset.signature === signature) {
+          updateSelectedDropPill();
           return;
         }
-        for (const target of targets) {
-          const option = document.createElement("option");
-          option.value = target.roomId;
-          option.textContent = target.label;
-          dropTargetSelect.appendChild(option);
+        dropTargetsEl.dataset.signature = signature;
+        dropTargetsEl.innerHTML = "";
+
+        for (const target of list) {
+          const pill = document.createElement("button");
+          pill.type = "button";
+          pill.className = "drop-target-pill";
+          pill.dataset.roomId = target.roomId;
+          pill.title = target.label;
+
+          const avatar = document.createElement("span");
+          avatar.className = "drop-target-pill-avatar";
+          avatar.setAttribute("aria-hidden", "true");
+          avatar.textContent = initialsFor(target.label);
+
+          const name = document.createElement("span");
+          name.className = "drop-target-pill-name";
+          name.textContent = target.label;
+
+          pill.append(avatar, name);
+
+          pill.addEventListener("click", () => {
+            selectedTargetRoomId = target.roomId;
+            updateSelectedDropPill();
+          });
+
+          pill.addEventListener("dragenter", (event) => {
+            event.preventDefault();
+            selectedTargetRoomId = target.roomId;
+            clearDropPillHover();
+            pill.dataset.dragHover = "true";
+            updateSelectedDropPill();
+          });
+
+          pill.addEventListener("dragover", (event) => {
+            event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+            selectedTargetRoomId = target.roomId;
+            clearDropPillHover();
+            pill.dataset.dragHover = "true";
+            updateSelectedDropPill();
+          });
+
+          pill.addEventListener("dragleave", () => {
+            delete pill.dataset.dragHover;
+          });
+
+          pill.addEventListener("drop", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            dragDepth = 0;
+            clearDropPillHover();
+            selectedTargetRoomId = target.roomId;
+            updateSelectedDropPill();
+            void handleDropFiles(event.dataTransfer?.files, target.roomId);
+          });
+
+          dropTargetsEl.appendChild(pill);
         }
-        const matched = targets.find((item) => item.roomId === previous);
-        const preferred =
-          matched || targets.find((item) => item.isDefault) || targets[0];
-        selectedTargetRoomId = preferred ? preferred.roomId : "";
-        dropTargetSelect.value = selectedTargetRoomId;
+        updateSelectedDropPill();
+      };
+
+      const computeNeedsYouHeight = (item) => {
+        const hasSummary =
+          Boolean(item.actionSummary) &&
+          (item.riskTier === "medium" || item.riskTier === "high");
+        const hasStatus = !nyStatus.hidden && Boolean(nyStatus.textContent);
+        if (isHighRiskItem(item)) {
+          if (hasSummary) return hasStatus ? 296 : 284;
+          return hasStatus ? 268 : 252;
+        }
+        if (hasSummary) {
+          return hasStatus ? 260 : 240;
+        }
+        return hasStatus ? 236 : 216;
       };
 
       const render = () => {
@@ -1049,15 +1395,22 @@
 
         const state = snapshot.state || "ambient";
         const item = currentItem();
+        const decisionFeedback =
+          state === "needs_you" && item === null
+            ? snapshot.decisionFeedback || null
+            : null;
         const showNeedsYouDrawer =
           state === "needs_you" && item !== null && !userCollapsedNeedsYou;
+        const showDecisionConfirm = decisionFeedback !== null;
         const showDropDrawer = state === "drop_hungry";
-        const expanded = showDropDrawer || showNeedsYouDrawer;
+        const expanded =
+          showDropDrawer || showNeedsYouDrawer || showDecisionConfirm;
 
         island.dataset.state = state;
         island.dataset.expanded = expanded ? "true" : "false";
         drawer.hidden = !expanded;
         dropPanel.hidden = !showDropDrawer;
+        decisionConfirmPanel.hidden = !showDecisionConfirm;
         needsYouPanel.hidden = !showNeedsYouDrawer;
 
         delete statusDot.dataset.risk;
@@ -1065,6 +1418,8 @@
         pillSecondary.hidden = true;
         countPill.hidden = true;
         toggleExpandBtn.hidden = state !== "needs_you" || !item;
+        openDropBtn.hidden = state !== "ambient" && state !== "live_pulse";
+        resetPosBtn.hidden = !snapshot.hasCustomPosition;
 
         if (state === "handoff_ghost") {
           statusDot.dataset.tone = "offline";
@@ -1072,6 +1427,7 @@
         } else if (state === "drop_hungry") {
           statusDot.dataset.tone = "drop";
           pillPrimary.textContent = t("dropTitle");
+          dropCloseBtn.disabled = uploading;
           syncDropTargets();
         } else if (state === "needs_you" && item) {
           statusDot.dataset.tone = "busy";
@@ -1090,6 +1446,18 @@
           toggleExpandBtn.setAttribute("title", expandLabel);
           toggleExpandBtn.setAttribute("aria-label", expandLabel);
           renderNeedsYou(item);
+        } else if (showDecisionConfirm) {
+          const approved = decisionFeedback.decision === "approve";
+          const label = t(approved ? "approvedDone" : "declinedDone");
+          statusDot.dataset.tone = approved ? "online" : "error";
+          agentBadge.hidden = false;
+          agentBadge.textContent = initialsFor(decisionFeedback.requesterName);
+          pillPrimary.textContent = label;
+          decisionConfirmPanel.dataset.decision = decisionFeedback.decision;
+          confirmIcon.textContent = approved ? "✓" : "✕";
+          confirmTitle.textContent = label;
+          confirmSubtitle.textContent = decisionFeedback.title || "";
+          confirmSubtitle.hidden = !decisionFeedback.title;
         } else if (state === "live_pulse" && snapshot.livePulse) {
           const pulse = snapshot.livePulse;
           statusDot.dataset.tone = pulse.completedRecently ? "online" : "busy";
@@ -1131,18 +1499,25 @@
         }
 
         if (state === "needs_you" && item) {
-          const armed = highRiskArmedFor === item.decisionId;
-          const expandedHeight = armed
-            ? 256
-            : item.actionSummary || item.riskTier === "high"
-              ? 236
-              : 212;
+          const expandedHeight = computeNeedsYouHeight(item);
           window.lingerHudIsland?.setExpanded(
             showNeedsYouDrawer,
             showNeedsYouDrawer ? expandedHeight : undefined,
+            {
+              collapsedNeedsYouSignature: userCollapsedNeedsYou
+                ? needsYouSignature(snapshot.needsYouItems)
+                : null,
+            },
           );
+        } else if (showDecisionConfirm) {
+          window.lingerHudIsland?.setExpanded(true, 136);
         } else if (state === "drop_hungry") {
-          window.lingerHudIsland?.setExpanded(true, 224);
+          const targetsCount = Math.min(
+            MAX_DROP_TARGET_PILLS,
+            (snapshot.dropTargets || []).length,
+          );
+          const dropHeight = targetsCount > 2 ? 292 : 248;
+          window.lingerHudIsland?.setExpanded(true, dropHeight);
         } else {
           window.lingerHudIsland?.setExpanded(false);
         }
@@ -1150,6 +1525,7 @@
 
       const renderNeedsYou = (item) => {
         needsYouPanel.dataset.risk = item.riskTier;
+        const highRisk = isHighRiskItem(item);
         const riskKey =
           item.riskTier === "high"
             ? "riskHigh"
@@ -1172,40 +1548,38 @@
         nyActionSummary.hidden = !showSummary;
         nyActionSummary.textContent = showSummary ? item.actionSummary : "";
 
-        const armed = highRiskArmedFor === item.decisionId;
-        nyHighRiskBanner.hidden = !armed;
-        nyPrimaryActions.hidden = armed;
+        nyHighRiskBanner.hidden = !highRisk;
 
-        nyApproveBtn.hidden = !item.canInlineApprove;
-        nyDeclineBtn.hidden = !item.canInlineApprove;
-        nyApproveBtn.textContent = t(
-          item.requiresSecondStepConfirm ? "reviewApprove" : "approve",
-        );
+        if (highRisk) {
+          nyApproveBtn.hidden = true;
+          nyHighOpenBtn.hidden = false;
+          nyDeclineBtn.hidden = !item.canInlineApprove;
+          nyDeclineBtn.className = "btn btn-danger";
+          nyOpenBtn.hidden = true;
+        } else {
+          nyApproveBtn.hidden = !item.canInlineApprove;
+          nyApproveBtn.textContent = t("approve");
+          nyHighOpenBtn.hidden = item.canInlineApprove;
+          nyDeclineBtn.hidden = !item.canInlineApprove;
+          nyDeclineBtn.className = "btn btn-secondary";
+          nyOpenBtn.hidden = !item.canInlineApprove;
+        }
+
         nyApproveBtn.disabled = deciding;
         nyDeclineBtn.disabled = deciding;
-        nyConfirmHighBtn.disabled = deciding;
-        nyCancelHighBtn.disabled = deciding;
+        nyHighOpenBtn.disabled = deciding;
         nyOpenBtn.disabled = deciding;
 
         const mac = isMac();
-        shortcutHint.textContent = item.requiresSecondStepConfirm
+        shortcutHint.textContent = highRisk
           ? t(mac ? "shortcutHintHighMac" : "shortcutHintHighOther")
           : t(mac ? "shortcutHintMac" : "shortcutHintOther");
       };
 
-      const submitDecision = async (decision, confirmedHighRisk = false) => {
+      const submitDecision = async (decision) => {
         const item = currentItem();
         if (!item || deciding || !item.canInlineApprove) return;
-        if (
-          decision === "approve" &&
-          item.requiresSecondStepConfirm &&
-          !confirmedHighRisk
-        ) {
-          highRiskArmedFor = item.decisionId;
-          setDecisionFeedback("", "");
-          render();
-          return;
-        }
+        if (decision === "approve" && isHighRiskItem(item)) return;
         deciding = true;
         setDecisionFeedback(t("deciding"), "");
         render();
@@ -1214,22 +1588,18 @@
             decisionId: item.decisionId,
             expectedVersion: item.expectedVersion,
             decision,
-            confirmedHighRisk,
           });
           if (result.ok) {
-            highRiskArmedFor = null;
             setDecisionFeedback(
               t(decision === "approve" ? "approvedDone" : "declinedDone"),
               "ok",
             );
-            if (decisionCollapseTimer) clearTimeout(decisionCollapseTimer);
-            decisionCollapseTimer = setTimeout(() => {
-              decisionCollapseTimer = null;
+            if (decisionFeedbackTimer) clearTimeout(decisionFeedbackTimer);
+            decisionFeedbackTimer = setTimeout(() => {
+              decisionFeedbackTimer = null;
               setDecisionFeedback("", "");
-              if ((snapshot.needsYouItems || []).length === 0) {
-                window.lingerHudIsland?.setExpanded(false);
-              }
-            }, DECISION_COLLAPSE_MS);
+              render();
+            }, DECISION_CONFIRM_MS);
             return;
           }
           setDecisionFeedback(result.message || t("decisionFailed"), "error");
@@ -1241,21 +1611,28 @@
         }
       };
 
-      const handleDropFiles = async (fileList) => {
+      const handleDropFiles = async (fileList, explicitRoomId) => {
         if (uploading) return;
+        clearDropTimers();
         const files = Array.from(fileList || []);
         const filePaths = window.lingerHudIsland?.resolveFilePaths
           ? window.lingerHudIsland.resolveFilePaths(files)
           : [];
         if (filePaths.length === 0) {
           setDropFeedback(t("dropNoFiles"), "error");
+          armDropErrorCollapse();
           return;
         }
+        const targetRoomId =
+          explicitRoomId !== undefined
+            ? explicitRoomId
+            : selectedTargetRoomId || "";
         uploading = true;
+        dropCloseBtn.disabled = true;
         setDropFeedback(t("dropUploading"), "");
         try {
           const result = await window.lingerHudIsland.handoffFiles({
-            targetRoomId: selectedTargetRoomId || dropTargetSelect.value || "",
+            targetRoomId,
             filePaths,
           });
           if (result.ok) {
@@ -1263,27 +1640,42 @@
               t("handedOffTo", { name: result.targetName }),
               "ok",
             );
-            if (dropConfirmTimer) clearTimeout(dropConfirmTimer);
             dropConfirmTimer = setTimeout(() => {
               dropConfirmTimer = null;
               setDropFeedback("", "");
-              window.lingerHudIsland?.setDropActive(false);
+              window.lingerHudIsland?.setDropActive?.(false);
             }, DROP_CONFIRM_MS);
             return;
           }
           setDropFeedback(result.message || t("dropFailed"), "error");
+          armDropErrorCollapse();
         } catch {
           setDropFeedback(t("dropFailed"), "error");
+          armDropErrorCollapse();
         } finally {
           uploading = false;
+          dropCloseBtn.disabled = false;
         }
+      };
+
+      const collapseNeedsYou = () => {
+        userCollapsedNeedsYou = true;
+        collapsedNeedsYouIds = new Set(
+          (snapshot.needsYouItems || []).map((i) => i.decisionId),
+        );
+        render();
+      };
+
+      const expandNeedsYou = () => {
+        userCollapsedNeedsYou = false;
+        collapsedNeedsYouIds.clear();
+        render();
       };
 
       const cycleItem = (delta) => {
         const items = snapshot.needsYouItems || [];
         if (items.length <= 1) return;
         activeIndex = (activeIndex + delta + items.length) % items.length;
-        highRiskArmedFor = null;
         setDecisionFeedback("", "");
         render();
       };
@@ -1293,15 +1685,18 @@
         window.lingerHudIsland?.focusSelf?.();
       });
 
-      dropTargetSelect.addEventListener("change", () => {
-        selectedTargetRoomId = dropTargetSelect.value;
+      toggleExpandBtn.addEventListener("click", () => {
+        if (userCollapsedNeedsYou) expandNeedsYou();
+        else collapseNeedsYou();
       });
 
-      toggleExpandBtn.addEventListener("click", () => {
-        userCollapsedNeedsYou = !userCollapsedNeedsYou;
-        highRiskArmedFor = null;
-        render();
+      openDropBtn.addEventListener("click", () => {
+        clearDropTimers();
+        setDropFeedback("", "");
+        window.lingerHudIsland?.setDropActive?.(true);
       });
+
+      dropCloseBtn.addEventListener("click", dismissDropPanel);
 
       resetPosBtn.addEventListener("click", () => {
         window.lingerHudIsland?.resetPosition?.();
@@ -1316,21 +1711,11 @@
       nyNextBtn.addEventListener("click", () => cycleItem(1));
 
       nyApproveBtn.addEventListener("click", () => {
-        void submitDecision("approve", false);
-      });
-
-      nyConfirmHighBtn.addEventListener("click", () => {
-        void submitDecision("approve", true);
-      });
-
-      nyCancelHighBtn.addEventListener("click", () => {
-        highRiskArmedFor = null;
-        setDecisionFeedback("", "");
-        render();
+        void submitDecision("approve");
       });
 
       nyDeclineBtn.addEventListener("click", () => {
-        void submitDecision("deny", false);
+        void submitDecision("deny");
       });
 
       const openCurrentInLinger = () => {
@@ -1350,6 +1735,7 @@
         event.preventDefault();
         dragDepth += 1;
         if (dragDepth === 1) {
+          clearDropTimers();
           setDropFeedback("", "");
           window.lingerHudIsland?.setDropActive?.(true);
         }
@@ -1363,7 +1749,13 @@
       document.addEventListener("dragleave", (event) => {
         event.preventDefault();
         dragDepth = Math.max(0, dragDepth - 1);
-        if (dragDepth === 0 && !uploading && !dropConfirmTimer) {
+        if (
+          dragDepth === 0 &&
+          !uploading &&
+          !dropConfirmTimer &&
+          !dropErrorTimer
+        ) {
+          clearDropPillHover();
           window.lingerHudIsland?.setDropActive?.(false);
         }
       });
@@ -1371,7 +1763,17 @@
       document.addEventListener("drop", (event) => {
         event.preventDefault();
         dragDepth = 0;
-        void handleDropFiles(event.dataTransfer?.files);
+        clearDropPillHover();
+        const pill =
+          event.target && typeof event.target.closest === "function"
+            ? event.target.closest(".drop-target-pill")
+            : null;
+        const explicitRoomId = pill ? pill.dataset.roomId || "" : undefined;
+        if (explicitRoomId !== undefined) {
+          selectedTargetRoomId = explicitRoomId;
+          updateSelectedDropPill();
+        }
+        void handleDropFiles(event.dataTransfer?.files, explicitRoomId);
       });
 
       // Keyboard controls when focused.
@@ -1380,20 +1782,16 @@
         const item = currentItem();
         if (event.key === "Escape") {
           event.preventDefault();
-          if (highRiskArmedFor) {
-            highRiskArmedFor = null;
-            setDecisionFeedback("", "");
-            render();
+          if (snapshot.state === "drop_hungry") {
+            dismissDropPanel();
             return;
           }
-          if (snapshot.state === "drop_hungry" && !uploading) {
-            dragDepth = 0;
-            window.lingerHudIsland?.setDropActive?.(false);
-            return;
-          }
-          if (snapshot.state === "needs_you" && !userCollapsedNeedsYou) {
-            userCollapsedNeedsYou = true;
-            render();
+          if (
+            snapshot.state === "needs_you" &&
+            item &&
+            !userCollapsedNeedsYou
+          ) {
+            collapseNeedsYou();
             return;
           }
           window.lingerHudIsland?.setExpanded?.(false);
@@ -1410,9 +1808,9 @@
           cycleItem(1);
         } else if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
           event.preventDefault();
-          if (item.canInlineApprove) {
-            const armed = highRiskArmedFor === item.decisionId;
-            void submitDecision("approve", armed);
+          // High-risk items never allow keyboard approval from the HUD.
+          if (item.canInlineApprove && !isHighRiskItem(item)) {
+            void submitDecision("approve");
           }
         } else if (
           event.key === "Backspace" &&
@@ -1420,29 +1818,34 @@
         ) {
           event.preventDefault();
           if (item.canInlineApprove) {
-            void submitDecision("deny", false);
+            void submitDecision("deny");
           }
         }
       });
 
       const applySnapshot = (next) => {
         if (!next) return;
-        const prevIds = (snapshot.needsYouItems || [])
-          .map((i) => i.decisionId)
-          .join(",");
-        const nextIds = (next.needsYouItems || [])
-          .map((i) => i.decisionId)
-          .join(",");
-        if (nextIds !== prevIds) {
+        const nextItems = next.needsYouItems || [];
+        if (nextItems.length === 0) {
           userCollapsedNeedsYou = false;
-          if (
-            highRiskArmedFor &&
-            !(next.needsYouItems || []).some(
-              (i) => i.decisionId === highRiskArmedFor,
-            )
-          ) {
-            highRiskArmedFor = null;
+          collapsedNeedsYouIds.clear();
+        } else if (userCollapsedNeedsYou) {
+          const hasUnseen = nextItems.some(
+            (entry) => !collapsedNeedsYouIds.has(entry.decisionId),
+          );
+          if (hasUnseen) {
+            userCollapsedNeedsYou = false;
+            collapsedNeedsYouIds.clear();
+          } else {
+            collapsedNeedsYouIds = new Set(
+              nextItems.map((entry) => entry.decisionId),
+            );
           }
+        }
+        if (next.state !== "drop_hungry") {
+          clearDropTimers();
+          dragDepth = 0;
+          clearDropPillHover();
         }
         snapshot = next;
         render();

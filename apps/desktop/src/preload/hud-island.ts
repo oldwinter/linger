@@ -29,8 +29,16 @@ const api: LingerHudIslandApi = {
     ipcRenderer.on(HUD_ISLAND_IPC.languageChanged, listener);
     return () => ipcRenderer.off(HUD_ISLAND_IPC.languageChanged, listener);
   },
-  setExpanded: (expanded, height) =>
-    ipcRenderer.send(HUD_ISLAND_IPC.setExpanded, { expanded, height }),
+  setExpanded: (expanded, height, options) =>
+    ipcRenderer.send(HUD_ISLAND_IPC.setExpanded, {
+      expanded,
+      height,
+      ...(options?.collapsedNeedsYouSignature !== undefined
+        ? {
+            collapsedNeedsYouSignature: options.collapsedNeedsYouSignature,
+          }
+        : {}),
+    }),
   setDropActive: (active) =>
     ipcRenderer.send(HUD_ISLAND_IPC.setDropActive, active),
   focusSelf: () => ipcRenderer.send(HUD_ISLAND_IPC.focusSelf),
