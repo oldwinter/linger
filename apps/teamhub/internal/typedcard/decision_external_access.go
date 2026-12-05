@@ -331,45 +331,84 @@ func applyExternalAccessRequestDecision(
 		return fmt.Sprintf("Declined external access for %s.", displayName), nil
 	}
 
+	if err := grantExternalAskerInTx(
+		ctx,
+		queries,
+		authority.TenantID,
+		authority.RequestedByActorID,
+		authority.CallerActorID,
+		req,
+		displayName,
+	); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Granted external access to %s (%s).", displayName, providerLabel(req.Provider)), nil
+}
+
+type externalAccessGrantStore interface {
+	AcquireAdvisoryTransactionLock(ctx context.Context, lockKey string) error
+	GetExternalAskerByIdentity(ctx context.Context, arg store.GetExternalAskerByIdentityParams) (store.AgentExternalAsker, error)
+	CountActiveExternalAskersForAgent(ctx context.Context, arg store.CountActiveExternalAskersForAgentParams) (int64, error)
+	UpsertExternalAsker(ctx context.Context, arg store.UpsertExternalAskerParams) (store.AgentExternalAsker, error)
+}
+
+func externalAskersLockKey(tenantID, agentActorID string) string {
+	return "external-askers|" + tenantID + "|" + agentActorID
+}
+
+// grantExternalAskerInTx serializes per-Agent external asker grants using the
+// same PostgreSQL transaction-scoped advisory lock key as
+// externalchannel.allowAskerInTx so concurrent approvals cannot exceed
+// MaxExternalAskersPerAgent.
+func grantExternalAskerInTx(
+	ctx context.Context,
+	queries externalAccessGrantStore,
+	tenantID, agentActorID, grantedByActorID string,
+	req externalAccessRequestPayload,
+	displayName string,
+) error {
+	if err := queries.AcquireAdvisoryTransactionLock(ctx, externalAskersLockKey(tenantID, agentActorID)); err != nil {
+		return err
+	}
 	// Check whether this external asker is already active; if not, enforce the
 	// 200 active external askers per-Agent cap before granting.
 	existing, err := queries.GetExternalAskerByIdentity(ctx, store.GetExternalAskerByIdentityParams{
-		TenantID:       authority.TenantID,
-		AgentActorID:   authority.RequestedByActorID,
+		TenantID:       tenantID,
+		AgentActorID:   agentActorID,
 		Provider:       req.Provider,
 		WorkspaceID:    req.WorkspaceID,
 		ExternalUserID: req.ExternalUserID,
 	})
 	alreadyActive := err == nil && existing.Status == "active"
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return "", err
+		return err
 	}
 	if !alreadyActive {
 		count, countErr := queries.CountActiveExternalAskersForAgent(ctx, store.CountActiveExternalAskersForAgentParams{
-			TenantID:     authority.TenantID,
-			AgentActorID: authority.RequestedByActorID,
+			TenantID:     tenantID,
+			AgentActorID: agentActorID,
 		})
 		if countErr != nil {
-			return "", countErr
+			return countErr
 		}
 		if count >= MaxExternalAskersPerAgent {
-			return "", ErrConflict
+			return ErrConflict
 		}
 	}
 
 	if _, err := queries.UpsertExternalAsker(ctx, store.UpsertExternalAskerParams{
 		ID:               idgen.New("eask"),
-		TenantID:         authority.TenantID,
-		AgentActorID:     authority.RequestedByActorID,
+		TenantID:         tenantID,
+		AgentActorID:     agentActorID,
 		Provider:         req.Provider,
 		WorkspaceID:      req.WorkspaceID,
 		ExternalUserID:   req.ExternalUserID,
 		DisplayName:      displayName,
-		GrantedByActorID: authority.CallerActorID,
+		GrantedByActorID: grantedByActorID,
 	}); err != nil {
-		return "", err
+		return err
 	}
-	return fmt.Sprintf("Granted external access to %s (%s).", displayName, providerLabel(req.Provider)), nil
+	return nil
 }
 
 func providerLabel(provider string) string {
