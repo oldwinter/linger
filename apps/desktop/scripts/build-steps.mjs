@@ -110,6 +110,12 @@ export function desktopEsbuildConfigs({
       outfile: "dist/preload/mobile-companion.cjs",
       format: "cjs",
     },
+    {
+      ...common,
+      entryPoints: ["src/preload/hud-island.ts"],
+      outfile: "dist/preload/hud-island.cjs",
+      format: "cjs",
+    },
   ];
 }
 

@@ -42,6 +42,18 @@ const mobileCompanionConfig = z.object({
 });
 export type MobileCompanionConfig = z.infer<typeof mobileCompanionConfig>;
 
+const hudIslandConfig = z.object({
+  enabled: z.boolean().default(false),
+  anchor: z.enum(["top-center", "bottom-right"]).default("top-center"),
+  position: z
+    .object({
+      x: z.number().int(),
+      y: z.number().int(),
+    })
+    .optional(),
+});
+export type HudIslandConfig = z.infer<typeof hudIslandConfig>;
+
 // Non-secret desktop settings. The Gateway credential is kept apart
 // (computer-credential.ts). Keys of older versions, such as sandboxMode,
 // are dropped on read.
@@ -132,6 +144,7 @@ const desktopConfig = z.object({
     })
     .optional(),
   mobileCompanion: mobileCompanionConfig.optional().catch(undefined),
+  hudIsland: hudIslandConfig.optional().catch(undefined),
   // Global keyboard shortcut preferences; omitted on older configs so the
   // non-conflicting default applies cleanly.
   shortcuts: z

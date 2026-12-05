@@ -31,6 +31,8 @@ export const trayMessages = defineMessages("tray", {
   connect: "Connect This Computer…",
   preventSleep: "Keep Awake While Idle",
   mobileCompanion: "Mobile Companion…",
+  hudIsland: "Dynamic Island HUD",
+  resetHudPosition: "Reset HUD to Top Center",
   showLogs: "Show Logs",
   saveDiagnostics: "Save Diagnostics…",
   sendDiagnostics: "Send Diagnostics…",

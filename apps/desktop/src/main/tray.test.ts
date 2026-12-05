@@ -459,4 +459,92 @@ describe("TrayModule availability", () => {
       await host.stop("quit");
     }
   });
+
+  it("toggles and resets the Dynamic Island HUD from the tray menu and refreshes on hud-island.changed", async () => {
+    let hudEnabled = false;
+    let hudCustomPos = false;
+    const bus = new EventBus();
+    const language = new LanguageModule({ systemLanguages: () => ["en-US"] });
+    const toggle = vi.fn(() => {
+      hudEnabled = !hudEnabled;
+      bus.emit("hud-island.changed");
+    });
+    const resetPosition = vi.fn(() => {
+      hudCustomPos = false;
+      bus.emit("hud-island.changed");
+    });
+    const tray = new TrayModule({ quit: () => {} });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        language,
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+          stopComputerUseApp: () => {},
+          stopAllComputerUse: () => {},
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        {
+          ...stubModule("HudIsland"),
+          isEnabled: () => hudEnabled,
+          hasCustomPosition: () => hudCustomPos,
+          toggle,
+          resetPosition,
+        } as never,
+        tray,
+      ],
+      { computerId: "computer-1" },
+      bus,
+    );
+
+    await host.start();
+    const lastTemplate = () => {
+      const mockTray = state.trays[state.trays.length - 1]!;
+      const calls = mockTray.setContextMenu.mock.calls;
+      return (
+        calls[calls.length - 1]![0] as {
+          template: MenuItemConstructorOptions[];
+        }
+      ).template;
+    };
+
+    const toggleItem = lastTemplate().find(
+      (item) => item.label === "Dynamic Island HUD",
+    );
+    expect(toggleItem?.checked).toBe(false);
+    expect(
+      lastTemplate().some((item) => item.label === "Reset HUD to Top Center"),
+    ).toBe(false);
+
+    toggleItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(toggle).toHaveBeenCalledOnce();
+    expect(
+      lastTemplate().find((item) => item.label === "Dynamic Island HUD")
+        ?.checked,
+    ).toBe(true);
+
+    hudCustomPos = true;
+    bus.emit("hud-island.changed");
+    const resetItem = lastTemplate().find(
+      (item) => item.label === "Reset HUD to Top Center",
+    );
+    expect(resetItem).toBeDefined();
+    resetItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(resetPosition).toHaveBeenCalledOnce();
+
+    await host.stop("quit");
+  });
 });

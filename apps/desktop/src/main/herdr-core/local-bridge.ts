@@ -27,6 +27,7 @@ import {
   MAX_HERDR_CORE_DOC_BYTES,
   MAX_HERDR_CORE_PUT_BYTES,
   terminalStatusWord,
+  type HerdrCoreActivitySummary,
   type HerdrCoreBridgeConnectionInfo,
   type HerdrCoreDetection,
   type HerdrCoreMachine,
@@ -796,6 +797,50 @@ export class HerdrCoreLocalBridge {
       return cwds;
     } catch {
       return [];
+    }
+  }
+
+  async getActivitySummary(): Promise<HerdrCoreActivitySummary> {
+    try {
+      const { target, detection } = await this.#resolveDialTarget();
+      if (!this.#options.dialTargetOverride && !detection.running) {
+        return { available: false, workingCount: 0, blockedCount: 0 };
+      }
+      const list = await callHerdrCoreRpc<TerminalListRpcResult>(
+        target,
+        "terminal.list",
+        { all: true },
+      );
+      let workingCount = 0;
+      let blockedCount = 0;
+      let primaryLabel: string | undefined;
+      for (const term of list.terminals ?? []) {
+        if (term.state !== "live") continue;
+        const word = terminalStatusWord(term);
+        if (word === "blocked") {
+          blockedCount += 1;
+          primaryLabel ??=
+            term.status?.app?.trim() ||
+            term.name?.trim() ||
+            term.template?.trim() ||
+            undefined;
+        } else if (word === "working") {
+          workingCount += 1;
+          primaryLabel ??=
+            term.status?.app?.trim() ||
+            term.name?.trim() ||
+            term.template?.trim() ||
+            undefined;
+        }
+      }
+      return {
+        available: true,
+        workingCount,
+        blockedCount,
+        ...(primaryLabel ? { primaryLabel } : {}),
+      };
+    } catch {
+      return { available: false, workingCount: 0, blockedCount: 0 };
     }
   }
 

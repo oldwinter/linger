@@ -56,6 +56,7 @@ import { GlobalShortcutModule } from "./global-shortcut.js";
 import { HealthWatchdogModule } from "./health-watchdog.js";
 import { headlessDisplay } from "./headless.js";
 import { HerdrCoreBridgeModule } from "./herdr-core/module.js";
+import { HudIslandModule } from "./hud-island.js";
 import {
   createElectronScreenCapturer,
   ScreenRecallModule,
@@ -89,6 +90,7 @@ import { MobileCompanionModule } from "./mobile-companion.js";
 import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { parseServerUrl } from "./navigation.js";
 import { openWithXdg } from "./open-url.js";
+import { PocketHandoffModule, type ScreenLockApi } from "./pocket-handoff.js";
 import { PowerGuardModule, type PowerApi } from "./power-guard.js";
 import { QuickNoteModule } from "./quick-note.js";
 import { createQuitGuard } from "./quit-guard.js";
@@ -905,6 +907,16 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       preload: path.join(here, "../preload/quick-note.cjs"),
       sessionCookie: webSessionCookie,
     }),
+    new PocketHandoffModule({
+      screenLock: electronScreenLock(),
+      sessionCookie: webSessionCookie,
+    }),
+    new HudIslandModule({
+      preload: path.join(here, "../preload/hud-island.cjs"),
+      sessionCookie: webSessionCookie,
+      userDataDir: userData,
+      homeDir: app.getPath("home"),
+    }),
     new GlobalShortcutModule(),
     updater,
     tray,
@@ -1188,6 +1200,21 @@ function electronPower(): PowerApi {
       return () => {
         powerMonitor.off("suspend", suspend);
         powerMonitor.off("resume", resume);
+      };
+    },
+  };
+}
+
+function electronScreenLock(): ScreenLockApi {
+  return {
+    onLockChange: (listener) => {
+      const locked = (): void => listener("lock-screen");
+      const unlocked = (): void => listener("unlock-screen");
+      powerMonitor.on("lock-screen", locked);
+      powerMonitor.on("unlock-screen", unlocked);
+      return () => {
+        powerMonitor.off("lock-screen", locked);
+        powerMonitor.off("unlock-screen", unlocked);
       };
     },
   };

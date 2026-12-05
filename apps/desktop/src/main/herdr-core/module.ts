@@ -6,6 +6,7 @@ import type { Module, ModuleContext } from "../modules.js";
 import type { HerdrCoreDetectorDeps } from "./detector.js";
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
 import type {
+  HerdrCoreActivitySummary,
   HerdrCoreBridgeConnectionInfo,
   HerdrCoreDetection,
   HerdrCoreStartServerResult,
@@ -130,6 +131,13 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
 
   async startServer(): Promise<HerdrCoreStartServerResult> {
     return this.bridge().startServer();
+  }
+
+  async getActivitySummary(): Promise<HerdrCoreActivitySummary> {
+    if (!this.#bridge) {
+      return { available: false, workingCount: 0, blockedCount: 0 };
+    }
+    return this.#bridge.getActivitySummary();
   }
 
   async openWorktreeInApp(
