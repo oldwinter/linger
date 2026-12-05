@@ -11,6 +11,7 @@ export const RPC_CHANNEL = 0;
 const MAX_HANDSHAKE_LINE_BYTES = 1 * 1024 * 1024;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const CHILD_KILL_GRACE_MS = 200;
+const MAX_PENDING_RPCS = 128;
 
 export const FrameKind = {
   DATA: 0,
@@ -111,33 +112,115 @@ export function decodeFocusPayload(payload: Buffer): boolean {
 }
 
 export class FrameDecoder {
-  #buffer: Buffer = Buffer.alloc(0);
+  #chunks: Buffer[] = [];
+  #headIndex = 0;
+  #headOffset = 0;
+  #byteLength = 0;
   readonly #maxPayloadBytes: number;
 
   constructor(maxPayloadBytes = MAX_FRAME_PAYLOAD_BYTES) {
     this.#maxPayloadBytes = maxPayloadBytes;
   }
 
+  clear(): void {
+    this.#chunks = [];
+    this.#headIndex = 0;
+    this.#headOffset = 0;
+    this.#byteLength = 0;
+  }
+
+  #peekHeader(): Buffer {
+    const out = Buffer.allocUnsafe(FRAME_HEADER_BYTES);
+    let written = 0;
+    let ci = this.#headIndex;
+    let offset = this.#headOffset;
+    while (written < FRAME_HEADER_BYTES && ci < this.#chunks.length) {
+      const chunk = this.#chunks[ci]!;
+      const toCopy = Math.min(
+        chunk.length - offset,
+        FRAME_HEADER_BYTES - written,
+      );
+      chunk.copy(out, written, offset, offset + toCopy);
+      written += toCopy;
+      ci += 1;
+      offset = 0;
+    }
+    return out;
+  }
+
+  #consume(count: number): void {
+    let remaining = count;
+    this.#byteLength -= count;
+    while (remaining > 0 && this.#headIndex < this.#chunks.length) {
+      const chunk = this.#chunks[this.#headIndex]!;
+      const avail = chunk.length - this.#headOffset;
+      if (remaining < avail) {
+        this.#headOffset += remaining;
+        remaining = 0;
+      } else {
+        remaining -= avail;
+        this.#headIndex += 1;
+        this.#headOffset = 0;
+      }
+    }
+    this.#compact();
+  }
+
+  #readBytes(count: number): Buffer {
+    const out = Buffer.allocUnsafe(count);
+    let written = 0;
+    while (written < count && this.#headIndex < this.#chunks.length) {
+      const chunk = this.#chunks[this.#headIndex]!;
+      const avail = chunk.length - this.#headOffset;
+      const toCopy = Math.min(avail, count - written);
+      chunk.copy(out, written, this.#headOffset, this.#headOffset + toCopy);
+      written += toCopy;
+      this.#byteLength -= toCopy;
+      if (toCopy === avail) {
+        this.#headIndex += 1;
+        this.#headOffset = 0;
+      } else {
+        this.#headOffset += toCopy;
+      }
+    }
+    this.#compact();
+    return out;
+  }
+
+  #compact(): void {
+    if (this.#byteLength === 0) {
+      this.clear();
+    } else if (
+      this.#headIndex > 64 &&
+      this.#headIndex * 2 >= this.#chunks.length
+    ) {
+      this.#chunks = this.#chunks.slice(this.#headIndex);
+      this.#headIndex = 0;
+    }
+  }
+
   push(chunk: Buffer): HerdrCoreFrame[] {
-    this.#buffer =
-      this.#buffer.length === 0 ? chunk : Buffer.concat([this.#buffer, chunk]);
+    if (chunk.length > 0) {
+      this.#chunks.push(chunk);
+      this.#byteLength += chunk.length;
+    }
     const frames: HerdrCoreFrame[] = [];
 
-    while (this.#buffer.length >= FRAME_HEADER_BYTES) {
-      const channel = this.#buffer.readUInt32LE(0);
-      const kind = this.#buffer.readUInt8(4);
-      const length = this.#buffer.readUInt32LE(5);
+    while (this.#byteLength >= FRAME_HEADER_BYTES) {
+      const header = this.#peekHeader();
+      const channel = header.readUInt32LE(0);
+      const kind = header.readUInt8(4);
+      const length = header.readUInt32LE(5);
       if (length > this.#maxPayloadBytes) {
+        this.clear();
         throw new Error(
           `herdr-core frame payload exceeds limit (${length} > ${this.#maxPayloadBytes})`,
         );
       }
       const total = FRAME_HEADER_BYTES + length;
-      if (this.#buffer.length < total) break;
-      const payload = Buffer.from(
-        this.#buffer.subarray(FRAME_HEADER_BYTES, total),
-      );
-      this.#buffer = this.#buffer.subarray(total);
+      if (this.#byteLength < total) break;
+      this.#consume(FRAME_HEADER_BYTES);
+      const payload = length > 0 ? this.#readBytes(length) : Buffer.alloc(0);
       frames.push({ channel, kind, payload });
     }
 
@@ -241,12 +324,57 @@ export async function openHerdrCoreTransport(
       windowsHide: true,
     });
     return await new Promise<HerdrCoreTransport>((resolve, reject) => {
+      let settled = false;
+      const terminateChild = (): void => {
+        try {
+          child.stdin.end();
+        } catch {
+          // Ignore already-closed stdin.
+        }
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        try {
+          child.kill();
+        } catch {
+          return;
+        }
+        const killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Ignore already-exited process.
+            }
+          }
+        }, CHILD_KILL_GRACE_MS);
+        killTimer.unref();
+        child.once("exit", () => clearTimeout(killTimer));
+      };
+      const spawnTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        terminateChild();
+        reject(new Error("Timed out spawning herdr-core connect process"));
+      }, DEFAULT_CONNECT_TIMEOUT_MS);
+      spawnTimer.unref();
+
       const onError = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(spawnTimer);
+        terminateChild();
         reject(err);
       };
       child.once("error", onError);
       child.once("spawn", () => {
+        if (settled) {
+          terminateChild();
+          return;
+        }
+        settled = true;
+        clearTimeout(spawnTimer);
         child.off("error", onError);
+        // Prevent uncaught EventEmitter errors after spawn completes.
+        child.on("error", () => terminateChild());
         let closed = false;
         resolve({
           readable: child.stdout,
@@ -254,28 +382,7 @@ export async function openHerdrCoreTransport(
           close: () => {
             if (closed) return;
             closed = true;
-            try {
-              child.stdin.end();
-            } catch {
-              // Ignore already-closed stdin.
-            }
-            if (child.exitCode !== null || child.signalCode !== null) return;
-            try {
-              child.kill();
-            } catch {
-              return;
-            }
-            const killTimer = setTimeout(() => {
-              if (child.exitCode === null && child.signalCode === null) {
-                try {
-                  child.kill("SIGKILL");
-                } catch {
-                  // Ignore already-exited process.
-                }
-              }
-            }, CHILD_KILL_GRACE_MS);
-            killTimer.unref();
-            child.once("exit", () => clearTimeout(killTimer));
+            terminateChild();
           },
         });
       });
@@ -333,7 +440,8 @@ export async function callHerdrCoreRpc<T = unknown>(
 
   return await new Promise<T>((resolve, reject) => {
     let settled = false;
-    let buffer: Buffer = Buffer.alloc(0);
+    let chunks: Buffer[] = [];
+    let bufferedBytes = 0;
     const timer = setTimeout(() => {
       finish(new Error(`herdr-core RPC "${method}" timed out`));
     }, timeoutMs);
@@ -342,7 +450,8 @@ export async function callHerdrCoreRpc<T = unknown>(
     const finish = (err: Error | null, value?: T): void => {
       if (settled) return;
       settled = true;
-      buffer = Buffer.alloc(0);
+      chunks = [];
+      bufferedBytes = 0;
       clearTimeout(timer);
       transport.close();
       if (err) reject(err);
@@ -350,20 +459,25 @@ export async function callHerdrCoreRpc<T = unknown>(
     };
 
     transport.readable.on("data", (chunk: Buffer) => {
-      if (settled) return;
-      if (buffer.length + chunk.length > MAX_FRAME_PAYLOAD_BYTES) {
+      if (settled || chunk.length === 0) return;
+      if (bufferedBytes + chunk.length > MAX_FRAME_PAYLOAD_BYTES) {
         finish(new Error(`herdr-core RPC "${method}" response exceeded limit`));
         return;
       }
-      buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
-      let newlineIndex = buffer.indexOf(0x0a);
+      chunks.push(chunk);
+      bufferedBytes += chunk.length;
+      if (chunk.indexOf(0x0a) === -1) return;
+
+      let combined =
+        chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, bufferedBytes);
+      let newlineIndex = combined.indexOf(0x0a);
       while (newlineIndex !== -1) {
-        const line = buffer.subarray(0, newlineIndex).toString("utf8").trim();
-        buffer =
-          newlineIndex + 1 === buffer.length
+        const line = combined.subarray(0, newlineIndex).toString("utf8").trim();
+        combined =
+          newlineIndex + 1 === combined.length
             ? Buffer.alloc(0)
-            : buffer.subarray(newlineIndex + 1);
-        newlineIndex = buffer.indexOf(0x0a);
+            : Buffer.from(combined.subarray(newlineIndex + 1));
+        newlineIndex = combined.indexOf(0x0a);
         if (!line) continue;
         let parsed: JsonRpcReply;
         try {
@@ -379,6 +493,8 @@ export async function callHerdrCoreRpc<T = unknown>(
         }
         return;
       }
+      chunks = combined.length > 0 ? [combined] : [];
+      bufferedBytes = combined.length;
     });
 
     transport.readable.once("error", (err) => finish(err));
@@ -393,7 +509,11 @@ export async function callHerdrCoreRpc<T = unknown>(
       }
     });
     transport.writable.once("error", (err) => finish(err));
-    transport.writable.write(requestLine);
+    try {
+      transport.writable.write(requestLine);
+    } catch (err) {
+      finish(err instanceof Error ? err : new Error(String(err)));
+    }
   });
 }
 
@@ -542,7 +662,11 @@ export class HerdrCoreFramedSession {
         method: "hello",
         params: { generation: 1, framed: true },
       })}\n`;
-      this.#transport.writable.write(helloReq);
+      try {
+        this.#transport.writable.write(helloReq);
+      } catch (err) {
+        onEnd(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
@@ -588,6 +712,7 @@ export class HerdrCoreFramedSession {
   #failAll(err?: Error): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#decoder.clear();
     const reason = err ?? new Error("herdr-core framed session closed");
     for (const [id, entry] of this.#pending) {
       this.#pending.delete(id);
@@ -609,6 +734,11 @@ export class HerdrCoreFramedSession {
       this.#transport.writable.writableEnded
     ) {
       return Promise.reject(new Error("herdr-core framed session is not open"));
+    }
+    if (this.#pending.size >= MAX_PENDING_RPCS) {
+      return Promise.reject(
+        new Error("herdr-core framed session has too many pending RPCs"),
+      );
     }
     const id = this.#nextId++;
     const body = Buffer.from(

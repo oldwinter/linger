@@ -53,7 +53,31 @@ const LABEL_WORKTREE_REPO = "linger.worktree_repo";
 const DEFAULT_MAX_JSON_BODY_BYTES = 24 * 1024 * 1024;
 const DEFAULT_SMALL_JSON_BODY_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_SESSIONS = 64;
+const DEFAULT_MAX_HTTP_CONNECTIONS = 256;
+const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
+const DEFAULT_SMALL_BODY_TIMEOUT_MS = 15_000;
+const DEFAULT_LARGE_BODY_TIMEOUT_MS = 30_000;
+const MAX_REQUEST_URL_LENGTH = 8_192;
+const MAX_IDENTIFIER_LENGTH = 512;
+const MAX_DOC_NAME_LENGTH = 255;
+const MAX_CONCURRENT_WS_PUTS = 4;
 const WS_HARD_LIMIT_BYTES = 16 * 1024 * 1024;
+const MAX_PENDING_ATTACH_FRAMES = 512;
+const MAX_PENDING_ATTACH_BYTES = WS_HARD_LIMIT_BYTES;
+const MAX_METADATA_ENTRIES = 32;
+const MAX_METADATA_KEY_LEN = 64;
+const MAX_METADATA_VALUE_LEN = 512;
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/u;
+
+const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 export interface HerdrCoreLocalBridgeOptions {
   readonly port?: number;
@@ -112,6 +136,143 @@ interface DocGetRpcResult {
   readonly version: number;
 }
 
+/**
+ * Validates that a loopback HTTP/WS `Host` header strictly targets a loopback
+ * address (`127.0.0.1`, `localhost`, or `[::1]`) and, when a port is present,
+ * matches `expectedPort` (defends against DNS rebinding attacks).
+ */
+export function isLoopbackHostHeader(
+  hostHeader: string | undefined,
+  expectedPort?: number,
+): boolean {
+  if (typeof hostHeader !== "string") return false;
+  const trimmed = hostHeader.trim();
+  if (!trimmed || CONTROL_CHAR_PATTERN.test(trimmed) || /\s/u.test(trimmed)) {
+    return false;
+  }
+
+  let hostPart: string;
+  let portStr: string | undefined;
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx === -1) return false;
+    hostPart = trimmed.slice(0, closeIdx + 1).toLowerCase();
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(":")) return false;
+      portStr = rest.slice(1);
+    }
+  } else {
+    const colonIdx = trimmed.indexOf(":");
+    if (colonIdx !== -1) {
+      if (trimmed.indexOf(":", colonIdx + 1) !== -1) return false;
+      hostPart = trimmed.slice(0, colonIdx).toLowerCase();
+      portStr = trimmed.slice(colonIdx + 1);
+    } else {
+      hostPart = trimmed.toLowerCase();
+    }
+  }
+
+  if (
+    hostPart !== "127.0.0.1" &&
+    hostPart !== "localhost" &&
+    hostPart !== "[::1]"
+  ) {
+    return false;
+  }
+
+  if (portStr !== undefined) {
+    if (!/^\d{1,5}$/u.test(portStr)) return false;
+    const port = Number.parseInt(portStr, 10);
+    if (port < 1 || port > 65535) return false;
+    if (expectedPort !== undefined && port !== expectedPort) return false;
+  }
+  return true;
+}
+
+function parseCanonicalHttpOrigin(raw: string): string | null {
+  if (!raw || CONTROL_CHAR_PATTERN.test(raw) || /\s/u.test(raw)) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    if (parsed.origin === "null" || parsed.username || parsed.password) {
+      return null;
+    }
+    // Reject non-canonical Origin values carrying paths, queries, fragments, or trailing slashes.
+    if (parsed.origin !== raw) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function parseLoopbackRequestUrl(rawUrl: string | undefined): URL | null {
+  const value = rawUrl ?? "/";
+  if (
+    value.length === 0 ||
+    value.length > MAX_REQUEST_URL_LENGTH ||
+    CONTROL_CHAR_PATTERN.test(value) ||
+    !value.startsWith("/") ||
+    value.startsWith("//")
+  ) {
+    return null;
+  }
+  try {
+    return new URL(value, "http://127.0.0.1");
+  } catch {
+    return null;
+  }
+}
+
+function validateIdentifier(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > MAX_IDENTIFIER_LENGTH ||
+    CONTROL_CHAR_PATTERN.test(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
+
+function validateDocName(raw: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw).trim();
+  } catch {
+    return null;
+  }
+  if (
+    decoded.length === 0 ||
+    decoded.length > MAX_DOC_NAME_LENGTH ||
+    decoded === "." ||
+    decoded === ".." ||
+    decoded.includes("/") ||
+    decoded.includes("\\") ||
+    CONTROL_CHAR_PATTERN.test(decoded)
+  ) {
+    return null;
+  }
+  return decoded;
+}
+
+function sanitizeLabelsObject(
+  raw: Record<string, unknown>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(k) || typeof v !== "string") continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 export function validatePutFilename(name: unknown): string | null {
   if (typeof name !== "string") return null;
   const trimmed = name.trim();
@@ -154,7 +315,10 @@ export function decodeAndValidatePutBase64(
     };
   }
   const stripped = dataBase64.replace(/\s+/gu, "");
-  if (stripped.length > 0 && !/^[A-Za-z0-9+/]+={0,2}$/u.test(stripped)) {
+  if (
+    stripped.length > 0 &&
+    (stripped.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(stripped))
+  ) {
     return {
       ok: false,
       status: 400,
@@ -206,6 +370,8 @@ function writeJson(
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
     "content-length": Buffer.byteLength(payload),
     ...extraHeaders,
   });
@@ -219,20 +385,32 @@ function writeError(
   message: string,
   extraHeaders: OutgoingHttpHeaders = {},
 ): void {
-  writeJson(res, status, { error: { code, message } }, extraHeaders);
+  const closeHeader: OutgoingHttpHeaders =
+    status === 413 || status === 408 ? { connection: "close" } : {};
+  writeJson(
+    res,
+    status,
+    { error: { code, message } },
+    { ...extraHeaders, ...closeHeader },
+  );
 }
 
 function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
   if (!socket.destroyed) {
-    socket.end(
-      `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
-    );
+    try {
+      socket.end(
+        `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+      );
+    } catch {
+      socket.destroy();
+    }
   }
 }
 
 function readJsonBody(
   req: IncomingMessage,
   maxBytes: number,
+  timeoutMs = DEFAULT_SMALL_BODY_TIMEOUT_MS,
 ): Promise<
   | { readonly ok: true; readonly data: Record<string, unknown> }
   | {
@@ -242,10 +420,47 @@ function readJsonBody(
       readonly message: string;
     }
 > {
+  const rawContentLength = req.headers["content-length"];
+  if (rawContentLength !== undefined) {
+    const lengthStr = Array.isArray(rawContentLength)
+      ? rawContentLength[0]
+      : rawContentLength;
+    if (typeof lengthStr === "string") {
+      const trimmedLen = lengthStr.trim();
+      if (!/^\d+$/u.test(trimmedLen)) {
+        return Promise.resolve({
+          ok: false,
+          status: 400,
+          code: "INVALID_REQUEST",
+          message: "Invalid Content-Length header.",
+        });
+      }
+      const declared = Number(trimmedLen);
+      if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+        return Promise.resolve({
+          ok: false,
+          status: 413,
+          code: "PAYLOAD_TOO_LARGE",
+          message: "Request body is too large.",
+        });
+      }
+    }
+  }
+
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
+
+    const timer = setTimeout(() => {
+      finish({
+        ok: false,
+        status: 408,
+        code: "REQUEST_TIMEOUT",
+        message: "Timed out reading request body.",
+      });
+    }, timeoutMs);
+    timer.unref();
 
     const finish = (
       result:
@@ -259,6 +474,7 @@ function readJsonBody(
     ): void => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       chunks.length = 0;
       req.off("data", onData);
       req.off("end", onEnd);
@@ -272,7 +488,7 @@ function readJsonBody(
       if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        req.resume();
+        req.pause();
         finish({
           ok: false,
           status: 413,
@@ -463,11 +679,21 @@ function parseWorktreeCreateInput(
     typeof raw.metadata === "object" &&
     !Array.isArray(raw.metadata)
   ) {
+    let count = 0;
     for (const [k, v] of Object.entries(
       raw.metadata as Record<string, unknown>,
     )) {
-      if (typeof v === "string" && k.trim()) {
-        metadata[k.trim()] = v;
+      if (count >= MAX_METADATA_ENTRIES) break;
+      const key = k.trim();
+      if (
+        typeof v === "string" &&
+        key.length > 0 &&
+        key.length <= MAX_METADATA_KEY_LEN &&
+        !FORBIDDEN_OBJECT_KEYS.has(key) &&
+        !CONTROL_CHAR_PATTERN.test(key)
+      ) {
+        metadata[key] = v.slice(0, MAX_METADATA_VALUE_LEN);
+        count += 1;
       }
     }
   }
@@ -595,11 +821,17 @@ export class HerdrCoreLocalBridge {
     const server = http.createServer((req, res) => {
       void this.#handleLoopbackHttp(req, res).catch((error: unknown) => {
         this.#options.log?.warn("herdr_core.http_error", {
-          error: String(error),
+          error: this.#redactSensitive(String(error)),
         });
         writeError(res, 500, "INTERNAL_ERROR", "Internal bridge error.");
       });
     });
+
+    server.headersTimeout = DEFAULT_HEADERS_TIMEOUT_MS;
+    server.requestTimeout = DEFAULT_REQUEST_TIMEOUT_MS;
+    server.keepAliveTimeout = DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+    server.maxHeadersCount = 100;
+    server.maxConnections = DEFAULT_MAX_HTTP_CONNECTIONS;
 
     server.on("connection", (socket) => {
       this.#sockets.add(socket);
@@ -685,23 +917,71 @@ export class HerdrCoreLocalBridge {
     this.#dispatchUpgrade(req, socket, head, subPath, search);
   }
 
-  #corsHeadersForOrigin(
-    origin: string | undefined,
-  ): OutgoingHttpHeaders | null {
-    if (!origin) return {};
-    const allowed = this.#options.getAllowedOrigin?.();
-    if (!allowed || !sameOrigin(origin, allowed)) {
-      return null;
+  #redactSensitive(text: string): string {
+    let redacted = text;
+    if (this.#token.length > 0 && redacted.includes(this.#token)) {
+      redacted = redacted.split(this.#token).join("[REDACTED]");
     }
-    return {
-      "access-control-allow-origin": origin,
-      "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
-      "access-control-allow-headers": "authorization, content-type",
-      vary: "origin",
-    };
+    return redacted.replace(/([?&]token=)[^&\s]+/giu, "$1[REDACTED]");
   }
 
-  #authenticateToken(req: IncomingMessage, query: URLSearchParams): boolean {
+  #corsHeadersForRequest(
+    req: IncomingMessage,
+    options: { readonly requireOrigin?: boolean } = {},
+  ): OutgoingHttpHeaders | null {
+    const rawOrigin = req.headers.origin;
+    if (rawOrigin !== undefined) {
+      if (typeof rawOrigin !== "string") {
+        return null;
+      }
+      const canonicalOrigin = parseCanonicalHttpOrigin(rawOrigin);
+      const allowed = this.#options.getAllowedOrigin?.();
+      if (
+        !canonicalOrigin ||
+        !allowed ||
+        !sameOrigin(canonicalOrigin, allowed)
+      ) {
+        return null;
+      }
+      return {
+        "access-control-allow-origin": canonicalOrigin,
+        "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+        "access-control-allow-headers": "authorization, content-type",
+        vary: "origin",
+      };
+    }
+
+    if (options.requireOrigin) {
+      return null;
+    }
+
+    const fetchSite = req.headers["sec-fetch-site"];
+    if (typeof fetchSite === "string") {
+      const normalized = fetchSite.trim().toLowerCase();
+      if (normalized === "cross-site" || normalized === "same-site") {
+        return null;
+      }
+    }
+
+    const rawReferer = req.headers.referer;
+    if (rawReferer !== undefined) {
+      if (typeof rawReferer !== "string") {
+        return null;
+      }
+      const allowed = this.#options.getAllowedOrigin?.();
+      if (!allowed || !sameOrigin(rawReferer, allowed)) {
+        return null;
+      }
+    }
+
+    return {};
+  }
+
+  #authenticateToken(
+    req: IncomingMessage,
+    query: URLSearchParams,
+    allowQueryToken: boolean,
+  ): boolean {
     const auth = req.headers.authorization;
     if (typeof auth === "string") {
       const match = /^Bearer\s+(\S+)$/iu.exec(auth.trim());
@@ -709,9 +989,11 @@ export class HerdrCoreLocalBridge {
         return true;
       }
     }
-    const queryToken = query.get("token");
-    if (queryToken && constantTimeEquals(queryToken, this.#token)) {
-      return true;
+    if (allowQueryToken) {
+      const queryToken = query.get("token");
+      if (queryToken && constantTimeEquals(queryToken, this.#token)) {
+        return true;
+      }
     }
     return false;
   }
@@ -720,32 +1002,40 @@ export class HerdrCoreLocalBridge {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    const origin =
-      typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-    const cors = this.#corsHeadersForOrigin(origin);
+    if (!isLoopbackHostHeader(req.headers.host, this.#listenPort)) {
+      writeError(res, 403, "INVALID_HOST", "Host header is not permitted.");
+      return;
+    }
+
+    const isOptions = (req.method ?? "GET").toUpperCase() === "OPTIONS";
+    const cors = this.#corsHeadersForRequest(req, {
+      requireOrigin: isOptions,
+    });
     if (cors === null) {
       writeError(res, 403, "FORBIDDEN_ORIGIN", "Origin is not permitted.");
       return;
     }
 
-    if ((req.method ?? "GET").toUpperCase() === "OPTIONS") {
+    if (isOptions) {
       res.writeHead(204, {
         ...cors,
         "access-control-max-age": "600",
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
         "content-length": "0",
       });
       res.end();
       return;
     }
 
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-    } catch {
+    const parsedUrl = parseLoopbackRequestUrl(req.url);
+    if (!parsedUrl) {
       writeError(res, 400, "INVALID_REQUEST", "Malformed request URL.", cors);
       return;
     }
-    if (!this.#authenticateToken(req, parsedUrl.searchParams)) {
+    // Ordinary HTTP requests MUST authenticate via Authorization: Bearer;
+    // query string `?token=` is only accepted on WebSocket upgrade handshakes.
+    if (!this.#authenticateToken(req, parsedUrl.searchParams, false)) {
       writeError(
         res,
         401,
@@ -770,21 +1060,22 @@ export class HerdrCoreLocalBridge {
     socket: Duplex,
     head: Buffer,
   ): void {
-    const origin =
-      typeof req.headers.origin === "string" ? req.headers.origin : undefined;
-    if (this.#corsHeadersForOrigin(origin) === null) {
+    if (!isLoopbackHostHeader(req.headers.host, this.#listenPort)) {
       rejectUpgrade(socket, 403, "Forbidden");
       return;
     }
 
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-    } catch {
+    if (this.#corsHeadersForRequest(req) === null) {
+      rejectUpgrade(socket, 403, "Forbidden");
+      return;
+    }
+
+    const parsedUrl = parseLoopbackRequestUrl(req.url);
+    if (!parsedUrl) {
       rejectUpgrade(socket, 400, "Bad Request");
       return;
     }
-    if (!this.#authenticateToken(req, parsedUrl.searchParams)) {
+    if (!this.#authenticateToken(req, parsedUrl.searchParams, true)) {
       rejectUpgrade(socket, 401, "Unauthorized");
       return;
     }
@@ -795,7 +1086,18 @@ export class HerdrCoreLocalBridge {
       return;
     }
 
-    this.#dispatchUpgrade(req, socket, head, subPath, parsedUrl.search);
+    // Strip the bridge token from the query string before dispatching.
+    const sanitizedParams = new URLSearchParams(parsedUrl.searchParams);
+    sanitizedParams.delete("token");
+    const sanitizedSearch = sanitizedParams.toString();
+
+    this.#dispatchUpgrade(
+      req,
+      socket,
+      head,
+      subPath,
+      sanitizedSearch ? `?${sanitizedSearch}` : "",
+    );
   }
 
   async #resolveDialTarget(): Promise<{
@@ -895,6 +1197,18 @@ export class HerdrCoreLocalBridge {
         const rpcParams: Record<string, unknown> = {};
         const b = body.data;
         if (Array.isArray(b.argv)) {
+          if (
+            !b.argv.every((item): item is string => typeof item === "string")
+          ) {
+            writeError(
+              res,
+              400,
+              "INVALID_REQUEST",
+              "argv must be an array of strings.",
+              extraHeaders,
+            );
+            return;
+          }
           rpcParams.argv = b.argv;
         } else if (typeof b.template === "string" && b.template.trim()) {
           rpcParams.argv =
@@ -908,21 +1222,48 @@ export class HerdrCoreLocalBridge {
           rpcParams.name = b.name.trim();
         if (typeof b.cwd === "string" && b.cwd.trim())
           rpcParams.cwd = b.cwd.trim();
-        if (typeof b.on === "string" && b.on.trim() && b.on !== "local")
-          rpcParams.on = b.on.trim();
+        if (typeof b.on === "string" && b.on.trim() && b.on !== "local") {
+          const onMachine = validateIdentifier(b.on);
+          if (!onMachine) {
+            writeError(
+              res,
+              400,
+              "INVALID_REQUEST",
+              "Invalid target machine name.",
+              extraHeaders,
+            );
+            return;
+          }
+          rpcParams.on = onMachine;
+        }
         if (typeof b.keep === "boolean") rpcParams.keep = b.keep;
         if (
           b.labels &&
           typeof b.labels === "object" &&
           !Array.isArray(b.labels)
-        )
-          rpcParams.labels = b.labels;
+        ) {
+          rpcParams.labels = sanitizeLabelsObject(
+            b.labels as Record<string, unknown>,
+          );
+        }
         if (typeof b.parent === "string" && b.parent.trim())
           rpcParams.parent = b.parent.trim();
         if (typeof b.rm === "boolean") rpcParams.rm = b.rm;
         if (typeof b.no_notify === "boolean") rpcParams.no_notify = b.no_notify;
         if (b.size && typeof b.size === "object" && !Array.isArray(b.size)) {
-          rpcParams.size = b.size;
+          const sz = b.size as Record<string, unknown>;
+          if (
+            typeof sz.cols === "number" &&
+            Number.isInteger(sz.cols) &&
+            sz.cols >= 1 &&
+            sz.cols <= 65535 &&
+            typeof sz.rows === "number" &&
+            Number.isInteger(sz.rows) &&
+            sz.rows >= 1 &&
+            sz.rows <= 65535
+          ) {
+            rpcParams.size = { cols: sz.cols, rows: sz.rows };
+          }
         } else if (typeof b.size === "string") {
           const sizeMatch = /^(\d+)x(\d+)$/iu.exec(b.size.trim());
           if (sizeMatch) {
@@ -1034,13 +1375,13 @@ export class HerdrCoreLocalBridge {
       }
 
       if (subPath === "/terminal" && method === "GET") {
-        const address = query.get("address")?.trim();
+        const address = validateIdentifier(query.get("address"));
         if (!address) {
           writeError(
             res,
             400,
             "INVALID_REQUEST",
-            "Missing required query parameter: address.",
+            "Missing or invalid query parameter: address.",
             extraHeaders,
           );
           return;
@@ -1053,13 +1394,13 @@ export class HerdrCoreLocalBridge {
       }
 
       if (subPath === "/terminal" && method === "DELETE") {
-        const address = query.get("address")?.trim();
+        const address = validateIdentifier(query.get("address"));
         if (!address) {
           writeError(
             res,
             400,
             "INVALID_REQUEST",
-            "Missing required query parameter: address.",
+            "Missing or invalid query parameter: address.",
             extraHeaders,
           );
           return;
@@ -1070,13 +1411,13 @@ export class HerdrCoreLocalBridge {
       }
 
       if (subPath === "/terminal/read" && method === "GET") {
-        const address = query.get("address")?.trim();
+        const address = validateIdentifier(query.get("address"));
         if (!address) {
           writeError(
             res,
             400,
             "INVALID_REQUEST",
-            "Missing required query parameter: address.",
+            "Missing or invalid query parameter: address.",
             extraHeaders,
           );
           return;
@@ -1096,8 +1437,7 @@ export class HerdrCoreLocalBridge {
           writeError(res, body.status, body.code, body.message, extraHeaders);
           return;
         }
-        const address =
-          typeof body.data.address === "string" ? body.data.address.trim() : "";
+        const address = validateIdentifier(body.data.address);
         const text =
           typeof body.data.text === "string" ? body.data.text : undefined;
         if (!address || text === undefined) {
@@ -1184,7 +1524,11 @@ export class HerdrCoreLocalBridge {
         if (typeof body.data.force === "boolean")
           params.force = body.data.force;
         if (typeof body.data.wait === "boolean") params.wait = body.data.wait;
-        if (typeof body.data.timeout === "number")
+        if (
+          typeof body.data.timeout === "number" &&
+          Number.isFinite(body.data.timeout) &&
+          body.data.timeout >= 0
+        )
           params.timeout = body.data.timeout;
 
         const result = await callHerdrCoreRpc(target, "terminal.send", params);
@@ -1198,8 +1542,7 @@ export class HerdrCoreLocalBridge {
           writeError(res, body.status, body.code, body.message, extraHeaders);
           return;
         }
-        const address =
-          typeof body.data.address === "string" ? body.data.address.trim() : "";
+        const address = validateIdentifier(body.data.address);
         const keys = Array.isArray(body.data.keys)
           ? body.data.keys.filter((k): k is string => typeof k === "string")
           : [];
@@ -1227,8 +1570,7 @@ export class HerdrCoreLocalBridge {
           writeError(res, body.status, body.code, body.message, extraHeaders);
           return;
         }
-        const address =
-          typeof body.data.address === "string" ? body.data.address.trim() : "";
+        const address = validateIdentifier(body.data.address);
         if (!address) {
           writeError(
             res,
@@ -1240,7 +1582,11 @@ export class HerdrCoreLocalBridge {
           return;
         }
         const params: Record<string, unknown> = { terminal: address };
-        if (typeof body.data.timeout === "number")
+        if (
+          typeof body.data.timeout === "number" &&
+          Number.isFinite(body.data.timeout) &&
+          body.data.timeout >= 0
+        )
           params.timeout = body.data.timeout;
         const result = await callHerdrCoreRpc(
           target,
@@ -1257,8 +1603,7 @@ export class HerdrCoreLocalBridge {
           writeError(res, body.status, body.code, body.message, extraHeaders);
           return;
         }
-        const address =
-          typeof body.data.address === "string" ? body.data.address.trim() : "";
+        const address = validateIdentifier(body.data.address);
         if (!address) {
           writeError(
             res,
@@ -1286,8 +1631,7 @@ export class HerdrCoreLocalBridge {
           writeError(res, body.status, body.code, body.message, extraHeaders);
           return;
         }
-        const address =
-          typeof body.data.address === "string" ? body.data.address.trim() : "";
+        const address = validateIdentifier(body.data.address);
         const labels = body.data.labels;
         if (
           !address ||
@@ -1310,6 +1654,7 @@ export class HerdrCoreLocalBridge {
         for (const [key, val] of Object.entries(
           labels as Record<string, unknown>,
         )) {
+          if (FORBIDDEN_OBJECT_KEYS.has(key)) continue;
           if (typeof val === "string") {
             normalizedLabels[key] = val;
           } else if (val === null) {
@@ -1338,13 +1683,16 @@ export class HerdrCoreLocalBridge {
           DEFAULT_MAX_JSON_BODY_BYTES,
           Math.ceil(this.#maxPutBytes * 1.4) + 64 * 1024,
         );
-        const body = await readJsonBody(req, bodyLimit);
+        const body = await readJsonBody(
+          req,
+          bodyLimit,
+          DEFAULT_LARGE_BODY_TIMEOUT_MS,
+        );
         if (!body.ok) {
           writeError(res, body.status, body.code, body.message, extraHeaders);
           return;
         }
-        const address =
-          typeof body.data.address === "string" ? body.data.address.trim() : "";
+        const address = validateIdentifier(body.data.address);
         const safeName = validatePutFilename(body.data.name);
         if (!address || !safeName) {
           writeError(
@@ -1419,10 +1767,8 @@ export class HerdrCoreLocalBridge {
 
       if (subPath.startsWith("/docs/")) {
         const rawName = subPath.slice("/docs/".length);
-        let docName: string;
-        try {
-          docName = decodeURIComponent(rawName).trim();
-        } catch {
+        const docName = validateDocName(rawName);
+        if (!docName) {
           writeError(
             res,
             400,
@@ -1432,17 +1778,22 @@ export class HerdrCoreLocalBridge {
           );
           return;
         }
-        if (!docName || docName.includes("/")) {
-          writeError(
-            res,
-            400,
-            "INVALID_REQUEST",
-            "Invalid doc name.",
-            extraHeaders,
-          );
-          return;
+        const rawOn = query.get("on");
+        let on: string | undefined;
+        if (rawOn && rawOn.trim()) {
+          const validOn = validateIdentifier(rawOn);
+          if (!validOn) {
+            writeError(
+              res,
+              400,
+              "INVALID_REQUEST",
+              "Invalid target machine name.",
+              extraHeaders,
+            );
+            return;
+          }
+          on = validOn;
         }
-        const on = query.get("on")?.trim() || undefined;
 
         if (method === "GET") {
           const result = await callHerdrCoreRpc<DocGetRpcResult>(
@@ -1650,7 +2001,7 @@ export class HerdrCoreLocalBridge {
         launch?.labels &&
         typeof launch.labels === "object" &&
         !Array.isArray(launch.labels)
-          ? { ...(launch.labels as Record<string, string>) }
+          ? sanitizeLabelsObject(launch.labels as Record<string, unknown>)
           : {};
       const createdWt = await worktreeService.createWorktree(
         parseWorktreeCreateInput(b, launchLabels),
@@ -1703,6 +2054,26 @@ export class HerdrCoreLocalBridge {
         },
       };
       if (Array.isArray(launch.argv)) {
+        if (
+          !launch.argv.every((item): item is string => typeof item === "string")
+        ) {
+          await worktreeService
+            .removeWorktree({
+              repo_path: createdWt.data.repo_path,
+              path: createdWt.data.path,
+              force: true,
+              delete_branch: true,
+            })
+            .catch(() => undefined);
+          writeError(
+            res,
+            400,
+            "INVALID_REQUEST",
+            "launch.argv must be an array of strings.",
+            extraHeaders,
+          );
+          return;
+        }
         rpcParams.argv = launch.argv;
       } else if (
         typeof launch.template === "string" &&
@@ -2067,7 +2438,7 @@ export class HerdrCoreLocalBridge {
     }
 
     const query = new URLSearchParams(search);
-    const address = query.get("address")?.trim();
+    const address = validateIdentifier(query.get("address"));
     if (!address) {
       rejectUpgrade(socket, 400, "Bad Request");
       return;
@@ -2086,6 +2457,8 @@ export class HerdrCoreLocalBridge {
     let switchingMode = false;
     let attaching = false;
     let pendingCredit = 0;
+    let pendingFrameBytes = 0;
+    let inflightWsPuts = 0;
     let unsubscribeDrain: (() => void) | undefined;
     const pendingFrames: HerdrCoreFrame[] = [];
     let framedSession: HerdrCoreFramedSession | null = null;
@@ -2100,6 +2473,7 @@ export class HerdrCoreLocalBridge {
       if (tornDown) return;
       tornDown = true;
       pendingFrames.length = 0;
+      pendingFrameBytes = 0;
       pendingCredit = 0;
       unsubscribeDrain?.();
       unsubscribeDrain = undefined;
@@ -2182,6 +2556,7 @@ export class HerdrCoreLocalBridge {
       attaching = true;
       pendingCredit = 0;
       pendingFrames.length = 0;
+      pendingFrameBytes = 0;
       try {
         const result = await session.call<AttachRpcResult>("terminal.attach", {
           terminal: address,
@@ -2212,12 +2587,14 @@ export class HerdrCoreLocalBridge {
         });
         // Flush any initial screen paint frames that arrived in the same
         // socket chunk as the channel-0 terminal.attach RPC reply.
+        pendingFrameBytes = 0;
         for (const buffered of pendingFrames.splice(0)) {
           handleChannelFrame(session, buffered);
         }
       } finally {
         attaching = false;
         pendingFrames.length = 0;
+        pendingFrameBytes = 0;
       }
     };
 
@@ -2415,6 +2792,15 @@ export class HerdrCoreLocalBridge {
               });
               return;
             }
+            if (inflightWsPuts >= MAX_CONCURRENT_WS_PUTS) {
+              sendWsJson({
+                type: "error",
+                code: "TOO_MANY_REQUESTS",
+                message: "Too many concurrent file uploads in progress.",
+              });
+              return;
+            }
+            inflightWsPuts += 1;
             void framedSession
               .call<PutRpcResult>("terminal.put", {
                 terminal: address,
@@ -2422,6 +2808,7 @@ export class HerdrCoreLocalBridge {
                 data: validated.normalized,
               })
               .then((resPut) => {
+                if (tornDown) return;
                 sendWsJson({
                   type: "put_result",
                   path: resPut.path ?? "",
@@ -2430,19 +2817,23 @@ export class HerdrCoreLocalBridge {
                 });
               })
               .catch((error: unknown) => {
+                if (tornDown) return;
                 const mapped = mapRpcError(error);
                 sendWsJson({
                   type: "error",
                   code: mapped.code,
                   message: mapped.message,
                 });
+              })
+              .finally(() => {
+                inflightWsPuts = Math.max(0, inflightWsPuts - 1);
               });
           }
         },
         onClose: () => teardown(),
         onError: () => teardown(),
       },
-      { maxMessageBytes: maxWsBytes },
+      { maxMessageBytes: maxWsBytes, maxBufferedBytes: WS_HARD_LIMIT_BYTES },
     );
 
     if (!ws || tornDown) return;
@@ -2462,12 +2853,18 @@ export class HerdrCoreLocalBridge {
     void (async () => {
       try {
         const { target } = await this.#resolveDialTarget();
+        if (tornDown) return;
         const { session } = await HerdrCoreFramedSession.connect(target, {
           onFrame: (frame) => {
             if (tornDown) return;
             if (attaching) {
-              if (pendingFrames.length < 512) {
+              if (
+                pendingFrames.length < MAX_PENDING_ATTACH_FRAMES &&
+                pendingFrameBytes + frame.payload.length <=
+                  MAX_PENDING_ATTACH_BYTES
+              ) {
                 pendingFrames.push(frame);
+                pendingFrameBytes += frame.payload.length;
               }
               return;
             }
@@ -2492,6 +2889,7 @@ export class HerdrCoreLocalBridge {
           isResumed: resumed,
         });
       } catch (error) {
+        if (tornDown) return;
         const mapped = mapRpcError(error);
         sendWsJson({
           type: "error",
