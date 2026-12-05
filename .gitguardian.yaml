@@ -18,20 +18,20 @@ version: 2
 secret:
   ignored_paths:
     # Go tests and their fixtures
-    - '**/*_test.go'
-    - '**/testdata/**'
+    - "**/*_test.go"
+    - "**/testdata/**"
     # JS / TS tests, snapshots and spec fixtures
-    - '**/*.test.ts'
-    - '**/*.test.tsx'
-    - '**/*.test.js'
-    - '**/*.test.jsx'
-    - '**/*.spec.ts'
-    - '**/*.spec.tsx'
-    - '**/__tests__/**'
-    - '**/__snapshots__/**'
-    - '**/*.snap'
+    - "**/*.test.ts"
+    - "**/*.test.tsx"
+    - "**/*.test.js"
+    - "**/*.test.jsx"
+    - "**/*.spec.ts"
+    - "**/*.spec.tsx"
+    - "**/__tests__/**"
+    - "**/__snapshots__/**"
+    - "**/*.snap"
     # Test and e2e directories outside the per-app source trees
-    - '**/tests/**'
-    - '**/e2e/**'
+    - "**/tests/**"
+    - "**/e2e/**"
 
   show_secrets: false
