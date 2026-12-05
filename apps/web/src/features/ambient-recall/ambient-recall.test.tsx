@@ -10,7 +10,8 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
-import { resetLanguageForTest } from "@/i18n/language";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { AmbientRecallPage } from "./ambient-recall-page";
@@ -717,5 +718,51 @@ describe("AmbientRecallPage", () => {
       expect(putPocketNote).toHaveBeenCalledOnce();
       expect(getConnectedState().recentTriggers[0]?.status).toBe("accepted");
     });
+  });
+
+  it("localizes built-in privacy categories and pluralizes moment counts cleanly across locales", async () => {
+    const { api } = createFakeAmbientRecallApi({ recallEnabled: true });
+    renderPage({ api, initialTab: "screen-recall" });
+
+    expect(await screen.findByText("2 moments")).toBeVisible();
+    // Filter to 1 result to verify singular pluralization.
+    const searchInput = screen.getByRole("searchbox", {
+      name: "Search screen recall memory",
+    });
+    fireEvent.change(searchInput, { target: { value: "Figma" } });
+    expect(await screen.findByText("1 moment")).toBeVisible();
+
+    cleanup();
+    await setLanguage("zh-CN");
+    renderPage({ api, initialTab: "screen-recall" });
+
+    expect(
+      await screen.findByText(zhCN.ambientRecall.builtinPasswordManagers),
+    ).toBeVisible();
+    expect(
+      screen.getByText(zhCN.ambientRecall.builtinPrivateBrowsing),
+    ).toBeVisible();
+    expect(
+      screen.getByText(zhCN.ambientRecall.builtinBankingAndAuth),
+    ).toBeVisible();
+  });
+
+  it("surfaces mutation errors instead of swallowing them silently", async () => {
+    const { api } = createFakeAmbientRecallApi({ sentinelEnabled: true });
+    const failingApi: AmbientRecallApi = {
+      ...api,
+      sentinel: {
+        ...api.sentinel,
+        pause: vi
+          .fn()
+          .mockRejectedValue(new Error("Sentinel bridge timed out")),
+      },
+    };
+    renderPage({ api: failingApi, initialTab: "sentinel" });
+
+    const pauseBtn = await screen.findByRole("button", { name: "Pause" });
+    expect(pauseBtn).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(pauseBtn);
+    expect(await screen.findByText("Sentinel bridge timed out")).toBeVisible();
   });
 });

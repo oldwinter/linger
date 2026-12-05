@@ -92,7 +92,10 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   triggerPending: "Pending",
   triggerActionUnavailable:
     "Quick action is unavailable outside a connected workspace session.",
+  triggerAnotherMeUnavailable:
+    "Another Me room is unavailable in this workspace.",
   triggerActionFailed: "Could not complete the quick action.",
+  actionFailed: "Could not save this change. Try again.",
 
   // Screen Recall section
   recallTitle: "100% Local Screen Recall",
@@ -138,13 +141,19 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   recallRawPurged: "Raw frame purged",
   recallRawRetained: "Local frame retained",
   recallDeleteItem: "Delete memory",
-  recallResultCount: "{count} moments",
+  recallResultCount: {
+    one: "{count} moment",
+    other: "{count} moments",
+  },
 
   // Privacy exclusions
   privacyHeading: "Privacy Exclusions",
   privacySubtitle:
     "Excluded apps and sensitive windows are skipped before a single pixel is captured.",
   privacyBuiltinLabel: "Always Protected (Built-In)",
+  builtinPasswordManagers: "Password Managers & Keychains",
+  builtinPrivateBrowsing: "Private & Incognito Browser Windows",
+  builtinBankingAndAuth: "Banking, Payment & Authentication Prompts",
   privacyBlockedAppsLabel: "Blocked Apps",
   privacyBlockedAppsPlaceholder: "Add app name (e.g. Signal)",
   privacyBlockedPatternsLabel: "Blocked Window Title Patterns",

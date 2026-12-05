@@ -64,6 +64,7 @@ export function BlindBattlePanel({
   const [activeBattle, setActiveBattle] = useState<BlindBattleState | null>(
     null,
   );
+  const [pendingVote, setPendingVote] = useState<BattleVote | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const effectiveFirstModel = models.includes(firstModel)
@@ -112,9 +113,7 @@ export function BlindBattlePanel({
       setActiveBattle(pending);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : "Failed to start blind battle.",
+        error instanceof Error ? error.message : t(m.battleStartErrorFallback),
       );
     }
   }
@@ -122,6 +121,7 @@ export function BlindBattlePanel({
   async function handleVote(vote: BattleVote) {
     if (!activeBattle || activeBattle.status !== "awaiting_vote") return;
     setErrorMessage(null);
+    setPendingVote(vote);
     try {
       const revealed = await voteBattleMutation.mutateAsync({
         battleId: activeBattle.battleId,
@@ -130,8 +130,10 @@ export function BlindBattlePanel({
       setActiveBattle(revealed);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : "Failed to record vote.",
+        error instanceof Error ? error.message : t(m.battleVoteErrorFallback),
       );
+    } finally {
+      setPendingVote(null);
     }
   }
 
@@ -169,104 +171,108 @@ export function BlindBattlePanel({
             />
           </div>
 
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div className="flex flex-wrap items-end gap-3">
-              <div>
-                <label
-                  className="mb-1 block text-xs font-medium text-app-muted"
-                  htmlFor={categoryId}
-                >
-                  {t(m.battleCategoryLabel)}
-                </label>
-                <select
-                  className="rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground"
-                  id={categoryId}
-                  onChange={(event) =>
-                    setCategory(event.target.value as BattleCategory)
-                  }
-                  value={category}
-                >
-                  {BATTLE_CATEGORIES.map((cat) => (
-                    <option key={cat} value={cat}>
-                      {categoryLabel(cat)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label
-                  className="mb-1 block text-xs font-medium text-app-muted"
-                  htmlFor={model1Id}
-                >
-                  {t(m.battleModelFirstLabel)}
-                </label>
-                <select
-                  className="rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground disabled:opacity-50"
-                  disabled={models.length === 0}
-                  id={model1Id}
-                  onChange={(event) => setFirstModel(event.target.value)}
-                  value={effectiveFirstModel}
-                >
-                  {models.length === 0 ? (
-                    <option value="">{t(m.noLocalModelsOption)}</option>
-                  ) : (
-                    models.map((modelId) => (
-                      <option key={modelId} value={modelId}>
-                        {modelId}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-
-              <div>
-                <label
-                  className="mb-1 block text-xs font-medium text-app-muted"
-                  htmlFor={model2Id}
-                >
-                  {t(m.battleModelSecondLabel)}
-                </label>
-                <select
-                  className="rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground disabled:opacity-50"
-                  disabled={models.length === 0}
-                  id={model2Id}
-                  onChange={(event) => setSecondModel(event.target.value)}
-                  value={effectiveSecondModel}
-                >
-                  {models.length === 0 ? (
-                    <option value="">{t(m.noLocalModelsOption)}</option>
-                  ) : (
-                    models.map((modelId) => (
-                      <option key={modelId} value={modelId}>
-                        {modelId}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              {models.length < 2 ? (
-                <span className="text-xs text-app-warning">
-                  {t(m.battleMinModelsHint)}
-                </span>
-              ) : null}
-              <Button
-                disabled={!canStart}
-                loading={startBattleMutation.isPending}
-                onClick={() => void handleStartBattle()}
-                tone="primary"
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="min-w-0">
+              <label
+                className="mb-1 block text-xs font-medium text-app-muted"
+                htmlFor={categoryId}
               >
-                <Icon icon={PlayIcon} size={14} />
-                <span>
-                  {startBattleMutation.isPending
-                    ? t(m.battleLaunching)
-                    : t(m.battleStart)}
-                </span>
-              </Button>
+                {t(m.battleCategoryLabel)}
+              </label>
+              <select
+                className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                id={categoryId}
+                onChange={(event) =>
+                  setCategory(event.target.value as BattleCategory)
+                }
+                value={category}
+              >
+                {BATTLE_CATEGORIES.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {categoryLabel(cat)}
+                  </option>
+                ))}
+              </select>
             </div>
+
+            <div className="min-w-0">
+              <label
+                className="mb-1 block text-xs font-medium text-app-muted"
+                htmlFor={model1Id}
+              >
+                {t(m.battleModelFirstLabel)}
+              </label>
+              <select
+                className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                disabled={models.length === 0}
+                id={model1Id}
+                onChange={(event) => setFirstModel(event.target.value)}
+                value={effectiveFirstModel}
+              >
+                {models.length === 0 ? (
+                  <option value="">{t(m.noLocalModelsOption)}</option>
+                ) : (
+                  models.map((modelId) => (
+                    <option key={modelId} value={modelId}>
+                      {modelId}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+
+            <div className="min-w-0">
+              <label
+                className="mb-1 block text-xs font-medium text-app-muted"
+                htmlFor={model2Id}
+              >
+                {t(m.battleModelSecondLabel)}
+              </label>
+              <select
+                className="w-full max-w-full min-w-0 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                disabled={models.length === 0}
+                id={model2Id}
+                onChange={(event) => setSecondModel(event.target.value)}
+                value={effectiveSecondModel}
+              >
+                {models.length === 0 ? (
+                  <option value="">{t(m.noLocalModelsOption)}</option>
+                ) : (
+                  models.map((modelId) => (
+                    <option key={modelId} value={modelId}>
+                      {modelId}
+                    </option>
+                  ))
+                )}
+              </select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {models.length < 2 ? (
+              <span className="text-xs text-app-warning">
+                {t(m.battleMinModelsHint)}
+              </span>
+            ) : effectiveFirstModel === effectiveSecondModel ? (
+              <span className="text-xs text-app-warning">
+                {t(m.battleSameModelsHint)}
+              </span>
+            ) : null}
+            <Button
+              disabled={!canStart}
+              loading={startBattleMutation.isPending}
+              onClick={() => void handleStartBattle()}
+              tone="primary"
+            >
+              {startBattleMutation.isPending ? null : (
+                <Icon icon={PlayIcon} size={14} />
+              )}
+              <span>
+                {startBattleMutation.isPending
+                  ? t(m.battleLaunching)
+                  : t(m.battleStart)}
+              </span>
+            </Button>
           </div>
         </div>
       </section>
@@ -299,7 +305,7 @@ export function BlindBattlePanel({
               return (
                 <article
                   className={cn(
-                    "rounded-xl border bg-card p-4 transition-all duration-200 motion-reduce:transition-none",
+                    "min-w-0 rounded-xl border bg-card p-4 transition-all duration-200 motion-reduce:transition-none",
                     isWinner
                       ? "border-app-accent-border ring-1 ring-app-accent-border"
                       : "border-border",
@@ -308,13 +314,16 @@ export function BlindBattlePanel({
                   key={slotKey}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-2.5">
-                    <div className="flex items-center gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-2">
                       <Icon
+                        className="shrink-0"
                         icon={isRevealed ? ViewIcon : ViewOffIcon}
                         size={14}
                       />
                       <span className="text-sm font-semibold text-app-ink">
-                        {slot.label}
+                        {slotKey === "slotA"
+                          ? t(m.battleSlotA)
+                          : t(m.battleSlotB)}
                       </span>
                       {isRevealed && revealedModelId ? (
                         <StatusPill tone={isWinner ? "success" : "info"}>
@@ -331,11 +340,11 @@ export function BlindBattlePanel({
                         </StatusPill>
                       ) : null}
                     </div>
-                    <span className="text-xs tabular-nums text-muted-foreground">
+                    <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
                       {t(m.battleLatencyLabel, { ms: slot.latencyMs })}
                     </span>
                   </div>
-                  <p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-foreground">
+                  <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
                     {slot.content}
                   </p>
                 </article>
@@ -350,28 +359,32 @@ export function BlindBattlePanel({
               </span>
               <div className="flex flex-wrap gap-2">
                 <Button
-                  loading={voteBattleMutation.isPending}
+                  disabled={voteBattleMutation.isPending}
+                  loading={pendingVote === "a_better"}
                   onClick={() => void handleVote("a_better")}
                   tone="primary"
                 >
                   {t(m.battleVoteA)}
                 </Button>
                 <Button
-                  loading={voteBattleMutation.isPending}
+                  disabled={voteBattleMutation.isPending}
+                  loading={pendingVote === "b_better"}
                   onClick={() => void handleVote("b_better")}
                   tone="primary"
                 >
                   {t(m.battleVoteB)}
                 </Button>
                 <Button
-                  loading={voteBattleMutation.isPending}
+                  disabled={voteBattleMutation.isPending}
+                  loading={pendingVote === "tie"}
                   onClick={() => void handleVote("tie")}
                   tone="secondary"
                 >
                   {t(m.battleVoteTie)}
                 </Button>
                 <Button
-                  loading={voteBattleMutation.isPending}
+                  disabled={voteBattleMutation.isPending}
+                  loading={pendingVote === "both_bad"}
                   onClick={() => void handleVote("both_bad")}
                   tone="danger"
                 >
@@ -398,6 +411,7 @@ export function BlindBattlePanel({
           <div className="flex flex-wrap gap-1">
             {(["overall", ...BATTLE_CATEGORIES] as const).map((cat) => (
               <Button
+                aria-pressed={boardCategory === cat}
                 key={cat}
                 onClick={() => setBoardCategory(cat)}
                 size="compact"
@@ -428,48 +442,57 @@ export function BlindBattlePanel({
             </Button>
           </div>
         ) : scoreboardQuery.data && scoreboardQuery.data.ratings.length > 0 ? (
-          <div className="mt-3 overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-border text-app-muted">
-                  <th className="py-2 pr-3 font-medium">
-                    {t(m.battleColRank)}
-                  </th>
-                  <th className="py-2 pr-3 font-medium">
-                    {t(m.battleColModel)}
-                  </th>
-                  <th className="py-2 pr-3 font-medium">{t(m.battleColElo)}</th>
-                  <th className="py-2 pr-3 font-medium">
-                    {t(m.battleColWinRate)}
-                  </th>
-                  <th className="py-2 font-medium">{t(m.battleColRecord)}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {scoreboardQuery.data.ratings.map((row, index) => (
-                  <tr
-                    className="border-b border-border/60 last:border-b-0"
-                    key={row.modelId}
-                  >
-                    <td className="py-2 pr-3 font-semibold tabular-nums text-app-ink">
-                      #{String(index + 1)}
-                    </td>
-                    <td className="py-2 pr-3 font-medium text-foreground">
-                      {row.modelId}
-                    </td>
-                    <td className="py-2 pr-3 font-semibold tabular-nums text-app-ink">
-                      {row.rating}
-                    </td>
-                    <td className="py-2 pr-3 tabular-nums text-foreground">
-                      {Math.round(row.winRate * 100)}%
-                    </td>
-                    <td className="py-2 tabular-nums text-muted-foreground">
-                      {row.wins} / {row.losses} / {row.ties} / {row.bothBad}
-                    </td>
+          <div className="mt-3">
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[380px] text-left text-xs">
+                <thead>
+                  <tr className="border-b border-border text-app-muted">
+                    <th className="whitespace-nowrap py-2 pr-3 font-medium">
+                      {t(m.battleColRank)}
+                    </th>
+                    <th className="whitespace-nowrap py-2 pr-3 font-medium">
+                      {t(m.battleColModel)}
+                    </th>
+                    <th className="whitespace-nowrap py-2 pr-3 text-right font-medium">
+                      {t(m.battleColElo)}
+                    </th>
+                    <th className="whitespace-nowrap py-2 pr-3 text-right font-medium">
+                      {t(m.battleColWinRate)}
+                    </th>
+                    <th className="whitespace-nowrap py-2 text-right font-medium">
+                      {t(m.battleColRecord)}
+                    </th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {scoreboardQuery.data.ratings.map((row, index) => (
+                    <tr
+                      className="border-b border-border/60 last:border-b-0"
+                      key={row.modelId}
+                    >
+                      <td className="whitespace-nowrap py-2 pr-3 font-semibold tabular-nums text-app-ink">
+                        #{String(index + 1)}
+                      </td>
+                      <td
+                        className="max-w-[9.5rem] truncate py-2 pr-3 font-medium text-foreground sm:max-w-[16rem]"
+                        title={row.modelId}
+                      >
+                        {row.modelId}
+                      </td>
+                      <td className="whitespace-nowrap py-2 pr-3 text-right font-semibold tabular-nums text-app-ink">
+                        {row.rating}
+                      </td>
+                      <td className="whitespace-nowrap py-2 pr-3 text-right tabular-nums text-foreground">
+                        {Math.round(row.winRate * 100)}%
+                      </td>
+                      <td className="whitespace-nowrap py-2 text-right tabular-nums text-muted-foreground">
+                        {row.wins} / {row.losses} / {row.ties} / {row.bothBad}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
 
             {scoreboardQuery.data.headToHead.length > 0 ? (
               <div className="mt-4 border-t border-border pt-3">
@@ -479,7 +502,7 @@ export function BlindBattlePanel({
                 <div className="mt-2 flex flex-wrap gap-2">
                   {scoreboardQuery.data.headToHead.map((pair) => (
                     <div
-                      className="rounded-lg border border-border bg-card px-3 py-1.5 text-xs"
+                      className="max-w-full break-words rounded-lg border border-border bg-card px-3 py-1.5 text-xs"
                       key={`${pair.modelA}:${pair.modelB}`}
                     >
                       <span className="font-medium text-foreground">

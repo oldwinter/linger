@@ -238,7 +238,7 @@ export function MagpieCockpit({
                 <button
                   aria-pressed={!verbose}
                   className={cn(
-                    "rounded-md px-2.5 py-1 font-medium transition-colors motion-reduce:transition-none",
+                    "rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                     !verbose
                       ? "bg-card text-foreground shadow-2xs"
                       : "text-muted-foreground hover:text-foreground",
@@ -251,7 +251,7 @@ export function MagpieCockpit({
                 <button
                   aria-pressed={verbose}
                   className={cn(
-                    "rounded-md px-2.5 py-1 font-medium transition-colors motion-reduce:transition-none",
+                    "rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                     verbose
                       ? "bg-card text-foreground shadow-2xs"
                       : "text-muted-foreground hover:text-foreground",
@@ -317,18 +317,18 @@ function BandwidthMetricTile({
 
   return (
     <div className="min-w-0">
-      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] font-medium text-muted-foreground">
-        <span className="truncate">{t(m.memoryBandwidth)}</span>
+      <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+        <span className="min-w-0 truncate">{t(m.memoryBandwidth)}</span>
         {hasEffectiveBandwidth ? (
           <span
-            className="rounded bg-muted px-1 py-0.2 font-mono text-[10px] text-muted-foreground"
+            className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
             data-bandwidth-estimated=""
           >
             {t(m.bandwidthEstimatedBadge)}
           </span>
         ) : hasTheoreticalBandwidth ? (
           <span
-            className="rounded bg-muted px-1 py-0.2 font-mono text-[10px] text-muted-foreground"
+            className="shrink-0 rounded bg-muted px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
             data-bandwidth-spec=""
           >
             {t(m.bandwidthSpecBadge)}

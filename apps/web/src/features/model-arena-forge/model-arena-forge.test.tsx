@@ -10,6 +10,9 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+
 import { createModelArenaForgeClient, type ModelArenaForgeClient } from "./api";
 import { ModelArenaForgePage } from "./model-arena-forge-page";
 import type {
@@ -22,6 +25,7 @@ import type {
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
 });
 
 function createFakeClient(
@@ -744,5 +748,59 @@ describe("ModelArenaForgePage", () => {
       await screen.findByText("LoRA Forge backend unreachable"),
     ).toBeVisible();
     expect(screen.queryByText("Gate Blocked")).toBeNull();
+  });
+
+  it("localizes built-in personas and idle-gate status badges in zh-CN and exposes pressed states", async () => {
+    await setLanguage("zh-CN");
+    const baseClient = createFakeClient();
+    const mixedGateClient = createFakeClient({
+      getLoraForgeOverview: vi.fn(
+        async (): Promise<LoraForgeOverviewView> => ({
+          ...(await baseClient.getLoraForgeOverview()),
+          idleGate: {
+            permitted: false,
+            checks: [
+              { id: "power", passed: true, detail: "AC power" },
+              { id: "user_idle", passed: false, detail: "Active 1m ago" },
+            ],
+            blockingReasons: ["user_idle"],
+            evaluatedAt: "2026-12-02T03:00:00Z",
+          },
+        }),
+      ),
+    });
+
+    renderPage(mixedGateClient, "cyber_debate");
+    expect(
+      screen.getByText(zhCN.modelArenaForge.personaSharpPmName),
+    ).toBeVisible();
+    expect(screen.queryByText("Sharp PM")).toBeNull();
+
+    fireEvent.click(
+      screen.getByRole("tab", { name: zhCN.modelArenaForge.tabBlindBattle }),
+    );
+    const overallFilter = await screen.findByRole("button", {
+      name: zhCN.modelArenaForge.battleCategoryOverall,
+    });
+    expect(overallFilter).toHaveAttribute("aria-pressed", "true");
+
+    // Selecting the same model in both contenders surfaces an inline hint.
+    const secondSelect = screen.getByLabelText(
+      zhCN.modelArenaForge.battleModelSecondLabel,
+    );
+    fireEvent.change(secondSelect, { target: { value: "qwen3-8b-local" } });
+    expect(
+      screen.getByText(zhCN.modelArenaForge.battleSameModelsHint),
+    ).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("tab", { name: zhCN.modelArenaForge.tabLoraForge }),
+    );
+    expect(
+      await screen.findByText(zhCN.modelArenaForge.forgeCheckPassed),
+    ).toBeVisible();
+    expect(screen.getByText(zhCN.modelArenaForge.forgeCheckHold)).toBeVisible();
+    expect(screen.queryByText("OK")).toBeNull();
+    expect(screen.queryByText("Hold")).toBeNull();
   });
 });

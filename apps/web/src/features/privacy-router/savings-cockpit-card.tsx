@@ -2,7 +2,8 @@ import { CoinsDollarIcon, CpuIcon } from "@hugeicons/core-free-icons";
 
 import { Icon } from "@/components/ui/icon";
 import { Select, SelectItem } from "@/components/ui/select";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import type { ModelPricingRate, SavingsCockpitSnapshot } from "./api";
 import { workloadLabelMessage } from "./hybrid-routing-matrix";
@@ -25,15 +26,15 @@ export function formatUsdAmount(amount: number): string {
   }).format(safe);
 }
 
-export function formatTokenVolume(tokens: number): string {
+export function formatTokenVolume(tokens: number, unit = "tokens"): string {
   const safe = Number.isFinite(tokens) && tokens >= 0 ? tokens : 0;
   if (safe >= 1_000_000) {
-    return `${(safe / 1_000_000).toFixed(2)}M tokens`;
+    return `${(safe / 1_000_000).toFixed(2)}M ${unit}`;
   }
   if (safe >= 1_000) {
-    return `${(safe / 1_000).toFixed(1)}K tokens`;
+    return `${(safe / 1_000).toFixed(1)}K ${unit}`;
   }
-  return `${String(Math.round(safe))} tokens`;
+  return `${String(Math.round(safe))} ${unit}`;
 }
 
 /**
@@ -47,7 +48,9 @@ export function SavingsCockpitCard({
   pricingModels,
   snapshot,
 }: SavingsCockpitCardProps) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
+  const tokenUnit = t(m.tokenUnit);
   const localPct = Math.min(
     100,
     Math.max(
@@ -73,10 +76,10 @@ export function SavingsCockpitCard({
       data-savings-cockpit-card="true"
     >
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex flex-col gap-1">
-          <div className="flex items-center gap-2 text-xs font-medium text-app-muted">
+        <div className="flex min-w-0 flex-col gap-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-app-muted">
             <Icon
-              className="text-app-success"
+              className="shrink-0 text-app-success"
               icon={CoinsDollarIcon}
               size={16}
             />
@@ -97,18 +100,21 @@ export function SavingsCockpitCard({
             >
               <Icon icon={CpuIcon} size={12} />
               {t(m.savingsTokensOffloaded, {
-                tokens: formatTokenVolume(snapshot.total_saved_tokens),
+                tokens: formatTokenVolume(
+                  snapshot.total_saved_tokens,
+                  tokenUnit,
+                ),
               })}
             </span>
           </div>
         </div>
 
         {onSelectReferenceModel && pricingModels.length > 0 ? (
-          <div className="flex flex-col gap-1">
+          <div className="flex w-full flex-col gap-1 sm:w-auto">
             <span className="text-[11px] font-medium text-app-muted">
               {t(m.savingsReferenceModelLabel)}
             </span>
-            <div className="w-48">
+            <div className="w-full sm:w-48">
               <Select
                 aria-label={t(m.savingsReferenceModelAria)}
                 disabled={isUpdatingReferenceModel}
@@ -128,11 +134,11 @@ export function SavingsCockpitCard({
       </div>
 
       <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
           <span className="font-medium text-app-ink">
             {t(m.savingsOffloadRatioLabel)}
           </span>
-          <span className="flex items-center gap-3 tabular-nums text-app-muted">
+          <span className="flex flex-wrap items-center gap-3 tabular-nums text-app-muted">
             <span className="font-medium text-app-success">
               {t(m.savingsLocalShare, { pct: localPct })}
             </span>
@@ -161,7 +167,7 @@ export function SavingsCockpitCard({
             {t(m.savingsLocalCallsLabel)}
           </p>
           <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
-            {String(snapshot.total_local_calls)}
+            {snapshot.total_local_calls.toLocaleString(locale)}
           </p>
         </div>
         <div className="rounded-xl bg-muted/50 px-3 py-2.5">
@@ -169,7 +175,7 @@ export function SavingsCockpitCard({
             {t(m.savingsCloudCallsLabel)}
           </p>
           <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
-            {String(snapshot.total_cloud_calls)}
+            {snapshot.total_cloud_calls.toLocaleString(locale)}
           </p>
         </div>
         <div className="rounded-xl bg-muted/50 px-3 py-2.5">
@@ -177,7 +183,7 @@ export function SavingsCockpitCard({
             {t(m.savingsEscalatedCallsLabel)}
           </p>
           <p className="mt-0.5 text-base font-semibold tabular-nums text-app-ink">
-            {String(snapshot.total_escalated_calls)}
+            {snapshot.total_escalated_calls.toLocaleString(locale)}
           </p>
         </div>
         <div className="rounded-xl bg-muted/50 px-3 py-2.5">
@@ -206,16 +212,16 @@ export function SavingsCockpitCard({
             >
               <thead className="bg-muted/50 text-[11px] text-app-muted">
                 <tr>
-                  <th className="px-3 py-2 font-medium">
+                  <th className="whitespace-nowrap px-2 py-2 font-medium sm:px-3">
                     {t(m.savingsColWorkload)}
                   </th>
-                  <th className="px-3 py-2 text-right font-medium">
+                  <th className="whitespace-nowrap px-2 py-2 text-right font-medium sm:px-3">
                     {t(m.savingsColCalls)}
                   </th>
-                  <th className="px-3 py-2 text-right font-medium">
+                  <th className="whitespace-nowrap px-2 py-2 text-right font-medium sm:px-3">
                     {t(m.savingsColTokens)}
                   </th>
-                  <th className="px-3 py-2 text-right font-medium">
+                  <th className="whitespace-nowrap px-2 py-2 text-right font-medium sm:px-3">
                     {t(m.savingsColSaved)}
                   </th>
                 </tr>
@@ -226,16 +232,17 @@ export function SavingsCockpitCard({
                     row.localInputTokens + row.localOutputTokens;
                   return (
                     <tr key={row.taskKind}>
-                      <td className="px-3 py-2 font-medium text-app-ink">
+                      <td className="px-2 py-2 font-medium text-app-ink sm:px-3">
                         {t(workloadLabelMessage(row.taskKind))}
                       </td>
-                      <td className="px-3 py-2 text-right tabular-nums text-app-muted">
-                        {String(row.localCalls)} / {String(row.cloudCalls)}
+                      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-app-muted sm:px-3">
+                        {row.localCalls.toLocaleString(locale)} /{" "}
+                        {row.cloudCalls.toLocaleString(locale)}
                       </td>
-                      <td className="px-3 py-2 text-right tabular-nums text-app-muted">
-                        {formatTokenVolume(localTokens)}
+                      <td className="whitespace-nowrap px-2 py-2 text-right tabular-nums text-app-muted sm:px-3">
+                        {formatTokenVolume(localTokens, tokenUnit)}
                       </td>
-                      <td className="px-3 py-2 text-right font-medium tabular-nums text-app-success">
+                      <td className="whitespace-nowrap px-2 py-2 text-right font-medium tabular-nums text-app-success sm:px-3">
                         {formatUsdAmount(row.savedUsd)}
                       </td>
                     </tr>

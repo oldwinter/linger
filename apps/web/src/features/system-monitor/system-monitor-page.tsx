@@ -330,11 +330,13 @@ function ComputerSystemMonitor({
   return (
     <div className="space-y-4">
       {/* Header & Live Controls */}
-      <header className="flex flex-wrap items-center justify-between gap-3">
+      <header className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
         <div className="flex min-w-0 flex-wrap items-center gap-3">
-          <div>
+          <div className="min-w-0">
             <h1 className="text-2xl text-foreground">{t(m.title)}</h1>
-            <p className="text-xs text-muted-foreground">{t(m.subtitle)}</p>
+            <p className="mt-0.5 text-sm text-muted-foreground">
+              {t(m.subtitle)}
+            </p>
           </div>
           {pickerOptions.length > 1 && computer ? (
             <ComputerPicker
@@ -343,7 +345,7 @@ function ComputerSystemMonitor({
               value={computerId}
             />
           ) : (
-            <span className="rounded-full border border-border bg-muted/60 px-2.5 py-1 text-xs font-medium text-foreground">
+            <span className="max-w-full truncate rounded-full border border-border bg-muted/60 px-2.5 py-1 text-xs font-medium text-foreground">
               {computerLabel}
             </span>
           )}
@@ -369,6 +371,7 @@ function ComputerSystemMonitor({
 
           {!isOffline && !isUnsupported && !isNotOwner ? (
             <Button
+              aria-pressed={paused}
               onClick={() => setPaused((current) => !current)}
               size="compact"
               tone="secondary"

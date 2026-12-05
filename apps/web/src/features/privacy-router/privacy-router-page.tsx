@@ -202,15 +202,15 @@ export function PrivacyRouterPage({
 
   return (
     <div
-      className="mx-auto flex w-full max-w-4xl flex-col gap-6 px-4 py-6"
+      className="mx-auto flex min-h-0 w-full max-w-5xl flex-col gap-6 pb-6"
       data-privacy-router-page="true"
     >
-      <header className="flex flex-wrap items-start justify-between gap-4">
+      <header className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between sm:gap-4">
         <div className="min-w-0 flex-1">
-          <h1 className="text-xl font-semibold text-app-ink">
-            {t(m.pageTitle)}
-          </h1>
-          <p className="mt-1 text-sm text-app-muted">{t(m.pageDescription)}</p>
+          <h1 className="text-2xl text-foreground">{t(m.pageTitle)}</h1>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {t(m.pageDescription)}
+          </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -252,7 +252,9 @@ export function PrivacyRouterPage({
             size="compact"
             tone="secondary"
           >
-            <Icon icon={RefreshIcon} size={14} />
+            {overviewQuery.isFetching ? null : (
+              <Icon icon={RefreshIcon} size={14} />
+            )}
             {t(m.refreshAction)}
           </Button>
         </div>
@@ -263,7 +265,14 @@ export function PrivacyRouterPage({
       ) : null}
 
       {activeComputer.isLoading || (computerId && overviewQuery.isLoading) ? (
-        <div className="flex flex-col gap-4" data-privacy-router-loading="true">
+        <div
+          aria-busy="true"
+          aria-label={t(m.loading)}
+          className="flex flex-col gap-4"
+          data-privacy-router-loading="true"
+          role="status"
+        >
+          <span className="sr-only">{t(m.loading)}…</span>
           <Skeleton className="h-52 w-full rounded-2xl" />
           <Skeleton className="h-72 w-full rounded-2xl" />
         </div>
@@ -333,34 +342,37 @@ export function PrivacyRouterPage({
 
           <div className="flex flex-col gap-4">
             <SegmentedTabs
+              className="flex-wrap"
               items={tabs}
               label={t(m.pageTitle)}
               onChange={setActiveTab}
               value={activeTab}
             />
 
-            {activeTab === "routing" ? (
-              <HybridRoutingMatrix
-                onUpdatePolicy={handleUpdateRouting}
-                pendingTaskKind={pendingTaskKind}
-                policies={overview.routing_policies}
-              />
-            ) : (
-              <PrivacyAirlockSettingsPanel
-                glossary={overview.glossary}
-                isPurging={purgeSession.isPending}
-                isSubmittingDecision={submitDecision.isPending}
-                isUpdatingGlossary={updateGlossary.isPending}
-                isUpdatingPolicy={updatePolicy.isPending}
-                onPolicyModeChange={handlePolicyModeChange}
-                onPurgeSession={handlePurgeSession}
-                onSubmitDecision={handleSubmitDecision}
-                onUpdateGlossary={handleUpdateGlossary}
-                pendingDecisions={overview.pending_decisions}
-                policy={overview.policy}
-                sessionAudit={overview.session_audit}
-              />
-            )}
+            <div role="tabpanel">
+              {activeTab === "routing" ? (
+                <HybridRoutingMatrix
+                  onUpdatePolicy={handleUpdateRouting}
+                  pendingTaskKind={pendingTaskKind}
+                  policies={overview.routing_policies}
+                />
+              ) : (
+                <PrivacyAirlockSettingsPanel
+                  glossary={overview.glossary}
+                  isPurging={purgeSession.isPending}
+                  isSubmittingDecision={submitDecision.isPending}
+                  isUpdatingGlossary={updateGlossary.isPending}
+                  isUpdatingPolicy={updatePolicy.isPending}
+                  onPolicyModeChange={handlePolicyModeChange}
+                  onPurgeSession={handlePurgeSession}
+                  onSubmitDecision={handleSubmitDecision}
+                  onUpdateGlossary={handleUpdateGlossary}
+                  pendingDecisions={overview.pending_decisions}
+                  policy={overview.policy}
+                  sessionAudit={overview.session_audit}
+                />
+              )}
+            </div>
           </div>
         </>
       )}

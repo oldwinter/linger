@@ -86,6 +86,19 @@ function isEntityCategory(value: string): value is EntityCategory {
   return (ENTITY_CATEGORIES as readonly string[]).includes(value);
 }
 
+function policyModeBadgeMessage(mode: PrivacyPolicyMode) {
+  switch (mode) {
+    case "standard":
+      return m.policyModeBadgeStandard;
+    case "strict":
+      return m.policyModeBadgeStrict;
+    case "permissive":
+      return m.policyModeBadgePermissive;
+    case "off":
+      return m.policyModeBadgeOff;
+  }
+}
+
 export interface PrivacyAirlockControlsProps {
   readonly policy: PrivacyPolicyState;
   readonly glossary: readonly GlossaryEntry[];
@@ -192,7 +205,7 @@ export function PrivacyAirlockControls({
               key={decision.decision_id}
             >
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="font-mono text-[11px] text-app-muted">
+                <span className="min-w-0 break-all font-mono text-[11px] text-app-muted">
                   {decision.endpoint}
                 </span>
                 {ENTITY_CATEGORIES.filter(
@@ -249,8 +262,8 @@ export function PrivacyAirlockControls({
       ) : null}
 
       <div className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-app-ink">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs font-medium tabular-nums text-app-ink">
             {t(m.shieldMaskedSummary, {
               masked: sessionAudit.total_masked,
               rehydrated: sessionAudit.total_rehydrated,
@@ -264,7 +277,7 @@ export function PrivacyAirlockControls({
             size="compact"
             tone="danger"
           >
-            <Icon icon={Delete02Icon} size={14} />
+            {isPurging ? null : <Icon icon={Delete02Icon} size={14} />}
             {isPurging ? t(m.shieldPurgingVault) : t(m.shieldPurgeVault)}
           </Button>
           {confirmPurgeOpen ? (
@@ -315,7 +328,7 @@ export function PrivacyAirlockControls({
           >
             {activeCategories.map((category) => (
               <li
-                className="flex items-center justify-between rounded-lg bg-muted/50 px-2.5 py-1.5 text-xs"
+                className="flex min-w-0 items-center justify-between gap-2 rounded-lg bg-muted/50 px-2.5 py-1.5 text-xs"
                 key={category}
               >
                 <span className="truncate text-app-ink">
@@ -365,7 +378,7 @@ export function PrivacyAirlockControls({
           <p className="text-xs text-muted-foreground">{t(m.glossaryHint)}</p>
         </div>
         <div className="flex flex-wrap items-end gap-2">
-          <div className="min-w-40 flex-1">
+          <div className="min-w-0 flex-1 basis-40">
             <Field
               label={t(m.glossaryTermLabel)}
               onChange={(event) => setNewTerm(event.target.value)}
@@ -379,7 +392,7 @@ export function PrivacyAirlockControls({
               value={newTerm}
             />
           </div>
-          <div className="w-36">
+          <div className="w-full sm:w-36">
             <Select
               aria-label={t(m.glossaryCategoryAria)}
               onValueChange={(value) => {
@@ -403,7 +416,7 @@ export function PrivacyAirlockControls({
             size="default"
             tone="primary"
           >
-            <Icon icon={PlusSignIcon} size={14} />
+            {isUpdatingGlossary ? null : <Icon icon={PlusSignIcon} size={14} />}
             {t(m.glossaryAddAction)}
           </Button>
         </div>
@@ -417,16 +430,16 @@ export function PrivacyAirlockControls({
           >
             {glossary.map((entry) => (
               <li
-                className="inline-flex items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-xs text-app-ink"
+                className="inline-flex max-w-full items-center gap-1.5 rounded-full bg-muted px-2.5 py-1 text-xs text-app-ink"
                 key={`${entry.category}:${entry.term}`}
               >
-                <span className="font-medium">{entry.term}</span>
-                <span className="text-muted-foreground">
+                <span className="truncate font-medium">{entry.term}</span>
+                <span className="shrink-0 text-muted-foreground">
                   {t(categoryMessage(entry.category))}
                 </span>
                 <button
                   aria-label={t(m.glossaryRemoveAria, { term: entry.term })}
-                  className="inline-flex h-4 w-4 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-background hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   data-voice-risk="never"
                   disabled={isUpdatingGlossary}
                   onClick={() => handleRemoveGlossaryTerm(entry.term)}
@@ -543,29 +556,46 @@ export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
       {open ? (
         <div
           aria-label={t(m.shieldPopoverTitle)}
-          className="absolute right-0 top-full z-40 mt-2 w-96 max-w-[calc(100vw-2rem)] rounded-2xl border border-border bg-popover p-4 text-app-ink shadow-xl"
+          className="fixed inset-x-4 top-20 z-40 max-h-[calc(100dvh-6rem)] overflow-y-auto rounded-2xl border border-border bg-popover p-4 text-app-ink shadow-xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-2 sm:max-h-[min(36rem,calc(100dvh-8rem))] sm:w-96 sm:max-w-[calc(100vw-2rem)]"
           data-privacy-shield-popover="true"
           id={dialogId}
           role="dialog"
         >
           <div className="mb-3 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <Icon
-                className={
-                  hasPendingBlock ? "text-destructive" : "text-app-success"
-                }
+                className={cn(
+                  "shrink-0",
+                  hasPendingBlock ? "text-destructive" : "text-app-success",
+                )}
                 icon={hasPendingBlock ? ShieldAlertIcon : ShieldCheckIcon}
                 size={16}
               />
-              <h2 className="text-sm font-semibold text-app-ink">
+              <h2 className="truncate text-sm font-semibold text-app-ink">
                 {t(m.shieldPopoverTitle)}
               </h2>
             </div>
-            <StatusPill
-              tone={hasPendingBlock ? "danger" : isOff ? "neutral" : "success"}
-            >
-              {props.policy.mode.toUpperCase()}
-            </StatusPill>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <StatusPill
+                tone={
+                  hasPendingBlock ? "danger" : isOff ? "neutral" : "success"
+                }
+              >
+                {t(policyModeBadgeMessage(props.policy.mode))}
+              </StatusPill>
+              <Button
+                aria-label={t(commonMessages.close)}
+                data-voice-close
+                onClick={() => {
+                  setOpen(false);
+                  triggerRef.current?.focus();
+                }}
+                size="compactIcon"
+                tone="ghost"
+              >
+                <Icon icon={Cancel01Icon} size={14} />
+              </Button>
+            </div>
           </div>
 
           <PrivacyAirlockControls {...props} compact />
