@@ -75,6 +75,7 @@ type Snapshot struct {
 	ErrorCode           string
 	ErrorText           string
 	PendingQueueCount   int
+	PrefilledFromLink   bool
 }
 
 // Deps configures store access, audio capture/playback, permissions, and timers.
@@ -102,15 +103,17 @@ type Screen struct {
 	chunkDur          time.Duration
 	askTimeout        int
 
-	mu                sync.Mutex
-	closed            bool
-	open              bool
-	wasOpen           bool
-	sheetOpen         bool // UI-thread-only pointer for mobile.Sheet identity
-	clearDraftPending bool
-	textDraft         string // UI-thread-only TextInput binding
-	lastSuspended     bool
-	snap              Snapshot
+	mu                  sync.Mutex
+	closed              bool
+	open                bool
+	wasOpen             bool
+	sheetOpen           bool // UI-thread-only pointer for mobile.Sheet identity
+	clearDraftPending   bool
+	prefillDraftPending bool
+	prefillDraft        string
+	textDraft           string // UI-thread-only TextInput binding
+	lastSuspended       bool
+	snap                Snapshot
 
 	// Active microphone capture state.
 	recGen        uint64
@@ -228,8 +231,8 @@ func (s *Screen) IsAudioActive() bool {
 }
 
 // Open presents the Quick-Talk sheet. If utterance is non-empty (e.g. from
-// lingerx://talk?utterance=...&source=action_button), it jumps straight to
-// BeatConnectingMac and submits the prompt immediately.
+// lingerx://talk?utterance=...&source=action_button), it pre-fills the composer
+// draft for explicit user review and confirmation without ever auto-submitting.
 func (s *Screen) Open(utterance, source string) {
 	cleanupRec, cleanupPlay, cleanupReq := s.stopAllHandles()
 	cleanupRec()
@@ -245,26 +248,23 @@ func (s *Screen) Open(utterance, source string) {
 		return
 	}
 	s.open = true
-	s.snap = Snapshot{
-		Open:          true,
-		Beat:          BeatListening,
-		Source:        src,
-		LastUtterance: utt,
-	}
 	if utt != "" {
-		s.snap.Beat = BeatConnectingMac
-		s.cancelIdleTimerLocked()
+		s.clearDraftPending = false
+		s.prefillDraftPending = true
+		s.prefillDraft = utt
 	} else {
-		s.armIdleTimerLocked()
+		s.prefillDraftPending = false
+		s.prefillDraft = ""
 	}
+	s.snap = Snapshot{
+		Open:              true,
+		Beat:              BeatListening,
+		Source:            src,
+		PrefilledFromLink: utt != "",
+	}
+	s.armIdleTimerLocked()
 	s.mu.Unlock()
 	s.notifyStore()
-
-	if utt != "" {
-		s.launchAsync(func() {
-			_, _ = s.SubmitText(context.Background(), utt)
-		})
-	}
 }
 
 // Dismiss closes the Quick-Talk sheet and stops any active mic capture, reply audio, or idle timer.
@@ -278,6 +278,8 @@ func (s *Screen) Dismiss() {
 	s.cancelIdleTimerLocked()
 	s.open = false
 	s.wasOpen = false
+	s.prefillDraftPending = false
+	s.prefillDraft = ""
 	s.recSamples = nil
 	s.snap.Open = false
 	s.snap.Beat = BeatIdle
@@ -285,6 +287,7 @@ func (s *Screen) Dismiss() {
 	s.snap.RecordingLevel = 0
 	s.snap.RecordingDurationMs = 0
 	s.snap.AudioPlaying = false
+	s.snap.PrefilledFromLink = false
 	s.mu.Unlock()
 	s.notifyStore()
 }
@@ -316,6 +319,8 @@ func (s *Screen) ResetForSpeakingAgain() {
 		return
 	}
 	src := s.snap.Source
+	s.prefillDraftPending = false
+	s.prefillDraft = ""
 	s.snap = Snapshot{
 		Open:   true,
 		Beat:   BeatListening,
@@ -702,6 +707,9 @@ func (s *Screen) SubmitText(ctx context.Context, utterance string) (api.TenantQu
 	source := api.NormalizeQuickAskSource(s.snap.Source)
 	s.snap.Beat = BeatConnectingMac
 	s.snap.LastUtterance = utt
+	s.snap.PrefilledFromLink = false
+	s.prefillDraftPending = false
+	s.prefillDraft = ""
 	s.snap.ReplyText = ""
 	s.snap.RoomID = ""
 	s.snap.MessageID = ""
@@ -796,10 +804,12 @@ func (s *Screen) SubmitText(ctx context.Context, utterance string) (api.TenantQu
 	hasWAV := false
 	var decodedWAV voicecore.WAVAudio
 	if b64 := strings.TrimSpace(resp.ReplyAudioBase64); b64 != "" {
-		if raw, decErr := base64.StdEncoding.DecodeString(b64); decErr == nil {
-			if wav, wavErr := voicecore.DecodeWAV(raw); wavErr == nil && len(wav.Samples) > 0 {
-				decodedWAV = wav
-				hasWAV = true
+		if base64.StdEncoding.DecodedLen(len(b64)) <= 24<<20 {
+			if raw, decErr := base64.StdEncoding.DecodeString(b64); decErr == nil {
+				if wav, wavErr := voicecore.DecodeWAV(raw); wavErr == nil && len(wav.Samples) > 0 {
+					decodedWAV = wav
+					hasWAV = true
+				}
 			}
 		}
 	}
@@ -1101,7 +1111,7 @@ func (s *Screen) ViewSheet(c *ui.Context, snap state.Snapshot) {
 
 	s.sheetOpen = open
 	mobile.Sheet(c, &s.sheetOpen, mobile.SheetOptions{
-		Detents: []float32{0.82, 0.94},
+		Detents: []float32{0.92},
 		Label:   i18n.T("quicktalk.sheet_a11y"),
 	}, func() {
 		s.ViewBody(c, snap)
@@ -1136,6 +1146,11 @@ func (s *Screen) ViewBody(c *ui.Context, appSnap state.Snapshot) {
 		s.textDraft = ""
 		s.clearDraftPending = false
 	}
+	if s.prefillDraftPending {
+		s.textDraft = s.prefillDraft
+		s.prefillDraft = ""
+		s.prefillDraftPending = false
+	}
 	qs := s.snap
 	s.mu.Unlock()
 	qs.PendingQueueCount = appSnap.PendingQuickAsks
@@ -1159,6 +1174,9 @@ func (s *Screen) ViewBody(c *ui.Context, appSnap state.Snapshot) {
 					s.viewPendingQueueStrip(c, appSnap, qs.PendingQueueCount)
 					if voiceBusy && qs.ErrorCode != "VOICE_CALL_ACTIVE" {
 						components.StatusBanner(c, components.ToneInfo, i18n.T("quicktalk.err.voice_call_active"), "", nil)
+					}
+					if qs.Beat == BeatListening && qs.PrefilledFromLink && strings.TrimSpace(s.textDraft) != "" {
+						components.StatusBanner(c, components.ToneInfo, i18n.T("quicktalk.prefill_confirm_hint"), "", nil)
 					}
 					if qs.ErrorText != "" {
 						components.StatusBanner(c, components.ToneWarning, qs.ErrorText, "", nil)

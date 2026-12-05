@@ -371,7 +371,7 @@ var (
 		{"destructive_sql", regexp.MustCompile(`(?i)\b(?:drop\s+table|drop\s+database|truncate\s+table|delete\s+from\s+[a-z0-9_."` + "`" + `]+\s*(?:;|$))`), 85, "Destructive database statement may erase data"},
 		{"force_git", regexp.MustCompile(`(?i)\bgit\s+(?:push\s+.*(?:--force|-f\b)|reset\s+--hard|clean\s+-[a-z]*f)`), 75, "Force Git operation can rewrite or discard history"},
 		{"disk_wipe", regexp.MustCompile(`(?i)\b(?:mkfs|dd\s+if=|diskutil\s+erase)`), 95, "Low-level disk or block device write"},
-		{"secret_access", regexp.MustCompile(`(?i)(?:\.env\b|id_rsa|id_ed25519|/etc/shadow|keychain|credentials\.json|\.aws/credentials)`), 70, "Accesses sensitive credentials or secret key files"},
+		{"secret_access", regexp.MustCompile(`(?i)(?:(?:^|[/\\\s"'])(\.env(?:\.[^\s"']*)?|\.lingerx|\.orca|\.ssh|\.gnupg|\.kube|\.netrc|\.npmrc|\.pypirc|\.git-credentials)(?:\b|[/\\])|\bcredentials?\.json\b|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|/etc/shadow|\bkeychains?\b|\.aws[/\\]credentials|\.(?:pem|key|p8|p12)\b)`), 75, "Accesses sensitive credentials or secret key files"},
 		{"prod_mutation", regexp.MustCompile(`(?i)\b(?:production|prod)\b.*(?:migrat|deploy|delete|drop|apply|push)`), 68, "Mutates a production environment or cluster"},
 	}
 
@@ -388,6 +388,12 @@ var (
 		regexp.MustCompile(`(?i)^\s*(?:go\s+test|go\s+vet|npm\s+test|pnpm\s+test|vitest|pytest|cargo\s+test|make\s+check|make\s+test)\b`),
 		regexp.MustCompile(`(?i)^\s*(?:git\s+(?:status|diff|log|branch|show)|ls|pwd|cat|head|tail|rg|grep|find|which|echo)\b`),
 	}
+
+	// Shell chaining, piping, redirection, and command substitution metacharacters
+	// must NEVER pass as a safe read-only command.
+	shellMetacharRe = regexp.MustCompile("&&|\\|\\||[;|`<>]|\\$\\(|\\$\\{|[\r\n]")
+	findMutatingRe  = regexp.MustCompile(`(?i)\bfind\b.*-(?:delete|exec|execdir|ok|okdir|fprint|fprintf|fls)\b`)
+	promptFieldRe   = regexp.MustCompile(`(?i)(?:^|\n)\s*(?:system_?prompt|prompt|instructions?|tools?|permissions?)\s*:`)
 )
 
 // TriageDecisionCard performs fast (<500ms) on-device risk classification and
@@ -458,6 +464,9 @@ func teamHubDecisionInput(card api.DecisionRequestedMessageCard) DecisionTriageI
 			if v.Patch != nil {
 				in.Patch = *v.Patch
 			}
+			if v.Script != nil && (strings.TrimSpace(v.Script.Body) != "" || strings.TrimSpace(v.Script.Path) != "") {
+				in.Script = strings.TrimSpace(v.Script.Path + "\n" + v.Script.Body)
+			}
 			if v.Page != nil {
 				in.TargetURL = v.Page.URL
 			}
@@ -472,11 +481,21 @@ func teamHubDecisionInput(card api.DecisionRequestedMessageCard) DecisionTriageI
 		var v api.ConnectorWriteDecisionView
 		if len(card.ConnectorWrite) > 0 && json.Unmarshal(card.ConnectorWrite, &v) == nil {
 			in.App = v.App
-			in.Input = v.Input
+			var extra []string
+			if strings.TrimSpace(v.Input) != "" {
+				extra = append(extra, v.Input)
+			}
+			for _, f := range v.Fields {
+				extra = append(extra, f.Label+": "+f.Value)
+			}
+			in.Input = strings.Join(extra, "\n")
 			if v.Message != nil {
 				in.Recipients = append(in.Recipients, v.Message.To...)
 				in.Recipients = append(in.Recipients, v.Message.Cc...)
 				in.Recipients = append(in.Recipients, v.Message.Bcc...)
+				if v.Message.Destination != nil && strings.TrimSpace(*v.Message.Destination) != "" {
+					in.Recipients = append(in.Recipients, strings.TrimSpace(*v.Message.Destination))
+				}
 				if v.Message.Subject != nil {
 					in.Detail = *v.Message.Subject
 				}
@@ -554,7 +573,7 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 		bullets = append(bullets, b)
 	}
 
-	corpus := strings.Join([]string{in.Title, in.Command, in.Input, in.Prompt, in.Detail, in.Rationale}, "\n")
+	corpus := strings.Join([]string{in.Title, in.Command, in.Input, in.Script, in.Prompt, in.Detail, in.Rationale}, "\n")
 
 	// 1. Scan high-risk command/prompt patterns.
 	for _, pat := range highRiskPatterns {
@@ -601,6 +620,15 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 		}
 	}
 
+	// 3b. Embedded runtime scripts always require High-Risk inspection & confirmation.
+	if strings.TrimSpace(in.Script) != "" {
+		if score < 75 {
+			score = 75
+		}
+		flags = append(flags, "runtime_script")
+		addBullet("Executes an embedded script payload")
+	}
+
 	// 4. Kind-specific heuristics for connector writes, OS permissions, GUI clicks, etc.
 	switch in.Kind {
 	case "connector_write":
@@ -626,25 +654,34 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 		if len(in.Permissions) > 0 {
 			addBullet("Grants host OS permission: " + strings.Join(in.Permissions, ", "))
 		}
-		if score < 50 {
-			score = 50
+		if score < 70 {
+			score = 70
 		}
+		flags = append(flags, "computer_permission")
 	case "runtime_permission":
 		cmdLine := strings.TrimSpace(firstNonEmptyStr(in.Command, in.Input))
-		if cmdLine != "" && score < 30 {
-			isReadOnly := false
-			for _, re := range safeReadOnlyPatterns {
-				if re.MatchString(cmdLine) {
-					isReadOnly = true
-					break
+		if cmdLine != "" {
+			if shellMetacharRe.MatchString(cmdLine) || findMutatingRe.MatchString(cmdLine) {
+				if score < 68 {
+					score = 68
 				}
-			}
-			if isReadOnly {
-				score = 12
-				addBullet("Read-only or local test command; no destructive flags found")
-			} else if strings.Contains(strings.ToLower(in.Tool), "gui") || strings.Contains(strings.ToLower(in.Tool), "click") {
-				score = 36
-				addBullet(fmt.Sprintf("Interacts with desktop app %s", nonEmptyStr(in.App, "UI")))
+				flags = append(flags, "shell_compound_or_mutating")
+				addBullet("Contains shell chaining, redirection, or mutating command flags")
+			} else if score < 30 && strings.TrimSpace(in.Script) == "" && strings.TrimSpace(in.Patch) == "" {
+				isReadOnly := false
+				for _, re := range safeReadOnlyPatterns {
+					if re.MatchString(cmdLine) {
+						isReadOnly = true
+						break
+					}
+				}
+				if isReadOnly {
+					score = 12
+					addBullet("Read-only or local test command; no destructive flags found")
+				} else if strings.Contains(strings.ToLower(in.Tool), "gui") || strings.Contains(strings.ToLower(in.Tool), "click") {
+					score = 36
+					addBullet(fmt.Sprintf("Interacts with desktop app %s", nonEmptyStr(in.App, "UI")))
+				}
 			}
 		}
 	case "herdr_prompt":
@@ -666,14 +703,21 @@ func triageDecisionDeterministic(in DecisionTriageInput) DecisionTriageResult {
 			addBullet("Low-impact coordination or preference confirmation")
 		}
 	case "agent_change":
-		if score < 42 {
+		if promptFieldRe.MatchString(in.Input) {
+			if score < 70 {
+				score = 70
+			}
+			flags = append(flags, "agent_prompt_change")
+			addBullet("Modifies agent system instructions or privileged capabilities")
+		} else if score < 42 {
 			score = 42
 			addBullet("Modifies agent configuration or system instructions")
 		}
 	case "external_access_request":
-		if score < 45 {
-			score = 45
+		if score < 70 {
+			score = 70
 		}
+		flags = append(flags, "external_access_request")
 		addBullet(fmt.Sprintf("Grants %s external access to trigger this agent", nonEmptyStr(in.App, "external")))
 	}
 

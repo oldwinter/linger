@@ -305,10 +305,17 @@ func TestLiveDelegatedSpecialistAndExternalAccessApprovalFlow(t *testing.T) {
 		t.Fatalf("click Open source thread: %v", err)
 	}
 
-	// 3. First Grant access returns 403 -> surfaces top TransientError banner + inline card error + fires store.Notify().
+	// 3. First Grant access (2-step high-risk confirmation) returns 403 -> surfaces top TransientError banner + inline card error + fires store.Notify().
 	beforeNotify := notifyCount.Load()
 	if err := tt.Click("Grant access"); err != nil {
 		t.Fatalf("click Grant access (403 error path): %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Confirm Approval") {
+		t.Fatalf("expected 2-step Confirm Approval after 1st Grant access tap, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Confirm Approval"); err != nil {
+		t.Fatalf("click Confirm Approval (403 error path): %v", err)
 	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -333,10 +340,14 @@ func TestLiveDelegatedSpecialistAndExternalAccessApprovalFlow(t *testing.T) {
 		t.Fatalf("expected TransientError cleared after Dismiss, got %q", store.Snapshot().TransientError)
 	}
 
-	// 4. Retry Grant access -> succeeds and removes first card from PendingDecisions.
+	// 4. Retry Grant access (2-step high-risk confirmation) -> succeeds and removes first card from PendingDecisions.
 	beforeGrantNotify := notifyCount.Load()
 	if err := tt.Click("Grant access"); err != nil {
 		t.Fatalf("click Grant access (retry path): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Confirm Approval"); err != nil {
+		t.Fatalf("click Confirm Approval (retry path): %v", err)
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {

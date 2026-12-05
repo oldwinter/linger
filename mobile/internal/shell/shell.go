@@ -58,23 +58,22 @@ type Shell struct {
 	quickTalkScr *quicktalk.Screen
 	systemDark   func() bool
 
-	mu                   sync.Mutex
-	shellCtx             context.Context
-	shellCancel          context.CancelFunc
-	hooks                TabHooks
-	syncedKey            string
-	syncedClient         *api.Client
-	toastMessage         string
-	toastTone            components.Tone
-	toastUntil           time.Time
-	toastTTL             time.Duration
-	toastGen             uint64
-	toastTimer           *time.Timer
-	unlockError          string
-	unlocking            bool
-	biometricUnsupported bool
-	biometricAvail       biometrics.Kind
-	authenticateFn       func(context.Context, string) error
+	mu             sync.Mutex
+	shellCtx       context.Context
+	shellCancel    context.CancelFunc
+	hooks          TabHooks
+	syncedKey      string
+	syncedClient   *api.Client
+	toastMessage   string
+	toastTone      components.Tone
+	toastUntil     time.Time
+	toastTTL       time.Duration
+	toastGen       uint64
+	toastTimer     *time.Timer
+	unlockError    string
+	unlocking      bool
+	biometricAvail biometrics.Kind
+	authenticateFn func(context.Context, string) error
 
 	// Deferred cross-host deep link held until SwitchHostByRelayOrID finishes
 	// connecting and resetScreensForHostChange completes on the target host.
@@ -454,8 +453,17 @@ func (s *Shell) HandleDeepLink(rawURL string) bool {
 	}
 	if link.HostID != "" && link.Kind != deeplink.KindPair {
 		switching, targetHostID := s.store.SwitchHostByRelayOrID(s.shellCtx, link.HostID)
+		if targetHostID == "" {
+			s.mu.Lock()
+			s.deferredDeepLink = ""
+			s.deferredHostID = ""
+			s.deferredAt = time.Time{}
+			s.mu.Unlock()
+			s.ShowToastWithTone(components.ToneWarning, i18n.T("handoff.deeplink.unknown_host"))
+			return false
+		}
 		snap := s.store.Snapshot()
-		waitingConnect := targetHostID != "" && snap.Phase == state.PhaseConnecting && snap.TenantID == ""
+		waitingConnect := snap.Phase == state.PhaseConnecting && snap.TenantID == ""
 		if switching || waitingConnect {
 			s.mu.Lock()
 			s.deferredDeepLink = link.RawURI
@@ -1968,7 +1976,6 @@ func (s *Shell) viewBiometricLockGate(c *ui.Context, m layout.Metrics) {
 	s.mu.Lock()
 	unlockErr := s.unlockError
 	unlocking := s.unlocking
-	unsupported := s.biometricUnsupported
 	s.mu.Unlock()
 
 	ui.Column(c).Fill().AlignItems(ui.Center).Justify(ui.Center).Padding(24, 24).Gap(20).
@@ -1994,17 +2001,6 @@ func (s *Shell) viewBiometricLockGate(c *ui.Context, m layout.Metrics) {
 			unlockBtn.FillWidth()
 			if unlockBtn.Clicked() {
 				s.triggerBiometricUnlock()
-			}
-			if unsupported {
-				disableBtn := components.DangerTouchButton(c, i18n.T("auth.disable_biometric"), false)
-				disableBtn.FillWidth()
-				if disableBtn.Clicked() {
-					s.mu.Lock()
-					s.biometricUnsupported = false
-					s.unlockError = ""
-					s.mu.Unlock()
-					_ = s.store.SetBiometricPreference(false)
-				}
 			}
 		})
 	})
@@ -2033,13 +2029,11 @@ func (s *Shell) triggerBiometricUnlock() {
 		switch {
 		case err == nil:
 			s.unlockError = ""
-			s.biometricUnsupported = false
 			s.mu.Unlock()
 			s.store.SetBiometricLocked(false)
 			return
 		case errors.Is(err, errors.ErrUnsupported):
-			// Fail closed: never auto-unlock when biometric hardware is unavailable.
-			s.biometricUnsupported = true
+			// Fail closed: never offer a zero-auth bypass when device auth is unavailable.
 			s.unlockError = i18n.T("auth.biometrics_unavailable")
 		case errors.Is(err, biometrics.ErrCanceled):
 			s.unlockError = i18n.T("auth.canceled")

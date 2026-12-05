@@ -83,8 +83,11 @@ func TestConnectHostConcurrentSwitchTransientRecoveryAndMessageOutboxDrain(t *te
 		t.Fatalf("EnqueueOutbox: %v", err)
 	}
 	sent, err := store.DrainMessageOutbox(context.Background())
-	if err != nil || sent != 1 {
+	if err != nil || sent > 1 {
 		t.Fatalf("DrainMessageOutbox: sent=%d err=%v", sent, err)
+	}
+	if remaining, listErr := cs.ListOutboxByKind(context.Background(), "message.create"); listErr != nil || len(remaining) != 0 {
+		t.Fatalf("expected message.create outbox empty after serialized drain, remaining=%+v err=%v", remaining, listErr)
 	}
 	msgs, _ := store.RoomMessages("room_general")
 	found := false

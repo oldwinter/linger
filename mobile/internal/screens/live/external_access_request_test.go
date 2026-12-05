@@ -219,6 +219,13 @@ func TestLiveApprovalsExternalAccessRequestGrantDeclineAndErrorNotify(t *testing
 	if err := tt.Click("Grant access"); err != nil {
 		t.Fatalf("click Grant access (error path): %v", err)
 	}
+	tt.Frame()
+	if !tt.HasText("Confirm Approval") {
+		t.Fatalf("expected 2-step Confirm Approval after 1st Grant access tap, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Confirm Approval"); err != nil {
+		t.Fatalf("click Confirm Approval (error path): %v", err)
+	}
 
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -238,9 +245,13 @@ func TestLiveApprovalsExternalAccessRequestGrantDeclineAndErrorNotify(t *testing
 		t.Fatalf("expected inline card error %q to render after submit failure, texts=%v", store.Snapshot().TransientError, tt.Texts())
 	}
 
-	// 2. Retry Grant access -> succeeds and removes first card from PendingDecisions.
+	// 2. Retry Grant access (2-step high-risk confirmation) -> succeeds and removes first card from PendingDecisions.
 	if err := tt.Click("Grant access"); err != nil {
 		t.Fatalf("click Grant access (success path): %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Confirm Approval"); err != nil {
+		t.Fatalf("click Confirm Approval (success path): %v", err)
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {

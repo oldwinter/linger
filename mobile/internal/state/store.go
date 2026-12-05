@@ -146,47 +146,50 @@ type AppStore struct {
 	// UI routers (one independent navigation stack per tab, read/mutated on UI thread).
 	Routers [5]*ui.Router
 
-	mu                sync.RWMutex
-	sessionTheme      *config.ThemePreference
-	sessionLang       *config.LanguagePreference
-	connGen           uint64
-	connectCancel     context.CancelFunc
-	connSessionCtx    context.Context
-	connSessionCancel context.CancelFunc
-	refreshRunning    bool
-	refreshPending    bool
-	uiPending         []func()
-	activeTab         int
-	phase             ConnectionPhase
-	sseState          realtime.StreamState
-	online            bool
-	suspended         bool
-	biometricLocked   bool
-	rttMs             int
-	rttPinned         bool
-	activeVia         string
-	activeRouteTier   string
-	activeEndpoint    string
-	relayEncrypted    bool
-	relayPendingCode  string
-	pushStatus        pushbridge.Status
-	needsYouAvailable bool
-	needsYouCounts    api.NeedsYouInboxCounts
-	blockedTerminals  []api.NeedsYouInboxHerdrTerminalItem
-	waitingWorkItems  []api.NeedsYouInboxWorkItemEntry
-	needsYouDecisions []PendingDecisionItem
-	snoozedDecisions  []PendingDecisionItem
-	snoozedWorkItems  []api.NeedsYouInboxWorkItemEntry
-	snoozedTerminals  []api.NeedsYouInboxHerdrTerminalItem
-	lastHB            time.Time
-	statusMessage     string
-	transientError    string
-	pendingPairURI    string
-	pendingDeepLink   string
-	liveHandoff       *pushbridge.LiveHandoffState
-	pendingQuickAsks  int
-	memQuickAsks      []quickAskMemJob
-	onQuickAskFlushed func(count int)
+	mu                 sync.RWMutex
+	sessionTheme       *config.ThemePreference
+	sessionLang        *config.LanguagePreference
+	connGen            uint64
+	connectCancel      context.CancelFunc
+	connSessionCtx     context.Context
+	connSessionCancel  context.CancelFunc
+	refreshRunning     bool
+	refreshPending     bool
+	uiPending          []func()
+	activeTab          int
+	phase              ConnectionPhase
+	sseState           realtime.StreamState
+	online             bool
+	suspended          bool
+	biometricLocked    bool
+	rttMs              int
+	rttPinned          bool
+	activeVia          string
+	activeRouteTier    string
+	activeEndpoint     string
+	relayEncrypted     bool
+	relayPendingCode   string
+	pushStatus         pushbridge.Status
+	needsYouAvailable  bool
+	needsYouCounts     api.NeedsYouInboxCounts
+	blockedTerminals   []api.NeedsYouInboxHerdrTerminalItem
+	waitingWorkItems   []api.NeedsYouInboxWorkItemEntry
+	needsYouDecisions  []PendingDecisionItem
+	snoozedDecisions   []PendingDecisionItem
+	snoozedWorkItems   []api.NeedsYouInboxWorkItemEntry
+	snoozedTerminals   []api.NeedsYouInboxHerdrTerminalItem
+	lastHB             time.Time
+	statusMessage      string
+	transientError     string
+	pendingPairURI     string
+	pendingDeepLink    string
+	liveHandoff        *pushbridge.LiveHandoffState
+	pendingQuickAsks   int
+	memQuickAsks       []quickAskMemJob
+	onQuickAskFlushed  func(count int)
+	messageDrainMu     sync.Mutex
+	edgeHandoffDrainMu sync.Mutex
+	quickAskDrainMu    sync.Mutex
 
 	client              *api.Client
 	stream              *realtime.StreamManager
@@ -822,6 +825,7 @@ func (s *AppStore) SetOnline(online bool) {
 	s.online = online
 	stream := s.stream
 	client := s.client
+	sessCtx := s.connSessionCtx
 	if online {
 		s.transientError = ""
 	}
@@ -830,13 +834,16 @@ func (s *AppStore) SetOnline(online bool) {
 		stream.SetOnline(online)
 	}
 	if online && client != nil {
+		if sessCtx == nil {
+			sessCtx = context.Background()
+		}
 		s.onRoomOrgOnlineRecovered()
-		go func() {
-			s.TryLANUpgrade(context.Background())
-			_, _ = s.DrainMessageOutbox(context.Background())
-			_, _ = s.DrainEdgeHandoffOutbox(context.Background())
-			_, _ = s.DrainQuickAskOutbox(context.Background())
-		}()
+		go func(ctx context.Context) {
+			s.TryLANUpgrade(ctx)
+			_, _ = s.DrainMessageOutbox(ctx)
+			_, _ = s.DrainEdgeHandoffOutbox(ctx)
+			_, _ = s.DrainQuickAskOutbox(ctx)
+		}(sessCtx)
 	}
 	s.notify()
 }
@@ -847,6 +854,7 @@ func (s *AppStore) SetSuspended(suspended bool) {
 	s.suspended = suspended
 	stream := s.stream
 	client := s.client
+	sessCtx := s.connSessionCtx
 	if suspended && s.cfg.Preferences().BiometricLock {
 		s.biometricLocked = true
 	}
@@ -855,8 +863,11 @@ func (s *AppStore) SetSuspended(suspended bool) {
 		stream.SetSuspended(suspended)
 	}
 	if !suspended && client != nil {
+		if sessCtx == nil {
+			sessCtx = context.Background()
+		}
 		s.onRoomOrgOnlineRecovered()
-		go s.TryLANUpgrade(context.Background())
+		go s.TryLANUpgrade(sessCtx)
 	}
 	s.notify()
 }
@@ -1383,14 +1394,14 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 
 	// Start single /v0/events SSE engine and drain any queued offline messages & edge handoffs.
 	s.startRealtime(client, myGen)
-	go func() {
-		_, _ = s.DrainMessageOutbox(context.Background())
-		_, _ = s.DrainEdgeHandoffOutbox(context.Background())
-		_, _ = s.DrainQuickAskOutbox(context.Background())
+	go func(ctx context.Context) {
+		_, _ = s.DrainMessageOutbox(ctx)
+		_, _ = s.DrainEdgeHandoffOutbox(ctx)
+		_, _ = s.DrainQuickAskOutbox(ctx)
 		if profile.PushEnabled {
-			_, _ = s.SyncPushGrant(sessCtx)
+			_, _ = s.SyncPushGrant(ctx)
 		}
-	}()
+	}(sessCtx)
 
 	profile.LastConnectedAt = time.Now().UTC()
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())

@@ -54,6 +54,8 @@ func (ctl *Controller) OpenApprovalFocus(decisionID, roomID string) {
 		ctl.focusTriageKey = ""
 		ctl.focusTriageEnrichKey = ""
 		ctl.focusTriage = nil
+		ctl.focusRefreshGen++
+		ctl.focusRefreshActiveGen = 0
 		ctl.focusRefreshTried = false
 	}
 	ctl.mu.Unlock()
@@ -111,26 +113,33 @@ func (ctl *Controller) FocusedApprovalTriage() *edgemodel.DecisionTriageResult {
 
 func (ctl *Controller) refreshFocusedApprovalAsync(decisionID string) {
 	ctl.mu.Lock()
-	if ctl.focusRefreshing {
+	if ctl.closed || ctl.isFocusRefreshingLocked() {
 		ctl.mu.Unlock()
 		return
 	}
-	ctl.focusRefreshing = true
+	ctl.focusRefreshGen++
+	gen := ctl.focusRefreshGen
+	ctl.focusRefreshActiveGen = gen
 	ctl.mu.Unlock()
 	ctl.store.Notify()
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	ctl.launchBg(func(parent context.Context) {
+		ctx, cancel := context.WithTimeout(parent, 6*time.Second)
 		defer cancel()
 		_ = ctl.store.RefreshActiveHost(ctx)
 		ctl.mu.Lock()
-		if ctl.focusDecisionID == decisionID {
-			ctl.focusRefreshing = false
+		if ctl.focusRefreshActiveGen == gen {
+			ctl.focusRefreshActiveGen = 0
+		}
+		if ctl.focusDecisionID == decisionID && ctl.focusRefreshGen == gen {
 			ctl.focusRefreshTried = true
 		}
+		closed := ctl.closed
 		ctl.mu.Unlock()
-		ctl.store.Notify()
-	}()
+		if !closed && parent.Err() == nil {
+			ctl.store.Notify()
+		}
+	})
 }
 
 func findPendingDecision(items []state.PendingDecisionItem, decisionID string) (state.PendingDecisionItem, bool) {
@@ -164,11 +173,14 @@ func (ctl *Controller) triageFocusedCard(card api.DecisionRequestedMessageCard) 
 
 	if shouldEnrich {
 		if em := ctl.store.EdgeModel(); em != nil {
-			go func(targetKey string, targetCard api.DecisionRequestedMessageCard, baseline edgemodel.DecisionTriageResult) {
-				ctx, cancel := context.WithTimeout(context.Background(), approvalFocusTriageTimeout)
+			targetKey := key
+			targetCard := card
+			baseline := fast
+			ctl.launchBg(func(parent context.Context) {
+				ctx, cancel := context.WithTimeout(parent, approvalFocusTriageTimeout)
 				defer cancel()
 				enriched, err := em.TriageTeamHubDecision(ctx, targetCard)
-				if err != nil {
+				if err != nil || parent.Err() != nil {
 					return
 				}
 				// Never allow async enrichment to downgrade a deterministic high-risk floor.
@@ -179,7 +191,7 @@ func (ctl *Controller) triageFocusedCard(card api.DecisionRequestedMessageCard) 
 					}
 				}
 				ctl.mu.Lock()
-				if !ctl.approvalFocusOpen || ctl.focusTriageKey != targetKey {
+				if ctl.closed || !ctl.approvalFocusOpen || ctl.focusTriageKey != targetKey {
 					ctl.mu.Unlock()
 					return
 				}
@@ -187,7 +199,7 @@ func (ctl *Controller) triageFocusedCard(card api.DecisionRequestedMessageCard) 
 				ctl.focusTriage = &next
 				ctl.mu.Unlock()
 				ctl.store.Notify()
-			}(key, card, fast)
+			})
 		}
 	}
 	return fast
@@ -207,7 +219,7 @@ func (ctl *Controller) viewApprovalFocusSheet(c *ui.Context, snap state.Snapshot
 
 	ctl.approvalFocusSheetOpen = open
 	mobile.Sheet(c, &ctl.approvalFocusSheetOpen, mobile.SheetOptions{
-		Detents: []float32{0.88, 0.96},
+		Detents: []float32{0.92},
 		Label:   i18n.T("handoff.approval.sheet_a11y"),
 	}, func() {
 		ctl.viewApprovalFocusBody(c, snap)
@@ -243,7 +255,7 @@ func (ctl *Controller) viewApprovalFocusBody(c *ui.Context, snap state.Snapshot)
 	ctl.mu.Lock()
 	decisionID := ctl.focusDecisionID
 	fallbackRoomID := ctl.focusRoomID
-	refreshing := ctl.focusRefreshing
+	refreshing := ctl.isFocusRefreshingLocked()
 	inspected := ctl.focusDetailsInspected
 	authBusy := ctl.focusAuthBusy
 	busyAction := ctl.focusBusyAction
@@ -425,12 +437,22 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 	t := c.Theme()
 	ex := theme.Extra(t)
 
+	type codeSection struct {
+		Label string
+		Body  string
+	}
 	var (
-		pills   []string
-		blocks  []string
-		codeBlk string
-		diffBlk string
+		pills      []string
+		blocks     []string
+		codeBlocks []codeSection
 	)
+	addCode := func(label, body string) {
+		trimmed := strings.TrimSpace(body)
+		if trimmed == "" {
+			return
+		}
+		codeBlocks = append(codeBlocks, codeSection{Label: strings.TrimSpace(label), Body: trimmed})
+	}
 
 	switch card.Kind {
 	case "runtime_permission":
@@ -439,17 +461,47 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 			if v.Tool != "" {
 				pills = append(pills, i18n.Tf("decision.tool", map[string]any{"name": v.Tool}))
 			}
+			if v.Kind != "" {
+				pills = append(pills, v.Kind)
+			}
+			if v.ComputerApp != nil {
+				appLabel := strings.TrimSpace(v.ComputerApp.AppName)
+				if appLabel == "" {
+					appLabel = strings.TrimSpace(v.ComputerApp.BundleID)
+				}
+				if appLabel != "" {
+					pills = append(pills, i18n.Tf("decision.computer_app_target", map[string]any{"name": appLabel}))
+				}
+			}
 			if v.Rationale != "" {
 				blocks = append(blocks, v.Rationale)
 			}
 			if v.Page != nil && v.Page.URL != "" {
-				blocks = append(blocks, i18n.Tf("decision.target", map[string]any{"path": v.Page.URL}))
+				target := v.Page.URL
+				if v.Page.TargetName != nil && *v.Page.TargetName != "" {
+					target = *v.Page.TargetName + " (" + v.Page.URL + ")"
+				}
+				blocks = append(blocks, i18n.Tf("decision.target", map[string]any{"path": target}))
 			}
 			if v.Input != "" {
-				codeBlk = v.Input
+				addCode("", v.Input)
+			}
+			if v.Script != nil && (strings.TrimSpace(v.Script.Path) != "" || strings.TrimSpace(v.Script.Body) != "") {
+				lbl := i18n.T("decision.script_label")
+				if p := strings.TrimSpace(v.Script.Path); p != "" {
+					lbl += ": " + p
+				}
+				if v.Script.SHA256 != nil && strings.TrimSpace(*v.Script.SHA256) != "" {
+					lbl += " (" + strings.TrimSpace(*v.Script.SHA256) + ")"
+				}
+				if strings.TrimSpace(v.Script.Body) != "" {
+					addCode(lbl, v.Script.Body)
+				} else {
+					blocks = append(blocks, lbl)
+				}
 			}
 			if v.Patch != nil && strings.TrimSpace(*v.Patch) != "" {
-				diffBlk = *v.Patch
+				addCode("", *v.Patch)
 			}
 		}
 	case "connector_write":
@@ -458,18 +510,48 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 			if v.App != "" {
 				pills = append(pills, v.App)
 			}
+			if v.Account != "" {
+				pills = append(pills, v.Account)
+			}
+			if v.Tool != "" {
+				pills = append(pills, i18n.Tf("decision.tool", map[string]any{"name": v.Tool}))
+			}
+			msgBody := ""
 			if v.Message != nil {
 				if len(v.Message.To) > 0 {
 					blocks = append(blocks, i18n.Tf("decision.email.to", map[string]any{"list": strings.Join(v.Message.To, ", ")}))
 				}
+				if len(v.Message.Cc) > 0 {
+					blocks = append(blocks, i18n.Tf("decision.email.cc", map[string]any{"list": strings.Join(v.Message.Cc, ", ")}))
+				}
+				if len(v.Message.Bcc) > 0 {
+					blocks = append(blocks, i18n.Tf("decision.email.bcc", map[string]any{"list": strings.Join(v.Message.Bcc, ", ")}))
+				}
+				if v.Message.Destination != nil && *v.Message.Destination != "" {
+					blocks = append(blocks, i18n.Tf("decision.email.channel", map[string]any{"channel": *v.Message.Destination}))
+				}
 				if v.Message.Subject != nil && *v.Message.Subject != "" {
 					blocks = append(blocks, i18n.Tf("decision.email.subject", map[string]any{"subject": *v.Message.Subject}))
 				}
-				if v.Message.Body != "" {
-					codeBlk = v.Message.Body
+				if len(v.Message.Attachments) > 0 {
+					blocks = append(blocks, strings.Join(v.Message.Attachments, ", "))
 				}
-			} else if v.Input != "" {
-				codeBlk = v.Input
+				if strings.TrimSpace(v.Message.Body) != "" {
+					msgBody = strings.TrimSpace(v.Message.Body)
+					addCode("", msgBody)
+				}
+			}
+			for _, f := range v.Fields {
+				lbl := strings.TrimSpace(f.Label)
+				val := strings.TrimSpace(f.Value)
+				if lbl != "" && val != "" {
+					blocks = append(blocks, lbl+": "+val)
+				} else if val != "" {
+					blocks = append(blocks, val)
+				}
+			}
+			if inp := strings.TrimSpace(v.Input); inp != "" && inp != msgBody {
+				addCode("", inp)
 			}
 		}
 	case "computer_permission":
@@ -478,14 +560,154 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 			if v.Subject != "" {
 				pills = append(pills, v.Subject)
 			}
-			pills = append(pills, v.Permissions...)
+			if v.ComputerID != "" {
+				pills = append(pills, v.ComputerID)
+			}
+			for _, perm := range v.Permissions {
+				pills = append(pills, i18n.SystemPermissionLabel(perm))
+			}
 			if v.Reason != nil && *v.Reason != "" {
 				blocks = append(blocks, *v.Reason)
 			}
 		}
+	case "agent_change":
+		var v api.AgentChangeDecisionView
+		if len(card.AgentChange) > 0 && json.Unmarshal(card.AgentChange, &v) == nil {
+			if v.AgentName != "" {
+				blocks = append(blocks, i18n.Tf("decision.agent_label", map[string]any{
+					"name":   v.AgentName,
+					"action": i18n.AgentActionLabel(v.Action),
+				}))
+			}
+			for _, ch := range v.Changes {
+				var lines []string
+				if ch.Before != nil && strings.TrimSpace(*ch.Before) != "" {
+					lines = append(lines, "- "+strings.TrimSpace(*ch.Before))
+				}
+				if strings.TrimSpace(ch.After) != "" {
+					lines = append(lines, "+ "+strings.TrimSpace(ch.After))
+				}
+				addCode(strings.ToUpper(strings.TrimSpace(ch.Field)), strings.Join(lines, "\n"))
+			}
+		}
+	case "external_access_request":
+		var v api.ExternalAccessRequestDecisionView
+		if len(card.ExternalAccessRequest) > 0 && json.Unmarshal(card.ExternalAccessRequest, &v) == nil {
+			if prov := i18n.ExternalProviderLabel(v.Provider); prov != "" {
+				pills = append(pills, prov)
+			}
+			ws := strings.TrimSpace(v.WorkspaceName)
+			if ws == "" {
+				ws = strings.TrimSpace(v.WorkspaceID)
+			}
+			if ws != "" {
+				pills = append(pills, ws)
+			}
+			requester := strings.TrimSpace(v.ExternalDisplayName)
+			if requester == "" {
+				requester = strings.TrimSpace(v.ExternalUserID)
+			} else if uid := strings.TrimSpace(v.ExternalUserID); uid != "" && uid != requester {
+				requester += " (" + uid + ")"
+			}
+			if requester != "" {
+				blocks = append(blocks, i18n.Tf("decision.external_access.requester", map[string]any{"name": requester}))
+			}
+			if ws != "" {
+				wsFull := ws
+				if id := strings.TrimSpace(v.WorkspaceID); id != "" && id != ws {
+					wsFull += " (" + id + ")"
+				}
+				blocks = append(blocks, i18n.Tf("decision.external_access.workspace", map[string]any{"workspace": wsFull}))
+			}
+			agent := strings.TrimSpace(v.AgentDisplayName)
+			if agent == "" {
+				agent = strings.TrimSpace(v.AgentActorID)
+			}
+			if agent != "" {
+				blocks = append(blocks, i18n.Tf("decision.external_access.agent", map[string]any{"agent": agent}))
+			}
+			var threadParts []string
+			if ch := strings.TrimSpace(v.ChannelID); ch != "" {
+				threadParts = append(threadParts, ch)
+			}
+			if th := strings.TrimSpace(v.ThreadID); th != "" {
+				threadParts = append(threadParts, th)
+			}
+			if len(threadParts) > 0 {
+				blocks = append(blocks, i18n.Tf("decision.external_access.thread", map[string]any{"thread": strings.Join(threadParts, " \u00b7 ")}))
+			}
+			if u := strings.TrimSpace(v.ExternalURL); u != "" {
+				blocks = append(blocks, i18n.Tf("decision.target", map[string]any{"path": u}))
+			}
+			prev := strings.TrimSpace(v.MessagePreview)
+			if prev != "" {
+				addCode(i18n.T("decision.external_access.preview_label"), prev)
+			}
+			if prompt := strings.TrimSpace(v.Prompt); prompt != "" && prompt != prev {
+				addCode("", prompt)
+			}
+		}
+	case "room_creation":
+		var v api.RoomCreationDecisionView
+		if len(card.RoomCreation) > 0 && json.Unmarshal(card.RoomCreation, &v) == nil {
+			if v.Name != "" {
+				blocks = append(blocks, i18n.Tf("decision.new_room", map[string]any{"name": v.Name}))
+			}
+			if v.Description != nil && strings.TrimSpace(*v.Description) != "" {
+				blocks = append(blocks, strings.TrimSpace(*v.Description))
+			}
+			if len(v.MemberIDs) > 0 {
+				blocks = append(blocks, i18n.Tf("decision.initial_members", map[string]any{"count": len(v.MemberIDs)}))
+			}
+		}
+	case "connection_auth":
+		var v api.ConnectionAuthDecisionView
+		if len(card.ConnectionAuth) > 0 && json.Unmarshal(card.ConnectionAuth, &v) == nil {
+			appDisplay := v.AppKey
+			if v.Account != nil && *v.Account != "" {
+				appDisplay += " (" + *v.Account + ")"
+			}
+			if appDisplay != "" {
+				blocks = append(blocks, i18n.Tf("decision.app_line", map[string]any{"name": appDisplay}))
+			}
+		}
+	case "provider_key":
+		var v api.ProviderKeyDecisionView
+		if len(card.ProviderKey) > 0 && json.Unmarshal(card.ProviderKey, &v) == nil {
+			appKey := i18n.T("decision.connected_apps_default")
+			if v.AppKey != nil && *v.AppKey != "" {
+				appKey = *v.AppKey
+			}
+			blocks = append(blocks, i18n.Tf("decision.provider_key_hint", map[string]any{"app": appKey}))
+		}
+	case "search_key":
+		var v api.SearchKeyDecisionView
+		if len(card.SearchKey) > 0 && json.Unmarshal(card.SearchKey, &v) == nil {
+			blocks = append(blocks, i18n.Tf("decision.search_key_hint", map[string]any{"provider": v.Backend, "kind": v.Reason}))
+		}
+	case "browser_connection":
+		var v api.BrowserConnectionDecisionView
+		if len(card.BrowserConnection) > 0 && json.Unmarshal(card.BrowserConnection, &v) == nil && v.ComputerID != "" {
+			blocks = append(blocks, i18n.Tf("decision.browser_hint", map[string]any{"name": v.ComputerID}))
+		}
+	case "profile_setup_apps", "profile_setup_sources":
+		var v api.ProfileSetupDecisionView
+		if len(card.ProfileSetup) > 0 && json.Unmarshal(card.ProfileSetup, &v) == nil {
+			pills = append(pills, v.Apps...)
+			pills = append(pills, v.MoreApps...)
+		}
+	case "question":
+		var v api.QuestionDecisionView
+		if len(card.Question) > 0 && json.Unmarshal(card.Question, &v) == nil {
+			for _, q := range v.Questions {
+				if strings.TrimSpace(q.Prompt) != "" {
+					blocks = append(blocks, strings.TrimSpace(q.Prompt))
+				}
+			}
+		}
 	}
 
-	if len(pills) == 0 && len(blocks) == 0 && codeBlk == "" && diffBlk == "" {
+	if len(pills) == 0 && len(blocks) == 0 && len(codeBlocks) == 0 {
 		return
 	}
 
@@ -502,14 +724,13 @@ func (ctl *Controller) viewDecisionFullDetails(c *ui.Context, card api.DecisionR
 		for _, blk := range blocks {
 			ui.Text(c, blk).FontSize(13).LineHeight(1.4).TextColor(t.Text)
 		}
-		if codeBlk != "" {
-			ui.Column(c).FillWidth().Padding(10, 12).Radius(12).Background(ex.MutedBg).Children(func() {
-				ui.Text(c, codeBlk).Font("monospace").FontSize(12).LineHeight(1.38).TextColor(t.Text)
-			})
-		}
-		if diffBlk != "" {
-			ui.Column(c).FillWidth().Padding(10, 12).Radius(12).Background(ex.MutedBg).Children(func() {
-				ui.Text(c, diffBlk).Font("monospace").FontSize(11.5).LineHeight(1.35).TextColor(t.Text).MaxLines(12)
+		for i, cb := range codeBlocks {
+			ui.Column(c.Key(fmt.Sprintf("code_%d", i))).FillWidth().Padding(10, 12).Radius(12).Background(ex.MutedBg).Gap(4).Children(func() {
+				if cb.Label != "" {
+					ui.Text(c, cb.Label).FontSize(11).FontWeight(600).TextColor(ex.TextSubtle)
+				}
+				// Render untruncated monospace payload so security-critical lines are never hidden.
+				ui.Text(c, cb.Body).Font("monospace").FontSize(12).LineHeight(1.38).TextColor(t.Text)
 			})
 		}
 	})
@@ -589,15 +810,21 @@ func (ctl *Controller) triggerHighRiskBiometricApprove(item state.PendingDecisio
 	ctl.mu.Unlock()
 	ctl.store.Notify()
 
-	go func() {
+	ctl.launchBg(func(parent context.Context) {
+		ctx, cancel := context.WithTimeout(parent, 60*time.Second)
+		defer cancel()
 		authFn := ctl.nav.OnAuthenticate
 		if authFn == nil {
 			authFn = biometrics.Authenticate
 		}
-		err := authFn(context.Background(), i18n.T("handoff.approval.biometric_prompt"))
+		err := authFn(ctx, i18n.T("handoff.approval.biometric_prompt"))
 
 		ctl.mu.Lock()
 		ctl.focusAuthBusy = false
+		if ctl.closed || parent.Err() != nil {
+			ctl.mu.Unlock()
+			return
+		}
 		switch {
 		case err == nil:
 			ctl.focusErr = ""
@@ -620,7 +847,7 @@ func (ctl *Controller) triggerHighRiskBiometricApprove(item state.PendingDecisio
 		}
 		ctl.mu.Unlock()
 		ctl.store.Notify()
-	}()
+	})
 }
 
 func (ctl *Controller) viewHighRiskFallbackConfirm(c *ui.Context, _ state.Snapshot) {
@@ -656,13 +883,19 @@ func (ctl *Controller) submitFocusedDecision(item state.PendingDecisionItem, dec
 	ctl.mu.Unlock()
 	ctl.store.Notify()
 
-	go func() {
-		_, err := ctl.store.DecideCard(context.Background(), item.RoomID, item.Card.DecisionID, api.DecisionRequest{
+	ctl.launchBg(func(parent context.Context) {
+		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+		defer cancel()
+		_, err := ctl.store.DecideCard(ctx, item.RoomID, item.Card.DecisionID, api.DecisionRequest{
 			Decision:        decision,
 			ExpectedVersion: item.Card.Version,
 		})
 		ctl.mu.Lock()
 		ctl.focusBusyAction = ""
+		if ctl.closed || parent.Err() != nil {
+			ctl.mu.Unlock()
+			return
+		}
 		if err != nil {
 			ctl.focusErr = api.PresentError(err)
 			ctl.mu.Unlock()
@@ -688,5 +921,5 @@ func (ctl *Controller) submitFocusedDecision(item state.PendingDecisionItem, dec
 			ctl.setNotice(toastMsg)
 		}
 		ctl.store.Notify()
-	}()
+	})
 }

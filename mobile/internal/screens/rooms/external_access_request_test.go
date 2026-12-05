@@ -93,6 +93,16 @@ func TestRoomChatRendersAndSubmitsExternalAccessRequestCard(t *testing.T) {
 	if err := tt.Click("Grant access"); err != nil {
 		t.Fatalf("click Grant access in Room Chat: %v", err)
 	}
+	tt.Frame()
+	if _, already := srv.LastDecisionReq["dec_room_ext_1"]; already {
+		t.Fatal("High-Risk external_access_request MUST NOT submit on 1st Grant access tap")
+	}
+	if !tt.HasText("Confirm Approval") {
+		t.Fatalf("expected 2-step Confirm Approval control in Room Chat, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Confirm Approval"); err != nil {
+		t.Fatalf("click Confirm Approval in Room Chat: %v", err)
+	}
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()

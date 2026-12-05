@@ -47,10 +47,11 @@ type PhoneLiveActivityGrantRequest struct {
 
 // TenantQuickAskRequest mirrors POST /v0/tenants/{tenantId}/quick-ask.
 type TenantQuickAskRequest struct {
-	Utterance    string `json:"utterance"`
-	Source       string `json:"source,omitempty"`
-	IncludeAudio bool   `json:"include_audio"`
-	TimeoutMs    int    `json:"timeout_ms,omitempty"`
+	Utterance      string `json:"utterance"`
+	Source         string `json:"source,omitempty"`
+	IncludeAudio   bool   `json:"include_audio"`
+	TimeoutMs      int    `json:"timeout_ms,omitempty"`
+	IdempotencyKey string `json:"-"`
 }
 
 // TenantQuickAskResponse mirrors POST /v0/tenants/{tenantId}/quick-ask response.
@@ -242,6 +243,10 @@ func (c *Client) SubmitQuickAsk(ctx context.Context, tenantID string, req Tenant
 		}
 	}
 	path := fmt.Sprintf("/v0/tenants/%s/quick-ask", url.PathEscape(tenantID))
-	err := c.DoJSON(ctx, http.MethodPost, path, req, &out)
+	var headers map[string]string
+	if ikey := strings.TrimSpace(req.IdempotencyKey); ikey != "" {
+		headers = map[string]string{"Idempotency-Key": ikey}
+	}
+	err := c.DoJSONWithHeaders(ctx, http.MethodPost, path, req, headers, &out)
 	return out, err
 }

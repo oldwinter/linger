@@ -121,7 +121,7 @@ func clickTopmostVisibleButton(t *testing.T, tt *ui.Tester, label string) {
 		t.Fatalf("expected on-screen button %q within 390x844 viewport, access=%+v", label, tt.AccessAll())
 	}
 	if match.Bounds.H < 44 {
-		t.Fatalf("button %q height %.1fpt < 44pt touch target", label, match.Bounds.H)
+		t.Fatalf("button %q bounds=%+v height %.1fpt < 44pt touch target", label, match.Bounds, match.Bounds.H)
 	}
 	tt.ClickAt(match.Bounds.X+match.Bounds.W/2, match.Bounds.Y+match.Bounds.H/2)
 }
@@ -269,7 +269,7 @@ func TestPocketHandoffApprovalFocusLowRiskAndHighRiskAntiBlindApprove(t *testing
 }
 
 func TestPocketHandoffBiometricLockGateAndDeepLinksAndLiveBanner(t *testing.T) {
-	_, store, appShell := setupPocketHandoffShell(t)
+	srv, store, appShell := setupPocketHandoffShell(t)
 	tt := testutil.NewPhoneTester(appShell.View, testutil.StandardMobileViewports[1])
 
 	// 1. Biometric Lock Gate MUST hold incoming deep links until unlocked!
@@ -324,12 +324,32 @@ func TestPocketHandoffBiometricLockGateAndDeepLinksAndLiveBanner(t *testing.T) {
 		t.Fatalf("expected TabRooms after lingerx://room/room_general, got %v", store.Snapshot().ActiveTab)
 	}
 
+	// 3b. Security P0-1: unknown host_id MUST be rejected (never silently dispatched to active host)
+	// and MUST NOT auto-submit quick-ask!
+	if appShell.HandleDeepLink("lingerx://talk?host_id=unknown_host_id&utterance=check+status") {
+		t.Fatal("HandleDeepLink MUST reject unknown host_id")
+	}
+	tt.Frame()
+	if appShell.QuickTalkScreen().IsOpen() {
+		t.Fatal("unknown host_id deep link MUST NOT open Quick-Talk on current host")
+	}
+	if got := srv.SnapshotQuickAskRequests(); len(got) != 0 {
+		t.Fatalf("unknown host_id deep link MUST submit 0 quick-ask requests, got %+v", got)
+	}
+	if !tt.HasText("This link refers to a Mac that is not paired on this phone.") {
+		t.Fatalf("expected unknown host warning toast, texts=%v", tt.Texts())
+	}
+
 	// 4. Pocket Handoff live progress banner renders when active, routes on tap, and clears cleanly on end (zero zombies).
+	activeHostID := ""
+	if ah := store.Snapshot().ActiveHost; ah != nil {
+		activeHostID = ah.ID
+	}
 	store.UpdateLiveHandoff(pushbridge.LiveActivityPushPayload{
 		Kind:              pushbridge.KindLiveActivity,
 		Event:             pushbridge.LiveActivityEventStart,
 		Timestamp:         5000,
-		HostID:            "host_local",
+		HostID:            activeHostID,
 		RoomID:            "room_general",
 		DecisionID:        "dec_safe_1",
 		ActiveCount:       1,
@@ -358,7 +378,7 @@ func TestPocketHandoffBiometricLockGateAndDeepLinksAndLiveBanner(t *testing.T) {
 		Event:         pushbridge.LiveActivityEventEnd,
 		Timestamp:     5010,
 		DismissalDate: 5010,
-		HostID:        "host_local",
+		HostID:        activeHostID,
 		ActiveCount:   0,
 		NeedsYouCount: 0,
 		State:         "idle",
@@ -472,8 +492,8 @@ func TestPocketHandoffCrossHostDeepLinkDefersAndFastTriageNonBlocking(t *testing
 	tt := testutil.NewPhoneTester(appShell.View, testutil.StandardMobileViewports[1])
 	tt.Frame()
 
-	// 1. Cross-host lingerx://talk?host_id=host_b&utterance=... must defer until host_b connects
-	// and NEVER send the utterance to host_a!
+	// 1. Security P0-1: Cross-host lingerx://talk?host_id=host_b&utterance=... must defer until host_b connects,
+	// pre-fill the composer for explicit user confirmation, and NEVER auto-submit to host_a or host_b!
 	if !appShell.HandleDeepLink("lingerx://talk?host_id=host_b&utterance=Ping+Host+B&source=action_button") {
 		t.Fatal("HandleDeepLink(talk -> host_b) failed")
 	}
@@ -482,16 +502,30 @@ func TestPocketHandoffCrossHostDeepLinkDefersAndFastTriageNonBlocking(t *testing
 		return snap.ActiveHost != nil && snap.ActiveHost.ID == "host_b" && snap.Phase == state.PhaseConnected
 	}, "host switch to host_b")
 
-	// Render frames after host_b connects so maybeSyncTabsForConnection resets first, then dispatches deferred deep link.
+	// Render frames after host_b connects so maybeSyncTabsForConnection resets first, then opens pre-filled Quick-Talk.
 	settleSheet(tt)
-	waitShellCondition(t, 3*time.Second, func() bool {
-		return len(srvB.SnapshotQuickAskRequests()) == 1
-	}, "deferred quick-ask delivered to host_b")
+	if !appShell.QuickTalkScreen().IsOpen() {
+		t.Fatal("expected Quick-Talk sheet to stay open on host_b after host switch reset")
+	}
 	if gotA := srvA.SnapshotQuickAskRequests(); len(gotA) != 0 {
 		t.Fatalf("old host_a MUST receive 0 quick-ask requests on cross-host deep link, got %+v", gotA)
 	}
-	if !appShell.QuickTalkScreen().IsOpen() {
-		t.Fatal("expected Quick-Talk sheet to stay open on host_b after host switch reset")
+	if gotB := srvB.SnapshotQuickAskRequests(); len(gotB) != 0 {
+		t.Fatalf("host_b MUST NOT auto-submit deep-link utterance without user confirmation, got %+v", gotB)
+	}
+	if !tt.HasText("Pre-filled from link. Review below and tap Send when ready.") {
+		t.Fatalf("expected prefill confirmation banner on Quick-Talk sheet, texts=%v", tt.Texts())
+	}
+	// Explicit user click on Send delivers to host_b only.
+	clickTopmostVisibleButton(t, tt, "Send")
+	waitShellCondition(t, 3*time.Second, func() bool {
+		return len(srvB.SnapshotQuickAskRequests()) == 1
+	}, "explicitly confirmed quick-ask delivered to host_b")
+	if gotA := srvA.SnapshotQuickAskRequests(); len(gotA) != 0 {
+		t.Fatalf("old host_a MUST still have 0 quick-ask requests, got %+v", gotA)
+	}
+	if gotB := srvB.SnapshotQuickAskRequests(); len(gotB) != 1 || gotB[0].Utterance != "Ping Host B" {
+		t.Fatalf("unexpected quick-ask delivered to host_b: %+v", gotB)
 	}
 	appShell.QuickTalkScreen().Dismiss()
 	tt.Frame()
