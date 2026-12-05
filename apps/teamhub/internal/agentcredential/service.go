@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -121,10 +122,12 @@ type Issued struct {
 // Service manages Agent bootstrap access credentials and short-lived Run Tokens.
 type Service struct {
 	pool       *pgxpool.Pool
+	mu         sync.RWMutex
 	signingKey []byte
 	now        func() time.Time
 }
 
+// New constructs an agentcredential Service backed by pool.
 func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
 
 // NewWithSigningKey constructs an agentcredential Service capable of signing
@@ -135,16 +138,54 @@ func NewWithSigningKey(pool *pgxpool.Pool, signingKey []byte) *Service {
 
 // SetSigningKey configures the HMAC key used to mint and verify th_run_* tokens.
 func (s *Service) SetSigningKey(signingKey []byte) {
-	if s != nil {
-		s.signingKey = append([]byte(nil), signingKey...)
+	if s == nil {
+		return
 	}
+	s.mu.Lock()
+	s.signingKey = append([]byte(nil), signingKey...)
+	s.mu.Unlock()
 }
 
 // SetClock overrides the clock used for Run Token issuance and expiry in tests.
 func (s *Service) SetClock(now func() time.Time) {
-	if s != nil {
-		s.now = now
+	if s == nil {
+		return
 	}
+	s.mu.Lock()
+	s.now = now
+	s.mu.Unlock()
+}
+
+func (s *Service) getSigningKey(ctx context.Context) []byte {
+	if s != nil {
+		s.mu.RLock()
+		key := s.signingKey
+		s.mu.RUnlock()
+		if len(key) > 0 {
+			return key
+		}
+	}
+	return RunTokenSigningKeyFromContext(ctx)
+}
+
+func (s *Service) getClock() func() time.Time {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	clock := s.now
+	s.mu.RUnlock()
+	return clock
+}
+
+func (s *Service) customClockNow(ctx context.Context) (time.Time, bool) {
+	if clock, ok := ctx.Value(runTokenClockContextKey{}).(func() time.Time); ok && clock != nil {
+		return clock().UTC(), true
+	}
+	if clock := s.getClock(); clock != nil {
+		return clock().UTC(), true
+	}
+	return time.Time{}, false
 }
 
 // ExpectedPlacement is the Computer and workspace grant the Runner Gateway
@@ -201,7 +242,7 @@ func (s *Service) RevokeAgent(ctx context.Context, agentID string) (int64, error
 		return 0, ErrInvalid
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE agent_access_credentials SET expires_at=clock_timestamp()
- WHERE agent_management_id=$1 AND (expires_at IS NULL OR expires_at>clock_timestamp())`, agentID)
+ WHERE agent_management_id=$1 AND (expires_at IS NULL OR expires_at>now())`, agentID)
 	if err != nil {
 		return 0, err
 	}
@@ -381,11 +422,11 @@ func (s *Service) Authenticate(ctx context.Context, token string) (Principal, er
 	if s == nil {
 		return Principal{}, ErrInvalid
 	}
-	if len(s.signingKey) > 0 && len(RunTokenSigningKeyFromContext(ctx)) == 0 {
-		ctx = WithRunTokenSigningKey(ctx, s.signingKey)
+	if signingKey := s.getSigningKey(ctx); len(signingKey) > 0 && len(RunTokenSigningKeyFromContext(ctx)) == 0 {
+		ctx = WithRunTokenSigningKey(ctx, signingKey)
 	}
-	if s.now != nil {
-		ctx = WithClock(ctx, s.now)
+	if clock := s.getClock(); clock != nil {
+		ctx = WithClock(ctx, clock)
 	}
 	return Authenticate(ctx, s.pool, token)
 }

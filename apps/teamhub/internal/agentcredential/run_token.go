@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -261,10 +262,7 @@ func (s *Service) IssueRunToken(ctx context.Context, input IssueRunTokenInput) (
 	if s == nil || s.pool == nil {
 		return IssuedRunToken{}, ErrInvalid
 	}
-	signingKey := s.signingKey
-	if len(signingKey) == 0 {
-		signingKey = RunTokenSigningKeyFromContext(ctx)
-	}
+	signingKey := s.getSigningKey(ctx)
 	if len(signingKey) == 0 {
 		return IssuedRunToken{}, ErrInvalid
 	}
@@ -292,10 +290,7 @@ func (s *Service) ExchangeBootstrapForRunToken(ctx context.Context, bootstrapTok
 	if s == nil || s.pool == nil || !ValidToken(bootstrapToken) {
 		return IssuedRunToken{}, ErrInvalid
 	}
-	signingKey := s.signingKey
-	if len(signingKey) == 0 {
-		signingKey = RunTokenSigningKeyFromContext(ctx)
-	}
+	signingKey := s.getSigningKey(ctx)
 	if len(signingKey) == 0 {
 		return IssuedRunToken{}, ErrInvalid
 	}
@@ -325,21 +320,32 @@ func (s *Service) ExchangeBootstrapForRunToken(ctx context.Context, bootstrapTok
 
 // RevokeRunTokens revokes active Run Tokens matching the given scope.
 func (s *Service) RevokeRunTokens(ctx context.Context, tenantID, agentID, runID, jti string) (int64, error) {
-	if s == nil || s.pool == nil || (strings.TrimSpace(runID) == "" && strings.TrimSpace(jti) == "" && strings.TrimSpace(agentID) == "") {
+	tenantID = strings.TrimSpace(tenantID)
+	agentID = strings.TrimSpace(agentID)
+	runID = strings.TrimSpace(runID)
+	jti = strings.TrimSpace(jti)
+	if s == nil || s.pool == nil || (runID == "" && jti == "" && agentID == "") {
 		return 0, ErrInvalid
 	}
-	tag, err := s.pool.Exec(ctx, `UPDATE agent_run_tokens
- SET revoked_at=clock_timestamp()
- WHERE revoked_at IS NULL
-   AND ($1::text='' OR tenant_id=$1)
-   AND ($2::text='' OR agent_management_id=$2)
-   AND ($3::text='' OR run_id=$3)
-   AND ($4::text='' OR jti=$4)`,
-		strings.TrimSpace(tenantID),
-		strings.TrimSpace(agentID),
-		strings.TrimSpace(runID),
-		strings.TrimSpace(jti),
-	)
+	// Build an explicit sargable WHERE clause so PostgreSQL selects
+	// agent_run_tokens_pkey, agent_run_tokens_active_run_id_idx, or
+	// agent_run_tokens_active_agent_mgmt_idx even under generic cached plans.
+	clauses := []string{"revoked_at IS NULL"}
+	args := make([]any, 0, 4)
+	addFilter := func(column, value string) {
+		if value == "" {
+			return
+		}
+		args = append(args, value)
+		clauses = append(clauses, fmt.Sprintf("%s = $%d", column, len(args)))
+	}
+	addFilter("jti", jti)
+	addFilter("run_id", runID)
+	addFilter("agent_management_id", agentID)
+	addFilter("tenant_id", tenantID)
+
+	query := "UPDATE agent_run_tokens SET revoked_at = clock_timestamp() WHERE " + strings.Join(clauses, " AND ")
+	tag, err := s.pool.Exec(ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -554,7 +560,7 @@ func (s *Service) issueRunTokenInTx(ctx context.Context, tx pgx.Tx, signingKey [
 	if err != nil {
 		return IssuedRunToken{}, err
 	}
-	now := runTokenNow(ctx, s.now)
+	now := runTokenNow(ctx, s.getClock())
 	expiresAt := now.Add(ttl)
 
 	claims := RunTokenClaims{
@@ -774,28 +780,33 @@ func resolveAuthoritativeExternalTaintInTx(
 	if (contextKind != ContextKindRoom && contextKind != ContextKindTask) || contextID == "" {
 		return ExternalTaint{}, nil
 	}
-	taskID := ""
-	roomID := ""
+	// Split task vs room lookups so PostgreSQL consistently selects
+	// external_conversation_links_task_idx or external_conversation_links_room_idx
+	// under generic cached plans without a redundant actors join.
+	var query string
 	if contextKind == ContextKindTask {
-		taskID = contextID
-	} else {
-		roomID = contextID
-	}
-	var linkID, provider, triggerUserID, triggerDisplayName, agentName string
-	err := tx.QueryRow(ctx, `SELECT link.id, link.provider, link.trigger_external_user_id,
- link.trigger_display_name, COALESCE(agent.display_name, '')
+		query = `SELECT link.id, link.provider, link.trigger_external_user_id, link.trigger_display_name
  FROM external_conversation_links link
- LEFT JOIN actors agent ON agent.id = link.agent_actor_id AND agent.tenant_id = link.tenant_id
  WHERE link.tenant_id = $1
    AND link.agent_actor_id = $2
    AND link.triggered_by_owner = false
    AND link.muted_at IS NULL
-   AND (
-       ($3::text <> '' AND link.task_id = $3)
-       OR ($4::text <> '' AND link.room_id = $4)
-   )
+   AND link.task_id = $3
  ORDER BY link.updated_at DESC, link.id DESC
- LIMIT 1`, tenantID, agentActorID, taskID, roomID).Scan(&linkID, &provider, &triggerUserID, &triggerDisplayName, &agentName)
+ LIMIT 1`
+	} else {
+		query = `SELECT link.id, link.provider, link.trigger_external_user_id, link.trigger_display_name
+ FROM external_conversation_links link
+ WHERE link.tenant_id = $1
+   AND link.agent_actor_id = $2
+   AND link.triggered_by_owner = false
+   AND link.muted_at IS NULL
+   AND link.room_id = $3
+ ORDER BY link.updated_at DESC, link.id DESC
+ LIMIT 1`
+	}
+	var linkID, provider, triggerUserID, triggerDisplayName string
+	err := tx.QueryRow(ctx, query, tenantID, agentActorID, contextID).Scan(&linkID, &provider, &triggerUserID, &triggerDisplayName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ExternalTaint{}, nil
 	}
@@ -806,16 +817,13 @@ func resolveAuthoritativeExternalTaintInTx(
 	if asker == "" {
 		asker = triggerUserID
 	}
-	if agentName == "" {
-		agentName = fallbackAgentDisplayName
-	}
 	return ExternalTaint{
 		Tainted:             true,
 		Provider:            provider,
 		LinkID:              linkID,
 		AskerExternalUserID: triggerUserID,
 		AskerDisplayName:    asker,
-		AgentDisplayName:    agentName,
+		AgentDisplayName:    fallbackAgentDisplayName,
 	}, nil
 }
 

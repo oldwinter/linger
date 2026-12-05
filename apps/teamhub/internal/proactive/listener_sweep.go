@@ -20,6 +20,9 @@ func (s *Service) SweepListeners(ctx context.Context) error {
 	}
 	var failed error
 	for _, row := range missing {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(failed, err)
+		}
 		if err := SweepInstallListener(ctx, s.pool, row); err != nil {
 			failed = errors.Join(failed, fmt.Errorf("AnotherMe %s connection %s: %w", row.AgentActorID, row.ConnectionID, err))
 		}
