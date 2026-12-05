@@ -165,6 +165,15 @@ func (s *DecisionCardState) triageForCard(card api.DecisionRequestedMessageCard,
 	return computed
 }
 
+func (s *DecisionCardState) isHighRiskArmed() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.highRiskArmedAction != ""
+}
+
 func isDecisionHighRisk(card api.DecisionRequestedMessageCard, st *DecisionCardState) bool {
 	if st != nil {
 		key := fmt.Sprintf("%s:%d:%s", card.DecisionID, card.Version, card.Status)
@@ -510,7 +519,7 @@ func renderRuntimePermissionCard(
 		}
 	}
 	renderApproveDenyBar(c, roomID, card, st, pending, busy, busyAction, i18n.T("decision.approve"), i18n.T("decision.deny"), false, cb)
-	if pending && v.ComputerApp != nil && strings.TrimSpace(v.ComputerApp.BundleID) != "" {
+	if pending && !st.isHighRiskArmed() && v.ComputerApp != nil && strings.TrimSpace(v.ComputerApp.BundleID) != "" {
 		ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
 			taskLbl := i18n.T("decision.scope_task")
 			if busyAction == "approve_task" {
@@ -602,7 +611,7 @@ func renderConnectorWriteCard(
 		approveLabel = i18n.T("decision.email.send_approve")
 	}
 	renderApproveDenyBar(c, roomID, card, st, pending, busy, busyAction, approveLabel, i18n.T("decision.email.dont_send"), false, cb)
-	if pending && v.CanRemember {
+	if pending && !st.isHighRiskArmed() && v.CanRemember {
 		remLbl := i18n.T("decision.approve_always")
 		if busyAction == "approve_remember" {
 			remLbl = i18n.T("decision.approving")
@@ -1157,7 +1166,7 @@ func renderApproveDenyBarWithBusy(
 	c *ui.Context, roomID string, card api.DecisionRequestedMessageCard,
 	st *DecisionCardState, pending, busy bool, busyAction, approveLabel, approvingLabel, denyLabel, denyingLabel string, requireDenyReason bool, cb DecisionCardCallbacks,
 ) {
-	if !pending {
+	if !pending || st.isHighRiskArmed() {
 		return
 	}
 	if st.denyExpanded {
