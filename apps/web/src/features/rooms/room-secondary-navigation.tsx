@@ -1847,7 +1847,12 @@ function NavRow({
       onDrop={onDrop}
       style={{ "--row-reveal-fade": badge ? "80px" : fade } as CSSProperties}
     >
-      <div className="relative min-w-0 flex-1">
+      <div
+        className={cn(
+          "relative min-w-0 flex-1",
+          draggable && "[&>.workspace-nav-row]:pl-4",
+        )}
+      >
         {draggable ? (
           <span
             aria-hidden="true"
@@ -1857,6 +1862,7 @@ function NavRow({
                 ? "opacity-40 group-hover:opacity-80 group-focus-within:opacity-80"
                 : "opacity-0 group-hover:opacity-70 group-focus-within:opacity-70",
             )}
+            data-drag-grip=""
           >
             <Icon icon={DragDropVerticalIcon} size={11} />
           </span>

@@ -3546,4 +3546,31 @@ describe("Sidebar manual ordering, sort modes, and collapsible sections", () => 
       });
     }
   });
+
+  it("reserves left gutter padding on draggable rows so the drag grip never overlaps the row avatar", () => {
+    const r1 = room("room-one", 0, 0);
+    const { container } = render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          accountId="account-grip-gutter"
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[r1]}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    const row = container.querySelector('[data-room-row="room-one"]');
+    expect(row).not.toBeNull();
+    const grip = row?.querySelector("[data-drag-grip]");
+    expect(grip).not.toBeNull();
+    expect(grip?.parentElement?.className).toContain(
+      "[&>.workspace-nav-row]:pl-4",
+    );
+  });
 });
