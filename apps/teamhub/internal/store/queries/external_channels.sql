@@ -277,7 +277,6 @@ JOIN actors agent
 WHERE link.tenant_id = sqlc.arg(tenant_id)::text
   AND link.agent_actor_id = sqlc.arg(agent_actor_id)::text
   AND link.triggered_by_owner = false
-  AND link.muted_at IS NULL
   AND (
       (sqlc.arg(task_id)::text <> '' AND link.task_id = sqlc.arg(task_id)::text)
       OR (sqlc.arg(room_id)::text <> '' AND link.room_id = sqlc.arg(room_id)::text)

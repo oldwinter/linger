@@ -30,6 +30,7 @@ import (
 // deterministic outbound attribution watermarking.
 type Service struct {
 	pool          *pgxpool.Pool
+	db            store.DBTX // optional test override; defaults to pool
 	box           *secretbox.Box
 	typedCards    *typedcard.Service
 	publicBaseURL string
@@ -86,18 +87,30 @@ func (s *Service) notifyBindingsChanged() {
 	}
 }
 
+func (s *Service) hasDB() bool {
+	return s != nil && (s.db != nil || s.pool != nil)
+}
+
+func (s *Service) queries() *store.Queries {
+	if s.db != nil {
+		return store.New(s.db)
+	}
+	return store.New(s.pool)
+}
+
 // ResolveExternalAttribution reports whether the executing Agent's current
-// Room or Task is linked to an active non-Owner external channel thread or
-// carries persisted work_items.external_taint inherited from a tainted parent
-// Run. It implements agentconnectedapps.ExternalAttributionResolver.
+// Room or Task is linked to a non-Owner external channel thread (even if the
+// thread was subsequently muted) or carries persisted work_items.external_taint
+// inherited from a tainted parent Run. It implements
+// agentconnectedapps.ExternalAttributionResolver.
 func (s *Service) ResolveExternalAttribution(
 	ctx context.Context,
 	tenantID, agentActorID, roomID, taskID string,
 ) (agentconnectedapps.ExternalAttribution, error) {
-	if s == nil || s.pool == nil || tenantID == "" || agentActorID == "" || (roomID == "" && taskID == "") {
+	if !s.hasDB() || tenantID == "" || agentActorID == "" || (roomID == "" && taskID == "") {
 		return agentconnectedapps.ExternalAttribution{}, nil
 	}
-	queries := store.New(s.pool)
+	queries := s.queries()
 	if taskID != "" {
 		rawTaint, err := queries.GetWorkItemExternalTaint(ctx, store.GetWorkItemExternalTaintParams{
 			ID:       taskID,
@@ -865,7 +878,10 @@ func (s *Service) LeaveThreadForAgent(
 	if err := s.rejectIfExternalNonOwnerContext(ctx, auth); err != nil {
 		return ConversationLink{}, err
 	}
-	row, err := store.New(s.pool).MuteExternalConversationLink(ctx, store.MuteExternalConversationLinkParams{
+	if !s.hasDB() {
+		return ConversationLink{}, ErrNotFound
+	}
+	row, err := s.queries().MuteExternalConversationLink(ctx, store.MuteExternalConversationLinkParams{
 		ID:             strings.TrimSpace(linkID),
 		TenantID:       auth.TenantID,
 		AgentActorID:   auth.AgentActorID,

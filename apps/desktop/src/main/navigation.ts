@@ -216,6 +216,75 @@ export const navigationDecision = (
   return "external";
 };
 
+const appHost = (url: string): string | undefined => {
+  if (hasControlChars(url)) return undefined;
+  try {
+    const parsed = new URL(url);
+    if (
+      parsed.protocol === "app:" &&
+      parsed.hostname !== "" &&
+      parsed.port === "" &&
+      parsed.username === "" &&
+      parsed.password === ""
+    ) {
+      return parsed.hostname.toLowerCase();
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+export const isAppOrigin = (url: string): boolean => appHost(url) !== undefined;
+
+export interface AppRequestDetails {
+  readonly url: string;
+  readonly resourceType?: string;
+  readonly initiatorOrigin?: string;
+  readonly referrer?: string;
+  readonly frameUrl?: string;
+}
+
+/**
+ * Reports whether a request to an `app://` URL in the default session may
+ * proceed. Only browser-initiated top-level loads (main process `loadURL`) and
+ * requests initiated from the matching `app://` host are permitted; any
+ * request from http(s), opaque (`null`), file, or other origins is rejected.
+ */
+export const allowAppSchemeRequest = (details: AppRequestDetails): boolean => {
+  const targetHost = appHost(details.url);
+  if (!targetHost) return false;
+  const initiator = details.initiatorOrigin;
+  const referrer = details.referrer;
+
+  if (initiator !== undefined && initiator !== "") {
+    if (appHost(initiator) !== targetHost) {
+      return false;
+    }
+  }
+  if (referrer !== undefined && referrer !== "") {
+    if (appHost(referrer) !== targetHost) {
+      return false;
+    }
+  }
+  if (details.resourceType === "mainFrame") {
+    return true;
+  }
+  if (details.resourceType === "subFrame") {
+    return false;
+  }
+  if (initiator !== undefined && initiator !== "") {
+    return true;
+  }
+  if (referrer !== undefined && referrer !== "") {
+    return true;
+  }
+  if (details.frameUrl && appHost(details.frameUrl) === targetHost) {
+    return true;
+  }
+  return false;
+};
+
 export const isOfflineOrigin = (url: string): boolean => {
   if (hasControlChars(url)) return false;
   try {

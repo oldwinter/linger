@@ -183,6 +183,7 @@ function callCommand(spec: CallCommandSpec): CommandDefinition {
   return {
     command: ["computer", "hc", spec.subcommand],
     toolName: spec.toolName,
+    approval: spec.readOnly ? "allow" : "judge",
     operationId: !spec.readOnly,
     description: spec.description,
     readOnly: spec.readOnly,

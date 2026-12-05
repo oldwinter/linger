@@ -586,7 +586,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		authorization.OperationKind = "run.start"
 	}
 	var teamhubCommands []permission.TeamHubCommand
-	if authorization.ReviewsPermissions() {
+	if authorization.ReviewsPermissions() && !readOnlySweep {
 		// An unreadable manifest allows no TeamHub command: each is judged.
 		var err error
 		if teamhubCommands, err = permission.TeamHubAllowedCommands(spec.TeamHubCLIBin); err != nil {
@@ -597,10 +597,12 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	if spec.Provider == "claude" {
 		claudePolicy = &native.ClaudeToolPolicy{
 			Workspace:     spec.WorkingDirectory,
-			SkillNames:    append([]string{}, spec.ClaudeSkillNames...),
 			ReadOnlySweep: readOnlySweep,
 		}
-		claudePolicy.MCPToolNames = append([]string(nil), spec.TrustedLocalMCPTools...)
+		if !readOnlySweep {
+			claudePolicy.SkillNames = append([]string{}, spec.ClaudeSkillNames...)
+			claudePolicy.MCPToolNames = append([]string(nil), spec.TrustedLocalMCPTools...)
+		}
 		if authorization.ReviewsPermissions() || readOnlySweep {
 			claudePolicy.ReviewPermissions = true
 			if !readOnlySweep {
@@ -771,7 +773,9 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 			// discovered here, after the Context's authorized Snapshot has
 			// already filled the policy, so they are added from the projection
 			// that actually created them rather than discovered twice.
-			if capabilityErr == nil && claudePolicy != nil {
+			// Under read_only_sweep, Skill execution is disabled so inherited
+			// Skills are never merged.
+			if capabilityErr == nil && claudePolicy != nil && !readOnlySweep {
 				claudePolicy.SkillNames = append(claudePolicy.SkillNames, inherited...)
 			}
 		}
@@ -1275,7 +1279,7 @@ func codexDirectLocalTools(mcpConfig json.RawMessage, localTools []string) (json
 // when review is enabled, execpolicy rules and MCP prompt overrides; for either
 // review or stop hooks, the loopback Daemon hook endpoint and config.
 func prepareCodexHooks(codexHome string, teamhubCommands []permission.TeamHubCommand, mcpConfig json.RawMessage, review, stop, readOnlySweep bool) (*permission.CodexHook, json.RawMessage, error) {
-	if review {
+	if review || readOnlySweep {
 		rules := permission.CodexRules(teamhubCommands)
 		if readOnlySweep {
 			rules = permission.CodexReadOnlySweepRules()
@@ -1299,9 +1303,10 @@ func prepareCodexHooks(codexHome string, teamhubCommands []permission.TeamHubCom
 	}
 	return &permission.CodexHook{
 		Endpoint:          endpoint,
-		Config:            endpoint.HooksConfigFor(executable, review, stop),
-		ReviewPermissions: review,
+		Config:            endpoint.HooksConfigFor(executable, review || readOnlySweep, stop),
+		ReviewPermissions: review || readOnlySweep,
 		StopHook:          stop,
+		ReadOnlySweep:     readOnlySweep,
 	}, mcpConfig, nil
 }
 

@@ -330,6 +330,8 @@ func (a *App) writeReminderError(c *gin.Context, action string, err error) bool 
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Reminder input is invalid")
 	case errors.Is(err, reminder.ErrNotFound):
 		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "Reminder was not found")
+	case errors.Is(err, reminder.ErrForbidden):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Only the Routine's Sponsor may change its instruction, precheck command, or target Agent")
 	case errors.Is(err, reminder.ErrAppListener):
 		a.writeError(c, http.StatusConflict, "ROUTINE_APP_LISTENER", "This Routine listens to a connected app and can only be paused or resumed; it goes away when you revoke your AnotherMe's access to the app")
 	case errors.Is(err, reminder.ErrTemplateAgentUnavailable):

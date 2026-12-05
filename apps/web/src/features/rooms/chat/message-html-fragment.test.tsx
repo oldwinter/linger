@@ -5,9 +5,13 @@ import { defineGlobalProperty } from "@/test/global-properties";
 
 import {
   fragmentDownloadFileName,
+  htmlFragmentContentSecurityPolicy,
   htmlFragmentSizeMessageType,
 } from "./html-fragment-host";
-import { MessageHtmlFragment } from "./message-html-fragment";
+import {
+  maxFragmentHeight,
+  MessageHtmlFragment,
+} from "./message-html-fragment";
 
 describe("MessageHtmlFragment", () => {
   it("inlines hosted HTML in a script-only sandbox iframe", () => {
@@ -184,5 +188,70 @@ describe("MessageHtmlFragment", () => {
     } finally {
       setTimeoutSpy.mockRestore();
     }
+  });
+
+  it("injects strict CSP into srcdoc and clamps oversized or non-finite fragment heights", () => {
+    render(
+      <MessageHtmlFragment
+        html={"<div><p>Tall widget</p></div>"}
+        title="Clamped widget"
+      />,
+    );
+
+    const frame = screen.getByTitle("Clamped widget");
+    expect(frame.getAttribute("srcdoc")).toContain(
+      htmlFragmentContentSecurityPolicy,
+    );
+
+    const sourceWindow = {} as Window;
+    Object.defineProperty(frame, "contentWindow", {
+      configurable: true,
+      value: sourceWindow,
+    });
+
+    // Oversized height is clamped to maxFragmentHeight (8000px + 2px border).
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: sourceWindow,
+          data: {
+            type: htmlFragmentSizeMessageType,
+            height: 9_999_999,
+            width: 500,
+          },
+        }),
+      );
+    });
+    expect(frame).toHaveStyle({ height: `${maxFragmentHeight + 2}px` });
+
+    // Non-finite height is ignored and keeps the previously clamped height.
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: sourceWindow,
+          data: {
+            type: htmlFragmentSizeMessageType,
+            height: Number.POSITIVE_INFINITY,
+            width: Number.NaN,
+          },
+        }),
+      );
+    });
+    expect(frame).toHaveStyle({ height: `${maxFragmentHeight + 2}px` });
+
+    // Normal height within bounds is respected.
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: sourceWindow,
+          data: {
+            type: htmlFragmentSizeMessageType,
+            height: 320,
+            width: 600,
+          },
+        }),
+      );
+    });
+    expect(frame).toHaveStyle({ height: "322px" });
   });
 });

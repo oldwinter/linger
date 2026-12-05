@@ -211,12 +211,18 @@ func RunAloneMessage(confirm string) string {
 // teamhubCommand returns the longest allowed command path the words start
 // with, or nil.
 func teamhubCommand(words []string, commands []TeamHubCommand) *TeamHubCommand {
+	if len(words) > 1 && isMutatingTeamHubHerdrCorePath(words[1:]) {
+		return nil
+	}
 	var match *TeamHubCommand
 	for index, command := range commands {
 		if len(words) > len(command.Path) && slices.Equal(words[1:1+len(command.Path)], command.Path) &&
 			(match == nil || len(command.Path) > len(match.Path)) {
 			match = &commands[index]
 		}
+	}
+	if match != nil && isMutatingTeamHubHerdrCorePath(match.Path) {
+		return nil
 	}
 	return match
 }

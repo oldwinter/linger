@@ -470,22 +470,32 @@ func stripUntrustedEventPreamble(instruction string) (string, bool) {
 }
 
 // routineAuthorizes reports whether a fired routine speaks for the sponsor:
-// the sponsor saved it, or the product provisioned it from a template. A
-// routine the Agent created for itself stays context only, or an injected
-// instruction could later authorize itself. It also returns the saved
+// the sponsor saved it, or the product provisioned it from a template for this
+// exact Agent. A routine the Agent created for itself stays context only, or an
+// injected instruction could later authorize itself. It also returns the saved
 // instruction text so event-triggered fires can exclude untrusted event blocks.
 func (s *Service) routineAuthorizes(ctx context.Context, a authority, roomID, routineID string) (bool, string, error) {
-	var creator, savedInstruction string
+	var creator, templateAgentActorID, savedInstruction string
 	var template bool
-	err := s.Pool.QueryRow(ctx, `SELECT created_by_actor_id, template_routine_key IS NOT NULL, instruction FROM room_reminders
- WHERE tenant_id=$1 AND id=$2 AND room_id=$3`, a.tenantID, routineID, roomID).Scan(&creator, &template, &savedInstruction)
+	err := s.Pool.QueryRow(ctx, `SELECT created_by_actor_id, template_routine_key IS NOT NULL, coalesce(template_agent_actor_id, ''), instruction FROM room_reminders
+ WHERE tenant_id=$1 AND id=$2 AND room_id=$3`, a.tenantID, routineID, roomID).Scan(&creator, &template, &templateAgentActorID, &savedInstruction)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, "", nil
 	}
 	if err != nil {
 		return false, "", err
 	}
-	return creator == a.sponsorActorID || template, savedInstruction, nil
+	return routineRecordAuthorizes(creator, template, templateAgentActorID, a.sponsorActorID, a.agentActorID), savedInstruction, nil
+}
+
+func routineRecordAuthorizes(creatorActorID string, isTemplate bool, templateAgentActorID, sponsorActorID, agentActorID string) bool {
+	if creatorActorID != "" && creatorActorID == sponsorActorID {
+		return true
+	}
+	if isTemplate && templateAgentActorID != "" && templateAgentActorID == agentActorID {
+		return true
+	}
+	return false
 }
 
 func (s *Service) priorDecisions(ctx context.Context, contextKey, digest string) ([]PriorDecision, error) {
