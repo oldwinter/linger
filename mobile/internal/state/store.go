@@ -1853,39 +1853,7 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	})
 	mgr := realtime.NewStreamManager(client, realtime.StreamCallbacks{
 		OnState: func(st realtime.StreamState, err error) {
-			s.mu.Lock()
-			if s.connGen != gen {
-				s.mu.Unlock()
-				return
-			}
-			s.sseState = st
-			needHydrate := false
-			switch st {
-			case realtime.StateConnected:
-				needHydrate = s.identity == nil || s.phase != PhaseConnected
-				s.phase = PhaseConnected
-				s.offlineViewingCache = false
-				s.transientError = ""
-			case realtime.StateReconnecting:
-				s.phase = PhaseReconnecting
-				if err != nil {
-					s.transientError = i18n.Tf("state.toast.reconnecting_stream", map[string]any{"err": api.PresentError(err)})
-				}
-			case realtime.StateExpired:
-				s.phase = PhaseExpired
-				s.transientError = i18n.T("state.toast.session_expired")
-			}
-			s.mu.Unlock()
-			if st == realtime.StateConnected {
-				if needHydrate {
-					s.scheduleCoalescedRefresh(ctx, gen)
-				}
-				go func() {
-					_, _ = s.DrainMessageOutbox(ctx)
-					_, _ = s.DrainEdgeHandoffOutbox(ctx)
-				}()
-			}
-			s.notify()
+			s.applyRealtimeState(ctx, gen, st, err)
 		},
 		OnRoomEvent: func(ev api.RoomEventEnvelope) {
 			s.handleLiveRoomEvent(ctx, ev)
@@ -1944,6 +1912,56 @@ func (s *AppStore) startRealtime(client *api.Client, gen uint64) {
 	go func() {
 		_ = mgr.Run(ctx)
 	}()
+}
+
+// applyRealtimeState updates connection state from an SSE lifecycle transition
+// and emits a UI notify only when visible state actually changed, avoiding
+// redundant full-screen repaints on repeated reconnect backoff ticks.
+func (s *AppStore) applyRealtimeState(ctx context.Context, gen uint64, st realtime.StreamState, err error) bool {
+	s.mu.Lock()
+	if s.connGen != gen {
+		s.mu.Unlock()
+		return false
+	}
+	prevSSE := s.sseState
+	prevPhase := s.phase
+	prevOffline := s.offlineViewingCache
+	prevErr := s.transientError
+	s.sseState = st
+	needHydrate := false
+	switch st {
+	case realtime.StateConnected:
+		needHydrate = s.identity == nil || s.phase != PhaseConnected
+		s.phase = PhaseConnected
+		s.offlineViewingCache = false
+		s.transientError = ""
+	case realtime.StateReconnecting:
+		s.phase = PhaseReconnecting
+		if err != nil {
+			s.transientError = i18n.Tf("state.toast.reconnecting_stream", map[string]any{"err": api.PresentError(err)})
+		}
+	case realtime.StateExpired:
+		s.phase = PhaseExpired
+		s.transientError = i18n.T("state.toast.session_expired")
+	}
+	changed := s.sseState != prevSSE ||
+		s.phase != prevPhase ||
+		s.offlineViewingCache != prevOffline ||
+		s.transientError != prevErr
+	s.mu.Unlock()
+	if st == realtime.StateConnected {
+		if needHydrate {
+			s.scheduleCoalescedRefresh(ctx, gen)
+		}
+		go func() {
+			_, _ = s.DrainMessageOutbox(ctx)
+			_, _ = s.DrainEdgeHandoffOutbox(ctx)
+		}()
+	}
+	if changed {
+		s.notify()
+	}
+	return changed
 }
 
 func (s *AppStore) openHostCache(ctx context.Context, hostID string) (*cache.Store, error) {

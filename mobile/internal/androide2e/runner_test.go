@@ -2,6 +2,7 @@ package androide2e
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,6 +46,13 @@ type fakeADBRunner struct {
 	scanButtonShifted             bool
 	blackPNG                      []byte
 	transientBlackScreencapsLeft  int
+	emptyDumpsOnMoreTab           int
+	dumpIdleErrorsOnMoreTab       int
+	dumpIdleErrorsRemaining       int
+	dropMoreTabTaps               int
+	anrOnMoreTab                  bool
+	killProcessOnMoreTab          bool
+	blackOnMoreTab                bool
 }
 
 func newFakeADBRunner(t *testing.T, gw *Gateway) *fakeADBRunner {
@@ -105,6 +114,8 @@ func (f *fakeADBRunner) Run(ctx context.Context, name string, args ...string) ([
 		return []byte("Success\n"), nil
 	case "reverse":
 		return []byte("48210\n"), nil
+	case "forward":
+		return nil, nil
 	case "logcat":
 		if len(args) > 1 && args[1] == "-c" {
 			return nil, nil
@@ -112,6 +123,11 @@ func (f *fakeADBRunner) Run(ctx context.Context, name string, args ...string) ([
 		return []byte("12-04 01:20:00.000  5001  5001 I mygo    : ready\n"), nil
 	case "exec-out":
 		f.mu.Lock()
+		if f.blackOnMoreTab && f.screen == "more" {
+			out := f.blackPNG
+			f.mu.Unlock()
+			return out, nil
+		}
 		if f.transientBlackScreencapsLeft > 0 {
 			f.transientBlackScreencapsLeft--
 			out := f.blackPNG
@@ -192,10 +208,18 @@ func (f *fakeADBRunner) handleShell(ctx context.Context, cmd string) ([]byte, er
 		}
 		return []byte("5001\n"), nil
 	case strings.HasPrefix(cmd, "uiautomator dump"):
+		if f.dumpIdleErrorsRemaining > 0 {
+			f.dumpIdleErrorsRemaining--
+			return []byte("ERROR: could not get idle state\n"), nil
+		}
 		return []byte("UI hierchary dumped to: /sdcard/linger_e2e_dump.xml\n"), nil
 	case strings.HasPrefix(cmd, "cat /sdcard/linger_e2e_dump.xml"):
 		if f.emptyDumpsRemaining > 0 {
 			f.emptyDumpsRemaining--
+			if f.screen == "more" {
+				// Exact Run 47508785680 childless root FrameLayout dump (visible: [], packages: [dev.oldwinter.lingerx.mobile]).
+				return []byte(`<hierarchy rotation="0"><node class="android.widget.FrameLayout" package="dev.oldwinter.lingerx.mobile" bounds="[0,128][360,720]" /></hierarchy>`), nil
+			}
 			return []byte(`<hierarchy rotation="0"><node class="android.widget.FrameLayout" package="dev.oldwinter.lingerx.mobile" bounds="[0,0][1080,2400]"><node class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[0,0][1080,2400]" /></node></hierarchy>`), nil
 		}
 		// Simulate async PhaseRequestingPermission -> PhasePermissionDenied layout shift.
@@ -243,7 +267,22 @@ func (f *fakeADBRunner) handleTapLocked(ctx context.Context, cmd string) {
 		case x < 864:
 			f.screen = "library"
 		default:
+			if f.dropMoreTabTaps > 0 {
+				f.dropMoreTabTaps--
+				return
+			}
+			if f.anrOnMoreTab {
+				f.screen = "anr"
+				return
+			}
 			f.screen = "more"
+			if f.killProcessOnMoreTab {
+				f.processRunning = false
+				f.emptyDumpsRemaining = 100
+				return
+			}
+			f.emptyDumpsRemaining = f.emptyDumpsOnMoreTab
+			f.dumpIdleErrorsRemaining = f.dumpIdleErrorsOnMoreTab
 		}
 		return
 	}
@@ -355,6 +394,12 @@ func (f *fakeADBRunner) currentXML() string {
 	case "home":
 		return `<hierarchy rotation="0">
   <node text="" class="android.widget.FrameLayout" package="com.android.fakesystemapp" bounds="[0,0][1080,2400]" />
+</hierarchy>`
+	case "anr":
+		return `<hierarchy rotation="0">
+  <node text="LingerX isn't responding" package="android" class="android.widget.TextView" bounds="[80,900][1000,1040]" />
+  <node text="Close app" resource-id="android:id/aerr_close" package="android" class="android.widget.Button" clickable="true" enabled="true" bounds="[120,1200][960,1320]" />
+  <node text="Wait" resource-id="android:id/aerr_wait" package="android" class="android.widget.Button" clickable="true" enabled="true" bounds="[120,1340][960,1460]" />
 </hierarchy>`
 	case "permission":
 		return `<hierarchy rotation="0">
@@ -484,6 +529,25 @@ func TestRunnerFullPipelineWithMockADBAndLiveTLSGateway(t *testing.T) {
 	}
 	if !decoded.Passed || decoded.Device.ABI != "x86_64" {
 		t.Fatalf("unexpected decoded report: %+v", decoded)
+	}
+
+	// Verify adb reverse --remove runs AFTER tab_navigation finishes (keeping SSE
+	// healthy throughout the tab sweep instead of tearing down after Phase 5).
+	fakeADB.mu.Lock()
+	cmds := append([]string(nil), fakeADB.commands...)
+	fakeADB.mu.Unlock()
+	lastTabTapIdx := -1
+	reverseRemoveIdx := -1
+	for i, c := range cmds {
+		if strings.Contains(c, "input tap ") {
+			lastTabTapIdx = i
+		}
+		if strings.Contains(c, "reverse --remove") {
+			reverseRemoveIdx = i
+		}
+	}
+	if reverseRemoveIdx == -1 || reverseRemoveIdx < lastTabTapIdx {
+		t.Fatalf("expected reverse --remove after tab_navigation taps, lastTabTapIdx=%d reverseRemoveIdx=%d", lastTabTapIdx, reverseRemoveIdx)
 	}
 }
 
@@ -833,4 +897,415 @@ func (l *logcatOverrideRunner) Run(ctx context.Context, name string, args ...str
 		}
 	}
 	return l.base.Run(ctx, name, args...)
+}
+
+func startMockAutomationServer(t *testing.T, nodes []map[string]any) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock automation: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				sc := bufio.NewScanner(c)
+				for sc.Scan() {
+					var req struct {
+						ID     int    `json:"id"`
+						Method string `json:"method"`
+					}
+					_ = json.Unmarshal(sc.Bytes(), &req)
+					resp := map[string]any{
+						"id": req.ID,
+						"result": map[string]any{
+							"window": 1,
+							"nodes":  nodes,
+						},
+					}
+					b, _ := json.Marshal(resp)
+					_, _ = c.Write(append(b, '\n'))
+				}
+			}(conn)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func findReportStep(rep Report, name string) *StepResult {
+	for i := range rep.Steps {
+		if rep.Steps[i].Name == name {
+			return &rep.Steps[i]
+		}
+	}
+	return nil
+}
+
+func TestRunnerTabNavigationRecoversFromMoreEmptyTreeViaUIAutomator(t *testing.T) {
+	// Reproduces CI Run 47508785680: tapping tab.more produces 3 consecutive
+	// childless FrameLayout dumps (visible: [], packages: [dev.oldwinter.lingerx.mobile])
+	// before UIAutomator stabilizes and exposes the rendered More screen.
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.emptyDumpsOnMoreTab = 3
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-more-empty-recover")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       5 * time.Second,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipPairing:       true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+
+	rep, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("expected tab_navigation to recover from transient empty More trees: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if !rep.Passed {
+		t.Fatalf("expected Passed=true, got %+v", rep)
+	}
+	step := findReportStep(rep, "tab_navigation")
+	if step == nil {
+		t.Fatalf("tab_navigation step missing: %+v", rep.Steps)
+	}
+	if step.Metrics["uiautomator_empty_tree_recovered"] != "true" ||
+		step.Metrics["recovery_channel"] != "uiautomator" ||
+		step.Metrics["empty_tree_polls"] != "3" {
+		t.Fatalf("unexpected tab_navigation recovery metrics: %+v", step.Metrics)
+	}
+	if _, err := os.Stat(filepath.Join(artifactsDir, "08-tab-more.png")); err != nil {
+		t.Fatalf("expected pixel-verified 08-tab-more.png artifact: %v", err)
+	}
+}
+
+func TestRunnerTabNavigationRecoversViaAutomationClientOnPersistentEmptyTree(t *testing.T) {
+	// Simulates persistent UIAutomator empty trees on tab.more while MyGo's
+	// in-process AutomationClient serves the live rendered More hierarchy
+	// (including integer JSON key 4 from shell.go c.Key(activeTab)).
+	autoAddr := startMockAutomationServer(t, []map[string]any{
+		{
+			"id":     "1",
+			"role":   "group",
+			"key":    4,
+			"label":  "More",
+			"bounds": map[string]any{"x": 0, "y": 0, "width": 360, "height": 720},
+		},
+		{
+			"id":      "2",
+			"role":    "button",
+			"key":     "more.manage_hosts",
+			"label":   "Manage Hosts / Pair New Desktop",
+			"bounds":  map[string]any{"x": 16, "y": 240, "width": 328, "height": 48},
+			"actions": []string{"press"},
+		},
+		{
+			"id":     "3",
+			"role":   "text",
+			"label":  GatewayHostName,
+			"bounds": map[string]any{"x": 16, "y": 140, "width": 200, "height": 24},
+		},
+	})
+
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.emptyDumpsOnMoreTab = 100 // Persistent visible: [] on tab.more.
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-more-auto-recover")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       3 * time.Second,
+		DisableAnimations: true,
+		AutomationSocket:  "linger-e2e-test",
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipPairing:       true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+	r.DialAutomation = func(_ string, timeout time.Duration) (*AutomationClient, error) {
+		return DialAutomationTCP(autoAddr, timeout)
+	}
+
+	rep, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("expected dual-channel AutomationClient recovery to pass when real More content + pixels are verified: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if !rep.Passed {
+		t.Fatalf("expected Passed=true, got %+v", rep)
+	}
+	step := findReportStep(rep, "tab_navigation")
+	if step == nil {
+		t.Fatalf("tab_navigation step missing: %+v", rep.Steps)
+	}
+	if step.Metrics["automation_client_connected"] != "true" ||
+		step.Metrics["uiautomator_empty_tree_recovered"] != "true" ||
+		step.Metrics["recovery_channel"] != "automation_client" {
+		t.Fatalf("unexpected dual-channel recovery metrics: %+v", step.Metrics)
+	}
+	if _, err := os.Stat(filepath.Join(artifactsDir, "08-tab-more-automation-tree.json")); err != nil {
+		t.Fatalf("expected 08-tab-more-automation-tree.json artifact: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(artifactsDir, "08-tab-more.png")); err != nil {
+		t.Fatalf("expected pixel-verified 08-tab-more.png artifact: %v", err)
+	}
+}
+
+func TestRunnerTabNavigationFailsStrictlyOnPersistentEmptyTreeWithoutRecovery(t *testing.T) {
+	// Never pass blindly on persistent visible: [] when neither UIAutomator nor
+	// AutomationClient can prove expected tab.more content is rendered.
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.emptyDumpsOnMoreTab = 100
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-more-empty-fail")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       300 * time.Millisecond,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipPairing:       true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+
+	rep, err := r.Run(context.Background())
+	if err == nil || rep.Passed {
+		t.Fatalf("expected strict FAIL on persistent empty tree without verified content, got err=%v rep=%+v", err, rep)
+	}
+	if !strings.Contains(err.Error(), "tab.more") || !strings.Contains(err.Error(), "visible: []") || !strings.Contains(err.Error(), PackageID) {
+		t.Fatalf("expected detailed empty-tree failure diagnostic, got: %v", err)
+	}
+	step := findReportStep(rep, "tab_navigation")
+	if step == nil || step.Status != "failed" || step.Metrics["uiautomator_empty_tree_recovered"] != "" {
+		t.Fatalf("expected failed tab_navigation without recovery flag, got: %+v", step)
+	}
+}
+
+func TestRunnerTabNavigationFailsStrictlyWhenAutomationTreeShowsWrongOrOffscreenContent(t *testing.T) {
+	cases := []struct {
+		name  string
+		nodes []map[string]any
+	}{
+		{
+			name: "wrong_tab_library_rendered",
+			nodes: []map[string]any{
+				{"id": "1", "role": "text", "label": "Docs", "bounds": map[string]any{"x": 16, "y": 140, "width": 120, "height": 28}},
+				{"id": "2", "role": "text", "label": "Wiki", "bounds": map[string]any{"x": 140, "y": 140, "width": 120, "height": 28}},
+			},
+		},
+		{
+			name: "offscreen_and_zero_bounds_more_nodes",
+			nodes: []map[string]any{
+				{
+					"id":     "1",
+					"role":   "button",
+					"label":  "Manage Hosts / Pair New Desktop",
+					"bounds": map[string]any{"x": 16, "y": 900, "width": 328, "height": 48},
+					"states": []string{"offscreen"},
+				},
+				{
+					"id":     "2",
+					"role":   "text",
+					"label":  "Appearance & Language",
+					"bounds": map[string]any{"x": 16, "y": 300, "width": 0, "height": 0},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			autoAddr := startMockAutomationServer(t, tc.nodes)
+			fakeADB := newFakeADBRunner(t, nil)
+			fakeADB.emptyDumpsOnMoreTab = 100
+
+			artifactsDir := filepath.Join(t.TempDir(), "artifacts-"+tc.name)
+			var logBuf bytes.Buffer
+			r := NewRunner(Config{
+				ArtifactsDir:      artifactsDir,
+				StepTimeout:       300 * time.Millisecond,
+				DisableAnimations: true,
+				AutomationSocket:  "linger-e2e-test",
+				SkipInstall:       true,
+				SkipCamera:        true,
+				SkipPairing:       true,
+			}, fakeADB, &logBuf)
+			r.PollInterval = 10 * time.Millisecond
+			r.SettleDelay = 10 * time.Millisecond
+			r.DialAutomation = func(_ string, timeout time.Duration) (*AutomationClient, error) {
+				return DialAutomationTCP(autoAddr, timeout)
+			}
+
+			rep, err := r.Run(context.Background())
+			if err == nil || rep.Passed {
+				t.Fatalf("expected strict FAIL when AutomationClient does not show visible expected tab.more content, got err=%v rep=%+v", err, rep)
+			}
+			if !strings.Contains(err.Error(), "automation_visible:") {
+				t.Fatalf("expected automation_visible diagnostic in error, got: %v", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(artifactsDir, "08-tab-more-failed-automation-tree.json")); statErr != nil {
+				t.Fatalf("expected failed automation tree artifact archived: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestRunnerTabNavigationFailsStrictlyOnBlackScreenEvenWithAutomationTree(t *testing.T) {
+	// Even when AutomationClient confirms More text nodes, a black/blank GPU
+	// framebuffer MUST still fail captureAndVerify pixel validation.
+	autoAddr := startMockAutomationServer(t, []map[string]any{
+		{"id": "1", "role": "button", "label": "Manage Hosts / Pair New Desktop", "bounds": map[string]any{"x": 16, "y": 240, "width": 328, "height": 48}},
+	})
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.emptyDumpsOnMoreTab = 100
+	fakeADB.blackOnMoreTab = true
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-more-black")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       3 * time.Second,
+		DisableAnimations: true,
+		AutomationSocket:  "linger-e2e-test",
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipPairing:       true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+	r.DialAutomation = func(_ string, timeout time.Duration) (*AutomationClient, error) {
+		return DialAutomationTCP(autoAddr, timeout)
+	}
+
+	rep, err := r.Run(context.Background())
+	if err == nil || rep.Passed {
+		t.Fatalf("expected strict FAIL on all-black More screenshot despite AutomationClient match, got err=%v rep=%+v", err, rep)
+	}
+	if !strings.Contains(err.Error(), "all-black") {
+		t.Fatalf("expected all-black visual sanity error, got: %v", err)
+	}
+}
+
+func TestRunnerTabNavigationFailsFastOnANRAndProcessExitDuringEmptyTree(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		anr      bool
+		killProc bool
+		wantErr  string
+	}{
+		{name: "anr_dialog", anr: true, wantErr: "ANR"},
+		{name: "process_exited", killProc: true, wantErr: "exited"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeADB := newFakeADBRunner(t, nil)
+			fakeADB.anrOnMoreTab = tc.anr
+			fakeADB.killProcessOnMoreTab = tc.killProc
+
+			artifactsDir := filepath.Join(t.TempDir(), "artifacts-"+tc.name)
+			var logBuf bytes.Buffer
+			r := NewRunner(Config{
+				ArtifactsDir:      artifactsDir,
+				StepTimeout:       5 * time.Second,
+				DisableAnimations: true,
+				SkipInstall:       true,
+				SkipCamera:        true,
+				SkipPairing:       true,
+			}, fakeADB, &logBuf)
+			r.PollInterval = 10 * time.Millisecond
+			r.SettleDelay = 10 * time.Millisecond
+
+			start := time.Now()
+			rep, err := r.Run(context.Background())
+			elapsed := time.Since(start)
+			if err == nil || rep.Passed {
+				t.Fatalf("expected FAIL for %s, got err=%v rep=%+v", tc.name, err, rep)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErr, err)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("expected fail-fast (<2s), took %v", elapsed)
+			}
+		})
+	}
+}
+
+func TestRunnerTabNavigationRetapsMoreTabWhenTapDropped(t *testing.T) {
+	// Simulates a dropped/shifted tap on tab.more where UIAutomator remains live
+	// on Library; waitForTabContent must detect the unchanged live screen and
+	// deterministically re-tap More.
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.dropMoreTabTaps = 1
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-more-retap")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       5 * time.Second,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipPairing:       true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+
+	rep, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("expected dropped tab.more tap to recover via retap: %v\nlog:\n%s", err, logBuf.String())
+	}
+	if !rep.Passed {
+		t.Fatalf("expected Passed=true, got %+v", rep)
+	}
+	step := findReportStep(rep, "tab_navigation")
+	if step == nil || step.Metrics["tab_retap_count"] != "1" {
+		t.Fatalf("expected tab_retap_count=1, got step=%+v", step)
+	}
+}
+
+func TestRunnerTabNavigationRecoversFromIdleStateDumpErrorsViaAutomationClient(t *testing.T) {
+	// Reproduces uiautomator dump returning ERROR: could not get idle state while
+	// MyGo's AutomationClient confirms the rendered More tab is live and valid.
+	autoAddr := startMockAutomationServer(t, []map[string]any{
+		{"id": "1", "role": "text", "label": "Appearance & Language", "bounds": map[string]any{"x": 16, "y": 240, "width": 300, "height": 32}},
+	})
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.dumpIdleErrorsOnMoreTab = 100
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-more-idle-error")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       6 * time.Second,
+		DisableAnimations: true,
+		AutomationSocket:  "linger-e2e-test",
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipPairing:       true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+	r.DialAutomation = func(_ string, timeout time.Duration) (*AutomationClient, error) {
+		return DialAutomationTCP(autoAddr, timeout)
+	}
+
+	rep, err := r.Run(context.Background())
+	if err != nil {
+		t.Fatalf("expected idle-state dump errors to recover via AutomationClient: %v\nlog:\n%s", err, logBuf.String())
+	}
+	step := findReportStep(rep, "tab_navigation")
+	if step == nil || step.Metrics["uiautomator_empty_tree_recovered"] != "true" || step.Metrics["recovery_channel"] != "automation_client" {
+		t.Fatalf("unexpected recovery metrics on idle-state error: %+v", step)
+	}
 }
