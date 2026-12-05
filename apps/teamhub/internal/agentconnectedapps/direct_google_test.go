@@ -1013,3 +1013,129 @@ func TestDirectGoogleConcurrentRoutingRaceSafety(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestDirectGoogleVirtualConnectionEnforcesPerAgentGrantsAndAlwaysAsk(t *testing.T) {
+	t.Parallel()
+	fixedNow := time.Date(2026, 12, 4, 22, 0, 0, 0, time.UTC)
+
+	directSvc, transport := seedDirectGoogleFixture(
+		t,
+		fixedNow,
+		directgoogle.AuthModeDirectOAuth,
+		[]httpapi.GoogleDirectOAuthScope{
+			httpapi.GoogleDirectOAuthScopeGmailReadonly,
+			httpapi.GoogleDirectOAuthScopeGmailCompose,
+			httpapi.GoogleDirectOAuthScopeCalendarReadonly,
+			httpapi.GoogleDirectOAuthScopeDriveReadonly,
+		},
+		nil,
+		func(req directgoogle.RPCRequest) (directgoogle.RPCResponse, error) {
+			return directgoogle.RPCResponse{Action: req.Action, Result: map[string]any{"ok": true}}, nil
+		},
+	)
+	selector := NewDirectGoogleToolkitSelector(directSvc, slog.New(slog.DiscardHandler))
+	svc := &Service{logger: slog.New(slog.DiscardHandler)}
+	svc.RegisterNativeToolkitSelector(selector)
+
+	ctx := withRouteTenantID(t.Context(), "tenant_1")
+
+	// 1. Unauthorized General Agent MUST NEVER receive virtual Direct Google connections
+	// (direct_google_gmail / direct_google_google_calendar / direct_google_googledrive).
+	if virtualNativeEligibleForAgent("general") {
+		t.Fatal("general Agent must not be eligible for implicit virtual Direct Google fallback")
+	}
+	generalConns, err := svc.mergeVirtualNativeConnectionsWithPolicy(ctx, "tenant_1", "acct_owner", "actor_general", "general", "", "", nil, nil)
+	if err != nil {
+		t.Fatalf("mergeVirtualNativeConnectionsWithPolicy(general): %v", err)
+	}
+	if len(generalConns) != 0 {
+		t.Fatalf("ungranted general Agent received virtual Direct Google connections: %+v", generalConns)
+	}
+	if allowed, _ := resolveVirtualNativeGrantPolicy("general", virtualAppGrantState{}); allowed {
+		t.Fatal("resolveVirtualNativeGrantPolicy must reject general Agent")
+	}
+
+	// 2. AnotherMe with no persisted grants receives virtual connections defaulting
+	// to WritePolicyAlwaysAsk (NEVER hardcoded WritePolicyAuto).
+	anotherMeConns, err := svc.mergeVirtualNativeConnectionsWithPolicy(ctx, "tenant_1", "acct_owner", "actor_anotherme", "anotherme", "", "", nil, nil)
+	if err != nil {
+		t.Fatalf("mergeVirtualNativeConnectionsWithPolicy(anotherme): %v", err)
+	}
+	if len(anotherMeConns) != 3 {
+		t.Fatalf("expected 3 virtual connections for AnotherMe, got %d", len(anotherMeConns))
+	}
+	for _, conn := range anotherMeConns {
+		if conn.WritePolicy != externalsource.WritePolicyAlwaysAsk {
+			t.Fatalf("virtual connection %s WritePolicy=%q, want %q", conn.ID, conn.WritePolicy, externalsource.WritePolicyAlwaysAsk)
+		}
+	}
+
+	// 3. GMAIL_CREATE_EMAIL_DRAFT (tierDirectWrite) on a virtual Direct Google
+	// connection with default always_ask policy MUST hold for Sponsor confirmation
+	// and never dispatch an RPC directly.
+	var gmailVirt externalsource.AgentToolConnection
+	for _, conn := range anotherMeConns {
+		if conn.ID == DirectGoogleGmailConnectionID {
+			gmailVirt = conn
+			break
+		}
+	}
+	draftRes, err := svc.execute(ctx, ExecuteInput{
+		ConnectionID: gmailVirt.ID,
+		ToolSlug:     "GMAIL_CREATE_EMAIL_DRAFT",
+		ToolVersion:  "20261015_00",
+		Arguments: map[string]any{
+			"to":      []string{"partner@example.test"},
+			"subject": "Draft check",
+			"body":    "Must wait for confirmation under always_ask.",
+		},
+	}, func(context.Context) (externalsource.AgentToolConnection, error) {
+		return gmailVirt, nil
+	})
+	if err != nil {
+		t.Fatalf("execute draft under always_ask: %v", err)
+	}
+	if draftRes.Confirmation == nil {
+		t.Fatal("GMAIL_CREATE_EMAIL_DRAFT must hold for Sponsor confirmation under WritePolicyAlwaysAsk")
+	}
+	if len(transport.snapshotRequests()) != 0 {
+		t.Fatalf("expected 0 RPC dispatches while held for always_ask, got %d", len(transport.snapshotRequests()))
+	}
+
+	// Direct invocation of directGoogleToolkit.ExecuteTool without an explicit
+	// auto/always_allow policy in ctx must also fail closed under always_ask.
+	tk, matched, err := selector.Select(ctx, "tenant_1", "acct_owner", "gmail", DirectGoogleGmailConnectionID)
+	if err != nil || !matched {
+		t.Fatalf("Select gmail: matched=%v err=%v", matched, err)
+	}
+	if _, err := tk.ExecuteTool(ctx, DirectGoogleGmailConnectionID, "GMAIL_CREATE_EMAIL_DRAFT", "20261015_00", map[string]any{"body": "test"}); !errors.Is(err, externalsource.ErrInvalid) {
+		t.Fatalf("direct ExecuteTool without write policy must refuse unconfirmed draft write, got err=%v", err)
+	}
+
+	// 4. Revoked grant MUST block virtual fallback even for AnotherMe.
+	revokedStates := map[string]virtualAppGrantState{
+		"gmail": {HasRevokedGrant: true},
+	}
+	if allowed, _ := resolveVirtualNativeGrantPolicy("anotherme", revokedStates["gmail"]); allowed {
+		t.Fatal("revoked grant must block virtual Direct Google fallback")
+	}
+	filteredAfterRevoke, err := svc.mergeVirtualNativeConnectionsWithPolicy(ctx, "tenant_1", "acct_owner", "actor_anotherme", "anotherme", "", "", revokedStates, nil)
+	if err != nil {
+		t.Fatalf("merge after revoke: %v", err)
+	}
+	for _, conn := range filteredAfterRevoke {
+		if conn.AppKey == "gmail" {
+			t.Fatalf("revoked gmail grant must not resurface via virtual connection: %+v", conn)
+		}
+	}
+
+	// 5. Existing active always_ask policy MUST NOT be downgraded to auto.
+	activeAlwaysAsk := virtualAppGrantState{
+		HasActiveGrant:      true,
+		ActiveWritePolicies: []string{externalsource.WritePolicyAlwaysAllow, externalsource.WritePolicyAlwaysAsk},
+	}
+	allowed, policy := resolveVirtualNativeGrantPolicy("anotherme", activeAlwaysAsk)
+	if !allowed || policy != externalsource.WritePolicyAlwaysAsk {
+		t.Fatalf("resolveVirtualNativeGrantPolicy(active always_ask) = (%v, %q), want (true, always_ask)", allowed, policy)
+	}
+}
