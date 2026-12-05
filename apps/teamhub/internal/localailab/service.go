@@ -209,11 +209,7 @@ func (s *Service) GetPrivacyRouterConfig(ctx context.Context, tenantID, computer
 		if !ok {
 			return defaults, nil
 		}
-		normalized, normErr := mergePrivacyConfig(defaults, saved)
-		if normErr != nil {
-			return defaults, nil
-		}
-		return normalized, nil
+		return saved, nil
 	}
 	row, err := s.queries.GetLocalPrivacyRouterConfig(ctx, store.GetLocalPrivacyRouterConfigParams{
 		TenantID:   safeTenantID,
