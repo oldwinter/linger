@@ -3,16 +3,19 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/benchmark"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
@@ -22,6 +25,34 @@ const (
 	localAiProxyMaxBodyBytes = 12 << 20 // 12 MiB to cover 10-second base64 WAV clips.
 	localAiControlTimeout    = 12 * time.Second
 	localAiProxyTimeout      = 120 * time.Second
+)
+
+var (
+	errLocalAiComputersUnavailable = errors.New("local computers service is unavailable")
+	errLocalAiHostOwnerUnavailable = errors.New("host owner lookup is unavailable")
+	errLocalAiRedirectsDisabled    = errors.New("local AI upstream redirects are disabled")
+
+	// forbiddenRawLocalAiPathEncodings rejects percent-encoded traversal,
+	// path/query/fragment delimiters, and ASCII control bytes before decoding.
+	forbiddenRawLocalAiPathEncodings = regexp.MustCompile(`(?i)%(?:2e|2f|5c|3f|23|0[0-9a-f]|1[0-9a-f]|7f)`)
+
+	lookupLocalAiComputer = func(ctx context.Context, a *App, computerID string) (agentruntimestate.LocalComputer, error) {
+		if a.agentRuntimeState == nil {
+			return agentruntimestate.LocalComputer{}, errLocalAiComputersUnavailable
+		}
+		return a.agentRuntimeState.GetLocalComputer(ctx, computerID)
+	}
+
+	lookupLocalAiHostOwnerAccount = func(ctx context.Context, a *App) (string, error) {
+		if a.queries == nil {
+			return "", errLocalAiHostOwnerUnavailable
+		}
+		owner, err := a.queries.GetOwnerAccount(ctx)
+		if err != nil {
+			return "", err
+		}
+		return owner.ID, nil
+	}
 )
 
 func (a *App) localBenchmarkHandler() *benchmark.Handler {
@@ -52,17 +83,17 @@ func (a *App) getLocalBenchmarkRecommendations(c *gin.Context) {
 
 func (a *App) getLocalComputerComputeMesh(c *gin.Context) {
 	computerID := strings.TrimSpace(c.Param("computerId"))
-	if computerID == "" {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "computerId is required")
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, "", computerID)
+	if !ok {
 		return
 	}
-	cfg, err := a.localAiLabService().GetComputeMeshConfig(c.Request.Context(), computerID)
+	cfg, err := a.localAiLabService().GetComputeMeshConfig(c.Request.Context(), computer.ComputerID)
 	if err != nil {
 		a.internalError(c, "read compute mesh config", err)
 		return
 	}
 
-	if computer, ok := a.resolveOwnedLocalComputer(c, "", computerID); ok {
+	if online {
 		if result, liveErr := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "mesh_status", nil); liveErr == nil {
 			c.Header("Cache-Control", "no-store")
 			c.JSON(http.StatusOK, result)
@@ -72,7 +103,7 @@ func (a *App) getLocalComputerComputeMesh(c *gin.Context) {
 
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, map[string]any{
-		"computer_id": computerID,
+		"computer_id": computer.ComputerID,
 		"peers":       []any{},
 		"game_mode": map[string]any{
 			"enabled":       cfg.GameModeEnabled,
@@ -87,8 +118,8 @@ func (a *App) getLocalComputerComputeMesh(c *gin.Context) {
 
 func (a *App) setLocalComputerComputeMeshGameMode(c *gin.Context) {
 	computerID := strings.TrimSpace(c.Param("computerId"))
-	if computerID == "" {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "computerId is required")
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, "", computerID)
+	if !ok {
 		return
 	}
 	var req struct {
@@ -98,11 +129,11 @@ func (a *App) setLocalComputerComputeMeshGameMode(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON payload")
 		return
 	}
-	if _, err := a.localAiLabService().SetComputeMeshGameMode(c.Request.Context(), computerID, req.Enabled); err != nil {
+	if _, err := a.localAiLabService().SetComputeMeshGameMode(c.Request.Context(), computer.ComputerID, req.Enabled); err != nil {
 		a.internalError(c, "save compute mesh game mode", err)
 		return
 	}
-	if computer, ok := a.resolveOwnedLocalComputer(c, "", computerID); ok {
+	if online {
 		if result, liveErr := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "set_game_mode", map[string]any{
 			"enabled": req.Enabled,
 		}); liveErr == nil {
@@ -122,14 +153,18 @@ func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
 		return
 	}
-	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computerID)
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computer.ComputerID)
 	if err != nil {
 		a.internalError(c, "read privacy router config", err)
 		return
 	}
 
 	overview := map[string]any{
-		"computer_id":       computerID,
+		"computer_id":       computer.ComputerID,
 		"policy":            cfg.Policy,
 		"glossary":          cfg.Glossary,
 		"session_audit":     defaultSessionAudit(),
@@ -139,7 +174,7 @@ func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 		"pricing_models":    defaultPricingModels(),
 	}
 
-	if computer, ok := a.resolveOwnedLocalComputer(c, tenantID, computerID); ok {
+	if online {
 		if airlock, liveErr := a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "airlock_status", nil); liveErr == nil {
 			if audit, exists := airlock["session_audit"]; exists {
 				overview["session_audit"] = audit
@@ -150,13 +185,15 @@ func (a *App) getPrivacyRouterOverview(c *gin.Context) {
 		}
 	}
 
-	queryPath := "/internal/v1/hybrid-router/overview?reference_model_id=" + url.QueryEscape(cfg.ReferenceModelID)
-	if routerSnap, liveErr := a.fetchNodeServicesJSON(c.Request.Context(), http.MethodGet, queryPath, nil, localAiControlTimeout); liveErr == nil {
-		if savings, exists := routerSnap["savings"]; exists {
-			overview["savings"] = savings
-		}
-		if models, exists := routerSnap["pricing_models"]; exists {
-			overview["pricing_models"] = models
+	if hostOwner, _ := a.isLocalAiLabHostOwner(c); hostOwner {
+		queryPath := "/internal/v1/hybrid-router/overview?reference_model_id=" + url.QueryEscape(cfg.ReferenceModelID)
+		if routerSnap, liveErr := a.fetchNodeServicesJSON(c.Request.Context(), http.MethodGet, queryPath, nil, localAiControlTimeout); liveErr == nil {
+			if savings, exists := routerSnap["savings"]; exists {
+				overview["savings"] = savings
+			}
+			if models, exists := routerSnap["pricing_models"]; exists {
+				overview["pricing_models"] = models
+			}
 		}
 	}
 
@@ -169,6 +206,10 @@ func (a *App) updatePrivacyRouterPolicy(c *gin.Context) {
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
 		return
 	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
 	var patch struct {
 		Mode                   *string  `json:"mode"`
 		BlockCategories        []string `json:"block_categories"`
@@ -179,7 +220,7 @@ func (a *App) updatePrivacyRouterPolicy(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid policy JSON payload")
 		return
 	}
-	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computerID)
+	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computer.ComputerID)
 	if err != nil {
 		a.internalError(c, "read privacy router config", err)
 		return
@@ -201,7 +242,7 @@ func (a *App) updatePrivacyRouterPolicy(c *gin.Context) {
 		a.internalError(c, "save privacy router policy", err)
 		return
 	}
-	if computer, ok := a.resolveOwnedLocalComputer(c, tenantID, computerID); ok {
+	if online {
 		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "update_policy", map[string]any{
 			"mode":                       saved.Policy.Mode,
 			"block_categories":           saved.Policy.BlockCategories,
@@ -217,6 +258,10 @@ func (a *App) updatePrivacyRouterGlossary(c *gin.Context) {
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
 		return
 	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
 	var req struct {
 		Entries []localailab.GlossaryEntry `json:"entries"`
 	}
@@ -224,7 +269,7 @@ func (a *App) updatePrivacyRouterGlossary(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid glossary JSON payload")
 		return
 	}
-	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computerID)
+	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computer.ComputerID)
 	if err != nil {
 		a.internalError(c, "read privacy router config", err)
 		return
@@ -239,7 +284,7 @@ func (a *App) updatePrivacyRouterGlossary(c *gin.Context) {
 		a.internalError(c, "save privacy router glossary", err)
 		return
 	}
-	if computer, ok := a.resolveOwnedLocalComputer(c, tenantID, computerID); ok {
+	if online {
 		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "update_glossary", map[string]any{
 			"entries": saved.Glossary,
 		})
@@ -248,11 +293,19 @@ func (a *App) updatePrivacyRouterGlossary(c *gin.Context) {
 }
 
 func (a *App) purgePrivacyRouterSessionVault(c *gin.Context) {
-	tenantID, computerID, sessionID := c.Param("tenantId"), c.Param("computerId"), c.Param("sessionId")
+	tenantID, computerID, sessionID := c.Param("tenantId"), c.Param("computerId"), strings.TrimSpace(c.Param("sessionId"))
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
 		return
 	}
-	if computer, ok := a.resolveOwnedLocalComputer(c, tenantID, computerID); ok {
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	if !isSafeLocalAiPathSegment(sessionID) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "sessionId is invalid")
+		return
+	}
+	if online {
 		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "purge_vault", map[string]any{
 			"session_id": sessionID,
 		})
@@ -261,8 +314,16 @@ func (a *App) purgePrivacyRouterSessionVault(c *gin.Context) {
 }
 
 func (a *App) submitPrivacyRouterDecision(c *gin.Context) {
-	tenantID, computerID, decisionID := c.Param("tenantId"), c.Param("computerId"), c.Param("decisionId")
+	tenantID, computerID, decisionID := c.Param("tenantId"), c.Param("computerId"), strings.TrimSpace(c.Param("decisionId"))
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
+		return
+	}
+	computer, online, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	if !isSafeLocalAiPathSegment(decisionID) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "decisionId is invalid")
 		return
 	}
 	var req struct {
@@ -272,7 +333,7 @@ func (a *App) submitPrivacyRouterDecision(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "choice is required")
 		return
 	}
-	if computer, ok := a.resolveOwnedLocalComputer(c, tenantID, computerID); ok {
+	if online {
 		_, _ = a.dispatchDaemonLocalAiControl(c.Request.Context(), computer, "submit_decision", map[string]any{
 			"decision_id": decisionID,
 			"choice":      req.Choice,
@@ -286,12 +347,23 @@ func (a *App) updateHybridRoutingPolicy(c *gin.Context) {
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
 		return
 	}
+	computer, _, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	if !a.requireLocalAiLabHostOwner(c) {
+		return
+	}
+	if !isSafeLocalAiPathSegment(taskKind) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "unsupported taskKind")
+		return
+	}
 	var patch map[string]any
 	if err := c.ShouldBindJSON(&patch); err != nil {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid routing policy patch")
 		return
 	}
-	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computerID)
+	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computer.ComputerID)
 	if err != nil {
 		a.internalError(c, "read privacy router config", err)
 		return
@@ -340,6 +412,13 @@ func (a *App) setSavingsReferenceModel(c *gin.Context) {
 	if _, ok := a.spaceHuman(c, tenantID); !ok {
 		return
 	}
+	computer, _, ok := a.authorizeOwnedLocalComputer(c, tenantID, computerID)
+	if !ok {
+		return
+	}
+	if !a.requireLocalAiLabHostOwner(c) {
+		return
+	}
 	var req struct {
 		ModelID string `json:"model_id"`
 	}
@@ -347,7 +426,7 @@ func (a *App) setSavingsReferenceModel(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "model_id is required")
 		return
 	}
-	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computerID)
+	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computer.ComputerID)
 	if err != nil {
 		a.internalError(c, "read privacy router config", err)
 		return
@@ -373,29 +452,37 @@ func (a *App) setSavingsReferenceModel(c *gin.Context) {
 // Local Arena (#9), LoRA Forge (#10), and Offline Voice Companion (#8) proxies.
 
 func (a *App) proxyLocalArenaRoute(c *gin.Context) {
-	suffix := strings.TrimPrefix(c.Request.URL.Path, "/v0/local-arena")
-	a.proxyNodeServicesPath(c, "/internal/v1/local-arena"+suffix, localAiProxyTimeout)
+	if !a.requireLocalAiLabHostOwner(c) {
+		return
+	}
+	a.proxyNodeServicesPath(c, "/v0/local-arena", "/internal/v1/local-arena", localAiProxyTimeout)
 }
 
 func (a *App) proxyLoraForgeRoute(c *gin.Context) {
-	suffix := strings.TrimPrefix(c.Request.URL.Path, "/v0/lora-forge")
-	a.proxyNodeServicesPath(c, "/internal/v1/lora-forge"+suffix, localAiProxyTimeout)
+	if !a.requireLocalAiLabHostOwner(c) {
+		return
+	}
+	a.proxyNodeServicesPath(c, "/v0/lora-forge", "/internal/v1/lora-forge", localAiProxyTimeout)
 }
 
 func (a *App) proxyVoiceCompanionRoute(c *gin.Context) {
-	a.proxyNodeServicesPath(c, c.Request.URL.Path, localAiProxyTimeout)
+	if !a.requireLocalAiLabHostOwner(c) {
+		return
+	}
+	a.proxyNodeServicesPath(c, "/v1/voice-companion", "/v1/voice-companion", localAiProxyTimeout)
 }
 
-func (a *App) proxyNodeServicesPath(c *gin.Context, upstreamPath string, timeout time.Duration) {
+func (a *App) proxyNodeServicesPath(c *gin.Context, publicPrefix, upstreamPrefix string, timeout time.Duration) {
 	baseURL := strings.TrimRight(strings.TrimSpace(a.cfg.NodeServicesURL), "/")
 	token := strings.TrimSpace(a.cfg.NodeServicesInternalToken)
 	if baseURL == "" || token == "" {
 		a.writeError(c, http.StatusServiceUnavailable, "NODE_SERVICES_UNAVAILABLE", "Node Services local AI runtime is not configured")
 		return
 	}
-	targetURL := baseURL + upstreamPath
-	if rawQuery := c.Request.URL.RawQuery; rawQuery != "" {
-		targetURL += "?" + rawQuery
+	targetURL, err := buildSafeNodeServicesURL(baseURL, publicPrefix, upstreamPrefix, c.Request)
+	if err != nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid Local AI proxy path")
+		return
 	}
 
 	var bodyReader io.Reader
@@ -432,10 +519,10 @@ func (a *App) proxyNodeServicesPath(c *gin.Context, upstreamPath string, timeout
 		req.Header.Set("X-Request-Id", reqID)
 	}
 
-	client := &http.Client{Timeout: timeout}
+	client := newLocalAiHTTPClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
-		a.logger.Warn("local_ai_lab.proxy_failed", "path", upstreamPath, "error", err)
+		a.logger.Warn("local_ai_lab.proxy_failed", "path", upstreamPrefix, "error", err)
 		a.writeError(c, http.StatusServiceUnavailable, "NODE_SERVICES_UNAVAILABLE", "Local AI service is unavailable")
 		return
 	}
@@ -454,29 +541,165 @@ func (a *App) proxyNodeServicesPath(c *gin.Context, upstreamPath string, timeout
 	c.Data(resp.StatusCode, contentType, respBytes)
 }
 
-func (a *App) resolveOwnedLocalComputer(c *gin.Context, tenantID, computerID string) (agentruntimestate.LocalComputer, bool) {
-	if a.agentRuntimeState == nil {
-		return agentruntimestate.LocalComputer{}, false
+func newLocalAiHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errLocalAiRedirectsDisabled
+		},
 	}
-	computer, err := a.agentRuntimeState.GetLocalComputer(c.Request.Context(), computerID)
-	if err != nil || computer.Status == "removed" {
-		return agentruntimestate.LocalComputer{}, false
+}
+
+func isSafeLocalAiPathSegment(segment string) bool {
+	if segment == "" || segment == "." || segment == ".." || strings.Contains(segment, "..") {
+		return false
 	}
-	if p := currentPrincipal(c); p.Session.HumanActorID != "" {
-		if computer.Owner.OwnerActorID != p.Session.HumanActorID {
-			return agentruntimestate.LocalComputer{}, false
+	for i := 0; i < len(segment); i++ {
+		ch := segment[i]
+		if ch < 0x20 || ch == 0x7f || ch == '?' || ch == '#' || ch == '\\' || ch == '/' {
+			return false
 		}
-		if p.Session.HumanTenantID != "" && computer.Owner.TenantID != p.Session.HumanTenantID {
-			return agentruntimestate.LocalComputer{}, false
+	}
+	return true
+}
+
+func buildSafeNodeServicesURL(baseURL, publicPrefix, upstreamPrefix string, req *http.Request) (string, error) {
+	parsedBase, err := url.Parse(baseURL)
+	if err != nil || parsedBase.Host == "" ||
+		(parsedBase.Scheme != "http" && parsedBase.Scheme != "https") ||
+		parsedBase.User != nil || parsedBase.RawQuery != "" || parsedBase.Fragment != "" {
+		return "", errors.New("invalid node-services base URL")
+	}
+	if req == nil || req.URL == nil {
+		return "", errors.New("missing request URL")
+	}
+	if rawURI := req.RequestURI; rawURI != "" {
+		rawPathPart := rawURI
+		if qIdx := strings.IndexByte(rawPathPart, '?'); qIdx >= 0 {
+			rawPathPart = rawPathPart[:qIdx]
+		}
+		if forbiddenRawLocalAiPathEncodings.MatchString(rawPathPart) || strings.ContainsAny(rawPathPart, "\\#") {
+			return "", errors.New("disallowed encoded character in request URI")
 		}
 	}
-	if tenantID != "" && computer.Owner.TenantID != tenantID {
-		return agentruntimestate.LocalComputer{}, false
+	if req.URL.RawPath != "" && forbiddenRawLocalAiPathEncodings.MatchString(req.URL.RawPath) {
+		return "", errors.New("disallowed encoded character in raw path")
 	}
-	if !localComputerOnline(computer.Status, computer.LastSeenAt, time.Now()) {
-		return agentruntimestate.LocalComputer{}, false
+	reqPath := req.URL.Path
+	if reqPath != publicPrefix && !strings.HasPrefix(reqPath, publicPrefix+"/") {
+		return "", errors.New("request path does not match proxy prefix")
 	}
-	return computer, true
+	suffix := strings.TrimPrefix(reqPath, publicPrefix)
+	fullPath := upstreamPrefix + suffix
+	if !strings.HasPrefix(fullPath, "/") || strings.Contains(fullPath, "//") {
+		return "", errors.New("malformed upstream path")
+	}
+	rawSegments := strings.Split(strings.TrimPrefix(fullPath, "/"), "/")
+	if len(rawSegments) == 0 {
+		return "", errors.New("empty upstream path")
+	}
+	escapedSegments := make([]string, len(rawSegments))
+	for i, seg := range rawSegments {
+		if !isSafeLocalAiPathSegment(seg) {
+			return "", errors.New("unsafe path segment")
+		}
+		escapedSegments[i] = url.PathEscape(seg)
+	}
+	rawQuery := req.URL.RawQuery
+	for i := 0; i < len(rawQuery); i++ {
+		ch := rawQuery[i]
+		if ch < 0x20 || ch == 0x7f || ch == '#' {
+			return "", errors.New("unsafe query string")
+		}
+	}
+	target := &url.URL{
+		Scheme:   parsedBase.Scheme,
+		Host:     parsedBase.Host,
+		Path:     "/" + strings.Join(rawSegments, "/"),
+		RawPath:  "/" + strings.Join(escapedSegments, "/"),
+		RawQuery: rawQuery,
+	}
+	if target.Scheme != parsedBase.Scheme || target.Host != parsedBase.Host {
+		return "", errors.New("upstream URL host mismatch")
+	}
+	return target.String(), nil
+}
+
+func (a *App) authorizeOwnedLocalComputer(c *gin.Context, tenantID, computerID string) (agentruntimestate.LocalComputer, bool, bool) {
+	computerID = strings.TrimSpace(computerID)
+	if !isSafeLocalAiPathSegment(computerID) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "computerId is required")
+		return agentruntimestate.LocalComputer{}, false, false
+	}
+	p := currentPrincipal(c)
+	ownerActorID, humanTenantID := p.Session.HumanActorID, p.Session.HumanTenantID
+	if ownerActorID == "" || humanTenantID == "" {
+		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Active session is required")
+		return agentruntimestate.LocalComputer{}, false, false
+	}
+	expectedTenantID := tenantID
+	if expectedTenantID == "" {
+		expectedTenantID = humanTenantID
+	} else if expectedTenantID != humanTenantID {
+		a.writeError(c, http.StatusNotFound, "NOT_FOUND", "resource was not found")
+		return agentruntimestate.LocalComputer{}, false, false
+	}
+	computer, err := lookupLocalAiComputer(c.Request.Context(), a, computerID)
+	switch {
+	case errors.Is(err, errLocalAiComputersUnavailable):
+		a.writeError(c, http.StatusServiceUnavailable, "LOCAL_COMPUTERS_UNAVAILABLE", "Local Computers are unavailable")
+		return agentruntimestate.LocalComputer{}, false, false
+	case errors.Is(err, agentruntimestate.ErrNotFound), errors.Is(err, agentruntimestate.ErrInvalid),
+		err == nil && (computer.Status == "removed" || computer.Owner.TenantID != expectedTenantID):
+		a.writeError(c, http.StatusNotFound, "LOCAL_COMPUTER_NOT_FOUND", "Local Computer was not found")
+		return agentruntimestate.LocalComputer{}, false, false
+	case err != nil:
+		a.internalError(c, "read local computer", err)
+		return agentruntimestate.LocalComputer{}, false, false
+	}
+	if computer.Owner.OwnerActorID != ownerActorID {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Only the Computer's owner can access this resource")
+		return agentruntimestate.LocalComputer{}, false, false
+	}
+	online := localComputerOnline(computer.Status, computer.LastSeenAt, time.Now())
+	return computer, online, true
+}
+
+func (a *App) isLocalAiLabHostOwner(c *gin.Context) (bool, error) {
+	p := currentPrincipal(c)
+	if p.Session.AccountID == "" || p.Session.HumanActorID == "" || p.Session.HumanTenantID == "" {
+		return false, nil
+	}
+	ownerAccountID, err := lookupLocalAiHostOwnerAccount(c.Request.Context(), a)
+	if err != nil {
+		return false, err
+	}
+	if ownerAccountID == "" {
+		return false, nil
+	}
+	return subtle.ConstantTimeCompare([]byte(p.Session.AccountID), []byte(ownerAccountID)) == 1, nil
+}
+
+func (a *App) requireLocalAiLabHostOwner(c *gin.Context) bool {
+	p := currentPrincipal(c)
+	if p.Session.AccountID == "" || p.Session.HumanActorID == "" || p.Session.HumanTenantID == "" {
+		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Active session is required")
+		return false
+	}
+	ok, err := a.isLocalAiLabHostOwner(c)
+	switch {
+	case errors.Is(err, errLocalAiHostOwnerUnavailable), errors.Is(err, pgx.ErrNoRows):
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Only the deployment host owner can access Local AI Lab controls")
+		return false
+	case err != nil:
+		a.internalError(c, "resolve deployment host owner", err)
+		return false
+	case !ok:
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Only the deployment host owner can access Local AI Lab controls")
+		return false
+	default:
+		return true
+	}
 }
 
 func (a *App) dispatchDaemonLocalAiControl(
@@ -535,7 +758,7 @@ func (a *App) fetchNodeServicesJSON(
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	client := &http.Client{Timeout: timeout}
+	client := newLocalAiHTTPClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
