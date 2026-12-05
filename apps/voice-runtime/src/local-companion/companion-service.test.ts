@@ -1,8 +1,14 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import {
+  createServer as createHttpServer,
+  request as httpRequest,
+} from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
 import { requestUrlText } from "@linger/service-kit";
+import { createJsonLogger } from "@linger/service-kit/node";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -697,5 +703,305 @@ describe("VoiceCompanionService HTTP facade", () => {
     expect(seenRedirects).toEqual(["error", "error", "error"]);
     // Keep BriefingPodcastProducer reference clean without unused import warning.
     expect(service.briefings).toBeInstanceOf(BriefingPodcastProducer);
+  });
+
+  it("blocks DNS rebinding Host headers, remote/null Origins, CSRF Content-Types, prototype pollution, and unauthenticated body reads", async () => {
+    const storageDir = await makeTempDir();
+    const logLines: string[] = [];
+    const authToken = "companion-secret-token-for-redaction-test";
+    const service = new VoiceCompanionService({
+      storageDir,
+      asrEndpointUrl: "http://127.0.0.1:18771",
+      authToken,
+      logger: createJsonLogger({
+        service: "companion-security-test",
+        level: "debug",
+        write: (line) => {
+          logLines.push(line);
+        },
+      }),
+    });
+
+    const handle = await startCompanionHttpServer(service);
+    activeServers.push(handle);
+
+    expect(handle.server.headersTimeout).toBeGreaterThan(0);
+    expect(handle.server.requestTimeout).toBeGreaterThan(0);
+    expect(handle.server.maxConnections).toBeGreaterThan(0);
+
+    const rawHttp = (options: {
+      readonly method?: string;
+      readonly path: string;
+      readonly headers?: Record<string, string>;
+      readonly body?: string;
+    }) =>
+      new Promise<{
+        readonly status: number;
+        readonly headers: Record<string, string | string[] | undefined>;
+        readonly body: string;
+      }>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: handle.port,
+            method: options.method ?? "GET",
+            path: options.path,
+            headers: options.headers,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () => {
+              resolve({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks).toString("utf8"),
+              });
+            });
+          },
+        );
+        req.on("error", reject);
+        if (options.body !== undefined) {
+          req.write(options.body);
+        }
+        req.end();
+      });
+
+    // 1. DNS rebinding / spoofed Host headers are rejected with 403.
+    for (const badHost of [
+      `evil.example:${handle.port}`,
+      `127.0.0.1.evil.example:${handle.port}`,
+      `2130706433:${handle.port}`,
+      `[::ffff:169.254.169.254]:${handle.port}`,
+      "127.0.0.1:0",
+    ]) {
+      const res = await rawHttp({
+        path: `${VOICE_COMPANION_BASE_PATH}/health`,
+        headers: {
+          host: badHost,
+          authorization: `Bearer ${authToken}`,
+        },
+      });
+      expect(res.status).toBe(403);
+      expect(res.headers["access-control-allow-origin"]).toBeUndefined();
+    }
+
+    // 2. Remote and opaque ("null") Origin headers are rejected with 403.
+    for (const badOrigin of ["https://evil.example", "null"]) {
+      const res = await rawHttp({
+        path: `${VOICE_COMPANION_BASE_PATH}/health`,
+        headers: {
+          host: `127.0.0.1:${handle.port}`,
+          origin: badOrigin,
+          authorization: `Bearer ${authToken}`,
+        },
+      });
+      expect(res.status).toBe(403);
+    }
+
+    // 3. Protocol-relative URL and malformed percent-encoding return 400 (never 500).
+    const protoRel = await rawHttp({
+      path: `//evil.example${VOICE_COMPANION_BASE_PATH}/health`,
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        authorization: `Bearer ${authToken}`,
+      },
+    });
+    expect(protoRel.status).toBe(400);
+
+    const badPct = await rawHttp({
+      method: "DELETE",
+      path: `${VOICE_COMPANION_BASE_PATH}/voices/%E0%A4%A`,
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        authorization: `Bearer ${authToken}`,
+      },
+    });
+    expect(badPct.status).toBe(400);
+
+    // 4. Unauthenticated requests with oversized Content-Length get 401 before body read.
+    const unauthLarge = await rawHttp({
+      method: "POST",
+      path: `${VOICE_COMPANION_BASE_PATH}/dj/speak`,
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        "content-type": "application/json",
+        "content-length": String(50 * 1024 * 1024),
+      },
+    });
+    expect(unauthLarge.status).toBe(401);
+    expect(unauthLarge.headers["www-authenticate"]).toBe("Bearer");
+
+    // 5. Simple browser CSRF Content-Types are rejected with 415.
+    const csrfPost = await rawHttp({
+      method: "POST",
+      path: `${VOICE_COMPANION_BASE_PATH}/dj/speak`,
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        authorization: `Bearer ${authToken}`,
+        "content-type": "text/plain",
+      },
+      body: JSON.stringify({ event_kind: "done", summary: "ok" }),
+    });
+    expect(csrfPost.status).toBe(415);
+
+    // 6. Control JSON routes enforce 1 MiB body ceiling with 413.
+    const oversizedControl = await rawHttp({
+      method: "POST",
+      path: `${VOICE_COMPANION_BASE_PATH}/dj/speak`,
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        authorization: `Bearer ${authToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        event_kind: "done",
+        summary: "a".repeat(1_100_000),
+      }),
+    });
+    expect(oversizedControl.status).toBe(413);
+
+    // 7. Prototype-pollution JSON keys are rejected with 400.
+    const protoPollute = await rawHttp({
+      method: "POST",
+      path: `${VOICE_COMPANION_BASE_PATH}/meeting-coach/mode`,
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        authorization: `Bearer ${authToken}`,
+        "content-type": "application/json",
+      },
+      body: '{"__proto__":{"polluted":true},"quietMode":true}',
+    });
+    expect(protoPollute.status).toBe(400);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    // 8. Defensive response headers and request ID sanitization.
+    const badReqId = "bad id with spaces; <script>alert(1)</script>";
+    const okHealth = await rawHttp({
+      path: `${VOICE_COMPANION_BASE_PATH}/health`,
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        authorization: `Bearer ${authToken}`,
+        "x-request-id": badReqId,
+      },
+    });
+    expect(okHealth.status).toBe(200);
+    expect(okHealth.headers["x-content-type-options"]).toBe("nosniff");
+    expect(okHealth.headers["cache-control"]).toBe("no-store");
+
+    const badReqIdErr = await rawHttp({
+      path: `${VOICE_COMPANION_BASE_PATH}/unknown`,
+      headers: {
+        host: `127.0.0.1:${handle.port}`,
+        authorization: `Bearer ${authToken}`,
+        "x-request-id": badReqId,
+      },
+    });
+    expect(badReqIdErr.status).toBe(404);
+    expect(badReqIdErr.body).not.toContain("<script>");
+
+    // 9. Error logging redacts authToken and Bearer credentials.
+    const leakingTts: LocalVoiceCloneTtsAdapter = {
+      endpointUrl: "http://127.0.0.1:18772/v1/audio/speech",
+      synthesize: async () => {
+        throw new Error(
+          `Upstream rejected Bearer ${authToken} and eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijk12345`,
+        );
+      },
+    };
+    const redactingService = new VoiceCompanionService({
+      storageDir,
+      asrEndpointUrl: "http://127.0.0.1:18771",
+      ttsAdapter: leakingTts,
+      authToken,
+      logger: createJsonLogger({
+        service: "companion-redaction-test",
+        level: "debug",
+        write: (line) => {
+          logLines.push(line);
+        },
+      }),
+    });
+    const djResult = await redactingService.speakDjDrop({
+      eventKind: "done",
+      summary: "Verification passed.",
+      locale: "en",
+    });
+    expect(djResult.skipped_reason).toBe("tts_unavailable");
+    const combinedLogs = logLines.join("\n");
+    expect(combinedLogs).not.toContain(authToken);
+    expect(combinedLogs).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+  });
+
+  it("blocks real HTTP 302 redirects and oversized responses from loopback ASR/TTS/LLM endpoints", async () => {
+    const storageDir = await makeTempDir();
+    const redirectServer = createHttpServer((req, res) => {
+      if (req.url?.includes("/oversize")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ text: "x".repeat(3 * 1024 * 1024) }));
+        return;
+      }
+      res.writeHead(302, {
+        location: "http://169.254.169.254/latest/meta-data/",
+      });
+      res.end();
+    });
+    await new Promise<void>((resolve) => {
+      redirectServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const port = (redirectServer.address() as AddressInfo).port;
+    try {
+      const asrService = new VoiceCompanionService({
+        storageDir,
+        asrEndpointUrl: `http://127.0.0.1:${port}`,
+      });
+      await expect(
+        asrService.transcribeAudioClip({
+          audioWavBase64: makeReferenceWavBase64(1),
+        }),
+      ).rejects.toThrowError(
+        expect.objectContaining({ code: "privacy_non_loopback_endpoint" }),
+      );
+
+      const ttsAdapter = new HttpLoopbackTtsAdapter({
+        endpointUrl: `http://127.0.0.1:${port}`,
+      });
+      await expect(
+        ttsAdapter.synthesize({ text: "Check redirect block." }),
+      ).rejects.toThrowError(
+        expect.objectContaining({ code: "privacy_non_loopback_endpoint" }),
+      );
+
+      const llmClient = new HttpLoopbackLlmClient({
+        endpointUrl: `http://127.0.0.1:${port}`,
+        model: "local-qwen",
+      });
+      await expect(
+        llmClient.completeJson({
+          systemPrompt: "Return JSON.",
+          userPrompt: "Ping.",
+        }),
+      ).rejects.toThrowError(
+        expect.objectContaining({ code: "privacy_non_loopback_endpoint" }),
+      );
+
+      const oversizeService = new VoiceCompanionService({
+        storageDir,
+        asrEndpointUrl: `http://127.0.0.1:${port}/oversize/v1/audio/transcriptions`,
+      });
+      await expect(
+        oversizeService.transcribeAudioClip({
+          audioWavBase64: makeReferenceWavBase64(1),
+        }),
+      ).rejects.toThrowError(
+        expect.objectContaining({ code: "local_asr_failed" }),
+      );
+    } finally {
+      const closed = new Promise<void>((resolve) => {
+        redirectServer.close(() => resolve());
+      });
+      redirectServer.closeAllConnections();
+      await closed;
+    }
   });
 });

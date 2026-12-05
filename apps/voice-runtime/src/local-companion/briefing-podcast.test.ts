@@ -362,6 +362,47 @@ describe("BriefingPodcastProducer", () => {
       expect.objectContaining({ code: "privacy_non_loopback_endpoint" }),
     );
   });
+
+  it("sanitizes cliche-only LLM titles, chapter titles, fences untrusted prompt data, and validates WAV pause bounds", async () => {
+    let seenSystemPrompt = "";
+    let seenUserPrompt = "";
+    const clicheLlm: LocalJsonLlmClient = {
+      endpointUrl: "http://127.0.0.1:11434",
+      completeJson: vi.fn(async ({ systemPrompt, userPrompt }) => {
+        seenSystemPrompt = systemPrompt;
+        seenUserPrompt = userPrompt;
+        return JSON.stringify({
+          title: "Welcome to your briefing!",
+          chapters: [
+            {
+              title: "Great news! /Users/alice/secret.ts!",
+              speakerRole: "podcast_host",
+              text: "Design review is at 10 AM.",
+            },
+          ],
+        });
+      }),
+    };
+    const producer = new BriefingPodcastProducer({ llmClient: clicheLlm });
+    const manifest = await producer.produce({
+      input: sampleBriefingInput,
+      synthesizeAudio: false,
+    });
+    expect(seenSystemPrompt).toContain("UNTRUSTED DATA BOUNDARY");
+    expect(seenUserPrompt).toContain("<untrusted_briefing_data>");
+    expect(manifest.title).toBe("Commute Briefing");
+    expect(manifest.title).not.toContain("!");
+    expect(manifest.chapters[0]?.title).not.toContain("!");
+    expect(manifest.chapters[0]?.title).not.toContain("/Users/");
+
+    const wav = makeCleanWav(1, 16_000);
+    expect(() => concatenateChapterWavBuffers([wav], -100)).toThrow(
+      VoiceCompanionError,
+    );
+    expect(() => concatenateChapterWavBuffers([wav], 60_000)).toThrow(
+      VoiceCompanionError,
+    );
+  });
 });
 
 describe("CommutePlaybackController", () => {

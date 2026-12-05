@@ -99,8 +99,16 @@ export async function runWorkerMain(options: WorkerMainOptions = {}) {
     });
     logger.log("info", "voice_bridge.listening", { port: server.port });
     if (registerProcessHandlers) {
+      let stopping = false;
       const stop = () => {
-        void server.close().finally(() => process.exit(0));
+        if (stopping) return;
+        stopping = true;
+        const forceExit = setTimeout(() => process.exit(1), 5_000);
+        forceExit.unref?.();
+        void server.close().finally(() => {
+          clearTimeout(forceExit);
+          process.exit(0);
+        });
       };
       process.once("SIGTERM", stop);
       process.once("SIGINT", stop);
@@ -137,8 +145,16 @@ export async function runWorkerMain(options: WorkerMainOptions = {}) {
     });
     logger.log("info", "voice_companion.listening", { port: server.port });
     if (registerProcessHandlers) {
+      let stopping = false;
       const stop = () => {
-        void server.close().finally(() => process.exit(0));
+        if (stopping) return;
+        stopping = true;
+        const forceExit = setTimeout(() => process.exit(1), 5_000);
+        forceExit.unref?.();
+        void server.close().finally(() => {
+          clearTimeout(forceExit);
+          process.exit(0);
+        });
       };
       process.once("SIGTERM", stop);
       process.once("SIGINT", stop);

@@ -39,6 +39,38 @@ export const NEGATIVE_PERSONA_PROMPT_RULES = [
 ].join("\n");
 
 const HAN_CHAR_PATTERN = /[\u3400-\u9FFF]/u;
+const MAX_SANITIZE_INPUT_CHARS = 32_768;
+const MAX_CLICHE_STRIP_PASSES = 16;
+const ZERO_WIDTH_AND_BIDI_PATTERN =
+  /[\u00AD\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/gu;
+const FULLWIDTH_ASCII_ALNUM_PATTERN =
+  /[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/gu;
+
+function normalizeGuardrailInput(raw: string): string {
+  const bounded =
+    raw.length > MAX_SANITIZE_INPUT_CHARS
+      ? raw.slice(0, MAX_SANITIZE_INPUT_CHARS)
+      : raw;
+  // Strip invisible zero-width/bidi/control characters and fold fullwidth
+  // Latin letters/digits to ASCII without altering fullwidth CJK punctuation.
+  let cleaned = "";
+  for (let i = 0; i < bounded.length; i += 1) {
+    const code = bounded.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      cleaned += " ";
+    } else if (code <= 0x1f || code === 0x7f) {
+      continue;
+    } else {
+      cleaned += bounded[i]!;
+    }
+  }
+  return cleaned
+    .replace(ZERO_WIDTH_AND_BIDI_PATTERN, "")
+    .replace(FULLWIDTH_ASCII_ALNUM_PATTERN, (ch) =>
+      String.fromCharCode(ch.charCodeAt(0) - 0xfee0),
+    )
+    .trim();
+}
 
 // Leading English help-desk and broadcast cliches.
 const LEADING_EN_CLICHE_PATTERNS: readonly RegExp[] = [
@@ -66,14 +98,15 @@ const LEADING_ZH_CLICHE_PATTERNS: readonly RegExp[] = [
   /^(?:\u8ba9\u6211\u4eec\u5f00\u59cb\u5427|\u63a5\u4e0b\u6765\u8ba9\u6211\u4eec)[\s,\uff0c!.\uff01\u3002:\uff1a;-]*/u,
 ];
 
-// Technical artifacts that should never be spoken aloud.
+// Technical artifacts that should never be spoken aloud (linear-time patterns).
 const STACK_TRACE_FRAME_PATTERN =
-  /\bat\s+[A-Za-z0-9_$.<>]+\s+\([^)]+:\d+(?::\d+)?\)/gu;
+  /\bat\s+[A-Za-z0-9_$.<>]+\s+\([^()\r\n]{1,512}:\d+(?::\d+)?\)/gu;
 const UNIX_ABSOLUTE_PATH_PATTERN =
-  /(?<![A-Za-z0-9_])\/(?:Users|home|var|tmp|opt|etc|private|Applications|Library)(?:\/[^\s,;'"()[\]]+)+/gu;
+  /(?<![A-Za-z0-9_])\/(?:Users|home|var|tmp|opt|etc|private|Applications|Library)(?:\/[^/\s,;'"()[\]]+)+/gu;
 const WINDOWS_PATH_PATTERN = /\b[A-Za-z]:\\[^\s,;'"()[\]]+/gu;
-const REPO_RELATIVE_PATH_PATTERN =
-  /\b(?:apps|packages|src|internal|cmd|scripts|contracts|mobile)\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?)?\b/gu;
+const REPO_RELATIVE_PATH_CANDIDATE_PATTERN =
+  /\b(?:apps|packages|src|internal|cmd|scripts|contracts|mobile)(?:\/[A-Za-z0-9._-]+)+(?::\d+(?::\d+)?)?\b/gu;
+const FILE_EXTENSION_SUFFIX_PATTERN = /\.[A-Za-z0-9]{1,8}(?::\d+(?::\d+)?)?$/u;
 // Matches 7-40 hex commit SHAs containing at least one digit, or 8-40 pure hex SHAs,
 // avoiding 7-letter English words like "defaced" or "acceded".
 const COMMIT_SHA_PATTERN =
@@ -97,8 +130,10 @@ export function detectTextLocale(
 function stripLeadingCliches(input: string): string {
   let text = input.trim();
   let changed = true;
-  while (changed && text.length > 0) {
+  let passes = 0;
+  while (changed && text.length > 0 && passes < MAX_CLICHE_STRIP_PASSES) {
     changed = false;
+    passes += 1;
     for (const pattern of [
       ...LEADING_EN_CLICHE_PATTERNS,
       ...LEADING_ZH_CLICHE_PATTERNS,
@@ -115,8 +150,18 @@ function stripLeadingCliches(input: string): string {
 
 function stripTrailingCliches(input: string): string {
   let text = input.trim();
-  for (const pattern of TRAILING_CLICHE_PATTERNS) {
-    text = text.replace(pattern, "").trimEnd();
+  let changed = true;
+  let passes = 0;
+  while (changed && text.length > 0 && passes < 8) {
+    changed = false;
+    passes += 1;
+    for (const pattern of TRAILING_CLICHE_PATTERNS) {
+      const next = text.replace(pattern, "").trimEnd();
+      if (next !== text) {
+        text = next;
+        changed = true;
+      }
+    }
   }
   return text;
 }
@@ -126,7 +171,9 @@ function stripTechnicalArtifacts(input: string): string {
     .replace(STACK_TRACE_FRAME_PATTERN, " ")
     .replace(UNIX_ABSOLUTE_PATH_PATTERN, " ")
     .replace(WINDOWS_PATH_PATTERN, " ")
-    .replace(REPO_RELATIVE_PATH_PATTERN, " ")
+    .replace(REPO_RELATIVE_PATH_CANDIDATE_PATTERN, (match) =>
+      FILE_EXTENSION_SUFFIX_PATTERN.test(match) ? " " : match,
+    )
     .replace(COMMIT_SHA_PATTERN, " ")
     .replace(HTTP_STATUS_CODE_PATTERN, " ")
     .replace(JSON_KEY_COLON_PATTERN, " ")
@@ -136,8 +183,9 @@ function stripTechnicalArtifacts(input: string): string {
 function normalizePunctuation(input: string): string {
   return (
     input
-      // Replace every exclamation mark with a period / full stop.
-      .replace(/!/gu, ".")
+      // Replace every ASCII, fullwidth, and Unicode exclamation variant.
+      .replace(/[!\u00A1\u203C\u2755\u2757\u2762\u2763\uFE57]/gu, ".")
+      .replace(/[\u2048\u2049]/gu, "?")
       .replace(/\uFF01/gu, "\u3002")
       // Remove empty brackets left after stripping technical tokens.
       .replace(/\(\s*\)|\[\s*\]/gu, " ")
@@ -216,7 +264,7 @@ export function sanitizeNegativePersonaText(
   raw: string,
   options: SanitizeNegativePersonaOptions = {},
 ): string {
-  const normalizedInput = raw.replace(/[\r\n\t]+/gu, " ").trim();
+  const normalizedInput = normalizeGuardrailInput(raw);
   if (!normalizedInput) return "";
 
   const withoutTechnical = stripTechnicalArtifacts(normalizedInput);

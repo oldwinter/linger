@@ -1,6 +1,9 @@
 import { serviceCredential } from "@linger/service-kit/node";
 
-import { assertLoopbackEndpoint } from "./local-companion/loopback.js";
+import {
+  assertLoopbackEndpoint,
+  hasAsciiControlChars,
+} from "./local-companion/loopback.js";
 import { DEFAULT_LOCAL_TTS_ENDPOINT_URL } from "./local-companion/voice-clone.js";
 import { providerProxy, type ProviderProxy } from "./provider-proxy.js";
 
@@ -194,7 +197,13 @@ export function loadCompanionConfig(
   const token = env.VOICE_COMPANION_TOKEN?.trim();
   if (!token) throw new Error("VOICE_COMPANION_TOKEN is required");
   const storageDir = env.VOICE_COMPANION_STORAGE_DIR?.trim();
-  if (!storageDir) throw new Error("VOICE_COMPANION_STORAGE_DIR is required");
+  if (
+    !storageDir ||
+    storageDir.includes("\0") ||
+    hasAsciiControlChars(storageDir)
+  ) {
+    throw new Error("VOICE_COMPANION_STORAGE_DIR is required");
+  }
   const asrEndpointUrl =
     env.VOICE_LOCAL_ASR_URL?.trim() ||
     "http://127.0.0.1:18771/v1/audio/transcriptions";
@@ -228,13 +237,22 @@ export const calculateWorkerLoad = (activeJobs: number, maxSessions: number) =>
   activeJobs / maxSessions;
 
 const validateUrl = (raw: string, protocols: string[], name: string) => {
-  const url = new URL(raw);
+  if (raw.includes("\\") || hasAsciiControlChars(raw)) {
+    throw new Error(`${name} is invalid`);
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error(`${name} is invalid`);
+  }
   if (
     !protocols.includes(url.protocol) ||
     url.username ||
     url.password ||
     url.search ||
-    url.hash
+    url.hash ||
+    url.port === "0"
   ) {
     throw new Error(`${name} is invalid`);
   }
