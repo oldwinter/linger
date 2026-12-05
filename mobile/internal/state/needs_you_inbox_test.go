@@ -52,7 +52,7 @@ func TestNeedsYouInboxRetiresLegacyRoomScanAndSupportsFlexTurnAndSnooze(t *testi
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
 	}
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	srv.SeedAllFixtures()
 
 	// Add 15 rooms total so room #15 is well past the legacy 12-room cap.
@@ -340,7 +340,7 @@ func TestNeedsYouInboxGracefulFallbackOnOlderHost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
 	}
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	srv.SeedAllFixtures()
 
 	// Older host without /inbox/needs-you returns 404; legacy scan must still discover pending decisions.
@@ -362,7 +362,7 @@ func TestRefreshActiveHostFetchesRoutinesAcrossAllRooms(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
 	}
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	srv.SeedAllFixtures()
 
 	now := time.Now().UTC()
@@ -427,7 +427,7 @@ func TestPairWithURIReportsCurrentAppVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFakeServer: %v", err)
 	}
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
 	var mu sync.Mutex
 	var gotAppVersion string

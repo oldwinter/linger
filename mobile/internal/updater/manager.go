@@ -208,6 +208,13 @@ func (m *Manager) notify() {
 func (m *Manager) RefreshAppInfo(ctx context.Context) AppInfo {
 	info, _ := m.platform.AppInfo(ctx)
 	m.mu.Lock()
+	prevVersion := m.currentVersion
+	prevVersionCode := m.currentVersionCode
+	prevABI := m.primaryABI
+	prevCanSelfInstall := m.canSelfInstall
+	prevCanInstall := m.canInstallPackages
+	prevStatus := m.status
+
 	m.appInfoLoaded = true
 	if v := NormalizeVersion(info.VersionName); v != "" {
 		m.currentVersion = v
@@ -236,6 +243,12 @@ func (m *Manager) RefreshAppInfo(ctx context.Context) AppInfo {
 	if m.status == StatusPermissionNeeded && m.canInstallPackages && m.downloadedAPKPath != "" {
 		m.status = StatusReadyToInstall
 	}
+	changed := m.currentVersion != prevVersion ||
+		m.currentVersionCode != prevVersionCode ||
+		m.primaryABI != prevABI ||
+		m.canSelfInstall != prevCanSelfInstall ||
+		m.canInstallPackages != prevCanInstall ||
+		m.status != prevStatus
 	outInfo := AppInfo{
 		VersionName:        m.currentVersion,
 		VersionCode:        m.currentVersionCode,
@@ -253,12 +266,15 @@ func (m *Manager) RefreshAppInfo(ctx context.Context) AppInfo {
 			_ = m.updatePrefs(func(p *config.UpdatePreferences) {
 				p.SkippedVersion = ""
 			})
+			changed = true
 		}
 	}
 	if cacheDir != "" {
 		cleanupTempParts(cacheDir)
 	}
-	m.notify()
+	if changed {
+		m.notify()
+	}
 	return outInfo
 }
 

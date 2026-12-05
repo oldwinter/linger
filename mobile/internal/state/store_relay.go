@@ -465,10 +465,14 @@ func (s *AppStore) StartPushBridge() {
 			s.HandlePushOpened(h)
 		},
 	)
+	nextStatus := s.pushMgr.Status()
 	s.mu.Lock()
-	s.pushStatus = s.pushMgr.Status()
+	changed := s.pushStatus != nextStatus
+	s.pushStatus = nextStatus
 	s.mu.Unlock()
-	s.notify()
+	if changed {
+		s.notify()
+	}
 }
 
 // StopPushBridge tears down OS push listeners.

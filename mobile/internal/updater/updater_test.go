@@ -1025,3 +1025,43 @@ func TestManagerConcurrentCheckDownloadSkipAndPrefsRaceSafe(t *testing.T) {
 		t.Fatalf("lost preference update under concurrent writes: %+v", finalPrefs)
 	}
 }
+
+func TestRefreshAppInfoSuppressesRedundantNotifications(t *testing.T) {
+	plat := &fakePlatform{
+		appInfo: AppInfo{
+			VersionName:    "0.3.2",
+			VersionCode:    32,
+			PrimaryABI:     "arm64-v8a",
+			SupportedABIs:  []string{"arm64-v8a"},
+			CanSelfInstall: true,
+		},
+	}
+	var notifyCount atomic.Int32
+	mgr := NewManager(Options{
+		Platform: plat,
+		CacheDir: t.TempDir(),
+		OnChange: func(_ Snapshot) {
+			notifyCount.Add(1)
+		},
+	})
+	defer mgr.Close()
+
+	// First refresh changes version/ABI/CanSelfInstall from defaults -> notifies once.
+	mgr.RefreshAppInfo(context.Background())
+	if got := notifyCount.Load(); got != 1 {
+		t.Fatalf("expected 1 notification on initial changed RefreshAppInfo, got %d", got)
+	}
+
+	// Second refresh with identical AppInfo must not trigger redundant UI repaints.
+	mgr.RefreshAppInfo(context.Background())
+	if got := notifyCount.Load(); got != 1 {
+		t.Fatalf("expected unchanged RefreshAppInfo to suppress redundant notify, got %d", got)
+	}
+
+	// Updating install permission triggers a fresh notification.
+	plat.canInstall = true
+	mgr.RefreshAppInfo(context.Background())
+	if got := notifyCount.Load(); got != 2 {
+		t.Fatalf("expected permission state change to emit notify, got %d", got)
+	}
+}

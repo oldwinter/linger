@@ -200,6 +200,8 @@ func TestLiveNeedsYouInboxBucketsSnoozeResumeAndTerminalReply(t *testing.T) {
 		t.Fatalf("expected decision moved to SnoozedDecisions, pending=%d snoozed=%d",
 			len(store.Snapshot().PendingDecisions), len(store.Snapshot().SnoozedDecisions))
 	}
+	// Re-layout after the snoozed card disappears so Open Terminal has fresh hit-test bounds.
+	tt.Frame()
 
 	// Open Terminal CTA fires navigation hook.
 	if err := tt.Click("Open Terminal"); err != nil {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -100,8 +101,26 @@ func main() {
 		appStore.SetOnline(status.Online)
 	})
 
+	var (
+		lifecycleMu sync.Mutex
+		coalescer   *notifyCoalescer
+		startup     *startupOrchestrator
+	)
+
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
 		kept.ActiveTab = appStore.Snapshot().ActiveTab
+		lifecycleMu.Lock()
+		c := coalescer
+		s := startup
+		coalescer = nil
+		startup = nil
+		lifecycleMu.Unlock()
+		if c != nil {
+			c.Close()
+		}
+		if s != nil {
+			s.Close()
+		}
 		if upd := appStore.Updater(); upd != nil {
 			upd.Close()
 		}
@@ -162,11 +181,8 @@ func main() {
 			}
 		}
 		appShell.SetWindow(win)
-		appStore.SetNotifier(func() {
-			win.Update(func() {
-				syncWindowTitle()
-			})
-		})
+		notifyGate := newNotifyCoalescer(win.Update, syncWindowTitle)
+		appStore.SetNotifier(notifyGate.Notify)
 		appStore.SetOnThemeChanged(func(pref config.ThemePreference) {
 			mygo.Theme.SetSource(theme.ToMyGoSource(pref))
 			mygo.SystemBars.SetStyle(theme.ToSystemBarStyle(pref))
@@ -194,35 +210,57 @@ func main() {
 			win.Update(func() {})
 		})
 
-		appStore.StartDiscovery(context.Background())
-		appStore.StartPushBridge()
-
-		if upd := appStore.Updater(); upd != nil {
-			go func() {
-				ctx := context.Background()
-				if info := upd.RefreshAppInfo(ctx); info.CanSelfInstall {
-					upd.CheckBackground(ctx)
-				}
-			}()
-		}
-
-		// Connect immediately when launched with preview flags, pair URI, or a saved active host.
-		if pairURI := strings.TrimSpace(*flagPairURI); pairURI != "" {
+		pairURI := strings.TrimSpace(*flagPairURI)
+		if pairURI != "" {
 			appStore.SetPendingPairURI(pairURI)
-		} else if hostURL := strings.TrimSpace(*flagHostURL); hostURL != "" {
-			go func() {
-				if err := appStore.ConfigurePreviewHost(context.Background(), hostURL, strings.TrimSpace(*flagToken), strings.TrimSpace(*flagTLSFP), *flagPlainHTTP); err == nil {
-					win.Update(func() {
-						appStore.Routers[state.TabMore].Replace("/more")
-						appStore.SetActiveTab(state.TabRooms)
-					})
-				}
-			}()
-		} else if ah, ok := cfgStore.ActiveHost(); ok {
-			go func() {
-				_ = appStore.ConnectHost(context.Background(), ah.ID)
-			}()
 		}
+		hostURL := strings.TrimSpace(*flagHostURL)
+		token := strings.TrimSpace(*flagToken)
+		tlsFP := strings.TrimSpace(*flagTLSFP)
+		plainHTTP := *flagPlainHTTP
+
+		orch := newStartupOrchestrator(context.Background(), startupHooks{
+			FallbackDelay: startupFirstFrameFallbackDelay,
+			UpdaterDelay:  startupUpdaterGraceDelay,
+			OnAfterFrame: func(ctx context.Context) {
+				appStore.StartDiscovery(ctx)
+				appStore.StartPushBridge()
+
+				// Connect once the initial frame is on screen so startup I/O and
+				// redraws never stall cold-launch hydration on Android.
+				if pairURI != "" {
+					return
+				}
+				if hostURL != "" {
+					go func() {
+						if err := appStore.ConfigurePreviewHost(ctx, hostURL, token, tlsFP, plainHTTP); err == nil && ctx.Err() == nil {
+							win.Update(func() {
+								appStore.Routers[state.TabMore].Replace("/more")
+								appStore.SetActiveTab(state.TabRooms)
+							})
+						}
+					}()
+				} else if ah, ok := cfgStore.ActiveHost(); ok {
+					go func() {
+						_ = appStore.ConnectHost(ctx, ah.ID)
+					}()
+				}
+			},
+			OnDeferredUpdate: func(ctx context.Context) {
+				if upd := appStore.Updater(); upd != nil {
+					if info := upd.RefreshAppInfo(ctx); info.CanSelfInstall && ctx.Err() == nil {
+						upd.CheckBackground(ctx)
+					}
+				}
+			},
+		})
+		lifecycleMu.Lock()
+		coalescer = notifyGate
+		startup = orch
+		lifecycleMu.Unlock()
+
+		win.OnReadyToShow(orch.MarkFirstFrame)
+		orch.ArmFallback()
 	})
 
 	mygo.App.Run()

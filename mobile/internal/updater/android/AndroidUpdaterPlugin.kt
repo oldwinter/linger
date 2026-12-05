@@ -51,42 +51,46 @@ class AndroidUpdaterPlugin : MyGoPlugin {
 
     private fun getAppInfo(reply: PluginReply) {
         val ctx = PluginHost.context
-        try {
-            val info = getInstalledPackageInfo(ctx, 0)
-            val versionName = info?.versionName ?: ""
-            val versionCode = if (info == null) {
-                0L
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                info.longVersionCode
-            } else {
-                @Suppress("DEPRECATION")
-                info.versionCode.toLong()
-            }
-            val abis = Build.SUPPORTED_ABIS ?: emptyArray()
-            val abiArray = JSONArray()
-            for (abi in abis) {
-                if (!abi.isNullOrBlank()) {
-                    abiArray.put(abi)
+        // Query PackageManager and pre-create the updates cache dir off the UI thread
+        // so cold-launch or resume metadata probes never stall Android's main Looper.
+        Thread({
+            try {
+                val info = getInstalledPackageInfo(ctx, 0)
+                val versionName = info?.versionName ?: ""
+                val versionCode = if (info == null) {
+                    0L
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    info.longVersionCode
+                } else {
+                    @Suppress("DEPRECATION")
+                    info.versionCode.toLong()
                 }
+                val abis = Build.SUPPORTED_ABIS ?: emptyArray()
+                val abiArray = JSONArray()
+                for (abi in abis) {
+                    if (!abi.isNullOrBlank()) {
+                        abiArray.put(abi)
+                    }
+                }
+                val primaryAbi = abis.firstOrNull { !it.isNullOrBlank() } ?: ""
+                val updatesDir = File(ctx.cacheDir, "updates").apply { mkdirs() }
+                if (!updatesDir.exists()) {
+                    Log.w(TAG, "Unable to pre-create updates cache directory under ${ctx.cacheDir}")
+                }
+                reply.success(
+                    JSONObject()
+                        .put("versionName", versionName)
+                        .put("versionCode", versionCode)
+                        .put("primaryAbi", primaryAbi)
+                        .put("supportedAbis", abiArray)
+                        .put("canInstallPackages", canRequestInstalls(ctx))
+                        .put("cacheDir", ctx.cacheDir.absolutePath)
+                )
+            } catch (e: Exception) {
+                Log.e(TAG, "getAppInfo failed", e)
+                reply.failure(PluginFailure("AppInfoFailed", e.message ?: e.toString()))
             }
-            val primaryAbi = abis.firstOrNull { !it.isNullOrBlank() } ?: ""
-            val updatesDir = File(ctx.cacheDir, "updates").apply { mkdirs() }
-            if (!updatesDir.exists()) {
-                Log.w(TAG, "Unable to pre-create updates cache directory under ${ctx.cacheDir}")
-            }
-            reply.success(
-                JSONObject()
-                    .put("versionName", versionName)
-                    .put("versionCode", versionCode)
-                    .put("primaryAbi", primaryAbi)
-                    .put("supportedAbis", abiArray)
-                    .put("canInstallPackages", canRequestInstalls(ctx))
-                    .put("cacheDir", ctx.cacheDir.absolutePath)
-            )
-        } catch (e: Exception) {
-            Log.e(TAG, "getAppInfo failed", e)
-            reply.failure(PluginFailure("AppInfoFailed", e.message ?: e.toString()))
-        }
+        }, "linger-updater-info").apply { isDaemon = true }.start()
     }
 
     private fun openUnknownSourcesSettings(reply: PluginReply) {
