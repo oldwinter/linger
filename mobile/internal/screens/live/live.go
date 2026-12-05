@@ -85,20 +85,23 @@ type Controller struct {
 	newAgentModel   string
 
 	// Confirmation ActionSheets for destructive/disruptive Live Ops actions
-	stopRunConfirmOpen   bool
-	stopRunTarget        api.RoomRunStatus
-	stopRunRoomName      string
-	makeRoomConfirmOpen  bool
-	makeRoomComputerID   string
-	makeRoomModelID      string
-	makeRoomModelName    string
-	makeRoomUnloadIDs    []string
-	makeRoomUnloadNames  []string
-	forceLoadConfirmOpen bool
-	forceLoadComputerID  string
-	forceLoadModelID     string
-	forceLoadModelName   string
-	forceLoadShortfall   int64
+	stopRunConfirmOpen    bool
+	stopRunTarget         api.RoomRunStatus
+	stopRunRoomName       string
+	stopBgTaskConfirmOpen bool
+	stopBgTaskTarget      api.TenantRunningTask
+	stopBgTaskRoomName    string
+	makeRoomConfirmOpen   bool
+	makeRoomComputerID    string
+	makeRoomModelID       string
+	makeRoomModelName     string
+	makeRoomUnloadIDs     []string
+	makeRoomUnloadNames   []string
+	forceLoadConfirmOpen  bool
+	forceLoadComputerID   string
+	forceLoadModelID      string
+	forceLoadModelName    string
+	forceLoadShortfall    int64
 
 	// Compute / Local Models / Permissions / Browser / BYOK state
 	selectedComputerID string
@@ -206,6 +209,8 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.browserNotice = ""
 	ctl.inboxBusyKeys = map[string]bool{}
 	ctl.termReplyDrafts = map[string]*string{}
+	ctl.stopBgTaskTarget = api.TenantRunningTask{}
+	ctl.stopBgTaskRoomName = ""
 	ctl.mu.Unlock()
 	ctl.store.EnqueueUI(func() {
 		ctl.telemetrySheetOpen = false
@@ -213,6 +218,7 @@ func (ctl *Controller) ResetForHostChange() {
 		ctl.speechRemoveConfirm = false
 		ctl.permSheetOpen = false
 		ctl.browserSheetOpen = false
+		ctl.stopBgTaskConfirmOpen = false
 	})
 }
 
@@ -252,6 +258,8 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.browserNotice = ""
 	ctl.inboxBusyKeys = map[string]bool{}
 	ctl.termReplyDrafts = map[string]*string{}
+	ctl.stopBgTaskTarget = api.TenantRunningTask{}
+	ctl.stopBgTaskRoomName = ""
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -330,13 +338,14 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 		ctl.speechRemoveConfirm = false
 		ctl.permSheetOpen = false
 		ctl.browserSheetOpen = false
+		ctl.stopBgTaskConfirmOpen = false
 	}
 	ctl.mu.Lock()
 	seg := ctl.segment
 	notice := ctl.inlineNotice
 	ctl.mu.Unlock()
 
-	activeCount := 0
+	activeCount := len(snap.RunningTasks)
 	for _, run := range snap.ActiveRuns {
 		if run.Status == "active" {
 			activeCount++
@@ -378,7 +387,7 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 			})
 		})
 
-		if snap.ActiveHost == nil && len(snap.ActiveRuns) == 0 && len(snap.PendingDecisions) == 0 &&
+		if snap.ActiveHost == nil && len(snap.ActiveRuns) == 0 && len(snap.RunningTasks) == 0 && len(snap.PendingDecisions) == 0 &&
 			len(snap.BlockedTerminals) == 0 && len(snap.WaitingWorkItems) == 0 &&
 			len(snap.SnoozedDecisions) == 0 && len(snap.SnoozedWorkItems) == 0 &&
 			len(snap.SnoozedTerminals) == 0 && len(snap.Agents) == 0 {
@@ -423,6 +432,7 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	// Modal sheets across Live segments.
 	ctl.viewZoomLightbox(c)
 	ctl.viewStopRunConfirm(c)
+	ctl.viewStopBgTaskConfirm(c)
 	ctl.viewMakeRoomConfirm(c)
 	ctl.viewForceLoadConfirm(c)
 	ctl.viewAgentDetailSheet(c, snap)
@@ -437,7 +447,7 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 }
 
 func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
-	if len(snap.ActiveRuns) == 0 {
+	if len(snap.ActiveRuns) == 0 && len(snap.RunningTasks) == 0 {
 		components.EmptyState(c, theme.IconLive, i18n.T("live.runs_idle_title"),
 			i18n.T("live.runs_idle_body"),
 			i18n.T("common.refresh"), func() {
@@ -452,7 +462,7 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 	}
 	delegatedByRoom := delegatedTasksByWorkRoom(snap.WorkItems)
 
-	// Filter & search bar across active/completed/aborted runs.
+	// Filter & search bar across active/completed/aborted runs and running background tasks.
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
 		ui.TextInput(c.Key("live_runs_search"), &ctl.runSearch).FillWidth().MinHeight(theme.TouchTarget).
 			Placeholder(i18n.T("live.runs.search_placeholder")).
@@ -467,7 +477,31 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 	})
 
 	needle := strings.ToLower(strings.TrimSpace(ctl.runSearch))
-	filtered := make([]api.RoomRunStatus, 0, len(snap.ActiveRuns))
+	var filteredTasks []api.TenantRunningTask
+	if ctl.runFilter == 0 || ctl.runFilter == 1 {
+		for _, task := range snap.RunningTasks {
+			if needle != "" {
+				hay := strings.ToLower(strings.Join([]string{
+					task.Title,
+					task.AssigneeName,
+					task.AssigneeAgentID,
+					roomNames[task.OriginRoomID],
+					roomNames[task.AssigneeRoomID],
+					task.OriginRoomID,
+					task.LatestSummary,
+					task.TaskID,
+					task.WorkItemID,
+					task.Status,
+				}, " "))
+				if !strings.Contains(hay, needle) {
+					continue
+				}
+			}
+			filteredTasks = append(filteredTasks, task)
+		}
+	}
+
+	filteredRuns := make([]api.RoomRunStatus, 0, len(snap.ActiveRuns))
 	for _, run := range snap.ActiveRuns {
 		switch ctl.runFilter {
 		case 1:
@@ -497,10 +531,10 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 				continue
 			}
 		}
-		filtered = append(filtered, run)
+		filteredRuns = append(filteredRuns, run)
 	}
 
-	if len(filtered) == 0 {
+	if len(filteredTasks) == 0 && len(filteredRuns) == 0 {
 		components.EmptyState(c, theme.IconSearch, i18n.T("live.runs.filter_empty_title"),
 			i18n.T("live.runs.filter_empty_body"),
 			i18n.T("live.runs.filter_reset"), func() {
@@ -510,12 +544,146 @@ func (ctl *Controller) viewActiveRuns(c *ui.Context, snap state.Snapshot) {
 		return
 	}
 
+	ctl.renderRunsAndBackgroundTasks(c, filteredTasks, filteredRuns, roomNames, delegatedByRoom)
+}
+
+func (ctl *Controller) renderRunsAndBackgroundTasks(
+	c *ui.Context,
+	runningTasks []api.TenantRunningTask,
+	runs []api.RoomRunStatus,
+	roomNames map[string]string,
+	delegatedByRoom map[string]api.WorkItem,
+) {
 	cols := 1
 	if layout.Of(c).Class == layout.ClassExpanded {
 		cols = 2
 	}
-	layout.TwoColumnCards(c, cols, 10, len(filtered), func(i int) {
-		ctl.renderRunCard(c, filtered[i], roomNames, delegatedByRoom)
+	if len(runningTasks) > 0 {
+		components.SectionEyebrow(c, i18n.Tf("live.bg_tasks.section_title", map[string]any{"count": len(runningTasks)}), nil)
+		layout.TwoColumnCards(c, cols, 10, len(runningTasks), func(i int) {
+			ctl.renderBackgroundTaskCard(c, runningTasks[i], roomNames)
+		})
+	}
+	if len(runs) > 0 {
+		if len(runningTasks) > 0 {
+			components.SectionEyebrow(c, i18n.Tf("live.runs.section_title", map[string]any{"count": len(runs)}), nil)
+		}
+		layout.TwoColumnCards(c, cols, 10, len(runs), func(i int) {
+			ctl.renderRunCard(c, runs[i], roomNames, delegatedByRoom)
+		})
+	}
+}
+
+func (ctl *Controller) renderBackgroundTaskCard(c *ui.Context, task api.TenantRunningTask, roomNames map[string]string) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+
+	title := nonEmptyOr(strings.TrimSpace(task.Title), task.TaskID)
+	agentName := nonEmptyOr(strings.TrimSpace(task.AssigneeName), nonEmptyOr(strings.TrimSpace(task.AssigneeAgentID), i18n.T("role.agent")))
+	originRoomName := strings.TrimSpace(roomNames[task.OriginRoomID])
+	if originRoomName == "" {
+		originRoomName = nonEmptyOr(strings.TrimSpace(task.OriginRoomID), i18n.T("rooms.title.room_fallback"))
+	}
+	targetRoomID := strings.TrimSpace(task.OriginRoomID)
+	if targetRoomID == "" {
+		targetRoomID = strings.TrimSpace(task.AssigneeRoomID)
+	}
+
+	statusTone := components.ToneSuccess
+	statusLabel := i18n.T("live.bg_tasks.running_status")
+	if task.IsWaitingForApproval() {
+		statusTone = components.ToneWarning
+		statusLabel = i18n.T("live.bg_tasks.waiting_approval")
+	}
+
+	metaLine := i18n.Tf("live.bg_tasks.origin_room", map[string]any{"room": originRoomName})
+	if !task.StartedAt.IsZero() {
+		metaLine = i18n.Tf("live.bg_tasks.meta", map[string]any{
+			"room":    originRoomName,
+			"elapsed": formatElapsedSince(task.StartedAt),
+		})
+	}
+
+	busyKey := "bg_stop:" + task.TaskID
+	stopping := ctl.isInboxBusy(busyKey)
+
+	card := ui.Column(c.Key("bg_task_"+task.TaskID)).FillWidth().Background(t.Surface).Radius(18).Padding(16, 16).Gap(10)
+	components.ApplyCardElevation(card, t)
+	card.Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			components.AvatarBadge(c, agentName, 36)
+			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+				ui.Text(c, agentName).FontSize(13.5).FontWeight(600).TextColor(t.Text).MaxLines(1)
+				ui.Text(c, metaLine).FontSize(12).TextColor(t.TextMuted).MaxLines(1)
+			})
+			components.StatusDotPill(c, statusLabel, statusTone)
+		})
+
+		ui.Text(c, title).FontSize(15.5).FontWeight(600).LetterSpacing(-0.15).TextColor(t.Text).MaxLines(2)
+
+		if summary := strings.TrimSpace(task.LatestSummary); summary != "" {
+			ui.Box(c).FillWidth().Padding(9, 12).Radius(12).Background(ex.MutedBg).Children(func() {
+				ui.Text(c, summary).FontSize(12.5).LineHeight(1.38).TextColor(t.Text).MaxLines(3)
+			})
+		}
+
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			canOpen := targetRoomID != "" && ctl.nav.OnOpenRoom != nil
+			openBtn := components.PrimaryTouchButton(c, i18n.T("live.inbox.open_room_btn"), !canOpen)
+			openBtn.Grow(1).Basis(0).Label(i18n.Tf("live.bg_tasks.open_room_a11y", map[string]any{"room": originRoomName}))
+			if openBtn.Clicked() && canOpen {
+				components.HapticLight()
+				ctl.nav.OnOpenRoom(targetRoomID)
+			}
+
+			stopLbl := i18n.T("live.stop_btn")
+			if stopping {
+				stopLbl = i18n.T("live.bg_tasks.stopping_btn")
+			}
+			canStop := !stopping && strings.TrimSpace(task.OriginRoomID) != "" && strings.TrimSpace(task.TaskID) != ""
+			stopBtn := components.DangerTouchButton(c, stopLbl, !canStop)
+			stopBtn.Label(i18n.Tf("live.bg_tasks.stop_a11y", map[string]any{"title": title}))
+			if stopBtn.Clicked() && canStop {
+				ctl.mu.Lock()
+				ctl.stopBgTaskTarget = task
+				ctl.stopBgTaskRoomName = originRoomName
+				ctl.stopBgTaskConfirmOpen = true
+				ctl.mu.Unlock()
+			}
+		})
+	})
+}
+
+func (ctl *Controller) viewStopBgTaskConfirm(c *ui.Context) {
+	ctl.mu.Lock()
+	task := ctl.stopBgTaskTarget
+	roomName := ctl.stopBgTaskRoomName
+	ctl.mu.Unlock()
+	if strings.TrimSpace(task.TaskID) == "" {
+		ctl.stopBgTaskConfirmOpen = false
+		return
+	}
+	title := nonEmptyOr(strings.TrimSpace(task.Title), task.TaskID)
+	components.ActionSheet(c, &ctl.stopBgTaskConfirmOpen, mobile.ActionSheetOptions{
+		Title:   i18n.T("run.bg_cancel_title"),
+		Message: i18n.Tf("live.bg_tasks.stop_confirm_body", map[string]any{"title": title, "room": roomName}),
+		Cancel:  i18n.T("run.bg_keep_running"),
+	}, mobile.Action{
+		Label:       i18n.T("run.bg_cancel_confirm"),
+		Destructive: true,
+		OnTap: func() {
+			components.HapticWarning()
+			busyKey := "bg_stop:" + task.TaskID
+			ctl.setInboxBusy(busyKey, true)
+			ctl.store.Notify()
+			go func() {
+				defer func() {
+					ctl.setInboxBusy(busyKey, false)
+					ctl.store.Notify()
+				}()
+				_ = ctl.store.CancelBackgroundTask(context.Background(), task.OriginRoomID, task.TaskID)
+			}()
+		},
 	})
 }
 

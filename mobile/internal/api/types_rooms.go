@@ -444,8 +444,36 @@ type DecisionRequestedMessageCard struct {
 	SearchKey             json.RawMessage      `json:"search_key,omitempty"`
 }
 
+const (
+	// TenantRunningTaskStatusRunning marks an actively executing background Task.
+	TenantRunningTaskStatusRunning = "running"
+	// TenantRunningTaskStatusWaitingForApproval marks a background Task paused awaiting Human approval.
+	TenantRunningTaskStatusWaitingForApproval = "waiting_for_approval"
+)
+
+// TenantRunningTask represents a non-quiet background Task currently running
+// (or waiting for approval) for a visible Room in GET /v0/tenants/:tenantId/room-activity.
+type TenantRunningTask struct {
+	TaskID          string    `json:"task_id"`
+	Title           string    `json:"title"`
+	OriginRoomID    string    `json:"origin_room_id"`
+	AssigneeAgentID string    `json:"assignee_agent_id"`
+	AssigneeName    string    `json:"assignee_name,omitempty"`
+	AssigneeRoomID  string    `json:"assignee_room_id,omitempty"`
+	StartedAt       time.Time `json:"started_at"`
+	LatestSummary   string    `json:"latest_summary,omitempty"`
+	WorkItemID      string    `json:"work_item_id"`
+	Status          string    `json:"status"`
+}
+
+// IsWaitingForApproval reports whether the running background Task is paused waiting for approval.
+func (t TenantRunningTask) IsWaitingForApproval() bool {
+	return strings.TrimSpace(t.Status) == TenantRunningTaskStatusWaitingForApproval
+}
+
 // TenantRoomActivity wraps GET /v0/tenants/:tenantId/room-activity.
 type TenantRoomActivity struct {
-	RunningRoomIDs []string `json:"running_room_ids"`
-	FailedRoomIDs  []string `json:"failed_room_ids"`
+	RunningRoomIDs []string            `json:"running_room_ids"`
+	FailedRoomIDs  []string            `json:"failed_room_ids"`
+	RunningTasks   []TenantRunningTask `json:"running_tasks,omitempty"`
 }

@@ -783,6 +783,171 @@ func (s *AppStore) SyncRunPresentation(ctx context.Context, roomID, runID string
 	return nil
 }
 
+// NormalizeRunningTasks deduplicates tenant running background tasks by task_id
+// while preserving server oldest-first order and skipping empty task IDs.
+func NormalizeRunningTasks(tasks []api.TenantRunningTask) []api.TenantRunningTask {
+	if len(tasks) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(tasks))
+	out := make([]api.TenantRunningTask, 0, len(tasks))
+	for _, task := range tasks {
+		id := strings.TrimSpace(task.TaskID)
+		if id == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		task.TaskID = id
+		task.OriginRoomID = strings.TrimSpace(task.OriginRoomID)
+		task.AssigneeRoomID = strings.TrimSpace(task.AssigneeRoomID)
+		out = append(out, task)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// GroupRunningTasksByRoom indexes running background Tasks by every Room row
+// that should reflect them (both origin_room_id and assignee_room_id),
+// deduplicating each Task per Room by task_id while preserving oldest-first order.
+func GroupRunningTasksByRoom(tasks []api.TenantRunningTask) map[string][]api.TenantRunningTask {
+	if len(tasks) == 0 {
+		return nil
+	}
+	grouped := make(map[string][]api.TenantRunningTask)
+	seenByRoom := make(map[string]map[string]struct{})
+	attach := func(roomID string, task api.TenantRunningTask) {
+		roomID = strings.TrimSpace(roomID)
+		taskID := strings.TrimSpace(task.TaskID)
+		if roomID == "" || taskID == "" {
+			return
+		}
+		seen := seenByRoom[roomID]
+		if seen == nil {
+			seen = make(map[string]struct{})
+			seenByRoom[roomID] = seen
+		}
+		if _, exists := seen[taskID]; exists {
+			return
+		}
+		seen[taskID] = struct{}{}
+		grouped[roomID] = append(grouped[roomID], task)
+	}
+	for _, task := range tasks {
+		origin := strings.TrimSpace(task.OriginRoomID)
+		assignee := strings.TrimSpace(task.AssigneeRoomID)
+		attach(origin, task)
+		if assignee != "" && assignee != origin {
+			attach(assignee, task)
+		}
+	}
+	if len(grouped) == 0 {
+		return nil
+	}
+	return grouped
+}
+
+// RunningTasksForRoom returns all running background tasks associated with roomID
+// (as either origin_room_id or assignee_room_id), deduplicated by task_id.
+func (s Snapshot) RunningTasksForRoom(roomID string) []api.TenantRunningTask {
+	roomID = strings.TrimSpace(roomID)
+	if roomID == "" {
+		return nil
+	}
+	if s.RunningTasksByRoom != nil {
+		list := s.RunningTasksByRoom[roomID]
+		if len(list) == 0 {
+			return nil
+		}
+		return append([]api.TenantRunningTask(nil), list...)
+	}
+	if len(s.RunningTasks) == 0 {
+		return nil
+	}
+	grouped := GroupRunningTasksByRoom(s.RunningTasks)
+	list := grouped[roomID]
+	if len(list) == 0 {
+		return nil
+	}
+	return append([]api.TenantRunningTask(nil), list...)
+}
+
+// HasRoomRunningActivity reports whether roomID has either an active conversation
+// run or at least one running background task.
+func (s Snapshot) HasRoomRunningActivity(roomID string) bool {
+	roomID = strings.TrimSpace(roomID)
+	if roomID == "" {
+		return false
+	}
+	if s.WorkingRoomIDs[roomID] {
+		return true
+	}
+	if s.RunningTasksByRoom != nil {
+		return len(s.RunningTasksByRoom[roomID]) > 0
+	}
+	return len(s.RunningTasksForRoom(roomID)) > 0
+}
+
+// RunningTasksForRoom returns a copy of all running background tasks indexed for roomID
+// (covering both origin_room_id and assignee_room_id, deduplicated by task_id).
+func (s *AppStore) RunningTasksForRoom(roomID string) []api.TenantRunningTask {
+	roomID = strings.TrimSpace(roomID)
+	if roomID == "" {
+		return nil
+	}
+	s.mu.RLock()
+	list := s.runningTasksByRoom[roomID]
+	var out []api.TenantRunningTask
+	if len(list) > 0 {
+		out = append([]api.TenantRunningTask(nil), list...)
+	}
+	s.mu.RUnlock()
+	return out
+}
+
+// CancelBackgroundTask cancels a running background task via
+// POST /v0/rooms/:roomId/background-tasks/:taskId/cancel and removes it from live state.
+func (s *AppStore) CancelBackgroundTask(ctx context.Context, roomID, taskID string) error {
+	client := s.Client()
+	if client == nil {
+		return errors.New(i18n.T("state.err.not_connected"))
+	}
+	roomID = strings.TrimSpace(roomID)
+	taskID = strings.TrimSpace(taskID)
+	if roomID == "" || taskID == "" {
+		return errors.New("room_id and task_id are required")
+	}
+	if err := client.CancelRoomBackgroundTask(ctx, roomID, taskID); err != nil {
+		s.SetTransientError(api.PresentError(err))
+		return err
+	}
+	s.mu.Lock()
+	if len(s.runningTasks) > 0 {
+		next := make([]api.TenantRunningTask, 0, len(s.runningTasks))
+		for _, task := range s.runningTasks {
+			if task.TaskID == taskID {
+				continue
+			}
+			next = append(next, task)
+		}
+		if len(next) == 0 {
+			s.runningTasks = nil
+			s.runningTasksByRoom = nil
+		} else {
+			s.runningTasks = next
+			s.runningTasksByRoom = GroupRunningTasksByRoom(next)
+		}
+	}
+	s.transientError = ""
+	s.mu.Unlock()
+	s.SetStatusMessage(i18n.T("state.toast.bg_task_cancel_requested"))
+	return nil
+}
+
 // CancelRun cancels an active Agent run via POST /v0/rooms/:r/runs/:run/cancel.
 func (s *AppStore) CancelRun(ctx context.Context, roomID, runID string) error {
 	client := s.Client()

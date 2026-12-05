@@ -88,6 +88,8 @@ type Snapshot struct {
 	TenantID            string
 	Rooms               []api.RoomListItem
 	ActiveRuns          []api.RoomRunStatus
+	RunningTasks        []api.TenantRunningTask
+	RunningTasksByRoom  map[string][]api.TenantRunningTask
 	WorkItems           []api.WorkItem
 	Routines            []api.Routine
 	PocketNotes         []api.PocketNote
@@ -189,6 +191,8 @@ type AppStore struct {
 	tenantID            string
 	rooms               []api.RoomListItem
 	activeRuns          []api.RoomRunStatus
+	runningTasks        []api.TenantRunningTask
+	runningTasksByRoom  map[string][]api.TenantRunningTask
 	workItems           []api.WorkItem
 	routines            []api.Routine
 	pocketNotes         []api.PocketNote
@@ -448,6 +452,14 @@ func (s *AppStore) Snapshot() Snapshot {
 	for k, v := range s.workingRoomIDs {
 		workingCopy[k] = v
 	}
+	runningTasksCopy := append([]api.TenantRunningTask(nil), s.runningTasks...)
+	var runningTasksByRoomCopy map[string][]api.TenantRunningTask
+	if len(s.runningTasksByRoom) > 0 {
+		runningTasksByRoomCopy = make(map[string][]api.TenantRunningTask, len(s.runningTasksByRoom))
+		for k, v := range s.runningTasksByRoom {
+			runningTasksByRoomCopy[k] = append([]api.TenantRunningTask(nil), v...)
+		}
+	}
 	probesCopy := make(map[string]HostProbeResult, len(s.hostProbes))
 	for k, v := range s.hostProbes {
 		probesCopy[k] = v
@@ -492,6 +504,8 @@ func (s *AppStore) Snapshot() Snapshot {
 		TenantID:            s.tenantID,
 		Rooms:               append([]api.RoomListItem(nil), s.rooms...),
 		ActiveRuns:          append([]api.RoomRunStatus(nil), s.activeRuns...),
+		RunningTasks:        runningTasksCopy,
+		RunningTasksByRoom:  runningTasksByRoomCopy,
 		WorkItems:           append([]api.WorkItem(nil), s.workItems...),
 		Routines:            append([]api.Routine(nil), s.routines...),
 		PocketNotes:         append([]api.PocketNote(nil), s.pocketNotes...),
@@ -1385,6 +1399,8 @@ func (s *AppStore) Disconnect() {
 	s.snoozedDecisions = nil
 	s.snoozedWorkItems = nil
 	s.snoozedTerminals = nil
+	s.runningTasks = nil
+	s.runningTasksByRoom = nil
 	s.mu.Unlock()
 
 	if connectCancel != nil {
@@ -1435,6 +1451,7 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 
 	var rooms []api.RoomListItem
 	var activeRuns []api.RoomRunStatus
+	var runningTasks []api.TenantRunningTask
 	runningRoomSet := map[string]bool{}
 	var workItems []api.WorkItem
 	var routines []api.Routine
@@ -1468,6 +1485,7 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 			rooms = rp.Items
 		}
 		if act, aErr := client.GetRoomActivity(ctx, tenantID); aErr == nil {
+			runningTasks = NormalizeRunningTasks(act.RunningTasks)
 			for _, rid := range act.RunningRoomIDs {
 				if rid == "" {
 					continue
@@ -1538,6 +1556,8 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	// updates on the local slices cannot race with concurrent in-place store mutations.
 	s.rooms = append([]api.RoomListItem(nil), rooms...)
 	s.activeRuns = activeRuns
+	s.runningTasks = runningTasks
+	s.runningTasksByRoom = GroupRunningTasksByRoom(runningTasks)
 	s.actors = actors
 	s.agents = agents
 	s.agentAvailability = make(map[string]api.TenantAgentAvailabilitySnapshot, len(avail))

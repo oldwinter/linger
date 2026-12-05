@@ -62,6 +62,7 @@ type FakeServer struct {
 	MessagesByRoom     map[string][]api.Message
 	RoomEventsByRoom   map[string][]api.RoomEventEnvelope
 	RunStatusesByRoom  map[string][]api.RoomRunStatus
+	RunningTasks       []api.TenantRunningTask
 	PresentationByRun  map[string][]json.RawMessage
 	WorkItems          []api.WorkItem
 	RoutinesByRoom     map[string][]api.Routine
@@ -126,6 +127,13 @@ func (f *FakeServer) CancelledBackgroundTaskIDs() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.CancelledBackgroundTasks...)
+}
+
+// SetRunningTasks replaces the tenant-wide running background tasks served by GET /v0/tenants/:id/room-activity.
+func (f *FakeServer) SetRunningTasks(tasks []api.TenantRunningTask) {
+	f.mu.Lock()
+	f.RunningTasks = append([]api.TenantRunningTask(nil), tasks...)
+	f.mu.Unlock()
 }
 
 // SnapshotRequestedEndpoints returns a thread-safe copy of recorded "METHOD /path" requests.
@@ -607,10 +615,12 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		runningTasks := append([]api.TenantRunningTask(nil), f.RunningTasks...)
 		f.mu.Unlock()
 		writeJSON(w, http.StatusOK, api.TenantRoomActivity{
 			RunningRoomIDs: running,
 			FailedRoomIDs:  []string{},
+			RunningTasks:   runningTasks,
 		})
 	case strings.HasPrefix(path, "/v0/rooms/") && strings.HasSuffix(path, "/messages") && r.Method == http.MethodGet:
 		roomID := extractMiddleSegment(path, "/v0/rooms/", "/messages")

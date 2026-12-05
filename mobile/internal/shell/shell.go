@@ -894,7 +894,7 @@ func (s *Shell) navTabSpecs(c *ui.Context, snap state.Snapshot) []navTabSpec {
 		}
 	}
 	liveBadge := formatBadge(liveNeedsYou)
-	liveDot := liveNeedsYou == 0 && activeRunCount > 0
+	liveDot := liveNeedsYou == 0 && (activeRunCount > 0 || len(snap.RunningTasks) > 0)
 	liveBadgeColor := t.Danger
 	liveBadgeText := ex.OnDanger
 	if liveDot {
