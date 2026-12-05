@@ -345,7 +345,7 @@ func (a *App) directGoogleActiveForToken(ctx context.Context, token, appKey stri
 	if err != nil {
 		return false, err
 	}
-	if auth.Principal == nil {
+	if auth.Principal == nil || !strings.EqualFold(strings.TrimSpace(auth.Principal.AgentType), "anotherme") {
 		return false, nil
 	}
 	return a.directGoogleActiveForAccount(ctx, auth.TenantID, auth.SponsorAccountID, appKey)
