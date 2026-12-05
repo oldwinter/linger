@@ -375,7 +375,7 @@ export function VoiceCloneStudio({
             </h3>
           </div>
           <StatusPill tone="info">
-            {`${IDEAL_CLIP_DURATION_SEC}s ideal`}
+            {t(m.idealDurationBadge, { seconds: IDEAL_CLIP_DURATION_SEC })}
           </StatusPill>
         </div>
 

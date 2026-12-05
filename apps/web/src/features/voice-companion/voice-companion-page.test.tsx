@@ -1000,4 +1000,34 @@ describe("VoiceCompanionPage", () => {
     await screen.findByRole("heading", { level: 1, name: "Bot FM & Briefing" });
     expect(document.querySelectorAll("main")).toHaveLength(0);
   });
+
+  it("keeps the pure Web Audio Bot FM tab usable when all local voice-companion endpoints are offline", async () => {
+    const offlineFetch = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          error: { code: "NOT_FOUND", message: "Not found" },
+        }),
+        { status: 404, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    const offlineClient = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: offlineFetch,
+    });
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <VoiceCompanionPage client={offlineClient} scope="offline-botfm" />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Service unavailable")).toBeVisible();
+    const botFmTab = screen.getByRole("tab", { name: "Bot FM" });
+    expect(botFmTab).toBeVisible();
+
+    fireEvent.click(botFmTab);
+    expect(
+      await screen.findByRole("heading", { name: "Bot FM Three-Track Radio" }),
+    ).toBeVisible();
+  });
 });

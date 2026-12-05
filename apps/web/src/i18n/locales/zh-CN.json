@@ -7010,6 +7010,7 @@
     "generatedByFallback": "离线结构化编稿",
     "generatedByLocalLlm": "本地大模型编稿",
     "generatingBriefing": "正在生成...",
+    "idealDurationBadge": "建议 {seconds} 秒",
     "interruptAskButton": "随时打断并追问 Another Me",
     "interruptInputLabel": "向 Another Me 追问或下指令",
     "interruptInputPlaceholder": "继续追问细节或让它起草一条回复...",

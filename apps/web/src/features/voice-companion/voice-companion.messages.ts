@@ -14,6 +14,7 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   studioDescription:
     "Record or upload a clean 10-second WAV sample to personalize Another Me and your commute podcast hosts.",
   recordCardTitle: "New 10-Second Reference Clip",
+  idealDurationBadge: "{seconds}s ideal",
   recordSamplePrompt:
     'Read aloud naturally: "Good morning, here is what moved overnight and the three decisions to keep on my radar today."',
   profileNameLabel: "Voice profile name",
