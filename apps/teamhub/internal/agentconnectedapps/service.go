@@ -170,6 +170,8 @@ type operationIDKey struct{}
 
 type routeTenantIDKey struct{}
 
+type routeWritePolicyKey struct{}
+
 func withRouteTenantID(ctx context.Context, tenantID string) context.Context {
 	trimmed := strings.TrimSpace(tenantID)
 	if trimmed == "" {
@@ -181,6 +183,137 @@ func withRouteTenantID(ctx context.Context, tenantID string) context.Context {
 func routeTenantID(ctx context.Context) string {
 	tenantID, _ := ctx.Value(routeTenantIDKey{}).(string)
 	return tenantID
+}
+
+func withRouteWritePolicy(ctx context.Context, writePolicy string) context.Context {
+	trimmed := strings.TrimSpace(writePolicy)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, routeWritePolicyKey{}, trimmed)
+}
+
+func routeWritePolicy(ctx context.Context) string {
+	policy, _ := ctx.Value(routeWritePolicyKey{}).(string)
+	return strings.TrimSpace(policy)
+}
+
+// virtualNativeEligibleForAgent reports whether an Agent may fall back to
+// Sponsor-level virtual Direct Google connections without an explicit active
+// row in external_connection_agent_grants. Only AnotherMe (the Human owner's
+// personal twin) is eligible; General Agents require an explicit per-Agent grant.
+func virtualNativeEligibleForAgent(agentType string) bool {
+	return strings.EqualFold(strings.TrimSpace(agentType), "anotherme")
+}
+
+type virtualAppGrantState struct {
+	HasActiveGrant      bool
+	HasRevokedGrant     bool
+	ActiveWritePolicies []string
+}
+
+func strictestWritePolicy(policies []string) string {
+	best := ""
+	rank := func(p string) int {
+		switch strings.TrimSpace(p) {
+		case externalsource.WritePolicyAlwaysAsk:
+			return 3
+		case externalsource.WritePolicyAuto:
+			return 2
+		case externalsource.WritePolicyAlwaysAllow:
+			return 1
+		default:
+			return 0
+		}
+	}
+	for _, p := range policies {
+		if rank(p) > rank(best) {
+			best = strings.TrimSpace(p)
+		}
+	}
+	if best == "" {
+		return externalsource.WritePolicyAlwaysAsk
+	}
+	return best
+}
+
+// resolveVirtualNativeGrantPolicy enforces per-Agent authorization and write
+// policy precedence for virtual Direct Google connections:
+//   - General Agents are never silently granted Sponsor virtual connections.
+//   - Explicit revocation (revoked grant with no active grant for that app)
+//     blocks virtual fallback so revocations cannot be bypassed.
+//   - When active grants exist for that app, the strictest persisted
+//     write_policy (always_ask > auto > always_allow) is preserved.
+//   - Otherwise (AnotherMe with no persisted grants for that app), safe
+//     default WritePolicyAlwaysAsk applies.
+func resolveVirtualNativeGrantPolicy(agentType string, state virtualAppGrantState) (bool, string) {
+	if !virtualNativeEligibleForAgent(agentType) {
+		return false, ""
+	}
+	if state.HasActiveGrant {
+		return true, strictestWritePolicy(state.ActiveWritePolicies)
+	}
+	if state.HasRevokedGrant {
+		return false, ""
+	}
+	return true, externalsource.WritePolicyAlwaysAsk
+}
+
+func lookupVirtualAppGrantStatesInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, agentActorID string,
+) (map[string]virtualAppGrantState, error) {
+	states := make(map[string]virtualAppGrantState)
+	if tx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(agentActorID) == "" {
+		return states, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT connection.provider, delegation.status, delegation.write_policy
+		FROM external_connection_agent_grants delegation
+		JOIN external_connections connection ON connection.id = delegation.connection_id
+		WHERE delegation.tenant_id = $1
+		  AND delegation.agent_actor_id = $2
+	`, tenantID, agentActorID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var appKey, status, policy string
+		if err := rows.Scan(&appKey, &status, &policy); err != nil {
+			return nil, err
+		}
+		st := states[appKey]
+		if status == "active" {
+			st.HasActiveGrant = true
+			st.ActiveWritePolicies = append(st.ActiveWritePolicies, policy)
+		} else {
+			st.HasRevokedGrant = true
+		}
+		states[appKey] = st
+	}
+	return states, rows.Err()
+}
+
+func filterVirtualNativeConnections(
+	agentType string,
+	states map[string]virtualAppGrantState,
+	virtuals []externalsource.AgentToolConnection,
+) []externalsource.AgentToolConnection {
+	if !virtualNativeEligibleForAgent(agentType) {
+		return nil
+	}
+	out := make([]externalsource.AgentToolConnection, 0, len(virtuals))
+	for _, conn := range virtuals {
+		allowed, policy := resolveVirtualNativeGrantPolicy(agentType, states[conn.AppKey])
+		if !allowed {
+			continue
+		}
+		conn.WritePolicy = policy
+		out = append(out, conn)
+	}
+	return out
 }
 
 func (s *Service) selectNativeToolkit(ctx context.Context, connection externalsource.AgentToolConnection) (NativeToolkitSelection, error) {
@@ -220,13 +353,13 @@ func (s *Service) lookupSponsorAccountInTx(ctx context.Context, tx pgx.Tx, tenan
 	return accountID, err
 }
 
-func (s *Service) lookupAgentSponsorAccountInTx(ctx context.Context, tx pgx.Tx, tenantID, agentActorID string) (string, error) {
+func (s *Service) lookupAgentSponsorAccountInTx(ctx context.Context, tx pgx.Tx, tenantID, agentActorID string) (string, string, error) {
 	if tx == nil || strings.TrimSpace(tenantID) == "" || strings.TrimSpace(agentActorID) == "" {
-		return "", nil
+		return "", "", nil
 	}
-	var accountID string
+	var accountID, agentType string
 	err := tx.QueryRow(ctx, `
-		SELECT a.account_id
+		SELECT a.account_id, r.agent_type
 		FROM public.agent_registrations r
 		JOIN public.actors a
 		  ON a.tenant_id = r.tenant_id
@@ -235,13 +368,13 @@ func (s *Service) lookupAgentSponsorAccountInTx(ctx context.Context, tx pgx.Tx, 
 		WHERE r.tenant_id = $1
 		  AND r.actor_id = $2
 		  AND r.status = 'active'
-		  AND r.agent_type IN ('anotherme', 'general')
+		  AND r.agent_type = 'anotherme'
 		FOR SHARE OF r, a
-	`, tenantID, agentActorID).Scan(&accountID)
+	`, tenantID, agentActorID).Scan(&accountID, &agentType)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return "", "", nil
 	}
-	return accountID, err
+	return accountID, agentType, err
 }
 
 func (s *Service) mergeVirtualNativeConnections(
@@ -249,7 +382,16 @@ func (s *Service) mergeVirtualNativeConnections(
 	tenantID, accountID, agentActorID, connectionID, appKey string,
 	granted []externalsource.AgentToolConnection,
 ) ([]externalsource.AgentToolConnection, error) {
-	if s == nil || len(s.nativeSelectors) == 0 || tenantID == "" || accountID == "" {
+	return s.mergeVirtualNativeConnectionsWithPolicy(ctx, tenantID, accountID, agentActorID, "anotherme", connectionID, appKey, nil, granted)
+}
+
+func (s *Service) mergeVirtualNativeConnectionsWithPolicy(
+	ctx context.Context,
+	tenantID, accountID, agentActorID, agentType, connectionID, appKey string,
+	grantStates map[string]virtualAppGrantState,
+	granted []externalsource.AgentToolConnection,
+) ([]externalsource.AgentToolConnection, error) {
+	if s == nil || len(s.nativeSelectors) == 0 || tenantID == "" || accountID == "" || !virtualNativeEligibleForAgent(agentType) {
 		return granted, nil
 	}
 	existingApps := make(map[string]bool, len(granted))
@@ -264,7 +406,7 @@ func (s *Service) mergeVirtualNativeConnections(
 		if err != nil {
 			return nil, err
 		}
-		for _, virt := range virtuals {
+		for _, virt := range filterVirtualNativeConnections(agentType, grantStates, virtuals) {
 			if existingIDs[virt.ID] {
 				continue
 			}
@@ -381,8 +523,14 @@ func (s *Service) List(ctx context.Context, token string) ([]ConnectedApp, error
 		return nil, err
 	}
 	var sponsorAccountID string
-	if len(s.nativeSelectors) > 0 && authorization.Principal != nil {
+	var grantStates map[string]virtualAppGrantState
+	allowVirtual := len(s.nativeSelectors) > 0 && authorization.Principal != nil && virtualNativeEligibleForAgent(authorization.Principal.AgentType)
+	if allowVirtual {
 		sponsorAccountID, err = s.lookupSponsorAccountInTx(ctx, tx, authorization.TenantID, authorization.SponsorActorID)
+		if err != nil {
+			return nil, err
+		}
+		grantStates, err = lookupVirtualAppGrantStatesInTx(ctx, tx, authorization.TenantID, authorization.AgentActorID)
 		if err != nil {
 			return nil, err
 		}
@@ -390,9 +538,11 @@ func (s *Service) List(ctx context.Context, token string) ([]ConnectedApp, error
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	connections, err = s.mergeVirtualNativeConnections(ctx, authorization.TenantID, sponsorAccountID, authorization.AgentActorID, "", "", connections)
-	if err != nil {
-		return nil, mapToolError(err, "search")
+	if allowVirtual {
+		connections, err = s.mergeVirtualNativeConnectionsWithPolicy(ctx, authorization.TenantID, sponsorAccountID, authorization.AgentActorID, authorization.Principal.AgentType, "", "", grantStates, connections)
+		if err != nil {
+			return nil, mapToolError(err, "search")
+		}
 	}
 	result := make([]ConnectedApp, 0, len(connections))
 	for _, connection := range connections {
@@ -452,8 +602,14 @@ func (s *Service) Search(ctx context.Context, token string, input SearchInput) (
 		return nil, err
 	}
 	var sponsorAccountID string
-	if len(s.nativeSelectors) > 0 && authorization.Principal != nil {
+	var grantStates map[string]virtualAppGrantState
+	allowVirtual := len(s.nativeSelectors) > 0 && authorization.Principal != nil && virtualNativeEligibleForAgent(authorization.Principal.AgentType)
+	if allowVirtual {
 		sponsorAccountID, err = s.lookupSponsorAccountInTx(ctx, tx, authorization.TenantID, authorization.SponsorActorID)
+		if err != nil {
+			return nil, err
+		}
+		grantStates, err = lookupVirtualAppGrantStatesInTx(ctx, tx, authorization.TenantID, authorization.AgentActorID)
 		if err != nil {
 			return nil, err
 		}
@@ -461,9 +617,11 @@ func (s *Service) Search(ctx context.Context, token string, input SearchInput) (
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
-	connections, err = s.mergeVirtualNativeConnections(ctx, authorization.TenantID, sponsorAccountID, authorization.AgentActorID, input.ConnectionID, input.AppKey, connections)
-	if err != nil {
-		return nil, mapToolError(err, "search")
+	if allowVirtual {
+		connections, err = s.mergeVirtualNativeConnectionsWithPolicy(ctx, authorization.TenantID, sponsorAccountID, authorization.AgentActorID, authorization.Principal.AgentType, input.ConnectionID, input.AppKey, grantStates, connections)
+		if err != nil {
+			return nil, mapToolError(err, "search")
+		}
 	}
 	if len(connections) == 0 {
 		return nil, &Error{Code: "app_not_connected", Message: "No active delegated connected app matches this search"}
@@ -676,7 +834,7 @@ func (s *Service) executeWithAttribution(
 	var execution composio.ToolExecution
 	if selection != nil {
 		execution, err = selection.ExecuteTool(
-			ctx, connection.UpstreamConnectionID,
+			withRouteWritePolicy(ctx, writePolicy), connection.UpstreamConnectionID,
 			input.ToolSlug, input.ToolVersion, input.Arguments,
 		)
 	} else {
@@ -788,12 +946,19 @@ func (s *Service) authorizeExecutionWithDetails(ctx context.Context, token strin
 	connection, err := s.connections.LockGrantedAgentToolConnectionInTx(ctx, tx, authorization.AgentActorID, authorization.TenantID, connectionID)
 	resolveVirtual := false
 	var sponsorAccountID string
-	if errors.Is(err, externalsource.ErrNotFound) && len(s.nativeSelectors) > 0 && authorization.Principal != nil {
+	var grantStates map[string]virtualAppGrantState
+	if errors.Is(err, externalsource.ErrNotFound) && len(s.nativeSelectors) > 0 && authorization.Principal != nil && virtualNativeEligibleForAgent(authorization.Principal.AgentType) {
 		sponsorAccountID, err = s.lookupSponsorAccountInTx(ctx, tx, authorization.TenantID, authorization.SponsorActorID)
 		if err != nil {
 			return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", err
 		}
-		resolveVirtual = sponsorAccountID != ""
+		if sponsorAccountID != "" {
+			grantStates, err = lookupVirtualAppGrantStatesInTx(ctx, tx, authorization.TenantID, authorization.AgentActorID)
+			if err != nil {
+				return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", err
+			}
+			resolveVirtual = true
+		}
 	} else if err != nil {
 		return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", mapToolError(err, "execute")
 	}
@@ -808,6 +973,11 @@ func (s *Service) authorizeExecutionWithDetails(ctx context.Context, token strin
 		if !ok {
 			return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", mapToolError(externalsource.ErrNotFound, "execute")
 		}
+		allowed, policy := resolveVirtualNativeGrantPolicy(authorization.Principal.AgentType, grantStates[virtualConn.AppKey])
+		if !allowed {
+			return externalsource.AgentToolConnection{}, ExternalAttribution{}, "", mapToolError(externalsource.ErrNotFound, "execute")
+		}
+		virtualConn.WritePolicy = policy
 		connection = virtualConn
 	}
 	attribution, err := s.resolveExecutionAttribution(ctx, authorization)

@@ -712,4 +712,16 @@ func TestRPCBridgeAuditHardeningRedirectPathTraversalSecretKeysAndDraftAttachmen
 	if strings.Contains(snap.LastError, rawTok) {
 		t.Fatalf("toSnapshot leaked refresh token in LastError: %q", snap.LastError)
 	}
+
+	// 9. normalizeArgumentsForDaemonAction copies non-empty message_body/html_body aliases when body_text and body are blank.
+	normalized := normalizeArgumentsForDaemonAction(ActionGmailCreateDraft, map[string]any{
+		"to":           "bob@example.test",
+		"subject":      "Alias test",
+		"body_text":    "   ",
+		"body":         "",
+		"message_body": "Real body\n\nasked by Alice via OpsBot",
+	})
+	if got, _ := normalized["body"].(string); got != "Real body\n\nasked by Alice via OpsBot" {
+		t.Fatalf("normalizeArgumentsForDaemonAction did not promote non-empty message_body when body/body_text blank: %+v", normalized)
+	}
 }

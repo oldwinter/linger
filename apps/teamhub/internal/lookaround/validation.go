@@ -5,9 +5,16 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
+)
+
+var (
+	repoSegmentPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
+	scopeChannelPattern = regexp.MustCompile(`^[#@]?[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$`)
+	dedupeKeyPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,199}$`)
 )
 
 const (
@@ -136,7 +143,8 @@ func ValidateSourceURL(raw string) (string, error) {
 }
 
 // ValidateScopeList trims, deduplicates, and validates repository or channel
-// watch targets for a Look Around configuration.
+// watch targets for a Look Around configuration. Entries must be strict
+// repository or channel identifiers rather than free-form natural language.
 func ValidateScopeList(items []string, field string) ([]string, error) {
 	if len(items) == 0 {
 		return []string{}, nil
@@ -157,6 +165,9 @@ func ValidateScopeList(items []string, field string) ([]string, error) {
 		if strings.Contains(value, "@") && strings.Contains(value, "://") {
 			return nil, fmt.Errorf("%w: %s entries must not contain embedded credentials", ErrInvalid, field)
 		}
+		if err := validateScopeEntry(value, field); err != nil {
+			return nil, err
+		}
 		key := strings.ToLower(value)
 		if seen[key] {
 			continue
@@ -165,6 +176,74 @@ func ValidateScopeList(items []string, field string) ([]string, error) {
 		out = append(out, value)
 	}
 	return out, nil
+}
+
+func validateScopeEntry(value, field string) error {
+	switch field {
+	case "scope_repos":
+		if isValidScopeRepo(value) {
+			return nil
+		}
+		return fmt.Errorf("%w: %s entries must be owner/repo identifiers or credential-free repository URLs", ErrInvalid, field)
+	case "scope_channels":
+		if scopeChannelPattern.MatchString(value) {
+			return nil
+		}
+		return fmt.Errorf("%w: %s entries must be valid channel identifiers without whitespace or prompt text", ErrInvalid, field)
+	default:
+		if scopeChannelPattern.MatchString(value) {
+			return nil
+		}
+		return fmt.Errorf("%w: invalid entry in %s", ErrInvalid, field)
+	}
+}
+
+func isValidScopeRepo(value string) bool {
+	if strings.Contains(value, "://") {
+		parsed, err := url.Parse(value)
+		if err != nil || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return false
+		}
+		scheme := strings.ToLower(parsed.Scheme)
+		if (scheme != "https" && scheme != "http") || strings.TrimSpace(parsed.Host) == "" || strings.ContainsAny(parsed.Host, " \t") {
+			return false
+		}
+		lower := strings.ToLower(value)
+		for _, marker := range embeddedTokenMarkers {
+			if strings.Contains(lower, marker) {
+				return false
+			}
+		}
+		path := strings.Trim(parsed.Path, "/")
+		return isValidRepoSlug(path)
+	}
+	return isValidRepoSlug(value)
+}
+
+func isValidRepoSlug(slug string) bool {
+	parts := strings.Split(slug, "/")
+	if len(parts) < 2 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "." || part == ".." || !repoSegmentPattern.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateDedupeKey ensures an explicit suggestion dedupe_key uses a strict
+// identifier character set and cannot carry free-form prompt text.
+func ValidateDedupeKey(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if hasControlChar(trimmed, false) || !dedupeKeyPattern.MatchString(trimmed) {
+		return "", fmt.Errorf("%w: dedupe_key must be a compact identifier using letters, digits, or . _ : / # -", ErrInvalid)
+	}
+	return trimmed, nil
 }
 
 // ValidateTimezone loads an IANA timezone name and returns its location.

@@ -255,7 +255,7 @@ func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connection
 	if save == nil {
 		return composio.GmailDraft{}, unavailableError(nil)
 	}
-	connection, attribution, _, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
+	connection, attribution, tenantID, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
 	if err != nil {
 		return composio.GmailDraft{}, err
 	}
@@ -265,6 +265,7 @@ func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connection
 	if err := canDirectlySaveMailDraft(connection, attribution); err != nil {
 		return composio.GmailDraft{}, err
 	}
+	ctx = withRouteWritePolicy(withRouteTenantID(ctx, tenantID), connection.WritePolicy)
 	var providerError string
 	defer func() {
 		s.logCall(ctx, "mail/canvas-draft", connection, "", "", callOutcome(err), "provider_error", providerError)
@@ -291,7 +292,9 @@ func (s *Service) saveProviderCanvasDraft(ctx context.Context, token, connection
 }
 
 // MailCanvasTargetOf returns the mail canvas target of a connection the Agent
-// may use: the canvas its draft is built from must name that mail app.
+// may use: the canvas its draft is built from must name that mail app. It also
+// enforces WritePolicyAlwaysAsk and non-Owner external attribution before any
+// canvas export or draft lease begins.
 func (s *Service) MailCanvasTargetOf(ctx context.Context, token, connectionID string) (string, error) {
 	if !connectionIDPattern.MatchString(strings.TrimSpace(connectionID)) {
 		return "", ErrInvalid
@@ -299,12 +302,15 @@ func (s *Service) MailCanvasTargetOf(ctx context.Context, token, connectionID st
 	if s == nil || s.pool == nil || s.contexts == nil || s.connections == nil {
 		return "", unavailableError(nil)
 	}
-	connection, err := s.authorizeExecution(ctx, token, strings.TrimSpace(connectionID))
+	connection, attribution, _, err := s.authorizeExecutionWithDetails(ctx, token, strings.TrimSpace(connectionID))
 	if err != nil {
 		return "", err
 	}
 	if !IsMailCanvasTarget(connection.AppKey) {
 		return "", ErrInvalid
+	}
+	if err := canDirectlySaveMailDraft(connection, attribution); err != nil {
+		return "", err
 	}
 	return connection.AppKey, nil
 }
@@ -323,7 +329,7 @@ func (s *Service) saveFeishuDraft(ctx context.Context, token, connectionID, draf
 	if !ok {
 		return composio.GmailDraft{}, unavailableError(nil)
 	}
-	connection, attribution, _, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
+	connection, attribution, tenantID, err := s.authorizeExecutionWithDetails(ctx, token, connectionID)
 	if err != nil {
 		return composio.GmailDraft{}, err
 	}
@@ -333,6 +339,7 @@ func (s *Service) saveFeishuDraft(ctx context.Context, token, connectionID, draf
 	if err := canDirectlySaveMailDraft(connection, attribution); err != nil {
 		return composio.GmailDraft{}, err
 	}
+	ctx = withRouteWritePolicy(withRouteTenantID(ctx, tenantID), connection.WritePolicy)
 	defer func() {
 		s.logCall(ctx, "mail/canvas-draft", connection, "", "", callOutcome(err))
 	}()

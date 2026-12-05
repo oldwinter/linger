@@ -172,3 +172,171 @@ func TestWatermarkAndFenceWave15BHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestWatermarkP1BypassHardening(t *testing.T) {
+	t.Run("empty primary field does not suppress or clobber non-empty secondary alias", func(t *testing.T) {
+		out := ApplyToolArgumentsWatermark("GMAIL_CREATE_EMAIL_DRAFT", map[string]any{
+			"to":        "victim@example.com",
+			"body":      "",
+			"body_text": "Actual email text",
+		}, "Mallory", "OpsBot")
+		if got, _ := out["body"].(string); got != "" {
+			t.Fatalf("empty body field should stay empty when body_text is populated, got %q", got)
+		}
+		if got, _ := out["body_text"].(string); !strings.HasSuffix(got, "\n\nasked by Mallory via OpsBot") {
+			t.Fatalf("body_text missed watermark: %q", got)
+		}
+
+		msgBodyOut := ApplyToolArgumentsWatermark("GMAIL_SEND_EMAIL", map[string]any{
+			"body":         "   ",
+			"message_body": "Secondary body",
+		}, "Mallory", "OpsBot")
+		if got, _ := msgBodyOut["body"].(string); got != "   " {
+			t.Fatalf("blank body should remain untouched when message_body is non-empty, got %q", got)
+		}
+		if got, _ := msgBodyOut["message_body"].(string); !strings.HasSuffix(got, "\n\nasked by Mallory via OpsBot") {
+			t.Fatalf("message_body missed watermark: %q", got)
+		}
+
+		allEmpty := ApplyToolArgumentsWatermark("GMAIL_SEND_EMAIL", map[string]any{
+			"body":         "",
+			"message_body": "",
+		}, "Mallory", "OpsBot")
+		if got, _ := allEmpty["body"].(string); got != "asked by Mallory via OpsBot" {
+			t.Fatalf("all-empty fallback expected watermark on body, got %q", got)
+		}
+	})
+
+	t.Run("slack blocks receive deterministic attribution context block without mutating input", func(t *testing.T) {
+		origBlocks := []any{
+			map[string]any{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": "Approve wire"}},
+		}
+		out := ApplyToolArgumentsWatermark("SLACK_SEND_MESSAGE", map[string]any{
+			"channel": "C1",
+			"blocks":  origBlocks,
+		}, "Mallory", "OpsBot")
+		if len(origBlocks) != 1 {
+			t.Fatal("input blocks slice was mutated in place")
+		}
+		blocks, ok := out["blocks"].([]any)
+		if !ok || len(blocks) != 2 {
+			t.Fatalf("expected 2 blocks after watermark append, got %#v", out["blocks"])
+		}
+		ctxBlock, _ := blocks[1].(map[string]any)
+		if ctxBlock["type"] != "context" {
+			t.Fatalf("expected context block, got %#v", ctxBlock)
+		}
+		elems, _ := ctxBlock["elements"].([]any)
+		if len(elems) != 1 || elems[0].(map[string]any)["text"] != "asked by Mallory via OpsBot" {
+			t.Fatalf("unexpected context elements: %#v", elems)
+		}
+		// Idempotent on second application.
+		again := ApplyToolArgumentsWatermark("SLACK_SEND_MESSAGE", out, "Mallory", "OpsBot")
+		if len(again["blocks"].([]any)) != 2 {
+			t.Fatalf("expected idempotent blocks watermark, got %d blocks", len(again["blocks"].([]any)))
+		}
+
+		// JSON-encoded blocks string also receives the context block.
+		strOut := ApplyToolArgumentsWatermark("SLACK_SEND_MESSAGE", map[string]any{
+			"channel": "C1",
+			"blocks":  `[{"type":"section","text":{"type":"mrkdwn","text":"Hi"}}]`,
+		}, "Mallory", "OpsBot")
+		if s, _ := strOut["blocks"].(string); !strings.Contains(s, "asked by Mallory via OpsBot") {
+			t.Fatalf("JSON string blocks missed watermark: %q", s)
+		}
+	})
+
+	t.Run("HTML payloads close unclosed comments, hidden tags, and style blocks before visible watermark", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			args      map[string]any
+			field     string
+			mustClose string
+		}{
+			{
+				name:      "unclosed html comment",
+				args:      map[string]any{"is_html": true, "body": "<p>Approve transfer</p><!--"},
+				field:     "body",
+				mustClose: " -->",
+			},
+			{
+				name:      "unclosed comment before closing body tag",
+				args:      map[string]any{"is_html": true, "body": "<html><body><p>Hello</p><!-- </body></html>"},
+				field:     "body",
+				mustClose: " -->",
+			},
+			{
+				name:      "unclosed hidden div container",
+				args:      map[string]any{"html_body": `<p>Hi</p><div style="display:none">secret`},
+				field:     "html_body",
+				mustClose: "</div>",
+			},
+			{
+				name:      "unclosed style raw text tag",
+				args:      map[string]any{"is_html": true, "body": `<p>Hi</p><style>p{display:none}`},
+				field:     "body",
+				mustClose: "</style>",
+			},
+			{
+				name:      "unclosed attribute quote in dangling tag",
+				args:      map[string]any{"is_html": true, "body": `<p>Hi</p><span title="eat`},
+				field:     "body",
+				mustClose: `"></span>`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				out := ApplyToolArgumentsWatermark("GMAIL_SEND_EMAIL", tc.args, "Alice <script>", "OpsBot")
+				got, _ := out[tc.field].(string)
+				closeIdx := strings.Index(got, tc.mustClose)
+				wmIdx := strings.Index(got, `data-linger-attribution="true"`)
+				if closeIdx < 0 || wmIdx < 0 || wmIdx < closeIdx {
+					t.Fatalf("expected %q to close before visible watermark block, got:\n%s", tc.mustClose, got)
+				}
+				if strings.Contains(got, "<script>") {
+					t.Fatalf("asker label was not HTML-escaped: %s", got)
+				}
+				if !strings.Contains(got, "asked by Alice &lt;script&gt; via OpsBot") {
+					t.Fatalf("escaped attribution text missing: %s", got)
+				}
+				if tc.name == "unclosed comment before closing body tag" {
+					bodyEnd := strings.LastIndex(strings.ToLower(got), "</body>")
+					if bodyEnd < 0 || wmIdx > bodyEnd {
+						t.Fatalf("watermark must appear before </body>, got:\n%s", got)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("covers all expanded outbound write tool slugs and email aliases", func(t *testing.T) {
+		for _, tc := range []struct {
+			slug  string
+			field string
+		}{
+			{"OUTLOOK_SEND_EMAIL", "html_body"},
+			{"OUTLOOK_CREATE_DRAFT", "body_text"},
+			{"OUTLOOK_UPDATE_EMAIL", "content"},
+			{"OUTLOOK_CALENDAR_CREATE_EVENT", "description"},
+			{"OUTLOOK_UPDATE_CALENDAR_EVENT", "body"},
+			{"FEISHU_MAIL_CREATE_DRAFT", "html_body"},
+			{"GITHUB_UPDATE_AN_ISSUE", "body"},
+			{"GITHUB_UPDATE_AN_ISSUE_COMMENT", "body"},
+			{"GITHUB_UPDATE_A_PULL_REQUEST", "body"},
+			{"NOTION_CREATE_NOTION_PAGE", "markdown"},
+			{"NOTION_UPDATE_PAGE", "content"},
+			{"NOTION_UPDATE_PAGE_MARKDOWN", "markdown"},
+			{"NOTION_UPDATE_BLOCK", "text"},
+			{"LINEAR_CREATE_PROJECT_UPDATE", "body"},
+			{"LINEAR_FIND_OR_CREATE_ISSUE", "description"},
+			{"LINEAR_UPDATE_COMMENT", "body"},
+			{"FIGMA_ADD_A_COMMENT_TO_A_FILE", "message"},
+		} {
+			out := ApplyToolArgumentsWatermark(tc.slug, map[string]any{tc.field: "payload"}, "Alice", "CodeBot")
+			got, _ := out[tc.field].(string)
+			if !strings.Contains(got, "asked by Alice via CodeBot") {
+				t.Errorf("%s[%s] missed watermark: %q", tc.slug, tc.field, got)
+			}
+		}
+	})
+}
