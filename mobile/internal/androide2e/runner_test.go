@@ -42,6 +42,8 @@ type fakeADBRunner struct {
 	processRunning                bool
 	shiftScanButtonOnRevokedTap   bool
 	scanButtonShifted             bool
+	blackPNG                      []byte
+	transientBlackScreencapsLeft  int
 }
 
 func newFakeADBRunner(t *testing.T, gw *Gateway) *fakeADBRunner {
@@ -63,9 +65,20 @@ func newFakeADBRunner(t *testing.T, gw *Gateway) *fakeADBRunner {
 	if err := png.Encode(&buf, img); err != nil {
 		t.Fatalf("encode png: %v", err)
 	}
+	var blackBuf bytes.Buffer
+	blackImg := image.NewNRGBA(image.Rect(0, 0, 400, 800))
+	for y := 0; y < 800; y++ {
+		for x := 0; x < 400; x++ {
+			blackImg.SetNRGBA(x, y, color.NRGBA{0, 0, 0, 255})
+		}
+	}
+	if err := png.Encode(&blackBuf, blackImg); err != nil {
+		t.Fatalf("encode black png: %v", err)
+	}
 	return &fakeADBRunner{
 		screen:         "connect",
 		validPNG:       buf.Bytes(),
+		blackPNG:       blackBuf.Bytes(),
 		gw:             gw,
 		processRunning: true,
 	}
@@ -98,7 +111,16 @@ func (f *fakeADBRunner) Run(ctx context.Context, name string, args ...string) ([
 		}
 		return []byte("12-04 01:20:00.000  5001  5001 I mygo    : ready\n"), nil
 	case "exec-out":
-		return f.validPNG, nil
+		f.mu.Lock()
+		if f.transientBlackScreencapsLeft > 0 {
+			f.transientBlackScreencapsLeft--
+			out := f.blackPNG
+			f.mu.Unlock()
+			return out, nil
+		}
+		out := f.validPNG
+		f.mu.Unlock()
+		return out, nil
 	case "shell":
 		return f.handleShell(ctx, strings.Join(args[1:], " "))
 	default:
@@ -756,6 +778,46 @@ func TestRunnerCameraPermissionsRetapsScanQROnLayoutShift(t *testing.T) {
 	}
 	if camStep == nil || camStep.Metrics["permission_dialog_observed"] != "true" {
 		t.Fatalf("expected retap after layout shift to trigger permission dialog, got %+v", camStep)
+	}
+}
+
+func TestCaptureAndVerifyRetriesTransientBlackSurfaceSwapFrame(t *testing.T) {
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.transientBlackScreencapsLeft = 2 // First 2 frames are transient all-black during SurfaceView/CameraX attach.
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-black-retry")
+	if err := os.MkdirAll(artifactsDir, 0o755); err != nil {
+		t.Fatalf("mkdir artifacts: %v", err)
+	}
+	r := NewRunner(Config{ArtifactsDir: artifactsDir}, fakeADB, nil)
+	r.SettleDelay = 5 * time.Millisecond
+
+	paths, stats, err := r.captureAndVerify(context.Background(), "02b-camera-granted-tap", `<hierarchy rotation="0"/>`)
+	if err != nil {
+		t.Fatalf("expected captureAndVerify to recover from transient black swap frames, got: %v", err)
+	}
+	if len(paths) != 2 || stats.ColorBuckets < 3 {
+		t.Fatalf("unexpected paths/stats: paths=%v stats=%+v", paths, stats)
+	}
+}
+
+func TestCaptureAndVerifyFailsOnPersistentBlackFrame(t *testing.T) {
+	fakeADB := newFakeADBRunner(t, nil)
+	fakeADB.transientBlackScreencapsLeft = 10 // Persistent all-black surface must still fail visual sanity check.
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-black-fail")
+	if err := os.MkdirAll(artifactsDir, 0o755); err != nil {
+		t.Fatalf("mkdir artifacts: %v", err)
+	}
+	r := NewRunner(Config{ArtifactsDir: artifactsDir}, fakeADB, nil)
+	r.SettleDelay = 5 * time.Millisecond
+
+	paths, _, err := r.captureAndVerify(context.Background(), "02b-camera-granted-tap", `<hierarchy rotation="0"/>`)
+	if err == nil || !strings.Contains(err.Error(), "all-black") {
+		t.Fatalf("expected persistent all-black failure, got: %v", err)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("expected failure diagnostic xml+png archived, got: %v", paths)
 	}
 }
 

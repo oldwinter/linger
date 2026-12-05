@@ -442,12 +442,21 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 					return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("tap Scan QR (granted state): %w", err)
 				}
 
-				// Wait briefly for the live QR scanner overlay to mount (or stay on hub in stub builds),
+				// Wait for the live QR scanner overlay to mount (or stay on hub in stub builds),
 				// ignoring transient dump errors and mid-transition empty accessibility trees.
+				// On SwiftShader emulators, attaching CameraX PreviewView under MyGo's
+				// translucent SurfaceView hole can take 14-20s for the first committed frame.
+				grantedOverlayWait := r.SettleDelay * 30
+				if grantedOverlayWait < 10*time.Millisecond {
+					grantedOverlayWait = 10 * time.Millisecond
+				}
+				if grantedOverlayWait > 22*time.Second {
+					grantedOverlayWait = 22 * time.Second
+				}
 				var nodesAfterGrantedTap []UINode
 				var xmlAfterGrantedTap string
 				grantedLayoutRetries := 0
-				overlayDeadline := time.Now().Add(uiWait)
+				overlayDeadline := time.Now().Add(grantedOverlayWait)
 				for {
 					r.sleep(ctx, r.PollInterval)
 					nodes, rawXML, dumpErr := r.dumpNodes(ctx)
@@ -1075,23 +1084,48 @@ func (r *Runner) captureAndVerify(ctx context.Context, name, rawXML string) ([]s
 	var paths []string
 	if strings.TrimSpace(rawXML) != "" {
 		xmlPath := filepath.Join(r.Cfg.ArtifactsDir, name+".xml")
-		if err := os.WriteFile(xmlPath, []byte(rawXML), 0o644); err == nil {
+		if err := os.WriteFile(xmlPath, []byte(rawXML), 0o600); err == nil {
 			paths = append(paths, xmlPath)
 		}
 	}
-	pngBytes, err := r.ADB.ScreencapPNG(ctx)
-	if err != nil {
-		return paths, ScreenshotStats{}, fmt.Errorf("capture screenshot %s: %w", name, err)
-	}
+	const maxVisualAttempts = 5
 	pngPath := filepath.Join(r.Cfg.ArtifactsDir, name+".png")
-	if err := os.WriteFile(pngPath, pngBytes, 0o644); err != nil {
-		return paths, ScreenshotStats{}, fmt.Errorf("write screenshot %s: %w", pngPath, err)
+	var (
+		lastPNG   []byte
+		lastStats ScreenshotStats
+		lastErr   error
+	)
+	for attempt := 0; attempt < maxVisualAttempts; attempt++ {
+		if attempt > 0 {
+			if ctx.Err() != nil {
+				break
+			}
+			r.sleep(ctx, r.SettleDelay)
+		}
+		pngBytes, err := r.ADB.ScreencapPNG(ctx)
+		if err != nil {
+			lastErr = fmt.Errorf("capture screenshot %s: %w", name, err)
+			continue
+		}
+		lastPNG = pngBytes
+		stats, inspectErr := InspectScreenshotPNG(pngBytes)
+		lastStats = stats
+		if inspectErr == nil {
+			if err := os.WriteFile(pngPath, pngBytes, 0o600); err != nil {
+				return paths, stats, fmt.Errorf("write screenshot %s: %w", pngPath, err)
+			}
+			paths = append(paths, pngPath)
+			return paths, stats, nil
+		}
+		// SurfaceFlinger can briefly return a transient blank/all-black frame while a
+		// translucent SurfaceView or CameraX TextureView attaches and swaps EGL
+		// buffers; retry before concluding the screen is genuinely stuck blank.
+		lastErr = fmt.Errorf("screenshot %s failed visual sanity check: %w", name, inspectErr)
 	}
-	paths = append(paths, pngPath)
-
-	stats, err := InspectScreenshotPNG(pngBytes)
-	if err != nil {
-		return paths, stats, fmt.Errorf("screenshot %s failed visual sanity check: %w", name, err)
+	if len(lastPNG) > 0 {
+		if err := os.WriteFile(pngPath, lastPNG, 0o600); err == nil {
+			paths = append(paths, pngPath)
+		}
 	}
-	return paths, stats, nil
+	return paths, lastStats, lastErr
 }
