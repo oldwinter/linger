@@ -111,6 +111,12 @@ export const loadConfig = (
   if (!["", "/"].includes(new URL(config.livekitUrl).pathname)) {
     throw new Error("LIVEKIT_URL is invalid");
   }
+  validateLiveKitCredentials(
+    config.livekitUrl,
+    config.livekitApiKey,
+    config.livekitApiSecret,
+    env.WEB_PUBLIC_ORIGIN?.trim(),
+  );
   validateUrl(config.teamhubBaseUrl, ["http:", "https:"], "TEAMHUB_BASE_URL");
   validateUrl(
     config.nodeServicesInternalUrl,
@@ -156,6 +162,12 @@ export function loadBridgeConfig(
     token,
   };
   validateUrl(config.livekitUrl, ["ws:", "wss:"], "LIVEKIT_URL");
+  validateLiveKitCredentials(
+    config.livekitUrl,
+    config.livekitApiKey,
+    config.livekitApiSecret,
+    env.WEB_PUBLIC_ORIGIN?.trim(),
+  );
   return config;
 }
 
@@ -203,6 +215,37 @@ const validateUrl = (raw: string, protocols: string[], name: string) => {
     url.hash
   ) {
     throw new Error(`${name} is invalid`);
+  }
+};
+
+const isLoopbackOrigin = (raw: string): boolean => {
+  const url = new URL(raw);
+  const host = url.hostname.replace(/^\[|\]$/gu, "").toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1";
+};
+
+const validateLiveKitCredentials = (
+  livekitUrl: string,
+  apiKey: string,
+  apiSecret: string,
+  webPublicOrigin?: string,
+) => {
+  let nonLoopback = !isLoopbackOrigin(livekitUrl);
+  if (!nonLoopback && webPublicOrigin) {
+    try {
+      nonLoopback = !isLoopbackOrigin(webPublicOrigin);
+    } catch {
+      nonLoopback = true;
+    }
+  }
+  if (
+    nonLoopback &&
+    (apiKey === livekitDefaults.LIVEKIT_API_KEY ||
+      apiSecret === livekitDefaults.LIVEKIT_API_SECRET)
+  ) {
+    throw new Error(
+      "LIVEKIT_API_KEY and LIVEKIT_API_SECRET must not use the public development defaults when LIVEKIT_URL or WEB_PUBLIC_ORIGIN is not loopback",
+    );
   }
 };
 
