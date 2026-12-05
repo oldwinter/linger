@@ -2,6 +2,9 @@ package shell_test
 
 import (
 	"context"
+	"image"
+	"net"
+	"net/url"
 	"testing"
 	"time"
 
@@ -365,5 +368,152 @@ func TestShellTerminalDetailSingleBackNavigationCleansUpAttach(t *testing.T) {
 	tt.Frame()
 	if appShell.Terminals().HasActiveAttach() {
 		t.Fatal("expected switching away from TabLive to stop background terminal attach stream")
+	}
+}
+
+func distinctRGBColorsInRegion(img *image.RGBA, x0, y0, x1, y1 int) int {
+	if img == nil {
+		return 0
+	}
+	b := img.Bounds()
+	if x0 < b.Min.X {
+		x0 = b.Min.X
+	}
+	if y0 < b.Min.Y {
+		y0 = b.Min.Y
+	}
+	if x1 > b.Max.X {
+		x1 = b.Max.X
+	}
+	if y1 > b.Max.Y {
+		y1 = b.Max.Y
+	}
+	seen := make(map[uint32]struct{}, 64)
+	for y := y0; y < y1; y += 2 {
+		for x := x0; x < x1; x += 2 {
+			c := img.RGBAAt(x, y)
+			key := uint32(c.R)<<16 | uint32(c.G)<<8 | uint32(c.B)
+			seen[key] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+func TestShellMoreTabFirstFrameAfterPairingHasVisibleNonBlankBody(t *testing.T) {
+	// Reproduces CI Run 47508785680: cold launch renders TabMore at /more/connect,
+	// deep-link pairing fires OnConnected and switches to TabRooms, and after
+	// sweeping Rooms -> Live -> Work -> Library -> More, Frame 1 of TabMore must
+	// immediately paint /more at full opacity (never an Opacity(0.0) blank body
+	// or stale /more/connect -> /more cross-fade animation).
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	for _, tc := range []struct {
+		name         string
+		reduceMotion bool
+	}{
+		{name: "reduce_motion_android_e2e", reduceMotion: true},
+		{name: "standard_motion", reduceMotion: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, err := testutil.NewFakeServer(true)
+			if err != nil {
+				t.Fatalf("NewFakeServer: %v", err)
+			}
+			srv.SeedAllFixtures()
+			defer srv.Close()
+
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatalf("parse srv.URL: %v", err)
+			}
+			host, portStr, err := net.SplitHostPort(u.Host)
+			if err != nil {
+				t.Fatalf("split host port: %v", err)
+			}
+			pairURI := "lingerx://pair?v=1&host=" + host + "&port=" + portStr + "&tls=1&fp=" + srv.Fingerprint + "&code=" + srv.PairCode + "&name=Android+E2E+Gateway"
+
+			cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			_ = cfgStore.SetPreferences(config.AppPreferences{Theme: config.ThemeLight, Language: config.LanguageEN})
+			store := state.NewAppStore(state.Options{
+				ConfigStore: cfgStore,
+				DataDir:     t.TempDir(),
+			})
+			defer store.Disconnect()
+
+			appShell := shell.New(store, func() bool { return false })
+			defer appShell.Close()
+
+			vp := testutil.StandardMobileViewports[1]
+			tt := testutil.NewPhoneTester(appShell.View, vp)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: tc.reduceMotion})
+
+			// 1. Cold launch renders TabMore at /more/connect.
+			tt.Frame()
+			if store.Snapshot().ActiveTab != state.TabMore || store.Routers[state.TabMore].Path() != "/more/connect" {
+				t.Fatalf("expected unpaired cold launch on TabMore /more/connect, got tab=%v path=%q",
+					store.Snapshot().ActiveTab, store.Routers[state.TabMore].Path())
+			}
+
+			// 2. Deliver pairing deep link and tap Pair Link so connectHub's OnConnected callback runs.
+			store.SetPendingPairURI(pairURI)
+			tt.Frame()
+			if err := tt.Click("Pair Link"); err != nil {
+				t.Fatalf("click Pair Link: %v (texts=%v)", err, tt.Texts())
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				tt.Frame()
+				snap := store.Snapshot()
+				if snap.ActiveTab == state.TabRooms && snap.Phase == state.PhaseConnected {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			if snap := store.Snapshot(); snap.ActiveTab != state.TabRooms || snap.Phase != state.PhaseConnected {
+				t.Fatalf("expected connected TabRooms after deep-link pairing, got tab=%v phase=%v", snap.ActiveTab, snap.Phase)
+			}
+
+			// 3. Sweep Rooms -> Live -> Work -> Library.
+			for _, tab := range []int{state.TabLive, state.TabWork, state.TabLibrary} {
+				store.SetActiveTab(tab)
+				tt.Frame()
+			}
+
+			// 4. Switch to TabMore and inspect the VERY FIRST FRAME (no Advance!).
+			store.SetActiveTab(state.TabMore)
+			tt.Frame()
+
+			if got := store.Routers[state.TabMore].Path(); got != "/more" {
+				t.Fatalf("expected TabMore route /more, got %q", got)
+			}
+			if !tt.HasText("Manage Hosts / Pair New Desktop") || !tt.HasText("My Rules & Shadow Review") {
+				t.Fatalf("expected More overview content on first frame, texts=%v", tt.Texts())
+			}
+			if tt.FramePending() {
+				t.Fatalf("expected no stale router cross-fade AnimationFrame pending on TabMore first frame (reduceMotion=%v)", tc.reduceMotion)
+			}
+			bodyColors := distinctRGBColorsInRegion(tt.Image(), 20, vp.Height*25/100, vp.Width-20, vp.Height*75/100)
+			if bodyColors < 8 {
+				t.Fatalf("expected painted non-blank More body pixels on first frame (got %d distinct RGB colors; Opacity(0.0) blank frame regression?)", bodyColors)
+			}
+
+			// 5. Under ReduceMotion (Android --disable-animations), even an in-tab route change
+			//    must disable Router cross-fade transitions so Frame 1 is non-blank and idle.
+			if tc.reduceMotion {
+				appShell.OpenConnect()
+				tt.Frame()
+				if tt.FramePending() {
+					t.Fatal("expected no router cross-fade AnimationFrame pending on in-tab Push under ReduceMotion")
+				}
+				if !tt.HasText("Saved Desktop & Remote Hosts") || !tt.HasText("Appearance & Language") {
+					t.Fatalf("expected Connect Hub visible on Frame 1 under ReduceMotion, texts=%v", tt.Texts())
+				}
+				connectColors := distinctRGBColorsInRegion(tt.Image(), 20, vp.Height*25/100, vp.Width-20, vp.Height*75/100)
+				if connectColors < 8 {
+					t.Fatalf("expected non-blank Connect body on Frame 1 under ReduceMotion, got %d colors", connectColors)
+				}
+			}
+		})
 	}
 }

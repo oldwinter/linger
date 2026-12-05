@@ -106,7 +106,11 @@ func New(store *state.AppStore, systemDark func() bool) *Shell {
 	s.connectHub.SetOnConnected(func(toastMsg string) {
 		s.resetScreensForHostChange()
 		if s.store.Routers[state.TabMore].Path() != "/more" {
-			s.store.Routers[state.TabMore].Replace("/more")
+			// Replace with a fresh router so switching back to TabMore later renders
+			// /more immediately at full opacity instead of replaying a stale
+			// /more/connect -> /more cross-fade (Opacity(0.0) blank frame + offscreen
+			// group layer compositing) on the first frame after returning to TabMore.
+			s.store.Routers[state.TabMore] = ui.NewRouter("/more")
 		}
 		s.store.SetActiveTab(state.TabRooms)
 		if toastMsg != "" {
@@ -798,6 +802,11 @@ func (s *Shell) View(c *ui.Context) {
 				// stateful scroll/swipe handles during router push/pop animations.
 				s.roomsCtl.ViewSplitPane(c, router, snap, m)
 				return
+			}
+			if c.Preferences().ReduceMotion {
+				router.Transition = ui.TransitionNone
+			} else {
+				router.Transition = ui.TransitionAuto
 			}
 			router.View(c, func(r *ui.Route) {
 				switch activeTab {
