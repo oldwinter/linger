@@ -1,5 +1,7 @@
 import { serviceCredential } from "@linger/service-kit/node";
 
+import { assertLoopbackEndpoint } from "./local-companion/loopback.js";
+import { DEFAULT_LOCAL_TTS_ENDPOINT_URL } from "./local-companion/voice-clone.js";
 import { providerProxy, type ProviderProxy } from "./provider-proxy.js";
 
 export interface VoiceRuntimeConfig {
@@ -176,6 +178,9 @@ export interface VoiceCompanionWorkerConfig {
   token: string;
   storageDir: string;
   asrEndpointUrl: string;
+  ttsEndpointUrl: string;
+  llmEndpointUrl?: string;
+  llmModel: string;
 }
 
 /**
@@ -194,11 +199,28 @@ export function loadCompanionConfig(
     env.VOICE_LOCAL_ASR_URL?.trim() ||
     "http://127.0.0.1:18771/v1/audio/transcriptions";
   validateUrl(asrEndpointUrl, ["http:", "https:"], "VOICE_LOCAL_ASR_URL");
+  assertLoopbackEndpoint(asrEndpointUrl, { label: "VOICE_LOCAL_ASR_URL" });
+
+  const ttsEndpointUrl =
+    env.VOICE_LOCAL_TTS_URL?.trim() || DEFAULT_LOCAL_TTS_ENDPOINT_URL;
+  validateUrl(ttsEndpointUrl, ["http:", "https:"], "VOICE_LOCAL_TTS_URL");
+  assertLoopbackEndpoint(ttsEndpointUrl, { label: "VOICE_LOCAL_TTS_URL" });
+
+  const llmEndpointUrl = env.VOICE_LOCAL_LLM_URL?.trim() || undefined;
+  if (llmEndpointUrl) {
+    validateUrl(llmEndpointUrl, ["http:", "https:"], "VOICE_LOCAL_LLM_URL");
+    assertLoopbackEndpoint(llmEndpointUrl, { label: "VOICE_LOCAL_LLM_URL" });
+  }
+  const llmModel = env.VOICE_LOCAL_LLM_MODEL?.trim() || "default";
+
   return {
     healthPort: readHealthPort(env),
     token,
     storageDir,
     asrEndpointUrl,
+    ttsEndpointUrl,
+    ...(llmEndpointUrl ? { llmEndpointUrl } : {}),
+    llmModel,
   };
 }
 

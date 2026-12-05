@@ -18,7 +18,16 @@ import {
   type LocalJsonLlmClient,
   type PlaybackState,
 } from "./briefing-podcast.js";
-import { createVoiceCompanionLogger, VoiceCompanionError } from "./loopback.js";
+import {
+  assertLoopbackEndpoint,
+  createVoiceCompanionLogger,
+  VoiceCompanionError,
+} from "./loopback.js";
+import {
+  composeBotFmDjDropText,
+  detectTextLocale,
+  type BotFmDjEventKind,
+} from "./negative-persona.js";
 import {
   MeetingCoachEngine,
   type CoachCard,
@@ -29,6 +38,7 @@ import {
 } from "./meeting-coach.js";
 import {
   MAX_REFERENCE_AUDIO_BYTES,
+  parseWavPcm,
   VOICE_PROFILE_ROLES,
   VoiceCloneRegistry,
   type LocalVoiceCloneTtsAdapter,
@@ -40,11 +50,16 @@ import {
 
 export const VOICE_COMPANION_BASE_PATH = "/v1/voice-companion";
 const MAX_HTTP_BODY_BYTES = Math.ceil(MAX_REFERENCE_AUDIO_BYTES * 1.4) + 65_536;
+export const MAX_TRANSCRIBE_AUDIO_BYTES = 12 * 1024 * 1024;
+export const MAX_TRANSCRIBE_AUDIO_DURATION_SEC = 60;
+export const DEFAULT_BOT_FM_DJ_COOLDOWN_MS = 90_000;
+const DEFAULT_ASR_TRANSCRIBE_TIMEOUT_MS = 30_000;
 
 export interface CompanionHttpRequest {
   readonly method: string;
   readonly path: string;
   readonly query?: Readonly<Record<string, string | undefined>>;
+  readonly headers?: Readonly<Record<string, string | undefined>>;
   readonly body?: unknown;
   readonly requestId?: string;
   readonly authorization?: string;
@@ -61,6 +76,7 @@ export interface VoiceCompanionHealthView {
   readonly localOnly: true;
   readonly cloudUploadBlocked: true;
   readonly asrEndpointHost: string;
+  readonly ttsEndpointHost: string | null;
   readonly llmEndpointHost: string | null;
   readonly voiceProfileCount: number;
   readonly hasActiveBriefing: boolean;
@@ -77,6 +93,9 @@ export interface VoiceCompanionServiceOptions {
   readonly asrEndpointUrl: string;
   readonly llmClient?: LocalJsonLlmClient;
   readonly ttsAdapter?: LocalVoiceCloneTtsAdapter;
+  readonly fetchImpl?: typeof fetch;
+  readonly djCooldownMs?: number;
+  readonly asrTimeoutMs?: number;
   readonly meetingCoachOptions?: Omit<
     MeetingCoachOptions,
     "asrEndpointUrl" | "llmClient" | "logger"
@@ -107,36 +126,37 @@ const generateBriefingBodySchema = z.object({
   anotherMeProfileId: z.string().trim().min(1).nullable().optional(),
   synthesizeAudio: z.boolean().optional(),
   input: z.object({
-    dateLabel: z.string().max(80).optional(),
-    listenerName: z.string().max(80).optional(),
+    dateLabel: z.string().max(120).optional(),
+    listenerName: z.string().max(120).optional(),
+    locale: z.string().max(32).optional(),
     awayRecap: z
       .array(
         z.object({
-          roomName: z.string().min(1).max(120),
-          summary: z.string().min(1).max(600),
+          roomName: z.string().min(1).max(240),
+          summary: z.string().min(1).max(1_000),
           unreadCount: z.number().int().nonnegative().optional(),
-          highlightedBy: z.string().max(80).optional(),
+          highlightedBy: z.string().max(120).optional(),
         }),
       )
       .default([]),
     calendarEvents: z
       .array(
         z.object({
-          title: z.string().min(1).max(160),
+          title: z.string().min(1).max(240),
           startTime: z.string().min(1).max(64),
           endTime: z.string().max(64).optional(),
-          location: z.string().max(120).optional(),
-          attendees: z.array(z.string().max(80)).optional(),
-          notes: z.string().max(400).optional(),
+          location: z.string().max(240).optional(),
+          attendees: z.array(z.string().max(120)).optional(),
+          notes: z.string().max(1_000).optional(),
         }),
       )
       .default([]),
     meetingFollowUps: z
       .array(
         z.object({
-          meetingTitle: z.string().min(1).max(160),
-          action: z.string().min(1).max(400),
-          owner: z.string().max(80).optional(),
+          meetingTitle: z.string().min(1).max(240),
+          action: z.string().min(1).max(1_000),
+          owner: z.string().max(120).optional(),
           dueAt: z.string().max(64).optional(),
           status: z.enum(["open", "blocked", "pending_decision"]).optional(),
         }),
@@ -145,9 +165,9 @@ const generateBriefingBodySchema = z.object({
     pocketNotes: z
       .array(
         z.object({
-          id: z.string().max(80).optional(),
-          title: z.string().max(140).optional(),
-          content: z.string().min(1).max(600),
+          id: z.string().max(128).optional(),
+          title: z.string().max(240).optional(),
+          content: z.string().min(1).max(2_000),
           createdAt: z.string().max(64).optional(),
         }),
       )
@@ -155,8 +175,8 @@ const generateBriefingBodySchema = z.object({
     highlights: z
       .array(
         z.object({
-          source: z.string().min(1).max(120),
-          summary: z.string().min(1).max(500),
+          source: z.string().min(1).max(240),
+          summary: z.string().min(1).max(1_000),
           importance: z.enum(["high", "normal"]).optional(),
         }),
       )
@@ -203,6 +223,102 @@ const coachModeBodySchema = z.object({
 const pinCardBodySchema = z.object({
   pinned: z.boolean(),
 });
+
+const transcribeAudioBodySchema = z.object({
+  audio_wav_base64: z.string().trim().min(44),
+  language: z.string().trim().min(1).max(32).optional(),
+  mime_type: z.string().trim().min(1).max(128).optional(),
+});
+
+const DJ_EVENT_KINDS: readonly [BotFmDjEventKind, ...BotFmDjEventKind[]] = [
+  "idle",
+  "working",
+  "look_around",
+  "needs_you",
+  "error",
+  "waiting_quota",
+  "done",
+  "milestone",
+  "briefing_ack",
+];
+
+const djSpeakBodySchema = z.object({
+  event_kind: z.enum(DJ_EVENT_KINDS),
+  actor_name: z.string().trim().min(1).max(120).optional(),
+  summary: z.string().trim().min(1).max(1_000),
+  locale: z.string().trim().min(1).max(32).optional(),
+  room_name: z.string().trim().min(1).max(240).optional(),
+});
+
+const DJ_COOLDOWN_BYPASS_KINDS: ReadonlySet<BotFmDjEventKind> = new Set([
+  "needs_you",
+  "briefing_ack",
+]);
+
+function parseSingleByteRange(
+  headerValue: string,
+  totalBytes: number,
+): { readonly start: number; readonly end: number } | null {
+  if (totalBytes <= 0) return null;
+  const trimmed = headerValue.trim();
+  if (!/^bytes=/iu.test(trimmed)) return null;
+  const spec = trimmed.slice(6).trim();
+  // RFC 9110 single byte range only (multi-range comma specs are rejected).
+  if (!spec || spec.includes(",")) return null;
+  const match = /^(\d*)-(\d*)$/u.exec(spec);
+  if (!match) return null;
+  const startStr = match[1] ?? "";
+  const endStr = match[2] ?? "";
+  if (!startStr && !endStr) return null;
+
+  if (!startStr) {
+    const suffixLength = Number.parseInt(endStr, 10);
+    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
+      return null;
+    }
+    const start = Math.max(0, totalBytes - suffixLength);
+    return { start, end: totalBytes - 1 };
+  }
+
+  const start = Number.parseInt(startStr, 10);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalBytes) {
+    return null;
+  }
+
+  if (!endStr) {
+    return { start, end: totalBytes - 1 };
+  }
+
+  const rawEnd = Number.parseInt(endStr, 10);
+  if (!Number.isSafeInteger(rawEnd) || rawEnd < start) {
+    return null;
+  }
+  return { start, end: Math.min(rawEnd, totalBytes - 1) };
+}
+
+function resolveAsrTranscribeUrl(rawEndpoint: string): string {
+  const validated = assertLoopbackEndpoint(rawEndpoint, {
+    label: "local ASR endpoint",
+  });
+  const trimmedPath = validated.pathname.replace(/\/+$/u, "");
+  if (trimmedPath.endsWith("/v1/audio/transcriptions")) {
+    return validated.toString();
+  }
+  const normalizedBase = validated.toString().replace(/\/+$/u, "");
+  return `${normalizedBase}/v1/audio/transcriptions`;
+}
+
+function stripBriefingAudio(
+  manifest: BriefingPodcastManifest,
+): BriefingPodcastManifest {
+  return {
+    ...manifest,
+    chapters: manifest.chapters.map((chapter) => {
+      const { audioBase64: _omitted, ...rest } = chapter;
+      return rest;
+    }),
+  };
+}
 
 function parseOrThrow<T>(schema: z.ZodType<T>, input: unknown): T {
   const result = schema.safeParse(input);
@@ -254,13 +370,33 @@ export class VoiceCompanionService {
   readonly voices: VoiceCloneRegistry;
   readonly briefings: BriefingPodcastProducer;
   readonly meetingCoach: MeetingCoachEngine;
+  readonly #asrEndpointUrl: string;
+  readonly #ttsAdapter?: LocalVoiceCloneTtsAdapter;
+  readonly #fetchImpl: typeof fetch;
+  readonly #djCooldownMs: number;
+  readonly #asrTimeoutMs: number;
   readonly #authToken?: string;
   readonly #now: () => Date;
   readonly #logger: JsonLogger;
   readonly #playbackByBriefingId = new Map<string, CommutePlaybackController>();
+  readonly #chapterAudioByBriefingId = new Map<string, Map<number, Buffer>>();
   #latestBriefingId: string | null = null;
+  #lastDjDropAtMs: number | null = null;
 
   constructor(options: VoiceCompanionServiceOptions) {
+    this.#asrEndpointUrl = assertLoopbackEndpoint(options.asrEndpointUrl, {
+      label: "local ASR endpoint",
+    }).toString();
+    if (options.ttsAdapter) {
+      assertLoopbackEndpoint(options.ttsAdapter.endpointUrl, {
+        label: "local TTS endpoint",
+      });
+    }
+    this.#ttsAdapter = options.ttsAdapter;
+    this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.#djCooldownMs = options.djCooldownMs ?? DEFAULT_BOT_FM_DJ_COOLDOWN_MS;
+    this.#asrTimeoutMs =
+      options.asrTimeoutMs ?? DEFAULT_ASR_TRANSCRIBE_TIMEOUT_MS;
     this.#now = options.now ?? (() => new Date());
     this.#logger =
       options.logger ?? createVoiceCompanionLogger("voice-companion-service");
@@ -290,11 +426,15 @@ export class VoiceCompanionService {
   async getHealth(): Promise<VoiceCompanionHealthView> {
     const profiles = await this.voices.listProfiles();
     const privacy = this.meetingCoach.getPrivacyStatus();
+    const ttsEndpointHost = this.#ttsAdapter
+      ? new URL(this.#ttsAdapter.endpointUrl).host
+      : null;
     return {
       status: "ok",
       localOnly: privacy.localOnly,
       cloudUploadBlocked: privacy.cloudUploadBlocked,
       asrEndpointHost: privacy.asrEndpointHost,
+      ttsEndpointHost,
       llmEndpointHost: privacy.llmEndpointHost,
       voiceProfileCount: profiles.length,
       hasActiveBriefing: this.#latestBriefingId !== null,
@@ -302,14 +442,296 @@ export class VoiceCompanionService {
     };
   }
 
-  getLatestBriefing(): BriefingSessionView | null {
+  getLatestBriefing(
+    options: { readonly includeAudio?: boolean } = {},
+  ): BriefingSessionView | null {
     if (!this.#latestBriefingId) return null;
     const controller = this.#playbackByBriefingId.get(this.#latestBriefingId);
     if (!controller) return null;
+    const includeAudio = options.includeAudio ?? true;
     return {
-      manifest: controller.manifest,
+      manifest: includeAudio
+        ? controller.manifest
+        : stripBriefingAudio(controller.manifest),
       playback: controller.getState(),
     };
+  }
+
+  getChapterAudioBuffer(briefingId: string, chapterIndex: number): Buffer {
+    const resolvedId =
+      briefingId === "latest" ? this.#latestBriefingId : briefingId;
+    if (!resolvedId) {
+      throw new VoiceCompanionError({
+        code: "not_found",
+        message: `Briefing session "${briefingId}" was not found.`,
+        details: { briefing_id: briefingId },
+      });
+    }
+    const controller = this.getPlaybackController(resolvedId);
+    if (
+      !Number.isInteger(chapterIndex) ||
+      chapterIndex < 0 ||
+      chapterIndex >= controller.manifest.chapters.length
+    ) {
+      throw new VoiceCompanionError({
+        code: "not_found",
+        message: `Chapter ${chapterIndex} was not found in briefing "${resolvedId}".`,
+        details: { briefing_id: resolvedId, chapter_index: chapterIndex },
+      });
+    }
+
+    let audioByChapter = this.#chapterAudioByBriefingId.get(resolvedId);
+    const cached = audioByChapter?.get(chapterIndex);
+    if (cached && cached.byteLength > 0) {
+      return cached;
+    }
+
+    const chapter = controller.manifest.chapters[chapterIndex];
+    if (!chapter?.audioBase64) {
+      throw new VoiceCompanionError({
+        code: "not_found",
+        message: `Chapter ${chapterIndex} in briefing "${resolvedId}" has no synthesized audio.`,
+        details: { briefing_id: resolvedId, chapter_index: chapterIndex },
+      });
+    }
+    const decoded = Buffer.from(chapter.audioBase64, "base64");
+    if (decoded.byteLength === 0) {
+      throw new VoiceCompanionError({
+        code: "not_found",
+        message: `Chapter ${chapterIndex} in briefing "${resolvedId}" has empty audio.`,
+        details: { briefing_id: resolvedId, chapter_index: chapterIndex },
+      });
+    }
+    if (!audioByChapter) {
+      audioByChapter = new Map<number, Buffer>();
+      this.#chapterAudioByBriefingId.set(resolvedId, audioByChapter);
+    }
+    audioByChapter.set(chapterIndex, decoded);
+    return decoded;
+  }
+
+  async transcribeAudioClip(input: {
+    readonly audioWavBase64: string;
+    readonly language?: string;
+    readonly mimeType?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly transcript: string;
+    readonly duration_ms: number;
+    readonly language?: string;
+  }> {
+    const normalizedBase64 = input.audioWavBase64.replace(/\s+/gu, "");
+    // Quick upper-bound check before allocating full decoded buffer.
+    if (
+      Math.floor((normalizedBase64.length * 3) / 4) >
+      MAX_TRANSCRIBE_AUDIO_BYTES + 4
+    ) {
+      throw new VoiceCompanionError({
+        code: "invalid_input",
+        statusCode: 413,
+        message: "Audio clip exceeds maximum 12 MiB decoded size limit.",
+      });
+    }
+    const wavBuffer = Buffer.from(normalizedBase64, "base64");
+    if (wavBuffer.byteLength > MAX_TRANSCRIBE_AUDIO_BYTES) {
+      throw new VoiceCompanionError({
+        code: "invalid_input",
+        statusCode: 413,
+        message: "Audio clip exceeds maximum 12 MiB decoded size limit.",
+      });
+    }
+
+    const parsed = parseWavPcm(wavBuffer);
+    if (parsed.durationSec > MAX_TRANSCRIBE_AUDIO_DURATION_SEC) {
+      throw new VoiceCompanionError({
+        code: "invalid_input",
+        statusCode: 413,
+        message: `Audio clip exceeds maximum ${MAX_TRANSCRIBE_AUDIO_DURATION_SEC}s duration limit.`,
+        details: { duration_sec: Number(parsed.durationSec.toFixed(2)) },
+      });
+    }
+
+    const targetUrl = resolveAsrTranscribeUrl(this.#asrEndpointUrl);
+    const form = new FormData();
+    form.append(
+      "file",
+      new Blob([new Uint8Array(wavBuffer)], {
+        type: input.mimeType ?? "audio/wav",
+      }),
+      "clip.wav",
+    );
+    form.append("model", "default");
+    if (input.language && input.language.toLowerCase() !== "auto") {
+      form.append("language", input.language);
+    }
+    form.append("response_format", "json");
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.#asrTimeoutMs);
+    timer.unref?.();
+    const onCallerAbort = (): void => controller.abort();
+    input.signal?.addEventListener("abort", onCallerAbort, { once: true });
+
+    let response: Response;
+    try {
+      response = await this.#fetchImpl(targetUrl, {
+        method: "POST",
+        body: form,
+        signal: controller.signal,
+      });
+    } catch (cause) {
+      this.#logger.log("warn", "voice_companion.local_asr_unreachable", {
+        endpoint: targetUrl,
+      });
+      throw new VoiceCompanionError({
+        code: "local_asr_failed",
+        statusCode: 503,
+        message: "Failed to reach loopback local ASR endpoint.",
+        cause,
+      });
+    } finally {
+      clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onCallerAbort);
+    }
+
+    if (!response.ok) {
+      throw new VoiceCompanionError({
+        code: "local_asr_failed",
+        statusCode: 503,
+        message: `Local ASR transcription failed with HTTP ${response.status}.`,
+        details: { status: response.status },
+      });
+    }
+
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch (cause) {
+      throw new VoiceCompanionError({
+        code: "local_asr_failed",
+        statusCode: 503,
+        message: "Local ASR endpoint returned invalid JSON.",
+        cause,
+      });
+    }
+
+    const parsedPayload = z
+      .object({
+        text: z.string().optional(),
+        transcript: z.string().optional(),
+        language: z.string().optional(),
+      })
+      .safeParse(payload);
+    if (
+      !parsedPayload.success ||
+      (parsedPayload.data.text === undefined &&
+        parsedPayload.data.transcript === undefined)
+    ) {
+      throw new VoiceCompanionError({
+        code: "local_asr_failed",
+        statusCode: 503,
+        message: "Local ASR endpoint returned an unexpected payload.",
+      });
+    }
+
+    const transcript = (
+      parsedPayload.data.text ??
+      parsedPayload.data.transcript ??
+      ""
+    ).trim();
+    const detectedLanguage =
+      parsedPayload.data.language?.trim() || input.language?.trim();
+    const durationMs = Math.max(0, Math.round(parsed.durationSec * 1_000));
+    return {
+      transcript,
+      duration_ms: durationMs,
+      ...(detectedLanguage ? { language: detectedLanguage } : {}),
+    };
+  }
+
+  async speakDjDrop(input: {
+    readonly eventKind: BotFmDjEventKind;
+    readonly actorName?: string;
+    readonly summary: string;
+    readonly locale?: string;
+    readonly roomName?: string;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly text: string;
+    readonly audio_base64?: string;
+    readonly content_type?: "audio/wav";
+    readonly duration_ms?: number;
+    readonly skipped_reason?: string;
+  }> {
+    const text = composeBotFmDjDropText({
+      eventKind: input.eventKind,
+      actorName: input.actorName,
+      summary: input.summary,
+      locale: input.locale,
+      roomName: input.roomName,
+    });
+    const locale = detectTextLocale(text, input.locale);
+    const nowMs = this.#now().getTime();
+    const bypassCooldown = DJ_COOLDOWN_BYPASS_KINDS.has(input.eventKind);
+
+    if (
+      !bypassCooldown &&
+      this.#lastDjDropAtMs !== null &&
+      nowMs - this.#lastDjDropAtMs < this.#djCooldownMs
+    ) {
+      return {
+        text,
+        skipped_reason: "cooldown_active",
+      };
+    }
+
+    if (!bypassCooldown) {
+      this.#lastDjDropAtMs = nowMs;
+    }
+
+    if (!this.#ttsAdapter) {
+      return {
+        text,
+        skipped_reason: "tts_unavailable",
+      };
+    }
+
+    let voiceProfileId: string | undefined;
+    let referenceAudioPath: string | undefined;
+    try {
+      const assigned =
+        (await this.voices.getAssignedProfile("another_me")) ??
+        (await this.voices.getAssignedProfile("podcast_host"));
+      voiceProfileId = assigned?.id;
+      referenceAudioPath = assigned?.referenceAudioPath;
+    } catch {
+      // Best-effort profile lookup; fall back to default TTS voice.
+    }
+
+    try {
+      const synthesized = await this.#ttsAdapter.synthesize({
+        text,
+        voiceProfileId,
+        referenceAudioPath,
+        language: locale,
+        signal: input.signal,
+      });
+      return {
+        text,
+        audio_base64: synthesized.wavAudio.toString("base64"),
+        content_type: synthesized.contentType,
+        duration_ms: Math.max(1, Math.round(synthesized.durationMs)),
+      };
+    } catch (error) {
+      this.#logger.log("warn", "voice_companion.dj_speak_tts_unavailable", {
+        event_kind: input.eventKind,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return {
+        text,
+        skipped_reason: "tts_unavailable",
+      };
+    }
   }
 
   getPlaybackController(briefingId: string): CommutePlaybackController {
@@ -443,6 +865,16 @@ export class VoiceCompanionService {
           nowMs: () => this.#now().getTime(),
         });
         this.#playbackByBriefingId.set(manifest.id, controller);
+        const chapterAudio = new Map<number, Buffer>();
+        for (const chapter of manifest.chapters) {
+          if (chapter.audioBase64) {
+            chapterAudio.set(
+              chapter.index,
+              Buffer.from(chapter.audioBase64, "base64"),
+            );
+          }
+        }
+        this.#chapterAudioByBriefingId.set(manifest.id, chapterAudio);
         this.#latestBriefingId = manifest.id;
         return jsonResponse(201, {
           manifest,
@@ -455,8 +887,106 @@ export class VoiceCompanionService {
         method === "GET" &&
         normalizedPath === `${VOICE_COMPANION_BASE_PATH}/briefings/latest`
       ) {
-        const latest = this.getLatestBriefing();
+        const rawIncludeAudio = request.query?.includeAudio
+          ?.trim()
+          .toLowerCase();
+        const includeAudio =
+          rawIncludeAudio !== "false" && rawIncludeAudio !== "0";
+        const latest = this.getLatestBriefing({ includeAudio });
         return jsonResponse(200, { briefing: latest });
+      }
+
+      // GET /v1/voice-companion/briefings/:briefingId/chapters/:chapterIndex/audio
+      const chapterAudioMatch = new RegExp(
+        `^${VOICE_COMPANION_BASE_PATH}/briefings/([^/]+)/chapters/([^/]+)/audio$`,
+        "u",
+      ).exec(normalizedPath);
+      if (method === "GET" && chapterAudioMatch?.[1] && chapterAudioMatch[2]) {
+        const briefingId = decodeURIComponent(chapterAudioMatch[1]);
+        const rawChapterIndex = decodeURIComponent(chapterAudioMatch[2]);
+        if (!/^\d+$/u.test(rawChapterIndex)) {
+          throw new VoiceCompanionError({
+            code: "invalid_input",
+            message: `Chapter index "${rawChapterIndex}" must be a non-negative integer.`,
+          });
+        }
+        const chapterIndex = Number.parseInt(rawChapterIndex, 10);
+        const wavBuffer = this.getChapterAudioBuffer(briefingId, chapterIndex);
+        const totalBytes = wavBuffer.byteLength;
+        const rangeHeader = request.headers?.range?.trim();
+
+        if (!rangeHeader) {
+          return {
+            status: 200,
+            headers: {
+              "content-type": "audio/wav",
+              "accept-ranges": "bytes",
+              "content-length": String(totalBytes),
+              "cache-control": "no-store",
+            },
+            body: wavBuffer,
+          };
+        }
+
+        const parsedRange = parseSingleByteRange(rangeHeader, totalBytes);
+        if (!parsedRange) {
+          return {
+            status: 416,
+            headers: {
+              "accept-ranges": "bytes",
+              "content-range": `bytes */${totalBytes}`,
+              "content-length": "0",
+              "cache-control": "no-store",
+            },
+            body: undefined,
+          };
+        }
+
+        const slice = wavBuffer.subarray(
+          parsedRange.start,
+          parsedRange.end + 1,
+        );
+        return {
+          status: 206,
+          headers: {
+            "content-type": "audio/wav",
+            "accept-ranges": "bytes",
+            "content-range": `bytes ${parsedRange.start}-${parsedRange.end}/${totalBytes}`,
+            "content-length": String(slice.byteLength),
+            "cache-control": "no-store",
+          },
+          body: slice,
+        };
+      }
+
+      // POST /v1/voice-companion/audio/transcribe
+      if (
+        method === "POST" &&
+        normalizedPath === `${VOICE_COMPANION_BASE_PATH}/audio/transcribe`
+      ) {
+        const body = parseOrThrow(transcribeAudioBodySchema, request.body);
+        const result = await this.transcribeAudioClip({
+          audioWavBase64: body.audio_wav_base64,
+          language: body.language,
+          mimeType: body.mime_type,
+        });
+        return jsonResponse(200, result);
+      }
+
+      // POST /v1/voice-companion/dj/speak
+      if (
+        method === "POST" &&
+        normalizedPath === `${VOICE_COMPANION_BASE_PATH}/dj/speak`
+      ) {
+        const body = parseOrThrow(djSpeakBodySchema, request.body);
+        const result = await this.speakDjDrop({
+          eventKind: body.event_kind,
+          actorName: body.actor_name,
+          summary: body.summary,
+          locale: body.locale,
+          roomName: body.room_name,
+        });
+        return jsonResponse(200, result);
       }
 
       // POST /v1/voice-companion/briefings/:id/playback
@@ -667,16 +1197,26 @@ export function createCompanionHttpHandler(
           method === "GET" || method === "HEAD" || method === "DELETE"
             ? undefined
             : await readJsonRequestBody(request);
+        const rangeHeader = request.headers.range;
         const result = await service.handleHttpRequest({
           method,
           path: parsedUrl.pathname,
           query,
+          headers: {
+            ...(typeof rangeHeader === "string" ? { range: rangeHeader } : {}),
+          },
           body,
           requestId,
           authorization: request.headers.authorization,
         });
         response.writeHead(result.status, result.headers);
-        response.end(JSON.stringify(result.body));
+        if (Buffer.isBuffer(result.body) || result.body instanceof Uint8Array) {
+          response.end(result.body);
+        } else if (result.body === undefined || result.body === null) {
+          response.end();
+        } else {
+          response.end(JSON.stringify(result.body));
+        }
       } catch (error) {
         const fallback =
           error instanceof VoiceCompanionError

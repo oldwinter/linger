@@ -7,18 +7,10 @@ import (
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
-// Gate-0 contract scaffolds for Top 3 features (#01 Pocket Handoff,
-// #02 Bot FM & Commute Briefing Barge-In, #03 Live Studio & Overnight Timelapse).
-// Wave 1-3 PRs replace these handlers with full implementations without
-// changing OpenAPI routes or generated contracts.
-
-func (a *App) getVoiceCompanionBriefingContext(c *gin.Context) {
-	a.writeError(c, http.StatusNotImplemented, "NOT_IMPLEMENTED", "Voice Companion briefing context endpoint is not yet implemented")
-}
-
-func (a *App) submitVoiceCompanionBargeIn(c *gin.Context) {
-	a.writeError(c, http.StatusNotImplemented, "NOT_IMPLEMENTED", "Voice Companion barge-in endpoint is not yet implemented")
-}
+// Gate-0 contract scaffolds for remaining Top 3 features (#01 Pocket Handoff,
+// #03 Live Studio & Overnight Timelapse). Wave 1-3 PRs replace these handlers
+// with full implementations without changing OpenAPI routes or generated
+// contracts.
 
 func (a *App) getLiveStudioSnapshot(c *gin.Context) {
 	a.writeError(c, http.StatusNotImplemented, "NOT_IMPLEMENTED", "Live Studio snapshot endpoint is not yet implemented")

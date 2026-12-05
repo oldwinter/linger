@@ -9,6 +9,12 @@ import {
   VoiceCompanionError,
 } from "./loopback.js";
 import {
+  detectTextLocale,
+  NEGATIVE_PERSONA_PROMPT_RULES,
+  sanitizeNegativePersonaText,
+  type NegativePersonaLocale,
+} from "./negative-persona.js";
+import {
   encodeMonoWav16,
   parseWavPcm,
   type LocalVoiceCloneTtsAdapter,
@@ -67,6 +73,7 @@ export interface BriefingHighlight {
 export interface BriefingInput {
   readonly dateLabel?: string;
   readonly listenerName?: string;
+  readonly locale?: string;
   readonly awayRecap: readonly BriefingAwayRecapItem[];
   readonly calendarEvents: readonly BriefingCalendarEvent[];
   readonly meetingFollowUps: readonly BriefingMeetingFollowUp[];
@@ -273,28 +280,30 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     assertLoopbackEndpoint(this.endpointUrl, { label: "local LLM endpoint" });
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
+    timer.unref?.();
     const onCallerAbort = (): void => controller.abort();
     input.signal?.addEventListener("abort", onCallerAbort, { once: true });
 
+    const completionUrl = this.endpointUrl.endsWith("/v1/chat/completions")
+      ? this.endpointUrl
+      : `${this.endpointUrl}/v1/chat/completions`;
+
     try {
-      const response = await this.#fetchImpl(
-        `${this.endpointUrl}/v1/chat/completions`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            model: this.#model,
-            temperature: input.temperature ?? 0.3,
-            max_tokens: input.maxTokens ?? 1_600,
-            response_format: { type: "json_object" },
-            messages: [
-              { role: "system", content: input.systemPrompt },
-              { role: "user", content: input.userPrompt },
-            ],
-          }),
-          signal: controller.signal,
-        },
-      );
+      const response = await this.#fetchImpl(completionUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: this.#model,
+          temperature: input.temperature ?? 0.3,
+          max_tokens: input.maxTokens ?? 1_600,
+          response_format: { type: "json_object" },
+          messages: [
+            { role: "system", content: input.systemPrompt },
+            { role: "user", content: input.userPrompt },
+          ],
+        }),
+        signal: controller.signal,
+      });
       if (!response.ok) {
         this.#logger.log("warn", "voice_companion.local_llm_http_error", {
           status: response.status,
@@ -351,9 +360,45 @@ function clampTargetDurationSec(value?: number): number {
 }
 
 function estimateSpeechDurationMs(text: string): number {
-  const words = text.trim().split(/\s+/u).filter(Boolean).length;
-  const seconds = Math.max(4, (words / WORDS_PER_MINUTE) * 60);
+  const cjkChars = (text.match(/[\u3400-\u9FFF]/gu) ?? []).length;
+  const nonCjkText = text.replace(/[\u3400-\u9FFF]/gu, " ").trim();
+  const nonCjkWords = nonCjkText
+    ? nonCjkText.split(/\s+/u).filter(Boolean).length
+    : 0;
+  const seconds = Math.max(
+    4,
+    (nonCjkWords / WORDS_PER_MINUTE) * 60 + cjkChars / 4,
+  );
   return Math.round(seconds * 1_000);
+}
+
+function detectBriefingLocale(
+  input: BriefingInput,
+  explicitLocale?: string,
+): NegativePersonaLocale {
+  const hint = explicitLocale ?? input.locale;
+  const combined = [
+    input.dateLabel ?? "",
+    input.listenerName ?? "",
+    ...input.awayRecap.flatMap((item) => [
+      item.roomName,
+      item.summary,
+      item.highlightedBy ?? "",
+    ]),
+    ...input.calendarEvents.flatMap((event) => [
+      event.title,
+      event.location ?? "",
+      event.notes ?? "",
+    ]),
+    ...input.meetingFollowUps.flatMap((item) => [
+      item.meetingTitle,
+      item.action,
+      item.owner ?? "",
+    ]),
+    ...input.pocketNotes.flatMap((note) => [note.title ?? "", note.content]),
+    ...input.highlights.flatMap((h) => [h.source, h.summary]),
+  ].join(" ");
+  return detectTextLocale(combined, hint);
 }
 
 function formatSpeakerName(
@@ -416,24 +461,157 @@ function resolveChapterReferencePath(
 
 /**
  * Clean deterministic offline briefing script builder used when no local LLM is
- * configured or when LLM output fails schema validation.
+ * configured or when LLM output fails schema validation. Enforces bilingual
+ * (EN/ZH) negative-persona templates with zero exclamation marks or cliches.
  */
 export function buildDeterministicBriefingScript(options: {
   readonly input: BriefingInput;
   readonly style: BriefingPodcastStyle;
   readonly hostName?: string;
   readonly coHostName?: string;
+  readonly locale?: string;
 }): PodcastScript {
   const { input, style } = options;
-  const dateLabel = input.dateLabel?.trim() || "Today";
+  const locale = detectBriefingLocale(input, options.locale);
+  const dateLabel =
+    input.dateLabel?.trim() || (locale === "zh" ? "\u4eca\u5929" : "Today");
   const listener = input.listenerName?.trim();
-  const hostName = options.hostName ?? "Host";
-  const coHostName = options.coHostName ?? "Co-Host";
-  const greeting = listener ? `Good morning, ${listener}.` : "Good morning.";
 
   const chapters: PodcastScriptChapter[] = [];
 
-  // 1. Opening + Away Recap
+  if (locale === "zh") {
+    // 1. Opening + Away Recap (ZH)
+    if (input.awayRecap.length > 0) {
+      const recapSentences = input.awayRecap.map((item) => {
+        const unread =
+          item.unreadCount !== undefined && item.unreadCount > 0
+            ? `\uff08${item.unreadCount}\u6761\u672a\u8bfb\uff09`
+            : "";
+        const byline = item.highlightedBy
+          ? `\uff0c\u7531${item.highlightedBy}\u6807\u8bb0`
+          : "";
+        return `${item.roomName}${unread}${byline}\uff1a${item.summary}`;
+      });
+      const opener = listener
+        ? `\u65e9\uff0c${listener}\u3002\u5148\u8bf4\u4f60\u7761\u7740\u540e\u771f\u6b63\u6709\u53d8\u5316\u7684\u51e0\u4ef6\u4e8b\u3002`
+        : "\u65e9\u3002\u5148\u8bf4\u4f60\u7761\u7740\u540e\u771f\u6b63\u6709\u53d8\u5316\u7684\u51e0\u4ef6\u4e8b\u3002";
+      chapters.push({
+        title: "\u5f00\u573a\u4e0e\u9694\u591c\u8fdb\u5c55",
+        speakerRole: "podcast_host",
+        text: `${opener}${recapSentences.join("\u3002")}`,
+      });
+      if (style === "duo") {
+        chapters.push({
+          title: "\u91cd\u70b9\u7ebf\u7d22\u8865\u5145",
+          speakerRole: "co_host",
+          text: `\u8fd9\u662f\u6628\u665a${input.awayRecap.length}\u6761\u6d3b\u8dc3\u7ebf\u7d22\u3002\u771f\u6b63\u8981\u7559\u610f\u7684\u5728\u540e\u9762\u7684\u65e5\u7a0b\u91cc\u3002`,
+        });
+      }
+    } else {
+      const quietOpener = listener
+        ? `\u65e9\uff0c${listener}\u3002\u6628\u665a\u6ca1\u6709\u65b0\u53d8\u52a8\uff0c\u4eca\u5929\u4e0a\u5348\u53ef\u4ee5\u6309\u539f\u8ba1\u5212\u63a8\u8fdb\u3002`
+        : "\u65e9\u3002\u6628\u665a\u6ca1\u6709\u65b0\u53d8\u52a8\uff0c\u4eca\u5929\u4e0a\u5348\u53ef\u4ee5\u6309\u539f\u8ba1\u5212\u63a8\u8fdb\u3002";
+      chapters.push({
+        title: "\u5f00\u573a\u4e0e\u9694\u591c\u72b6\u6001",
+        speakerRole: "podcast_host",
+        text: quietOpener,
+      });
+    }
+
+    // 2. Calendar Events (ZH)
+    if (input.calendarEvents.length > 0) {
+      const eventLines = input.calendarEvents.map((event) => {
+        const range = event.endTime
+          ? `${event.startTime}\u5230${event.endTime}`
+          : event.startTime;
+        const where = event.location
+          ? `\uff0c\u5730\u70b9\u5728${event.location}`
+          : "";
+        const note = event.notes
+          ? `\u3002\u5907\u6ce8\uff1a${event.notes}`
+          : "";
+        return `${range}\u5b89\u6392\u4e86${event.title}${where}${note}`;
+      });
+      chapters.push({
+        title: "\u4eca\u65e5\u65e5\u7a0b",
+        speakerRole: style === "duo" ? "co_host" : "podcast_host",
+        text: `\u4eca\u5929\u6709${input.calendarEvents.length}\u9879\u65e5\u7a0b\u3002${eventLines.join("\u3002")}`,
+      });
+    }
+
+    // 3. Meeting Follow-Ups (ZH)
+    if (input.meetingFollowUps.length > 0) {
+      const followUpLines = input.meetingFollowUps.map((item) => {
+        const owner = item.owner ? `\uff0c\u8d1f\u8d23\u4eba${item.owner}` : "";
+        const due = item.dueAt ? `\uff0c\u622a\u6b62${item.dueAt}` : "";
+        const status =
+          item.status === "blocked"
+            ? "\uff0c\u76ee\u524d\u53d7\u963b"
+            : item.status === "pending_decision"
+              ? "\uff0c\u7b49\u5f85\u51b3\u7b56"
+              : "";
+        return `\u6765\u81ea${item.meetingTitle}\uff1a${item.action}${owner}${due}${status}`;
+      });
+      chapters.push({
+        title: "\u5f85\u8ddf\u8fdb\u4e0e\u51b3\u7b56",
+        speakerRole: "podcast_host",
+        text: `\u63a5\u4e0b\u6765\u6709${input.meetingFollowUps.length}\u9879\u5f85\u5904\u7406\u7684\u8ddf\u8fdb\u4e8b\u9879\u3002${followUpLines.join("\u3002")}`,
+      });
+    }
+
+    // 4. Pocket Notes & Highlights (ZH)
+    const hasNotes = input.pocketNotes.length > 0;
+    const hasHighlights = input.highlights.length > 0;
+    if (hasNotes || hasHighlights) {
+      const parts: string[] = [];
+      if (hasNotes) {
+        const noteLines = input.pocketNotes.map((note) =>
+          note.title ? `${note.title}\uff1a${note.content}` : note.content,
+        );
+        parts.push(
+          `\u968f\u624b\u8bb0\u63d0\u5230\uff1a${noteLines.join("\u3002")}`,
+        );
+      }
+      if (hasHighlights) {
+        const highlightLines = input.highlights.map(
+          (highlight) => `${highlight.source}\uff1a${highlight.summary}`,
+        );
+        parts.push(
+          `\u91cd\u70b9\u63d0\u793a\uff1a${highlightLines.join("\u3002")}`,
+        );
+      }
+      chapters.push({
+        title: "\u968f\u624b\u8bb0\u4e0e\u6458\u8981",
+        speakerRole: style === "duo" ? "co_host" : "podcast_host",
+        text: parts.join("\u3002"),
+      });
+    }
+
+    // 5. Closing Sign-Off (ZH)
+    chapters.push({
+      title: "\u7b80\u62a5\u5c0f\u7ed3",
+      speakerRole: "podcast_host",
+      text: `${dateLabel}\u7684\u60c5\u51b5\u5c31\u8fd9\u4e9b\u3002\u968f\u65f6\u6253\u65ad\uff0c\u53ef\u4ee5\u8ba9 Another Me \u53bb\u8d77\u8349\u6216\u8ddf\u8fdb\u3002`,
+    });
+
+    return {
+      title: sanitizeNegativePersonaText(
+        `${dateLabel} \u901a\u52e4\u7b80\u62a5`,
+        {
+          locale: "zh",
+        },
+      ),
+      chapters: chapters.map((ch) => ({
+        ...ch,
+        text: sanitizeNegativePersonaText(ch.text, { locale: "zh" }),
+      })),
+    };
+  }
+
+  // English deterministic briefing (negative-persona compliant)
+  const greeting = listener ? `Morning, ${listener}.` : "Morning.";
+
+  // 1. Opening + Away Recap (EN)
   if (input.awayRecap.length > 0) {
     const recapSentences = input.awayRecap.map((item) => {
       const unread =
@@ -448,24 +626,24 @@ export function buildDeterministicBriefingScript(options: {
     chapters.push({
       title: "Opening & While You Were Away",
       speakerRole: "podcast_host",
-      text: `${greeting} Welcome to your ${dateLabel} commute briefing. Starting with what moved while you were away. ${recapSentences.join(" ")}`,
+      text: `${greeting} Starting with what actually moved while you slept. ${recapSentences.join(" ")}`,
     });
     if (style === "duo") {
       chapters.push({
         title: "Quick Take on Room Activity",
         speakerRole: "co_host",
-        text: `Thanks ${hostName}. That covers ${input.awayRecap.length} active room${input.awayRecap.length === 1 ? "" : "s"}. Let us keep an eye on the highest-priority threads once we get to your follow-ups.`,
+        text: `That covers ${input.awayRecap.length} active ${input.awayRecap.length === 1 ? "thread" : "threads"}. The real catch is coming up in your schedule.`,
       });
     }
   } else {
     chapters.push({
       title: "Opening & Overnight Status",
       speakerRole: "podcast_host",
-      text: `${greeting} Welcome to your ${dateLabel} commute briefing. Your rooms stayed quiet overnight, so you have a clear runway to focus on your planned priorities.`,
+      text: `${greeting} Overnight stayed quiet, so your morning runway is clear.`,
     });
   }
 
-  // 2. Calendar Events
+  // 2. Calendar Events (EN)
   if (input.calendarEvents.length > 0) {
     const eventLines = input.calendarEvents.map((event) => {
       const range = event.endTime
@@ -478,31 +656,31 @@ export function buildDeterministicBriefingScript(options: {
     chapters.push({
       title: "Today's Schedule",
       speakerRole: style === "duo" ? "co_host" : "podcast_host",
-      text: `Looking at your calendar, you have ${input.calendarEvents.length} scheduled session${input.calendarEvents.length === 1 ? "" : "s"}. ${eventLines.join(" ")}`,
+      text: `On your calendar, you have ${input.calendarEvents.length} scheduled session${input.calendarEvents.length === 1 ? "" : "s"}. ${eventLines.join(" ")}`,
     });
   }
 
-  // 3. Meeting Follow-Ups
+  // 3. Meeting Follow-Ups (EN)
   if (input.meetingFollowUps.length > 0) {
     const followUpLines = input.meetingFollowUps.map((item) => {
       const owner = item.owner ? ` owned by ${item.owner}` : "";
       const due = item.dueAt ? ` due ${item.dueAt}` : "";
       const status =
         item.status === "blocked"
-          ? " — currently blocked"
+          ? ", currently blocked"
           : item.status === "pending_decision"
-            ? " — waiting on a decision"
+            ? ", waiting on a decision"
             : "";
       return `From ${item.meetingTitle}: ${item.action}${owner}${due}${status}.`;
     });
     chapters.push({
       title: "Meeting Follow-Ups & Decisions",
       speakerRole: "podcast_host",
-      text: `Next up, ${input.meetingFollowUps.length} open meeting follow-up${input.meetingFollowUps.length === 1 ? "" : "s"} to keep moving. ${followUpLines.join(" ")}`,
+      text: `Next up, ${input.meetingFollowUps.length} open follow-up${input.meetingFollowUps.length === 1 ? "" : "s"} to keep moving. ${followUpLines.join(" ")}`,
     });
   }
 
-  // 4. Pocket Notes & Highlights
+  // 4. Pocket Notes & Highlights (EN)
   const hasNotes = input.pocketNotes.length > 0;
   const hasHighlights = input.highlights.length > 0;
   if (hasNotes || hasHighlights) {
@@ -526,19 +704,21 @@ export function buildDeterministicBriefingScript(options: {
     });
   }
 
-  // 5. Closing Sign-Off
+  // 5. Closing Sign-Off (EN)
   chapters.push({
     title: "Commute Wrap-Up",
     speakerRole: "podcast_host",
-    text:
-      style === "duo"
-        ? `That wraps your ${dateLabel} briefing from ${hostName} and ${coHostName}. Tap Interrupt anytime if you want to ask Another Me to dig deeper or send a quick follow-up.`
-        : `That wraps your ${dateLabel} commute briefing. Interrupt anytime to hand off a follow-up question directly to Another Me.`,
+    text: `That is the board for ${dateLabel}. Cut in anytime if you want Another Me to draft or chase something.`,
   });
 
   return {
-    title: `${dateLabel} Commute Briefing`,
-    chapters,
+    title: sanitizeNegativePersonaText(`${dateLabel} Commute Briefing`, {
+      locale: "en",
+    }),
+    chapters: chapters.map((ch) => ({
+      ...ch,
+      text: sanitizeNegativePersonaText(ch.text, { locale: "en" }),
+    })),
   };
 }
 
@@ -658,12 +838,14 @@ export class BriefingPodcastProducer {
       });
     }
 
+    const locale = detectBriefingLocale(options.input);
     const shouldSynthesize =
       (options.synthesizeAudio ?? Boolean(this.#ttsAdapter)) &&
       this.#ttsAdapter !== undefined;
 
     const chapters: BriefingChapterManifest[] = [];
     let cursorMs = 0;
+    let ttsAvailable = shouldSynthesize;
 
     for (let index = 0; index < script.chapters.length; index += 1) {
       const chapter = script.chapters[index];
@@ -684,17 +866,34 @@ export class BriefingPodcastProducer {
       let sampleRateHz: number | undefined;
       let contentType: "audio/wav" | undefined;
 
-      if (shouldSynthesize && this.#ttsAdapter) {
-        const synthesized = await this.#ttsAdapter.synthesize({
-          text: chapter.text,
-          voiceProfileId: voiceProfileId ?? undefined,
-          referenceAudioPath,
-          signal: options.signal,
-        });
-        durationMs = Math.max(500, synthesized.durationMs);
-        audioBase64 = synthesized.wavAudio.toString("base64");
-        sampleRateHz = synthesized.sampleRateHz;
-        contentType = synthesized.contentType;
+      if (ttsAvailable && this.#ttsAdapter) {
+        try {
+          const synthesized = await this.#ttsAdapter.synthesize({
+            text: chapter.text,
+            voiceProfileId: voiceProfileId ?? undefined,
+            referenceAudioPath,
+            language: locale,
+            signal: options.signal,
+          });
+          durationMs = Math.max(500, synthesized.durationMs);
+          audioBase64 = synthesized.wavAudio.toString("base64");
+          sampleRateHz = synthesized.sampleRateHz;
+          contentType = synthesized.contentType;
+        } catch (error) {
+          if (
+            !options.signal?.aborted &&
+            error instanceof VoiceCompanionError &&
+            error.code === "local_tts_failed"
+          ) {
+            this.#logger.log("warn", "voice_companion.briefing_tts_fallback", {
+              chapter_index: index,
+              error: error.message,
+            });
+            ttsAvailable = false;
+          } else {
+            throw error;
+          }
+        }
       }
 
       const startMs = cursorMs;
@@ -718,6 +917,10 @@ export class BriefingPodcastProducer {
       });
     }
 
+    const hasSynthesizedAudio = chapters.some(
+      (chapter) => chapter.audioBase64 !== undefined,
+    );
+
     const manifest: BriefingPodcastManifest = {
       id: `brief_${randomUUID().replaceAll("-", "").slice(0, 14)}`,
       title: script.title,
@@ -726,7 +929,7 @@ export class BriefingPodcastProducer {
       createdAt: this.#now().toISOString(),
       totalDurationMs: cursorMs,
       targetDurationSec,
-      audioFormat: shouldSynthesize ? "audio/wav" : "script_only",
+      audioFormat: hasSynthesizedAudio ? "audio/wav" : "script_only",
       voiceProfiles: {
         hostProfileId: profiles.host?.id ?? null,
         coHostProfileId: profiles.coHost?.id ?? null,
@@ -785,14 +988,16 @@ export class BriefingPodcastProducer {
     const targetWords = Math.round(
       (params.targetDurationSec / 60) * WORDS_PER_MINUTE,
     );
+    const locale = detectBriefingLocale(params.input);
     const systemPrompt = [
       "You are an offline personal commute briefing podcast producer.",
       `Produce a natural ${params.style === "duo" ? "two-host conversational banter" : "single-host"} podcast script lasting roughly ${params.targetDurationSec} seconds (~${targetWords} words total).`,
       params.style === "duo"
         ? `Alternate naturally between speakerRole "podcast_host" (${params.hostName}) and "co_host" (${params.coHostName}).`
         : `Use speakerRole "podcast_host" (${params.hostName}) for all chapters.`,
+      NEGATIVE_PERSONA_PROMPT_RULES,
       'Respond strictly as JSON: {"title": string, "chapters": [{"title": string, "speakerRole": "podcast_host" | "co_host" | "another_me", "text": string}]}.',
-    ].join(" ");
+    ].join("\n\n");
 
     try {
       const raw = await this.#llmClient.completeJson({
@@ -815,7 +1020,22 @@ export class BriefingPodcastProducer {
         );
         return null;
       }
-      return validated.data;
+      const sanitizedChapters = validated.data.chapters
+        .map((chapter) => ({
+          ...chapter,
+          text: sanitizeNegativePersonaText(chapter.text, { locale }),
+        }))
+        .filter((chapter) => chapter.text.length > 0);
+      if (sanitizedChapters.length === 0) {
+        return null;
+      }
+      const sanitizedTitle =
+        sanitizeNegativePersonaText(validated.data.title, { locale }) ||
+        validated.data.title;
+      return {
+        title: sanitizedTitle,
+        chapters: sanitizedChapters,
+      };
     } catch {
       this.#logger.log("warn", "voice_companion.briefing_llm_fallback", {
         style: params.style,

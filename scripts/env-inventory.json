@@ -212,6 +212,9 @@
         "VOICE_BRIDGE_TOKEN",
         "VOICE_COMPANION_STORAGE_DIR",
         "VOICE_COMPANION_TOKEN",
+        "VOICE_LOCAL_LLM_MODEL",
+        "VOICE_LOCAL_LLM_URL",
+        "VOICE_LOCAL_TTS_URL",
         "VOICE_WORKER_PORT"
       ]
     },

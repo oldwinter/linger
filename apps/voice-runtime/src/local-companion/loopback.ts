@@ -13,6 +13,7 @@ export type VoiceCompanionErrorCode =
   | "reference_audio_too_quiet"
   | "reference_audio_clipped"
   | "reference_audio_low_snr"
+  | "local_asr_failed"
   | "local_tts_failed"
   | "local_llm_failed"
   | "invalid_playback_transition";
@@ -36,6 +37,7 @@ const defaultStatusByCode: Readonly<Record<VoiceCompanionErrorCode, number>> = {
   reference_audio_too_quiet: 400,
   reference_audio_clipped: 400,
   reference_audio_low_snr: 400,
+  local_asr_failed: 503,
   local_tts_failed: 502,
   local_llm_failed: 502,
   invalid_playback_transition: 409,

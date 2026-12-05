@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createJsonLogger } from "@linger/service-kit/node";
 
 import { loadConfig } from "./config.js";
+import type { VoiceCompanionHealthView } from "./local-companion/companion-service.js";
 import { runWorkerMain } from "./main.js";
 
 const agentBaseEnv: NodeJS.ProcessEnv = {
@@ -130,6 +131,40 @@ describe("runWorkerMain", () => {
 
     expect(runApp).toHaveBeenCalledOnce();
     expect(envAtLaunch).toMatchObject(proxyEnv);
+  });
+
+  it("wires local loopback TTS and optional loopback LLM into --companion mode", async () => {
+    let capturedHealth: VoiceCompanionHealthView | null = null;
+    const startCompanion = vi.fn(async (service) => {
+      capturedHealth = await service.getHealth();
+      return { port: 4325, close: async () => undefined };
+    });
+
+    await runWorkerMain({
+      argv: ["node", "main.js", "start", "--companion"],
+      env: {
+        VOICE_COMPANION_TOKEN: "companion-token-test",
+        VOICE_COMPANION_STORAGE_DIR: "/tmp/linger-companion-main-test",
+        VOICE_LOCAL_TTS_URL: "http://127.0.0.1:18772/v1/audio/speech",
+        VOICE_LOCAL_LLM_URL: "http://127.0.0.1:11434",
+        VOICE_LOCAL_LLM_MODEL: "qwen2.5:7b",
+      },
+      logger: createJsonLogger({
+        service: "voice-companion",
+        level: "off",
+        write: () => undefined,
+      }),
+      registerProcessHandlers: false,
+      startCompanion,
+    });
+
+    expect(startCompanion).toHaveBeenCalledOnce();
+    expect(capturedHealth).toMatchObject({
+      localOnly: true,
+      cloudUploadBlocked: true,
+      ttsEndpointHost: "127.0.0.1:18772",
+      llmEndpointHost: "127.0.0.1:11434",
+    });
   });
 
   it("rejects conflicting worker role flags", async () => {

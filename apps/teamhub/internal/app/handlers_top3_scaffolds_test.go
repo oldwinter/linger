@@ -20,8 +20,6 @@ func TestTop3ScaffoldHandlersReturnNotImplementedAndValidateContractParams(t *te
 		c.Set("request_id", "req_top3_scaffold")
 		c.Next()
 	})
-	router.GET("/v0/tenants/:tenantId/voice-companion/briefing-context", a.getVoiceCompanionBriefingContext)
-	router.POST("/v0/tenants/:tenantId/voice-companion/barge-in", a.submitVoiceCompanionBargeIn)
 	router.GET("/v0/tenants/:tenantId/studio/snapshot", a.getLiveStudioSnapshot)
 	router.GET(
 		"/v0/tenants/:tenantId/studio/timelapse",
@@ -42,8 +40,6 @@ func TestTop3ScaffoldHandlersReturnNotImplementedAndValidateContractParams(t *te
 		method string
 		path   string
 	}{
-		{http.MethodGet, "/v0/tenants/ten_1/voice-companion/briefing-context"},
-		{http.MethodPost, "/v0/tenants/ten_1/voice-companion/barge-in"},
 		{http.MethodGet, "/v0/tenants/ten_1/studio/snapshot"},
 		{http.MethodGet, "/v0/tenants/ten_1/studio/timelapse?from=2026-12-05T00:00:00Z&to=2026-12-05T08:00:00Z&redact=true"},
 		{http.MethodPut, "/v0/me/phone/live-activity-grant"},

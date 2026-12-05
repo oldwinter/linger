@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { sanitizeLiveKitProxyEnv } from "@linger/service-kit/node";
 
-import { calculateWorkerLoad, loadBridgeConfig, loadConfig } from "./config.js";
+import {
+  calculateWorkerLoad,
+  loadBridgeConfig,
+  loadCompanionConfig,
+  loadConfig,
+} from "./config.js";
 
 const base = {
   TEAMHUB_BASE_URL: "http://127.0.0.1:8080",
@@ -229,5 +234,47 @@ describe("loadConfig", () => {
       livekitApiKey: "prod-key",
       livekitApiSecret: "prod-secret-value-not-default",
     });
+  });
+
+  it("loads loopback companion config defaults and rejects remote companion URLs", () => {
+    const companionBase = {
+      VOICE_COMPANION_TOKEN: "comp-token-1",
+      VOICE_COMPANION_STORAGE_DIR: "/tmp/voice-companion-test",
+    };
+    expect(loadCompanionConfig(companionBase)).toMatchObject({
+      token: "comp-token-1",
+      storageDir: "/tmp/voice-companion-test",
+      asrEndpointUrl: "http://127.0.0.1:18771/v1/audio/transcriptions",
+      ttsEndpointUrl: "http://127.0.0.1:18772/v1/audio/speech",
+      llmModel: "default",
+    });
+    expect(loadCompanionConfig(companionBase).llmEndpointUrl).toBeUndefined();
+
+    expect(
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_LOCAL_TTS_URL: "http://127.0.0.1:19000/v1/audio/speech",
+        VOICE_LOCAL_LLM_URL: "http://localhost:11434",
+        VOICE_LOCAL_LLM_MODEL: "qwen2.5:7b",
+      }),
+    ).toMatchObject({
+      ttsEndpointUrl: "http://127.0.0.1:19000/v1/audio/speech",
+      llmEndpointUrl: "http://localhost:11434",
+      llmModel: "qwen2.5:7b",
+    });
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_LOCAL_TTS_URL: "https://tts.remote.example/v1/audio/speech",
+      }),
+    ).toThrow(/loopback/iu);
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        VOICE_LOCAL_LLM_URL: "https://llm.remote.example",
+      }),
+    ).toThrow(/loopback/iu);
   });
 });

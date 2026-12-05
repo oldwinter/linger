@@ -131,6 +131,21 @@ export interface LocalVoiceCloneTtsAdapter {
   deleteReference?(profileId: string, signal?: AbortSignal): Promise<void>;
 }
 
+export const DEFAULT_LOCAL_TTS_ENDPOINT_URL =
+  "http://127.0.0.1:18772/v1/audio/speech";
+export const DEFAULT_LOCAL_TTS_MODEL = "kokoro-v1.1-zh";
+const DEFAULT_LOCAL_TTS_SAMPLE_RATE_HZ = 24_000;
+
+export interface HttpLoopbackTtsAdapterOptions {
+  readonly endpointUrl?: string;
+  readonly modelId?: string;
+  readonly defaultVoice?: string;
+  readonly defaultSampleRateHz?: number;
+  readonly fetchImpl?: typeof fetch;
+  readonly timeoutMs?: number;
+  readonly logger?: JsonLogger;
+}
+
 export interface HttpLoopbackVoiceCloneAdapterOptions {
   readonly endpointUrl: string;
   readonly modelId?: string;
@@ -834,6 +849,210 @@ export class HttpLoopbackVoiceCloneAdapter implements LocalVoiceCloneTtsAdapter 
       clearTimeout(timer);
       callerSignal?.removeEventListener("abort", onCallerAbort);
     }
+  }
+}
+
+function resolveSpeechEndpointUrl(rawEndpoint: string): string {
+  const validated = assertLoopbackEndpoint(rawEndpoint, {
+    label: "local TTS endpoint",
+  });
+  const trimmedPath = validated.pathname.replace(/\/+$/u, "");
+  if (trimmedPath.endsWith("/v1/audio/speech")) {
+    return validated.toString();
+  }
+  const normalizedBase = validated.toString().replace(/\/+$/u, "");
+  return `${normalizedBase}/v1/audio/speech`;
+}
+
+function parseSampleRateFromHeaders(
+  headers: Headers,
+  fallback: number,
+): number {
+  const raw = headers.get("x-audio-sample-rate")?.trim();
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (
+    Number.isSafeInteger(parsed) &&
+    parsed >= MIN_SAMPLE_RATE_HZ &&
+    parsed <= MAX_SAMPLE_RATE_HZ
+  ) {
+    return parsed;
+  }
+  return fallback;
+}
+
+function wrapRawPcm16AsWav(
+  pcmBuffer: Buffer,
+  sampleRateHz: number,
+): LocalTtsSynthesizeResult {
+  const sampleCount = Math.floor(pcmBuffer.byteLength / 2);
+  if (sampleCount === 0) {
+    throw new VoiceCompanionError({
+      code: "local_tts_failed",
+      message: "Local TTS returned empty PCM audio.",
+    });
+  }
+  const samples = new Float32Array(sampleCount);
+  for (let i = 0; i < sampleCount; i += 1) {
+    samples[i] = pcmBuffer.readInt16LE(i * 2) / 32_768;
+  }
+  const wavAudio = encodeMonoWav16(samples, sampleRateHz);
+  return {
+    wavAudio,
+    sampleRateHz,
+    durationMs: Math.max(1, Math.round((sampleCount / sampleRateHz) * 1_000)),
+    contentType: "audio/wav",
+  };
+}
+
+/**
+ * Loopback-only OpenAI-compatible local TTS adapter (default `kokoro-v1.1-zh`
+ * on `http://127.0.0.1:18772/v1/audio/speech`). Does not require voice-cloning
+ * registration routes, validates RIFF/WAVE headers, wraps raw PCM16 if needed,
+ * and throws typed `VoiceCompanionError("local_tts_failed")` when unreachable.
+ */
+export class HttpLoopbackTtsAdapter implements LocalVoiceCloneTtsAdapter {
+  readonly endpointUrl: string;
+  readonly #speechUrl: string;
+  readonly #modelId: string;
+  readonly #defaultVoice: string;
+  readonly #defaultSampleRateHz: number;
+  readonly #fetchImpl: typeof fetch;
+  readonly #timeoutMs: number;
+  readonly #logger: JsonLogger;
+
+  constructor(options: HttpLoopbackTtsAdapterOptions = {}) {
+    const rawEndpoint = options.endpointUrl ?? DEFAULT_LOCAL_TTS_ENDPOINT_URL;
+    const validated = assertLoopbackEndpoint(rawEndpoint, {
+      label: "local TTS endpoint",
+    });
+    this.endpointUrl = validated.toString().replace(/\/+$/u, "");
+    this.#speechUrl = resolveSpeechEndpointUrl(this.endpointUrl);
+    this.#modelId = options.modelId ?? DEFAULT_LOCAL_TTS_MODEL;
+    this.#defaultVoice = options.defaultVoice ?? "default";
+    this.#defaultSampleRateHz =
+      options.defaultSampleRateHz ?? DEFAULT_LOCAL_TTS_SAMPLE_RATE_HZ;
+    this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.#timeoutMs = options.timeoutMs ?? 30_000;
+    this.#logger =
+      options.logger ?? createVoiceCompanionLogger("local-loopback-tts");
+  }
+
+  async synthesize(
+    input: LocalTtsSynthesizeInput,
+  ): Promise<LocalTtsSynthesizeResult> {
+    assertLoopbackEndpoint(this.#speechUrl, { label: "local TTS endpoint" });
+    const text = input.text.trim();
+    if (!text) {
+      throw new VoiceCompanionError({
+        code: "invalid_input",
+        message: "Local TTS synthesis requires non-empty input text.",
+      });
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.#timeoutMs);
+    timer.unref?.();
+    const onCallerAbort = (): void => controller.abort();
+    input.signal?.addEventListener("abort", onCallerAbort, { once: true });
+
+    let response: Response;
+    try {
+      response = await this.#fetchImpl(this.#speechUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: this.#modelId,
+          input: text,
+          voice: input.voiceProfileId ?? this.#defaultVoice,
+          response_format: "wav",
+          speed: input.speed ?? 1,
+          ...(input.referenceAudioPath
+            ? { reference_audio_path: input.referenceAudioPath }
+            : {}),
+          ...(input.language ? { language: input.language } : {}),
+        }),
+        signal: controller.signal,
+      });
+    } catch (cause) {
+      this.#logger.log("warn", "voice_companion.local_tts_unreachable", {
+        endpoint: this.#speechUrl,
+      });
+      throw new VoiceCompanionError({
+        code: "local_tts_failed",
+        message: "Failed to reach loopback local TTS endpoint.",
+        cause,
+      });
+    } finally {
+      clearTimeout(timer);
+      input.signal?.removeEventListener("abort", onCallerAbort);
+    }
+
+    if (!response.ok) {
+      this.#logger.log("warn", "voice_companion.local_tts_http_error", {
+        status: response.status,
+      });
+      throw new VoiceCompanionError({
+        code: "local_tts_failed",
+        message: `Local TTS synthesis failed with HTTP ${response.status}.`,
+        details: { status: response.status },
+      });
+    }
+
+    const rawAudio = Buffer.from(await response.arrayBuffer());
+    if (rawAudio.byteLength === 0) {
+      throw new VoiceCompanionError({
+        code: "local_tts_failed",
+        message: "Local TTS synthesis returned empty audio.",
+      });
+    }
+
+    const isRiffWave =
+      rawAudio.byteLength >= 44 &&
+      rawAudio.toString("ascii", 0, 4) === "RIFF" &&
+      rawAudio.toString("ascii", 8, 12) === "WAVE";
+
+    if (isRiffWave) {
+      try {
+        const parsed = parseWavPcm(rawAudio);
+        return {
+          wavAudio: rawAudio,
+          sampleRateHz: parsed.sampleRateHz,
+          durationMs: Math.max(1, Math.round(parsed.durationSec * 1_000)),
+          contentType: "audio/wav",
+        };
+      } catch (cause) {
+        throw new VoiceCompanionError({
+          code: "local_tts_failed",
+          message: "Local TTS returned a malformed WAV payload.",
+          cause,
+        });
+      }
+    }
+
+    const contentType = (
+      response.headers.get("content-type") ?? ""
+    ).toLowerCase();
+    const isTextOrJson =
+      contentType.includes("application/json") ||
+      contentType.startsWith("text/");
+    if (
+      !isTextOrJson &&
+      rawAudio.byteLength >= 2 &&
+      rawAudio.byteLength % 2 === 0
+    ) {
+      const sampleRateHz = parseSampleRateFromHeaders(
+        response.headers,
+        this.#defaultSampleRateHz,
+      );
+      return wrapRawPcm16AsWav(rawAudio, sampleRateHz);
+    }
+
+    throw new VoiceCompanionError({
+      code: "local_tts_failed",
+      message: "Local TTS returned unsupported non-WAV audio data.",
+      details: { content_type: contentType || "unknown" },
+    });
   }
 }
 

@@ -9,7 +9,10 @@ import { assertLoopbackEndpoint, VoiceCompanionError } from "./loopback.js";
 import {
   analyzeReferenceVoiceClip,
   assertSafeProfileId,
+  DEFAULT_LOCAL_TTS_ENDPOINT_URL,
+  DEFAULT_LOCAL_TTS_MODEL,
   encodeMonoWav16,
+  HttpLoopbackTtsAdapter,
   HttpLoopbackVoiceCloneAdapter,
   parseWavPcm,
   resolveConfinedPath,
@@ -335,5 +338,97 @@ describe("VoiceCloneRegistry storage, path confinement, and loopback adapter", (
 
     await registry.deleteProfile("host-1");
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("wires HttpLoopbackTtsAdapter to OpenAI-compatible /v1/audio/speech with WAV validation and PCM16 wrapping", async () => {
+    expect(
+      () =>
+        new HttpLoopbackTtsAdapter({
+          endpointUrl: "https://tts.example.com/v1/audio/speech",
+        }),
+    ).toThrowError(
+      expect.objectContaining({ code: "privacy_non_loopback_endpoint" }),
+    );
+
+    const synthWav = createSpeechLikeWav({
+      durationSec: 2,
+      sampleRateHz: 24_000,
+    });
+    let lastBody: Record<string, unknown> | undefined;
+    let lastTarget = "";
+
+    const wavFetch = vi.fn<typeof fetch>(async (url, init) => {
+      lastTarget = requestUrlText(url);
+      lastBody = JSON.parse(
+        typeof init?.body === "string" ? init.body : "{}",
+      ) as Record<string, unknown>;
+      return new Response(new Uint8Array(synthWav), {
+        status: 200,
+        headers: { "content-type": "audio/wav" },
+      });
+    });
+
+    const adapter = new HttpLoopbackTtsAdapter({ fetchImpl: wavFetch });
+    expect(adapter.endpointUrl).toBe(DEFAULT_LOCAL_TTS_ENDPOINT_URL);
+
+    const wavResult = await adapter.synthesize({
+      text: "Morning. Overnight stayed quiet.",
+      voiceProfileId: "zf_001",
+      speed: 1.05,
+    });
+    expect(lastTarget).toBe(DEFAULT_LOCAL_TTS_ENDPOINT_URL);
+    expect(lastBody).toMatchObject({
+      model: DEFAULT_LOCAL_TTS_MODEL,
+      input: "Morning. Overnight stayed quiet.",
+      voice: "zf_001",
+      response_format: "wav",
+      speed: 1.05,
+    });
+    expect(wavResult.contentType).toBe("audio/wav");
+    expect(wavResult.sampleRateHz).toBe(24_000);
+    expect(wavResult.durationMs).toBe(2_000);
+    expect(wavResult.wavAudio.toString("ascii", 0, 4)).toBe("RIFF");
+
+    // Raw PCM16 response gets wrapped into a valid RIFF/WAVE buffer.
+    const rawPcm = Buffer.alloc(24_000 * 2); // 1 second mono PCM16
+    for (let i = 0; i < 24_000; i += 1) {
+      rawPcm.writeInt16LE(
+        Math.round(8_000 * Math.sin((2 * Math.PI * 220 * i) / 24_000)),
+        i * 2,
+      );
+    }
+    const pcmAdapter = new HttpLoopbackTtsAdapter({
+      endpointUrl: "http://127.0.0.1:18772",
+      fetchImpl: vi.fn<typeof fetch>(async (url) => {
+        expect(requestUrlText(url)).toBe(
+          "http://127.0.0.1:18772/v1/audio/speech",
+        );
+        return new Response(new Uint8Array(rawPcm), {
+          status: 200,
+          headers: {
+            "content-type": "audio/pcm",
+            "x-audio-sample-rate": "24000",
+          },
+        });
+      }),
+    });
+    const wrapped = await pcmAdapter.synthesize({ text: "Short drop." });
+    expect(wrapped.wavAudio.toString("ascii", 0, 4)).toBe("RIFF");
+    expect(wrapped.wavAudio.toString("ascii", 8, 12)).toBe("WAVE");
+    expect(wrapped.sampleRateHz).toBe(24_000);
+    expect(wrapped.durationMs).toBe(1_000);
+
+    // Unreachable local TTS throws typed VoiceCompanionError("local_tts_failed").
+    const failingAdapter = new HttpLoopbackTtsAdapter({
+      endpointUrl: "http://127.0.0.1:18772/v1/audio/speech",
+      fetchImpl: vi.fn<typeof fetch>(async () => {
+        throw new Error("ECONNREFUSED");
+      }),
+    });
+    await expect(
+      failingAdapter.synthesize({ text: "Fallback check." }),
+    ).rejects.toThrowError(
+      expect.objectContaining({ code: "local_tts_failed" }),
+    );
   });
 });
