@@ -1241,7 +1241,9 @@ func downsampleTimelapseEvents(events []httpapi.LiveStudioTimelapseEvent, limit 
 	if len(milestones) <= limit {
 		remaining := limit - len(milestones)
 		sampledWorking := strideSample(working, remaining)
-		merged := append(milestones, sampledWorking...)
+		merged := make([]httpapi.LiveStudioTimelapseEvent, 0, len(milestones)+len(sampledWorking))
+		merged = append(merged, milestones...)
+		merged = append(merged, sampledWorking...)
 		sort.Slice(merged, func(i, j int) bool {
 			if !merged[i].OccurredAt.Equal(merged[j].OccurredAt) {
 				return merged[i].OccurredAt.Before(merged[j].OccurredAt)
