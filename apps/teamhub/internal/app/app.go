@@ -15,7 +15,6 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentmessages"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/retention"
@@ -158,6 +157,7 @@ type App struct {
 	proactive                      *proactive.Service
 	webhooks                       *webhook.Service
 	externalChannels               *externalchannel.Service
+	externalAttribution            agentconnectedapps.ExternalAttributionResolver
 	externalChannelTunnel          *externalchannel.TunnelClient
 	voiceCaptureAnswerer           voicecaptureqa.Answerer
 	voiceQuickNotes                voicequicknotes.Writer
@@ -203,7 +203,7 @@ type App struct {
 	// the Gateway one step, so an older read never lands last.
 	mobileRelaySync        sync.Mutex
 	agents                 *agentregistry.Service
-	agentPackages          *agentpackage.Service
+	agentPackages          agentPackageService
 	agentMessages          *agentmessages.Service
 	canvas                 *agentconnectedapps.Canvas
 	mailCanvas             *mailcanvas.Service
