@@ -22,6 +22,7 @@ import (
 const (
 	localArchiveRequestTimeout = 75 * time.Second
 	maxLocalResponseBytes      = 4 << 20
+	maxLocalErrorResponseBytes = 64 << 10
 )
 
 // LocalConfig configures archive transcription through Node Services' local ASR
@@ -60,7 +61,12 @@ type LocalTranscriber struct {
 func NewLocalTranscriber(cfg LocalConfig, target LocalTarget) (*LocalTranscriber, error) {
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: localArchiveRequestTimeout}
+		httpClient = &http.Client{
+			Timeout: localArchiveRequestTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	var relayClient *agentapi.ClientWithResponses
 	relayURL := strings.TrimSpace(cfg.RelayURL)
@@ -156,14 +162,23 @@ func (t *LocalTranscriber) transcribeViaRelay(ctx context.Context, wav []byte, t
 	if language := strings.TrimSpace(t.target.Language); language != "" {
 		body.Language = &language
 	}
-	response, err := t.relayClient.TranscribeLocalAsrWithResponse(ctx, body)
+	resp, err := t.relayClient.TranscribeLocalAsr(ctx, body)
 	if err != nil {
 		return nil, mapProviderTransportError(ctx, err)
 	}
-	if statusErr := mapLocalRelayHTTPStatus(response.StatusCode(), response.Body); statusErr != nil {
-		return nil, statusErr
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxLocalErrorResponseBytes))
+		return nil, mapLocalRelayHTTPStatus(resp.StatusCode, errBody)
 	}
-	text, segments, err := parseLocalTranscribeResponse(response.Body)
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxLocalResponseBytes+1))
+	if err != nil {
+		return nil, mapProviderTransportError(ctx, err)
+	}
+	if len(rawBody) > maxLocalResponseBytes {
+		return nil, ErrInvalidProviderPayload
+	}
+	text, segments, err := parseLocalTranscribeResponse(rawBody)
 	if err != nil {
 		return nil, err
 	}
@@ -184,16 +199,26 @@ func (t *LocalTranscriber) transcribeDirect(ctx context.Context, wav []byte, tot
 	if model == "" {
 		model = "default"
 	}
-	_ = writer.WriteField("model", model)
-	_ = writer.WriteField("response_format", "verbose_json")
+	if err := writer.WriteField("model", model); err != nil {
+		return nil, ErrProviderFailure
+	}
+	if err := writer.WriteField("response_format", "verbose_json"); err != nil {
+		return nil, ErrProviderFailure
+	}
 	if lang := strings.TrimSpace(t.target.Language); lang != "" && lang != "auto" {
-		_ = writer.WriteField("language", lang)
+		if err := writer.WriteField("language", lang); err != nil {
+			return nil, ErrProviderFailure
+		}
 	}
 	if t.target.UseGPU != nil {
-		_ = writer.WriteField("use_gpu", strconv.FormatBool(*t.target.UseGPU))
+		if err := writer.WriteField("use_gpu", strconv.FormatBool(*t.target.UseGPU)); err != nil {
+			return nil, ErrProviderFailure
+		}
 	}
 	if t.target.KeepLoadedSeconds != nil {
-		_ = writer.WriteField("keep_loaded_seconds", strconv.Itoa(*t.target.KeepLoadedSeconds))
+		if err := writer.WriteField("keep_loaded_seconds", strconv.Itoa(*t.target.KeepLoadedSeconds)); err != nil {
+			return nil, ErrProviderFailure
+		}
 	}
 	if err := writer.Close(); err != nil {
 		return nil, ErrProviderFailure
@@ -324,8 +349,11 @@ func localSegments(text string, raw []localSegment, totalMS int64) []StreamingRe
 		ordered = append(ordered, seg)
 	}
 	sort.SliceStable(ordered, func(i, j int) bool {
-		if math.IsNaN(ordered[i].Start) || math.IsNaN(ordered[j].Start) {
+		if math.IsNaN(ordered[i].Start) {
 			return false
+		}
+		if math.IsNaN(ordered[j].Start) {
+			return true
 		}
 		return ordered[i].Start < ordered[j].Start
 	})

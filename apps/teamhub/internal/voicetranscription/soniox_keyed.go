@@ -3,6 +3,7 @@ package voicetranscription
 import (
 	"context"
 	"errors"
+	"strings"
 )
 
 // ErrProviderNotConfigured is returned while no Soniox key is in effect.
@@ -25,19 +26,26 @@ func NewKeyedSonioxTranscriber(key func(context.Context) (string, error), cfg So
 // an error, not "no key", so the caller retries instead of giving up on
 // archive recovery.
 func (t *KeyedSonioxTranscriber) Ready(ctx context.Context) (bool, error) {
+	if t == nil || t.key == nil {
+		return false, nil
+	}
 	key, err := t.key(ctx)
 	if err != nil {
 		return false, err
 	}
-	return key != "", nil
+	return strings.TrimSpace(key) != "", nil
 }
 
 // TranscribeArchivePCM transcribes one block with the key in effect now.
 func (t *KeyedSonioxTranscriber) TranscribeArchivePCM(ctx context.Context, pcm []byte) ([]StreamingResult, error) {
+	if t == nil || t.key == nil {
+		return nil, ErrProviderNotConfigured
+	}
 	key, err := t.key(ctx)
 	if err != nil {
 		return nil, errors.Join(ErrProviderFailure, err)
 	}
+	key = strings.TrimSpace(key)
 	if key == "" {
 		return nil, ErrProviderNotConfigured
 	}

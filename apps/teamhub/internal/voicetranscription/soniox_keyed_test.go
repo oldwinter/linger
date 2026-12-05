@@ -68,3 +68,31 @@ func TestKeyedSonioxTranscriberKeyReadFailure(t *testing.T) {
 		t.Fatalf("TranscribeArchivePCM = %v, want a retryable provider failure", err)
 	}
 }
+
+func TestKeyedSonioxTranscriberHandlesNilAndWhitespaceKey(t *testing.T) {
+	var nilTranscriber *KeyedSonioxTranscriber
+	if ready, err := nilTranscriber.Ready(t.Context()); ready || err != nil {
+		t.Fatalf("nil Ready = (%v, %v)", ready, err)
+	}
+	if _, err := nilTranscriber.TranscribeArchivePCM(t.Context(), make([]byte, 3200)); !errors.Is(err, ErrProviderNotConfigured) {
+		t.Fatalf("nil TranscribeArchivePCM = %v, want ErrProviderNotConfigured", err)
+	}
+
+	nilKeyFunc := NewKeyedSonioxTranscriber(nil, SonioxConfig{})
+	if ready, err := nilKeyFunc.Ready(t.Context()); ready || err != nil {
+		t.Fatalf("nil key func Ready = (%v, %v)", ready, err)
+	}
+	if _, err := nilKeyFunc.TranscribeArchivePCM(t.Context(), make([]byte, 3200)); !errors.Is(err, ErrProviderNotConfigured) {
+		t.Fatalf("nil key func TranscribeArchivePCM = %v, want ErrProviderNotConfigured", err)
+	}
+
+	blankKey := NewKeyedSonioxTranscriber(func(context.Context) (string, error) {
+		return "   \t\n ", nil
+	}, SonioxConfig{})
+	if ready, err := blankKey.Ready(t.Context()); ready || err != nil {
+		t.Fatalf("whitespace key Ready = (%v, %v)", ready, err)
+	}
+	if _, err := blankKey.TranscribeArchivePCM(t.Context(), make([]byte, 3200)); !errors.Is(err, ErrProviderNotConfigured) {
+		t.Fatalf("whitespace key TranscribeArchivePCM = %v, want ErrProviderNotConfigured", err)
+	}
+}

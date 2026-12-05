@@ -25,12 +25,20 @@ import (
 // budget the recovery fails and waits for the account to retry it.
 const (
 	transcriptRecoveryBaseTimeout     = 10 * time.Minute
+	maxTranscriptRecoveryTimeout      = 12 * time.Hour
 	transcriptRecoveryFailureBudget   = 8
 	transcriptRecoveryUnavailableCode = "asr_recovery_unavailable"
 	localRecoveryForegroundYieldDelay = 15 * time.Second
 )
 
 func transcriptRecoveryTimeout(sourceDurationMS int64) time.Duration {
+	if sourceDurationMS <= 0 {
+		return transcriptRecoveryBaseTimeout
+	}
+	maxExtra := maxTranscriptRecoveryTimeout - transcriptRecoveryBaseTimeout
+	if sourceDurationMS >= maxExtra.Milliseconds() {
+		return maxTranscriptRecoveryTimeout
+	}
 	return transcriptRecoveryBaseTimeout + time.Duration(sourceDurationMS)*time.Millisecond
 }
 
@@ -62,7 +70,10 @@ func (s *Service) queueTranscriptRecovery(ctx context.Context, job store.GetVoic
 // recovery is due. A provider rejection fails the recovery until the account
 // retries it; other failures retry with backoff.
 func (s *Service) recoverTranscriptStep(ctx context.Context, captureID string) (time.Duration, error) {
-	audioProvider := s.materializer.(recoveryAudioProvider)
+	audioProvider, ok := s.materializer.(recoveryAudioProvider)
+	if !ok {
+		return jobErrorWait, ErrProviderUnavailable
+	}
 	job, err := s.queries.ClaimVoiceTranscriptRecovery(ctx, captureID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		seconds, dueErr := s.queries.VoiceTranscriptRecoveryDueIn(ctx, captureID)
@@ -326,6 +337,9 @@ func runRecoveryBlockPipelineWithOptions(
 		if err != nil {
 			return err
 		}
+		if next <= cursor {
+			return errRecoveryBlockDiscontinuous
+		}
 		cursor = next
 	}
 	return nil
@@ -369,26 +383,47 @@ func runRecoveryBlockPass(
 	ordered := make(chan *pipelineBlock, limit+1)
 	work := make(chan *pipelineBlock)
 	var workers sync.WaitGroup
+	var planner sync.WaitGroup
 	defer func() {
 		cancel()
+		planner.Wait()
 		workers.Wait()
 	}()
 	for range limit {
 		workers.Go(func() {
 			for block := range work {
-				block.result, block.err = transcribe(ctx, block.cursor, block.end)
-				close(block.done)
+				func() {
+					defer func() {
+						if recovered := recover(); recovered != nil {
+							block.err = fmt.Errorf("transcript recovery worker panic: %v", recovered)
+						}
+						close(block.done)
+					}()
+					block.result, block.err = transcribe(ctx, block.cursor, block.end)
+				}()
 			}
 		})
 	}
 	planned := make(chan error, 1)
-	go func() {
+	planner.Go(func() {
 		defer close(work)
 		defer close(ordered)
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				select {
+				case planned <- fmt.Errorf("transcript recovery planner panic: %v", recovered):
+				default:
+				}
+			}
+		}()
 		for at := cursor; at < total && ctx.Err() == nil; {
 			_, _, end, err := readRecoveryBlockWithOptions(audio, at, total, blockOpts)
 			if err != nil {
 				planned <- err
+				return
+			}
+			if end <= at {
+				planned <- errRecoveryBlockDiscontinuous
 				return
 			}
 			block := &pipelineBlock{cursor: at, end: end, done: make(chan struct{})}
@@ -405,7 +440,7 @@ func runRecoveryBlockPass(
 			at = end
 		}
 		planned <- nil
-	}()
+	})
 	for block := range ordered {
 		select {
 		case <-block.done:
@@ -441,8 +476,17 @@ func readRecoveryBlock(reader io.ReaderAt, cursor, total int64) ([]byte, int64, 
 }
 
 func readRecoveryBlockWithOptions(reader io.ReaderAt, cursor, total int64, opts recoveryBlockOptions) ([]byte, int64, int64, error) {
+	if cursor < 0 || cursor >= total {
+		return nil, 0, 0, ErrCaptureConflict
+	}
 	if opts.maxBlockMS <= 0 {
 		opts = defaultRecoveryBlockOptions
+	}
+	if opts.overlapMS < 0 {
+		opts.overlapMS = 0
+	}
+	if opts.quietAfterMS < 0 {
+		opts.quietAfterMS = 0
 	}
 	readStart := max(int64(0), cursor-opts.overlapMS)
 	end := min(total, cursor+opts.maxBlockMS)
@@ -457,7 +501,8 @@ func readRecoveryBlockWithOptions(reader io.ReaderAt, cursor, total int64, opts 
 	pcm = pcm[:n]
 	if end < total && opts.quietSamples > 0 {
 		quiet := 0
-		for offset := int((cursor + opts.quietAfterMS - readStart) * 32); offset+1 < len(pcm); offset += 2 {
+		startOffset := max(int((cursor-readStart)*32), int((cursor+opts.quietAfterMS-readStart)*32))
+		for offset := startOffset; offset+1 < len(pcm); offset += 2 {
 			sample := int16(binary.LittleEndian.Uint16(pcm[offset : offset+2]))
 			if sample >= -192 && sample <= 192 {
 				quiet++
@@ -465,9 +510,11 @@ func readRecoveryBlockWithOptions(reader io.ReaderAt, cursor, total int64, opts 
 				quiet = 0
 			}
 			if quiet >= opts.quietSamples {
-				end = readStart + int64(offset+2)/32
-				pcm = pcm[:(end-readStart)*32]
-				break
+				if quietEnd := readStart + int64(offset+2)/32; quietEnd > cursor {
+					end = quietEnd
+					pcm = pcm[:(end-readStart)*32]
+					break
+				}
 			}
 		}
 	}

@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgtype"
 	artifactstore "github.com/simplexai-labs/linger/apps/teamhub/internal/artifact"
@@ -74,7 +74,17 @@ type recoveryAudio struct {
 	directory string
 }
 
-func (a *recoveryAudio) close() { _ = a.file.Close(); _ = os.RemoveAll(a.directory) }
+func (a *recoveryAudio) close() {
+	if a == nil {
+		return
+	}
+	if a.file != nil {
+		_ = a.file.Close()
+	}
+	if a.directory != "" {
+		_ = os.RemoveAll(a.directory)
+	}
+}
 
 type recoveryAudioProvider interface {
 	openRecoveryAudio(context.Context, store.CaptureMediaOutput) (*recoveryAudio, error)
@@ -99,8 +109,11 @@ func (m *HLSMaterializer) openRecoveryAudio(ctx context.Context, source store.Ca
 	if err != nil {
 		return nil, err
 	}
-	if err = exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", input, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le", output).Run(); err != nil {
-		return nil, fmt.Errorf("decode recovery audio: %w", err)
+	if outputBytes, cmdErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", input, "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le", output); cmdErr != nil {
+		if msg := strings.TrimSpace(string(outputBytes)); msg != "" {
+			return nil, fmt.Errorf("decode recovery audio: %w: %s", cmdErr, msg)
+		}
+		return nil, fmt.Errorf("decode recovery audio: %w", cmdErr)
 	}
 	file, err := os.Open(output)
 	if err != nil {

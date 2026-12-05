@@ -29,6 +29,9 @@ const (
 	jobRecheckWait = 250 * time.Millisecond
 	// jobErrorWait spaces the steps of a key whose work keeps failing.
 	jobErrorWait = 5 * time.Second
+	// maxDueWait caps huge SQL due intervals so float64-to-Duration conversion
+	// never overflows int64 into a negative spin delay.
+	maxDueWait = 24 * time.Hour
 	// noJobTimeout leaves a job's deadline to its step.
 	noJobTimeout time.Duration = -1
 	// Work that can outlast a dependency outage backs off from voiceRetryBase,
@@ -202,6 +205,12 @@ func dueWait(seconds float64) time.Duration {
 	if math.IsInf(seconds, 1) || math.IsNaN(seconds) {
 		return JobDone
 	}
+	if seconds <= 0 {
+		return jobRecheckWait
+	}
+	if seconds >= float64(maxDueWait/time.Second) {
+		return maxDueWait
+	}
 	return max(time.Duration(seconds*float64(time.Second)), jobRecheckWait)
 }
 
@@ -229,14 +238,18 @@ type stepWorker[T river.JobArgs] struct {
 func (w *stepWorker[T]) Timeout(*river.Job[T]) time.Duration { return w.timeout }
 
 func (w *stepWorker[T]) Work(ctx context.Context, job *river.Job[T]) error {
+	logger := w.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
 	version, err := w.version(ctx, job.ID)
 	if err != nil {
-		w.logger.ErrorContext(ctx, "read Voice job", "kind", job.Kind, "error", err)
+		logger.ErrorContext(ctx, "read Voice job", "kind", job.Kind, "error", err)
 		return river.JobSnooze(jobErrorWait)
 	}
-	next, err := w.step(ctx, job.Args)
+	next, err := w.runStep(ctx, job.Args)
 	if err != nil && !errors.Is(err, context.Canceled) {
-		w.logger.ErrorContext(ctx, "process Voice work", "kind", job.Kind, "error", err)
+		logger.ErrorContext(ctx, "process Voice work", "kind", job.Kind, "error", err)
 	}
 	if err != nil && next >= 0 {
 		next = max(next, jobErrorWait)
@@ -245,7 +258,7 @@ func (w *stepWorker[T]) Work(ctx context.Context, job *river.Job[T]) error {
 		done, finishErr := w.finish(ctx, job, version)
 		switch {
 		case finishErr != nil:
-			w.logger.ErrorContext(ctx, "complete Voice job", "kind", job.Kind, "error", finishErr)
+			logger.ErrorContext(ctx, "complete Voice job", "kind", job.Kind, "error", finishErr)
 			next = jobErrorWait
 		case done:
 			return nil
@@ -255,6 +268,16 @@ func (w *stepWorker[T]) Work(ctx context.Context, job *river.Job[T]) error {
 		}
 	}
 	return river.JobSnooze(next)
+}
+
+func (w *stepWorker[T]) runStep(ctx context.Context, args T) (next time.Duration, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			next = jobErrorWait
+			err = fmt.Errorf("voice worker step panic: %v", recovered)
+		}
+	}()
+	return w.step(ctx, args)
 }
 
 // A wake that finds its job running only locks and rewrites the job row
@@ -293,6 +316,9 @@ func finishUnlessWoken[T river.JobArgs](pool *pgxpool.Pool) func(context.Context
 }
 
 func addStepWorker[T voiceJobArgs](workers *river.Workers, queues map[string]river.QueueConfig, pool *pgxpool.Pool, logger *slog.Logger, timeout time.Duration, step func(context.Context, T) (time.Duration, error)) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	var zero T
 	queue := zero.InsertOpts().Queue
 	queues[queue] = voiceQueues[queue]
