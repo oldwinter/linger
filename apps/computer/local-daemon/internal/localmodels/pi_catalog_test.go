@@ -466,8 +466,8 @@ func TestLibraryPreservesDiscoveredWindowWhenLoadedPostureIsMissing(t *testing.T
 		t.Fatalf("loaded model without posture overwrote discovered override: %+v", loadedOverride)
 	}
 	unloadedOverride := overrides[secondPiModel].(map[string]any)
-	if unloadedOverride["reserveTokens"] != float64(8192) || unloadedOverride["keepRecentTokens"] != float64(4096) {
-		t.Fatalf("unloaded catalog override = %+v, want reserve=8192 keep=4096", unloadedOverride)
+	if unloadedOverride["reserveTokens"] != float64(12288) || unloadedOverride["keepRecentTokens"] != float64(4096) {
+		t.Fatalf("unloaded catalog override = %+v, want reserve=12288 keep=4096", unloadedOverride)
 	}
 }
 

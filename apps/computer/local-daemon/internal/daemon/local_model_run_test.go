@@ -531,8 +531,8 @@ func TestResolveLocalModelContextWindowAndOffLockPiSync(t *testing.T) {
 			t.Fatal(err)
 		}
 		override := doc["compaction"].(map[string]any)["modelOverrides"].(map[string]any)[localRunModel].(map[string]any)
-		if override["reserveTokens"] != float64(8192) || override["keepRecentTokens"] != float64(4096) {
-			t.Fatalf("synced override = %+v, want (8192, 4096)", override)
+		if override["reserveTokens"] != float64(12288) || override["keepRecentTokens"] != float64(4096) {
+			t.Fatalf("synced override = %+v, want (12288, 4096)", override)
 		}
 	})
 }

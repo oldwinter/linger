@@ -766,18 +766,18 @@ func isConcurrencyDisabledDiscreteGPU(snapshot *wire.LocalModelsSnapshot, poolID
 }
 
 func unifiedPoolTotalBytes(snapshot *wire.LocalModelsSnapshot, model *wire.LocalModel, hostTotalBytes uint64) (uint64, bool) {
-	if model == nil || model.Pool != "unified" {
+	if model == nil || (model.Pool != "unified" && !isOMLXOrMLXEngine(model.Engine)) {
 		return 0, false
 	}
 	// Prefer explicit Apple Silicon host unified memory reported by the daemon.
 	if hostTotalBytes > 0 {
 		return hostTotalBytes, true
 	}
-	// For oMLX/MLX backends, the unified pool's TotalBytes reflects the
+	// For oMLX/MLX backends, the unified/system pool's TotalBytes reflects the
 	// backend-reported host unified memory even when Library.Options omits it.
 	if isOMLXOrMLXEngine(model.Engine) {
 		for _, pool := range snapshot.Pools {
-			if (pool.ID == model.Pool || pool.Kind == "unified") && pool.TotalBytes > 0 {
+			if (pool.ID == model.Pool || pool.Kind == "unified" || pool.Kind == "system") && pool.TotalBytes > 0 {
 				return pool.TotalBytes, true
 			}
 		}
