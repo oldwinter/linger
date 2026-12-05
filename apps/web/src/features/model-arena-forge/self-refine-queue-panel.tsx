@@ -17,6 +17,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type { ModelArenaForgeClient } from "./api";
+import { formatArenaForgeError } from "./formatters";
 import { modelArenaForgeStrings as m } from "./model-arena-forge.messages";
 import {
   useAcceptSelfRefineMutation,
@@ -66,9 +67,7 @@ export function SelfRefineQueuePanel({
       await runPassMutation.mutateAsync(defaultModelId);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : t(m.refineRunPassErrorFallback),
+        formatArenaForgeError(error, t(m.refineRunPassErrorFallback), t),
       );
     }
   }
@@ -80,7 +79,7 @@ export function SelfRefineQueuePanel({
       await acceptMutation.mutateAsync({ proposalId, variantId });
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : t(m.refineAcceptErrorFallback),
+        formatArenaForgeError(error, t(m.refineAcceptErrorFallback), t),
       );
     } finally {
       setPendingAction((current) =>
@@ -96,9 +95,7 @@ export function SelfRefineQueuePanel({
       await dismissMutation.mutateAsync({ proposalId });
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : t(m.refineDismissErrorFallback),
+        formatArenaForgeError(error, t(m.refineDismissErrorFallback), t),
       );
     } finally {
       setPendingAction((current) =>

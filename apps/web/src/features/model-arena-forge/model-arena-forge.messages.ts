@@ -223,4 +223,27 @@ export const modelArenaForgeStrings = defineMessages("modelArenaForge", {
     "Sandbox verdict: Base model scored higher ({wins} Base wins). Keep Base active.",
   forgeSandboxRecMoreSamples:
     "Rate side-by-side outputs below to compute an activation recommendation.",
+  localInferenceUnavailable:
+    "Unable to reach the local model inference service. Start a local model in Settings › Models and try again.",
+  forgeThermalNominal: "nominal",
+  forgeThermalFair: "fair",
+  forgeThermalSerious: "serious",
+  forgeThermalCritical: "critical",
+  forgeDetailPowerAc: "Plugged into AC power",
+  forgeDetailPowerBattery: "Running on battery",
+  forgeDetailPowerBatteryPercent: "Running on battery ({percent}%)",
+  forgeDetailPowerUnknown: "Power source unknown; AC power required",
+  forgeDetailSlotsIdle: "All local inference slots are idle",
+  forgeDetailSlotsActive:
+    "{count} interactive inference slot(s) currently active",
+  forgeDetailUserIdle: "Host idle for {seconds}s",
+  forgeDetailUserActive: "User active (idle {idle}s < required {required}s)",
+  forgeDetailThermalWithTemp: "Thermal {state} ({temp} C)",
+  forgeDetailThermalState: "Thermal state {state}",
+  forgeDetailThermalExceeded:
+    'Thermal state "{state}" exceeds threshold "{threshold}"',
+  forgeDetailThermalGpuExceeded:
+    "GPU temperature {temp} C exceeds ceiling {ceiling} C",
+  forgeDetailMemoryOk: "{free} GiB free memory headroom",
+  forgeDetailMemoryLow: "Free memory {free} GiB below required {required} GiB",
 });

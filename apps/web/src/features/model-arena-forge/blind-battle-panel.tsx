@@ -17,6 +17,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type { ModelArenaForgeClient } from "./api";
+import { formatArenaForgeError } from "./formatters";
 import { modelArenaForgeStrings as m } from "./model-arena-forge.messages";
 import {
   useScoreboardQuery,
@@ -113,7 +114,7 @@ export function BlindBattlePanel({
       setActiveBattle(pending);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : t(m.battleStartErrorFallback),
+        formatArenaForgeError(error, t(m.battleStartErrorFallback), t),
       );
     }
   }
@@ -130,7 +131,7 @@ export function BlindBattlePanel({
       setActiveBattle(revealed);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : t(m.battleVoteErrorFallback),
+        formatArenaForgeError(error, t(m.battleVoteErrorFallback), t),
       );
     } finally {
       setPendingVote(null);
