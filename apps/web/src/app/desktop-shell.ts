@@ -74,8 +74,65 @@ export function desktopLocalServerCheck():
   return undefined;
 }
 
+type DesktopWindowNavigateSubscribe = (
+  callback: (path: string) => void,
+) => () => void;
+
+const desktopNavigateListeners = new Set<(path: string) => void>();
+let desktopNavigateBridgeSource: DesktopWindowNavigateSubscribe | undefined;
+let desktopNavigateBridgeUnsubscribe: (() => void) | undefined;
+let desktopNavigateBridgePinned = false;
+let pendingDesktopNavigatePath: string | undefined;
+
+function desktopWindowNavigateSubscribe():
+  | DesktopWindowNavigateSubscribe
+  | undefined {
+  if (typeof window === "undefined") return undefined;
+  const subscribe = (
+    window as {
+      lingerDesktop?: {
+        window?: { onNavigate?: DesktopWindowNavigateSubscribe };
+      };
+    }
+  ).lingerDesktop?.window?.onNavigate;
+  return typeof subscribe === "function" ? subscribe : undefined;
+}
+
+function attachDesktopNavigateBridge(pin: boolean): boolean {
+  const subscribe = desktopWindowNavigateSubscribe();
+  if (!subscribe) {
+    desktopNavigateBridgeUnsubscribe?.();
+    desktopNavigateBridgeUnsubscribe = undefined;
+    desktopNavigateBridgeSource = undefined;
+    desktopNavigateBridgePinned = false;
+    pendingDesktopNavigatePath = undefined;
+    return false;
+  }
+  if (desktopNavigateBridgeSource !== subscribe) {
+    desktopNavigateBridgeUnsubscribe?.();
+    desktopNavigateBridgeSource = subscribe;
+    desktopNavigateBridgePinned = pin;
+    pendingDesktopNavigatePath = undefined;
+    desktopNavigateBridgeUnsubscribe = subscribe((path) => {
+      if (desktopNavigateListeners.size === 0) {
+        pendingDesktopNavigatePath = path;
+        return;
+      }
+      for (const listener of [...desktopNavigateListeners]) {
+        listener(path);
+      }
+    });
+  } else if (pin) {
+    desktopNavigateBridgePinned = true;
+  }
+  return true;
+}
+
 export function markDesktopShell(root: HTMLElement = document.documentElement) {
-  if (isDesktopShell()) root.dataset.desktopShell = "";
+  if (isDesktopShell()) {
+    root.dataset.desktopShell = "";
+    attachDesktopNavigateBridge(true);
+  }
 }
 
 export interface DesktopQuickNoteShortcutState {
@@ -146,17 +203,22 @@ export function desktopShortcuts(): DesktopShortcutsApi | undefined {
 export function subscribeDesktopWindowNavigate(
   callback: (path: string) => void,
 ): () => void {
-  if (typeof window === "undefined") return () => undefined;
-  const subscribe = (
-    window as {
-      lingerDesktop?: {
-        window?: { onNavigate?: (cb: (path: string) => void) => () => void };
-      };
+  if (!attachDesktopNavigateBridge(false)) return () => undefined;
+  desktopNavigateListeners.add(callback);
+  if (pendingDesktopNavigatePath !== undefined) {
+    const pending = pendingDesktopNavigatePath;
+    pendingDesktopNavigatePath = undefined;
+    callback(pending);
+  }
+  return () => {
+    desktopNavigateListeners.delete(callback);
+    if (desktopNavigateListeners.size === 0 && !desktopNavigateBridgePinned) {
+      desktopNavigateBridgeUnsubscribe?.();
+      desktopNavigateBridgeUnsubscribe = undefined;
+      desktopNavigateBridgeSource = undefined;
+      pendingDesktopNavigatePath = undefined;
     }
-  ).lingerDesktop?.window?.onNavigate;
-  return typeof subscribe === "function"
-    ? subscribe(callback)
-    : () => undefined;
+  };
 }
 
 /** Subscribes to Desktop Quick Note save notifications so Pocket Notes refresh immediately. */

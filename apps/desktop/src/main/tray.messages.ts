@@ -22,6 +22,11 @@ export const trayMessages = defineMessages("tray", {
   },
   open: "Open LingerX",
   newNote: "New Note",
+  actionCenter: "Action Center…",
+  viewRunningTasks: {
+    one: "View Running Task ({count})…",
+    other: "View Running Tasks ({count})…",
+  },
   reconnect: "Reconnect This Computer",
   connect: "Connect This Computer…",
   preventSleep: "Keep Awake While Idle",

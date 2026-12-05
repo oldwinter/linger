@@ -279,6 +279,7 @@ import { LanguageModule } from "./language.js";
 import { EventBus, ModuleHost, type Module } from "./modules.js";
 import { PreviewViews } from "./preview-views.js";
 import { tempDirectory } from "./test-support.js";
+import { ACTION_CENTER_NAVIGATE_PATH } from "./tray-menu.js";
 import {
   WindowManagerModule,
   clampWindowBounds,
@@ -2775,6 +2776,55 @@ describe("WindowManagerModule macOS microphone permissions", () => {
     ).toEqual({ action: "deny" });
     expect(vi.mocked(shell.openExternal)).toHaveBeenCalledTimes(
       openCallsBefore,
+    );
+
+    await host.stop("quit");
+  });
+
+  it("delivers navigate() immediately when loaded and queues cold-start or offline requests until did-finish-load", async () => {
+    const local = "http://localhost:3000";
+    const { manager, host } = setup({ serverUrl: local }, { background: true });
+    await host.start();
+
+    // Cold start before the window is created queues the navigation target.
+    manager.navigate("/settings");
+    manager.navigate(ACTION_CENTER_NAVIGATE_PATH);
+    manager.show();
+
+    const content = contentView().webContents;
+    // Still loading: must not send IPC prematurely.
+    expect(content.send).not.toHaveBeenCalledWith(
+      IPC.windowNavigate,
+      expect.anything(),
+    );
+
+    // Offline shell pages must not consume the queued app navigation.
+    manager.showStarting();
+    content.loading = false;
+    content.emit("did-finish-load");
+    expect(content.send).not.toHaveBeenCalledWith(
+      IPC.windowNavigate,
+      expect.anything(),
+    );
+
+    // Once the configured server finishes loading, the latest target flushes once.
+    manager.setServer(local, local, { reason: "resume_ready" });
+    await flush();
+    content.loading = false;
+    content.emit("did-finish-load");
+    expect(content.send).toHaveBeenCalledWith(
+      IPC.windowNavigate,
+      ACTION_CENTER_NAVIGATE_PATH,
+    );
+    expect(
+      content.send.mock.calls.filter(([ch]) => ch === IPC.windowNavigate),
+    ).toHaveLength(1);
+
+    // Subsequent navigation while already loaded sends immediately.
+    manager.navigate("/settings");
+    expect(content.send).toHaveBeenLastCalledWith(
+      IPC.windowNavigate,
+      "/settings",
     );
 
     await host.stop("quit");

@@ -124,6 +124,7 @@ const AnotherMeArrivedBanner = lazy(async () => ({
 }));
 
 const EMPTY_ROOMS: TeamHubRoomListItem[] = [];
+const DESKTOP_ACTION_CENTER_PATH = "/__action-center";
 
 export function RoomShell() {
   const logout = useLogout();
@@ -240,15 +241,6 @@ function RoomShellReady({
         });
       }),
     [queryClient, tenantId],
-  );
-  useEffect(
-    () =>
-      subscribeDesktopWindowNavigate((path) => {
-        if (path === "/settings") {
-          void navigate(`/t/${encodeURIComponent(tenantId)}/settings/account`);
-        }
-      }),
-    [navigate, tenantId],
   );
   useRoomWindowTitle({
     baseTitle: t(navigationMessages.space, { name: spaceOwnerName }),
@@ -575,6 +567,23 @@ function RoomShellContent({
       },
       enabled: !inert,
     },
+  );
+  useEffect(
+    () =>
+      subscribeDesktopWindowNavigate((path) => {
+        if (path === "/settings") {
+          void navigate(`/t/${encodeURIComponent(tenantId)}/settings/account`);
+          return;
+        }
+        if (path === DESKTOP_ACTION_CENTER_PATH) {
+          if (inert) return;
+          requestPocketNoteClose();
+          closeGlobalSearch();
+          setMobileNavigationOpen(false);
+          onActionCenterOpenChange(true);
+        }
+      }),
+    [closeGlobalSearch, inert, navigate, onActionCenterOpenChange, tenantId],
   );
   // Voice page actions wait while a route is loading: lazy routes commit
   // their URL only once their code has arrived.

@@ -1,6 +1,7 @@
 {
   "appMenu": {
     "about": "关于 LingerX",
+    "actionCenter": "实时中心",
     "actualSize": "实际大小",
     "bringAllToFront": "前置全部窗口",
     "close": "关闭窗口",
@@ -598,6 +599,7 @@
     "restore": "还原"
   },
   "tray": {
+    "actionCenter": "实时中心…",
     "available": "LingerX {version} 已发布。点击打开下载页面。",
     "availableTitle": "有可用更新",
     "checkForUpdates": "检查更新…",
@@ -633,6 +635,9 @@
     },
     "updateFailed": "更新失败：{reason}",
     "updateServices": "更新服务",
+    "viewRunningTasks": {
+      "other": "查看运行中任务（{count}）…"
+    },
     "waiting": "任务完成后将更新到 {version}"
   }
 }

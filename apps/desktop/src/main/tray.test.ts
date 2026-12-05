@@ -11,6 +11,7 @@ const state = await vi.hoisted(async () => {
     readonly setToolTip = vi.fn((value: string) => {
       toolTips.push(value);
     });
+    readonly setTitle = vi.fn();
     readonly setImage = vi.fn();
     readonly setContextMenu = vi.fn();
     readonly destroy = vi.fn();
@@ -66,19 +67,37 @@ vi.mock("./tray-icon.js", () => ({
   renderComputerUseBadgeIcon: () => Buffer.alloc(16),
 }));
 
+import type { MenuItemConstructorOptions } from "electron";
+
 import zhCN from "../i18n/locales/zh-CN.json" with { type: "json" };
 import { LanguageModule } from "./language.js";
 import type { LinuxTrayHostStatus } from "./linux-tray-probe.js";
 import { EventBus } from "./modules.js";
+import type { StatusTone } from "./status.js";
 import { silentLog, stubModule, testHost } from "./test-support.js";
 import { TrayModule } from "./tray.js";
+import { ACTION_CENTER_NAVIGATE_PATH } from "./tray-menu.js";
 
-const startTooltipTray = async (systemLanguages: string[] = ["en-US"]) => {
-  const status = { label: "Online · Idle", tone: "online" as const };
+const startTooltipTray = async (
+  systemLanguages: string[] = ["en-US"],
+  options?: {
+    enrolled?: boolean;
+    navigate?: ReturnType<typeof vi.fn>;
+    showApp?: ReturnType<typeof vi.fn>;
+  },
+) => {
+  const status: { label: string; tone: StatusTone; running: number } = {
+    label: "Online · Idle",
+    tone: "online",
+    running: 0,
+  };
   const bus = new EventBus();
   const language = new LanguageModule({
     systemLanguages: () => systemLanguages,
   });
+  const navigate = options?.navigate ?? vi.fn();
+  const showApp = options?.showApp ?? vi.fn();
+  const showWindow = vi.fn();
   const tray = new TrayModule({ quit: () => {} });
   const host = testHost(
     [
@@ -92,9 +111,13 @@ const startTooltipTray = async (systemLanguages: string[] = ["en-US"]) => {
       } as never,
       { ...stubModule("Status"), current: () => ({ ...status }) } as never,
       { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
-      stubModule("WindowManager"),
+      {
+        ...stubModule("WindowManager"),
+        show: showWindow,
+        navigate,
+      } as never,
       stubModule("Enrollment"),
-      { ...stubModule("SetupWindow"), showApp: () => {} } as never,
+      { ...stubModule("SetupWindow"), showApp } as never,
       stubModule("QuickNote"),
       { ...stubModule("MobileCompanion"), show: () => {} } as never,
       {
@@ -104,7 +127,7 @@ const startTooltipTray = async (systemLanguages: string[] = ["en-US"]) => {
       { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
       tray,
     ],
-    {},
+    options?.enrolled ? { computerId: "cmp_1" } : {},
     bus,
   );
   await host.start();
@@ -112,6 +135,9 @@ const startTooltipTray = async (systemLanguages: string[] = ["en-US"]) => {
     bus,
     host,
     language,
+    navigate,
+    showApp,
+    showWindow,
     status,
     tray,
     toolTip: () => state.toolTips.at(-1),
@@ -132,7 +158,7 @@ function createTrayHost(probeLinuxTray?: () => Promise<LinuxTrayHostStatus>) {
       } as never,
       {
         ...stubModule("Status"),
-        current: () => ({ tone: "ready", label: "Ready" }),
+        current: () => ({ tone: "online", label: "Ready", running: 0 }),
       } as never,
       {
         ...stubModule("PowerGuard"),
@@ -236,8 +262,9 @@ describe("TrayModule tooltip", () => {
     vi.useFakeTimers();
     try {
       const f = await startTooltipTray();
-      f.status.tone = "busy" as unknown as typeof f.status.tone;
+      f.status.tone = "busy";
       f.status.label = "Running 1 Task";
+      f.status.running = 1;
       f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
       expect(vi.getTimerCount()).toBe(1);
 
@@ -253,6 +280,90 @@ describe("TrayModule tooltip", () => {
       vi.useRealTimers();
       Object.defineProperty(process, "platform", platform);
     }
+  });
+
+  it("shows the running task count in the macOS menu bar title and clears it when idle", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    try {
+      const f = await startTooltipTray(["en-US"], { enrolled: true });
+      const mockTray = state.trays.at(-1)!;
+      expect(mockTray.setTitle).toHaveBeenCalledTimes(1);
+      expect(mockTray.setTitle).toHaveBeenLastCalledWith("");
+
+      f.status.tone = "busy";
+      f.status.label = "Running 2 Tasks";
+      f.status.running = 2;
+      f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
+      expect(mockTray.setTitle).toHaveBeenLastCalledWith("2", {
+        fontType: "monospacedDigit",
+      });
+
+      // Redundant refreshes with the same count avoid extra AppKit updates.
+      const callsAtTwo = mockTray.setTitle.mock.calls.length;
+      f.bus.emit("power.changed");
+      expect(mockTray.setTitle).toHaveBeenCalledTimes(callsAtTwo);
+
+      // Count change updates the menu bar digit immediately.
+      f.status.label = "Running 3 Tasks";
+      f.status.running = 3;
+      f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
+      expect(mockTray.setTitle).toHaveBeenLastCalledWith("3", {
+        fontType: "monospacedDigit",
+      });
+
+      // Returning to idle clears the title.
+      f.status.tone = "online";
+      f.status.label = "Online · Idle";
+      f.status.running = 0;
+      f.bus.emit("status.changed", { tone: "online", label: f.status.label });
+      expect(mockTray.setTitle).toHaveBeenLastCalledWith("");
+
+      await f.host.stop("quit");
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("does not call setTitle on Windows or Linux", async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      for (const target of ["win32", "linux"] as const) {
+        Object.defineProperty(process, "platform", { value: target });
+        const f = await startTooltipTray(["en-US"], { enrolled: true });
+        const mockTray = state.trays.at(-1)!;
+        f.status.tone = "busy";
+        f.status.label = "Running 2 Tasks";
+        f.status.running = 2;
+        f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
+        expect(mockTray.setTitle).not.toHaveBeenCalled();
+        await f.host.stop("quit");
+      }
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+    }
+  });
+
+  it("opens the app and navigates to Action Center from the tray menu", async () => {
+    const f = await startTooltipTray(["en-US"], { enrolled: true });
+    f.status.tone = "busy";
+    f.status.label = "Running 2 Tasks";
+    f.status.running = 2;
+    f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
+
+    const mockTray = state.trays.at(-1)!;
+    const builtMenu = mockTray.setContextMenu.mock.calls.at(-1)?.[0] as {
+      template: MenuItemConstructorOptions[];
+    };
+    const runningItem = builtMenu.template.find(
+      (item) => item.label === "View Running Tasks (2)…",
+    );
+    expect(runningItem).toBeDefined();
+    runningItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(f.showApp).toHaveBeenCalledOnce();
+    expect(f.navigate).toHaveBeenCalledWith(ACTION_CENTER_NAVIGATE_PATH);
+
+    await f.host.stop("quit");
   });
 });
 

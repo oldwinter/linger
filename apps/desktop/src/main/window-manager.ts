@@ -347,6 +347,7 @@ export class WindowManagerModule implements Module {
   #lastLoadReason: WindowLoadReason | undefined;
   #pendingShow = false;
   #pendingShowBeforeStart = false;
+  #pendingNavigatePath: string | undefined;
   #revealTimer: NodeJS.Timeout | undefined;
   #pendingNavigationTimer: NodeJS.Immediate | undefined;
   #cleanupWindow: (() => void) | undefined;
@@ -423,6 +424,7 @@ export class WindowManagerModule implements Module {
   async stop(): Promise<void> {
     this.#quitting = true;
     this.#pendingShowBeforeStart = false;
+    this.#pendingNavigatePath = undefined;
     this.#offlineActionToken = undefined;
     this.#clearRevealTimer();
     if (this.#pendingNavigationTimer !== undefined) {
@@ -456,6 +458,40 @@ export class WindowManagerModule implements Module {
 
   webContents(): WebContents | undefined {
     return this.#content?.webContents;
+  }
+
+  // Delivers an in-app navigation intent to the SPA, queueing it until the
+  // configured server document finishes loading during cold start or recovery.
+  navigate(targetPath: string): void {
+    if (this.#quitting) return;
+    const contents = this.#content?.webContents;
+    if (this.#canDeliverNavigation(contents)) {
+      this.#pendingNavigatePath = undefined;
+      contents.send(IPC.windowNavigate, targetPath);
+      return;
+    }
+    this.#pendingNavigatePath = targetPath;
+  }
+
+  #canDeliverNavigation(
+    contents: WebContents | undefined,
+  ): contents is WebContents {
+    if (!contents || contents.isDestroyed() || contents.isLoading()) {
+      return false;
+    }
+    const currentUrl = contents.getURL();
+    if (!currentUrl || isOfflineOrigin(currentUrl)) return false;
+    const serverUrl = this.#serverUrl();
+    return Boolean(serverUrl && sameOrigin(currentUrl, serverUrl));
+  }
+
+  #flushPendingNavigation(contents: WebContents, loadedUrl: string): void {
+    if (!this.#pendingNavigatePath || contents.isDestroyed()) return;
+    const serverUrl = this.#serverUrl();
+    if (!serverUrl || !sameOrigin(loadedUrl, serverUrl)) return;
+    const targetPath = this.#pendingNavigatePath;
+    this.#pendingNavigatePath = undefined;
+    contents.send(IPC.windowNavigate, targetPath);
   }
 
   // Programmatically resizes the frameless Voice Mode capsule without toggling
@@ -847,6 +883,7 @@ export class WindowManagerModule implements Module {
         this.#offlineActionToken = undefined;
         this.#loadFailed = false;
         this.#pendingShow = false;
+        this.#pendingNavigatePath = undefined;
         this.#handlingClose = false;
       }
     };
@@ -1356,6 +1393,7 @@ export class WindowManagerModule implements Module {
             target: sanitizeTargetUrl(loadedUrl),
           });
         }
+        this.#flushPendingNavigation(contents, loadedUrl);
       }
       if (this.#openFromSetupAt === undefined) return;
       const target = this.#serverUrl();

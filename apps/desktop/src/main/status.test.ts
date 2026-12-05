@@ -19,14 +19,17 @@ describe("summarizeStatus", () => {
     expect(summarize(base)).toEqual({
       tone: "online",
       label: "Online · Idle",
+      running: 0,
     });
     expect(summarize({ ...base, running: 2 })).toEqual({
       tone: "busy",
       label: "Running 2 Tasks",
+      running: 2,
     });
     expect(summarize({ ...base, connection: "connecting" })).toEqual({
       tone: "offline",
       label: "Offline · Reconnecting",
+      running: 0,
     });
     expect(summarize({ ...base, connection: "auth_failed" }).tone).toBe(
       "error",
@@ -34,6 +37,29 @@ describe("summarizeStatus", () => {
     expect(summarize({ ...base, runtime: "crashed" }).tone).toBe("error");
     expect(summarize({ ...base, runtime: "starting" }).label).toBe("Starting…");
     expect(summarize({ ...base, enrolled: false }).tone).toBe("setup");
+  });
+
+  it("reports running as 0 in non-busy states and normalizes invalid counts", () => {
+    expect(summarize({ ...base, enrolled: false, running: 3 }).running).toBe(0);
+    expect(
+      summarize({ ...base, connection: "connecting", running: 2 }).running,
+    ).toBe(0);
+    expect(
+      summarize({ ...base, connection: "auth_failed", running: 2 }).running,
+    ).toBe(0);
+    expect(summarize({ ...base, runtime: "crashed", running: 2 }).running).toBe(
+      0,
+    );
+    expect(summarize({ ...base, running: -4 })).toEqual({
+      tone: "online",
+      label: "Online · Idle",
+      running: 0,
+    });
+    expect(summarize({ ...base, running: 2.9 })).toEqual({
+      tone: "busy",
+      label: "Running 2 Tasks",
+      running: 2,
+    });
   });
 
   it("asks to reconnect when the daemon has no valid credential", () => {
@@ -46,6 +72,7 @@ describe("summarizeStatus", () => {
     ).toEqual({
       tone: "error",
       label: "Sign-in Expired · Reconnect This Computer",
+      running: 0,
     });
   });
 
@@ -58,6 +85,7 @@ describe("summarizeStatus", () => {
     ).toEqual({
       tone: "error",
       label: "Computer Identity Conflict · Reconnect This Computer",
+      running: 0,
     });
   });
 
