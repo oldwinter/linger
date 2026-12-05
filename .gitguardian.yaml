@@ -1,0 +1,37 @@
+# GitGuardian / ggshield configuration.
+#
+# Scope: read by ggshield (CLI, pre-commit hook, IDE plugin) and by any CI job
+# that runs ggshield. The GitGuardian GitHub App that posts "GitGuardian
+# Security Checks" on pull requests does NOT read this file — its exclusions
+# live in the GitGuardian dashboard (Settings -> Exclusions, or per incident
+# "Ignore" with the "same path" option).
+#
+# Why tests are excluded: this repository deliberately contains fake
+# credentials in tests (for example diagnostics.test.ts, omlx_telemetry_test.go,
+# scanner_test.go and runner_test.go) to exercise redaction and secret-scanning
+# code paths. They are fixtures, not real secrets. Never list a path here to
+# hide a real credential: use ignored_matches for one known fixture value, and
+# rotate anything that was ever real.
+
+version: 2
+
+secret:
+  ignored_paths:
+    # Go tests and their fixtures
+    - "**/*_test.go"
+    - "**/testdata/**"
+    # JS / TS tests, snapshots and spec fixtures
+    - "**/*.test.ts"
+    - "**/*.test.tsx"
+    - "**/*.test.js"
+    - "**/*.test.jsx"
+    - "**/*.spec.ts"
+    - "**/*.spec.tsx"
+    - "**/__tests__/**"
+    - "**/__snapshots__/**"
+    - "**/*.snap"
+    # Test and e2e directories outside the per-app source trees
+    - "**/tests/**"
+    - "**/e2e/**"
+
+  show_secrets: false
