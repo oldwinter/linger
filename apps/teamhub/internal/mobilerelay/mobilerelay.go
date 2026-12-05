@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -93,33 +94,128 @@ func NormalizeURL(raw string) (string, error) {
 	return parsed.Scheme + "://" + strings.ToLower(parsed.Host), nil
 }
 
-// sharedAddressSpace is RFC 6598's 100.64.0.0/10, which carrier NAT and
-// Tailscale use for private networks that net.IP.IsPrivate does not cover.
-var sharedAddressSpace = &net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net.CIDRMask(10, 32)}
+// nonPublicPrefixes lists special-use, shared, benchmarking, documentation,
+// translated, tunneled, and reserved IP ranges excluded beyond netip's
+// built-in global unicast and private checks.
+var nonPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / Tailscale
+	netip.MustParsePrefix("169.254.0.0/16"),  // RFC 3927 link-local / IMDS
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+	netip.MustParsePrefix("192.88.99.0/24"),  // RFC 7526 deprecated 6to4 relay
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / broadcast
+	netip.MustParsePrefix("::/96"),           // deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 IPv4-translated
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use prefix
+	netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
+	netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo tunneling
+	netip.MustParsePrefix("2001:2::/48"),     // RFC 5180 benchmarking
+	netip.MustParsePrefix("2001:10::/28"),    // RFC 4843 ORCHID
+	netip.MustParsePrefix("2001:20::/28"),    // RFC 7343 ORCHIDv2
+	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
+	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4 tunneling
+	netip.MustParsePrefix("3fff::/20"),       // RFC 9637 documentation
+	netip.MustParsePrefix("5f00::/16"),       // RFC 9602 SRv6 SIDs
+	netip.MustParsePrefix("fec0::/10"),       // deprecated IPv6 site-local
+}
 
-// CheckPublic refuses a node URL whose host is, or resolves to, a loopback,
-// private, link-local or unspecified address. Only the computer itself may
-// add such a node; a phone may not point the computer into its network.
+// isPublicIP reports whether addr is a globally routable public unicast IP,
+// rejecting invalid, zoned, loopback, private, CGNAT, link-local, multicast,
+// unspecified, benchmarking, translated/tunneled (NAT64/6to4/Teredo),
+// documentation, and reserved addresses.
+func isPublicIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	unmapped := addr.Unmap()
+	if !unmapped.IsValid() || !unmapped.IsGlobalUnicast() || unmapped.IsPrivate() ||
+		unmapped.IsLoopback() || unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() ||
+		unmapped.IsInterfaceLocalMulticast() || unmapped.IsMulticast() || unmapped.IsUnspecified() {
+		return false
+	}
+	for _, prefix := range nonPublicPrefixes {
+		if prefix.Contains(unmapped) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlternativeIPv4Host(host string) bool {
+	parts := strings.Split(host, ".")
+	if len(parts) == 0 || len(parts) > 4 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		if strings.HasPrefix(part, "0x") {
+			if len(part) == 2 {
+				return false
+			}
+			for i := 2; i < len(part); i++ {
+				c := part[i]
+				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+					return false
+				}
+			}
+			continue
+		}
+		for i := 0; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isBlockedLocalHost(host string) bool {
+	return host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".home.arpa") ||
+		host == "metadata.goog"
+}
+
+// CheckPublic refuses a node URL whose host is, or resolves to, a non-public,
+// zoned, private, loopback, link-local, translated/tunneled, benchmarking,
+// reserved, or non-canonical numeric address. Only the computer itself may add
+// such a node; a phone may not point the computer into its network.
 func CheckPublic(ctx context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return ErrInvalidURL
 	}
-	host := parsed.Hostname()
-	addresses := []net.IP{net.ParseIP(host)}
-	if addresses[0] == nil {
-		resolved, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil || len(resolved) == 0 {
-			return ErrInvalidURL
-		}
-		addresses = addresses[:0]
-		for _, address := range resolved {
-			addresses = append(addresses, address.IP)
-		}
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(parsed.Hostname())), ".")
+	if host == "" {
+		return ErrInvalidURL
 	}
-	for _, ip := range addresses {
-		if ip.IsLoopback() || ip.IsPrivate() || sharedAddressSpace.Contains(ip) || ip.IsLinkLocalUnicast() ||
-			ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalMulticast() {
+	if strings.Contains(host, "%") || isBlockedLocalHost(host) {
+		return ErrPrivate
+	}
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		if !isPublicIP(addr) {
+			return ErrPrivate
+		}
+		return nil
+	}
+	if isAlternativeIPv4Host(host) {
+		return ErrPrivate
+	}
+	resolved, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(resolved) == 0 {
+		return ErrInvalidURL
+	}
+	for _, addr := range resolved {
+		if !isPublicIP(addr) {
 			return ErrPrivate
 		}
 	}
