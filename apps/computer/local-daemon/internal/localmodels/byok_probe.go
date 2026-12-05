@@ -471,7 +471,7 @@ func byokDialContext(requirePrivate bool) func(ctx context.Context, network, add
 	}
 }
 
-func byokHTTPClient(base *http.Client, private, plainHTTP bool) *http.Client {
+func byokHTTPClient(base *http.Client, _ bool, plainHTTP bool) *http.Client {
 	client := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -483,9 +483,9 @@ func byokHTTPClient(base *http.Client, private, plainHTTP bool) *http.Client {
 		return client
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if private {
-		transport.Proxy = nil
-	}
+	// Always disable ambient proxy inheritance so HTTP(S)_PROXY cannot bypass
+	// DialContext SSRF checks.
+	transport.Proxy = nil
 	transport.DialContext = byokDialContext(plainHTTP)
 	client.Transport = transport
 	return client

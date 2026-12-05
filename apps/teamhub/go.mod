@@ -8,9 +8,13 @@ require golang.org/x/crypto v0.53.0
 
 require github.com/simplexai-labs/linger/contracts-go v0.0.0
 
+require github.com/simplexai-labs/linger/secguard-go v0.0.0
+
 require github.com/simplexai-labs/linger/skills v0.0.0
 
 replace github.com/simplexai-labs/linger/contracts-go => ../../contracts/generated/go
+
+replace github.com/simplexai-labs/linger/secguard-go => ../../packages/secguard-go
 
 replace github.com/simplexai-labs/linger/skills => ../../skills
 

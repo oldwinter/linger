@@ -138,8 +138,10 @@ func (s *Service) resolve(ctx context.Context, provider Provider) (string, strin
 	if err != nil {
 		return "", "", err
 	}
-	if key, openErr := s.cfg.Box.Open(sealed); openErr == nil {
-		return string(key), SourceStored, nil
+	if aad, aadErr := voiceProviderKeyAAD(provider); aadErr == nil {
+		if key, _, openErr := s.cfg.Box.OpenWithAADOrLegacy(sealed, aad); openErr == nil {
+			return string(key), SourceStored, nil
+		}
 	}
 	// A key sealed under another encryption key is unusable; voice treats the
 	// provider as unconfigured so a new save replaces it. Keys are read on
@@ -172,9 +174,17 @@ func (s *Service) Save(ctx context.Context, provider Provider, key string) error
 	if err := s.checker.Check(ctx, provider, key); err != nil {
 		return err
 	}
-	sealed, err := s.cfg.Box.Seal([]byte(key))
+	aad, err := voiceProviderKeyAAD(provider)
+	if err != nil {
+		return err
+	}
+	sealed, err := s.cfg.Box.SealWithAAD([]byte(key), aad)
 	if err != nil {
 		return err
 	}
 	return s.store.UpsertVoiceProviderKey(ctx, store.UpsertVoiceProviderKeyParams{Provider: string(provider), ApiKeyCiphertext: sealed})
+}
+
+func voiceProviderKeyAAD(provider Provider) ([]byte, error) {
+	return secretbox.BuildAAD("voice_provider_keys", "global", string(provider), "api_key")
 }

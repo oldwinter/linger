@@ -16,7 +16,12 @@ WHERE registration.actor_id = sqlc.arg(agent_actor_id)::text
   AND registration.status = 'active'
   AND registration.agent_type IN ('general', 'anotherme')
   AND caller.account_id = sqlc.arg(account_id)::text
-  AND caller.kind = 'human';
+  AND caller.kind = 'human'
+  AND (
+      registration.created_by_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
+  );
 
 -- name: AuthorizeExternalChannelWrite :one
 SELECT registration.actor_id,
@@ -388,3 +393,16 @@ UPDATE work_items
 SET external_taint = sqlc.arg(external_taint)::jsonb
 WHERE id = sqlc.arg(id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: ClaimExternalChannelInboundDedupe :execrows
+INSERT INTO external_channel_inbound_dedupes (binding_id, dedupe_key, received_at)
+VALUES (
+    sqlc.arg(binding_id)::text,
+    sqlc.arg(dedupe_key)::text,
+    sqlc.arg(received_at)::timestamptz
+)
+ON CONFLICT (binding_id, dedupe_key) DO NOTHING;
+
+-- name: PruneExternalChannelInboundDedupes :exec
+DELETE FROM external_channel_inbound_dedupes
+WHERE received_at < sqlc.arg(cutoff)::timestamptz;

@@ -8,7 +8,13 @@ WHERE registration.actor_id = sqlc.arg(agent_actor_id)::text
   AND registration.status = 'active'
   AND registration.agent_type IN ('general', 'anotherme')
   AND caller.account_id = sqlc.arg(account_id)::text
-  AND caller.kind = 'human';
+  AND caller.kind = 'human'
+  AND (
+      registration.created_by_actor_id = caller.id
+      OR registration.user_artifact_owner_actor_id = caller.id
+      OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+      OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
+  );
 
 -- name: AuthorizeAgentLookAroundWrite :one
 SELECT registration.actor_id, registration.tenant_id, registration.agent_management_id,

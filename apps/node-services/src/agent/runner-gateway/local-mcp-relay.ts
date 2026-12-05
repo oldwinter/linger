@@ -18,6 +18,13 @@ import {
   type AgentLogger,
 } from "../observability/agent-log.js";
 import { isRecord } from "@linger/service-kit";
+import {
+  isPublicIpAddress,
+  normalizeHost,
+  validatePublicHostSyntax,
+} from "@linger/service-kit/netaddr";
+
+export { isPublicIpAddress };
 
 export interface LocalMcpRelayServer {
   readonly mcpId?: string;
@@ -1043,187 +1050,14 @@ const parseRelayTarget = (value: string, enforceSsrf = false): URL => {
     if (url.protocol !== "https:") {
       throw new Error("External MCP Relay target must use https");
     }
-    const host = url.hostname
-      .toLowerCase()
-      .replace(/^\[|\]$/g, "")
-      .replace(/\.+$/, "");
-    if (!host || host.includes("%") || isBlockedRelayHostname(host)) {
+    const ssrfErr = validatePublicHostSyntax(url.hostname);
+    if (ssrfErr !== undefined) {
       throw new Error(
-        "External MCP Relay target host is blocked by SSRF policy",
+        `External MCP Relay target host is blocked by SSRF policy: ${ssrfErr}`,
       );
-    }
-    if (isIP(host) !== 0) {
-      if (!isPublicIpAddress(host)) {
-        throw new Error(
-          "External MCP Relay target IP is blocked by SSRF policy",
-        );
-      }
-    } else if (isAlternativeIpv4Host(host)) {
-      throw new Error("External MCP Relay target IP is blocked by SSRF policy");
     }
   }
   return url;
-};
-
-const isAlternativeIpv4Host = (host: string): boolean => {
-  const parts = host.split(".");
-  if (parts.length === 0 || parts.length > 4) return false;
-  return parts.every(
-    (part) =>
-      part.length > 0 && (/^0x[0-9a-f]+$/i.test(part) || /^[0-9]+$/.test(part)),
-  );
-};
-
-const isBlockedRelayHostname = (host: string): boolean =>
-  host === "localhost" ||
-  host.endsWith(".localhost") ||
-  host.endsWith(".local") ||
-  host.endsWith(".internal") ||
-  host.endsWith(".home.arpa") ||
-  host === "metadata.google.internal";
-
-const isPublicIpv4Octets = (
-  a: number,
-  b: number,
-  c: number,
-  d: number,
-): boolean => {
-  if (
-    !Number.isInteger(a) ||
-    !Number.isInteger(b) ||
-    !Number.isInteger(c) ||
-    !Number.isInteger(d) ||
-    a < 0 ||
-    a > 255 ||
-    b < 0 ||
-    b > 255 ||
-    c < 0 ||
-    c > 255 ||
-    d < 0 ||
-    d > 255
-  ) {
-    return false;
-  }
-  if (a === 0 || a === 10 || a === 127) return false;
-  if (a === 100 && b >= 64 && b <= 127) return false;
-  if (a === 169 && b === 254) return false;
-  if (a === 172 && b >= 16 && b <= 31) return false;
-  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
-  if (a === 192 && b === 88 && c === 99) return false;
-  if (a === 192 && b === 168) return false;
-  if (a === 198 && (b === 18 || b === 19)) return false;
-  if (a === 198 && b === 51 && c === 100) return false;
-  if (a === 203 && b === 0 && c === 113) return false;
-  if (a >= 224) return false;
-  return true;
-};
-
-const isPublicIpv4 = (ip: string): boolean => {
-  const parts = ip.split(".");
-  if (
-    parts.length !== 4 ||
-    parts.some((p) => !/^(?:0|[1-9][0-9]{0,2})$/.test(p))
-  ) {
-    return false;
-  }
-  const [a, b, c, d] = parts.map((part) => Number(part)) as [
-    number,
-    number,
-    number,
-    number,
-  ];
-  return isPublicIpv4Octets(a, b, c, d);
-};
-
-const parseIpv6Groups = (raw: string): number[] | undefined => {
-  if (raw.includes("%")) return undefined;
-  let normalized = raw;
-  const lastColon = normalized.lastIndexOf(":");
-  if (lastColon >= 0 && normalized.slice(lastColon + 1).includes(".")) {
-    const v4Part = normalized.slice(lastColon + 1);
-    const octets = v4Part.split(".");
-    if (
-      octets.length !== 4 ||
-      octets.some((p) => !/^(?:0|[1-9][0-9]{0,2})$/.test(p))
-    ) {
-      return undefined;
-    }
-    const nums = octets.map((p) => Number(p));
-    if (nums.some((n) => n < 0 || n > 255)) return undefined;
-    const hi = ((nums[0]! << 8) | nums[1]!).toString(16);
-    const lo = ((nums[2]! << 8) | nums[3]!).toString(16);
-    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const halves = normalized.split("::");
-  if (halves.length > 2) return undefined;
-  const parseSide = (side: string): number[] | undefined => {
-    if (side === "") return [];
-    const segs = side.split(":");
-    const out: number[] = [];
-    for (const seg of segs) {
-      if (!/^[0-9a-f]{1,4}$/i.test(seg)) return undefined;
-      out.push(Number.parseInt(seg, 16));
-    }
-    return out;
-  };
-  const left = parseSide(halves[0]!);
-  if (!left) return undefined;
-  if (halves.length === 1) {
-    return left.length === 8 ? left : undefined;
-  }
-  const right = parseSide(halves[1]!);
-  if (!right) return undefined;
-  const missing = 8 - left.length - right.length;
-  if (missing < 1) return undefined;
-  return [...left, ...Array<number>(missing).fill(0), ...right];
-};
-
-export const isPublicIpAddress = (rawIp: string): boolean => {
-  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "");
-  if (ip.includes("%")) return false;
-  const version = isIP(ip);
-  if (version === 4) return isPublicIpv4(ip);
-  if (version !== 6) return false;
-  const groups = parseIpv6Groups(ip);
-  if (!groups) return false;
-  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-  ];
-  // IPv4-mapped IPv6 (::ffff:0:0/96): validate the embedded IPv4 address.
-  if (
-    g0 === 0 &&
-    g1 === 0 &&
-    g2 === 0 &&
-    g3 === 0 &&
-    g4 === 0 &&
-    g5 === 0xffff
-  ) {
-    return isPublicIpv4Octets(g6 >> 8, g6 & 0xff, g7 >> 8, g7 & 0xff);
-  }
-  // Only global unicast 2000::/3 is publicly routable; this excludes
-  // unspecified, loopback, IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96),
-  // NAT64 (64:ff9b::/96, 64:ff9b:1::/48), discard (100::/64), ULA (fc00::/7),
-  // link-local (fe80::/10), site-local (fec0::/10), and multicast (ff00::/8).
-  if ((g0 & 0xe000) !== 0x2000) return false;
-  // Block Teredo (2001::/32), benchmarking (2001:2::/48), ORCHID/ORCHIDv2
-  // (2001:10::/28, 2001:20::/28), documentation (2001:db8::/32), 6to4 (2002::/16).
-  if (g0 === 0x2001) {
-    if (g1 === 0x0000 || g1 === 0x0db8) return false;
-    if (g1 === 0x0002 && g2 === 0x0000) return false;
-    if ((g1 & 0xfff0) === 0x0010 || (g1 & 0xfff0) === 0x0020) return false;
-  }
-  if (g0 === 0x2002) return false;
-  void g3;
-  void g4;
-  void g5;
-  return true;
 };
 
 type SsrfLookupCallback = (
@@ -1237,17 +1071,17 @@ const ssrfGuardedLookup = (
   options: LookupOneOptions | LookupAllOptions,
   callback: SsrfLookupCallback,
 ): void => {
-  const host = hostname
-    .toLowerCase()
-    .replace(/^\[|\]$/g, "")
-    .replace(/\.+$/, "");
-  if (!host || host.includes("%") || isBlockedRelayHostname(host)) {
+  const ssrfErr = validatePublicHostSyntax(hostname);
+  if (ssrfErr !== undefined) {
     callback(
-      new Error("External MCP Relay target host is blocked by SSRF policy"),
+      new Error(
+        `External MCP Relay target host is blocked by SSRF policy: ${ssrfErr}`,
+      ),
       "",
     );
     return;
   }
+  const host = normalizeHost(hostname);
   const ipVersion = isIP(host);
   if (ipVersion !== 0) {
     if (!isPublicIpAddress(host)) {
@@ -1262,13 +1096,6 @@ const ssrfGuardedLookup = (
     } else {
       callback(null, host, ipVersion);
     }
-    return;
-  }
-  if (isAlternativeIpv4Host(host)) {
-    callback(
-      new Error("External MCP Relay target IP is blocked by SSRF policy"),
-      "",
-    );
     return;
   }
   void lookup(host, { all: true, verbatim: true })

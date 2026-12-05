@@ -2,6 +2,7 @@ FROM golang:1.26.5-alpine@sha256:0178a641fbb4858c5f1b48e34bdaabe0350a330a1b1149a
 WORKDIR /src/apps/teamhub
 COPY apps/teamhub/go.mod apps/teamhub/go.sum ./
 COPY contracts/generated/go/go.mod /src/contracts/generated/go/go.mod
+COPY packages/secguard-go/go.mod /src/packages/secguard-go/go.mod
 COPY skills/go.mod /src/skills/go.mod
 RUN for attempt in 1 2 3 4 5; do \
 		go mod download && exit 0; \
@@ -11,6 +12,7 @@ RUN for attempt in 1 2 3 4 5; do \
 
 FROM dependencies AS build
 COPY contracts/generated/go /src/contracts/generated/go
+COPY packages/secguard-go /src/packages/secguard-go
 COPY skills /src/skills
 COPY apps/teamhub .
 # The runtime image has no zoneinfo, and the package-level time/tzdata imports

@@ -190,11 +190,16 @@ func (s *Service) Create(ctx context.Context, auth Authority, input CreateInput)
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
+	hookID := ids.New("wh")
 	plaintextSecret, err := generateWebhookSecret()
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
-	ciphertext, err := s.box.Seal([]byte(plaintextSecret))
+	aad, err := webhookSecretAAD(auth.TenantID, hookID)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	ciphertext, err := s.box.SealWithAAD([]byte(plaintextSecret), aad)
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
@@ -211,7 +216,7 @@ func (s *Service) Create(ctx context.Context, auth Authority, input CreateInput)
 		return EndpointWithSecret{}, err
 	}
 	row, err := queries.CreateWebhookEndpoint(ctx, store.CreateWebhookEndpointParams{
-		ID:               ids.New("wh"),
+		ID:               hookID,
 		TenantID:         auth.TenantID,
 		OwnerActorID:     auth.OwnerActorID,
 		Name:             name,
@@ -362,20 +367,29 @@ func (s *Service) Update(ctx context.Context, auth Authority, hookID string, inp
 	return endpointFromStore(updated)
 }
 
+func webhookSecretAAD(tenantID, hookID string) ([]byte, error) {
+	return secretbox.BuildAAD("webhook_endpoints", tenantID, hookID, "secret")
+}
+
 // RotateSecret replaces the endpoint's signing secret, increments secret_epoch,
 // and returns the new secret once.
 func (s *Service) RotateSecret(ctx context.Context, auth Authority, hookID string) (EndpointWithSecret, error) {
 	if s.box == nil {
 		return EndpointWithSecret{}, ErrSecretStorageUnavailable
 	}
-	if !hookIDPattern.MatchString(strings.TrimSpace(hookID)) {
+	hookID = strings.TrimSpace(hookID)
+	if !hookIDPattern.MatchString(hookID) {
 		return EndpointWithSecret{}, ErrNotFound
 	}
 	plaintextSecret, err := generateWebhookSecret()
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
-	ciphertext, err := s.box.Seal([]byte(plaintextSecret))
+	aad, err := webhookSecretAAD(auth.TenantID, hookID)
+	if err != nil {
+		return EndpointWithSecret{}, err
+	}
+	ciphertext, err := s.box.SealWithAAD([]byte(plaintextSecret), aad)
 	if err != nil {
 		return EndpointWithSecret{}, err
 	}
@@ -476,7 +490,11 @@ func (s *Service) Receive(ctx context.Context, input ReceiveInput) (ReceiveResul
 	if s.box == nil {
 		return ReceiveResult{}, ErrSecretStorageUnavailable
 	}
-	secretBytes, err := s.box.Open(row.SecretCiphertext)
+	aad, err := webhookSecretAAD(row.TenantID, row.ID)
+	if err != nil {
+		return ReceiveResult{}, ErrSecretStorageUnavailable
+	}
+	secretBytes, _, err := s.box.OpenWithAADOrLegacy(row.SecretCiphertext, aad)
 	if err != nil {
 		return ReceiveResult{}, ErrSecretStorageUnavailable
 	}

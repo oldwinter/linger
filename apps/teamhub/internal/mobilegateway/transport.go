@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 	"golang.org/x/crypto/curve25519"
 )
 
@@ -551,46 +552,6 @@ const maxRelayDataSockets = 32
 // its policy.
 var errRelayAddress = errors.New("relay resolves to a disallowed address")
 
-var (
-	relaySharedAddressPrefix  = netip.MustParsePrefix("100.64.0.0/10") // RFC 6598 CGNAT / Tailscale
-	relayIPv4CompatiblePrefix = netip.MustParsePrefix("::/96")         // deprecated IPv4-compatible IPv6 (excluding ::1)
-	relayAlibabaIMDSAddr      = netip.MustParseAddr("100.100.100.200")
-	relayAWSIPv6IMDSAddr      = netip.MustParseAddr("fd00:ec2::254")
-
-	// relayDisallowedPrefixes lists special-use, translated, tunneled,
-	// benchmarking, and reserved ranges that are never valid Relay targets,
-	// even when publicOnly is false.
-	// Note: ::/96 is checked separately so ::1 loopback remains allowed when publicOnly is false.
-	relayDisallowedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
-		netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
-		netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / broadcast
-		netip.MustParsePrefix("::ffff:0:0:0/96"), // RFC 2765 IPv4-translated
-		netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known prefix
-		netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use prefix
-		netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
-		netip.MustParsePrefix("2001::/32"),       // RFC 4380 Teredo tunneling
-		netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4 tunneling
-		netip.MustParsePrefix("fec0::/10"),       // deprecated IPv6 site-local
-	}
-
-	// relayNonPublicOnlyPrefixes lists additional non-globally-routable ranges
-	// (documentation, IETF protocol assignments, etc.) refused when publicOnly is true.
-	relayNonPublicOnlyPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("192.0.0.0/24"),
-		netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("192.88.99.0/24"),
-		netip.MustParsePrefix("198.51.100.0/24"),
-		netip.MustParsePrefix("203.0.113.0/24"),
-		netip.MustParsePrefix("2001:2::/48"),
-		netip.MustParsePrefix("2001:10::/28"),
-		netip.MustParsePrefix("2001:20::/28"),
-		netip.MustParsePrefix("2001:db8::/32"),
-		netip.MustParsePrefix("3fff::/20"),
-		netip.MustParsePrefix("5f00::/16"),
-	}
-)
-
 // relayDialer dials Relay nodes and checks the address actually dialed, after
 // DNS, so a node URL cannot aim the computer at cloud metadata or a link-local
 // device. When publicOnly is true (nodes added from a phone), loopback,
@@ -623,27 +584,11 @@ func checkRelayDialAddress(address string, publicOnly bool) error {
 	if parseErr != nil || !addr.IsValid() || addr.Zone() != "" {
 		return errRelayAddress
 	}
-	ip := addr.Unmap()
-	if ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() ||
-		ip == relayAlibabaIMDSAddr || ip == relayAWSIPv6IMDSAddr ||
-		(relayIPv4CompatiblePrefix.Contains(ip) && !ip.IsLoopback()) {
+	if netaddr.IsDisallowedMetadataOrSpecial(addr) {
 		return errRelayAddress
 	}
-	for _, prefix := range relayDisallowedPrefixes {
-		if prefix.Contains(ip) {
-			return errRelayAddress
-		}
-	}
-	if publicOnly {
-		if !ip.IsGlobalUnicast() || ip.IsLoopback() || ip.IsPrivate() || relaySharedAddressPrefix.Contains(ip) {
-			return errRelayAddress
-		}
-		for _, prefix := range relayNonPublicOnlyPrefixes {
-			if prefix.Contains(ip) {
-				return errRelayAddress
-			}
-		}
+	if publicOnly && !netaddr.IsPublicIP(addr) {
+		return errRelayAddress
 	}
 	return nil
 }

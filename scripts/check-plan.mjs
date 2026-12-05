@@ -36,6 +36,7 @@ const COMPUTER_GO_PATHS = [
   "apps/computer/run-test.sh",
   "contracts/generated/go/runnergateway/",
   "contracts/runner-gateway/fixtures/",
+  "packages/secguard-go/",
   "scripts/managed-tools-",
   "scripts/local-computer-node-distributions.mjs",
   "scripts/test-fixtures/managed-tools-fixture.mjs",
@@ -74,7 +75,11 @@ export const TARGETS = [
     target: "check-relay",
     lane: "fast",
     ci: "relay",
-    paths: ["apps/relay/", "contracts/mobile-session/"],
+    paths: [
+      "apps/relay/",
+      "contracts/mobile-session/",
+      "packages/secguard-go/",
+    ],
   },
   {
     target: "check-teamhub-cli",
@@ -100,7 +105,11 @@ export const TARGETS = [
     lane: "fast",
     ci: "desktop",
     packages: ["apps/desktop"],
-    paths: ["apps/computer/local-daemon/", "apps/computer/package.json"],
+    paths: [
+      "apps/computer/local-daemon/",
+      "apps/computer/package.json",
+      "packages/secguard-go/",
+    ],
   },
   {
     target: "check-teamhub",
@@ -109,6 +118,7 @@ export const TARGETS = [
     paths: [
       "apps/teamhub/",
       "skills/",
+      "packages/secguard-go/",
       "contracts/generated/go/",
       "contracts/fixtures/",
     ],
@@ -147,6 +157,7 @@ export const TARGETS = [
       "apps/desktop/src/main/",
       "apps/linger-installer/src/server/",
       "packages/local-installation/src/",
+      "packages/secguard-go/",
     ],
   },
   {

@@ -10,6 +10,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/websearch"
 	api "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
+	"github.com/simplexai-labs/linger/secguard-go/fence"
 )
 
 // webSearchAction is the business action every web search command runs as.
@@ -83,13 +84,9 @@ func (a *App) runAgentWebRequest(c *gin.Context, token string, request websearch
 	var failure *websearch.Failure
 	switch {
 	case err == nil && outcome.Page != nil:
-		c.JSON(http.StatusOK, outcome.Page)
+		c.JSON(http.StatusOK, fenceWebPage(outcome.Page))
 	case err == nil:
-		results := outcome.Results
-		if results == nil {
-			results = []websearch.Result{}
-		}
-		c.JSON(http.StatusOK, gin.H{"results": results})
+		c.JSON(http.StatusOK, gin.H{"results": fenceWebSearchResults(outcome.Results)})
 	case !errors.As(err, &failure):
 		a.logger.Error("web_search.request_failed", "request_id", c.GetString("request_id"), "error_type", fmt.Sprintf("%T", err))
 		a.writeAgentAPIError(c, http.StatusInternalServerError, api.AgentApiErrorCodeInternalError, "Web search could not complete the request")
@@ -276,3 +273,44 @@ func (a *App) connectAgentWebBackend(c *gin.Context) {
 }
 
 func stringRef(value string) *string { return &value }
+
+// fenceWebPage wraps third-party page content returned to an Agent in a
+// randomized 64-bit nonce <untrusted_data> fence so embedded delimiter tags
+// cannot escape into instructions.
+func fenceWebPage(page *websearch.Page) *websearch.Page {
+	if page == nil {
+		return nil
+	}
+	fenced := *page
+	nonce := fence.NewNonce()
+	if fenced.Title != "" {
+		fenced.Title = fence.WrapWithNonce(nonce, fenced.Title, "web_open")
+	}
+	if fenced.Markdown != "" {
+		fenced.Markdown = fence.WrapWithNonce(nonce, fenced.Markdown, "web_open")
+	}
+	return &fenced
+}
+
+// fenceWebSearchResults wraps third-party search result text returned to an
+// Agent in a randomized 64-bit nonce <untrusted_data> fence.
+func fenceWebSearchResults(results []websearch.Result) []websearch.Result {
+	if len(results) == 0 {
+		return []websearch.Result{}
+	}
+	nonce := fence.NewNonce()
+	fenced := make([]websearch.Result, len(results))
+	for i, item := range results {
+		fenced[i] = item
+		if item.Title != "" {
+			fenced[i].Title = fence.WrapWithNonce(nonce, item.Title, "web_search")
+		}
+		if item.Snippet != "" {
+			fenced[i].Snippet = fence.WrapWithNonce(nonce, item.Snippet, "web_search")
+		}
+		if item.PublishedAt != "" {
+			fenced[i].PublishedAt = fence.NeutralizeTags(item.PublishedAt)
+		}
+	}
+	return fenced
+}

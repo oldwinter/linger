@@ -117,6 +117,10 @@ type Service struct {
 	rpcBridge *RPCBridge
 }
 
+func clientSecretAAD(tenantID, accountID string) ([]byte, error) {
+	return secretbox.BuildAAD("google_direct_oauth_configs", tenantID, accountID, "client_secret")
+}
+
 // New constructs a PostgreSQL-backed Direct Google OAuth service.
 func New(pool *pgxpool.Pool, box *secretbox.Box, composio ComposioConnectionLister, logger *slog.Logger) *Service {
 	var repo Repository
@@ -350,7 +354,11 @@ func (s *Service) SaveConfig(ctx context.Context, tenantID, accountID string, re
 			if s.box == nil {
 				return httpapi.GoogleDirectOAuthConfigView{}, ErrStorageMissing
 			}
-			sealed, sealErr := s.box.Seal([]byte(secret))
+			aad, aadErr := clientSecretAAD(tenantID, accountID)
+			if aadErr != nil {
+				return httpapi.GoogleDirectOAuthConfigView{}, fmt.Errorf("build Google OAuth client secret AAD: %w", aadErr)
+			}
+			sealed, sealErr := s.box.SealWithAAD([]byte(secret), aad)
 			if sealErr != nil {
 				return httpapi.GoogleDirectOAuthConfigView{}, fmt.Errorf("seal Google OAuth client secret: %w", sealErr)
 			}

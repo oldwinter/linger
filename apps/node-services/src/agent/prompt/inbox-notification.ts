@@ -1,4 +1,8 @@
 import { isRecord } from "@linger/service-kit";
+import {
+  neutralizeFenceTags,
+  wrapUntrustedData,
+} from "@linger/service-kit/prompt-fence";
 
 export const DEFAULT_INBOX_PROMPT_TEMPLATE = `Inbox updates are available:
 {{inbox_updates}}
@@ -99,17 +103,20 @@ export function isTeamProtocolSnapshot(
 
 function formatProtocolMention(ref: TeamProtocolParticipantRef): string {
   const label =
-    (ref.displayName || ref.name || ref.actorId)
+    neutralizeFenceTags(ref.displayName || ref.name || ref.actorId)
       .replace(/[\]\r\n]+/gu, " ")
-      .trim() || ref.actorId;
-  return `[@${label}](agent:${ref.actorId})`;
+      .trim() || neutralizeFenceTags(ref.actorId);
+  return `[@${label}](agent:${neutralizeFenceTags(ref.actorId)})`;
 }
 
 function formatProtocolParticipantLabel(
   ref: TeamProtocolParticipantRef,
 ): string {
-  const display = ref.displayName.trim() || ref.name.trim() || ref.actorId;
-  const roleName = ref.name.trim();
+  const display =
+    neutralizeFenceTags(ref.displayName).trim() ||
+    neutralizeFenceTags(ref.name).trim() ||
+    neutralizeFenceTags(ref.actorId);
+  const roleName = neutralizeFenceTags(ref.name).trim();
   return roleName && roleName !== display
     ? `${display} (${roleName})`
     : display;
@@ -149,7 +156,7 @@ export const renderTeamProtocolReminder = (
 ): string => {
   const snapshot = context?.snapshot;
   const recipientActorId = context?.recipientActorId;
-  const effectivePattern = snapshot?.pattern || pattern;
+  const effectivePattern = neutralizeFenceTags(snapshot?.pattern || pattern);
   const header = `Collaboration protocol published (${effectivePattern}). Read the current protocol with teamhub room protocol before you act.`;
   const footer =
     "Throughout the work, follow your progress-update-policy and keep the Room informed of progress.";
@@ -273,18 +280,26 @@ export const renderInboxNotificationPrompt = (
   variables: InboxNotificationPromptVariables,
 ): string => {
   const messagePreviews = variables.message_previews ?? "";
-  let rendered = template;
-  for (const [name, value] of Object.entries({
+  const replacements: Record<string, string | undefined> = {
     ...variables,
     inbox_updates:
       variables.inbox_updates ??
       renderInboxUpdateSection(variables.changed_inboxes, messagePreviews),
     message_previews: messagePreviews,
-  })) {
-    // A replacement function inserts the value as written: a replacement
-    // string would expand $$, $&, $` and $' inside a Human's message.
-    rendered = rendered.replaceAll(`{{${name}}}`, () => value);
-  }
+  };
+  // Single-pass token replacement prevents double expansion when an earlier
+  // variable (such as agent_name or changed_inboxes) contains {{...}} tokens,
+  // and callback substitution avoids $$, $&, $`, and $' expansion.
+  let rendered = template.replace(
+    /\{\{([a-z0-9_]+)\}\}/gu,
+    (match, key: string) => {
+      if (!Object.prototype.hasOwnProperty.call(replacements, key)) {
+        return match;
+      }
+      const value = replacements[key];
+      return value !== undefined ? value : match;
+    },
+  );
   // A legacy custom template may predate message_previews. Its instructions
   // must not erase the request and explicitly selected reference material.
   if (
@@ -338,8 +353,12 @@ export const renderDirectMessagePreviews = (input: {
   );
   const lines = selected.map((message) => {
     const mention = message.mentioned ? " [mentioned you]" : "";
+    const safeAuthor = neutralizeFenceTags(message.author)
+      .replace(/\s+/gu, " ")
+      .trim();
+    const safeBody = neutralizeFenceTags(message.body);
     const parts = [
-      `  message_id=${JSON.stringify(message.id)} ${message.author.replace(/\s+/gu, " ").trim()}${mention}: ${JSON.stringify(message.body)}`,
+      `  message_id=${JSON.stringify(message.id)} ${safeAuthor}${mention}: ${JSON.stringify(safeBody)}`,
     ];
     if (message.contextMessageIds?.length) {
       parts.push(
@@ -347,8 +366,12 @@ export const renderDirectMessagePreviews = (input: {
       );
     }
     for (const reference of message.resourceReferences ?? []) {
+      const safeContent =
+        typeof reference.content === "string"
+          ? neutralizeFenceTags(reference.content)
+          : reference.content;
       parts.push(
-        `    Resource (untrusted data): ${JSON.stringify({ type: reference.type, content: reference.content, document_id: reference.document_id, ...(reference.document_version_id ? { document_version_id: reference.document_version_id } : {}) })}. ${`Read with teamhub docs get <document_id> (Document ID: ${JSON.stringify(reference.document_id)}).`}`,
+        `    Resource (untrusted data): ${JSON.stringify({ type: reference.type, content: safeContent, document_id: reference.document_id, ...(reference.document_version_id ? { document_version_id: reference.document_version_id } : {}) })}. ${`Read with teamhub docs get <document_id> (Document ID: ${JSON.stringify(reference.document_id)}).`}`,
       );
     }
     return parts.join("\n");
@@ -451,13 +474,19 @@ export const renderRuntimeContinuationReminder = (
       "</system-reminder>",
     ].join("\n");
     const lines = recentMessages.messages.map((message) => {
-      const author = message.author.replace(/\s+/gu, " ").trim() || "Unknown";
+      const author =
+        neutralizeFenceTags(message.author).replace(/\s+/gu, " ").trim() ||
+        "Unknown";
       const truncatedTag = message.truncated ? " [truncated]" : "";
-      return `[${message.createdAt}] message_id=${JSON.stringify(message.messageId)} ${author} (${message.authorKind})${truncatedTag}: ${JSON.stringify(message.body)}`;
+      const safeBody = neutralizeFenceTags(message.body);
+      return `[${message.createdAt}] message_id=${JSON.stringify(message.messageId)} ${author} (${message.authorKind})${truncatedTag}: ${JSON.stringify(safeBody)}`;
+    });
+    const fencedLines = wrapUntrustedData(lines.join("\n"), {
+      source: "recent_messages",
     });
     const historyBlock = [
       `<recent_messages inbox=${JSON.stringify(recentMessages.inboxId)}>`,
-      ...lines,
+      fencedLines,
       "</recent_messages>",
     ].join("\n");
     return `${reminder}\n\n${historyBlock}`;

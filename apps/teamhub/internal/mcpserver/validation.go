@@ -6,13 +6,14 @@ package mcpserver
 import (
 	"errors"
 	"fmt"
-	"net/netip"
 	"net/url"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/simplexai-labs/linger/secguard-go/netaddr"
 )
 
 // Domain errors mapped by TeamHub HTTP handlers.
@@ -164,31 +165,6 @@ var forbiddenEnvKeys = map[string]bool{
 	"UV_INDEX_URL":               true,
 }
 
-var nonPublicPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("169.254.0.0/16"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("::/96"),
-	netip.MustParsePrefix("::ffff:0:0:0/96"),
-	netip.MustParsePrefix("64:ff9b::/96"),
-	netip.MustParsePrefix("64:ff9b:1::/48"),
-	netip.MustParsePrefix("100::/64"),
-	netip.MustParsePrefix("2001::/32"),
-	netip.MustParsePrefix("2001:2::/48"),
-	netip.MustParsePrefix("2001:10::/28"),
-	netip.MustParsePrefix("2001:20::/28"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("fec0::/10"),
-}
-
 // SecretMetadata is the redacted preview persisted beside encrypted ciphertext
 // so read APIs can show configured keys without decrypting or exposing secrets.
 type SecretMetadata struct {
@@ -227,79 +203,15 @@ func ValidateExternalURL(raw string) (string, error) {
 	if scheme != "https" {
 		return "", fmt.Errorf("%w: external MCP URL must use https", ErrInvalid)
 	}
-	host := strings.ToLower(strings.TrimRight(parsed.Hostname(), "."))
-	if host == "" {
+	rawHost := parsed.Hostname()
+	if netaddr.NormalizeHost(rawHost) == "" {
 		return "", fmt.Errorf("%w: URL host is required", ErrInvalid)
 	}
-	if strings.Contains(host, "%") || isBlockedHost(host) {
-		return "", fmt.Errorf("%w: target host is blocked by SSRF policy", ErrInvalid)
-	}
-	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
-		if !isPublicIP(addr) {
-			return "", fmt.Errorf("%w: target IP is blocked by SSRF policy", ErrInvalid)
-		}
-	} else if isAlternativeIPv4Host(host) {
-		return "", fmt.Errorf("%w: non-canonical numeric IP host is blocked by SSRF policy", ErrInvalid)
+	if err := netaddr.ValidatePublicHostSyntax(rawHost); err != nil {
+		return "", fmt.Errorf("%w: target host is blocked by SSRF policy (%w)", ErrInvalid, err)
 	}
 	parsed.Scheme = scheme
 	return parsed.String(), nil
-}
-
-func isAlternativeIPv4Host(host string) bool {
-	parts := strings.Split(host, ".")
-	if len(parts) == 0 || len(parts) > 4 {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" {
-			return false
-		}
-		if strings.HasPrefix(part, "0x") {
-			if len(part) == 2 {
-				return false
-			}
-			for i := 2; i < len(part); i++ {
-				c := part[i]
-				if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-					return false
-				}
-			}
-			continue
-		}
-		for i := 0; i < len(part); i++ {
-			if part[i] < '0' || part[i] > '9' {
-				return false
-			}
-		}
-	}
-	return true
-}
-
-func isBlockedHost(host string) bool {
-	return host == "localhost" ||
-		strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") ||
-		strings.HasSuffix(host, ".internal") ||
-		strings.HasSuffix(host, ".home.arpa") ||
-		host == "metadata.google.internal"
-}
-
-func isPublicIP(addr netip.Addr) bool {
-	if addr.Zone() != "" {
-		return false
-	}
-	unmapped := addr.Unmap()
-	if !unmapped.IsValid() || !unmapped.IsGlobalUnicast() || unmapped.IsPrivate() ||
-		unmapped.IsLoopback() || unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() ||
-		unmapped.IsMulticast() || unmapped.IsUnspecified() {
-		return false
-	}
-	for _, prefix := range nonPublicPrefixes {
-		if prefix.Contains(unmapped) {
-			return false
-		}
-	}
-	return true
 }
 
 // ValidateHeaders checks HTTP authentication headers against hop-by-hop and
