@@ -151,3 +151,13 @@ func (s *Sessions) Renew(ctx context.Context, digest []byte, ttl time.Duration) 
 func (s *Sessions) Actors(ctx context.Context, accountID string) ([]store.Actor, error) {
 	return s.queries.ListActorsForAccount(ctx, pgtype.Text{String: accountID, Valid: true})
 }
+
+// OwnerAccountID reads the deployment owner Account ID. It reports
+// pgx.ErrNoRows when no owner Account has been provisioned yet.
+func (s *Sessions) OwnerAccountID(ctx context.Context) (string, error) {
+	owner, err := s.queries.GetOwnerAccount(ctx)
+	if err != nil {
+		return "", err
+	}
+	return owner.ID, nil
+}
