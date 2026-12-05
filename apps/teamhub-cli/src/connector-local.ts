@@ -19,10 +19,23 @@ export const LOCAL_SUPPORTED_IMAGE_MODELS = [
   "z-image-turbo",
 ] as const;
 
-const MAX_LOCAL_REFERENCE_BYTES = 16 * 1024 * 1024;
-const MAX_LOCAL_ARTIFACT_BYTES = 20 * 1024 * 1024;
+export const LOCAL_DEFAULT_VIDEO_MODEL = "wan2.1-t2v-1.3b";
+export const LOCAL_SUPPORTED_VIDEO_MODELS = ["wan2.1-t2v-1.3b"] as const;
 
-const ALLOWED_LOCAL_PARAMETER_KEYS = new Set([
+const HEAVY_VIDEO_MODEL_PATTERNS = [
+  "14b",
+  "wan2.2",
+  "hunyuan",
+  "skyreels",
+  "mochi-1",
+  "cogvideox-5b",
+] as const;
+
+const MAX_LOCAL_REFERENCE_BYTES = 16 * 1024 * 1024;
+const MAX_LOCAL_IMAGE_ARTIFACT_BYTES = 20 * 1024 * 1024;
+const MAX_LOCAL_VIDEO_ARTIFACT_BYTES = 64 * 1024 * 1024;
+
+const ALLOWED_LOCAL_IMAGE_PARAMETER_KEYS = new Set([
   "prompt",
   "negative_prompt",
   "width",
@@ -33,13 +46,31 @@ const ALLOWED_LOCAL_PARAMETER_KEYS = new Set([
   "disallow_soft_yield",
 ]);
 
-const localImageOutput = rootSchema(
+const ALLOWED_LOCAL_VIDEO_PARAMETER_KEYS = new Set([
+  "prompt",
+  "negative_prompt",
+  "width",
+  "height",
+  "fps",
+  "duration_seconds",
+  "num_frames",
+  "steps",
+  "guidance",
+  "seed",
+  "disallow_soft_yield",
+]);
+
+const localMediaOutput = rootSchema(
   {
     requestId: id,
+    modality: { enum: ["image", "video"] },
     model: id,
     status: { enum: ["queued", "running", "completed", "failed"] },
     width: { type: "integer", minimum: 1 },
     height: { type: "integer", minimum: 1 },
+    fps: { type: "integer", minimum: 1 },
+    durationSeconds: { type: "integer", minimum: 1 },
+    numFrames: { type: "integer", minimum: 1 },
     steps: { type: "integer", minimum: 1 },
     seed: { type: "integer", minimum: 0 },
     sizeBytes: { type: "integer", minimum: 0 },
@@ -59,7 +90,7 @@ const localImageOutput = rootSchema(
 );
 
 export const localGeneration: GenerationProvider = {
-  outputSchema: localImageOutput,
+  outputSchema: localMediaOutput,
   bindings: () => [],
   execute: executeLocal,
 };
@@ -68,6 +99,8 @@ const mimeExtensions: Record<string, string> = {
   "image/png": "png",
   "image/jpeg": "jpg",
   "image/webp": "webp",
+  "video/mp4": "mp4",
+  "video/webm": "webm",
 };
 
 function extensionWarning(
@@ -111,14 +144,17 @@ async function listLocalModels(
   input: Json,
   runtime: ConnectorRuntime,
 ): Promise<Json> {
+  const outputType = input.type === "video" ? "video" : "image";
+  const body = optionalFields({
+    output_type: outputType,
+    model: input.model,
+  });
   const response = await runtime.context.client.request(
     "/api/agent/v1/computer/local-media/models",
     {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(
-        input.model === undefined ? {} : { model: input.model },
-      ),
+      body: JSON.stringify(body),
     },
   );
   const data = await readJsonBody(response);
@@ -131,12 +167,12 @@ async function listLocalModels(
       outputType:
         row.output_type === "image" || row.output_type === "video"
           ? row.output_type
-          : "image",
+          : outputType,
       description:
         typeof row.description === "string" ? row.description : undefined,
       price: {
         unitPrice: typeof row.unit_price === "number" ? row.unit_price : 0,
-        unit: typeof row.unit === "string" ? row.unit : "image",
+        unit: typeof row.unit === "string" ? row.unit : outputType,
         currency: typeof row.currency === "string" ? row.currency : "USD",
       },
       parameters: Array.isArray(row.parameters) ? row.parameters : undefined,
@@ -159,6 +195,7 @@ async function listLocalModels(
 async function saveLocalArtifact(
   artifactPath: string,
   output: string,
+  maxBytes: number,
   runtime: ConnectorRuntime,
 ): Promise<Json[]> {
   if (
@@ -174,7 +211,7 @@ async function saveLocalArtifact(
   });
   const contentType =
     response.headers.get("content-type")?.split(";", 1)[0]?.trim() ?? "";
-  const bytes = await readBounded(response, MAX_LOCAL_ARTIFACT_BYTES);
+  const bytes = await readBounded(response, maxBytes);
   const saved = await saveConnectorBytes(bytes, output, runtime.context);
   return [
     optionalFields({
@@ -195,15 +232,24 @@ async function formatLocalJobResult(
   const status = requiredString(data.status, "local media status");
   const artifactPath =
     typeof data.artifact_path === "string" ? data.artifact_path : undefined;
+  const maxBytes =
+    input.type === "video" || data.modality === "video"
+      ? MAX_LOCAL_VIDEO_ARTIFACT_BYTES
+      : MAX_LOCAL_IMAGE_ARTIFACT_BYTES;
 
   let files: Json[] | undefined;
   if (status === "completed" && typeof input.output === "string") {
     if (!artifactPath)
       throw new CliError(
         "incomplete_response",
-        "The completed local image job did not return an artifact path.",
+        `The completed local ${input.type === "video" ? "video" : "image"} job did not return an artifact path.`,
       );
-    files = await saveLocalArtifact(artifactPath, input.output, runtime);
+    files = await saveLocalArtifact(
+      artifactPath,
+      input.output,
+      maxBytes,
+      runtime,
+    );
   }
 
   const needsFollowUp =
@@ -215,10 +261,21 @@ async function formatLocalJobResult(
 
   return optionalFields({
     requestId,
+    modality:
+      data.modality === "image" || data.modality === "video"
+        ? data.modality
+        : undefined,
     model,
     status,
     width: typeof data.width === "number" ? data.width : undefined,
     height: typeof data.height === "number" ? data.height : undefined,
+    fps: typeof data.fps === "number" ? data.fps : undefined,
+    durationSeconds:
+      typeof data.duration_seconds === "number"
+        ? data.duration_seconds
+        : undefined,
+    numFrames:
+      typeof data.num_frames === "number" ? data.num_frames : undefined,
     steps: typeof data.steps === "number" ? data.steps : undefined,
     seed: typeof data.seed === "number" ? data.seed : undefined,
     sizeBytes:
@@ -279,7 +336,7 @@ async function generateLocalImage(
   }
   const parameters = record(input.parameters ?? {}, "parameters");
   for (const key of Object.keys(parameters)) {
-    if (!ALLOWED_LOCAL_PARAMETER_KEYS.has(key)) {
+    if (!ALLOWED_LOCAL_IMAGE_PARAMETER_KEYS.has(key)) {
       throw new CliError(
         "invalid_input",
         `Local image model ${model} has no parameter ${key}; run teamhub image-gen --provider local --price --model ${model}.`,
@@ -382,11 +439,75 @@ async function generateLocalImage(
   return formatLocalJobResult(data, { ...input, model }, runtime);
 }
 
+async function generateLocalVideo(
+  input: Json,
+  runtime: ConnectorRuntime,
+): Promise<Json> {
+  const model =
+    (input.model as string | undefined) ?? LOCAL_DEFAULT_VIDEO_MODEL;
+  const lower = model.toLowerCase();
+  if (HEAVY_VIDEO_MODEL_PATTERNS.some((pattern) => lower.includes(pattern))) {
+    throw new CliError(
+      "invalid_input",
+      `Local video model ${model} exceeds the 24 GB unified memory ceiling and causes Metal OOM; use --model ${LOCAL_DEFAULT_VIDEO_MODEL}.`,
+    );
+  }
+  if (!(LOCAL_SUPPORTED_VIDEO_MODELS as readonly string[]).includes(model)) {
+    throw new CliError(
+      "invalid_input",
+      `Unsupported local video model ${model}; run teamhub video-gen --provider local --price.`,
+    );
+  }
+  const parameters = record(input.parameters ?? {}, "parameters");
+  for (const key of Object.keys(parameters)) {
+    if (!ALLOWED_LOCAL_VIDEO_PARAMETER_KEYS.has(key)) {
+      throw new CliError(
+        "invalid_input",
+        `Local video model ${model} has no parameter ${key}; run teamhub video-gen --provider local --price --model ${model}.`,
+      );
+    }
+  }
+  const files = (input.files ?? []) as { field: string; path: string }[];
+  if (files.length > 0) {
+    throw new CliError(
+      "invalid_input",
+      `Local text-to-video model ${model} does not accept --file reference inputs.`,
+    );
+  }
+
+  const body = optionalFields({
+    model,
+    prompt: parameters.prompt,
+    negative_prompt: parameters.negative_prompt,
+    width: parameters.width,
+    height: parameters.height,
+    fps: parameters.fps,
+    duration_seconds: parameters.duration_seconds,
+    num_frames: parameters.num_frames,
+    steps: parameters.steps,
+    guidance: parameters.guidance,
+    seed: parameters.seed,
+    disallow_soft_yield: parameters.disallow_soft_yield,
+  });
+
+  const response = await runtime.context.client.request(
+    "/api/agent/v1/computer/local-media/videos/generations",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    },
+  );
+  const data = await readJsonBody(response);
+  return formatLocalJobResult(data, { ...input, model }, runtime);
+}
+
 async function executeLocal(
   input: Json,
   runtime: ConnectorRuntime,
 ): Promise<Json> {
   if (input.mode === "price") return listLocalModels(input, runtime);
   if (input.mode === "job") return checkLocalJob(input, runtime);
+  if (input.type === "video") return generateLocalVideo(input, runtime);
   return generateLocalImage(input, runtime);
 }

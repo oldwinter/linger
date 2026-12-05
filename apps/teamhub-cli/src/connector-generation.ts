@@ -5,6 +5,7 @@ import { falGeneration } from "./connector-fal.js";
 import { higgsfieldGeneration } from "./connector-higgsfield.js";
 import {
   LOCAL_DEFAULT_IMAGE_MODEL,
+  LOCAL_DEFAULT_VIDEO_MODEL,
   localGeneration,
 } from "./connector-local.js";
 import { assertNewOutput, validateLocalFiles } from "./connector-files.js";
@@ -45,25 +46,18 @@ export const generationCommandDefinitions: CommandDefinition[] = [
   "image",
   "video",
 ].map((type) => {
-  const allowedProviders =
-    type === "image"
-      ? (["fal", "higgsfield", "local"] as const)
-      : (["fal", "higgsfield"] as const);
+  const allowedProviders = ["fal", "higgsfield", "local"] as const;
   const definition = connectorDefinition({
     command: [`${type}-gen`],
     app: (input) => input.provider as string,
     description: `Start ${type === "image" ? "an image" : "a video"} generation job, look up model prices, or check a job and save its result.`,
     readOnly: false,
     options: {
-      "--provider": value(
-        type === "image"
-          ? "fal, higgsfield, or local; required."
-          : "fal or higgsfield; required.",
-      ),
+      "--provider": value("fal, higgsfield, or local; required."),
       "--model": value(
         type === "image"
           ? "Provider model ID; required for fal/higgsfield generation and job lookup (local defaults to flux2-klein-4b)."
-          : "Provider model ID; required for generation and job lookup.",
+          : "Provider model ID; required for fal/higgsfield generation and job lookup (local defaults to wan2.1-t2v-1.3b).",
       ),
       "--prompt": value("What to generate; required for generation."),
       "--prompt-file": value(
@@ -112,6 +106,8 @@ export const generationCommandDefinitions: CommandDefinition[] = [
             "teamhub image-gen --provider higgsfield --price --model gpt_image_2_6",
           ]
         : [
+            'teamhub video-gen --provider local --model wan2.1-t2v-1.3b --prompt "snow falling over cedar trees" --output ./cedars.mp4',
+            "teamhub video-gen --provider local --price",
             'teamhub video-gen --provider higgsfield --model seedance_2_5 --prompt "camera slowly orbits the product" --file start_image=./bottle.png --set duration=5 --output ./orbit.mp4',
             "teamhub video-gen --provider fal --price",
           ],
@@ -124,7 +120,7 @@ export const generationCommandDefinitions: CommandDefinition[] = [
             "A single result is saved as delivered under the requested name. A warning reports a mismatched file extension; no conversion is performed.",
           ]
         : [
-            "Generation spends the selected connected account's balance. --price returns fal unit prices; Higgsfield reports pricingStatus=unavailable because its model catalog exposes no price table. No estimate is substituted and no job starts.",
+            "Generation with fal or Higgsfield spends the selected connected account's balance. --provider local runs zero-cost Wan2.1-T2V-1.3B MLX short-clip video generation on the user's Local Computer under an ExclusiveLease (unitPrice: 0, no fal/Higgsfield account or paid approval card required; defaults to wan2.1-t2v-1.3b, rejects 14B OOM models).",
             "Generation returns as soon as the provider accepts the job; it does not wait for the result. Run the returned nextCommand later to check the job once; it saves to --output when the job has finished. Never repeat a paid submission after an unknown outcome.",
             "--price --model also shows model-specific parameters and reference inputs. Pass those parameters with --set or --params-file, the prompt with --prompt or --prompt-file, and local reference files with --file.",
             "A single result is saved as delivered under the requested name. A warning reports a mismatched file extension; no conversion is performed.",
@@ -148,7 +144,7 @@ export const generationCommandDefinitions: CommandDefinition[] = [
         generationPrices,
         falGeneration.outputSchema,
         higgsfieldGeneration.outputSchema,
-        ...(type === "image" ? [localGeneration.outputSchema] : []),
+        localGeneration.outputSchema,
       ],
     },
     sourceFiles: (input) =>
@@ -157,11 +153,7 @@ export const generationCommandDefinitions: CommandDefinition[] = [
       assertPositionals(args, 0);
       const provider =
         choice(option(args, "--provider"), allowedProviders, "--provider") ??
-        usage(
-          type === "image"
-            ? "Provide --provider fal, higgsfield, or local."
-            : "Provide --provider fal or higgsfield.",
-        );
+        usage("Provide --provider fal, higgsfield, or local.");
       if (provider === "local" && args.options["--account"])
         usage("--account is not used with --provider local.");
       const jobIds = values(args, "--job");
@@ -211,7 +203,10 @@ export const generationCommandDefinitions: CommandDefinition[] = [
         };
       }
       if (model === undefined && provider === "local" && mode === "generate")
-        model = LOCAL_DEFAULT_IMAGE_MODEL;
+        model =
+          type === "video"
+            ? LOCAL_DEFAULT_VIDEO_MODEL
+            : LOCAL_DEFAULT_IMAGE_MODEL;
       if (model === undefined)
         usage("Provide --model; list models and prices with --price.");
       const input: Json = { provider, type, mode, model };

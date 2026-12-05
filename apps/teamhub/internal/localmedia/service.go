@@ -30,17 +30,34 @@ const (
 	PresetFlux2Klein4B = "flux2-klein-4b"
 	// PresetZImageTurbo is the low-memory Apache-2.0 local MLX image preset.
 	PresetZImageTurbo = "z-image-turbo"
+	// PresetWan21T2V13B is the Apache-2.0 local MLX short-clip video preset
+	// executed under an ExclusiveLease on 24 GiB Apple Silicon Macs.
+	PresetWan21T2V13B = "wan2.1-t2v-1.3b"
 
 	// MaxImageBytes caps generated image binary payloads relayed by TeamHub (20 MiB).
 	MaxImageBytes = 20 << 20
+	// MaxVideoBytes caps generated short-clip video payloads relayed by TeamHub (64 MiB).
+	MaxVideoBytes = 64 << 20
 	// MaxReferenceImageBytes caps input reference image uploads for editing (16 MiB).
 	MaxReferenceImageBytes = 16 << 20
-	// MaxPromptLength caps image prompt length.
+	// MaxPromptLength caps image and video prompt length.
 	MaxPromptLength = 100000
 	// MinImageDimension is the minimum allowed pixel dimension.
 	MinImageDimension = 256
 	// MaxImageDimension is the maximum allowed pixel dimension.
 	MaxImageDimension = 2048
+	// MaxVideoWidth caps generated video width on 24 GiB unified memory hosts.
+	MaxVideoWidth = 1280
+	// MaxVideoHeight caps generated video height on 24 GiB unified memory hosts.
+	MaxVideoHeight = 720
+	// MinVideoFPS is the minimum allowed frame rate for local short clips.
+	MinVideoFPS = 8
+	// MaxVideoFPS is the maximum allowed frame rate for local short clips.
+	MaxVideoFPS = 24
+	// MinVideoDurationSeconds is the minimum allowed local short-clip duration.
+	MinVideoDurationSeconds = 1
+	// MaxVideoDurationSeconds caps local short-clip duration on 24 GiB hosts.
+	MaxVideoDurationSeconds = 5
 	// MaxInferenceSteps is the maximum allowed diffusion step count.
 	MaxInferenceSteps = 50
 	// DefaultRequestTimeout bounds a single local image generation relay call.
@@ -53,6 +70,8 @@ const (
 	MaxDescriptorBytes = 16 << 10
 	// DefaultInstallHint guides users when mflux is not installed locally.
 	DefaultInstallHint = "Install mflux on Apple Silicon macOS with `uv tool install mflux` (or `pipx install mflux`), or set LINGER_LOCAL_MEDIA_MFLUX_BIN to an existing executable, then retry."
+	// DefaultVideoInstallHint guides users when no Wan2.1 MLX video worker is installed locally.
+	DefaultVideoInstallHint = "Install a local MLX Wan2.1 video worker (for example `uv tool install mlx-video`) or set LINGER_LOCAL_MEDIA_WAN_BIN to an existing executable, then retry."
 )
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$`)
@@ -116,26 +135,29 @@ type OwnerScope struct {
 	ComputerID string
 }
 
-// PresetInfo describes one curated zero-cost Apache-2.0 local image preset.
+// PresetInfo describes one curated zero-cost Apache-2.0 local image or video preset.
 type PresetInfo struct {
-	ModelID            string           `json:"model_id"`
-	Name               string           `json:"name"`
-	OutputType         string           `json:"output_type"`
-	License            string           `json:"license"`
-	Quantization       string           `json:"quantization"`
-	EstimatedDiskBytes uint64           `json:"estimated_disk_bytes"`
-	EstimatedPeakBytes uint64           `json:"estimated_peak_bytes"`
-	DefaultWidth       int              `json:"default_width"`
-	DefaultHeight      int              `json:"default_height"`
-	DefaultSteps       int              `json:"default_steps"`
-	SupportsEdit       bool             `json:"supports_edit"`
-	Default            bool             `json:"default"`
-	Description        string           `json:"description"`
-	UnitPrice          float64          `json:"unit_price"`
-	Unit               string           `json:"unit"`
-	Currency           string           `json:"currency"`
-	Parameters         []map[string]any `json:"parameters"`
-	Inputs             []map[string]any `json:"inputs,omitempty"`
+	ModelID                string           `json:"model_id"`
+	Name                   string           `json:"name"`
+	OutputType             string           `json:"output_type"`
+	License                string           `json:"license"`
+	Quantization           string           `json:"quantization"`
+	EstimatedDiskBytes     uint64           `json:"estimated_disk_bytes"`
+	EstimatedPeakBytes     uint64           `json:"estimated_peak_bytes"`
+	DefaultWidth           int              `json:"default_width"`
+	DefaultHeight          int              `json:"default_height"`
+	DefaultFPS             int              `json:"default_fps,omitempty"`
+	DefaultDurationSeconds int              `json:"default_duration_seconds,omitempty"`
+	DefaultSteps           int              `json:"default_steps"`
+	SupportsEdit           bool             `json:"supports_edit"`
+	RequiresExclusiveLease bool             `json:"requires_exclusive_lease,omitempty"`
+	Default                bool             `json:"default"`
+	Description            string           `json:"description"`
+	UnitPrice              float64          `json:"unit_price"`
+	Unit                   string           `json:"unit"`
+	Currency               string           `json:"currency"`
+	Parameters             []map[string]any `json:"parameters"`
+	Inputs                 []map[string]any `json:"inputs,omitempty"`
 }
 
 // ModelsResponse summarizes zero-cost local presets and live daemon status.
@@ -165,13 +187,33 @@ type GenerateImageRequest struct {
 	DisallowSoftYield   bool
 }
 
-// JobResponse describes a generated image job with a TeamHub-scoped artifact ID.
+// GenerateVideoRequest carries validated local short-clip video parameters.
+type GenerateVideoRequest struct {
+	Model             string
+	Prompt            string
+	NegativePrompt    string
+	Width             int
+	Height            int
+	FPS               int
+	DurationSeconds   int
+	NumFrames         int
+	Steps             int
+	Guidance          *float64
+	Seed              *int64
+	DisallowSoftYield bool
+}
+
+// JobResponse describes a generated image or video job with a TeamHub-scoped artifact ID.
 type JobResponse struct {
 	RequestID       string   `json:"request_id"`
+	Modality        string   `json:"modality,omitempty"`
 	Model           string   `json:"model"`
 	Status          string   `json:"status"`
 	Width           int      `json:"width,omitempty"`
 	Height          int      `json:"height,omitempty"`
+	FPS             int      `json:"fps,omitempty"`
+	DurationSeconds int      `json:"duration_seconds,omitempty"`
+	NumFrames       int      `json:"num_frames,omitempty"`
 	Steps           int      `json:"steps,omitempty"`
 	Seed            *int64   `json:"seed,omitempty"`
 	SizeBytes       int      `json:"size_bytes,omitempty"`
@@ -323,11 +365,82 @@ func CuratedPresets() []PresetInfo {
 	}
 }
 
-// ListModels returns curated zero-cost local presets enriched with live daemon
-// installation and 24 GiB MemoryArbiter state when reachable.
+// CuratedVideoPresets returns the built-in zero-cost Apache-2.0 local MLX
+// short-clip video presets sized for 24 GiB Apple Silicon Macs under ExclusiveLease.
+func CuratedVideoPresets() []PresetInfo {
+	videoParams := []map[string]any{
+		{"name": "width", "type": "integer", "minimum": MinImageDimension, "maximum": MaxVideoWidth, "multipleOf": 16, "default": 832, "description": "Video width in pixels (256-1280, multiple of 16)."},
+		{"name": "height", "type": "integer", "minimum": MinImageDimension, "maximum": MaxVideoHeight, "multipleOf": 16, "default": 480, "description": "Video height in pixels (256-720, multiple of 16)."},
+		{"name": "fps", "type": "integer", "minimum": MinVideoFPS, "maximum": MaxVideoFPS, "default": 16, "description": "Frames per second (8-24)."},
+		{"name": "duration_seconds", "type": "integer", "minimum": MinVideoDurationSeconds, "maximum": MaxVideoDurationSeconds, "default": 3, "description": "Short clip duration in seconds (1-5s on 24 GB hosts)."},
+		{"name": "steps", "type": "integer", "minimum": 1, "maximum": MaxInferenceSteps, "default": 30, "description": "Number of diffusion steps."},
+		{"name": "guidance", "type": "number", "minimum": 0, "maximum": 30, "description": "Optional classifier-free guidance scale."},
+		{"name": "seed", "type": "integer", "minimum": 0, "description": "Optional deterministic random seed."},
+		{"name": "negative_prompt", "type": "string", "description": "Optional negative prompt text."},
+	}
+	return []PresetInfo{
+		{
+			ModelID:                PresetWan21T2V13B,
+			Name:                   "Wan2.1-T2V-1.3B (MLX)",
+			OutputType:             "video",
+			License:                "Apache-2.0",
+			Quantization:           "4-bit/8-bit staged",
+			EstimatedDiskBytes:     5153960755,
+			EstimatedPeakBytes:     (6 << 30) + (512 << 20),
+			DefaultWidth:           832,
+			DefaultHeight:          480,
+			DefaultFPS:             16,
+			DefaultDurationSeconds: 3,
+			DefaultSteps:           30,
+			SupportsEdit:           false,
+			RequiresExclusiveLease: true,
+			Default:                true,
+			Description:            "Apache-2.0 MLX short-clip text-to-video (~6.5 GiB peak, 832x480). Runs asynchronously under ExclusiveLease (unloads active LLM, releases Metal immediately on worker exit, restores LLM via oMLX SSD KV).",
+			UnitPrice:              0,
+			Unit:                   "video",
+			Currency:               "USD",
+			Parameters:             videoParams,
+		},
+	}
+}
+
+// ListModels returns curated zero-cost local image presets (or a matching video
+// preset when explicitly named in modelFilter) enriched with live daemon state.
 func (s *Service) ListModels(ctx context.Context, modelFilter string) (ModelsResponse, error) {
-	presets := CuratedPresets()
+	outputType := "image"
+	if strings.TrimSpace(modelFilter) == PresetWan21T2V13B {
+		outputType = "video"
+	}
+	return s.ListModelsByType(ctx, outputType, modelFilter)
+}
+
+// ListModelsByType returns curated zero-cost local presets for outputType
+// ("image" or "video") enriched with live daemon installation and MemoryArbiter state.
+func (s *Service) ListModelsByType(ctx context.Context, outputType, modelFilter string) (ModelsResponse, error) {
+	normalizedType := strings.ToLower(strings.TrimSpace(outputType))
+	if normalizedType == "" {
+		normalizedType = "image"
+	}
+	if normalizedType != "image" && normalizedType != "video" {
+		return ModelsResponse{}, fmt.Errorf("%w: unsupported output_type %q (expected image or video)", ErrInvalidInput, outputType)
+	}
+
+	var presets []PresetInfo
+	defaultHint := DefaultInstallHint
+	if normalizedType == "video" {
+		presets = CuratedVideoPresets()
+		defaultHint = DefaultVideoInstallHint
+	} else {
+		presets = CuratedPresets()
+	}
+
 	if trimmed := strings.TrimSpace(modelFilter); trimmed != "" {
+		if normalizedType == "video" && isRejectedHeavyVideoModel(trimmed) {
+			return ModelsResponse{}, fmt.Errorf(
+				"%w: %q is a 14B-class/heavy video model that exceeds the 24 GB unified memory ceiling; use %s instead",
+				ErrBudgetExceeded, trimmed, PresetWan21T2V13B,
+			)
+		}
 		filtered := make([]PresetInfo, 0, 1)
 		for _, p := range presets {
 			if p.ModelID == trimmed {
@@ -336,6 +449,10 @@ func (s *Service) ListModels(ctx context.Context, modelFilter string) (ModelsRes
 			}
 		}
 		if len(filtered) == 0 {
+			if normalizedType == "video" {
+				return ModelsResponse{}, fmt.Errorf("%w: unknown local video model %q (supported: %s)",
+					ErrInvalidInput, trimmed, PresetWan21T2V13B)
+			}
 			return ModelsResponse{}, fmt.Errorf("%w: unknown local image model %q (supported: %s, %s)",
 				ErrInvalidInput, trimmed, PresetFlux2Klein4B, PresetZImageTurbo)
 		}
@@ -345,7 +462,7 @@ func (s *Service) ListModels(ctx context.Context, modelFilter string) (ModelsRes
 	resp := ModelsResponse{
 		Available:      false,
 		Installed:      false,
-		InstallHint:    DefaultInstallHint,
+		InstallHint:    defaultHint,
 		IdleTTLSeconds: 60,
 		PricingStatus:  "available",
 		Models:         presets,
@@ -385,12 +502,37 @@ func (s *Service) ListModels(ctx context.Context, modelFilter string) (ModelsRes
 		Running        bool           `json:"running"`
 		IdleTTLSeconds int            `json:"idle_ttl_seconds"`
 		Arbiter        map[string]any `json:"arbiter"`
+		Video          *struct {
+			Installed   bool   `json:"installed"`
+			InstallHint string `json:"install_hint"`
+			Running     bool   `json:"running"`
+		} `json:"video"`
 	}
 	if err := json.NewDecoder(io.LimitReader(httpResp.Body, 1<<20)).Decode(&statusDoc); err != nil {
 		resp.Warning = "Local media gateway returned an unreadable status payload."
 		return resp, nil
 	}
 	resp.Available = statusDoc.Available
+	resp.Arbiter = statusDoc.Arbiter
+	if statusDoc.IdleTTLSeconds > 0 {
+		resp.IdleTTLSeconds = statusDoc.IdleTTLSeconds
+	}
+	if normalizedType == "video" {
+		if statusDoc.Video != nil {
+			resp.Installed = statusDoc.Video.Installed
+			resp.Running = statusDoc.Video.Running
+			if statusDoc.Video.InstallHint != "" {
+				resp.InstallHint = statusDoc.Video.InstallHint
+			} else if statusDoc.Video.Installed {
+				resp.InstallHint = ""
+			}
+		}
+		if !resp.Installed {
+			resp.Warning = resp.InstallHint
+		}
+		return resp, nil
+	}
+
 	resp.Installed = statusDoc.Installed
 	if statusDoc.InstallHint != "" {
 		resp.InstallHint = statusDoc.InstallHint
@@ -398,10 +540,6 @@ func (s *Service) ListModels(ctx context.Context, modelFilter string) (ModelsRes
 		resp.InstallHint = ""
 	}
 	resp.Running = statusDoc.Running
-	if statusDoc.IdleTTLSeconds > 0 {
-		resp.IdleTTLSeconds = statusDoc.IdleTTLSeconds
-	}
-	resp.Arbiter = statusDoc.Arbiter
 	if !statusDoc.Installed {
 		resp.Warning = resp.InstallHint
 	}
@@ -476,7 +614,79 @@ func (s *Service) GenerateImage(ctx context.Context, scope OwnerScope, req Gener
 	return out, nil
 }
 
+// GenerateVideo validates req, rejects 14B-class OOM models, forwards an async
+// Wan2.1-T2V-1.3B job to the loopback daemon gateway, and binds the opaque
+// TeamHub job ID strictly to scope.
+func (s *Service) GenerateVideo(ctx context.Context, scope OwnerScope, req GenerateVideoRequest) (JobResponse, error) {
+	if err := validateOwnerScope(scope); err != nil {
+		return JobResponse{}, err
+	}
+	normalized, err := validateGenerateVideoRequest(req)
+	if err != nil {
+		return JobResponse{}, err
+	}
+	endpoint, token, err := s.resolveGateway()
+	if err != nil {
+		return JobResponse{}, err
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, s.controlTimeout)
+	defer cancel()
+
+	httpReq, err := buildDaemonGenerateVideoRequest(callCtx, endpoint+"/v1/local-media/videos/generations", token, normalized)
+	if err != nil {
+		return JobResponse{}, err
+	}
+	httpResp, err := s.client.Do(httpReq)
+	if err != nil {
+		return JobResponse{}, &UpstreamError{
+			Sentinel: ErrUnavailable,
+			Code:     "LOCAL_MEDIA_UNAVAILABLE",
+			Message:  "Local media gateway on this computer is unreachable.",
+		}
+	}
+	defer func() { _ = httpResp.Body.Close() }()
+
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		return JobResponse{}, parseDaemonError(httpResp)
+	}
+
+	var daemonJob JobResponse
+	if err := json.NewDecoder(io.LimitReader(httpResp.Body, 1<<20)).Decode(&daemonJob); err != nil {
+		return JobResponse{}, fmt.Errorf("%w: decode daemon video generation response", ErrUpstreamFailed)
+	}
+	if !idPattern.MatchString(daemonJob.RequestID) || (daemonJob.ArtifactID != "" && !idPattern.MatchString(daemonJob.ArtifactID)) {
+		return JobResponse{}, fmt.Errorf("%w: daemon returned invalid media identifiers", ErrUpstreamFailed)
+	}
+
+	teamhubArtifactID := ""
+	if daemonJob.ArtifactID != "" {
+		artID, err := randomID("lmart_")
+		if err != nil {
+			return JobResponse{}, fmt.Errorf("allocate artifact identifier: %w", err)
+		}
+		teamhubArtifactID = artID
+	}
+	teamhubJobID, err := randomID("lmjob_")
+	if err != nil {
+		return JobResponse{}, fmt.Errorf("allocate job identifier: %w", err)
+	}
+
+	s.recordOwnership(scope, teamhubJobID, daemonJob.RequestID, teamhubArtifactID, daemonJob.ArtifactID)
+
+	out := daemonJob
+	out.RequestID = teamhubJobID
+	out.ArtifactID = teamhubArtifactID
+	if teamhubArtifactID != "" {
+		out.ArtifactPath = "/api/agent/v1/computer/local-media/artifacts/" + teamhubArtifactID
+	}
+	return out, nil
+}
+
 // GetJob checks one TeamHub-scoped local media job after verifying scope ownership.
+// When an asynchronous job (such as local video generation) finishes and exposes
+// a daemon artifact ID for the first time, GetJob lazily binds an opaque
+// TeamHub artifact ID owned by scope.
 func (s *Service) GetJob(ctx context.Context, scope OwnerScope, jobID string) (JobResponse, error) {
 	if err := validateOwnerScope(scope); err != nil {
 		return JobResponse{}, err
@@ -521,17 +731,28 @@ func (s *Service) GetJob(ctx context.Context, scope OwnerScope, jobID string) (J
 	if err := json.NewDecoder(io.LimitReader(httpResp.Body, 1<<20)).Decode(&daemonJob); err != nil {
 		return JobResponse{}, fmt.Errorf("%w: decode daemon job response", ErrUpstreamFailed)
 	}
+	teamhubArtifactID := binding.teamhubArtifact
+	if daemonJob.ArtifactID != "" {
+		if !idPattern.MatchString(daemonJob.ArtifactID) {
+			return JobResponse{}, fmt.Errorf("%w: daemon returned invalid artifact identifier", ErrUpstreamFailed)
+		}
+		boundID, bindErr := s.ensureJobArtifactBinding(scope, jobID, daemonJob.ArtifactID)
+		if bindErr != nil {
+			return JobResponse{}, bindErr
+		}
+		teamhubArtifactID = boundID
+	}
 	out := daemonJob
 	out.RequestID = jobID
-	out.ArtifactID = binding.teamhubArtifact
-	if binding.teamhubArtifact != "" {
-		out.ArtifactPath = "/api/agent/v1/computer/local-media/artifacts/" + binding.teamhubArtifact
+	out.ArtifactID = teamhubArtifactID
+	if teamhubArtifactID != "" {
+		out.ArtifactPath = "/api/agent/v1/computer/local-media/artifacts/" + teamhubArtifactID
 	}
 	return out, nil
 }
 
-// DownloadArtifact fetches a verified image artifact bound to scope from the
-// daemon loopback gateway under strict byte and MIME bounds.
+// DownloadArtifact fetches a verified image or video artifact bound to scope from
+// the daemon loopback gateway under strict byte and MIME magic-byte bounds.
 func (s *Service) DownloadArtifact(ctx context.Context, scope OwnerScope, artifactID string) (ArtifactPayload, error) {
 	if err := validateOwnerScope(scope); err != nil {
 		return ArtifactPayload{}, err
@@ -548,7 +769,7 @@ func (s *Service) DownloadArtifact(ctx context.Context, scope OwnerScope, artifa
 		return ArtifactPayload{}, err
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, s.controlTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, s.requestTimeout)
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(callCtx, http.MethodGet, endpoint+"/v1/local-media/artifacts/"+url.PathEscape(binding.daemonArtifactID), nil)
 	if err != nil {
@@ -572,21 +793,29 @@ func (s *Service) DownloadArtifact(ctx context.Context, scope OwnerScope, artifa
 		return ArtifactPayload{}, parseDaemonError(httpResp)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(httpResp.Body, MaxImageBytes+1))
+	data, err := io.ReadAll(io.LimitReader(httpResp.Body, MaxVideoBytes+1))
 	if err != nil {
 		return ArtifactPayload{}, fmt.Errorf("%w: read artifact body", ErrUpstreamFailed)
 	}
-	if len(data) == 0 || len(data) > MaxImageBytes {
-		return ArtifactPayload{}, fmt.Errorf("%w: artifact exceeds %d byte transfer limit", ErrUpstreamFailed, MaxImageBytes)
+	if len(data) == 0 || len(data) > MaxVideoBytes {
+		return ArtifactPayload{}, fmt.Errorf("%w: artifact exceeds %d byte transfer limit", ErrUpstreamFailed, MaxVideoBytes)
 	}
-	mimeType, valid := detectImageMimeType(data)
-	if !valid {
-		return ArtifactPayload{}, fmt.Errorf("%w: artifact bytes are not a valid PNG, JPEG, or WebP image", ErrUpstreamFailed)
+	if mimeType, valid := detectImageMimeType(data); valid {
+		if len(data) > MaxImageBytes {
+			return ArtifactPayload{}, fmt.Errorf("%w: image artifact exceeds %d byte transfer limit", ErrUpstreamFailed, MaxImageBytes)
+		}
+		return ArtifactPayload{
+			ContentType: mimeType,
+			Data:        data,
+		}, nil
 	}
-	return ArtifactPayload{
-		ContentType: mimeType,
-		Data:        data,
-	}, nil
+	if mimeType, valid := detectVideoMimeType(data); valid {
+		return ArtifactPayload{
+			ContentType: mimeType,
+			Data:        data,
+		}, nil
+	}
+	return ArtifactPayload{}, fmt.Errorf("%w: artifact bytes are not a valid PNG, JPEG, WebP, MP4, or WebM media payload", ErrUpstreamFailed)
 }
 
 func (s *Service) resolveGateway() (string, string, error) {
@@ -691,6 +920,40 @@ func (s *Service) recordOwnership(scope OwnerScope, teamhubJobID, daemonJobID, t
 			delete(s.artifacts, oldest)
 		}
 	}
+}
+
+func (s *Service) ensureJobArtifactBinding(scope OwnerScope, teamhubJobID, daemonArtifactID string) (string, error) {
+	now := s.now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneOwnershipLocked(now)
+
+	b, ok := s.jobs[teamhubJobID]
+	if !ok || b.scope != scope {
+		return "", ErrNotFound
+	}
+	if b.teamhubArtifact != "" {
+		return b.teamhubArtifact, nil
+	}
+	artID, err := randomID("lmart_")
+	if err != nil {
+		return "", fmt.Errorf("allocate artifact identifier: %w", err)
+	}
+	b.teamhubArtifact = artID
+	s.jobs[teamhubJobID] = b
+	s.artifacts[artID] = ownedArtifactBinding{
+		scope:            scope,
+		daemonArtifactID: daemonArtifactID,
+		createdAt:        now,
+	}
+	s.artifactOrder = append(s.artifactOrder, artID)
+	for len(s.artifactOrder) > 256 {
+		oldest := s.artifactOrder[0]
+		s.artifactOrder[0] = ""
+		s.artifactOrder = s.artifactOrder[1:]
+		delete(s.artifacts, oldest)
+	}
+	return artID, nil
 }
 
 func (s *Service) lookupJob(scope OwnerScope, jobID string) (ownedJobBinding, bool) {
@@ -949,6 +1212,160 @@ func validatedLoopbackURL(raw string) string {
 		}
 	}
 	return strings.TrimRight(parsed.Scheme+"://"+parsed.Host+parsed.Path, "/")
+}
+
+var heavyVideoModelPatterns = []string{
+	"14b",
+	"wan2.2",
+	"hunyuan",
+	"skyreels",
+	"mochi-1",
+	"cogvideox-5b",
+}
+
+func isRejectedHeavyVideoModel(modelID string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	if lower == "" {
+		return false
+	}
+	for _, pattern := range heavyVideoModelPatterns {
+		if strings.Contains(lower, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateGenerateVideoRequest(req GenerateVideoRequest) (GenerateVideoRequest, error) {
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = PresetWan21T2V13B
+	}
+	if isRejectedHeavyVideoModel(model) {
+		return GenerateVideoRequest{}, fmt.Errorf(
+			"%w: %q is a 14B-class/heavy video model that triggers Metal OOM on 24 GB Macs; use %s instead",
+			ErrBudgetExceeded, model, PresetWan21T2V13B,
+		)
+	}
+	var matched *PresetInfo
+	for _, p := range CuratedVideoPresets() {
+		if p.ModelID == model {
+			copyP := p
+			matched = &copyP
+			break
+		}
+	}
+	if matched == nil {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: unsupported local video model %q (supported: %s)",
+			ErrInvalidInput, model, PresetWan21T2V13B)
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: prompt must be non-empty UTF-8 up to %d characters", ErrInvalidInput, MaxPromptLength)
+	}
+	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: negative_prompt is invalid", ErrInvalidInput)
+	}
+	width := req.Width
+	if width == 0 {
+		width = matched.DefaultWidth
+	}
+	height := req.Height
+	if height == 0 {
+		height = matched.DefaultHeight
+	}
+	if width < MinImageDimension || width > MaxVideoWidth || width%16 != 0 {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: width must be between %d and %d and divisible by 16", ErrInvalidInput, MinImageDimension, MaxVideoWidth)
+	}
+	if height < MinImageDimension || height > MaxVideoHeight || height%16 != 0 {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: height must be between %d and %d and divisible by 16", ErrInvalidInput, MinImageDimension, MaxVideoHeight)
+	}
+	fps := req.FPS
+	if fps == 0 {
+		fps = matched.DefaultFPS
+	}
+	if fps < MinVideoFPS || fps > MaxVideoFPS {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: fps must be between %d and %d", ErrInvalidInput, MinVideoFPS, MaxVideoFPS)
+	}
+	duration := req.DurationSeconds
+	if duration == 0 {
+		duration = matched.DefaultDurationSeconds
+	}
+	if duration < MinVideoDurationSeconds || duration > MaxVideoDurationSeconds {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: duration_seconds must be between %d and %d on 24 GB hosts", ErrInvalidInput, MinVideoDurationSeconds, MaxVideoDurationSeconds)
+	}
+	steps := req.Steps
+	if steps == 0 {
+		steps = matched.DefaultSteps
+	}
+	if steps < 1 || steps > MaxInferenceSteps {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: steps must be between 1 and %d", ErrInvalidInput, MaxInferenceSteps)
+	}
+	if req.Guidance != nil && (*req.Guidance < 0 || *req.Guidance > 30) {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: guidance must be between 0 and 30", ErrInvalidInput)
+	}
+	if req.Seed != nil && *req.Seed < 0 {
+		return GenerateVideoRequest{}, fmt.Errorf("%w: seed must be non-negative", ErrInvalidInput)
+	}
+	out := req
+	out.Model = matched.ModelID
+	out.Prompt = prompt
+	out.NegativePrompt = strings.TrimSpace(req.NegativePrompt)
+	out.Width = width
+	out.Height = height
+	out.FPS = fps
+	out.DurationSeconds = duration
+	out.Steps = steps
+	return out, nil
+}
+
+func buildDaemonGenerateVideoRequest(ctx context.Context, endpoint, token string, req GenerateVideoRequest) (*http.Request, error) {
+	payload := map[string]any{
+		"model":            req.Model,
+		"prompt":           req.Prompt,
+		"width":            req.Width,
+		"height":           req.Height,
+		"fps":              req.FPS,
+		"duration_seconds": req.DurationSeconds,
+		"steps":            req.Steps,
+	}
+	if req.NumFrames > 0 {
+		payload["num_frames"] = req.NumFrames
+	}
+	if req.NegativePrompt != "" {
+		payload["negative_prompt"] = req.NegativePrompt
+	}
+	if req.Guidance != nil {
+		payload["guidance"] = *req.Guidance
+	}
+	if req.Seed != nil {
+		payload["seed"] = *req.Seed
+	}
+	if req.DisallowSoftYield {
+		payload["disallow_soft_yield"] = true
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("Content-Type", "application/json")
+	return httpReq, nil
+}
+
+func detectVideoMimeType(data []byte) (string, bool) {
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		return "video/mp4", true
+	}
+	if len(data) >= 4 &&
+		data[0] == 0x1A && data[1] == 0x45 && data[2] == 0xDF && data[3] == 0xA3 {
+		return "video/webm", true
+	}
+	return "", false
 }
 
 // DetectImageMimeType inspects magic bytes and returns image/png, image/jpeg,

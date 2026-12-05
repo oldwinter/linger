@@ -294,7 +294,7 @@ describe("image-gen --provider local", () => {
     expect(await readFile(path.join(f.cwd, "edited.png"))).toEqual(pngBytes);
   });
 
-  it("rejects --account with --provider local, editing on z-image-turbo, and local on video-gen", async () => {
+  it("rejects --account with --provider local and editing on z-image-turbo", async () => {
     const f = await createLocalMediaFixture(() => {
       throw new Error("should fail validation before network call");
     });
@@ -324,13 +324,208 @@ describe("image-gen --provider local", () => {
     ]);
     expect(zEdit.code).not.toBe(0);
     expect(zEdit.error.error.message).toContain("flux2-klein-4b");
+  });
+});
 
-    const localVideo = await f.run([
+const mp4Bytes = Buffer.from([
+  0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d, 0x00,
+  0x00, 0x02, 0x00, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31,
+]);
+
+describe("video-gen --provider local", () => {
+  it("lists zero-cost wan2.1-t2v-1.3b preset without touching external connected apps", async () => {
+    const f = await createLocalMediaFixture((url, init) => {
+      if (url.endsWith("/api/agent/v1/computer/local-media/models")) {
+        const body = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as Record<string, unknown>;
+        expect(body.output_type).toBe("video");
+        return new Response(
+          JSON.stringify({
+            available: true,
+            installed: true,
+            pricing_status: "available",
+            models: [
+              {
+                model_id: "wan2.1-t2v-1.3b",
+                name: "Wan2.1-T2V-1.3B (MLX)",
+                output_type: "video",
+                description:
+                  "Apache-2.0 MLX short-clip text-to-video (~6.5 GiB peak).",
+                unit_price: 0,
+                unit: "video",
+                currency: "USD",
+                parameters: [
+                  { name: "duration_seconds", type: "integer" },
+                  { name: "fps", type: "integer" },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    });
+
+    const res = await f.run(["video-gen", "--provider", "local", "--price"]);
+    expect(res.code, JSON.stringify(res.error)).toBe(0);
+    expect(res.result).toMatchObject({
+      account: { connectionId: "local", name: "local" },
+      hasMore: false,
+      pricingStatus: "available",
+      models: [
+        {
+          modelId: "wan2.1-t2v-1.3b",
+          outputType: "video",
+          price: { unitPrice: 0, unit: "video", currency: "USD" },
+        },
+      ],
+    });
+    expect(f.seenUrls.some((u) => u.includes("/apps/account"))).toBe(false);
+    expect(f.seenUrls.some((u) => u.includes("/apps/tools/"))).toBe(false);
+  });
+
+  it("submits async wan2.1-t2v-1.3b job under ExclusiveLease and saves MP4 on --job poll", async () => {
+    const f = await createLocalMediaFixture((url, init) => {
+      if (
+        url.endsWith("/api/agent/v1/computer/local-media/videos/generations")
+      ) {
+        const body = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as Record<string, unknown>;
+        expect(body).toMatchObject({
+          model: "wan2.1-t2v-1.3b",
+          prompt: "snow falling softly over cedar trees",
+          duration_seconds: 3,
+        });
+        return new Response(
+          JSON.stringify({
+            request_id: "lmjob_vid_1",
+            modality: "video",
+            model: "wan2.1-t2v-1.3b",
+            status: "queued",
+            width: 832,
+            height: 480,
+            fps: 16,
+            duration_seconds: 3,
+            arbiter_strategy: "exclusive_lease",
+          }),
+          { status: 202, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.endsWith("/api/agent/v1/computer/local-media/jobs/lmjob_vid_1")) {
+        return new Response(
+          JSON.stringify({
+            request_id: "lmjob_vid_1",
+            modality: "video",
+            model: "wan2.1-t2v-1.3b",
+            status: "completed",
+            width: 832,
+            height: 480,
+            fps: 16,
+            duration_seconds: 3,
+            num_frames: 49,
+            size_bytes: mp4Bytes.length,
+            sha256: "c".repeat(64),
+            content_type: "video/mp4",
+            artifact_path:
+              "/api/agent/v1/computer/local-media/artifacts/lmart_vid_1",
+            arbiter_strategy: "exclusive_lease",
+            yielded_models: ["Qwen3.5-9B-oQ4e"],
+            yield_reason: "yielded_to_modality:video",
+            duration_ms: 42000,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (
+        url.endsWith("/api/agent/v1/computer/local-media/artifacts/lmart_vid_1")
+      ) {
+        return new Response(mp4Bytes, {
+          status: 200,
+          headers: { "content-type": "video/mp4" },
+        });
+      }
+      throw new Error(`unexpected URL: ${url}`);
+    });
+
+    const startRes = await f.run([
       "video-gen",
       "--provider",
       "local",
-      "--price",
+      "--prompt",
+      "snow falling softly over cedar trees",
+      "--set",
+      "duration_seconds=3",
+      "--output",
+      "cedars.mp4",
     ]);
-    expect(localVideo.code).not.toBe(0);
+    expect(startRes.code, JSON.stringify(startRes.error)).toBe(0);
+    expect(startRes.result).toMatchObject({
+      requestId: "lmjob_vid_1",
+      modality: "video",
+      model: "wan2.1-t2v-1.3b",
+      status: "queued",
+      arbiterStrategy: "exclusive_lease",
+    });
+    expect(startRes.result.nextCommand).toContain(
+      "teamhub video-gen --provider local --model wan2.1-t2v-1.3b --job 'lmjob_vid_1'",
+    );
+
+    const pollRes = await f.run([
+      "video-gen",
+      "--provider",
+      "local",
+      "--model",
+      "wan2.1-t2v-1.3b",
+      "--job",
+      "lmjob_vid_1",
+      "--output",
+      "cedars.mp4",
+    ]);
+    expect(pollRes.code, JSON.stringify(pollRes.error)).toBe(0);
+    expect(pollRes.result).toMatchObject({
+      requestId: "lmjob_vid_1",
+      status: "completed",
+      contentType: "video/mp4",
+      arbiterStrategy: "exclusive_lease",
+      yieldReason: "yielded_to_modality:video",
+      yieldedModels: ["Qwen3.5-9B-oQ4e"],
+    });
+    expect(await readFile(path.join(f.cwd, "cedars.mp4"))).toEqual(mp4Bytes);
+  });
+
+  it("rejects 14B OOM video models and --file inputs before calling network", async () => {
+    const f = await createLocalMediaFixture(() => {
+      throw new Error("should fail validation before network call");
+    });
+    await writeFile(path.join(f.cwd, "ref.png"), pngBytes);
+
+    const heavy = await f.run([
+      "video-gen",
+      "--provider",
+      "local",
+      "--model",
+      "wan2.1-t2v-14b",
+      "--prompt",
+      "snowstorm",
+    ]);
+    expect(heavy.code).not.toBe(0);
+    expect(heavy.error.error.message).toContain("wan2.1-t2v-1.3b");
+
+    const withFile = await f.run([
+      "video-gen",
+      "--provider",
+      "local",
+      "--model",
+      "wan2.1-t2v-1.3b",
+      "--prompt",
+      "snowstorm",
+      "--file",
+      "start_image=ref.png",
+    ]);
+    expect(withFile.code).not.toBe(0);
+    expect(withFile.error.error.message).toContain("--file");
   });
 });
