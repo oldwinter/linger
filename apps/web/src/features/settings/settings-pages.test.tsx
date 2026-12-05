@@ -692,7 +692,10 @@ describe("Voice API keys", () => {
     const labGroup = within(expandedNav).getByRole("group", {
       name: "Local AI Lab",
     });
-    expect(within(labGroup).getAllByRole("link")).toHaveLength(5);
+    expect(within(labGroup).getAllByRole("link")).toHaveLength(4);
+    expect(
+      within(labGroup).queryByRole("link", { name: "Offline Voice" }),
+    ).toBeNull();
   });
 
   it("renders strictly one main landmark with no nested main on Voice and Arena & LoRA Forge settings pages", async () => {

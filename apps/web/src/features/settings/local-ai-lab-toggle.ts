@@ -6,7 +6,6 @@ export const LOCAL_AI_LAB_PATHS = [
   "local-arena",
   "privacy-router",
   "ambient-recall",
-  "voice-companion",
   "model-arena",
 ] as const;
 

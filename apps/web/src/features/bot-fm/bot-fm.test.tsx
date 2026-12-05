@@ -1,0 +1,556 @@
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  createBotFmAudioEngine,
+  DJ_DUCK_FACTOR,
+  DJ_RAMP_BACK_SEC,
+  EARCON_ATTACK_SEC,
+  EARCON_MAX_PEAK_GAIN,
+  EARCON_RELEASE_SEC,
+  type BotFmAudioEngine,
+} from "./audio-engine";
+import { BotFmControls } from "./bot-fm-controls";
+import { BotFmMiniBar } from "./bot-fm-mini-bar";
+import {
+  BOT_FM_DJ_COOLDOWN_MS,
+  dispatchBotFmActivityEvent,
+  enableBotFm,
+  getBotFmState,
+  resetBotFmForTest,
+  setBotFmAudioEngineLoaderForTest,
+  setBotFmDjMode,
+  setBotFmFetchForTest,
+} from "./store";
+
+interface RecordedRamp {
+  readonly kind: "set" | "linear" | "exp" | "cancel";
+  readonly value: number;
+  readonly time: number;
+}
+
+class MockAudioParam {
+  value = 1;
+  readonly events: RecordedRamp[] = [];
+
+  setValueAtTime(value: number, time: number) {
+    this.value = value;
+    this.events.push({ kind: "set", value, time });
+    return this;
+  }
+
+  linearRampToValueAtTime(value: number, time: number) {
+    this.value = value;
+    this.events.push({ kind: "linear", value, time });
+    return this;
+  }
+
+  exponentialRampToValueAtTime(value: number, time: number) {
+    this.value = value;
+    this.events.push({ kind: "exp", value, time });
+    return this;
+  }
+
+  cancelScheduledValues(time: number) {
+    this.events.push({ kind: "cancel", value: this.value, time });
+    return this;
+  }
+}
+
+class MockGainNode {
+  readonly gain = new MockAudioParam();
+  readonly connectedTo: unknown[] = [];
+  disconnected = false;
+
+  connect(target: unknown) {
+    this.connectedTo.push(target);
+    return target;
+  }
+
+  disconnect() {
+    this.disconnected = true;
+  }
+}
+
+class MockFilterNode {
+  type: BiquadFilterType = "lowpass";
+  readonly frequency = new MockAudioParam();
+  readonly Q = new MockAudioParam();
+  disconnected = false;
+
+  connect(target: unknown) {
+    return target;
+  }
+
+  disconnect() {
+    this.disconnected = true;
+  }
+}
+
+class MockOscillatorNode {
+  type: OscillatorType = "sine";
+  readonly frequency = new MockAudioParam();
+  readonly detune = new MockAudioParam();
+  started = false;
+  stopped = false;
+  disconnected = false;
+  onended: (() => void) | null = null;
+
+  connect(target: unknown) {
+    return target;
+  }
+
+  disconnect() {
+    this.disconnected = true;
+  }
+
+  start() {
+    this.started = true;
+  }
+
+  stop() {
+    this.stopped = true;
+  }
+}
+
+class MockBufferSourceNode {
+  buffer: AudioBuffer | null = null;
+  loop = false;
+  started = false;
+  stopped = false;
+  disconnected = false;
+  onended: (() => void) | null = null;
+
+  connect(target: unknown) {
+    return target;
+  }
+
+  disconnect() {
+    this.disconnected = true;
+  }
+
+  start() {
+    this.started = true;
+  }
+
+  stop() {
+    this.stopped = true;
+  }
+}
+
+class MockAudioContext {
+  state: AudioContextState = "running";
+  currentTime = 10;
+  sampleRate = 44_100;
+  destination = {};
+  readonly gains: MockGainNode[] = [];
+  readonly oscillators: MockOscillatorNode[] = [];
+  readonly bufferSources: MockBufferSourceNode[] = [];
+  closed = false;
+
+  createGain() {
+    const node = new MockGainNode();
+    this.gains.push(node);
+    return node as unknown as GainNode;
+  }
+
+  createBiquadFilter() {
+    return new MockFilterNode() as unknown as BiquadFilterNode;
+  }
+
+  createOscillator() {
+    const osc = new MockOscillatorNode();
+    this.oscillators.push(osc);
+    return osc as unknown as OscillatorNode;
+  }
+
+  createBufferSource() {
+    const src = new MockBufferSourceNode();
+    this.bufferSources.push(src);
+    return src as unknown as AudioBufferSourceNode;
+  }
+
+  createBuffer(_channels: number, length: number, sampleRate: number) {
+    const data = new Float32Array(length);
+    return {
+      duration: length / sampleRate,
+      length,
+      sampleRate,
+      numberOfChannels: 1,
+      getChannelData: () => data,
+    } as unknown as AudioBuffer;
+  }
+
+  async decodeAudioData() {
+    return {
+      duration: 1.2,
+      length: 44_100,
+      sampleRate: 44_100,
+      numberOfChannels: 1,
+      getChannelData: () => new Float32Array(100),
+    } as unknown as AudioBuffer;
+  }
+
+  async resume() {
+    if (this.state === "suspended") {
+      this.state = "running";
+    }
+  }
+
+  async close() {
+    this.closed = true;
+    this.state = "closed";
+  }
+}
+
+function createQueryClient() {
+  return new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+}
+
+afterEach(() => {
+  cleanup();
+  resetBotFmForTest();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("Bot FM Three-Track Audio Engine & UI", () => {
+  it("synthesizes Track 1 ambient bed, caps Track 2 earcons without ducking, ducks Track 1 to 35% during Track 3 with 500ms ramp back, and cleans up on stop", async () => {
+    const createdContexts: MockAudioContext[] = [];
+    class TrackedAudioContext extends MockAudioContext {
+      constructor() {
+        super();
+        createdContexts.push(this);
+      }
+    }
+    vi.stubGlobal("AudioContext", TrackedAudioContext);
+
+    const engine = createBotFmAudioEngine();
+    const status = await engine.start({
+      ambientEnabled: true,
+      ambientVolume: 0.5,
+      muted: false,
+    });
+    expect(status).toBe("playing");
+    expect(createdContexts).toHaveLength(1);
+    const ctx = createdContexts[0]!;
+
+    // gains[0]=master, gains[1]=ambientBus, gains[2]=earconBus, gains[3]=voiceDropBus
+    const ambientBus = ctx.gains[1]!;
+    expect(ctx.bufferSources).toHaveLength(1);
+    expect(ctx.bufferSources[0]!.loop).toBe(true);
+    expect(ctx.oscillators).toHaveLength(3); // 3 warm pad oscillators
+
+    // Track 2 earcons: all 4 semantic chords synthesize with 80ms attack / 600ms release,
+    // peak <= 0.30, and NEVER touch ambientBusGain.
+    const ambientEventsBeforeEarcons = ambientBus.gain.events.length;
+    for (const kind of ["working", "done", "needs_you", "error"] as const) {
+      await engine.playEarcon(kind);
+    }
+    expect(ambientBus.gain.events.length).toBe(ambientEventsBeforeEarcons);
+
+    // Every earcon envelope gain node has peak <= EARCON_MAX_PEAK_GAIN and 80ms attack / 600ms release.
+    const earconEnvelopeNodes = ctx.gains.slice(6);
+    expect(earconEnvelopeNodes.length).toBeGreaterThanOrEqual(10);
+    for (const env of earconEnvelopeNodes) {
+      const linearRamps = env.gain.events.filter((e) => e.kind === "linear");
+      const expRamps = env.gain.events.filter((e) => e.kind === "exp");
+      const sets = env.gain.events.filter((e) => e.kind === "set");
+      expect(linearRamps).toHaveLength(1);
+      expect(expRamps).toHaveLength(1);
+      expect(linearRamps[0]!.value).toBeLessThanOrEqual(EARCON_MAX_PEAK_GAIN);
+      expect(linearRamps[0]!.time - sets[0]!.time).toBeCloseTo(
+        EARCON_ATTACK_SEC,
+        3,
+      );
+      expect(expRamps[0]!.time - sets[1]!.time).toBeCloseTo(
+        EARCON_RELEASE_SEC,
+        3,
+      );
+    }
+
+    // Track 3 DJ drop ducks Track 1 to 35% and ramps back to 100% over 500ms on end.
+    const dropPromise = engine.playVoiceDrop(btoa("RIFF0000WAVE"));
+    await waitFor(() => {
+      expect(ctx.bufferSources).toHaveLength(2);
+    });
+    const duckRamp = ambientBus.gain.events
+      .filter((e) => e.kind === "linear")
+      .at(-1);
+    expect(duckRamp?.value).toBeCloseTo(0.5 * DJ_DUCK_FACTOR, 3);
+
+    // Finish voice drop playback and assert 500ms ramp back to baseline 0.5.
+    ctx.currentTime = 12;
+    ctx.bufferSources[1]!.onended?.();
+    await expect(dropPromise).resolves.toBe(true);
+
+    const restoreRamp = ambientBus.gain.events
+      .filter((e) => e.kind === "linear")
+      .at(-1);
+    expect(restoreRamp?.value).toBeCloseTo(0.5, 3);
+    expect(restoreRamp!.time - 12).toBeCloseTo(DJ_RAMP_BACK_SEC, 3);
+
+    // Stop cleanly tears down every oscillator, buffer source, and closes AudioContext.
+    engine.stop();
+    expect(ctx.closed).toBe(true);
+    for (const src of ctx.bufferSources) {
+      expect(src.disconnected).toBe(true);
+    }
+    for (const osc of ctx.oscillators) {
+      expect(osc.stopped).toBe(true);
+      expect(osc.disconnected).toBe(true);
+    }
+  });
+
+  it("strictly lazy-loads the audio engine only on Play, persists across Room switches, and surfaces suspended autoplay prompt", async () => {
+    let audioStatus: "playing" | "suspended" = "suspended";
+    const mockEngine: BotFmAudioEngine = {
+      start: vi.fn(async () => audioStatus),
+      resume: vi.fn(async () => {
+        audioStatus = "playing";
+        return audioStatus;
+      }),
+      updateConfig: vi.fn(),
+      playEarcon: vi.fn(async () => audioStatus),
+      playVoiceDrop: vi.fn(async () => true),
+      stop: vi.fn(),
+      getStatus: () => audioStatus,
+    };
+    const loader = vi.fn(async () => ({
+      createBotFmAudioEngine: () => mockEngine,
+    }));
+    setBotFmAudioEngineLoaderForTest(loader);
+
+    function RoomSwitcher() {
+      const navigate = useNavigate();
+      return (
+        <div>
+          <button
+            onClick={() => void navigate("/t/tenant-a/rooms/room-2/chat")}
+            type="button"
+          >
+            Switch to Room 2
+          </button>
+          <Routes>
+            <Route
+              element={<p>Room 1 view</p>}
+              path="/t/:tenantId/rooms/room-1/chat"
+            />
+            <Route
+              element={<p>Room 2 view</p>}
+              path="/t/:tenantId/rooms/room-2/chat"
+            />
+          </Routes>
+          <BotFmMiniBar tenantId="tenant-a" />
+        </div>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-1/chat"]}>
+          <RoomSwitcher />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // Before clicking Play, the lazy audio engine loader has NEVER been called.
+    expect(loader).not.toHaveBeenCalled();
+    expect(screen.getByTestId("bot-fm-mini-bar")).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "Open full view" }),
+    ).toHaveAttribute("href", "/t/tenant-a/briefing");
+
+    // Clicking Play dynamically imports the audio engine; suspended autoplay shows the calm inline prompt.
+    fireEvent.click(screen.getByRole("button", { name: "Play Bot FM" }));
+    expect(
+      await screen.findByRole("button", {
+        name: "Tap to enable companion audio",
+      }),
+    ).toBeVisible();
+    expect(loader).toHaveBeenCalledTimes(1);
+
+    // Tapping the inline prompt resumes audio.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Tap to enable companion audio" }),
+    );
+    await waitFor(() => {
+      expect(getBotFmState().audioStatus).toBe("playing");
+    });
+
+    // Navigating to Room 2 keeps Bot FM running without restarting or stopping the engine.
+    fireEvent.click(screen.getByRole("button", { name: "Switch to Room 2" }));
+    expect(await screen.findByText("Room 2 view")).toBeVisible();
+    expect(getBotFmState().enabled).toBe(true);
+    expect(getBotFmState().audioStatus).toBe("playing");
+    expect(mockEngine.stop).not.toHaveBeenCalled();
+
+    // Mute and pause controls update state cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "Mute Bot FM" }));
+    expect(getBotFmState().muted).toBe(true);
+    expect(getBotFmState().audioStatus).toBe("muted");
+
+    fireEvent.click(screen.getByRole("button", { name: "Pause Bot FM" }));
+    expect(getBotFmState().enabled).toBe(false);
+    expect(mockEngine.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("enforces the 90s DJ drop cooldown while letting Needs You bypass it, and supports all 4 earcon previews in BotFmControls", async () => {
+    const playEarcon = vi.fn(async () => "playing" as const);
+    const playVoiceDrop = vi.fn(async () => true);
+    const mockEngine: BotFmAudioEngine = {
+      start: vi.fn(async () => "playing" as const),
+      resume: vi.fn(async () => "playing" as const),
+      updateConfig: vi.fn(),
+      playEarcon,
+      playVoiceDrop,
+      stop: vi.fn(),
+      getStatus: () => "playing",
+    };
+    setBotFmAudioEngineLoaderForTest(async () => ({
+      createBotFmAudioEngine: () => mockEngine,
+    }));
+
+    const djFetch = vi.fn<typeof fetch>(async () =>
+      Response.json({
+        text: "Build finished quietly.",
+        audio_base64: btoa("RIFF0000WAVE"),
+        content_type: "audio/wav",
+      }),
+    );
+    setBotFmFetchForTest(djFetch);
+
+    await enableBotFm();
+    setBotFmDjMode("milestones_only");
+
+    const baseTime = 1_700_000_000_000;
+    // First milestone speaks.
+    await dispatchBotFmActivityEvent({
+      kind: "milestone",
+      summary: "PR merged cleanly",
+      nowMs: baseTime,
+    });
+    expect(djFetch).toHaveBeenCalledTimes(1);
+    expect(playVoiceDrop).toHaveBeenCalledTimes(1);
+
+    // Second milestone within 90s is suppressed by cooldown (earcon still plays).
+    await dispatchBotFmActivityEvent({
+      kind: "milestone",
+      summary: "Tests passed",
+      nowMs: baseTime + 30_000,
+    });
+    expect(djFetch).toHaveBeenCalledTimes(1);
+    expect(playEarcon).toHaveBeenCalledTimes(2);
+
+    // Needs You bypasses the 90s cooldown guard.
+    await dispatchBotFmActivityEvent({
+      kind: "needs_you",
+      summary: "Approval waiting",
+      nowMs: baseTime + 35_000,
+    });
+    expect(djFetch).toHaveBeenCalledTimes(2);
+    expect(playVoiceDrop).toHaveBeenCalledTimes(2);
+
+    // After 90s cooldown elapses, milestone speaks again.
+    await dispatchBotFmActivityEvent({
+      kind: "milestone",
+      summary: "Release verified",
+      nowMs: baseTime + 35_000 + BOT_FM_DJ_COOLDOWN_MS + 1_000,
+    });
+    expect(djFetch).toHaveBeenCalledTimes(3);
+
+    // Render controls panel and test all 4 earcon preview buttons + DJ mode toggle.
+    render(<BotFmControls />);
+    for (const label of ["Working", "Done", "Needs You", "Error"]) {
+      fireEvent.click(
+        screen.getByRole("button", { name: `Preview ${label} earcon` }),
+      );
+    }
+    await waitFor(() => {
+      expect(playEarcon).toHaveBeenCalledWith("working");
+      expect(playEarcon).toHaveBeenCalledWith("done");
+      expect(playEarcon).toHaveBeenCalledWith("needs_you");
+      expect(playEarcon).toHaveBeenCalledWith("error");
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: "All key events" }));
+    expect(getBotFmState().djMode).toBe("all_key_events");
+  });
+
+  it("bridges Needs You transitions into Bot FM only when enabled and never subscribes while off", async () => {
+    const playEarcon = vi.fn(async () => "playing" as const);
+    const playVoiceDrop = vi.fn(async () => true);
+    const mockEngine: BotFmAudioEngine = {
+      start: vi.fn(async () => "playing" as const),
+      resume: vi.fn(async () => "playing" as const),
+      updateConfig: vi.fn(),
+      playEarcon,
+      playVoiceDrop,
+      stop: vi.fn(),
+      getStatus: () => "playing",
+    };
+    setBotFmAudioEngineLoaderForTest(async () => ({
+      createBotFmAudioEngine: () => mockEngine,
+    }));
+    setBotFmFetchForTest(
+      vi.fn<typeof fetch>(async () =>
+        Response.json({
+          text: "One approval is waiting for you.",
+          audio_base64: btoa("RIFF0000WAVE"),
+          content_type: "audio/wav",
+        }),
+      ),
+    );
+
+    const qc = createQueryClient();
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <BotFmMiniBar needsYouCount={0} tenantId="tenant-a" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    // While off, Needs You increase fires nothing.
+    rerender(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <BotFmMiniBar needsYouCount={1} tenantId="tenant-a" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(playEarcon).not.toHaveBeenCalled();
+
+    // Enable Bot FM, then raise Needs You count -> fires needs_you earcon + DJ drop.
+    await enableBotFm();
+    rerender(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <BotFmMiniBar needsYouCount={1} tenantId="tenant-a" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    rerender(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <BotFmMiniBar needsYouCount={2} tenantId="tenant-a" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(playEarcon).toHaveBeenCalledWith("needs_you");
+      expect(playVoiceDrop).toHaveBeenCalledTimes(1);
+    });
+  });
+});

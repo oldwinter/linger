@@ -6,7 +6,6 @@ import {
   ArrowRight01Icon,
   Award01Icon,
   EyeIcon,
-  HeadphonesIcon,
   Idea01Icon,
   KeyboardIcon,
   LanguageSkillIcon,
@@ -140,11 +139,6 @@ export function SettingsLayout() {
                 icon={<Icon icon={EyeIcon} size={14} />}
                 label={t(settingsMessages.ambientRecall)}
                 to="ambient-recall"
-              />
-              <SettingsLink
-                icon={<Icon icon={HeadphonesIcon} size={14} />}
-                label={t(settingsMessages.voiceCompanion)}
-                to="voice-companion"
               />
               <SettingsLink
                 icon={<Icon icon={AiBrain01Icon} size={14} />}

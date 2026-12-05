@@ -1,16 +1,22 @@
 import {
+  AlarmClockIcon,
+  ArrowRight01Icon,
+  CheckmarkCircle02Icon,
   HeadphonesIcon,
   Message01Icon,
+  Mic01Icon,
   NextIcon,
   PauseIcon,
   PlayIcon,
   PreviousIcon,
   RefreshIcon,
   SparklesIcon,
+  StopIcon,
   UserIcon,
   UserMultipleIcon,
 } from "@hugeicons/core-free-icons";
-import { useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Link, useInRouterContext } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -26,20 +32,75 @@ import { cn } from "@/lib/cn";
 
 import type {
   BargeInHandoffPayload,
+  BargeInReceipt,
+  BriefingContextCounts,
   BriefingPodcastStyle,
+  BriefingRoutineState,
   BriefingSessionView,
   PlaybackCommandRequest,
 } from "./types";
 import { voiceCompanionStrings as m } from "./voice-companion.messages";
-import { formatTimeMs } from "./wav-utils";
+import {
+  base64ToAudioUrl,
+  bytesToBase64,
+  encodeMonoPcm16Wav,
+  formatTimeMs,
+} from "./wav-utils";
 
 const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 2] as const;
+const HOLD_THRESHOLD_MS = 300;
+const MAX_PTT_SECONDS = 30;
+
+interface ActiveVoiceCapture {
+  readonly stream: MediaStream;
+  readonly audioContext: AudioContext;
+  readonly source: MediaStreamAudioSourceNode;
+  readonly processor: ScriptProcessorNode;
+  readonly chunks: Float32Array[];
+  readonly sampleRate: number;
+  readonly intervalId: number;
+}
+
+function stopMediaTracks(stream: MediaStream): void {
+  for (const track of stream.getTracks()) {
+    track.stop();
+  }
+}
+
+function teardownVoiceCapture(capture: ActiveVoiceCapture): void {
+  window.clearInterval(capture.intervalId);
+  capture.processor.onaudioprocess = null;
+  try {
+    capture.source.disconnect();
+  } catch {
+    // Already disconnected.
+  }
+  try {
+    capture.processor.disconnect();
+  } catch {
+    // Already disconnected.
+  }
+  stopMediaTracks(capture.stream);
+  void capture.audioContext.close().catch(() => {});
+}
 
 export interface CommutePodcastPlayerProps {
   readonly session: BriefingSessionView | null;
+  readonly isHydratingContext?: boolean;
   readonly isGenerating?: boolean;
   readonly isControlling?: boolean;
   readonly errorMessage?: string | null;
+  readonly tenantId?: string;
+  readonly contextCounts?: BriefingContextCounts;
+  readonly morningRoutine?: BriefingRoutineState;
+  readonly onScheduleMorningRoutine?: () => Promise<void> | void;
+  readonly chapterAudioUrl?: (
+    briefingId: string,
+    chapterIndex: number,
+  ) => string;
+  readonly onTranscribeAudio?: (wavBase64: string) => Promise<string>;
+  readonly bargeInReceipt?: BargeInReceipt | null;
+  readonly onClearBargeInReceipt?: () => void;
   readonly onGenerateBriefing: (
     style: BriefingPodcastStyle,
   ) => Promise<void> | void;
@@ -47,29 +108,164 @@ export interface CommutePodcastPlayerProps {
     briefingId: string,
     command: PlaybackCommandRequest,
   ) => Promise<BargeInHandoffPayload | undefined> | void;
-  readonly onBargeInHandoff?: (handoff: BargeInHandoffPayload) => void;
+  readonly onBargeInHandoff?: (
+    handoff: BargeInHandoffPayload,
+  ) => Promise<BargeInReceipt | void> | BargeInReceipt | void;
 }
 
 /**
- * Daily Commute Briefing Podcast player with solo/duo style toggle,
- * play/pause/chapter-skip/speed controls, interactive chapter scrubber,
- * synchronized transcript script view, and "Interrupt & Ask Another Me" handoff.
+ * Daily Commute Briefing Podcast player with server-hydrated context counts,
+ * one-click morning routine scheduling, real WAV streaming/base64 chapter
+ * audio playback, synchronized transcript highlighting, and dual-mode
+ * Push-to-Talk microphone + keyboard Barge-In handoff to Another Me.
  */
 export function CommutePodcastPlayer({
+  bargeInReceipt: controlledReceipt,
+  chapterAudioUrl,
+  contextCounts,
   errorMessage,
   isControlling = false,
   isGenerating = false,
+  isHydratingContext = false,
+  morningRoutine,
   onBargeInHandoff,
+  onClearBargeInReceipt,
   onControlPlayback,
   onGenerateBriefing,
+  onScheduleMorningRoutine,
+  onTranscribeAudio,
   session,
+  tenantId,
 }: CommutePodcastPlayerProps) {
   const t = useT();
+  const inRouter = useInRouterContext();
   const [selectedStyle, setSelectedStyle] = useState<BriefingPodcastStyle>(
     session?.manifest.style ?? "duo",
   );
   const [bargeInDraft, setBargeInDraft] = useState("");
   const [bargeInOpen, setBargeInOpen] = useState(false);
+  const [localReceipt, setLocalReceipt] = useState<BargeInReceipt | null>(null);
+
+  const [fallbackChapterKey, setFallbackChapterKey] = useState<string | null>(
+    null,
+  );
+  const [livePosition, setLivePosition] = useState<{
+    readonly key: string;
+    readonly positionMs: number;
+  } | null>(null);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [voiceCaptureError, setVoiceCaptureError] = useState<string | null>(
+    null,
+  );
+
+  const chapterAudioRef = useRef<HTMLAudioElement>(null);
+  const ackAudioRef = useRef<HTMLAudioElement>(null);
+  const voiceCaptureRef = useRef<ActiveVoiceCapture | null>(null);
+  const mountedRef = useRef(true);
+  const startingCaptureRef = useRef(false);
+  const pointerDownAtRef = useRef<number | null>(null);
+  const suppressNextClickRef = useRef(false);
+  const bargeInContainerRef = useRef<HTMLDivElement>(null);
+
+  const manifest = session?.manifest ?? null;
+  const playback = session?.playback ?? null;
+  const isPlaying = playback?.kind === "playing";
+  const isHandedOff = playback?.kind === "handed_off";
+  const activeChapter =
+    manifest && playback
+      ? (manifest.chapters[playback.chapterIndex] ??
+        manifest.chapters[0] ??
+        null)
+      : null;
+
+  const activeReceipt = controlledReceipt ?? localReceipt;
+  const chapterKey =
+    manifest && activeChapter ? `${manifest.id}:${activeChapter.index}` : null;
+  const streamUrl =
+    manifest &&
+    activeChapter &&
+    manifest.audioFormat === "audio/wav" &&
+    chapterAudioUrl
+      ? chapterAudioUrl(manifest.id, activeChapter.index)
+      : null;
+  const shouldUseBase64Chapter = Boolean(
+    activeChapter?.audioBase64 &&
+    (!streamUrl || fallbackChapterKey === chapterKey),
+  );
+
+  const decodedChapterAudio = useMemo(() => {
+    if (!shouldUseBase64Chapter || !activeChapter?.audioBase64) return null;
+    return base64ToAudioUrl(
+      activeChapter.audioBase64,
+      activeChapter.contentType ?? "audio/wav",
+    );
+  }, [
+    activeChapter?.audioBase64,
+    activeChapter?.contentType,
+    shouldUseBase64Chapter,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      decodedChapterAudio?.revoke();
+    };
+  }, [decodedChapterAudio]);
+
+  const resolvedChapterAudioSrc = shouldUseBase64Chapter
+    ? (decodedChapterAudio?.url ?? null)
+    : streamUrl;
+
+  // Sync HTMLAudioElement playback state and playbackRate with session state.
+  useEffect(() => {
+    const audio = chapterAudioRef.current;
+    if (!audio || !resolvedChapterAudioSrc || !playback) return;
+    audio.playbackRate = playback.playbackRate;
+    if (playback.kind === "playing") {
+      void audio.play().catch(() => {
+        // Browser autoplay policy or headless environment without media playback.
+      });
+    } else {
+      audio.pause();
+    }
+  }, [playback, resolvedChapterAudioSrc]);
+
+  // Play short verbal acknowledgement audio immediately when returned on barge-in.
+  const decodedAckAudio = useMemo(() => {
+    const raw = activeReceipt?.acknowledgementAudioBase64;
+    if (!raw) return null;
+    return base64ToAudioUrl(raw, activeReceipt.contentType ?? "audio/wav");
+  }, [activeReceipt?.acknowledgementAudioBase64, activeReceipt?.contentType]);
+
+  useEffect(() => {
+    return () => {
+      decodedAckAudio?.revoke();
+    };
+  }, [decodedAckAudio]);
+
+  const ackAudioSrc = decodedAckAudio?.url ?? null;
+
+  useEffect(() => {
+    const ackAudio = ackAudioRef.current;
+    if (!ackAudio || !ackAudioSrc) return;
+    void ackAudio.play().catch(() => {
+      // Ignore autoplay blocks in non-interactive test environments.
+    });
+  }, [ackAudioSrc]);
+
+  // Tear down any active microphone capture on unmount.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      startingCaptureRef.current = false;
+      const active = voiceCaptureRef.current;
+      if (!active) return;
+      voiceCaptureRef.current = null;
+      teardownVoiceCapture(active);
+    };
+  }, []);
 
   const styleTabs: readonly SegmentedTab<BriefingPodcastStyle>[] = [
     {
@@ -92,37 +288,62 @@ export function CommutePodcastPlayer({
     },
   ];
 
-  const manifest = session?.manifest ?? null;
-  const playback = session?.playback ?? null;
-  const isPlaying = playback?.kind === "playing";
-  const isHandedOff = playback?.kind === "handed_off";
-  const activeChapter =
-    manifest && playback
-      ? (manifest.chapters[playback.chapterIndex] ??
-        manifest.chapters[0] ??
-        null)
-      : null;
+  function focusBargeInInput() {
+    bargeInContainerRef.current?.querySelector("input")?.focus();
+  }
+
+  function pauseAudioImmediately() {
+    chapterAudioRef.current?.pause();
+    ackAudioRef.current?.pause();
+  }
 
   async function sendCommand(command: PlaybackCommandRequest) {
-    if (!manifest) return;
+    if (!manifest) return undefined;
+    if (command.action === "pause" || command.action === "barge_in") {
+      pauseAudioImmediately();
+    }
     const handoff = await onControlPlayback(manifest.id, command);
     if (handoff && onBargeInHandoff) {
-      onBargeInHandoff(handoff);
+      const maybeReceipt = await onBargeInHandoff(handoff);
+      if (maybeReceipt && mountedRef.current) {
+        setLocalReceipt(maybeReceipt);
+      }
+    }
+    return handoff;
+  }
+
+  async function submitBargeInUtterance(rawUtterance: string) {
+    const utterance = rawUtterance.trim();
+    if (!utterance || !manifest) return;
+    pauseAudioImmediately();
+    setVoiceCaptureError(null);
+    setBargeInOpen(true);
+    await sendCommand({ action: "barge_in", utterance });
+    if (mountedRef.current) {
+      setBargeInDraft("");
     }
   }
 
   async function handleSubmitBargeIn() {
-    const utterance = bargeInDraft.trim();
-    if (!utterance || !manifest) return;
-    await sendCommand({ action: "barge_in", utterance });
-    setBargeInDraft("");
-    setBargeInOpen(true);
+    await submitBargeInUtterance(bargeInDraft);
   }
 
   async function handleResumeAfterHandoff() {
     if (!manifest) return;
+    ackAudioRef.current?.pause();
     setBargeInOpen(false);
-    if (isHandedOff) {
+    setLocalReceipt(null);
+    onClearBargeInReceipt?.();
+    if (
+      chapterAudioRef.current &&
+      Number.isFinite(chapterAudioRef.current.currentTime)
+    ) {
+      chapterAudioRef.current.currentTime = Math.max(
+        0,
+        chapterAudioRef.current.currentTime - 2,
+      );
+    }
+    if (isHandedOff || activeReceipt) {
       await sendCommand({
         action: "complete_handoff",
         resume: true,
@@ -133,14 +354,274 @@ export function CommutePodcastPlayer({
     }
   }
 
-  const showInterruptPanel = bargeInOpen || isHandedOff;
+  async function finalizeVoiceCapture(capture: ActiveVoiceCapture) {
+    if (voiceCaptureRef.current === capture) {
+      voiceCaptureRef.current = null;
+    }
+    teardownVoiceCapture(capture);
+    if (!mountedRef.current) return;
+    setIsRecordingVoice(false);
+
+    const totalLength = capture.chunks.reduce(
+      (sum, chunk) => sum + chunk.length,
+      0,
+    );
+    const merged = new Float32Array(Math.max(1, totalLength));
+    let offset = 0;
+    for (const chunk of capture.chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+
+    const wavBytes = encodeMonoPcm16Wav(merged, capture.sampleRate);
+    const wavBase64 = bytesToBase64(wavBytes);
+
+    if (!onTranscribeAudio) return;
+    setIsTranscribing(true);
+    setVoiceCaptureError(null);
+    try {
+      const transcript = (await onTranscribeAudio(wavBase64)).trim();
+      if (!mountedRef.current) return;
+      if (!transcript) {
+        setVoiceCaptureError(t(m.pushToTalkEmptyTranscript));
+        focusBargeInInput();
+        return;
+      }
+      await submitBargeInUtterance(transcript);
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setVoiceCaptureError(
+        error instanceof Error ? error.message : t(m.pushToTalkMicUnsupported),
+      );
+      focusBargeInInput();
+    } finally {
+      if (mountedRef.current) {
+        setIsTranscribing(false);
+      }
+    }
+  }
+
+  async function startVoiceCapture() {
+    if (
+      startingCaptureRef.current ||
+      voiceCaptureRef.current ||
+      isTranscribing
+    ) {
+      return;
+    }
+    // Pause briefing audio synchronously (<500ms) on barge-in start.
+    pauseAudioImmediately();
+    if (isPlaying) {
+      void sendCommand({ action: "pause" });
+    }
+    setBargeInOpen(true);
+    setVoiceCaptureError(null);
+
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof AudioContext === "undefined"
+    ) {
+      setVoiceCaptureError(t(m.pushToTalkMicUnsupported));
+      focusBargeInInput();
+      return;
+    }
+
+    startingCaptureRef.current = true;
+    let stream: MediaStream | null = null;
+    let audioContext: AudioContext | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    let processor: ScriptProcessorNode | null = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+        },
+      });
+      if (!mountedRef.current || !startingCaptureRef.current) {
+        stopMediaTracks(stream);
+        return;
+      }
+      audioContext = new AudioContext();
+      source = audioContext.createMediaStreamSource(stream);
+      processor = audioContext.createScriptProcessor(4_096, 1, 1);
+      const chunks: Float32Array[] = [];
+      processor.onaudioprocess = (event) => {
+        const channel = event.inputBuffer.getChannelData(0);
+        chunks.push(new Float32Array(channel));
+      };
+      source.connect(processor);
+      processor.connect(audioContext.destination);
+
+      const startedAt = Date.now();
+      setRecordingSeconds(0);
+      setIsRecordingVoice(true);
+
+      const capture: ActiveVoiceCapture = {
+        stream,
+        audioContext,
+        source,
+        processor,
+        chunks,
+        sampleRate: audioContext.sampleRate || 16_000,
+        intervalId: window.setInterval(() => {
+          const elapsed = Math.floor((Date.now() - startedAt) / 1_000);
+          setRecordingSeconds(elapsed);
+          if (
+            elapsed >= MAX_PTT_SECONDS &&
+            voiceCaptureRef.current === capture
+          ) {
+            void finalizeVoiceCapture(capture);
+          }
+        }, 250),
+      };
+      voiceCaptureRef.current = capture;
+    } catch (error) {
+      if (processor) {
+        processor.onaudioprocess = null;
+        try {
+          processor.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      }
+      if (source) {
+        try {
+          source.disconnect();
+        } catch {
+          // Ignore disconnect errors.
+        }
+      }
+      if (stream) stopMediaTracks(stream);
+      if (audioContext) void audioContext.close().catch(() => {});
+      if (!mountedRef.current) return;
+
+      const denied =
+        error instanceof Error &&
+        (error.name === "NotAllowedError" ||
+          error.name === "PermissionDeniedError" ||
+          /denied|permission/iu.test(error.message));
+      setVoiceCaptureError(
+        denied ? t(m.pushToTalkMicDenied) : t(m.pushToTalkMicUnsupported),
+      );
+      focusBargeInInput();
+    } finally {
+      startingCaptureRef.current = false;
+    }
+  }
+
+  function stopVoiceCapture() {
+    const active = voiceCaptureRef.current;
+    if (!active) return;
+    void finalizeVoiceCapture(active);
+  }
+
+  const playbackKey = playback
+    ? `${playback.kind}:${playback.chapterIndex}:${playback.positionMs}`
+    : "";
+  const displayedPositionMs =
+    isPlaying && livePosition?.key === playbackKey
+      ? livePosition.positionMs
+      : (playback?.positionMs ?? 0);
+
+  const showInterruptPanel =
+    bargeInOpen || isHandedOff || Boolean(activeReceipt);
+
+  const receiptRoomHref =
+    activeReceipt && tenantId
+      ? `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(activeReceipt.roomId)}`
+      : null;
+
+  const sourcePills = contextCounts
+    ? [
+        {
+          id: "away",
+          label: t(m.contextAwayRecapCount, { count: contextCounts.awayRecap }),
+          active: contextCounts.awayRecap > 0,
+        },
+        {
+          id: "calendar",
+          label: t(m.contextCalendarCount, {
+            count: contextCounts.calendarEvents,
+          }),
+          active: contextCounts.calendarEvents > 0,
+        },
+        {
+          id: "followUps",
+          label: t(m.contextFollowUpsCount, {
+            count: contextCounts.meetingFollowUps,
+          }),
+          active: contextCounts.meetingFollowUps > 0,
+        },
+        {
+          id: "pocketNotes",
+          label: t(m.contextPocketNotesCount, {
+            count: contextCounts.pocketNotes,
+          }),
+          active: contextCounts.pocketNotes > 0,
+        },
+        {
+          id: "highlights",
+          label: t(m.contextHighlightsCount, {
+            count: contextCounts.highlights,
+          }),
+          active: contextCounts.highlights > 0,
+        },
+      ]
+    : null;
 
   return (
     <div
       className="flex flex-col gap-5"
       data-voice-companion-section="commute-podcast-player"
     >
-      {/* Header + style toggle + generate CTA */}
+      {/* Hidden chapter audio player + verbal acknowledgement clip player */}
+      {/* eslint-disable-next-line jsx-a11y/media-has-caption -- synchronized chapter transcript is rendered directly below */}
+      <audio
+        data-testid="briefing-chapter-audio"
+        onEnded={() => {
+          if (
+            manifest &&
+            activeChapter &&
+            activeChapter.index + 1 < manifest.chapters.length
+          ) {
+            void sendCommand({ action: "next_chapter" });
+          }
+        }}
+        onError={() => {
+          if (
+            streamUrl &&
+            chapterKey &&
+            fallbackChapterKey !== chapterKey &&
+            activeChapter?.audioBase64
+          ) {
+            setFallbackChapterKey(chapterKey);
+          }
+        }}
+        onTimeUpdate={(event) => {
+          if (!manifest || !activeChapter || !isPlaying) return;
+          const nextMs = Math.min(
+            manifest.totalDurationMs,
+            activeChapter.startMs +
+              Math.round(event.currentTarget.currentTime * 1_000),
+          );
+          setLivePosition({ key: playbackKey, positionMs: nextMs });
+        }}
+        preload="metadata"
+        ref={chapterAudioRef}
+        src={resolvedChapterAudioSrc ?? undefined}
+      />
+      {/* eslint-disable-next-line jsx-a11y/media-has-caption -- acknowledgement text is rendered visibly inside the receipt card */}
+      <audio
+        data-testid="barge-in-ack-audio"
+        preload="auto"
+        ref={ackAudioRef}
+        src={ackAudioSrc ?? undefined}
+      />
+
+      {/* Header + style toggle + generate/regenerate CTA */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-app-ink">
@@ -156,20 +637,19 @@ export function CommutePodcastPlayer({
             onChange={(nextStyle) => setSelectedStyle(nextStyle)}
             value={selectedStyle}
           />
-          <Button
-            loading={isGenerating}
-            onClick={() => {
-              void onGenerateBriefing(selectedStyle);
-            }}
-            tone="primary"
-          >
-            <Icon icon={manifest ? RefreshIcon : SparklesIcon} size={14} />
-            {isGenerating
-              ? t(m.generatingBriefing)
-              : manifest
-                ? t(m.regenerateBriefing)
-                : t(m.generateBriefing)}
-          </Button>
+          {manifest ? (
+            <Button
+              data-voice-risk="confirm"
+              loading={isGenerating}
+              onClick={() => {
+                void onGenerateBriefing(selectedStyle);
+              }}
+              tone="primary"
+            >
+              <Icon icon={RefreshIcon} size={14} />
+              {isGenerating ? t(m.generatingBriefing) : t(m.regenerateBriefing)}
+            </Button>
+          ) : null}
         </div>
       </div>
 
@@ -177,8 +657,12 @@ export function CommutePodcastPlayer({
         <FormFeedback tone="danger">{errorMessage}</FormFeedback>
       ) : null}
 
+      {morningRoutine?.errorMessage ? (
+        <FormFeedback tone="danger">{morningRoutine.errorMessage}</FormFeedback>
+      ) : null}
+
       {!manifest || !playback ? (
-        <section className="flex flex-col items-center justify-center rounded-xl border border-app-border bg-app-surface px-6 py-10 text-center shadow-sm">
+        <section className="flex flex-col items-center justify-center rounded-xl border border-app-border bg-app-surface px-6 py-8 text-center shadow-sm">
           <div className="flex h-10 w-10 items-center justify-center rounded-full bg-app-surface-soft text-app-muted">
             <Icon icon={HeadphonesIcon} size={20} />
           </div>
@@ -188,6 +672,68 @@ export function CommutePodcastPlayer({
           <p className="mt-1 max-w-md text-xs text-app-muted">
             {t(m.briefingEmptyBody)}
           </p>
+
+          {sourcePills ? (
+            <div
+              className="mt-4 w-full max-w-lg rounded-lg border border-app-border bg-app-surface-soft px-3.5 py-3"
+              data-testid="briefing-context-counts"
+            >
+              <p className="text-xs font-medium text-app-ink">
+                {t(m.contextSourcesHeading)}
+              </p>
+              <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
+                {sourcePills.map((pill) => (
+                  <StatusPill
+                    key={pill.id}
+                    tone={pill.active ? "info" : "neutral"}
+                  >
+                    {pill.label}
+                  </StatusPill>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <Button
+              data-voice-risk="confirm"
+              disabled={isHydratingContext}
+              loading={isGenerating}
+              onClick={() => {
+                void onGenerateBriefing(selectedStyle);
+              }}
+              tone="primary"
+            >
+              <Icon icon={SparklesIcon} size={14} />
+              {isGenerating ? t(m.generatingBriefing) : t(m.generateBriefing)}
+            </Button>
+
+            {morningRoutine?.supported && onScheduleMorningRoutine ? (
+              <Button
+                data-voice-risk="confirm"
+                disabled={morningRoutine.scheduled || morningRoutine.isPending}
+                loading={morningRoutine.isPending}
+                onClick={() => {
+                  void onScheduleMorningRoutine();
+                }}
+                tone="secondary"
+              >
+                <Icon
+                  icon={
+                    morningRoutine.scheduled
+                      ? CheckmarkCircle02Icon
+                      : AlarmClockIcon
+                  }
+                  size={14}
+                />
+                {morningRoutine.isPending
+                  ? t(m.schedulingMorningRoutine)
+                  : morningRoutine.scheduled
+                    ? t(m.morningRoutineScheduled)
+                    : t(m.scheduleMorningRoutine)}
+              </Button>
+            ) : null}
+          </div>
         </section>
       ) : (
         <>
@@ -213,6 +759,31 @@ export function CommutePodcastPlayer({
                     ? t(m.generatedByLocalLlm)
                     : t(m.generatedByFallback)}
                 </StatusPill>
+                {morningRoutine?.supported && onScheduleMorningRoutine ? (
+                  <Button
+                    data-voice-risk="confirm"
+                    disabled={
+                      morningRoutine.scheduled || morningRoutine.isPending
+                    }
+                    onClick={() => {
+                      void onScheduleMorningRoutine();
+                    }}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    <Icon
+                      icon={
+                        morningRoutine.scheduled
+                          ? CheckmarkCircle02Icon
+                          : AlarmClockIcon
+                      }
+                      size={12}
+                    />
+                    {morningRoutine.scheduled
+                      ? t(m.morningRoutineScheduled)
+                      : t(m.scheduleMorningRoutine)}
+                  </Button>
+                ) : null}
               </div>
             </div>
 
@@ -226,13 +797,22 @@ export function CommutePodcastPlayer({
                 min={0}
                 onChange={(event) => {
                   const nextMs = Number(event.target.value);
+                  if (
+                    chapterAudioRef.current &&
+                    activeChapter &&
+                    nextMs >= activeChapter.startMs &&
+                    nextMs <= activeChapter.endMs
+                  ) {
+                    chapterAudioRef.current.currentTime =
+                      (nextMs - activeChapter.startMs) / 1_000;
+                  }
                   void sendCommand({ action: "seek", positionMs: nextMs });
                 }}
                 type="range"
-                value={playback.positionMs}
+                value={displayedPositionMs}
               />
               <div className="mt-1.5 flex items-center justify-between text-xs tabular-nums text-app-muted">
-                <span>{formatTimeMs(playback.positionMs)}</span>
+                <span>{formatTimeMs(displayedPositionMs)}</span>
                 <span>{formatTimeMs(manifest.totalDurationMs)}</span>
               </div>
 
@@ -244,11 +824,12 @@ export function CommutePodcastPlayer({
                     <button
                       aria-current={active ? "true" : undefined}
                       className={cn(
-                        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs transition-colors duration-(--app-micro-duration) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                         active
                           ? "border-primary bg-primary text-primary-foreground"
                           : "border-app-border bg-app-surface-soft text-app-muted hover:text-app-ink",
                       )}
+                      data-voice-risk="confirm"
                       disabled={isControlling}
                       key={chapter.chapterId}
                       onClick={() => {
@@ -274,6 +855,7 @@ export function CommutePodcastPlayer({
               <div className="flex items-center gap-1.5">
                 <Button
                   aria-label={t(m.previousChapterButton)}
+                  data-voice-risk="confirm"
                   disabled={isControlling}
                   onClick={() => {
                     void sendCommand({ action: "previous_chapter" });
@@ -286,8 +868,12 @@ export function CommutePodcastPlayer({
 
                 <Button
                   aria-label={isPlaying ? t(m.pauseButton) : t(m.playButton)}
+                  data-voice-risk="confirm"
                   disabled={isControlling || isHandedOff}
                   onClick={() => {
+                    if (isPlaying) {
+                      pauseAudioImmediately();
+                    }
                     void sendCommand({
                       action: isPlaying ? "pause" : "play",
                     });
@@ -300,6 +886,7 @@ export function CommutePodcastPlayer({
 
                 <Button
                   aria-label={t(m.nextChapterButton)}
+                  data-voice-risk="confirm"
                   disabled={isControlling}
                   onClick={() => {
                     void sendCommand({ action: "next_chapter" });
@@ -324,14 +911,18 @@ export function CommutePodcastPlayer({
                     <button
                       aria-pressed={selected}
                       className={cn(
-                        "rounded-md px-2 py-1 text-xs font-medium tabular-nums transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        "rounded-md px-2 py-1 text-xs font-medium tabular-nums transition-colors duration-(--app-micro-duration) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                         selected
                           ? "bg-primary text-primary-foreground"
                           : "bg-app-surface-soft text-app-muted hover:text-app-ink",
                       )}
+                      data-voice-risk="confirm"
                       disabled={isControlling}
                       key={speed}
                       onClick={() => {
+                        if (chapterAudioRef.current) {
+                          chapterAudioRef.current.playbackRate = speed;
+                        }
                         void sendCommand({
                           action: "rate",
                           playbackRate: speed,
@@ -347,8 +938,10 @@ export function CommutePodcastPlayer({
 
               {/* Interrupt & Ask Another Me */}
               <Button
+                data-voice-risk="confirm"
                 disabled={isControlling}
                 onClick={() => {
+                  pauseAudioImmediately();
                   if (isPlaying) {
                     void sendCommand({ action: "pause" });
                   }
@@ -361,7 +954,7 @@ export function CommutePodcastPlayer({
               </Button>
             </div>
 
-            {/* Barge-in handoff panel */}
+            {/* Dual-mode Barge-In handoff panel + inline confirmation receipt card */}
             {showInterruptPanel ? (
               <div
                 className="mt-4 rounded-xl border border-(--app-card-info-border) bg-(--app-card-info-surface) p-3.5"
@@ -374,53 +967,158 @@ export function CommutePodcastPlayer({
                     </h4>
                     <p className="mt-0.5 text-xs text-app-muted">
                       {t(m.interruptPanelContext, {
-                        timestamp: formatTimeMs(playback.positionMs),
+                        timestamp: formatTimeMs(displayedPositionMs),
                         chapter: activeChapter?.title ?? manifest.title,
                       })}
                     </p>
                   </div>
                   <Button
+                    data-voice-risk="confirm"
                     onClick={() => {
                       void handleResumeAfterHandoff();
                     }}
                     size="compact"
-                    tone="secondary"
+                    tone={
+                      activeReceipt || playback.kind === "handed_off"
+                        ? "primary"
+                        : "secondary"
+                    }
                   >
                     {t(m.resumeBriefingButton)}
                   </Button>
                 </div>
 
-                {playback.kind === "handed_off" ? (
+                {activeReceipt ? (
+                  <div
+                    className="mt-3 rounded-lg border border-(--app-status-success-border) bg-app-surface p-3"
+                    data-testid="barge-in-receipt-card"
+                  >
+                    <p className="text-xs font-medium text-app-ink">
+                      {activeReceipt.acknowledgementText}
+                    </p>
+                    <p className="mt-1 text-xs text-app-muted">
+                      {t(m.interruptSentNotice, {
+                        utterance: activeReceipt.utterance,
+                      })}
+                    </p>
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      {receiptRoomHref ? (
+                        inRouter ? (
+                          <Link
+                            className="inline-flex items-center gap-1 text-xs font-medium text-app-link hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                            to={receiptRoomHref}
+                          >
+                            <span>{t(m.bargeInReceiptLink)}</span>
+                            <Icon icon={ArrowRight01Icon} size={12} />
+                          </Link>
+                        ) : (
+                          <a
+                            className="inline-flex items-center gap-1 text-xs font-medium text-app-link hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                            href={receiptRoomHref}
+                          >
+                            <span>{t(m.bargeInReceiptLink)}</span>
+                            <Icon icon={ArrowRight01Icon} size={12} />
+                          </a>
+                        )
+                      ) : null}
+                    </div>
+                  </div>
+                ) : playback.kind === "handed_off" ? (
                   <p className="mt-2.5 rounded-lg bg-app-surface px-3 py-2 text-xs text-app-ink">
                     {t(m.interruptSentNotice, {
                       utterance: playback.handoff.userUtterance,
                     })}
                   </p>
                 ) : (
-                  <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end">
-                    <Field
-                      className="flex-1"
-                      label={t(m.interruptInputLabel)}
-                      onChange={(event) => setBargeInDraft(event.target.value)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" && bargeInDraft.trim()) {
-                          event.preventDefault();
-                          void handleSubmitBargeIn();
-                        }
-                      }}
-                      placeholder={t(m.interruptInputPlaceholder)}
-                      value={bargeInDraft}
-                    />
-                    <Button
-                      data-voice-risk="never"
-                      disabled={!bargeInDraft.trim() || isControlling}
-                      onClick={() => {
-                        void handleSubmitBargeIn();
-                      }}
-                      tone="primary"
+                  <div className="mt-3 flex flex-col gap-2.5">
+                    {voiceCaptureError ? (
+                      <FormFeedback tone="danger">
+                        {voiceCaptureError}
+                      </FormFeedback>
+                    ) : null}
+
+                    {onTranscribeAudio ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          data-testid="barge-in-ptt-button"
+                          data-voice-risk="never"
+                          disabled={isControlling || isTranscribing}
+                          loading={isTranscribing}
+                          onClick={() => {
+                            if (suppressNextClickRef.current) {
+                              suppressNextClickRef.current = false;
+                              return;
+                            }
+                            if (isRecordingVoice) {
+                              stopVoiceCapture();
+                            } else {
+                              void startVoiceCapture();
+                            }
+                          }}
+                          onPointerDown={() => {
+                            if (isRecordingVoice || isTranscribing) return;
+                            pointerDownAtRef.current = Date.now();
+                            suppressNextClickRef.current = true;
+                            void startVoiceCapture();
+                          }}
+                          onPointerUp={() => {
+                            const downAt = pointerDownAtRef.current;
+                            pointerDownAtRef.current = null;
+                            if (
+                              downAt !== null &&
+                              Date.now() - downAt >= HOLD_THRESHOLD_MS &&
+                              voiceCaptureRef.current
+                            ) {
+                              stopVoiceCapture();
+                            }
+                          }}
+                          tone={isRecordingVoice ? "danger" : "secondary"}
+                        >
+                          <Icon
+                            icon={isRecordingVoice ? StopIcon : Mic01Icon}
+                            size={14}
+                          />
+                          {isTranscribing
+                            ? t(m.pushToTalkTranscribing)
+                            : isRecordingVoice
+                              ? t(m.pushToTalkStopSend, {
+                                  seconds: recordingSeconds,
+                                })
+                              : t(m.pushToTalkButton)}
+                        </Button>
+                      </div>
+                    ) : null}
+
+                    <div
+                      className="flex flex-col gap-2 sm:flex-row sm:items-end"
+                      ref={bargeInContainerRef}
                     >
-                      {t(m.interruptSendButton)}
-                    </Button>
+                      <Field
+                        className="flex-1"
+                        label={t(m.interruptInputLabel)}
+                        onChange={(event) =>
+                          setBargeInDraft(event.target.value)
+                        }
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" && bargeInDraft.trim()) {
+                            event.preventDefault();
+                            void handleSubmitBargeIn();
+                          }
+                        }}
+                        placeholder={t(m.interruptInputPlaceholder)}
+                        value={bargeInDraft}
+                      />
+                      <Button
+                        data-voice-risk="never"
+                        disabled={!bargeInDraft.trim() || isControlling}
+                        onClick={() => {
+                          void handleSubmitBargeIn();
+                        }}
+                        tone="primary"
+                      >
+                        {t(m.interruptSendButton)}
+                      </Button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -449,12 +1147,13 @@ export function CommutePodcastPlayer({
                     <button
                       aria-current={active ? "true" : undefined}
                       className={cn(
-                        "w-full rounded-lg border px-3 py-2.5 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        "w-full rounded-lg border px-3 py-2.5 text-left transition-colors duration-(--app-micro-duration) focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                         active
                           ? "border-primary bg-app-surface-soft"
                           : "border-app-border bg-app-surface hover:bg-app-hover",
                       )}
                       data-active-chapter={active ? "true" : "false"}
+                      data-voice-risk="confirm"
                       onClick={() => {
                         void sendCommand({
                           action: "chapter",

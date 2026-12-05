@@ -1,0 +1,413 @@
+import { useSyncExternalStore } from "react";
+
+import type {
+  BotFmAudioEngine,
+  BotFmEarconKind,
+  BotFmEngineStatus,
+} from "./audio-engine";
+
+export type { BotFmEarconKind };
+
+export type BotFmDjMode = "off" | "milestones_only" | "all_key_events";
+export type BotFmAudioStatus =
+  | "off"
+  | "playing"
+  | "suspended"
+  | "muted"
+  | "unsupported";
+
+export type BotFmSignalKind = BotFmEarconKind | "milestone";
+
+export interface BotFmEventNotice {
+  readonly id: string;
+  readonly kind: BotFmSignalKind;
+  readonly label: string;
+  readonly djText?: string;
+  readonly timestampMs: number;
+}
+
+export interface BotFmState {
+  readonly enabled: boolean;
+  readonly muted: boolean;
+  readonly ambientEnabled: boolean;
+  readonly ambientVolume: number;
+  readonly earconsEnabled: boolean;
+  readonly djMode: BotFmDjMode;
+  readonly djCooldownMs: number;
+  readonly audioStatus: BotFmAudioStatus;
+  readonly djSpeaking: boolean;
+  readonly lastDjDropText: string | null;
+  readonly lastDjSpokenAtMs: number;
+  readonly lastEvent: BotFmEventNotice | null;
+  readonly barDismissed: boolean;
+}
+
+export interface BotFmActivitySignal {
+  readonly kind: BotFmSignalKind;
+  readonly summary: string;
+  readonly actorName?: string;
+  readonly roomName?: string;
+  readonly locale?: string;
+  readonly errorStreak?: number;
+  readonly nowMs?: number;
+}
+
+interface DjSpeakResponsePayload {
+  readonly text?: string;
+  readonly audio_base64?: string;
+  readonly skipped_reason?: string;
+}
+
+export const BOT_FM_DJ_COOLDOWN_MS = 90_000;
+
+const INITIAL_STATE: BotFmState = {
+  enabled: false,
+  muted: false,
+  ambientEnabled: true,
+  ambientVolume: 0.35,
+  earconsEnabled: true,
+  djMode: "milestones_only",
+  djCooldownMs: BOT_FM_DJ_COOLDOWN_MS,
+  audioStatus: "off",
+  djSpeaking: false,
+  lastDjDropText: null,
+  lastDjSpokenAtMs: 0,
+  lastEvent: null,
+  barDismissed: false,
+};
+
+let state: BotFmState = INITIAL_STATE;
+const listeners = new Set<() => void>();
+
+type EngineLoader = () => Promise<{
+  createBotFmAudioEngine(): BotFmAudioEngine;
+}>;
+
+let engineLoader: EngineLoader = () => import("./audio-engine");
+let enginePromise: Promise<BotFmAudioEngine> | null = null;
+let engineInstance: BotFmAudioEngine | null = null;
+let fetchOverride: typeof fetch | null = null;
+let eventCounter = 0;
+
+function emit() {
+  for (const listener of listeners) listener();
+}
+
+function setState(patch: Partial<BotFmState>) {
+  state = { ...state, ...patch };
+  emit();
+}
+
+function mapAudioStatus(
+  engineStatus: BotFmEngineStatus,
+  enabled: boolean,
+  muted: boolean,
+): BotFmAudioStatus {
+  if (!enabled) return "off";
+  if (engineStatus === "unsupported") return "unsupported";
+  if (engineStatus === "suspended") return "suspended";
+  if (muted) return "muted";
+  return engineStatus === "playing" ? "playing" : "off";
+}
+
+async function loadAudioEngine(): Promise<BotFmAudioEngine> {
+  if (engineInstance) return engineInstance;
+  if (!enginePromise) {
+    enginePromise = engineLoader().then((mod) => {
+      const created = mod.createBotFmAudioEngine();
+      engineInstance = created;
+      return created;
+    });
+  }
+  return await enginePromise;
+}
+
+function clampVolume(volume: number): number {
+  if (!Number.isFinite(volume)) return 0.35;
+  return Math.max(0, Math.min(1, volume));
+}
+
+function earconForSignal(kind: BotFmSignalKind): BotFmEarconKind {
+  return kind === "milestone" ? "done" : kind;
+}
+
+function shouldSpeakDjDrop(
+  signal: BotFmActivitySignal,
+  current: BotFmState,
+  nowMs: number,
+): boolean {
+  if (current.djMode === "off") return false;
+  if (signal.kind === "needs_you") {
+    // Needs You always bypasses the 90s cooldown guard.
+    return true;
+  }
+
+  const eligibleForMode =
+    current.djMode === "all_key_events"
+      ? true
+      : signal.kind === "milestone" ||
+        signal.kind === "done" ||
+        (signal.kind === "error" && (signal.errorStreak ?? 1) >= 2);
+  if (!eligibleForMode) return false;
+
+  if (
+    current.lastDjSpokenAtMs > 0 &&
+    nowMs - current.lastDjSpokenAtMs < current.djCooldownMs
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function requestDjDrop(
+  signal: BotFmActivitySignal,
+): Promise<DjSpeakResponsePayload | null> {
+  const fetchImpl = fetchOverride ?? globalThis.fetch;
+  if (typeof fetchImpl !== "function") return null;
+
+  try {
+    const response = await fetchImpl("/v1/voice-companion/dj/speak", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "include",
+      body: JSON.stringify({
+        event_kind: signal.kind,
+        summary: signal.summary,
+        ...(signal.actorName ? { actor_name: signal.actorName } : {}),
+        ...(signal.roomName ? { room_name: signal.roomName } : {}),
+        ...(signal.locale ? { locale: signal.locale } : {}),
+      }),
+    });
+    if (!response.ok) return null;
+    const text = await response.text();
+    if (!text.trim()) return null;
+    return JSON.parse(text) as DjSpeakResponsePayload;
+  } catch {
+    return null;
+  }
+}
+
+export function getBotFmState(): BotFmState {
+  return state;
+}
+
+export function subscribeBotFm(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function useBotFmState(): BotFmState {
+  return useSyncExternalStore(subscribeBotFm, getBotFmState, getBotFmState);
+}
+
+export async function enableBotFm(): Promise<BotFmAudioStatus> {
+  setState({
+    enabled: true,
+    muted: false,
+    barDismissed: false,
+  });
+  const engine = await loadAudioEngine();
+  if (!state.enabled) {
+    engine.stop();
+    return "off";
+  }
+  const engineStatus = await engine.start({
+    ambientEnabled: state.ambientEnabled,
+    ambientVolume: state.ambientVolume,
+    muted: state.muted,
+  });
+  const audioStatus = mapAudioStatus(engineStatus, state.enabled, state.muted);
+  setState({ audioStatus });
+  return audioStatus;
+}
+
+export function disableBotFm(): void {
+  if (engineInstance) {
+    engineInstance.stop();
+  }
+  setState({
+    enabled: false,
+    audioStatus: "off",
+    djSpeaking: false,
+  });
+}
+
+export async function toggleBotFm(): Promise<void> {
+  if (state.enabled) {
+    disableBotFm();
+    return;
+  }
+  await enableBotFm();
+}
+
+export async function resumeSuspendedBotFm(): Promise<BotFmAudioStatus> {
+  if (!state.enabled) {
+    return await enableBotFm();
+  }
+  const engine = await loadAudioEngine();
+  const engineStatus = await engine.resume();
+  const audioStatus = mapAudioStatus(engineStatus, state.enabled, state.muted);
+  setState({ audioStatus });
+  return audioStatus;
+}
+
+export function toggleBotFmMute(): void {
+  const nextMuted = !state.muted;
+  if (engineInstance && state.enabled) {
+    engineInstance.updateConfig({
+      ambientEnabled: state.ambientEnabled,
+      ambientVolume: state.ambientVolume,
+      muted: nextMuted,
+    });
+  }
+  const nextStatus = state.enabled
+    ? mapAudioStatus(
+        engineInstance?.getStatus() ?? "playing",
+        state.enabled,
+        nextMuted,
+      )
+    : "off";
+  setState({ muted: nextMuted, audioStatus: nextStatus });
+}
+
+export function setBotFmAmbientEnabled(ambientEnabled: boolean): void {
+  setState({ ambientEnabled });
+  if (engineInstance && state.enabled) {
+    engineInstance.updateConfig({
+      ambientEnabled,
+      ambientVolume: state.ambientVolume,
+      muted: state.muted,
+    });
+  }
+}
+
+export function setBotFmAmbientVolume(volume: number): void {
+  const ambientVolume = clampVolume(volume);
+  setState({ ambientVolume });
+  if (engineInstance && state.enabled) {
+    engineInstance.updateConfig({
+      ambientEnabled: state.ambientEnabled,
+      ambientVolume,
+      muted: state.muted,
+    });
+  }
+}
+
+export function setBotFmEarconsEnabled(earconsEnabled: boolean): void {
+  setState({ earconsEnabled });
+}
+
+export function setBotFmDjMode(djMode: BotFmDjMode): void {
+  setState({ djMode });
+}
+
+export function dismissBotFmBar(): void {
+  if (state.enabled) {
+    disableBotFm();
+  }
+  setState({ barDismissed: true });
+}
+
+export async function previewBotFmEarcon(
+  kind: BotFmEarconKind,
+): Promise<BotFmEngineStatus> {
+  const engine = await loadAudioEngine();
+  if (!state.enabled) {
+    engine.updateConfig({
+      ambientEnabled: false,
+      ambientVolume: state.ambientVolume,
+      muted: false,
+    });
+  }
+  const engineStatus = await engine.playEarcon(kind);
+  if (state.enabled) {
+    setState({
+      audioStatus: mapAudioStatus(engineStatus, state.enabled, state.muted),
+    });
+  } else if (engineStatus === "suspended" || engineStatus === "unsupported") {
+    setState({ audioStatus: engineStatus });
+  }
+  return engineStatus;
+}
+
+export async function dispatchBotFmActivityEvent(
+  signal: BotFmActivitySignal,
+): Promise<void> {
+  if (!state.enabled) return;
+  const nowMs = signal.nowMs ?? Date.now();
+  eventCounter += 1;
+  const notice: BotFmEventNotice = {
+    id: `botfm_${nowMs}_${eventCounter}`,
+    kind: signal.kind,
+    label: signal.summary,
+    timestampMs: nowMs,
+  };
+  setState({ lastEvent: notice });
+
+  if (state.muted) return;
+
+  const engine = await loadAudioEngine();
+  if (!state.enabled || state.muted) return;
+
+  if (state.earconsEnabled) {
+    const earconStatus = await engine.playEarcon(earconForSignal(signal.kind));
+    setState({
+      audioStatus: mapAudioStatus(earconStatus, state.enabled, state.muted),
+    });
+    if (earconStatus === "suspended" || earconStatus === "unsupported") {
+      return;
+    }
+  }
+
+  if (!shouldSpeakDjDrop(signal, state, nowMs)) return;
+
+  // Record cooldown timestamp before awaiting to avoid duplicate parallel drops.
+  setState({ lastDjSpokenAtMs: nowMs });
+  const drop = await requestDjDrop(signal);
+  if (!drop || drop.skipped_reason || !state.enabled || state.muted) {
+    return;
+  }
+
+  const djText = drop.text?.trim() || signal.summary;
+  setState({
+    lastDjDropText: djText,
+    lastEvent: { ...notice, djText },
+  });
+
+  if (!drop.audio_base64) return;
+
+  setState({ djSpeaking: true });
+  try {
+    await engine.playVoiceDrop(drop.audio_base64);
+  } finally {
+    setState({ djSpeaking: false });
+  }
+}
+
+/** Test hook to inject a mock lazy engine loader without static imports. */
+export function setBotFmAudioEngineLoaderForTest(
+  loader: EngineLoader | null,
+): void {
+  engineLoader = loader ?? (() => import("./audio-engine"));
+}
+
+/** Test hook to stub DJ drop HTTP fetch calls cleanly. */
+export function setBotFmFetchForTest(fetchImpl: typeof fetch | null): void {
+  fetchOverride = fetchImpl;
+}
+
+/** Resets in-memory Bot FM store and stops any active audio engine between tests. */
+export function resetBotFmForTest(): void {
+  if (engineInstance) {
+    engineInstance.stop();
+  }
+  engineInstance = null;
+  enginePromise = null;
+  engineLoader = () => import("./audio-engine");
+  fetchOverride = null;
+  eventCounter = 0;
+  state = INITIAL_STATE;
+  emit();
+}
