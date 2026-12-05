@@ -141,4 +141,21 @@ export const liveStudioMessages = defineMessages("liveStudio", {
   canvasBrandMark: "LingerX",
   canvasRedactedBadge: "Redacted",
   canvasIdleReplayNote: "Team standing by overnight",
+
+  // Localized sample preview fixture copy
+  sampleArchitectName: "Architect",
+  sampleReviewerName: "Reviewer",
+  sampleBuilderName: "Builder",
+  sampleLookAroundLabel: "Scanned main workspace for regressions",
+  sampleLookAroundRedacted: "Completed read-only Look Around sweep",
+  sampleHandoffLabel: "Handed off build checklist to Reviewer",
+  sampleHandoffRedacted: "Handed off task packet to teammate",
+  sampleWorkingLabel: "Verified unit checks and patch integrity",
+  sampleWorkingRedacted: "Verified test suite and patch checks",
+  sampleCompactingLabel: "Compacted session context window",
+  sampleCompactingRedacted: "Compacted workspace context cleanly",
+  sampleQuotaLabel: "Paused briefly for provider quota window",
+  sampleQuotaRedacted: "Waited in night-light quota cooldown",
+  sampleDoneLabel: "Finished overnight checks cleanly",
+  sampleDoneRedacted: "Completed overnight verification pass",
 });

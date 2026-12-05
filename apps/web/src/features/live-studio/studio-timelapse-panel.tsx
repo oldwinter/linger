@@ -95,7 +95,27 @@ export function StudioTimelapsePanel({
     readonly text: string;
   } | null>(null);
 
-  const sampleData = useMemo(() => createSampleTimelapseData(), []);
+  const sampleData = useMemo(
+    () =>
+      createSampleTimelapseData({
+        architectName: t(m.sampleArchitectName),
+        builderName: t(m.sampleBuilderName),
+        compactingLabel: t(m.sampleCompactingLabel),
+        compactingRedacted: t(m.sampleCompactingRedacted),
+        doneLabel: t(m.sampleDoneLabel),
+        doneRedacted: t(m.sampleDoneRedacted),
+        handoffLabel: t(m.sampleHandoffLabel),
+        handoffRedacted: t(m.sampleHandoffRedacted),
+        lookAroundLabel: t(m.sampleLookAroundLabel),
+        lookAroundRedacted: t(m.sampleLookAroundRedacted),
+        quotaLabel: t(m.sampleQuotaLabel),
+        quotaRedacted: t(m.sampleQuotaRedacted),
+        reviewerName: t(m.sampleReviewerName),
+        workingLabel: t(m.sampleWorkingLabel),
+        workingRedacted: t(m.sampleWorkingRedacted),
+      }),
+    [t],
+  );
   const hasLiveEvents = Boolean(data && data.events.length > 0);
   const effectiveData = hasLiveEvents
     ? data!

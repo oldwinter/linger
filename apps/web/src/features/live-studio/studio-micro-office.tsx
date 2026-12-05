@@ -278,7 +278,7 @@ export function StudioMicroOffice({
             aria-label={t(m.handoffArcCountLabel, {
               count: visibleHandoffs.length,
             })}
-            className="pointer-events-none absolute inset-0 z-0 h-full w-full overflow-visible"
+            className="pointer-events-none absolute inset-0 z-0 hidden h-full w-full overflow-visible lg:block"
             data-reduced-motion={reducedMotion ? "true" : "false"}
             data-testid="handoff-arcs-overlay"
             preserveAspectRatio="none"
@@ -552,14 +552,20 @@ function StudioAgentDeskCard({
       ) : null}
 
       {agent.state === "needs_you" ? (
-        <div className="flex items-center justify-between gap-2 text-xs">
-          <span className="truncate text-app-body">
-            {agent.activity_label || t(m.needsYouClickHint)}
-          </span>
-          <span className="shrink-0 font-medium text-app-warning">
+        agent.activity_label ? (
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="truncate text-app-body">
+              {agent.activity_label}
+            </span>
+            <span className="shrink-0 font-medium text-app-warning">
+              {t(m.needsYouClickHint)}
+            </span>
+          </div>
+        ) : (
+          <p className="truncate text-xs font-medium text-app-warning">
             {t(m.needsYouClickHint)}
-          </span>
-        </div>
+          </p>
+        )
       ) : null}
 
       {agent.state === "waiting_quota" ? (
