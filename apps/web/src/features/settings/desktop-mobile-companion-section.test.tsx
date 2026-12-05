@@ -1,0 +1,120 @@
+// @vitest-environment jsdom
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { defineGlobalProperty } from "@/test/global-properties";
+
+import type {
+  DesktopMobileCompanionBridge,
+  DesktopMobileCompanionState,
+} from "./desktop-mobile-companion";
+import { DesktopMobileCompanionSection } from "./desktop-mobile-companion-section";
+
+function makeCompanionState(
+  overrides: Partial<DesktopMobileCompanionState> = {},
+): DesktopMobileCompanionState {
+  return {
+    running: true,
+    hostId: "host-1",
+    hostName: "Studio Mac",
+    desktopVersion: "1.0.0",
+    tlsFingerprint: "AA:BB:CC:DD",
+    shortFingerprint: "AABBCCDD",
+    addresses: {
+      lan: ["192.168.1.20"],
+      tailscale: [],
+    },
+    reachableUrls: ["https://192.168.1.20:48210"],
+    listenPort: 48210,
+    mdnsActive: true,
+    config: {
+      enabled: true,
+      port: 48210,
+      advertiseMdns: true,
+      tls: true,
+    },
+    devices: [],
+    ...overrides,
+  };
+}
+
+function createBridge(
+  initial: DesktopMobileCompanionState,
+): DesktopMobileCompanionBridge {
+  return {
+    getState: vi.fn(async () => initial),
+    onState: vi.fn(() => () => undefined),
+    run: vi.fn(async () => initial),
+    openWindow: vi.fn(async () => undefined),
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+describe("DesktopMobileCompanionSection lifecycle", () => {
+  it("stops the pairing countdown interval once the pairing expires", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-05T10:00:00Z"));
+    const expiresAt = Date.now() + 2_000;
+    const bridge = createBridge(
+      makeCompanionState({
+        pairing: {
+          pairId: "pair-1",
+          pin: "123456",
+          pairingUri: "lingerx://pair?p=1",
+          qrSvg: '<svg viewBox="0 0 10 10"><path d="M0 0h1v1z"/></svg>',
+          expiresAt,
+        },
+      }),
+    );
+
+    render(<DesktopMobileCompanionSection bridge={bridge} />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Advance past expiration: the 1-second countdown interval must clear itself.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_100);
+    });
+
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("clears the copy-feedback timeout cleanly on unmount", async () => {
+    vi.useFakeTimers();
+    const writeText = vi.fn(async () => undefined);
+    defineGlobalProperty(navigator, "clipboard", { value: { writeText } });
+    const bridge = createBridge(makeCompanionState());
+
+    const { unmount } = render(
+      <DesktopMobileCompanionSection bridge={bridge} />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const copyButtons = screen.getAllByRole("button", { name: /Copy/i });
+    await act(async () => {
+      fireEvent.click(copyButtons[0]!);
+      await Promise.resolve();
+    });
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});

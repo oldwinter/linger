@@ -29,7 +29,7 @@ import {
   teamHubTenantsQueryOptions,
   tenantRoomsQueryOptions,
   tenantAgentsQueryOptions,
-} from "@/features/rooms/room-queries";
+} from "@/features/rooms/bootstrap-queries";
 import { pickLandingRoom, readLastRoom } from "@/features/rooms/last-room";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import {
@@ -54,6 +54,9 @@ import { commonMessages } from "@/i18n/common.messages";
 import { translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 
+import type { LibraryRouteKey } from "./routes/library-route-loaders";
+import type { SecondaryRouteKey } from "./routes/secondary-route-loaders";
+import type { SettingsRouteKey } from "./routes/settings-route-loaders";
 import {
   FullPageRouteErrorSurface,
   PanelRouteErrorSurface,
@@ -61,6 +64,21 @@ import {
 import { routePagesMessages } from "./route-pages.messages";
 
 const OAUTH_COMPLETE_PATH = "/oauth/composio-complete";
+
+function lazySettingsRoute(key: SettingsRouteKey) {
+  return async () =>
+    (await import("./routes/settings-route-loaders")).loadSettingsRoute(key);
+}
+
+function lazyLibraryRoute(key: LibraryRouteKey) {
+  return async () =>
+    (await import("./routes/library-route-loaders")).loadLibraryRoute(key);
+}
+
+function lazySecondaryRoute(key: SecondaryRouteKey) {
+  return async () =>
+    (await import("./routes/secondary-route-loaders")).loadSecondaryRoute(key);
+}
 
 /** Waits for fire-and-forget Room chunk preloads started by route loaders to settle. */
 export async function waitForPendingRoomPreloads(): Promise<void> {
@@ -186,19 +204,12 @@ export function createAppRoutes(
       ErrorBoundary: FullPageRouteErrorSurface,
       HydrateFallback: InitialAppLoading,
       path: "/shared-room-history",
-      lazy: async () => {
-        const { SharedRoomHistoryPage } =
-          await import("@/features/rooms/sharing/shared-room-history-page");
-        return { Component: SharedRoomHistoryPage };
-      },
+      lazy: lazySecondaryRoute("shared-room-history"),
     },
     {
       ErrorBoundary: FullPageRouteErrorSurface,
       HydrateFallback: InitialAppLoading,
-      lazy: async () => ({
-        Component: (await import("@/features/apps/oauth-complete-page"))
-          .OAuthCompletePage,
-      }),
+      lazy: lazySecondaryRoute("oauth-complete"),
       path: OAUTH_COMPLETE_PATH,
     },
     {
@@ -207,7 +218,7 @@ export function createAppRoutes(
       lazy: () =>
         authenticationOperation(
           new AbortController().signal,
-          loadConnectComputerPage,
+          lazySecondaryRoute("connect-computer"),
         ),
       loader: withAuthenticationDeadline(async ({ request }) => {
         const loadConnectComputer = () => {
@@ -274,19 +285,16 @@ export function createAppRoutes(
         },
         {
           lazy: () =>
-            authenticationOperation(new AbortController().signal, async () => ({
-              Component: (await import("@/features/rooms/catch-up-page"))
-                .CatchUpPage,
-            })),
+            authenticationOperation(
+              new AbortController().signal,
+              lazySecondaryRoute("catch-up"),
+            ),
           ErrorBoundary: PanelRouteErrorSurface,
           path: "rooms/catch-up",
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          lazy: async () => ({
-            Component: (await import("@/features/rooms/step-out-page"))
-              .StepOutPage,
-          }),
+          lazy: lazySecondaryRoute("step-out"),
           path: "rooms/:roomId/step-out",
         },
         {
@@ -340,7 +348,7 @@ export function createAppRoutes(
           children: [
             {
               ErrorBoundary: PanelRouteErrorSurface,
-              lazy: loadHandOffPage,
+              lazy: lazySecondaryRoute("hand-off"),
               path: "hand-off",
             },
             {
@@ -365,43 +373,27 @@ export function createAppRoutes(
             },
             {
               ErrorBoundary: PanelRouteErrorSurface,
-              lazy: async () => ({
-                Component: (await import("@/features/rooms/room-work-page"))
-                  .RoomWorkPage,
-              }),
+              lazy: lazySecondaryRoute("room-work"),
               path: "working",
             },
             {
               ErrorBoundary: PanelRouteErrorSurface,
-              lazy: async () => ({
-                Component: (
-                  await import("@/features/rooms/room-add-document-page")
-                ).RoomAddDocumentPage,
-              }),
+              lazy: lazySecondaryRoute("room-add-document"),
               path: "add-document",
             },
             {
               ErrorBoundary: PanelRouteErrorSurface,
-              lazy: async () => ({
-                Component: (await import("@/features/rooms/work-moves-page"))
-                  .WorkMovesPage,
-              }),
+              lazy: lazySecondaryRoute("work-moves"),
               path: "how-work-moves",
             },
             {
               ErrorBoundary: PanelRouteErrorSurface,
-              lazy: async () => ({
-                Component: (await import("@/features/rooms/who-manages-page"))
-                  .WhoManagesPage,
-              }),
+              lazy: lazySecondaryRoute("who-manages"),
               path: "who-manages",
             },
             {
               ErrorBoundary: PanelRouteErrorSurface,
-              lazy: async () => ({
-                Component: (await import("@/features/rooms/steer-run-page"))
-                  .SteerRunPage,
-              }),
+              lazy: lazySecondaryRoute("steer-run"),
               path: "steer",
             },
           ],
@@ -417,11 +409,7 @@ export function createAppRoutes(
         createWorkItemDashboardRoute(queryClient, client, "dashboard"),
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          lazy: async () => ({
-            Component: (
-              await import("@/features/work-items/work-item-pair-page")
-            ).WorkItemPairPage,
-          }),
+          lazy: lazySecondaryRoute("work-item-pair"),
           path: "dashboard/side-by-side",
         },
         createWorkItemDashboardRoute(
@@ -431,67 +419,43 @@ export function createAppRoutes(
         ),
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          lazy: async () => ({
-            Component: (
-              await import("@/features/work-items/work-item-story-page")
-            ).WorkItemStoryPage,
-          }),
+          lazy: lazySecondaryRoute("work-item-story"),
           path: "work-items/:workItemId",
         },
         createWorkspaceRoute(),
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          lazy: async () => ({
-            Component: (await import("@/features/jump/jump-page")).JumpPage,
-          }),
+          lazy: lazySecondaryRoute("jump"),
           path: "jump",
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          lazy: async () => ({
-            Component: (
-              await import("@/features/rooms/voice-control/who-is-speaking-page")
-            ).WhoIsSpeakingPage,
-          }),
+          lazy: lazySecondaryRoute("who-is-speaking"),
           path: "voices",
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          lazy: async () => ({
-            Component: (
-              await import("@/features/rooms/voice-control/hearing-page")
-            ).HearingPage,
-          }),
+          lazy: lazySecondaryRoute("hearing"),
           path: "hearing",
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          lazy: async () => ({
-            Component: (await import("@/features/rooms/who-is-awake-page"))
-              .WhoIsAwakePage,
-          }),
+          lazy: lazySecondaryRoute("who-is-awake"),
           path: "awake",
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          lazy: async () => ({
-            Component: (await import("@/features/rooms/surprise-room-page"))
-              .SurpriseRoomPage,
-          }),
+          lazy: lazySecondaryRoute("surprise-room"),
           path: "surprise",
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          lazy: async () => ({
-            Component: (
-              await import("@/features/rooms/members/agent-can-do-page")
-            ).AgentCanDoPage,
-          }),
+          lazy: lazySecondaryRoute("agent-can-do"),
           path: "agents/:agentId/can-do",
         },
         {
           ErrorBoundary: PanelRouteErrorSurface,
-          lazy: loadConnectedAppsPage,
+          lazy: lazySecondaryRoute("connected-apps"),
           path: "apps",
         },
         {
@@ -577,101 +541,21 @@ function createWorkItemDashboardRoute(
 ): RouteObject {
   return {
     ErrorBoundary: PanelRouteErrorSurface,
-    lazy: async () => {
-      const { WorkItemsPage } =
-        await import("@/features/work-items/work-items-page");
-      return { Component: WorkItemsPage };
-    },
+    lazy: lazySecondaryRoute("work-items"),
     loader: async ({ params, request }) => {
       const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-      void queryClient.prefetchQuery(tenantRoomsQueryOptions(client, tenantId));
-      // Load Work Item query/filter code alongside the identity read so
-      // dashboard code stays out of the initial entry graph.
-      const [
-        { createWorkItemDashboardFilters, currentDashboardActorId },
-        {
-          tenantWorkItemTargetQueryOptions,
-          tenantWorkItemsDashboardQueryOptions,
-        },
-        identity,
-      ] = await Promise.all([
-        import("@/features/work-items/work-item-dashboard-filters"),
-        import("@/features/work-items/work-item-queries"),
-        // Mine keys the list by the current Actor, so read the identity the
-        // shell already ensures before starting the Dashboard request.
-        queryClient
-          .ensureQueryData(teamHubIdentityQueryOptions(client))
-          .catch(() => undefined),
-      ]);
-      const filters = createWorkItemDashboardFilters(
-        new URL(request.url).searchParams,
-      );
-      void queryClient.prefetchQuery(
-        tenantWorkItemsDashboardQueryOptions(
-          client,
-          tenantId,
-          filters,
-          identity ? currentDashboardActorId(identity, tenantId) : undefined,
-        ),
-      );
-      if (params.workItemId) {
-        void queryClient.prefetchQuery(
-          tenantWorkItemTargetQueryOptions(client, tenantId, params.workItemId),
-        );
-      }
-      return null;
+      const { prefetchWorkItemDashboardRoute } =
+        await import("./routes/secondary-route-loaders");
+      return await prefetchWorkItemDashboardRoute({
+        client,
+        queryClient,
+        requestUrl: request.url,
+        tenantId,
+        workItemId: params.workItemId,
+      });
     },
     path,
   };
-}
-
-async function loadConnectComputerPage() {
-  const { ConnectComputerPage } =
-    await import("@/features/local-computer/connect-computer-page");
-  return { Component: ConnectComputerPage };
-}
-
-async function loadLibraryLayout() {
-  const { LibraryLayout } = await import("@/features/library/library-layout");
-  return { Component: LibraryLayout };
-}
-
-async function loadLibraryDocumentsPage() {
-  const { LibraryDocumentsPage } =
-    await import("@/features/library/library-documents-page");
-  return { Component: LibraryDocumentsPage };
-}
-
-async function loadWikiPreviewPage() {
-  const { WikiPreviewPage } = await import("@/features/wiki/wiki-preview-page");
-  return { Component: WikiPreviewPage };
-}
-
-async function loadWikiCollectionPage() {
-  const { WikiCollectionPage } =
-    await import("@/features/wiki/wiki-collection-page");
-  return { Component: WikiCollectionPage };
-}
-
-async function loadDayReviewPage() {
-  const { DayReviewPage } = await import("@/features/memory/day-review-page");
-  return { Component: DayReviewPage };
-}
-
-async function loadAskMeetingPage() {
-  const { AskMeetingPage } = await import("@/features/memory/ask-meeting-page");
-  return { Component: AskMeetingPage };
-}
-
-async function loadKeepMeetingPage() {
-  const { KeepMeetingPage } =
-    await import("@/features/memory/keep-meeting-page");
-  return { Component: KeepMeetingPage };
-}
-
-async function loadMeetingPage() {
-  const { MeetingPage } = await import("@/features/memory/meeting-page");
-  return { Component: MeetingPage };
 }
 
 interface RoomBootstrapData {
@@ -878,209 +762,141 @@ function createWorkspaceRoute(): RouteObject {
       createLibraryRoute(),
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (
-            await import("@/features/rooms/documents/mark-moment-page")
-          ).MarkMomentPage,
-        }),
+        lazy: lazyLibraryRoute("mark-moment"),
         path: "documents/:documentId/mark",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: loadUnifiedDocumentPage,
+        lazy: lazyLibraryRoute("unified-document"),
         path: "documents/:documentId",
       },
       {
         // A Wiki page the running refresh has written but not published.
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: loadWikiPreviewPage,
+        lazy: lazyLibraryRoute("wiki-preview"),
         path: "wiki-preview",
       },
     ],
-    lazy: loadLibraryLayout,
+    lazy: lazyLibraryRoute("layout"),
   };
 }
 
 function createLibraryRoute(): RouteObject {
+  const redirectToLibrary = ({
+    params,
+    request,
+  }: {
+    params: { tenantId?: string };
+    request: Request;
+  }): never => {
+    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+    throw redirect(`/t/${tenantId}/library${new URL(request.url).search}`);
+  };
+
+  const requireMeetingEntry = ({
+    params,
+    request,
+  }: {
+    params: { tenantId?: string };
+    request: Request;
+  }) => {
+    if (new URL(request.url).searchParams.get("entry")) return null;
+    const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
+    throw redirect(`/t/${tenantId}/library?tab=meetings`);
+  };
+
   return {
     children: [
       {
         index: true,
-        lazy: loadLibraryDocumentsPage,
+        lazy: lazyLibraryRoute("documents-index"),
       },
-      {
-        loader: ({ params, request }) => {
-          const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-          throw redirect(
-            `/t/${tenantId}/library${new URL(request.url).search}`,
-          );
-        },
-        path: "my-documents",
-      },
-      {
-        loader: ({ params, request }) => {
-          const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-          throw redirect(
-            `/t/${tenantId}/library${new URL(request.url).search}`,
-          );
-        },
-        path: "shared-with-me",
-      },
-      {
-        loader: ({ params, request }) => {
-          const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-          throw redirect(
-            `/t/${tenantId}/library${new URL(request.url).search}`,
-          );
-        },
-        path: "documents",
-      },
+      { loader: redirectToLibrary, path: "my-documents" },
+      { loader: redirectToLibrary, path: "shared-with-me" },
+      { loader: redirectToLibrary, path: "documents" },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: loadWikiCollectionPage,
+        lazy: lazyLibraryRoute("wiki-collection"),
         path: "wiki/:collection?",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: loadDayReviewPage,
+        lazy: lazyLibraryRoute("day"),
         path: "day",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (await import("@/features/wiki/remembered-page"))
-            .RememberedPage,
-        }),
+        lazy: lazyLibraryRoute("remembered"),
         path: "remembered",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (await import("@/features/wiki/introduction-page"))
-            .IntroductionPage,
-        }),
+        lazy: lazyLibraryRoute("introduction"),
         path: "introduction",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (await import("@/features/wiki/life-page")).LifePage,
-        }),
+        lazy: lazyLibraryRoute("life"),
         path: "life",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (await import("@/features/library/library-week-page"))
-            .LibraryWeekPage,
-        }),
+        lazy: lazyLibraryRoute("changed"),
         path: "changed",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (await import("@/features/memory/carry-decision-page"))
-            .CarryDecisionPage,
-        }),
+        lazy: lazyLibraryRoute("carry-decision"),
         path: "carry-decision",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (await import("@/features/memory/up-next-page"))
-            .UpNextPage,
-        }),
+        lazy: lazyLibraryRoute("up-next"),
         path: "up-next",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: loadAskMeetingPage,
-        loader: ({ params, request }) => {
-          if (new URL(request.url).searchParams.get("entry")) return null;
-          const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-          throw redirect(`/t/${tenantId}/library?tab=meetings`);
-        },
+        lazy: lazyLibraryRoute("meetings-ask"),
+        loader: requireMeetingEntry,
         path: "meetings/ask",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: loadKeepMeetingPage,
-        loader: ({ params, request }) => {
-          if (new URL(request.url).searchParams.get("entry")) return null;
-          const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-          throw redirect(`/t/${tenantId}/library?tab=meetings`);
-        },
+        lazy: lazyLibraryRoute("meetings-keep"),
+        loader: requireMeetingEntry,
         path: "meetings/keep",
       },
       {
         // One meeting opens by `entry`; the list is the Workspace Meetings tab.
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: loadMeetingPage,
-        loader: ({ params, request }) => {
-          if (new URL(request.url).searchParams.get("entry")) return null;
-          const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-          throw redirect(`/t/${tenantId}/library?tab=meetings`);
-        },
+        lazy: lazyLibraryRoute("meetings"),
+        loader: requireMeetingEntry,
         path: "meetings",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (await import("@/features/memory/meeting-reminders-page"))
-            .MeetingRemindersPage,
-        }),
-        loader: ({ params, request }) => {
-          if (new URL(request.url).searchParams.get("entry")) return null;
-          const tenantId = requireRoomRouteParam(params.tenantId, "Tenant");
-          throw redirect(`/t/${tenantId}/library?tab=meetings`);
-        },
+        lazy: lazyLibraryRoute("meeting-reminders"),
+        loader: requireMeetingEntry,
         path: "meeting-reminders",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (await import("@/features/memory/day-shape-page"))
-            .DayShapePage,
-        }),
+        lazy: lazyLibraryRoute("day-shape"),
         path: "day-shape",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (await import("@/features/memory/meeting-story-page"))
-            .MeetingStoryPage,
-        }),
+        lazy: lazyLibraryRoute("meeting-story"),
         path: "meeting-story",
       },
       {
         ErrorBoundary: PanelRouteErrorSurface,
-        lazy: async () => ({
-          Component: (await import("@/features/memory/week-memory-page"))
-            .WeekMemoryPage,
-        }),
+        lazy: lazyLibraryRoute("week"),
         path: "week",
       },
     ],
     path: "library",
   };
-}
-
-async function loadUnifiedDocumentPage() {
-  const { preloadUnifiedDocumentPage } =
-    await import("@/features/rooms/documents/document-route-preload");
-  const { UnifiedDocumentPage } = await preloadUnifiedDocumentPage();
-  return { Component: UnifiedDocumentPage };
-}
-
-async function loadHandOffPage() {
-  const { HandOffPage } = await import("@/features/rooms/hand-off-page");
-  return { Component: HandOffPage };
-}
-
-async function loadConnectedAppsPage() {
-  const { ConnectedAppsPage } =
-    await import("@/features/apps/connected-apps-page");
-  return { Component: ConnectedAppsPage };
 }
 
 /** Settings is a page in the Space shell; each section owns its address. */
@@ -1114,135 +930,26 @@ function createSettingsRoute(): RouteObject {
   return {
     children: [
       { index: true, loader: openProfile },
+      { lazy: lazySettingsRoute("account"), path: "account" },
+      { lazy: lazySettingsRoute("my-rules-review"), path: "my-rules/review" },
+      { lazy: lazySettingsRoute("my-rules"), path: "my-rules" },
+      { lazy: lazySettingsRoute("shortcuts"), path: "shortcuts" },
+      { lazy: lazySettingsRoute("rule-changes"), path: "rule-changes/:ruleId" },
       {
-        lazy: async () => ({
-          Component: (await import("@/features/settings/account-settings-page"))
-            .AccountSettingsPage,
-        }),
-        path: "account",
-      },
-      {
-        lazy: async () => ({
-          Component: (
-            await import("@/features/settings/shadow-rule-review-page")
-          ).ShadowRuleReviewPage,
-        }),
-        path: "my-rules/review",
-      },
-      {
-        lazy: async () => ({
-          Component: (await import("@/features/settings/my-rules-page"))
-            .MyRulesPage,
-        }),
-        path: "my-rules",
-      },
-      {
-        lazy: async () => ({
-          Component: (
-            await import("@/features/settings/shortcuts-settings-page")
-          ).ShortcutsSettingsPage,
-        }),
-        path: "shortcuts",
-      },
-      {
-        lazy: async () => ({
-          Component: (await import("@/features/settings/rule-next-page"))
-            .RuleNextPage,
-        }),
-        path: "rule-changes/:ruleId",
-      },
-      {
-        lazy: async () => ({
-          Component: (
-            await import("@/features/local-computer/computer-can-do-page")
-          ).ComputerCanDoPage,
-        }),
+        lazy: lazySettingsRoute("computer-can-do"),
         path: "computers/:computerId/can-do",
       },
-      {
-        lazy: async () => ({
-          Component: (await import("@/features/local-computer/computers-page"))
-            .ComputersPage,
-        }),
-        path: "computers",
-      },
-      {
-        lazy: async () => ({
-          Component: (await import("@/features/local-models/local-models-page"))
-            .ModelsPage,
-        }),
-        path: "models",
-      },
-      {
-        lazy: async () => ({
-          Component: (await import("@/features/settings/phones-settings-page"))
-            .PhonesSettingsPage,
-        }),
-        path: "phones",
-      },
-      {
-        lazy: async () => ({
-          Component: (
-            await import("@/features/voice-settings/voice-settings-page")
-          ).VoiceSettingsPage,
-        }),
-        path: "voice",
-      },
-      {
-        lazy: async () => ({
-          Component: (
-            await import("@/features/system-monitor/system-monitor-page")
-          ).SystemMonitorPage,
-        }),
-        path: "system",
-      },
-      {
-        lazy: async () => ({
-          Component: (await import("@/features/local-arena/local-arena-page"))
-            .LocalArenaPage,
-        }),
-        path: "local-arena",
-      },
-      {
-        lazy: async () => ({
-          Component: (
-            await import("@/features/privacy-router/privacy-router-page")
-          ).PrivacyRouterPage,
-        }),
-        path: "privacy-router",
-      },
-      {
-        lazy: async () => ({
-          Component: (
-            await import("@/features/ambient-recall/ambient-recall-page")
-          ).AmbientRecallPage,
-        }),
-        path: "ambient-recall",
-      },
-      {
-        lazy: async () => ({
-          Component: (
-            await import("@/features/voice-companion/voice-companion-page")
-          ).VoiceCompanionPage,
-        }),
-        path: "voice-companion",
-      },
-      {
-        lazy: async () => ({
-          Component: (
-            await import("@/features/model-arena-forge/model-arena-forge-page")
-          ).ModelArenaForgePage,
-        }),
-        path: "model-arena",
-      },
-      {
-        lazy: async () => ({
-          Component: (
-            await import("@/features/settings/language-settings-page")
-          ).LanguageSettingsPage,
-        }),
-        path: "language",
-      },
+      { lazy: lazySettingsRoute("computers"), path: "computers" },
+      { lazy: lazySettingsRoute("models"), path: "models" },
+      { lazy: lazySettingsRoute("phones"), path: "phones" },
+      { lazy: lazySettingsRoute("voice"), path: "voice" },
+      { lazy: lazySettingsRoute("system"), path: "system" },
+      { lazy: lazySettingsRoute("local-arena"), path: "local-arena" },
+      { lazy: lazySettingsRoute("privacy-router"), path: "privacy-router" },
+      { lazy: lazySettingsRoute("ambient-recall"), path: "ambient-recall" },
+      { lazy: lazySettingsRoute("voice-companion"), path: "voice-companion" },
+      { lazy: lazySettingsRoute("model-arena"), path: "model-arena" },
+      { lazy: lazySettingsRoute("language"), path: "language" },
       { loader: openModels, path: "local-models" },
       { loader: openProfile, path: "administration" },
       // Security merged into Account; old links land there.
@@ -1251,10 +958,7 @@ function createSettingsRoute(): RouteObject {
     ErrorBoundary: PanelRouteErrorSurface,
     // Settings is reachable from every surface, so it stays out of the shell
     // bundle until opened.
-    lazy: async () => ({
-      Component: (await import("@/features/settings/settings-page"))
-        .SettingsLayout,
-    }),
+    lazy: lazySettingsRoute("layout"),
     path: "settings",
   };
 }

@@ -125,6 +125,9 @@ describe("Web initial entry static import closure", () => {
     );
 
     const forbiddenLocalFiles = [
+      "app/routes/library-route-loaders.ts",
+      "app/routes/secondary-route-loaders.ts",
+      "app/routes/settings-route-loaders.ts",
       "app/theme.ts",
       "components/ui/action-menu.tsx",
       "components/ui/modal-dialog.tsx",
@@ -132,6 +135,7 @@ describe("Web initial entry static import closure", () => {
       "features/apps/oauth-complete-page.tsx",
       "features/apps/connectors.messages.ts",
       "features/auth/account-menu.tsx",
+      "features/auth/auth.messages.ts",
       "features/auth/local-authenticated-state.ts",
       "features/library/library-loading-skeletons.tsx",
       "features/memory/meetings-calendar.ts",
@@ -139,9 +143,12 @@ describe("Web initial entry static import closure", () => {
       "features/memory/up-next.ts",
       "features/rooms/chat/room-message-outbox.ts",
       "features/rooms/chat/voice-mode/voice-ui-bridge.ts",
+      "features/rooms/files/artifact-preview-cache.ts",
       "features/rooms/room-drafts.ts",
       "features/rooms/room-navigation.tsx",
+      "features/rooms/room-queries.ts",
       "features/rooms/room-shell.tsx",
+      "features/rooms/room-surface.messages.ts",
       "features/rooms/route-loading-surface.tsx",
       "features/teamhub/event-stream.ts",
       "features/teamhub/event-transport.ts",

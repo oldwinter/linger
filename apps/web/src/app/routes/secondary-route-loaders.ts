@@ -1,0 +1,186 @@
+import type { QueryClient } from "@tanstack/react-query";
+import type { ComponentType } from "react";
+
+import {
+  teamHubIdentityQueryOptions,
+  tenantRoomsQueryOptions,
+} from "@/features/rooms/bootstrap-queries";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
+
+export type SecondaryRouteKey =
+  | "shared-room-history"
+  | "oauth-complete"
+  | "connect-computer"
+  | "catch-up"
+  | "step-out"
+  | "hand-off"
+  | "room-work"
+  | "room-add-document"
+  | "work-moves"
+  | "who-manages"
+  | "steer-run"
+  | "work-items"
+  | "work-item-pair"
+  | "work-item-story"
+  | "jump"
+  | "who-is-speaking"
+  | "hearing"
+  | "who-is-awake"
+  | "surprise-room"
+  | "agent-can-do"
+  | "connected-apps";
+
+export async function loadSecondaryRoute(
+  key: SecondaryRouteKey,
+): Promise<{ Component: ComponentType }> {
+  switch (key) {
+    case "shared-room-history":
+      return {
+        Component: (
+          await import("@/features/rooms/sharing/shared-room-history-page")
+        ).SharedRoomHistoryPage,
+      };
+    case "oauth-complete":
+      return {
+        Component: (await import("@/features/apps/oauth-complete-page"))
+          .OAuthCompletePage,
+      };
+    case "connect-computer":
+      return {
+        Component: (
+          await import("@/features/local-computer/connect-computer-page")
+        ).ConnectComputerPage,
+      };
+    case "catch-up":
+      return {
+        Component: (await import("@/features/rooms/catch-up-page")).CatchUpPage,
+      };
+    case "step-out":
+      return {
+        Component: (await import("@/features/rooms/step-out-page")).StepOutPage,
+      };
+    case "hand-off":
+      return {
+        Component: (await import("@/features/rooms/hand-off-page")).HandOffPage,
+      };
+    case "room-work":
+      return {
+        Component: (await import("@/features/rooms/room-work-page"))
+          .RoomWorkPage,
+      };
+    case "room-add-document":
+      return {
+        Component: (await import("@/features/rooms/room-add-document-page"))
+          .RoomAddDocumentPage,
+      };
+    case "work-moves":
+      return {
+        Component: (await import("@/features/rooms/work-moves-page"))
+          .WorkMovesPage,
+      };
+    case "who-manages":
+      return {
+        Component: (await import("@/features/rooms/who-manages-page"))
+          .WhoManagesPage,
+      };
+    case "steer-run":
+      return {
+        Component: (await import("@/features/rooms/steer-run-page"))
+          .SteerRunPage,
+      };
+    case "work-items":
+      return {
+        Component: (await import("@/features/work-items/work-items-page"))
+          .WorkItemsPage,
+      };
+    case "work-item-pair":
+      return {
+        Component: (await import("@/features/work-items/work-item-pair-page"))
+          .WorkItemPairPage,
+      };
+    case "work-item-story":
+      return {
+        Component: (await import("@/features/work-items/work-item-story-page"))
+          .WorkItemStoryPage,
+      };
+    case "jump":
+      return {
+        Component: (await import("@/features/jump/jump-page")).JumpPage,
+      };
+    case "who-is-speaking":
+      return {
+        Component: (
+          await import("@/features/rooms/voice-control/who-is-speaking-page")
+        ).WhoIsSpeakingPage,
+      };
+    case "hearing":
+      return {
+        Component: (await import("@/features/rooms/voice-control/hearing-page"))
+          .HearingPage,
+      };
+    case "who-is-awake":
+      return {
+        Component: (await import("@/features/rooms/who-is-awake-page"))
+          .WhoIsAwakePage,
+      };
+    case "surprise-room":
+      return {
+        Component: (await import("@/features/rooms/surprise-room-page"))
+          .SurpriseRoomPage,
+      };
+    case "agent-can-do":
+      return {
+        Component: (await import("@/features/rooms/members/agent-can-do-page"))
+          .AgentCanDoPage,
+      };
+    case "connected-apps":
+      return {
+        Component: (await import("@/features/apps/connected-apps-page"))
+          .ConnectedAppsPage,
+      };
+  }
+}
+
+export async function prefetchWorkItemDashboardRoute({
+  client,
+  queryClient,
+  requestUrl,
+  tenantId,
+  workItemId,
+}: {
+  client: TeamHubClient;
+  queryClient: QueryClient;
+  requestUrl: string;
+  tenantId: string;
+  workItemId?: string;
+}): Promise<null> {
+  void queryClient.prefetchQuery(tenantRoomsQueryOptions(client, tenantId));
+  const [
+    { createWorkItemDashboardFilters, currentDashboardActorId },
+    { tenantWorkItemTargetQueryOptions, tenantWorkItemsDashboardQueryOptions },
+    identity,
+  ] = await Promise.all([
+    import("@/features/work-items/work-item-dashboard-filters"),
+    import("@/features/work-items/work-item-queries"),
+    queryClient
+      .ensureQueryData(teamHubIdentityQueryOptions(client))
+      .catch(() => undefined),
+  ]);
+  const filters = createWorkItemDashboardFilters(
+    new URL(requestUrl).searchParams,
+  );
+  void queryClient.prefetchQuery(
+    tenantWorkItemsDashboardQueryOptions(
+      client,
+      tenantId,
+      filters,
+      identity ? currentDashboardActorId(identity, tenantId) : undefined,
+    ),
+  );
+  if (workItemId) {
+    void queryClient.prefetchQuery(
+      tenantWorkItemTargetQueryOptions(client, tenantId, workItemId),
+    );
+  }
+  return null;
+}

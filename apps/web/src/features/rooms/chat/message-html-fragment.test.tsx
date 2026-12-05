@@ -151,4 +151,38 @@ describe("MessageHtmlFragment", () => {
       ),
     ).toBe("Architecture-diagram.svg");
   });
+
+  it("does not schedule a leaked copy-feedback timer if unmounted while clipboard write is pending", async () => {
+    let resolveCopy!: () => void;
+    const writeText = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCopy = resolve;
+        }),
+    );
+    defineGlobalProperty(navigator, "clipboard", { value: { writeText } });
+    const { unmount } = render(
+      <MessageHtmlFragment html="<p>Card</p>" title="Deferred copy" />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Widget actions" }));
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Copy to clipboard" }),
+    );
+    expect(writeText).toHaveBeenCalledTimes(1);
+
+    unmount();
+
+    const setTimeoutSpy = vi.spyOn(window, "setTimeout");
+    try {
+      await act(async () => {
+        resolveCopy();
+        await Promise.resolve();
+      });
+
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
+  });
 });

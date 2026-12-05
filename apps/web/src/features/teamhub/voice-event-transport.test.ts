@@ -369,4 +369,44 @@ describe("voice SSE and HTTP recovery", () => {
       close.catchUp(new AbortController().signal),
     ).rejects.toBeDefined();
   });
+
+  it("does not leak a watchdog timer when stop() is called synchronously inside an SSE callback", async () => {
+    const { sources, input, close } = setup("voice:4");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sources).toHaveLength(1);
+    input.onEvents.mockImplementationOnce(() => {
+      close();
+    });
+    sources[0]!.emit("voice.events", change(5));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("rejects pending catchUp when stopped before bootstrap and removes abort listeners after bootstrap", async () => {
+    let resolveBootstrap!: (page: { items: []; event_cursor: string }) => void;
+    const { close } = setup("voice:0", (client) => {
+      client.listVoiceTranscriptEvents.mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveBootstrap = resolve;
+        }),
+      );
+    });
+    const caller = new AbortController();
+    const pendingCatchUp = close.catchUp(caller.signal);
+    const rejected = expect(pendingCatchUp).rejects.toBeDefined();
+    close();
+    await rejected;
+    resolveBootstrap({ items: [], event_cursor: "voice:0" });
+
+    // On normal bootstrap completion, the combined AbortSignal listener is cleaned up.
+    const { close: closeReady } = setup("voice:4");
+    const readyCaller = new AbortController();
+    const removeSpy = vi.spyOn(AbortSignal.prototype, "removeEventListener");
+    try {
+      await closeReady.catchUp(readyCaller.signal);
+      expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+    } finally {
+      removeSpy.mockRestore();
+      closeReady();
+    }
+  });
 });

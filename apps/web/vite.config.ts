@@ -72,6 +72,29 @@ export default defineConfig(({ command, mode }) => {
       chunkSizeWarningLimit: 1_000,
       license: { fileName: "third-party-licenses.md" },
       manifest: command === "build",
+      rolldownOptions: {
+        output: {
+          // Coalesce static initial-entry modules into a cacheable vendor chunk
+          // plus the entry chunk instead of emitting 20+ tiny shared micro-chunks
+          // that fragment Brotli compression and initial module preloads. The
+          // built-in `$initial` tag guarantees lazy-only modules stay deferred.
+          codeSplitting: {
+            groups: [
+              {
+                name: "vendor",
+                priority: 20,
+                tags: ["$initial"],
+                test: /[\\/]node_modules[\\/]/,
+              },
+              {
+                name: "app-runtime",
+                priority: 10,
+                tags: ["$initial"],
+              },
+            ],
+          },
+        },
+      },
     },
     envDir: repositoryRoot,
     optimizeDeps: {

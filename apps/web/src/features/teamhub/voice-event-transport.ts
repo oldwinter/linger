@@ -74,11 +74,13 @@ export function createVoiceEventTransport(options: {
         source?.close();
         source = undefined;
         clearTimeout(watchdog);
+        watchdog = undefined;
       };
       const stop = () => {
         disposed = true;
         controller.abort();
         clearTimeout(timer);
+        timer = undefined;
         clearSource();
       };
       const lostAccess = () => {
@@ -200,6 +202,8 @@ export function createVoiceEventTransport(options: {
         const current = () => !disposed && source === candidate;
         const renew = () => {
           clearTimeout(watchdog);
+          watchdog = undefined;
+          if (!current()) return;
           watchdog = setTimeout(() => fallback(candidate), 15_000);
         };
         const consume = (action: () => void) => {
@@ -307,17 +311,19 @@ export function createVoiceEventTransport(options: {
       return Object.assign(stop, {
         async catchUp(signal: AbortSignal) {
           signal.throwIfAborted();
-          await Promise.race([
-            ready,
-            new Promise<never>((_, reject) => {
-              signal.addEventListener(
-                "abort",
-                () => reject(signal.reason as unknown),
-                { once: true },
-              );
-            }),
-          ]);
-          await readEvents(AbortSignal.any([controller.signal, signal]));
+          controller.signal.throwIfAborted();
+          const combined = AbortSignal.any([controller.signal, signal]);
+          let onAbort: (() => void) | undefined;
+          const aborted = new Promise<never>((_, reject) => {
+            onAbort = () => reject(combined.reason as unknown);
+            combined.addEventListener("abort", onAbort, { once: true });
+          });
+          try {
+            await Promise.race([ready, aborted]);
+          } finally {
+            if (onAbort) combined.removeEventListener("abort", onAbort);
+          }
+          await readEvents(combined);
         },
       });
     },

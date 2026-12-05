@@ -1,4 +1,5 @@
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -6,6 +7,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { defineGlobalProperty } from "@/test/global-properties";
 
 import type { VoiceProfile, VoiceRoleAssignments } from "./types";
 import { VoiceCloneStudio } from "./voice-clone-studio";
@@ -53,6 +56,8 @@ const existingAssignments: VoiceRoleAssignments = {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("VoiceCloneStudio", () => {
@@ -149,5 +154,86 @@ describe("VoiceCloneStudio", () => {
     await waitFor(() => {
       expect(onDeleteVoice).toHaveBeenCalledWith("vp-alex");
     });
+  });
+
+  it("stops acquired microphone tracks and leaves no timer when unmounted while getUserMedia is pending", async () => {
+    vi.useFakeTimers();
+    const trackStop = vi.fn();
+    let resolveStream!: (stream: MediaStream) => void;
+    const getUserMedia = vi.fn(
+      () =>
+        new Promise<MediaStream>((resolve) => {
+          resolveStream = resolve;
+        }),
+    );
+    const audioContextCtor = vi.fn();
+    defineGlobalProperty(navigator, "mediaDevices", {
+      value: { getUserMedia },
+    });
+    vi.stubGlobal("AudioContext", audioContextCtor);
+
+    const { unmount } = render(
+      <VoiceCloneStudio
+        assignments={existingAssignments}
+        onAssignRole={vi.fn()}
+        onDeleteVoice={vi.fn()}
+        onRegisterVoice={vi.fn()}
+        profiles={existingProfiles}
+      />,
+    );
+
+    const startButton = screen.getByRole("button", { name: /Record/i });
+    fireEvent.click(startButton);
+    // A second click while permission is still pending must not open a second stream.
+    fireEvent.click(startButton);
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+    unmount();
+
+    await act(async () => {
+      resolveStream({
+        getTracks: () => [{ stop: trackStop }],
+      } as unknown as MediaStream);
+      await Promise.resolve();
+    });
+
+    expect(trackStop).toHaveBeenCalledTimes(1);
+    expect(audioContextCtor).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("stops microphone tracks if AudioContext setup fails after getUserMedia resolves", async () => {
+    const trackStop = vi.fn();
+    const getUserMedia = vi.fn(async () => ({
+      getTracks: () => [{ stop: trackStop }],
+    }));
+    defineGlobalProperty(navigator, "mediaDevices", {
+      value: { getUserMedia },
+    });
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        constructor() {
+          throw new Error("AudioContext unavailable");
+        }
+      },
+    );
+
+    render(
+      <VoiceCloneStudio
+        assignments={existingAssignments}
+        onAssignRole={vi.fn()}
+        onDeleteVoice={vi.fn()}
+        onRegisterVoice={vi.fn()}
+        profiles={existingProfiles}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Record/i }));
+
+    await waitFor(() => {
+      expect(trackStop).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByRole("alert")).toBeInTheDocument();
   });
 });

@@ -396,10 +396,17 @@ export function createVoiceLiveArbiter(options: {
     /** Waits, bounded, for turns still being saved. */
     async settle() {
       for (const turn of turns.values()) turn.settle();
-      await Promise.race([
-        Promise.allSettled([...pending]),
-        new Promise((resolve) => setTimeout(resolve, settleMs)),
-      ]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([...pending]),
+          new Promise((resolve) => {
+            timer = setTimeout(resolve, settleMs);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
     },
     dispose() {
       disposed = true;

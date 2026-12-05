@@ -19,6 +19,7 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import {
+  clearTeamHubQueries,
   roomDocumentsQueryOptions,
   roomMembersQueryOptions,
   roomMessagesInfiniteQueryOptions,
@@ -29,6 +30,7 @@ import {
   tenantAgentsQueryOptions,
   tenantRoomsQueryOptions,
 } from "./room-queries";
+import { registerTeamHubCacheCleaner } from "./teamhub-cache-cleanup";
 import { appendRoomMessage } from "./chat/room-projection";
 import { planRoomMessageWindowTrim } from "./chat/room-message-window";
 
@@ -615,6 +617,22 @@ describe("Room Message query reconciliation", () => {
     const cached =
       queryClient.getQueryData<InfiniteData<TeamHubMessagePage>>(queryKey);
     expect(cached?.pages[0]?.items).toEqual([newerCard, serverOrdinary]);
+  });
+
+  it("invokes registered cache cleaners when clearTeamHubQueries runs", () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const cleaner = vi.fn();
+    const unregister = registerTeamHubCacheCleaner(cleaner);
+    try {
+      clearTeamHubQueries(queryClient);
+      expect(cleaner).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+    }
+    clearTeamHubQueries(queryClient);
+    expect(cleaner).toHaveBeenCalledTimes(1);
   });
 });
 

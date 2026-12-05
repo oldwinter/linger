@@ -15,6 +15,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -116,20 +117,6 @@ export function LiveTopologyView({
   const containerRef = useRef<HTMLDivElement>(null);
   const nodeButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
-  useLayoutEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const measure = () => {
-      const next = el.clientWidth;
-      if (next > 0) setCanvasWidth(next);
-    };
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
   const { items: runStatuses } = useRoomRunStatusCollection({
     enabled: !hidden,
     roomId,
@@ -169,17 +156,48 @@ export function LiveTopologyView({
     staleTime: 10_000,
   });
 
-  const topology = buildLiveTopologyGraph({
-    document,
-    actors,
-    runStatuses,
-    backgroundTasks,
-    workItems: workItemsQuery.data?.items ?? [],
-    needsYou: needsYouQuery.data,
-    roomId,
-    width: canvasWidth,
-    t,
-  });
+  const workItems = workItemsQuery.data?.items;
+  const needsYou = needsYouQuery.data;
+  const topology = useMemo(
+    () =>
+      buildLiveTopologyGraph({
+        document,
+        actors,
+        runStatuses,
+        backgroundTasks,
+        workItems: workItems ?? [],
+        needsYou,
+        roomId,
+        width: canvasWidth,
+        t,
+      }),
+    [
+      actors,
+      backgroundTasks,
+      canvasWidth,
+      document,
+      needsYou,
+      roomId,
+      runStatuses,
+      t,
+      workItems,
+    ],
+  );
+  const hasTopologyNodes = topology.nodes.length > 0;
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!hasTopologyNodes || !el) return;
+    const measure = () => {
+      const next = el.clientWidth;
+      if (next > 0) setCanvasWidth(next);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasTopologyNodes]);
 
   const selectedNode =
     topology.nodes.find((node) => node.actorId === selectedActorId) ?? null;
@@ -200,21 +218,21 @@ export function LiveTopologyView({
 
   const updateScrollOverflow = useCallback(() => {
     const el = containerRef.current;
-    if (!el) {
-      setScrollOverflow({
-        canScrollLeft: false,
-        canScrollRight: isOverflowing,
-      });
-      return;
+    let nextLeft = false;
+    let nextRight = isOverflowing;
+    if (el) {
+      const effectiveClient = el.clientWidth > 0 ? el.clientWidth : canvasWidth;
+      const effectiveScroll = Math.max(el.scrollWidth, scaledWidth);
+      const overflows = effectiveScroll > effectiveClient + 1;
+      nextLeft = overflows && el.scrollLeft > 2;
+      nextRight =
+        overflows && el.scrollLeft + effectiveClient < effectiveScroll - 2;
     }
-    const effectiveClient = el.clientWidth > 0 ? el.clientWidth : canvasWidth;
-    const effectiveScroll = Math.max(el.scrollWidth, scaledWidth);
-    const overflows = effectiveScroll > effectiveClient + 1;
-    setScrollOverflow({
-      canScrollLeft: overflows && el.scrollLeft > 2,
-      canScrollRight:
-        overflows && el.scrollLeft + effectiveClient < effectiveScroll - 2,
-    });
+    setScrollOverflow((prev) =>
+      prev.canScrollLeft === nextLeft && prev.canScrollRight === nextRight
+        ? prev
+        : { canScrollLeft: nextLeft, canScrollRight: nextRight },
+    );
   }, [canvasWidth, isOverflowing, scaledWidth]);
 
   useEffect(() => {

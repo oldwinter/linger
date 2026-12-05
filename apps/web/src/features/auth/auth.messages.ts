@@ -26,8 +26,6 @@ export const authMessages = defineMessages("auth", {
   nudgeMidday: "I reviewed the code. Two notes.",
   nudgeEveningTime: "5:00 PM",
   nudgeEvening: "Before you go: the deck is ready.",
-  timedOut:
-    "This step timed out. Try again. Your previous request may have completed.",
   sessionNotEstablished:
     "LingerX could not establish a browser session. Use the secure workspace address or contact your workspace administrator.",
   invalidEmail: "Enter a valid email address.",

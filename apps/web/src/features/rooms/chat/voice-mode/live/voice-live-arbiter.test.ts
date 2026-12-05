@@ -332,4 +332,12 @@ describe("voice live arbiter", () => {
     expect(f.sent.filter((event) => event.type === "context")).toHaveLength(1);
     f.arbiter.dispose();
   });
+
+  it("clears the settle fallback timer once pending turn saves complete", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    await f.arbiter.settle();
+    expect(vi.getTimerCount()).toBe(0);
+    f.arbiter.dispose();
+  });
 });

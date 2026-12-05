@@ -164,26 +164,39 @@ export function WebhooksManagementSection({
   const [copiedTarget, setCopiedTarget] = useState<string | null>(null);
   const [notice, setNotice] = useState<SectionNotice | null>(null);
   const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+  const copyRequestIdRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
       }
     };
   }, []);
 
   async function copyWithFeedback(key: string, value: string) {
+    const requestId = ++copyRequestIdRef.current;
     try {
       await writeClipboardText(value);
+      if (!mountedRef.current || copyRequestIdRef.current !== requestId) return;
       setCopiedTarget(key);
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
       }
       copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        if (!mountedRef.current || copyRequestIdRef.current !== requestId) {
+          return;
+        }
         setCopiedTarget((current) => (current === key ? null : current));
       }, 2000);
     } catch {
+      if (!mountedRef.current || copyRequestIdRef.current !== requestId) return;
       setNotice({ text: t(commonMessages.copyFailed), tone: "danger" });
     }
   }
