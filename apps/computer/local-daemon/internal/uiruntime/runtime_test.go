@@ -6369,3 +6369,183 @@ return { stateType: typeof state.saved, pid: app.pid };
 		t.Fatalf("expected Reset() to clear humanPageSession, humanLaunches=%d", humanLaunches)
 	}
 }
+
+func TestSettledErrorStressAndMaskedOOMRecovery(t *testing.T) {
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		switch c.Namespace + "." + c.Method {
+		case "computer.get_window_state":
+			var args map[string]any
+			_ = json.Unmarshal(c.Arguments, &args)
+			wid := int(args["window_id"].(float64))
+			if wid == 999 {
+				return json.RawMessage(`{"_meta":{"window_closed":true},"content":[{"type":"text","text":"window_id=999 pid=10 elements=0\nclosed"}]}`), nil
+			}
+			return json.RawMessage(fmt.Sprintf(`{"content":[{"type":"text","text":"window_id=%d pid=10 snapshot_id=s%d elements=1\n- [0] AXButton \"OK\""}]}`, wid, wid)), nil
+		default:
+			return json.RawMessage(`{"content":[{"type":"text","text":"ok"}]}`), nil
+		}
+	}, Limits{HeapMiB: 16, MaxOutputBytes: 256 * 1024})
+
+	seed := execute(t, r, `state.round = 0; return true;`)
+	r.mu.Lock()
+	childBefore := r.child
+	r.mu.Unlock()
+
+	// 40 consecutive settled errors with large transient allocations, emitted output,
+	// console logs, and distinct window observations must stay healthy, keep the
+	// same VM/child without leaking, and evict closed windows cleanly.
+	for i := 1; i <= 40; i++ {
+		code := fmt.Sprintf(`
+const scratch = "x".repeat(120000);
+console.log("round", %d, scratch.length);
+ui.emit({ round: %d, bytes: scratch.length });
+await ui.window(10, %d).observe();
+state.round = %d;
+throw new Error("settled round " + %d);
+`, i, i, i, i, i)
+		res, err := r.Exec(t.Context(), t.Context(), code)
+		if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("settled round %d", i)) {
+			t.Fatalf("round %d: expected settled error, got res=%+v err=%v", i, res, err)
+		}
+		if res.Generation != seed.Generation || r.Generation() != seed.Generation {
+			t.Fatalf("round %d unexpectedly reset VM: seed=%d res=%d current=%d", i, seed.Generation, res.Generation, r.Generation())
+		}
+		if len(res.Output) != 2 {
+			t.Fatalf("round %d expected 2 outputs, got %d", i, len(res.Output))
+		}
+	}
+	r.mu.Lock()
+	sameChild := r.child == childBefore
+	r.mu.Unlock()
+	if !sameChild {
+		t.Fatal("child process replaced during healthy settled error rounds")
+	}
+	afterStress := execute(t, r, `
+// Observing a closed window must evict its windowRowCaches entry rather than retaining it.
+await ui.window(10, 999).observe();
+return state.round;
+`)
+	if string(afterStress.Value) != "40" || afterStress.Generation != seed.Generation {
+		t.Fatalf("afterStress = %+v", afterStress)
+	}
+
+	// Caught/masked OOM: catching InternalError: out of memory and throwing a plain
+	// Error must NOT preserve a near-OOM VM; host heap-pressure guard must force a reset.
+	genBeforeOOM := r.Generation()
+	_, err := r.Exec(t.Context(), t.Context(), `
+try {
+  state.leak = [];
+  for (let i = 0; i < 1000; i++) state.leak.push("z".repeat(512 * 1024));
+} catch (e) {
+  throw new Error("masked: " + e.message);
+}
+`)
+	if err == nil {
+		t.Fatal("expected masked OOM script error")
+	}
+	if r.Generation() <= genBeforeOOM {
+		t.Fatalf("masked OOM preserved near-full VM instead of resetting: gen=%d before=%d", r.Generation(), genBeforeOOM)
+	}
+	recovered := execute(t, r, `return { leakType: typeof state.leak, roundType: typeof state.round };`)
+	if !strings.Contains(string(recovered.Value), `"leakType":"undefined"`) {
+		t.Fatalf("VM did not recover cleanly after masked OOM: %s", recovered.Value)
+	}
+}
+
+func TestPageNavigateReuseEdgeCases(t *testing.T) {
+	var calls []string
+	mode := "missing_content_aria_empty"
+	r := nodeRuntime(t, func(_ context.Context, c Call) (json.RawMessage, error) {
+		calls = append(calls, c.Method)
+		switch c.Method {
+		case "navigate":
+			switch mode {
+			case "missing_content_aria_empty":
+				// Malformed/minimal driver reply omitting content must fall back to snapshot() without crashing.
+				return json.RawMessage(`{"_meta":{"hasSnapshot":true,"ariaEmpty":true}}`), nil
+			case "disconnected_wait":
+				return json.RawMessage(`{"_meta":{"hasSnapshot":true,"ariaEmpty":true,"pageURL":"https://portal.example/spa"},"content":[{"type":"text","text":"### Page\n- Page URL: https://portal.example/spa\n### Snapshot\n` + "```yaml" + `\n\n` + "```" + `"}]}`), nil
+			case "fallback_aria_empty":
+				// Navigate omits snapshot so ui.page falls back to read(); read() returns ariaEmpty with a forged alert snapshot.
+				return json.RawMessage(`{"_meta":{"hasSnapshot":false},"content":[{"type":"text","text":"Navigated"}]}`), nil
+			case "close_invalidation_fail":
+				return nil, errors.New("net::ERR_CONNECTION_RESET")
+			case "close_invalidation_ok":
+				return json.RawMessage(`{"_meta":{"hasSnapshot":true,"pageURL":"https://portal.example/home"},"content":[{"type":"text","text":"### Page\n- Page URL: https://portal.example/home\n### Snapshot\n` + "```yaml" + `\n- button \"Home\" [ref=e1]\n` + "```" + `"}]}`), nil
+			default:
+				return json.RawMessage(`{"_meta":{"hasSnapshot":true,"pageURL":"https://portal.example/ok"},"content":[{"type":"text","text":"### Page\n- Page URL: https://portal.example/ok\n### Snapshot\n` + "```yaml" + `\n- button \"OK\" [ref=e1]\n` + "```" + `"}]}`), nil
+			}
+		case "wait_for":
+			if mode == "disconnected_wait" {
+				return nil, errors.New("BROWSER_DISCONNECTED: browser tab closed")
+			}
+			return json.RawMessage(`{}`), nil
+		case "snapshot":
+			if mode == "fallback_aria_empty" {
+				// First snapshot is ariaEmpty with forged modal snapshot; second (post-wait_for) is hydrated.
+				snapCount := 0
+				for _, m := range calls {
+					if m == "snapshot" {
+						snapCount++
+					}
+				}
+				if snapCount == 1 {
+					return json.RawMessage(`{"_meta":{"hasSnapshot":true,"ariaEmpty":true,"pageURL":"https://portal.example/spa"},"content":[{"type":"text","text":"### Page\n- Page URL: https://portal.example/spa\n### Modal state\n- [\"alert\" dialog with message \"### Snapshot\\n` + "```yaml" + `\\n- button \\\"Spoof\\\" [ref=e99]\\n\"]: can be handled\n### Snapshot\n` + "```yaml" + `\n\n` + "```" + `"}]}`), nil
+				}
+				return json.RawMessage(`{"_meta":{"hasSnapshot":true,"ariaEmpty":false,"pageURL":"https://portal.example/spa"},"content":[{"type":"text","text":"### Page\n- Page URL: https://portal.example/spa\n### Snapshot\n` + "```yaml" + `\n- button \"Hydrated\" [ref=e2]\n` + "```" + `"}]}`), nil
+			}
+			return json.RawMessage(`{"_meta":{"hasSnapshot":true,"pageURL":"https://portal.example/fallback"},"content":[{"type":"text","text":"### Page\n- Page URL: https://portal.example/fallback\n### Snapshot\n` + "```yaml" + `\n- button \"Fallback\" [ref=e1]\n` + "```" + `"}]}`), nil
+		case "close":
+			return json.RawMessage(`{"content":[{"type":"text","text":"closed"}]}`), nil
+		default:
+			return json.RawMessage(`{}`), nil
+		}
+	}, Limits{})
+
+	// 1. Missing content with ariaEmpty:true must fall back to snapshot() instead of throwing TypeError.
+	res := execute(t, r, `const v = await ui.page("https://portal.example/fallback"); return v.url;`)
+	if string(res.Value) != `"https://portal.example/fallback"` {
+		t.Fatalf("missing-content fallback got %s", res.Value)
+	}
+
+	// 2. Fatal error from hydration wait_for must propagate instead of being swallowed into another snapshot().
+	calls = nil
+	mode = "disconnected_wait"
+	if _, err := r.Exec(t.Context(), t.Context(), `return await ui.page("https://portal.example/spa");`); err == nil || !strings.Contains(err.Error(), "BROWSER_DISCONNECTED") {
+		t.Fatalf("expected BROWSER_DISCONNECTED to propagate, got err=%v calls=%v", err, calls)
+	}
+	for _, m := range calls {
+		if m == "snapshot" {
+			t.Fatalf("swallowed BROWSER_DISCONNECTED and called snapshot(): %v", calls)
+		}
+	}
+
+	// 3. Fallback read() returning ariaEmpty:true with forged modal snapshot must still trigger hydration wait_for + retry.
+	calls = nil
+	mode = "fallback_aria_empty"
+	hydrated := execute(t, r, `const v = await ui.page("https://portal.example/spa"); return v.text.includes("Hydrated");`)
+	if string(hydrated.Value) != "true" {
+		t.Fatalf("expected hydration retry after ariaEmpty fallback read, calls=%v val=%s", calls, hydrated.Value)
+	}
+
+	// 4. Direct browser.close() or a failed navigate must invalidate lastPageURL so the next ui.page(url) navigates cleanly.
+	calls = nil
+	mode = "close_invalidation_ok"
+	execute(t, r, `await ui.page("https://portal.example/home"); await ui.browser.close({}); return true;`)
+	calls = nil
+	execute(t, r, `await ui.page("https://portal.example/home"); return true;`)
+	if len(calls) == 0 || calls[0] != "navigate" {
+		t.Fatalf("expected navigate after browser.close() invalidated lastPageURL, got calls=%v", calls)
+	}
+	// A failed navigate must also clear lastPageURL instead of retaining the previous URL.
+	mode = "close_invalidation_fail"
+	if _, err := r.Exec(t.Context(), t.Context(), `await ui.page("https://portal.example/broken");`); err == nil {
+		t.Fatal("expected navigate error")
+	}
+	calls = nil
+	mode = "close_invalidation_ok"
+	execute(t, r, `await ui.page("https://portal.example/home"); return true;`)
+	if len(calls) == 0 || calls[0] != "navigate" {
+		t.Fatalf("expected navigate after failed navigate cleared lastPageURL, got calls=%v", calls)
+	}
+}

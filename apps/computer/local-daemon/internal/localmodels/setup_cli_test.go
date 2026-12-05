@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -333,6 +335,107 @@ func TestPrepareCreatesMissingStateDirBeforeLock(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(tool.StateDirectory, "operation.sqlite")); !os.IsNotExist(statErr) {
 		t.Fatal("missing-state prepare created operation.sqlite in the state directory")
+	}
+}
+
+func TestPrepareBoundsOversizedLinesAndPreservesTerminalEventOverTrailingProgress(t *testing.T) {
+	fake := newFakeTool(t)
+	fake.write("status.json", status(model(testModel, "absent")))
+	oversizedNoise := json.RawMessage(`"` + strings.Repeat("x", maxPrepareLineBytes+4096) + `"`)
+	fake.script("download", fakeScript{Lines: []fakeLine{
+		{Line: oversizedNoise},
+		{Line: json.RawMessage(`{"schema":"localmodels.library-event/v1","event":"progress","phase":"download","done":500,"total":1000}`)},
+		{Line: json.RawMessage(`{"schema":"localmodels.library-event/v1","event":"result","ok":true,"model":{"id":"` + testModel + `","state":"loaded","pi_model":"localmodels-lib/Qwen"}}`)},
+		// Trailing progress event after terminal result must never clobber the result.
+		{Line: json.RawMessage(`{"schema":"localmodels.library-event/v1","event":"progress","phase":"verify","done":1000,"total":1000}`)},
+	}})
+	var out bytes.Buffer
+	if err := Prepare(context.Background(), fake.tool, setupEnv(), testModel, PrepareOptions{}, &out); err != nil {
+		t.Fatalf("prepare failed despite valid result after oversized line and trailing progress: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), `"event":"result"`) || !strings.Contains(out.String(), `"ok":true`) {
+		t.Fatalf("missing result event: %s", out.String())
+	}
+
+	// Trailing progress after an error event must also preserve the structured error code.
+	fake = newFakeTool(t)
+	fake.write("status.json", status(model(testModel, "idle")))
+	fake.script("load", fakeScript{
+		Exit: 1,
+		Lines: []fakeLine{
+			{Line: json.RawMessage(`{"schema":"localmodels.library-event/v1","event":"error","ok":false,"code":"LOAD_NO_ROOM","pool":"gpu:0","free_bytes":100,"need_bytes":500,"detail":"not enough VRAM"}`)},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-event/v1","event":"progress","phase":"load","done":0,"total":1}`)},
+		},
+	})
+	out.Reset()
+	err := Prepare(context.Background(), fake.tool, setupEnv(), testModel, PrepareOptions{}, &out)
+	if err == nil || !strings.Contains(out.String(), `"code":"LOAD_NO_ROOM"`) || !strings.Contains(out.String(), `"requiredBytes":500`) {
+		t.Fatalf("expected LOAD_NO_ROOM + gpuMemory preserved, got err=%v out=%s", err, out.String())
+	}
+}
+
+func TestCheckSetupModelAndPrepareReportCancellation(t *testing.T) {
+	fake := newFakeTool(t)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	doc, err := CheckSetupModel(cancelled, fake.tool, setupEnv(), "qwen3-4b:Q4_K_M", true)
+	if !errors.Is(err, context.Canceled) || doc.OK || doc.Code != "CANCELLED" {
+		t.Fatalf("cancelled check = %+v err=%v", doc, err)
+	}
+
+	// finishPinnedPlan must also surface cancellation instead of returning OK:true, err:nil.
+	pinnedDoc, pinnedErr := finishPinnedPlan(cancelled, fake.tool, setupEnv(), "qwen3-4b", "Q4_K_M", fake.tool.BaseDirectory, true, filepath.Join(t.TempDir(), "plan.json"), "qwen3-4b:Q4_K_M", nil)
+	if !errors.Is(pinnedErr, context.Canceled) || pinnedDoc.OK || pinnedDoc.Code != "CANCELLED" {
+		t.Fatalf("cancelled pinned check = %+v err=%v", pinnedDoc, pinnedErr)
+	}
+
+	// Prepare cancelled while waiting for the offline lifecycle lock emits CANCELLED.
+	unlock, lockErr := AcquireOfflineLifecycleLock(context.Background(), fake.tool.StateDirectory)
+	if lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	defer unlock()
+	lockCtx, lockCancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer lockCancel()
+	var out bytes.Buffer
+	err = Prepare(lockCtx, fake.tool, setupEnv(), testModel, PrepareOptions{}, &out)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(out.String(), `"code":"CANCELLED"`) {
+		t.Fatalf("cancelled lock-wait prepare = err=%v out=%s", err, out.String())
+	}
+}
+
+func TestPrepareSerializesConcurrentInvocations(t *testing.T) {
+	fake := newFakeTool(t)
+	fake.write("status.json", status(model(testModel, "idle")))
+	fake.script("load", fakeScript{
+		Lines: []fakeLine{
+			{DelayMS: 60, Line: json.RawMessage(`{"schema":"localmodels.library-event/v1","event":"progress","phase":"load","done":1,"total":2}`)},
+			{Line: json.RawMessage(`{"schema":"localmodels.library-event/v1","event":"result","ok":true,"model":{"id":"` + testModel + `","state":"loaded","pi_model":"localmodels-lib/Qwen"}}`)},
+		},
+		StatusAfter: statusJSON(model(testModel, "loaded")),
+	})
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var out bytes.Buffer
+			errs <- Prepare(context.Background(), fake.tool, setupEnv(), testModel, PrepareOptions{}, &out)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent prepare error: %v", err)
+		}
+	}
+	// Because Prepare holds AcquireOfflineLifecycleLock, the second caller sees
+	// status="loaded" after the first finishes, so load runs only once.
+	if loads := callsWithPrefix(fake, "load "); len(loads) != 1 {
+		t.Fatalf("expected serialized prepare to run load once, got %d: %v", len(loads), loads)
 	}
 }
 

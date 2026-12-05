@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -82,6 +83,21 @@ func TestSetupCLIRejectsRelativeDaemonStateDir(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), localmodelsPrepareSchema()) {
 		t.Fatalf("wrong schema: %s", out.String())
+	}
+	var ev localmodels.PrepareEvent
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &ev); err != nil {
+		t.Fatalf("prepare CLI error must be valid PrepareEvent JSON: %v (%s)", err, out.String())
+	}
+	if ev.Event != "error" || ev.Code != "INVALID_ARGUMENTS" || !strings.Contains(ev.Detail, "absolute path") {
+		t.Fatalf("unexpected PrepareEvent error payload: %+v", ev)
+	}
+}
+
+func TestReorderSetupArgsPreservesDoubleDash(t *testing.T) {
+	got := reorderSetupArgs([]string{"--state-dir", "/abs/state", "--", "-weird-model"})
+	want := []string{"--state-dir", "/abs/state", "--", "-weird-model"}
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+		t.Fatalf("reorderSetupArgs = %#v, want %#v", got, want)
 	}
 }
 

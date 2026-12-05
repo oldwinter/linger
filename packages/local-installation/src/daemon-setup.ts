@@ -24,7 +24,7 @@ export interface DaemonSetupRun {
       signal?: AbortSignal;
       timeoutMs?: number;
       idleTimeoutMs?: number;
-      onOutput?: (chunk: string) => void;
+      onOutput?: (chunk: string, stream?: "stdout" | "stderr") => void;
       capture?: boolean;
     },
   ): Promise<{ stdout: string; stderr: string; code: number }>;
@@ -44,7 +44,7 @@ export interface DaemonSetupOptions {
   readonly onEvent?: (event: InstallerEvent) => void;
   readonly timeoutMs?: number;
   readonly idleTimeoutMs?: number;
-  readonly onOutput?: (chunk: string) => void;
+  readonly onOutput?: (chunk: string, stream?: "stdout" | "stderr") => void;
   readonly capture?: boolean;
 }
 
@@ -116,23 +116,112 @@ export async function runDaemonSetup(
   return result;
 }
 
+const MAX_JSONL_LINE_LENGTH = 131_072;
+
+const SETUP_VALUE_FLAGS = new Set([
+  "--state-dir",
+  "--base-dir",
+  "--python",
+  "--module-dir",
+  "--daemon-state-dir",
+  "--config",
+]);
+
+/**
+ * Splits chunked process output into complete `\n`-delimited lines while
+ * ignoring interleaved `stderr` chunks and bounding any single unterminated
+ * line so oversized non-newline output cannot exhaust memory or drop valid
+ * JSONL lines.
+ */
+export function createJsonlLineBuffer(
+  onLine: (line: string) => void,
+  maxLineLength = MAX_JSONL_LINE_LENGTH,
+): {
+  push: (chunk: string, stream?: "stdout" | "stderr") => void;
+  flush: () => void;
+} {
+  let buffer = "";
+  let dropping = false;
+  return {
+    push(chunk: string, stream?: "stdout" | "stderr") {
+      if (stream === "stderr" || !chunk) return;
+      let start = 0;
+      for (;;) {
+        const newline = chunk.indexOf("\n", start);
+        if (newline < 0) break;
+        if (dropping) {
+          dropping = false;
+          buffer = "";
+        } else {
+          const piece = chunk.slice(start, newline);
+          if (buffer.length + piece.length <= maxLineLength) {
+            onLine(buffer + piece);
+          }
+          buffer = "";
+        }
+        start = newline + 1;
+      }
+      const tail = start > 0 ? chunk.slice(start) : chunk;
+      if (!tail || dropping) return;
+      if (buffer.length + tail.length > maxLineLength) {
+        dropping = true;
+        buffer = "";
+        return;
+      }
+      buffer += tail;
+    },
+    flush() {
+      if (!dropping && buffer.trim()) {
+        onLine(buffer);
+      }
+      buffer = "";
+      dropping = false;
+    },
+  };
+}
+
 // Every flag, including path flags, precedes the model id. Go's flag parser
 // stops at the first positional argument.
 function setupCommand(args: string[], tail: string[]): string[] {
   const command = args[0] ?? "localmodels";
   const flags: string[] = [];
   const positionals: string[] = [];
-  for (const arg of args.slice(1)) {
-    if (arg.startsWith("-")) flags.push(arg);
-    else positionals.push(arg);
+  const rest = args.slice(1);
+  let sawDoubleDash = false;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i]!;
+    if (arg === "--") {
+      sawDoubleDash = true;
+      positionals.push(...rest.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith("-") && arg !== "-") {
+      flags.push(arg);
+      if (
+        !arg.includes("=") &&
+        SETUP_VALUE_FLAGS.has(arg) &&
+        i + 1 < rest.length
+      ) {
+        flags.push(rest[++i]!);
+      }
+    } else {
+      positionals.push(arg);
+    }
   }
-  return ["localmodels", command, ...flags, ...tail, ...positionals];
+  return [
+    "localmodels",
+    command,
+    ...flags,
+    ...tail,
+    ...(sawDoubleDash ? ["--"] : []),
+    ...positionals,
+  ];
 }
 
 export function parseSetupInspect(
   stdout: string,
 ): DaemonSetupInspectPayload | undefined {
-  const value = lastJson(stdout);
+  const value = parseLastJsonObject(stdout);
   if (!value || value.schema !== SETUP_INSPECT_SCHEMA) return undefined;
   return {
     ok: value.ok === true,
@@ -155,13 +244,26 @@ export function parseSetupInspect(
   };
 }
 
-function lastJson(stdout: string): Record<string, unknown> | undefined {
-  const trimmed = stdout.trim();
+export function parseLastJsonObject(
+  stdout: string | undefined,
+): Record<string, unknown> | undefined {
+  const trimmed = stdout?.trim();
   if (!trimmed) return undefined;
   try {
     const value = JSON.parse(trimmed) as unknown;
     return record(value);
   } catch {
+    const lines = trimmed.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const candidate = lines[i]!.trim();
+      if (!candidate.startsWith("{")) continue;
+      try {
+        const parsed = record(JSON.parse(candidate));
+        if (parsed) return parsed;
+      } catch {
+        // Keep scanning upward past trailing non-JSON diagnostic noise.
+      }
+    }
     const start = trimmed.lastIndexOf("\n{");
     if (start < 0) return undefined;
     try {

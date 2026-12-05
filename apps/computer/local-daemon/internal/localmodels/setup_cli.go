@@ -42,9 +42,10 @@ func SetupCheckSchemaName() string { return setupCheckSchema }
 func PrepareEventSchemaName() string { return prepareEventSchema }
 
 const (
-	maxSetupBytes   = 8 << 20
-	preparePollGap  = 500 * time.Millisecond
-	prepareLoadWait = 10 * time.Minute
+	maxSetupBytes       = 8 << 20
+	maxPrepareLineBytes = 1 << 20
+	preparePollGap      = 500 * time.Millisecond
+	prepareLoadWait     = 10 * time.Minute
 )
 
 // SetupInspectOptions configures one stateless setup inspection.
@@ -228,12 +229,17 @@ func CheckSetupModel(ctx context.Context, tool Tool, environment map[string]stri
 	out := filepath.Join(dir, "plan.json")
 	first, ferr := runStackPlan(ctx, tool, environment, id, "", tool.BaseDirectory, shareGPU, out)
 	if ferr != nil {
+		if ctx.Err() != nil {
+			doc.Code = "CANCELLED"
+			doc.Error = &SetupCLIError{Code: "CANCELLED", Message: "Model check was cancelled."}
+			return doc, ctx.Err()
+		}
 		doc.Code = CodeToolFailed
 		doc.Error = &SetupCLIError{Code: CodeToolFailed, Message: "Could not price the local model."}
 		return doc, ferr
 	}
 	if first.exitCode == 0 {
-		raw, readErr := os.ReadFile(out)
+		raw, readErr := readBounded(out, maxSetupBytes)
 		state := inspectPlan(raw, id, quant)
 		if readErr != nil || state == "id_mismatch" {
 			doc.Fits = false
@@ -274,19 +280,31 @@ func Prepare(ctx context.Context, tool Tool, environment map[string]string, mode
 	if !tool.installed() {
 		return writePrepareError(w, CodeToolNotInstalled, "The localmodels tool is not installed.", nil)
 	}
+	if ctx.Err() != nil {
+		return writePrepareCancelled(ctx, w)
+	}
 	if err := privatefs.EnsureDir(tool.StateDirectory); err != nil {
 		return writePrepareError(w, CodeToolFailed, "Could not prepare the local model state directory.", nil)
 	}
 	unlock, err := AcquireOfflineLifecycleLock(ctx, tool.StateDirectory)
 	if err != nil {
+		if ctx.Err() != nil {
+			return writePrepareCancelled(ctx, w)
+		}
 		return writePrepareError(w, CodeToolFailed, "Could not acquire the local model lock.", nil)
 	}
 	defer unlock()
 	if err := WaitForExistingInstallerLock(ctx, tool.StateDirectory); err != nil {
+		if ctx.Err() != nil {
+			return writePrepareCancelled(ctx, w)
+		}
 		return writePrepareError(w, CodeToolFailed, "The local model library is still in use by an older installer.", nil)
 	}
 	status, err := readLibraryStatus(ctx, tool, environment)
 	if err != nil {
+		if ctx.Err() != nil {
+			return writePrepareCancelled(ctx, w)
+		}
 		return writePrepareError(w, "LOCAL_MODELS_UNAVAILABLE", "Could not inspect the local model library.", nil)
 	}
 	row := libraryRow(status, modelID)
@@ -300,6 +318,9 @@ func Prepare(ctx context.Context, tool Tool, environment map[string]string, mode
 	case "loading":
 		loaded, waitErr := waitUntilSettled(ctx, tool, environment, modelID)
 		if waitErr != nil {
+			if ctx.Err() != nil {
+				return writePrepareCancelled(ctx, w)
+			}
 			return writePrepareError(w, "LOCAL_MODELS_RECOVERY_REQUIRED", waitErr.Error(), nil)
 		}
 		if loaded == nil {
@@ -322,6 +343,9 @@ func Prepare(ctx context.Context, tool Tool, environment map[string]string, mode
 		}
 		if !isStoppedDownloadCode(code) {
 			if err := unloadModel(ctx, tool, environment, modelID); err != nil {
+				if ctx.Err() != nil {
+					return writePrepareCancelled(ctx, w)
+				}
 				return writePrepareError(w, CodeToolFailed, err.Error(), nil)
 			}
 			return loadAndFinish(ctx, tool, environment, modelID, opts, w)
@@ -499,9 +523,16 @@ func finishPinnedPlan(ctx context.Context, tool Tool, environment map[string]str
 	}
 	pinned, err := runStackPlan(ctx, tool, environment, id, quant, baseDir, shareGPU, out)
 	if err != nil {
+		doc.OK = false
 		doc.Fits = false
+		if ctx.Err() != nil {
+			doc.Code = "CANCELLED"
+			doc.Error = &SetupCLIError{Code: "CANCELLED", Message: "Model check was cancelled."}
+			return doc, ctx.Err()
+		}
 		doc.Code = CodeToolFailed
-		return doc, nil
+		doc.Error = &SetupCLIError{Code: CodeToolFailed, Message: "Could not price the local model."}
+		return doc, err
 	}
 	if pinned.exitCode != 0 {
 		code := planErrorCode(pinned.stdout)
@@ -520,11 +551,11 @@ func finishPinnedPlan(ctx context.Context, tool Tool, environment map[string]str
 		doc.Code = code
 		return doc, nil
 	}
-	raw, readErr := os.ReadFile(out)
+	raw, readErr := readBounded(out, maxSetupBytes)
 	if readErr != nil || inspectPlan(raw, id, quant) != "match" {
 		doc.Fits = false
 		doc.Code = "MODEL_SUBSTITUTED"
-		return doc, nil
+		return doc, nil //nolint:nilerr // unreadable or mismatched plan file normalizes to MODEL_SUBSTITUTED
 	}
 	return checkFromPlan(modelID, raw), nil
 }
@@ -623,6 +654,9 @@ func waitUntilSettled(ctx context.Context, tool Tool, environment map[string]str
 		}
 		status, err := readLibraryStatus(ctx, tool, environment)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			continue
 		}
 		row := libraryRow(status, modelID)
@@ -769,38 +803,64 @@ func streamLibraryAction(ctx context.Context, tool Tool, environment map[string]
 		return nil, writePrepareError(w, CodeToolFailed, "Could not read local model progress.", nil)
 	}
 	defer file.Close()
-	reader := bufio.NewReader(file)
+	reader := bufio.NewReaderSize(file, 64*1024)
 	var pending []byte
+	droppingLine := false
 	var last *PrepareEvent
 	var failureText strings.Builder
 	noteFailure := func(line []byte) {
-		if len(line) == 0 || line[0] == '{' || failureText.Len() > 2000 {
+		const maxFailureBytes = 2000
+		if len(line) == 0 || line[0] == '{' || failureText.Len() >= maxFailureBytes {
 			return
 		}
 		if failureText.Len() > 0 {
 			failureText.WriteByte(' ')
 		}
+		remaining := maxFailureBytes - failureText.Len()
+		if remaining <= 0 {
+			return
+		}
+		if len(line) > remaining {
+			line = line[:remaining]
+		}
 		failureText.Write(line)
 	}
 	take := func(line []byte) {
 		noteFailure(line)
-		if ev, ok := forwardPrepareLine(w, line); ok {
+		if ev, ok := forwardPrepareLine(w, line); ok && (ev.Event == "result" || ev.Event == "error") {
 			copyEv := ev
 			last = &copyEv
 		}
+	}
+	appendPending := func(chunk []byte) {
+		if droppingLine || len(chunk) == 0 {
+			return
+		}
+		if len(pending)+len(chunk) > maxPrepareLineBytes {
+			droppingLine = true
+			pending = pending[:0]
+			return
+		}
+		pending = append(pending, chunk...)
 	}
 	drain := func() {
 		for {
 			if ctx.Err() != nil {
 				return
 			}
-			chunk, readErr := reader.ReadBytes('\n')
-			pending = append(pending, chunk...)
+			chunk, readErr := reader.ReadSlice('\n')
+			appendPending(chunk)
+			if errors.Is(readErr, bufio.ErrBufferFull) {
+				continue
+			}
 			if readErr != nil {
 				return
 			}
-			take(bytes.TrimSpace(pending))
-			pending = nil
+			if !droppingLine {
+				take(bytes.TrimSpace(pending))
+			}
+			pending = pending[:0]
+			droppingLine = false
 		}
 	}
 	cancelled := func() (*PrepareEvent, error) {
@@ -812,10 +872,17 @@ func streamLibraryAction(ctx context.Context, tool Tool, environment map[string]
 	defer ticker.Stop()
 	for {
 		drain()
+		if ctx.Err() != nil {
+			stopChild()
+			<-exited
+			return cancelled()
+		}
 		select {
 		case code := <-exited:
 			drain()
-			take(bytes.TrimSpace(pending))
+			if !droppingLine {
+				take(bytes.TrimSpace(pending))
+			}
 			if ctx.Err() != nil {
 				return cancelled()
 			}
@@ -953,6 +1020,16 @@ func failPrepare(w io.Writer, ev PrepareEvent) error {
 		return errors.New(CodeToolFailed)
 	}
 	return errors.New(ev.Code)
+}
+
+func writePrepareCancelled(ctx context.Context, w io.Writer) error {
+	_ = writePrepareEvent(w, PrepareEvent{
+		Schema: prepareEventSchema,
+		Event:  "error",
+		Code:   "CANCELLED",
+		Detail: "The local model action was cancelled.",
+	})
+	return ctx.Err()
 }
 
 func writePrepareError(w io.Writer, code, detail string, gpu *PrepareGPUMemory) error {

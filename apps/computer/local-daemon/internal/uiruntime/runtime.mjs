@@ -118,6 +118,17 @@ const bridgeBytecode = compiler.compile(`(() => {
   const pasteModifier = isDarwin ? 'cmd' : 'ctrl';
   const windowRowCaches = new Map();
   const appHandleCache = new Map();
+  const MAX_WINDOW_ROW_CACHES = 32;
+  const MAX_APP_HANDLE_CACHES = 64;
+  const setBoundedCache = (cache, key, value, maxSize) => {
+    if (cache.has(key)) cache.delete(key);
+    cache.set(key, value);
+    while (cache.size > maxSize) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  };
   const appHandleLastView = new WeakMap();
   let linuxBringToFrontMethod = null;
   const viewWireText = new WeakMap();
@@ -205,18 +216,32 @@ const bridgeBytecode = compiler.compile(`(() => {
   const clone = value => {
     const text = stringify(value);
     if (text === undefined) return null;
-    if (text.length > maxFrame) {
+    if (utf8ByteLength(text) > maxFrame) {
       resourceFailure = true;
       throw new Error('UI value exceeds byte limit');
     }
     return parse(text);
+  };
+  const isInternalError = error => {
+    try {
+      return Boolean(
+        error &&
+        ((typeof InternalError === 'function' && error instanceof InternalError) ||
+          error.name === 'InternalError'),
+      );
+    } catch {
+      return true;
+    }
   };
   const errorText = error => {
     try {
       const name = error && typeof error.name === 'string' && error.name !== 'Error' ? error.name + ': ' : '';
       return (name + String(error && error.message || error)).slice(0, 8192);
     }
-    catch { return 'UI script failed'; }
+    catch (fmtErr) {
+      if (isInternalError(fmtErr)) resourceFailure = true;
+      return 'UI script failed';
+    }
   };
   const revisions = {browser:0, computer:0};
   let lastPageURL = '';
@@ -300,6 +325,7 @@ const bridgeBytecode = compiler.compile(`(() => {
       return Promise.reject(new Error(failure));
     }
     if (namespace !== 'help') lastHelpValue = undefined;
+    if (namespace === 'browser' && (method === 'navigate' || method === 'navigate_back' || method === 'tabs' || method === 'close')) lastPageURL = '';
     if ((namespace === 'browser' && !(method === 'take_screenshot' && !argumentsValue?.expectedObservation)) || (namespace === 'computer' && !(method === 'get_window_state' && argumentsValue?.include_accessibility_tree === false))) ++revisions[namespace];
     const id = next;
     const promise = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
@@ -512,11 +538,9 @@ const bridgeBytecode = compiler.compile(`(() => {
   const isUnavailableMethodError = error => /UI method is unavailable|not available on Windows|unknown (?:tool|method)/i.test(errorText(error));
   const hasSnapshotBlock = result => {
     if (result?._meta?.hasSnapshot === false) return false;
+    if (!Array.isArray(result?.content)) return false;
     if (result?._meta?.hasSnapshot === true && result?._meta?.ariaEmpty === true) return true;
-    return Boolean(
-      Array.isArray(result?.content) &&
-      result.content.some(p => p && p.type === 'text' && findLastSnapshotYaml(normalizeLF(p.text)) !== null)
-    );
+    return result.content.some(p => p && p.type === 'text' && findLastSnapshotYaml(normalizeLF(p.text)) !== null);
   };
   const coerceScalarText = (raw, errMsg) => {
     if (typeof raw === 'string') return raw;
@@ -857,7 +881,7 @@ const bridgeBytecode = compiler.compile(`(() => {
         }
       }
     }
-    if (!isFullTreeRead || rows.size === 0 || reindexed) {
+    if (!isFullTreeRead || rows.size === 0 || reindexed || result?._meta?.window_closed === true) {
       windowRowCaches.delete(cacheKey);
     } else if (snapshotId) {
       const isFullRead = !(isDiff || isNoChange);
@@ -870,7 +894,7 @@ const bridgeBytecode = compiler.compile(`(() => {
       const canDeliverComplete = Boolean((isFullRead || baselineDelivered || expandedUndelivered) && fitsModelTextCap);
       const deliveryText = canDeliverComplete ? deliveredCandidateText : '';
       const deliveredToModel = Boolean(isNoChange && baselineDelivered);
-      windowRowCaches.set(cacheKey, { snapshotId, rows: new Map(rows), deliveredToModel, canDeliverComplete, deliveryText, unchangedFrom: new Set(unchangedFrom), fullText: nextFullText, headerLine: nextHeaderLine });
+      setBoundedCache(windowRowCaches, cacheKey, { snapshotId, rows: new Map(rows), deliveredToModel, canDeliverComplete, deliveryText, unchangedFrom: new Set(unchangedFrom), fullText: nextFullText, headerLine: nextHeaderLine }, MAX_WINDOW_ROW_CACHES);
     }
     return { snapshotId, rows, baselineMismatch: false, reindexed, unchangedFrom, expandedText, fullText: nextFullText, priorDelivered: prevDelivered };
   };
@@ -947,7 +971,7 @@ const bridgeBytecode = compiler.compile(`(() => {
   const makeUI = owner => {
     const b = namespace(owner, 'browser');
     const c = namespace(owner, 'computer');
-    const textOf = result => result.content.filter(part => part.type === 'text').map(part => part.text).join('\\n');
+    const textOf = result => (Array.isArray(result?.content) ? result.content : []).filter(part => part && part.type === 'text' && typeof part.text === 'string').map(part => part.text).join('\\n');
     const NON_EDITABLE_PAGE_ROLES = new Set(['separator', 'img', 'progressbar']);
     const POPUP_ITEM_ROLES = new Set([
       'option', 'listbox', 'menu', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'treeitem',
@@ -1024,6 +1048,7 @@ const bridgeBytecode = compiler.compile(`(() => {
       throw new Error('Ref ' + normalized + ' is not in the current snapshot; observe again or copy a ref from v.text.');
     };
     const pageViewInlineRows = new WeakMap();
+    const pageViewAriaEmpty = new WeakMap();
     const parseWaitForTarget = targetOrPredicate => {
       if (typeof targetOrPredicate === 'number' && Number.isFinite(targetOrPredicate) && targetOrPredicate > 0) {
         return { mode: 'delay', delayMs: Math.max(50, Math.min(5000, Math.round(targetOrPredicate))), fn: null, textNeedle: '', roleWanted: '', nameWanted: undefined, gone: false, requireEnabled: false, desc: targetOrPredicate + 'ms' };
@@ -1177,6 +1202,9 @@ const bridgeBytecode = compiler.compile(`(() => {
         if (surfaceKind === 'page') {
           if (typeof view?.text !== 'string') return 'empty page snapshot';
           const inlineRows = pageViewInlineRows.get(view);
+          if (pageViewAriaEmpty.get(view) === true && !(Array.isArray(inlineRows) && inlineRows.length > 0)) {
+            return 'empty page snapshot';
+          }
           if (countSnapshotElementLines(view.text) === 0 && !(Array.isArray(inlineRows) && inlineRows.length > 0)) {
             return 'empty page snapshot';
           }
@@ -1293,7 +1321,7 @@ const bridgeBytecode = compiler.compile(`(() => {
         const pending = b.take_screenshot({type: 'png', expectedObservation});
         const nextRevision = revisions.browser;
         const frame = await pending;
-        if (nextRevision !== revisions.browser || !frame._meta?.viewportObservation || !frame.content.some(p => p.type === 'image'))
+        if (nextRevision !== revisions.browser || !frame?._meta?.viewportObservation || !Array.isArray(frame?.content) || !frame.content.some(p => p && p.type === 'image'))
           throw new Error('Viewport capture unavailable; observe again');
         const nextSnapshot = {...snapshot, _meta: {...snapshot._meta, viewportObservation: frame._meta.viewportObservation}};
         return Object.freeze({...frame, ...buildPageView(nextSnapshot, nextRevision, ui)});
@@ -1473,6 +1501,9 @@ const bridgeBytecode = compiler.compile(`(() => {
       if (Array.isArray(snapshot?._meta?.inlineGenericRows)) {
         pageViewInlineRows.set(pageView, snapshot._meta.inlineGenericRows);
       }
+      if (snapshot?._meta?.ariaEmpty === true) {
+        pageViewAriaEmpty.set(pageView, true);
+      }
       return pageView;
     };
     let ui;
@@ -1521,13 +1552,18 @@ const bridgeBytecode = compiler.compile(`(() => {
         // returned no snapshot block or the browser revision advanced.
         const canReuseNav = Boolean(navResult && navRevision === revisions.browser && hasSnapshotBlock(navResult));
         let view = canReuseNav ? buildPageView(navResult, navRevision, ui) : await read();
-        const needsHydration = canReuseNav && navResult?._meta?.ariaEmpty === true
+        const needsHydration = pageViewAriaEmpty.get(view) === true
           ? true
           : needsSPAHydrationRetry(view.text);
         if (didNavigateHTTP && !view._meta?.bot_wall?.detected && needsHydration) {
           try {
             await b.wait_for({time: 0.2});
-          } catch {}
+          } catch (waitErr) {
+            if (!isUnavailableMethodError(waitErr)) {
+              lastPageURL = '';
+              throw waitErr;
+            }
+          }
           view = await read();
         }
         return view;
@@ -1913,7 +1949,7 @@ const bridgeBytecode = compiler.compile(`(() => {
               return view(result, revision, parseLinuxNativeView(parts[linuxIndex].text));
             }
           }
-          if (!isFullTreeRead) windowRowCaches.delete(cacheKey);
+          if (!isFullTreeRead || result?._meta?.window_closed === true) windowRowCaches.delete(cacheKey);
           if (isActionResult || result?._meta?.window_closed === true) {
             syncAppHandleCacheFromWindowResult(pid, window_id, result, '');
           }
@@ -2720,7 +2756,7 @@ const bridgeBytecode = compiler.compile(`(() => {
       const hasUrls = Array.isArray(options.urls) && options.urls.length > 0;
       const saveAppCache = () => {
         if (!hasUrls && pid > 0 && currentWindowId > 0) {
-          appHandleCache.set(targetLower, {pid, windowId: currentWindowId, modalWindowId, pendingModalWindowId});
+          setBoundedCache(appHandleCache, targetLower, {pid, windowId: currentWindowId, modalWindowId, pendingModalWindowId}, MAX_APP_HANDLE_CACHES);
         }
       };
       const discoverApp = async () => {
@@ -3626,7 +3662,7 @@ const bridgeBytecode = compiler.compile(`(() => {
     },
     emit(value) {
       if (owner !== epoch || !active || completed) throw new Error('UI execution is not active');
-      const copy = clone(value), size = stringify(copy).length;
+      const copy = clone(value), size = utf8ByteLength(stringify(copy));
       if (outputSize + size > maxOutput) {
         failure = 'UI output exceeds byte limit'; resourceFailure = true; throw new Error(failure);
       }
@@ -3662,13 +3698,16 @@ const bridgeBytecode = compiler.compile(`(() => {
       execSleepCount = 0; execSleepTotalMs = 0;
       completed = false; failure = ''; resourceFailure = false; finalValue = undefined; lastHelpValue = undefined; active = true;
       fn(makeUI(++epoch)).then(value => { finalValue = value; completed = true; }, error => {
+        if (isInternalError(error)) {
+          resourceFailure = true;
+        }
         const text = errorText(error);
         if (
           text === 'UI call limit exceeded' ||
           text === 'UI sleep budget exceeded' ||
           text === 'UI output exceeds byte limit' ||
           text === 'UI value exceeds byte limit' ||
-          text.startsWith('InternalError: out of memory')
+          text.startsWith('InternalError:')
         ) {
           resourceFailure = true;
         }
@@ -3690,7 +3729,7 @@ const bridgeBytecode = compiler.compile(`(() => {
     drain() {
       if (failure) {
         const errText = failure;
-        const settled = !resourceFailure && !errText.startsWith('InternalError: out of memory') && pending.size === 0 && queue.length === 0;
+        const settled = !resourceFailure && !errText.startsWith('InternalError:') && pending.size === 0 && queue.length === 0;
         const out = outputs;
         lastHelpValue = undefined;
         if (settled) {
@@ -3718,8 +3757,9 @@ const bridgeBytecode = compiler.compile(`(() => {
         }
         const value = clone(resolvedFinal);
         const serializedValue = stringify(value);
-        if (outputSize + serializedValue.length > maxOutput) throw new Error('UI output exceeds byte limit');
-        const serializedOutputs = outputs.length > 0 ? stringify(outputs) : '';
+        if (outputSize + utf8ByteLength(serializedValue) > maxOutput) throw new Error('UI output exceeds byte limit');
+        const out = outputs;
+        const serializedOutputs = out.length > 0 ? stringify(out) : '';
         const valueFitsModelCap =
           (typeof value !== 'string' || utf8ByteLength(value) <= maxReturnedText) &&
           !(value && typeof value === 'object' && typeof value.text === 'string' && utf8ByteLength(value.text) > maxReturnedText);
@@ -3734,9 +3774,13 @@ const bridgeBytecode = compiler.compile(`(() => {
             entry.deliveredToModel = true;
           }
         }
+        finalValue = undefined;
+        outputs = [];
+        outputSize = 0;
+        consoleBytes = 0;
         lastHelpValue = undefined;
         active = false;
-        return stringify({ type: 'done', value, output: outputs, human_session: humanPageSession });
+        return stringify({ type: 'done', value, output: out, human_session: humanPageSession });
       }
       if (queue.length) return stringify(arrayShift.call(queue));
       return '';
@@ -3878,9 +3922,23 @@ function pump() {
   if (message.type === "call") waiting = message.id;
   else if (message.type === "done") {
     active = false;
+    clearSleepTimer();
     if ("human_session" in message) {
       persistedHumanSession = message.human_session || null;
       delete message.human_session;
+    }
+    if (message.settled === true) {
+      try {
+        if (typeof guest?.runGC === "function") guest.runGC();
+        if (typeof guest?.getMemoryUsage === "function") {
+          const usage = guest.getMemoryUsage();
+          if (usage && usage.mallocSize >= limits.heapBytes * 0.8) {
+            delete message.settled;
+          }
+        }
+      } catch {
+        delete message.settled;
+      }
     }
     if (typeof message.error === "string") {
       message.error = annotateGuestError(message.error);

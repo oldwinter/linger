@@ -1215,3 +1215,53 @@ test("prepareLocalModels emits a runtime stage running event before invoking loc
   expect(outcome).toBeUndefined();
   expect(sawRunningBeforePrepare).toBe(true);
 });
+
+test("prepareLocalModels ignores interleaved stderr chunks and oversized non-JSONL lines during prepare", async () => {
+  const f = await fixture([
+    { id: MODEL_ID, pi_model: PI_MODEL, state: "idle" },
+  ]);
+  const first = await prepareLocalModels(f.instance, f.options, {
+    runLocalModelsDaemon: f.call,
+  });
+  const planId = (first?.details as { localModelsPlan: { planId: string } })
+    .localModelsPlan.planId;
+
+  const outcome = await prepareLocalModels(
+    f.instance,
+    { ...f.options, localModelsApproval: planId },
+    {
+      runLocalModelsDaemon: async (executable, args, runOptions) => {
+        if (args[1] !== "prepare") {
+          return f.call(executable, args, runOptions);
+        }
+        const resultLine = JSON.stringify({
+          schema: "linger.localmodels-prepare/v1",
+          event: "result",
+          ok: true,
+          state: "loaded",
+          downloaded: true,
+          pi_model: "localmodels-lib/UpdatedModel",
+        });
+        runOptions.onOutput?.(`${"z".repeat(200_000)}\n`, "stdout");
+        runOptions.onOutput?.(resultLine.slice(0, 40), "stdout");
+        runOptions.onOutput?.(
+          "2026/12/05 WARN local_models.installer_lock phase=skipped\n",
+          "stderr",
+        );
+        runOptions.onOutput?.(`${resultLine.slice(40)}\n`, "stdout");
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    },
+  );
+  expect(outcome).toBeUndefined();
+  const saved = JSON.parse(
+    await readFile(
+      path.join(f.home, "runtime", "localmodels", "plan.json"),
+      "utf8",
+    ),
+  ) as { approved?: boolean; pi_model?: string };
+  expect(saved).toMatchObject({
+    approved: true,
+    pi_model: "localmodels-lib/UpdatedModel",
+  });
+});

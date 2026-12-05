@@ -5,6 +5,7 @@ import {
   isLocalModelId,
 } from "@linger/service-kit/local-model-id";
 import {
+  parseLastJsonObject,
   parseSetupInspect,
   runDaemonSetup,
   SETUP_CHECK_SCHEMA,
@@ -553,9 +554,13 @@ export async function checkSetupModel(
       ? { daemonStateDirectory: options.daemonStateDirectory }
       : {}),
     timeoutMs: 60000,
+  }).catch((error: unknown) => {
+    options.signal?.throwIfAborted();
+    if (error instanceof Error && error.name === "AbortError") throw error;
+    return undefined;
   });
   options.signal?.throwIfAborted();
-  const parsed = record(parseDaemonJson(result?.stdout));
+  const parsed = parseLastJsonObject(result?.stdout);
   if (!parsed || parsed.schema !== SETUP_CHECK_SCHEMA) {
     return { library, fits: false, code: "PLAN_FAILED" };
   }
@@ -613,13 +618,4 @@ async function readDaemonSetupPayload(
   });
   options.signal?.throwIfAborted();
   return parseSetupInspect(result?.stdout ?? "");
-}
-
-function parseDaemonJson(stdout: string | undefined): unknown {
-  if (!stdout?.trim()) return undefined;
-  try {
-    return JSON.parse(stdout.trim());
-  } catch {
-    return undefined;
-  }
 }

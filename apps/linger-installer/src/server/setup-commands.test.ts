@@ -494,3 +494,52 @@ it("retries a busy model library and reports a failed download", async () => {
   });
   expect(calls).toBe(2);
 });
+
+it("preserves JSONL events across >128KB chunks and ignores interleaved stderr in downloadLocalModel", async () => {
+  const lines: Record<string, unknown>[] = [];
+  const runDaemon = vi.fn(
+    async (
+      _exec: string,
+      _args: string[],
+      options: {
+        onOutput?: (chunk: string, stream?: "stdout" | "stderr") => void;
+      },
+    ) => {
+      const errorLine = JSON.stringify({
+        schema: "linger.localmodels-prepare/v1",
+        event: "error",
+        code: "DISK_INSUFFICIENT",
+        detail: "Need more disk space",
+      });
+      // Emit >128KB in a single chunk with the structured error near the start,
+      // followed by many progress lines and interleaved stderr.
+      const paddingProgress = Array.from({ length: 1600 }, (_, i) =>
+        JSON.stringify({
+          schema: "linger.localmodels-prepare/v1",
+          event: "progress",
+          phase: "download",
+          done: i,
+          total: 2000,
+        }),
+      ).join("\n");
+      expect(paddingProgress.length).toBeGreaterThan(128_000);
+      options.onOutput?.(errorLine.slice(0, 32), "stdout");
+      options.onOutput?.("INFO installer_lock idle\n", "stderr");
+      options.onOutput?.(
+        `${errorLine.slice(32)}\n${paddingProgress}\n`,
+        "stdout",
+      );
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  );
+  const outcome = await downloadLocalModel("/home", "qwen3-8b:Q4_K_M", {
+    signal: new AbortController().signal,
+    write: (line) => lines.push(line),
+    runDaemon,
+  });
+  expect(outcome).toEqual({
+    state: "failed",
+    code: "DISK_INSUFFICIENT",
+    message: "Need more disk space",
+  });
+});

@@ -100,7 +100,7 @@ func runLocalModelsPrepareCLI(ctx context.Context, args []string, environment ma
 		return code
 	}
 	fenced := false
-	if paths.daemonStateDir != "" && tool.StateDirectory != "" {
+	if ctx.Err() == nil && paths.daemonStateDir != "" && tool.StateDirectory != "" {
 		if owns, _ := daemonOwnsLocalModels(ctx, paths.daemonStateDir, tool.StateDirectory); owns {
 			fenced = true
 		}
@@ -131,9 +131,11 @@ func bindSetupPaths(flags *flag.FlagSet, paths *setupCLIPaths) {
 func reorderSetupArgs(args []string) []string {
 	flags := make([]string, 0, len(args))
 	positionals := make([]string, 0, 1)
+	sawDoubleDash := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
+			sawDoubleDash = true
 			positionals = append(positionals, args[i+1:]...)
 			break
 		}
@@ -149,6 +151,9 @@ func reorderSetupArgs(args []string) []string {
 			continue
 		}
 		positionals = append(positionals, arg)
+	}
+	if sawDoubleDash {
+		flags = append(flags, "--")
 	}
 	return append(flags, positionals...)
 }
@@ -257,6 +262,11 @@ func emitSetupDocument(stdout io.Writer, asJSON bool, doc any, err error) int {
 
 func writeSetupCLIError(stdout io.Writer, asJSON bool, schema, message string) {
 	if asJSON {
+		if schema == localmodels.PrepareEventSchemaName() {
+			if writePrepareCLIError(stdout, "INVALID_ARGUMENTS", message) == nil {
+				return
+			}
+		}
 		encoded, err := json.Marshal(map[string]any{
 			"schema": schema,
 			"ok":     false,
