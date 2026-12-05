@@ -5,6 +5,7 @@
  */
 export interface TimelapseThemePalette {
   readonly isDark: boolean;
+  readonly avatarInitialForeground: string;
   readonly canvas: string;
   readonly surface: string;
   readonly surfaceSoft: string;
@@ -75,6 +76,9 @@ export function readTimelapseThemePalette(
   const primaryFgTriplet = isDark ? "60 4.8% 8.2%" : "0 0% 100%";
 
   return {
+    // Curated mascot avatar backgrounds are saturated dark/mid tones in both themes,
+    // so crisp white guarantees AA/AAA initial legibility in Town Light and Town Dark.
+    avatarInitialForeground: "hsl(0 0% 100%)",
     border: readToken(
       styles,
       "--app-border",

@@ -115,8 +115,46 @@ export function buildTimelapseMetricItems(
   return items;
 }
 
+export interface SampleTimelapseCopy {
+  readonly architectName: string;
+  readonly reviewerName: string;
+  readonly builderName: string;
+  readonly lookAroundLabel: string;
+  readonly lookAroundRedacted: string;
+  readonly handoffLabel: string;
+  readonly handoffRedacted: string;
+  readonly workingLabel: string;
+  readonly workingRedacted: string;
+  readonly compactingLabel: string;
+  readonly compactingRedacted: string;
+  readonly quotaLabel: string;
+  readonly quotaRedacted: string;
+  readonly doneLabel: string;
+  readonly doneRedacted: string;
+}
+
+const DEFAULT_SAMPLE_COPY: SampleTimelapseCopy = {
+  architectName: "Architect",
+  builderName: "Builder",
+  compactingLabel: "Compacted session context window",
+  compactingRedacted: "Compacted workspace context cleanly",
+  doneLabel: "Finished overnight checks cleanly",
+  doneRedacted: "Completed overnight verification pass",
+  handoffLabel: "Handed off build checklist to Reviewer",
+  handoffRedacted: "Handed off task packet to teammate",
+  lookAroundLabel: "Scanned main workspace for regressions",
+  lookAroundRedacted: "Completed read-only Look Around sweep",
+  quotaLabel: "Paused briefly for provider quota window",
+  quotaRedacted: "Waited in night-light quota cooldown",
+  reviewerName: "Reviewer",
+  workingLabel: "Verified unit checks and patch integrity",
+  workingRedacted: "Verified test suite and patch checks",
+};
+
 /** Sample layout fixture shown only when the user opts into layout preview on an empty night. */
-export function createSampleTimelapseData(): LiveStudioTimelapseResponse {
+export function createSampleTimelapseData(
+  copy: SampleTimelapseCopy = DEFAULT_SAMPLE_COPY,
+): LiveStudioTimelapseResponse {
   const end = new Date();
   const start = new Date(end.getTime() - 6 * 60 * 60 * 1_000);
   const at = (ratio: number) =>
@@ -129,63 +167,63 @@ export function createSampleTimelapseData(): LiveStudioTimelapseResponse {
       {
         actor_id: "sample-architect",
         avatar_key: "figure:fox:356B70",
-        display_name: "Architect",
+        display_name: copy.architectName,
         event_kind: "look_around",
         id: "sample-1",
-        label: "Scanned main workspace for regressions",
+        label: copy.lookAroundLabel,
         occurred_at: at(0.12),
-        redacted_label: "Completed read-only Look Around sweep",
+        redacted_label: copy.lookAroundRedacted,
       },
       {
         actor_id: "sample-architect",
         avatar_key: "figure:fox:356B70",
-        display_name: "Architect",
+        display_name: copy.architectName,
         event_kind: "handoff",
         id: "sample-2",
-        label: "Handed off build checklist to Reviewer",
+        label: copy.handoffLabel,
         occurred_at: at(0.28),
-        redacted_label: "Handed off task packet to teammate",
+        redacted_label: copy.handoffRedacted,
         target_actor_id: "sample-reviewer",
       },
       {
         actor_id: "sample-reviewer",
         avatar_key: "figure:pelican:3D618B",
-        display_name: "Reviewer",
+        display_name: copy.reviewerName,
         event_kind: "working",
         id: "sample-3",
-        label: "Verified unit checks and patch integrity",
+        label: copy.workingLabel,
         occurred_at: at(0.46),
-        redacted_label: "Verified test suite and patch checks",
+        redacted_label: copy.workingRedacted,
       },
       {
         actor_id: "sample-builder",
         avatar_key: "figure:axolotl:4B6188",
-        display_name: "Builder",
+        display_name: copy.builderName,
         event_kind: "compacting",
         id: "sample-4",
-        label: "Compacted session context window",
+        label: copy.compactingLabel,
         occurred_at: at(0.62),
-        redacted_label: "Compacted workspace context cleanly",
+        redacted_label: copy.compactingRedacted,
       },
       {
         actor_id: "sample-builder",
         avatar_key: "figure:axolotl:4B6188",
-        display_name: "Builder",
+        display_name: copy.builderName,
         event_kind: "waiting_quota",
         id: "sample-5",
-        label: "Paused briefly for provider quota window",
+        label: copy.quotaLabel,
         occurred_at: at(0.75),
-        redacted_label: "Waited in night-light quota cooldown",
+        redacted_label: copy.quotaRedacted,
       },
       {
         actor_id: "sample-reviewer",
         avatar_key: "figure:pelican:3D618B",
-        display_name: "Reviewer",
+        display_name: copy.reviewerName,
         event_kind: "done",
         id: "sample-6",
-        label: "Finished overnight checks cleanly",
+        label: copy.doneLabel,
         occurred_at: at(0.92),
-        redacted_label: "Completed overnight verification pass",
+        redacted_label: copy.doneRedacted,
       },
     ],
     redacted: true,
@@ -201,7 +239,7 @@ export function createSampleTimelapseData(): LiveStudioTimelapseResponse {
   };
 }
 
-interface DeskAnchor {
+export interface DeskAnchor {
   readonly actorId: string;
   readonly color: string;
   readonly displayName: string;
@@ -256,20 +294,201 @@ function formatClockLabel(startIso: string, endIso: string, ratio: number) {
   return `${hh}:${mm}`;
 }
 
-function collectDeskAnchors(
+function measureCanvasTextWidth(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  fontSizePx: number,
+): number {
+  const measured = ctx.measureText(text)?.width ?? 0;
+  if (Number.isFinite(measured) && measured > 0) {
+    return measured;
+  }
+  if (text.length === 0) return 0;
+  // Deterministic fallback when headless test stubs return 0 from measureText.
+  let estimated = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    const isWide =
+      (code >= 0x2e80 && code <= 0x9fff) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xff00 && code <= 0xffef);
+    estimated += fontSizePx * (isWide ? 1.0 : 0.56);
+  }
+  return estimated;
+}
+
+/**
+ * Truncates `text` with a trailing ellipsis so its rendered pixel width stays
+ * strictly within `maxWidth` according to `ctx.measureText`.
+ */
+export function truncateTextToWidth(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  fontSizePx = 14,
+): string {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || maxWidth <= 0) return "";
+  if (measureCanvasTextWidth(ctx, trimmed, fontSizePx) <= maxWidth) {
+    return trimmed;
+  }
+  const ellipsis = "…";
+  const chars = [...trimmed];
+  let low = 0;
+  let high = chars.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const candidate = `${chars.slice(0, mid).join("").trimEnd()}${ellipsis}`;
+    if (measureCanvasTextWidth(ctx, candidate, fontSizePx) <= maxWidth) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (low <= 0) return ellipsis;
+  return `${chars.slice(0, low).join("").trimEnd()}${ellipsis}`;
+}
+
+/**
+ * Wraps prose (English words or continuous CJK characters) into at most
+ * `maxLines` lines, strictly bounded by `maxWidth` via `ctx.measureText`.
+ */
+export function wrapTextToLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines: number,
+  fontSizePx = 14,
+): string[] {
+  const normalized = text.trim().replace(/\s+/gu, " ");
+  if (normalized.length === 0 || maxLines <= 0 || maxWidth <= 0) return [];
+  if (
+    maxLines === 1 ||
+    measureCanvasTextWidth(ctx, normalized, fontSizePx) <= maxWidth
+  ) {
+    return [truncateTextToWidth(ctx, normalized, maxWidth, fontSizePx)];
+  }
+
+  const chars = [...normalized];
+  const lines: string[] = [];
+  let cursor = 0;
+
+  while (cursor < chars.length && lines.length < maxLines) {
+    while (cursor < chars.length && chars[cursor] === " ") {
+      cursor += 1;
+    }
+    if (cursor >= chars.length) break;
+
+    const remaining = chars.slice(cursor).join("");
+    if (lines.length === maxLines - 1) {
+      lines.push(truncateTextToWidth(ctx, remaining, maxWidth, fontSizePx));
+      break;
+    }
+    if (measureCanvasTextWidth(ctx, remaining, fontSizePx) <= maxWidth) {
+      lines.push(remaining);
+      break;
+    }
+
+    let end = cursor;
+    let lastBreak = -1;
+    while (end < chars.length) {
+      const candidate = chars.slice(cursor, end + 1).join("");
+      if (measureCanvasTextWidth(ctx, candidate, fontSizePx) > maxWidth) {
+        break;
+      }
+      if (chars[end] === " " || chars[end] === "·" || chars[end] === "，") {
+        lastBreak = end;
+      }
+      end += 1;
+    }
+
+    let splitAt = end;
+    if (splitAt <= cursor) {
+      splitAt = cursor + 1;
+    } else if (lastBreak > cursor && end < chars.length && chars[end] !== " ") {
+      splitAt = chars[lastBreak] === " " ? lastBreak : lastBreak + 1;
+    }
+
+    lines.push(chars.slice(cursor, splitAt).join("").trimEnd());
+    cursor = splitAt;
+  }
+
+  return lines;
+}
+
+/**
+ * Packs metric chips separated by `" · "` into at most `maxLines` lines,
+ * measuring pixel width so `9:16` vertical cards never overflow canvas bounds.
+ */
+export function wrapMetricItemsToLines(
+  ctx: CanvasRenderingContext2D,
+  items: readonly TimelapseMetricItem[],
+  maxWidth: number,
+  maxLines: number,
+  fontSizePx = 13,
+): string[] {
+  if (items.length === 0 || maxLines <= 0 || maxWidth <= 0) return [];
+  const separator = " · ";
+  const lines: string[] = [];
+  let current = "";
+
+  for (let index = 0; index < items.length; index += 1) {
+    const token = items[index]!.text.trim();
+    if (!token) continue;
+    const candidate = current ? `${current}${separator}${token}` : token;
+    if (measureCanvasTextWidth(ctx, candidate, fontSizePx) <= maxWidth) {
+      current = candidate;
+      continue;
+    }
+
+    if (current && lines.length < maxLines - 1) {
+      lines.push(current);
+      current = token;
+      continue;
+    }
+
+    const rest = [current, ...items.slice(index).map((item) => item.text)]
+      .filter((part) => part.trim().length > 0)
+      .join(separator);
+    lines.push(truncateTextToWidth(ctx, rest, maxWidth, fontSizePx));
+    return lines;
+  }
+
+  if (current) {
+    lines.push(truncateTextToWidth(ctx, current, maxWidth, fontSizePx));
+  }
+  return lines;
+}
+
+/**
+ * Resolves workstation desk anchors in two passes so every Agent's true
+ * `display_name` and `avatar_key` always take precedence over an earlier
+ * handoff event's bare `target_actor_id`.
+ */
+export function collectDeskAnchors(
   events: readonly LiveStudioTimelapseEvent[],
   width: number,
   height: number,
   aspectRatio: TimelapseAspectRatio,
 ): DeskAnchor[] {
   const seen = new Map<string, { displayName: string; avatarKey: string }>();
+  // Pass 1: collect all primary event actors with real display names and avatars.
   for (const event of events) {
-    if (!seen.has(event.actor_id)) {
+    const existing = seen.get(event.actor_id);
+    if (!existing) {
       seen.set(event.actor_id, {
         avatarKey: event.avatar_key,
         displayName: event.display_name,
       });
+    } else if (!existing.avatarKey && event.avatar_key) {
+      seen.set(event.actor_id, {
+        avatarKey: event.avatar_key,
+        displayName: event.display_name || existing.displayName,
+      });
     }
+  }
+  // Pass 2: add fallback anchors only for handoff targets that have no events of their own.
+  for (const event of events) {
     if (event.target_actor_id && !seen.has(event.target_actor_id)) {
       seen.set(event.target_actor_id, {
         avatarKey: "",
@@ -515,47 +734,10 @@ export function renderTimelapseFrame(
     const anchors = collectDeskAnchors(events, width, height, aspectRatio);
     const anchorById = new Map(anchors.map((a) => [a.actorId, a]));
 
-    // Draw active handoff paper-plane arc if the current event is a handoff
-    if (activeEvent?.event_kind === "handoff" && activeEvent.target_actor_id) {
-      const from = anchorById.get(activeEvent.actor_id);
-      const to = anchorById.get(activeEvent.target_actor_id);
-      if (from && to) {
-        const localT = clamp01(act2Progress * events.length - activeEventIndex);
-        const ctrlX = (from.x + to.x) / 2;
-        const ctrlY = Math.min(from.y, to.y) - Math.round(68 * scale);
-
-        ctx.save();
-        ctx.setLineDash([6 * scale, 5 * scale]);
-        ctx.strokeStyle = palette.info;
-        ctx.lineWidth = Math.max(1.5, 2 * scale);
-        ctx.beginPath();
-        ctx.moveTo(from.x, from.y);
-        ctx.quadraticCurveTo(ctrlX, ctrlY, to.x, to.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // Minimalist paper plane gliding along quadratic Bezier
-        const u = 1 - localT;
-        const px =
-          u * u * from.x + 2 * u * localT * ctrlX + localT * localT * to.x;
-        const py =
-          u * u * from.y + 2 * u * localT * ctrlY + localT * localT * to.y;
-        const r = Math.round(8 * scale);
-        ctx.fillStyle = palette.info;
-        ctx.beginPath();
-        ctx.moveTo(px + r, py);
-        ctx.lineTo(px - r, py - r * 0.6);
-        ctx.lineTo(px - r * 0.4, py);
-        ctx.lineTo(px - r, py + r * 0.6);
-        ctx.closePath();
-        ctx.fill();
-        ctx.restore();
-      }
-    }
-
-    // Draw each Agent workstation desk
+    // Draw each Agent workstation desk first so handoff arcs fly cleanly above cards
     const deskW = Math.round((isPortrait ? 196 : 210) * scale);
     const deskH = Math.round(92 * scale);
+    const nameFontPx = Math.round(13 * scale);
     for (const anchor of anchors) {
       const isActiveActor = activeEvent?.actor_id === anchor.actorId;
       const dx = anchor.x - deskW / 2;
@@ -579,7 +761,7 @@ export function renderTimelapseFrame(
           : palette.border;
       ctx.stroke();
 
-      // Avatar color square badge with initial glyph
+      // Avatar color square badge with high-contrast white initial glyph
       const avatarSize = Math.round(38 * scale);
       const ax = dx + Math.round(14 * scale);
       const ay = dy + Math.round(14 * scale);
@@ -594,7 +776,7 @@ export function renderTimelapseFrame(
       ctx.fillStyle = anchor.color;
       ctx.fill();
 
-      ctx.fillStyle = palette.primaryForeground;
+      ctx.fillStyle = palette.avatarInitialForeground;
       ctx.font = `600 ${Math.round(16 * scale)}px ${palette.fontSans}`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
@@ -604,14 +786,20 @@ export function renderTimelapseFrame(
         ay + avatarSize / 2,
       );
 
-      // Agent name
+      // Agent name truncated by pixel width with guaranteed clearance for right status icon
       ctx.fillStyle = palette.ink;
-      ctx.font = `600 ${Math.round(13 * scale)}px ${palette.fontSans}`;
+      ctx.font = `600 ${nameFontPx}px ${palette.fontSans}`;
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
+      const nameX = ax + avatarSize + Math.round(10 * scale);
+      const rightStatusReserve = Math.round(36 * scale);
+      const maxNameWidth = Math.max(
+        24,
+        dx + deskW - rightStatusReserve - nameX,
+      );
       ctx.fillText(
-        anchor.displayName.slice(0, 18),
-        ax + avatarSize + Math.round(10 * scale),
+        truncateTextToWidth(ctx, anchor.displayName, maxNameWidth, nameFontPx),
+        nameX,
         ay + Math.round(4 * scale),
       );
 
@@ -688,10 +876,56 @@ export function renderTimelapseFrame(
       ctx.restore();
     }
 
+    // Draw active handoff paper-plane arc ABOVE workstation desks so cards never occlude it
+    if (
+      p < 0.8 &&
+      activeEvent?.event_kind === "handoff" &&
+      activeEvent.target_actor_id
+    ) {
+      const from = anchorById.get(activeEvent.actor_id);
+      const to = anchorById.get(activeEvent.target_actor_id);
+      if (from && to) {
+        const localT = clamp01(act2Progress * events.length - activeEventIndex);
+        const startY = from.y - deskH * 0.25;
+        const endY = to.y - deskH * 0.25;
+        const ctrlX = (from.x + to.x) / 2;
+        const ctrlY = Math.min(startY, endY) - Math.round(86 * scale);
+
+        ctx.save();
+        ctx.setLineDash([6 * scale, 5 * scale]);
+        ctx.strokeStyle = palette.info;
+        ctx.lineWidth = Math.max(1.5, 2 * scale);
+        ctx.beginPath();
+        ctx.moveTo(from.x, startY);
+        ctx.quadraticCurveTo(ctrlX, ctrlY, to.x, endY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Minimalist paper plane gliding along quadratic Bezier above desks
+        const u = 1 - localT;
+        const px =
+          u * u * from.x + 2 * u * localT * ctrlX + localT * localT * to.x;
+        const py =
+          u * u * startY + 2 * u * localT * ctrlY + localT * localT * endY;
+        const r = Math.round(9 * scale);
+        ctx.fillStyle = palette.info;
+        ctx.beginPath();
+        ctx.moveTo(px + r, py);
+        ctx.lineTo(px - r, py - r * 0.6);
+        ctx.lineTo(px - r * 0.4, py);
+        ctx.lineTo(px - r, py + r * 0.6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
     // Bottom ticker (Act 2) OR Dawn Achievement Watermark Bar (Act 3)
     const footerH = Math.round((isPortrait ? 148 : 96) * scale);
     const footerY = height - pad - footerH;
     const footerW = width - pad * 2;
+    const footerPadX = Math.round(18 * scale);
+    const footerInnerW = Math.max(80, footerW - footerPadX * 2);
 
     drawRoundedRect(
       ctx,
@@ -707,58 +941,98 @@ export function renderTimelapseFrame(
     ctx.lineWidth = 1.2;
     ctx.stroke();
 
+    // Measure corner watermark width in landscape so single-row text never collides with it
+    const brandFontPx = Math.round(12 * scale);
+    ctx.font = `600 ${brandFontPx}px ${palette.fontSans}`;
+    const brandReserveW = isPortrait
+      ? 0
+      : Math.ceil(measureCanvasTextWidth(ctx, labels.brandMark, brandFontPx)) +
+        Math.round(18 * scale);
+    const footerLineMaxW = Math.max(80, footerInnerW - brandReserveW);
+
     if (p < 0.8 && activeEvent) {
       const eventText = getTimelapseEventDisplayText(activeEvent, redact);
+      const headerFontPx = Math.round(13 * scale);
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
-      ctx.font = `600 ${Math.round(13 * scale)}px ${palette.fontSans}`;
+      ctx.font = `600 ${headerFontPx}px ${palette.fontSans}`;
       ctx.fillStyle = palette.info;
       ctx.fillText(
-        `${activeEvent.display_name} · ${clockLabel}`,
-        pad + Math.round(18 * scale),
+        truncateTextToWidth(
+          ctx,
+          `${activeEvent.display_name} · ${clockLabel}`,
+          footerInnerW,
+          headerFontPx,
+        ),
+        pad + footerPadX,
         footerY + Math.round(16 * scale),
       );
 
-      ctx.font = `500 ${Math.round(15 * scale)}px ${palette.fontSans}`;
+      const bodyFontPx = Math.round(15 * scale);
+      ctx.font = `500 ${bodyFontPx}px ${palette.fontSans}`;
       ctx.fillStyle = palette.ink;
-      const truncated =
-        eventText.length > (isPortrait ? 38 : 74)
-          ? `${eventText.slice(0, isPortrait ? 37 : 73)}…`
-          : eventText;
-      ctx.fillText(
-        truncated,
-        pad + Math.round(18 * scale),
-        footerY + Math.round(40 * scale),
+      const bodyLines = wrapTextToLines(
+        ctx,
+        eventText,
+        isPortrait ? footerInnerW : footerLineMaxW,
+        isPortrait ? 2 : 1,
+        bodyFontPx,
       );
+      const bodyLineH = Math.round(22 * scale);
+      bodyLines.forEach((line, idx) => {
+        ctx.fillText(
+          line,
+          pad + footerPadX,
+          footerY + Math.round(42 * scale) + idx * bodyLineH,
+        );
+      });
     } else {
       // Act 3 Dawn Freeze Frame: non-zero summary metrics + LingerX corner mark
+      const dawnFontPx = Math.round(15 * scale);
       ctx.textAlign = "left";
       ctx.textBaseline = "top";
-      ctx.font = `600 ${Math.round(15 * scale)}px ${palette.fontSlab}`;
+      ctx.font = `600 ${dawnFontPx}px ${palette.fontSlab}`;
       ctx.fillStyle = palette.ink;
       ctx.fillText(
-        labels.dawnTitle,
-        pad + Math.round(18 * scale),
+        truncateTextToWidth(ctx, labels.dawnTitle, footerInnerW, dawnFontPx),
+        pad + footerPadX,
         footerY + Math.round(16 * scale),
       );
 
-      const metricLine =
-        labels.metrics.length > 0
-          ? labels.metrics.map((item) => item.text).join("  ·  ")
-          : labels.idleReplayNote;
-      ctx.font = `500 ${Math.round(13 * scale)}px ${palette.fontSans}`;
+      const metricFontPx = Math.round(13 * scale);
+      ctx.font = `500 ${metricFontPx}px ${palette.fontSans}`;
       ctx.fillStyle = palette.muted;
-      ctx.fillText(
-        metricLine,
-        pad + Math.round(18 * scale),
-        footerY + Math.round(44 * scale),
-      );
+      const metricMaxW = isPortrait ? footerInnerW : footerLineMaxW;
+      const metricLines =
+        labels.metrics.length > 0
+          ? wrapMetricItemsToLines(
+              ctx,
+              labels.metrics,
+              metricMaxW,
+              isPortrait ? 2 : 1,
+              metricFontPx,
+            )
+          : wrapTextToLines(
+              ctx,
+              labels.idleReplayNote,
+              metricMaxW,
+              isPortrait ? 2 : 1,
+              metricFontPx,
+            );
+      const metricLineH = Math.round(20 * scale);
+      metricLines.forEach((line, idx) => {
+        ctx.fillText(
+          line,
+          pad + footerPadX,
+          footerY + Math.round(44 * scale) + idx * metricLineH,
+        );
+      });
     }
 
     // Subtle LingerX corner watermark inside footer
     ctx.textAlign = "right";
     ctx.textBaseline = "bottom";
-    ctx.font = `600 ${Math.round(12 * scale)}px ${palette.fontSans}`;
+    ctx.font = `600 ${brandFontPx}px ${palette.fontSans}`;
     ctx.fillStyle = palette.muted;
     ctx.fillText(
       labels.brandMark,

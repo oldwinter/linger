@@ -15,6 +15,10 @@ import type {
 const GIF_FRAME_COUNT = 50;
 const GIF_FRAME_DELAY_MS = 200; // 50 * 200ms = 10.0s total replay
 
+export const WEBM_TARGET_DURATION_MS = 10_000;
+export const WEBM_FRAME_COUNT = 125;
+export const WEBM_FRAME_INTERVAL_MS = 80; // 125 * 80ms = 10.0s total replay
+
 const WEBM_MIME_CANDIDATES = [
   "video/webm;codecs=vp9",
   "video/webm;codecs=vp8",
@@ -32,10 +36,12 @@ export interface ExportTimelapseOptions {
   readonly aspectRatio: TimelapseAspectRatio;
   readonly data: LiveStudioTimelapseResponse;
   readonly labels: TimelapseCanvasLabels;
+  readonly now?: () => number;
   readonly onProgress?: (percent: number) => void;
   readonly palette: TimelapseThemePalette;
   readonly redact: boolean;
   readonly signal?: AbortSignal;
+  readonly wait?: (ms: number) => Promise<void>;
 }
 
 function nextFrameYield(ms = 0): Promise<void> {
@@ -132,8 +138,17 @@ export function resolveSupportedWebmMimeType(): string | null {
 export async function exportTimelapseWebm(
   options: ExportTimelapseOptions,
 ): Promise<Blob> {
-  const { aspectRatio, data, labels, onProgress, palette, redact, signal } =
-    options;
+  const {
+    aspectRatio,
+    data,
+    labels,
+    now = () => performance.now(),
+    onProgress,
+    palette,
+    redact,
+    signal,
+    wait = nextFrameYield,
+  } = options;
   const mimeType = resolveSupportedWebmMimeType();
   const canvas = document.createElement("canvas");
   if (!mimeType || typeof canvas.captureStream !== "function") {
@@ -148,7 +163,7 @@ export async function exportTimelapseWebm(
     throw new Error("Could not acquire 2D canvas context for WebM export.");
   }
 
-  const stream = canvas.captureStream(30);
+  const stream = canvas.captureStream(15);
   const chunks: Blob[] = [];
   const recorder = new MediaRecorder(stream, { mimeType });
   recorder.ondataavailable = (event) => {
@@ -163,14 +178,13 @@ export async function exportTimelapseWebm(
     recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
   });
 
-  const totalFrames = 90; // 30fps stream rendered over ~3s real-time capture
-  const stepMs = 34;
   recorder.start(250);
+  const startedAtMs = now();
 
   try {
-    for (let index = 0; index < totalFrames; index += 1) {
+    for (let index = 0; index < WEBM_FRAME_COUNT; index += 1) {
       throwIfAborted(signal);
-      const progress = index / (totalFrames - 1);
+      const progress = index / (WEBM_FRAME_COUNT - 1);
       renderTimelapseFrame(ctx, {
         aspectRatio,
         data,
@@ -181,8 +195,12 @@ export async function exportTimelapseWebm(
         redact,
         width,
       });
-      onProgress?.(Math.min(98, Math.round(((index + 1) / totalFrames) * 98)));
-      await nextFrameYield(stepMs);
+      onProgress?.(
+        Math.min(98, Math.round(((index + 1) / WEBM_FRAME_COUNT) * 98)),
+      );
+      const targetElapsedMs = (index + 1) * WEBM_FRAME_INTERVAL_MS;
+      const waitMs = Math.max(0, targetElapsedMs - (now() - startedAtMs));
+      await wait(waitMs);
     }
   } catch (error) {
     if (recorder.state !== "inactive") {
