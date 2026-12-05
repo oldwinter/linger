@@ -2023,6 +2023,30 @@ describe("Dashboard page", () => {
       ]),
     );
   });
+
+  it("uses singular grammar in batch confirmation title when resolving a single stale task", async () => {
+    const runtime = await testRuntime();
+    const human = runtime.seed.identity.actors[0]!;
+    const stoppedTask = workItem(human, {
+      id: "workitem-single-stopped",
+      kind: "task",
+      number: 511,
+      state: "in_progress",
+      task_execution: taskExecution("canceled"),
+      title: "Single stopped task",
+      version: 2,
+    });
+    seedWorkItems(runtime, [stoppedTask]);
+
+    renderPage(runtime);
+    const banner = await screen.findByTestId("stale-tasks-cleanup-banner");
+    fireEvent.click(
+      within(banner).getByRole("button", { name: "Mark all complete" }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: "Mark 1 item complete?" }),
+    ).toBeVisible();
+  });
 });
 
 async function testRuntime() {

@@ -609,17 +609,20 @@ export function InboxWaitingWorkItemRow({
             <SnoozePresetBar disabled={pending} onSnooze={onSnooze} />
           ) : null}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           {item.origin_room_id ? (
             <Link
               aria-label={t(m.openRoomAria, {
                 name: entry.origin_room_name ?? item.origin_room_id,
               })}
-              className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground`}
+              className={`inline-flex ${ROW_ACTION_HEIGHT} min-w-0 max-w-40 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground sm:max-w-52`}
               onClick={onNavigate}
+              title={entry.origin_room_name ?? t(m.openRoom)}
               to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(item.origin_room_id)}/chat`}
             >
-              <span>{entry.origin_room_name ?? t(m.openRoom)}</span>
+              <span className="truncate">
+                {entry.origin_room_name ?? t(m.openRoom)}
+              </span>
             </Link>
           ) : null}
           <Link
@@ -699,7 +702,7 @@ export function ActionCenterRunningTaskRow({
           {onStop ? (
             <button
               aria-label={t(m.stopTaskAria, { title: task.title })}
-              className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover disabled:opacity-50`}
+              className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-foreground transition-colors hover:border-(--app-status-danger-border) hover:bg-(--app-status-danger-surface) hover:text-(--app-status-danger-text) disabled:opacity-50`}
               data-voice-risk="confirm"
               disabled={stopping}
               onClick={() => void onStop()}
@@ -710,16 +713,19 @@ export function ActionCenterRunningTaskRow({
             </button>
           ) : null}
         </div>
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
           <Link
             aria-label={t(m.openRoomAria, {
               name: originRoomName ?? task.origin_room_id,
             })}
-            className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground`}
+            className={`inline-flex ${ROW_ACTION_HEIGHT} min-w-0 max-w-40 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground sm:max-w-52`}
             onClick={onNavigate}
+            title={originRoomName ?? t(m.openOriginRoom)}
             to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(task.origin_room_id)}/chat`}
           >
-            <span>{originRoomName ?? t(m.openOriginRoom)}</span>
+            <span className="truncate">
+              {originRoomName ?? t(m.openOriginRoom)}
+            </span>
           </Link>
           <Link
             className={`inline-flex ${ROW_ACTION_HEIGHT} shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover`}

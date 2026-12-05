@@ -8,6 +8,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type FocusEvent,
@@ -41,29 +42,45 @@ interface PopoverCoords {
   top: number;
 }
 
-function computePreviewCoords(trigger: HTMLElement): PopoverCoords {
+function computePreviewCoords(
+  trigger: HTMLElement,
+  measured?: { height: number; width: number },
+): PopoverCoords {
   const rect = trigger.getBoundingClientRect();
   const viewportWidth =
     typeof window !== "undefined" ? window.innerWidth : 1024;
   const viewportHeight =
     typeof window !== "undefined" ? window.innerHeight : 768;
+  const maxWidth = Math.max(
+    160,
+    viewportWidth - POPOVER_VIEWPORT_MARGIN_PX * 2,
+  );
+  const popoverWidth = Math.min(measured?.width || POPOVER_WIDTH_PX, maxWidth);
+  const maxHeight = Math.max(
+    120,
+    viewportHeight - POPOVER_VIEWPORT_MARGIN_PX * 2,
+  );
+  const popoverHeight = Math.min(measured?.height || 240, maxHeight);
   const preferRight = rect.right + POPOVER_GAP_PX;
   const fitsRight =
-    preferRight + POPOVER_WIDTH_PX + POPOVER_VIEWPORT_MARGIN_PX <=
-    viewportWidth;
+    preferRight + popoverWidth + POPOVER_VIEWPORT_MARGIN_PX <= viewportWidth;
   const left = fitsRight
     ? preferRight
     : Math.max(
         POPOVER_VIEWPORT_MARGIN_PX,
         Math.min(
           rect.left,
-          viewportWidth - POPOVER_WIDTH_PX - POPOVER_VIEWPORT_MARGIN_PX,
+          viewportWidth - popoverWidth - POPOVER_VIEWPORT_MARGIN_PX,
         ),
       );
-  const maxTop = Math.max(POPOVER_VIEWPORT_MARGIN_PX, viewportHeight - 240);
+  const preferredTop = fitsRight ? rect.top - 4 : rect.bottom + POPOVER_GAP_PX;
+  const maxTop = Math.max(
+    POPOVER_VIEWPORT_MARGIN_PX,
+    viewportHeight - popoverHeight - POPOVER_VIEWPORT_MARGIN_PX,
+  );
   const top = Math.max(
     POPOVER_VIEWPORT_MARGIN_PX,
-    Math.min(fitsRight ? rect.top - 4 : rect.bottom + POPOVER_GAP_PX, maxTop),
+    Math.min(preferredTop, maxTop),
   );
   return { left, top };
 }
@@ -91,6 +108,7 @@ export function RoomRunningTasksBadge({
   const closeTimerRef = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
   const [coords, setCoords] = useState<PopoverCoords | null>(null);
+  const [portalContainer, setPortalContainer] = useState<Element | null>(null);
 
   const clearCloseTimer = useCallback(() => {
     if (closeTimerRef.current !== null) {
@@ -103,6 +121,9 @@ export function RoomRunningTasksBadge({
     clearCloseTimer();
     if (triggerRef.current) {
       setCoords(computePreviewCoords(triggerRef.current));
+      setPortalContainer(
+        triggerRef.current.closest("dialog[open]") ?? document.body,
+      );
     }
     setOpen(true);
   }, [clearCloseTimer]);
@@ -117,6 +138,17 @@ export function RoomRunningTasksBadge({
 
   useEffect(() => clearCloseTimer, [clearCloseTimer]);
 
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current || !popoverRef.current) return;
+    const { height, width } = popoverRef.current.getBoundingClientRect();
+    const next = computePreviewCoords(triggerRef.current, { height, width });
+    setCoords((current) =>
+      current && current.left === next.left && current.top === next.top
+        ? current
+        : next,
+    );
+  }, [open, tasks.length]);
+
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -124,8 +156,38 @@ export function RoomRunningTasksBadge({
         setOpen(false);
       }
     };
+    const handleResize = () => {
+      if (!triggerRef.current) return;
+      const measured = popoverRef.current?.getBoundingClientRect();
+      setCoords(
+        computePreviewCoords(
+          triggerRef.current,
+          measured
+            ? { height: measured.height, width: measured.width }
+            : undefined,
+        ),
+      );
+    };
+    const handleScroll = (event: Event) => {
+      if (
+        event.target instanceof Node &&
+        popoverRef.current?.contains(event.target)
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("resize", handleResize);
+    window.addEventListener("scroll", handleScroll, {
+      capture: true,
+      passive: true,
+    });
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("resize", handleResize);
+      window.removeEventListener("scroll", handleScroll, true);
+    };
   }, [open]);
 
   if (tasks.length === 0) return null;
@@ -193,7 +255,7 @@ export function RoomRunningTasksBadge({
       {open && typeof document !== "undefined"
         ? createPortal(
             <div
-              className="fixed z-50 w-72 rounded-xl border border-border bg-popover p-2.5 text-foreground shadow-lg"
+              className="workspace-scrollbar fixed z-50 max-h-[calc(100dvh-24px)] w-72 max-w-[calc(100vw-24px)] overflow-y-auto rounded-xl border border-border bg-popover p-2.5 text-foreground shadow-lg"
               data-testid="room-running-tasks-popover"
               id={popoverId}
               onBlur={handleBlur}
@@ -261,7 +323,9 @@ export function RoomRunningTasksBadge({
                 </p>
               ) : null}
             </div>,
-            document.body,
+            // Stay inside an open top-layer <dialog> (mobile drawer) so the
+            // popover is never painted behind it or made inert.
+            portalContainer?.isConnected ? portalContainer : document.body,
           )
         : null}
     </>
@@ -390,7 +454,7 @@ export function WorkingNowStrip({
 
           {expanded ? (
             <div
-              className="space-y-1.5 border-t border-border/60 bg-card/85 p-2"
+              className="workspace-scrollbar max-h-[min(22rem,42dvh)] space-y-1.5 overflow-y-auto border-t border-border/60 bg-card/85 p-2"
               data-testid="live-task-pulse-panel"
               id={panelId}
             >
@@ -495,23 +559,25 @@ function PulseRunningTaskCard({
           </span>
         ) : null}
       </div>
-      <div className="mt-0.5 flex flex-wrap items-center gap-1 text-2xs text-app-muted">
-        {task.assignee_name ? (
-          <span className="truncate font-medium text-app-ink">
-            {task.assignee_name}
-          </span>
-        ) : null}
-        {showOriginRoom ? (
-          <span className="truncate">
-            {task.assignee_name ? `· ${originRoomName}` : originRoomName}
-          </span>
-        ) : null}
-        {waiting ? (
-          <span className="rounded-full bg-(--app-status-warning-surface) px-1.5 py-0.5 text-(--app-status-warning-text)">
-            {t(m.pulseWaitingApproval)}
-          </span>
-        ) : null}
-      </div>
+      {task.assignee_name || waiting ? (
+        <div className="mt-0.5 flex flex-wrap items-center gap-1 text-2xs text-app-muted">
+          {task.assignee_name ? (
+            <span className="min-w-0 truncate font-medium text-app-ink">
+              {task.assignee_name}
+            </span>
+          ) : null}
+          {waiting ? (
+            <span className="shrink-0 rounded-full bg-(--app-status-warning-surface) px-1.5 py-0.5 text-(--app-status-warning-text)">
+              {t(m.pulseWaitingApproval)}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+      {showOriginRoom ? (
+        <p className="mt-0.5 truncate text-2xs text-app-muted">
+          {originRoomName}
+        </p>
+      ) : null}
       {task.latest_summary ? (
         <p className="mt-1 line-clamp-2 text-2xs leading-4 text-app-muted">
           {task.latest_summary}

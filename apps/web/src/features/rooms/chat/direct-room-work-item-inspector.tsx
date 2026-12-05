@@ -39,15 +39,15 @@ export function workItemStatusDotClassName(
     case "running":
       return "bg-app-link animate-pulse motion-reduce:animate-none";
     case "waiting_for_approval":
-      return "bg-amber-500 animate-pulse motion-reduce:animate-none";
+      return "bg-app-warning animate-pulse motion-reduce:animate-none";
     case "in_progress":
       return "bg-app-link";
     case "waiting":
-      return "bg-amber-500";
+      return "bg-app-warning";
     case "completed":
-      return "bg-emerald-500";
+      return "bg-app-success";
     case "failed":
-      return "bg-destructive";
+      return "bg-app-danger";
     case "canceled":
     case "open":
       return "bg-muted-foreground/60";
@@ -64,11 +64,11 @@ export function workItemStatusBadgeClassName(
       return "bg-app-link/10 text-app-link";
     case "waiting_for_approval":
     case "waiting":
-      return "bg-amber-500/12 text-amber-700 dark:text-amber-300";
+      return "bg-(--app-status-warning-surface) text-(--app-status-warning-text)";
     case "completed":
-      return "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300";
+      return "bg-(--app-status-success-surface) text-(--app-status-success-text)";
     case "failed":
-      return "bg-destructive/12 text-destructive";
+      return "bg-(--app-status-danger-surface) text-(--app-status-danger-text)";
     case "canceled":
     case "open":
       return "bg-muted text-muted-foreground";

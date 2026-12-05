@@ -1844,7 +1844,7 @@ function NavRow({
       onDragOver={onDragOver}
       onDragStart={onDragStart}
       onDrop={onDrop}
-      style={{ "--row-reveal-fade": fade } as CSSProperties}
+      style={{ "--row-reveal-fade": badge ? "80px" : fade } as CSSProperties}
     >
       <div className="relative min-w-0 flex-1">
         {draggable ? (

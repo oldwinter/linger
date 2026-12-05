@@ -7775,9 +7775,13 @@
     "columnUpdated": "更新时间",
     "concurrentUpdateNotice": "此工作项已在别处更新。你可以加载最新版本，或用当前草稿覆盖保存。",
     "confirmArchiveDescription": "归档后的工作项将从默认视图隐藏，打开「已归档」筛选即可查看。你可以立即撤销此操作。",
-    "confirmArchiveTitle": "归档 {count} 个工作项？",
+    "confirmArchiveTitle": {
+      "other": "归档 {count} 个工作项？"
+    },
     "confirmResolveDescription": "非运行中的工作项将标记为已完成并移至「已完成」标签页。你可以立即撤销此操作。",
-    "confirmResolveTitle": "将 {count} 个工作项标记为已完成？",
+    "confirmResolveTitle": {
+      "other": "将 {count} 个工作项标记为已完成？"
+    },
     "dragTransitionFailed": "无法移动此工作项。",
     "dropToClosed": "拖放至此以关闭",
     "dropToDone": "拖放至此以标记完成",

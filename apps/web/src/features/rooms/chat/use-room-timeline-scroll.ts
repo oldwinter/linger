@@ -82,6 +82,8 @@ export function useRoomTimelineScroll({
   const [unreadDividerVisible, setUnreadDividerVisible] = useState(true);
   const [awayFromLatest, setAwayFromLatest] = useState(false);
   const shouldAutoFollowRef = useRef(true);
+  const hasConversation = messageCount > 0 || pendingMessageCount > 0;
+  const hasConversationRef = useRef(hasConversation);
   const smoothAutoFollowRef = useRef(smoothAutoFollow);
   const glidingRef = useRef(false);
   const lastScrollTopRef = useRef(0);
@@ -95,6 +97,10 @@ export function useRoomTimelineScroll({
     positioned: boolean;
   } | null>(null);
   const anchoredRef = useRef(false);
+
+  useLayoutEffect(() => {
+    hasConversationRef.current = hasConversation;
+  }, [hasConversation]);
 
   useLayoutEffect(() => {
     smoothAutoFollowRef.current = smoothAutoFollow;
@@ -182,6 +188,21 @@ export function useRoomTimelineScroll({
       shouldAutoFollowRef.current = true;
     }
 
+    if (!hasConversation) {
+      // Empty rooms (including specialist Direct Room task overviews) start at
+      // the top so the avatar, heading, and active tasks are never clipped
+      // above the fold; auto-follow still engages once the first message lands.
+      glidingRef.current = false;
+      timeline.scrollTop = 0;
+      lastScrollTopRef.current = 0;
+      shouldAutoFollowRef.current = true;
+      initialScrollReadyRef.current = true;
+      setInitialScrollReady(true);
+      setAwayFromLatest(false);
+      setUnreadDividerVisible(true);
+      return;
+    }
+
     if (!pendingPrepend && shouldAutoFollowRef.current) {
       const target = Math.max(0, timeline.scrollHeight - timeline.clientHeight);
       if (
@@ -214,6 +235,7 @@ export function useRoomTimelineScroll({
   }, [
     timelineElement,
     firstMessageId,
+    hasConversation,
     leadingMessageId,
     linkedMessageId,
     linkedMessageReady,
@@ -250,6 +272,10 @@ export function useRoomTimelineScroll({
       }
     };
     const observer = new ResizeObserver((entries) => {
+      if (!hasConversationRef.current) {
+        setAwayFromLatest(false);
+        return;
+      }
       setAwayFromLatest(!isNearTimelineBottom(timeline));
       if (!shouldAutoFollowRef.current) {
         // A reader above the newest Message keeps the Message they were

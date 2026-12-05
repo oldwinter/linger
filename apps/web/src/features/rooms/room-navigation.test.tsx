@@ -852,6 +852,31 @@ describe("Room navigation", () => {
     fireEvent.click(within(drawer).getByRole("tab", { name: /Running/ }));
     expect(within(drawer).getByText("Audit sidebar hierarchy")).toBeVisible();
   });
+
+  it("closes the mobile navigation drawer when opening Action center so it is never trapped behind the modal drawer", async () => {
+    const fixture = await navigationFixture();
+    const onCloseMobile = vi.fn();
+    renderNavigation(
+      fixture,
+      new QueryClient(),
+      undefined,
+      undefined,
+      undefined,
+      onCloseMobile,
+    );
+
+    const primary = screen.getByRole("navigation", {
+      name: "Primary navigation",
+    });
+    onCloseMobile.mockClear();
+    fireEvent.click(
+      within(primary).getByRole("button", { name: /^Action center/ }),
+    );
+    expect(onCloseMobile).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByRole("dialog", { name: "Action center" }),
+    ).toBeVisible();
+  });
 });
 
 async function navigationFixture() {
@@ -883,6 +908,7 @@ function renderNavigation(
   initialEntry = `/t/${fixture.tenant.id}/rooms/${fixture.rooms[0]!.id}/chat`,
   anotherMeRoomId?: string,
   onOpenSearch?: () => void,
+  onCloseMobile: () => void = vi.fn(),
 ) {
   const navigation = (
     <>
@@ -892,7 +918,7 @@ function renderNavigation(
         accountMenu={<button aria-label="Account menu test slot" />}
         anotherMeRoomId={anotherMeRoomId}
         mobileOpen
-        onCloseMobile={vi.fn()}
+        onCloseMobile={onCloseMobile}
         onCreateRoom={vi.fn()}
         rooms={fixture.rooms}
         tenant={fixture.tenant}

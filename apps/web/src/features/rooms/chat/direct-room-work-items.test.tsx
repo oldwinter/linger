@@ -14,6 +14,7 @@ import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { DirectRoomWorkItemsPanel } from "./direct-room-work-items-panel";
+import { workItemStatusBadgeClassName } from "./direct-room-work-item-inspector";
 import { createRoomProjection } from "./room-projection";
 import {
   createTestStorage,
@@ -540,5 +541,26 @@ describe("Direct Room assigned background Work Items", () => {
     expect(
       await screen.findByText("Completed specialist task 7"),
     ).toBeVisible();
+  });
+
+  it("uses Town semantic status tokens instead of OS-bound Tailwind dark: classes on Direct Room badges", () => {
+    for (const status of [
+      "running",
+      "waiting_for_approval",
+      "in_progress",
+      "waiting",
+      "completed",
+      "failed",
+      "canceled",
+      "open",
+    ] as const) {
+      expect(workItemStatusBadgeClassName(status)).not.toContain("dark:");
+    }
+    expect(workItemStatusBadgeClassName("completed")).toContain(
+      "--app-status-success-text",
+    );
+    expect(workItemStatusBadgeClassName("waiting_for_approval")).toContain(
+      "--app-status-warning-text",
+    );
   });
 });

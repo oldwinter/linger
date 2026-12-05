@@ -3710,7 +3710,8 @@ input:focus-visible + .select-pill {
 .group:not(.workspace-file-row):is(
     :hover,
     :has(:focus-visible),
-    :has([aria-expanded="true"])
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
   )
   > .row-reveal-action {
   opacity: 1;
@@ -3720,7 +3721,8 @@ input:focus-visible + .select-pill {
 .group:not(.workspace-file-row):has(> .row-reveal-action):is(
     :hover,
     :has(:focus-visible),
-    :has([aria-expanded="true"])
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
   )
   > :first-child {
   mask-image: linear-gradient(
@@ -3733,7 +3735,8 @@ input:focus-visible + .select-pill {
 .group:not(.workspace-file-row):has(> .row-reveal-action):is(
     :hover,
     :has(:focus-visible),
-    :has([aria-expanded="true"])
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
   )
   > :first-child
   .truncate {
@@ -3768,7 +3771,8 @@ input:focus-visible + .select-pill {
 .group:has(> .row-reveal-action):is(
     :hover,
     :has(:focus-visible),
-    :has([aria-expanded="true"])
+    :has(> .row-reveal-action[aria-expanded="true"]),
+    :has(> .row-reveal-action [aria-expanded="true"])
   )
   .row-reveal-hide {
   opacity: 0;

@@ -914,7 +914,7 @@ export function ActionCenterDrawer({
 
         <div
           aria-label={t(m.tabsLabel)}
-          className="flex items-center gap-1 border-b border-border bg-app-surface-soft/40 px-3 py-2"
+          className="flex items-center gap-1 overflow-x-auto border-b border-border bg-app-surface-soft/40 px-3 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           role="tablist"
         >
           {tabs.map((tab) => {
@@ -922,7 +922,7 @@ export function ActionCenterDrawer({
             return (
               <button
                 aria-selected={selected}
-                className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10 ${
+                className={`inline-flex min-h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:px-2.5 [@media(pointer:coarse)]:min-h-10 ${
                   selected
                     ? "bg-card text-foreground shadow-xs ring-1 ring-border"
                     : "text-app-muted hover:bg-app-hover hover:text-foreground"
