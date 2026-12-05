@@ -184,4 +184,19 @@ describe("MultimodalBudgetSection and computeUnifiedMultimodalBudget", () => {
       screen.getByText(zhCN.localModels.multimodalStrategyExclusive),
     ).toBeVisible();
   });
+
+  it("uses calibrated status-danger-text tokens on danger pills for dark-mode WCAG AA contrast", () => {
+    const view = mac24GbView({
+      id: "qwen3.6-35b-a3b-oq3e",
+      memoryGb: 16.5,
+      name: "Qwen3.6-35B-A3B-oQ3e",
+    });
+    render(<MultimodalBudgetSection view={view} />);
+
+    for (const label of ["Above safe ceiling", "Active", "Exclusive lease"]) {
+      const pill = screen.getByText(label);
+      expect(pill.className).toContain("text-(--app-status-danger-text)");
+      expect(pill.className).not.toContain("text-app-danger");
+    }
+  });
 });
