@@ -134,11 +134,7 @@ func TestLiveRunsAndInboxRunningBucketBackgroundTasksFlow(t *testing.T) {
 	if err := tt.Click("Stop task Audit mobile gesture targets"); err != nil {
 		t.Fatalf("click Stop task: %v", err)
 	}
-	for range 4 {
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		tt.Frame()
-	}
+	testutil.SettleAnimations(tt)
 	if !tt.HasText("Cancel Background Task?") || !tt.HasText("Cancel Task") {
 		t.Fatalf("expected Cancel Background Task confirmation sheet, texts=%v", tt.Texts())
 	}
@@ -150,14 +146,7 @@ func TestLiveRunsAndInboxRunningBucketBackgroundTasksFlow(t *testing.T) {
 	if err := tt.Click("Keep Running"); err != nil {
 		t.Fatalf("click Keep Running: %v", err)
 	}
-	for range 5 {
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		tt.Frame()
-		if !tt.HasText("Cancel Task") {
-			break
-		}
-	}
+	testutil.SettleAnimations(tt)
 	if got := srv.CancelledBackgroundTaskIDs(); len(got) != 0 {
 		t.Fatalf("task cancelled after Keep Running: %v", got)
 	}
@@ -166,24 +155,20 @@ func TestLiveRunsAndInboxRunningBucketBackgroundTasksFlow(t *testing.T) {
 	if err := tt.Click("Stop task Audit mobile gesture targets"); err != nil {
 		t.Fatalf("re-click Stop task: %v", err)
 	}
-	for range 4 {
-		tt.Frame()
-		tt.Advance(300 * time.Millisecond)
-		tt.Frame()
-	}
+	testutil.SettleAnimations(tt)
 	if err := tt.Click("Cancel Task"); err != nil {
 		t.Fatalf("confirm Cancel Task: %v", err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	// Wait for async cancel RPC and store state update without spinning UI frames,
+	// then settle the confirmation ActionSheet close animation deterministically.
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		tt.Frame()
-		tt.Advance(200 * time.Millisecond)
-		tt.Frame()
-		if len(srv.CancelledBackgroundTaskIDs()) == 1 && len(store.Snapshot().RunningTasks) == 1 && !tt.HasText("Audit mobile gesture targets") {
+		if len(srv.CancelledBackgroundTaskIDs()) == 1 && len(store.Snapshot().RunningTasks) == 1 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
+	testutil.SettleAnimations(tt)
 	if got := srv.CancelledBackgroundTaskIDs(); len(got) != 1 || got[0] != "task_bg_1" {
 		t.Fatalf("CancelledBackgroundTaskIDs = %v, want [task_bg_1]", got)
 	}

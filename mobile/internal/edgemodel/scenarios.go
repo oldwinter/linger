@@ -402,9 +402,16 @@ func (m *EdgeModel) TriageDecisionCard(ctx context.Context, in DecisionTriageInp
 	start := time.Now()
 	res := triageDecisionDeterministic(in)
 
-	// Optional fast local bridge summary check under a strict 350ms deadline to stay <500ms.
+	// Optional local bridge summary enrichment. When the caller does not provide
+	// a context deadline (synchronous callers), cap the bridge at 350ms so total
+	// latency stays <500ms; callers that pass an explicit deadline (such as
+	// non-blocking async enrichment) govern their own timeout budget.
 	if bridge, kind := m.activeBridgeIfAllowed(ModelTinyText05B); bridge != nil && (in.Patch != "" || in.Command != "" || in.Prompt != "") {
-		bCtx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+		bCtx := ctx
+		cancel := func() {}
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			bCtx, cancel = context.WithTimeout(ctx, 350*time.Millisecond)
+		}
 		resp, err := bridge.GenerateText(bCtx, TextRequest{
 			Model:        ModelTinyText05B,
 			SystemPrompt: "Summarize the safety risk in 1 short sentence (<=90 chars) for a mobile approval card.",

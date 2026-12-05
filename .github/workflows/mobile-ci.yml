@@ -106,7 +106,9 @@ jobs:
         run: go vet ./...
       - name: Go test with race detector
         working-directory: mobile
-        run: go test -race -count=1 ./...
+        # Cap package concurrency at -p 2 so heavy headless UI test binaries under
+        # -race do not oversubscribe 4-vCPU runners and trigger scheduler starvation.
+        run: go test -race -p 2 -count=1 ./...
       - name: Build desktop preview & release binaries
         working-directory: mobile
         run: |

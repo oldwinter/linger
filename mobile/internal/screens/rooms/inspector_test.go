@@ -101,11 +101,7 @@ func TestInspectorRefreshPreservesEditsNotifiesAndAvoidsDataRaces(t *testing.T) 
 }
 
 func settleInspector(tt *ui.Tester) {
-	for range 5 {
-		tt.Frame()
-		tt.Advance(250 * time.Millisecond)
-		tt.Frame()
-	}
+	testutil.SettleAnimations(tt)
 }
 
 func TestInspectorDestructiveActionsRequireConfirmationAndSurfaceErrors(t *testing.T) {

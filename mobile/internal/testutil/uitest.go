@@ -5,6 +5,7 @@ import (
 	"os"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/golden"
@@ -54,6 +55,33 @@ func ResizeViewport(tt *ui.Tester, vp MobileViewport) {
 // ApplyKeyboardInset simulates an open soft keyboard over the bottom edge.
 func ApplyKeyboardInset(tt *ui.Tester, top float32) {
 	tt.SetInsets(top, 0, 336, 0)
+}
+
+// SettleAnimations advances the tester's virtual clock until pending sheet or
+// transition animations reach rest (up to 2s virtual time). A newly mounted or
+// just-closed mobile.Sheet updates its target detent offset after Draggable
+// runs, so up to two Frame cycles may be needed before Draggable starts the
+// spring and sets FramePending; once animating, Advance steps cleanly to rest
+// without calling tt.Frame() mid-animation (which would otherwise spin 20
+// zero-delta frames per call under MyGo's headless settle loop).
+func SettleAnimations(tt *ui.Tester) {
+	if !tt.FramePending() {
+		tt.Frame()
+	}
+	if !tt.FramePending() {
+		tt.Frame()
+	}
+	advanced := false
+	for range 4 {
+		if !tt.FramePending() {
+			break
+		}
+		tt.Advance(500 * time.Millisecond)
+		advanced = true
+	}
+	if advanced && !tt.FramePending() {
+		tt.Frame()
+	}
 }
 
 // MatchGolden compares tt's rendered frame against the checked-in darwin
