@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -39,6 +40,19 @@ type Authorization struct {
 	RoomID, ParticipantTaskID, DocumentID string
 	PersonalKnowledgeAgentID              string
 	SponsorAccountID                      string
+	// RunID is the server-verified Run identifier bound to this authorization.
+	RunID string
+	// PolicyMode is the server-enforced execution policy ("default" or "read_only_sweep").
+	PolicyMode string
+	// ExternalAttribution is the immutable external non-Owner taint resolved
+	// for this Run.
+	ExternalAttribution ExternalAttribution
+}
+
+// IsReadOnlySweep reports whether this authorization is restricted by
+// policy_mode == "read_only_sweep".
+func (a Authorization) IsReadOnlySweep() bool {
+	return a.PolicyMode == agentcredential.PolicyModeReadOnlySweep
 }
 
 // AllowsRoomTarget confines a Room command to the caller's Context Room, which
@@ -118,11 +132,27 @@ type ConnectedAppAccountChecker func(ctx context.Context, tenantID, accountID, a
 // Service authorizes Agent business commands against current database facts.
 type Service struct {
 	pool                *pgxpool.Pool
+	signingKey          []byte
+	now                 func() time.Time
 	connectedApps       func() bool
 	connectedAppAccount ConnectedAppAccountChecker
 }
 
 func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
+
+// SetSigningKey configures the HMAC key used to verify th_run_* Run Tokens.
+func (s *Service) SetSigningKey(signingKey []byte) {
+	if s != nil {
+		s.signingKey = append([]byte(nil), signingKey...)
+	}
+}
+
+// SetClock overrides the clock used for Run Token TTL validation in tests.
+func (s *Service) SetClock(now func() time.Time) {
+	if s != nil {
+		s.now = now
+	}
+}
 
 // SetConnectedApps makes the connected app actions depend on configured: while
 // it reports false they are outside the allowlist. Without it they are allowed.
@@ -158,8 +188,14 @@ func (s *Service) Authorize(ctx context.Context, token, action string) (Authoriz
 // AuthorizeInTx is the shared business authority entry point. Runtime Context
 // credentials only identify resource sessions and cannot authorize Agent commands.
 func (s *Service) AuthorizeInTx(ctx context.Context, tx pgx.Tx, token, action string) (Authorization, error) {
-	if tx == nil || !strings.HasPrefix(token, "th_agent_") {
+	if tx == nil || (!strings.HasPrefix(token, "th_agent_") && !strings.HasPrefix(token, agentcredential.RunTokenPrefix)) {
 		return Authorization{}, ErrCredentialInvalid
+	}
+	if len(s.signingKey) > 0 && len(agentcredential.RunTokenSigningKeyFromContext(ctx)) == 0 {
+		ctx = agentcredential.WithRunTokenSigningKey(ctx, s.signingKey)
+	}
+	if s.now != nil {
+		ctx = agentcredential.WithClock(ctx, s.now)
 	}
 	configured := s.actionConfigured(action)
 	if !configured && (s.connectedAppAccount == nil || !supportsDirectConnectedAppAction(action)) {
@@ -240,7 +276,29 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 		return Authorization{}, ErrForbidden
 	}
 	target := TargetFromContext(ctx)
-	i := Authorization{Principal: &p, Target: target}
+	i := Authorization{
+		Principal:  &p,
+		Target:     target,
+		PolicyMode: agentcredential.PolicyModeDefault,
+	}
+	if p.RunToken != nil {
+		// Signed th_run_* claims are the sole source of truth for execution
+		// context, policy mode, and external taint; client headers are ignored.
+		target = Target{Kind: p.RunToken.ContextKind, ID: p.RunToken.ContextID}
+		i.Target = target
+		i.RunID = p.RunToken.RunID
+		i.PolicyMode = p.RunToken.PolicyMode
+		if p.RunToken.ExternalNonOwner {
+			i.ExternalAttribution = ExternalAttribution{
+				ExternalNonOwner: true,
+				AskerDisplayName: p.RunToken.AskerDisplayName,
+				AgentDisplayName: p.RunToken.AgentDisplayName,
+			}
+		}
+		if p.RunToken.ContextKind == agentcredential.ContextKindTask {
+			i.ParticipantTaskID = p.RunToken.ContextID
+		}
+	}
 	switch target.Kind {
 	case "":
 	case "room":
@@ -256,8 +314,12 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
  OR EXISTS(SELECT 1 FROM work_item_access_grants grant_row WHERE grant_row.work_item_id=item.id AND grant_row.actor_id=$3)
  OR EXISTS(SELECT 1 FROM task_execution_participants participant WHERE participant.task_id=item.id
  AND participant.generation=item.task_execution_generation AND participant.actor_id=$3)) FOR SHARE OF item`, target.ID, p.TenantID, p.AgentActorID).Scan(&i.RoomID, &participant)
-		if participant {
+		if participant || p.RunToken != nil {
 			i.ParticipantTaskID = target.ID
+		}
+	case "look_around":
+		if i.PolicyMode != agentcredential.PolicyModeReadOnlySweep {
+			return Authorization{}, ErrForbidden
 		}
 	case "thread":
 		if !commentAction(action) {
@@ -289,8 +351,17 @@ func authorizeAgentPrincipal(ctx context.Context, tx pgx.Tx, token, action strin
 	if err != nil {
 		return Authorization{}, err
 	}
+	if err := enforceStage1LegacyRunBinding(ctx, tx, &i, action); err != nil {
+		return Authorization{}, err
+	}
+	if i.PolicyMode == agentcredential.PolicyModeReadOnlySweep && !ReadOnlySweepAllowedAction(ctx, action) {
+		return Authorization{}, ErrReadOnlySweepForbidden
+	}
 	if i.ParticipantTaskID != "" && taskContextBlocked(action) {
 		return Authorization{}, ErrTaskContextForbidden
+	}
+	if i.ExternalAttribution.ExternalNonOwner && externalNonOwnerBlockedAction(action) {
+		return Authorization{}, ErrExternalNonOwnerForbidden
 	}
 	// Delegated Tasks and specialist Agent dispatch belong to the caller's Room Context.
 	if (action == "create_task" || action == "check_task" || action == "send_task" || action == "stop_task" || action == "update_task" || action == "dispatch_agent") &&
@@ -353,6 +424,17 @@ func commentAction(action string) bool {
 // Target is only request shape; ParticipantTaskID comes from current database membership.
 func businessCapability(i Authorization, action string) bool {
 	if i.AgentType != "general" && i.AgentType != "anotherme" {
+		return false
+	}
+	if i.PolicyMode == agentcredential.PolicyModeReadOnlySweep {
+		if action == "call_herdr_core" {
+			return i.Target.Kind != "document"
+		}
+		if !ReadOnlySweepAllowedAction(context.Background(), action) {
+			return false
+		}
+	}
+	if i.ExternalAttribution.ExternalNonOwner && externalNonOwnerBlockedAction(action) {
 		return false
 	}
 	switch action {

@@ -139,4 +139,78 @@ describe("TeamHub Agent CLI credential issuer", () => {
     );
     expect(fetcher).not.toHaveBeenCalled();
   });
+
+  it("issues and revokes short-lived signed th_run_* Run Tokens", async () => {
+    const runToken = "th_run_eyJqdGkiOiJydG9rXzEifQ.c2lnbmF0dXJlX2E";
+    const { fetcher, issuer } = subject();
+    fetcher.mockResolvedValueOnce(
+      Response.json(
+        {
+          jti: "rtok_1",
+          access_token: runToken,
+          run_id: "run_look_1",
+          tenant_id: "tenant_one",
+          agent_id: "agent_one",
+          context_kind: "look_around",
+          context_id: "run_look_1",
+          policy_mode: "read_only_sweep",
+          external_non_owner: false,
+          assignment_revision: 3,
+          expires_at: "2026-12-05T12:00:00Z",
+        },
+        { status: 201 },
+      ),
+    );
+    const result = await issuer.issueRunToken!(identity, {
+      runId: "run_look_1",
+      contextKind: "look_around",
+      contextId: "run_look_1",
+      policyMode: "read_only_sweep",
+    });
+    expect(result).toEqual({
+      jti: "rtok_1",
+      accessToken: runToken,
+      runId: "run_look_1",
+      contextKind: "look_around",
+      contextId: "run_look_1",
+      policyMode: "read_only_sweep",
+      externalNonOwner: false,
+      assignmentRevision: 3,
+      expiresAt: "2026-12-05T12:00:00Z",
+    });
+    expect(requestUrlText(fetcher.mock.calls[0]![0])).toBe(
+      "https://teamhub.example/internal/agents/agent_one/run-tokens",
+    );
+
+    fetcher.mockResolvedValueOnce(
+      Response.json(
+        {
+          jti: "rtok_bad",
+          access_token: token,
+          run_id: "run_look_1",
+          tenant_id: "tenant_one",
+          agent_id: "agent_one",
+          context_kind: "look_around",
+          context_id: "run_look_1",
+          policy_mode: "read_only_sweep",
+          expires_at: "2026-12-05T12:00:00Z",
+        },
+        { status: 201 },
+      ),
+    );
+    await expect(
+      issuer.issueRunToken!(identity, { runId: "run_look_1" }),
+    ).rejects.toThrow("TeamHub returned an invalid Run Token payload");
+
+    fetcher.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(
+      issuer.revokeRunTokens!(identity, { runId: "run_look_1" }),
+    ).resolves.toBeUndefined();
+    expect(requestUrlText(fetcher.mock.calls[2]![0])).toBe(
+      "https://teamhub.example/internal/agents/agent_one/run-tokens/revoke",
+    );
+    expect(
+      JSON.parse(requestBodyText(fetcher.mock.calls[2]![1]?.body)),
+    ).toEqual({ run_id: "run_look_1" });
+  });
 });

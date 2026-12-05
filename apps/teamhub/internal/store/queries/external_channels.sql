@@ -315,6 +315,9 @@ DO UPDATE SET
     binding_id = COALESCE(EXCLUDED.binding_id, external_conversation_links.binding_id),
     thread_root_message_id = COALESCE(external_conversation_links.thread_root_message_id, EXCLUDED.thread_root_message_id),
     task_id = COALESCE(EXCLUDED.task_id, external_conversation_links.task_id),
+    trigger_external_user_id = EXCLUDED.trigger_external_user_id,
+    trigger_display_name = EXCLUDED.trigger_display_name,
+    triggered_by_owner = EXCLUDED.triggered_by_owner,
     external_url = CASE
         WHEN EXCLUDED.external_url <> '' THEN EXCLUDED.external_url
         ELSE external_conversation_links.external_url
@@ -374,3 +377,15 @@ WHERE link_id = sqlc.arg(link_id)::text
   AND tenant_id = sqlc.arg(tenant_id)::text
 ORDER BY received_at DESC, id DESC
 LIMIT sqlc.arg(page_limit)::int;
+
+-- name: GetWorkItemExternalTaint :one
+SELECT external_taint
+FROM work_items
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;
+
+-- name: SetWorkItemExternalTaint :exec
+UPDATE work_items
+SET external_taint = sqlc.arg(external_taint)::jsonb
+WHERE id = sqlc.arg(id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text;

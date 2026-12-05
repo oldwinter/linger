@@ -7,9 +7,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 )
 
@@ -179,6 +181,202 @@ func TestAgentAPIContextKinds(t *testing.T) {
 			if code, _ := decodeAgentAPIError(t, response); code != "INVALID_REQUEST" {
 				t.Errorf("Context %s=%q error code=%q", test.kind, test.id, code)
 			}
+		}
+	}
+}
+
+func TestAgentAPISignedRunTokenIgnoresSpoofedOrOmittedHeaders(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Now().UTC()
+	taskToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+		JTI:                "run_token_task_1",
+		TenantID:           "tenant_acme",
+		AgentActorID:       "actor_agent",
+		AgentID:            "agent_1",
+		RunID:              "run_real",
+		ContextKind:        agentcredential.ContextKindTask,
+		ContextID:          "workitem_real",
+		ParticipantTaskID:  "workitem_real",
+		PolicyMode:         agentcredential.PolicyModeDefault,
+		ExternalNonOwner:   true,
+		AskerDisplayName:   "External Eve",
+		AgentDisplayName:   "Bot",
+		AssignmentRevision: 2,
+		IAT:                now.Unix(),
+		EXP:                now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := &App{signingKey: signingKey}
+	for name, headers := range map[string]map[string]string{
+		"spoofed room context and run headers": {
+			"X-TeamHub-Context-Kind": "room",
+			"X-TeamHub-Context-Id":   "room_spoofed",
+			"X-TeamHub-Run-Id":       "run_spoofed",
+		},
+		"malformed context kind header ignored": {
+			"X-TeamHub-Context-Kind": "agent",
+			"X-TeamHub-Context-Id":   "agent_1",
+		},
+		"omitted context and run headers": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			router := newAgentAPITargetRouter()
+			router.POST("/api/agent/v1/messages", app.agentAPITarget, func(c *gin.Context) {
+				if got := agentauth.TargetFromContext(c.Request.Context()); got != (agentauth.Target{Kind: "task", ID: "workitem_real"}) {
+					t.Errorf("target = %+v, want task/workitem_real", got)
+				}
+				if got := messagecreation.RunClaim(c.Request.Context()); got != "run_real" {
+					t.Errorf("run claim = %q, want run_real", got)
+				}
+				c.Status(http.StatusNoContent)
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/messages", strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+taskToken)
+			for k, v := range headers {
+				req.Header.Set(k, v)
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			if response.Code != http.StatusNoContent {
+				t.Fatalf("status = %d, want 204; body=%s", response.Code, response.Body.String())
+			}
+		})
+	}
+}
+
+func TestAgentAPISignedRunTokenRejectsTamperedAndExpired(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Now().UTC()
+	expiredToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+		JTI:                "run_token_expired",
+		TenantID:           "tenant_acme",
+		AgentActorID:       "actor_agent",
+		AgentID:            "agent_1",
+		RunID:              "run_exp",
+		ContextKind:        agentcredential.ContextKindRoom,
+		ContextID:          "room_1",
+		PolicyMode:         agentcredential.PolicyModeDefault,
+		AssignmentRevision: 1,
+		IAT:                now.Add(-20 * time.Minute).Unix(),
+		EXP:                now.Add(-5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongKeyToken, err := agentcredential.SignRunToken([]byte("wrong-key-0123456789abcdef012345"), agentcredential.RunTokenClaims{
+		JTI:                "run_token_wrong_key",
+		TenantID:           "tenant_acme",
+		AgentActorID:       "actor_agent",
+		AgentID:            "agent_1",
+		RunID:              "run_bad",
+		ContextKind:        agentcredential.ContextKindRoom,
+		ContextID:          "room_1",
+		PolicyMode:         agentcredential.PolicyModeDefault,
+		AssignmentRevision: 1,
+		IAT:                now.Unix(),
+		EXP:                now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := &App{signingKey: signingKey}
+	for name, token := range map[string]string{
+		"expired":   expiredToken,
+		"wrong key": wrongKeyToken,
+		"malformed": "th_run_notvalid",
+	} {
+		t.Run(name, func(t *testing.T) {
+			router := newAgentAPITargetRouter()
+			router.POST("/api/agent/v1/messages", app.agentAPITarget, func(c *gin.Context) {
+				t.Error("handler ran for invalid Run Token")
+				c.Status(http.StatusNoContent)
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/messages", strings.NewReader(`{}`))
+			req.Header.Set("Authorization", "Bearer "+token)
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			if response.Code != http.StatusUnauthorized {
+				t.Fatalf("status = %d, want 401", response.Code)
+			}
+		})
+	}
+}
+
+func TestAgentAPIReadOnlySweepRouteHardLock(t *testing.T) {
+	signingKey := []byte("0123456789abcdef0123456789abcdef")
+	now := time.Now().UTC()
+	sweepToken, err := agentcredential.SignRunToken(signingKey, agentcredential.RunTokenClaims{
+		JTI:                "run_token_sweep_1",
+		TenantID:           "tenant_acme",
+		AgentActorID:       "actor_agent",
+		AgentID:            "agent_1",
+		RunID:              "la_run_1",
+		ContextKind:        agentcredential.ContextKindLookAround,
+		ContextID:          "la_run_1",
+		PolicyMode:         agentcredential.PolicyModeReadOnlySweep,
+		AssignmentRevision: 1,
+		IAT:                now.Unix(),
+		EXP:                now.Add(10 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &App{signingKey: signingKey}
+
+	allowedRoutes := []struct{ method, pattern, path string }{
+		{http.MethodGet, "/api/agent/v1/files", "/api/agent/v1/files"},
+		{http.MethodGet, "/api/agent/v1/look-around/config", "/api/agent/v1/look-around/config"},
+		{http.MethodPost, "/api/agent/v1/look-around/suggestions", "/api/agent/v1/look-around/suggestions"},
+		{http.MethodPost, "/api/agent/v1/knowledge/search", "/api/agent/v1/knowledge/search"},
+		{http.MethodPost, "/api/agent/v1/messages/read", "/api/agent/v1/messages/read"},
+		{http.MethodPost, "/api/agent/v1/computer/herdr-core/call", "/api/agent/v1/computer/herdr-core/call"},
+	}
+	for _, route := range allowedRoutes {
+		router := newAgentAPITargetRouter()
+		router.Handle(route.method, route.pattern, app.agentAPITarget, func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+		})
+		req := httptest.NewRequest(route.method, route.path, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+sweepToken)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Code != http.StatusNoContent {
+			t.Errorf("allowed sweep route %s %s got %d, want 204", route.method, route.path, response.Code)
+		}
+	}
+
+	blockedRoutes := []struct{ method, pattern, path string }{
+		{http.MethodPost, "/api/agent/v1/messages", "/api/agent/v1/messages"},
+		{http.MethodPost, "/api/agent/v1/direct-messages", "/api/agent/v1/direct-messages"},
+		{http.MethodPost, "/api/agent/v1/documents", "/api/agent/v1/documents"},
+		{http.MethodPost, "/api/agent/v1/files/:documentId/body", "/api/agent/v1/files/doc_1/body"},
+		{http.MethodPost, "/api/agent/v1/rooms", "/api/agent/v1/rooms"},
+		{http.MethodPost, "/api/agent/v1/tasks", "/api/agent/v1/tasks"},
+		{http.MethodPost, "/api/agent/v1/routines/update", "/api/agent/v1/routines/update"},
+		{http.MethodPost, "/api/agent/v1/connectors/execute", "/api/agent/v1/connectors/execute"},
+		{http.MethodPost, "/api/agent/v1/external-channels/askers/allow", "/api/agent/v1/external-channels/askers/allow"},
+		{http.MethodPut, "/api/agent/v1/look-around/config", "/api/agent/v1/look-around/config"},
+		{http.MethodPost, "/api/agent/v1/skills/publish", "/api/agent/v1/skills/publish"},
+	}
+	for _, route := range blockedRoutes {
+		router := newAgentAPITargetRouter()
+		router.Handle(route.method, route.pattern, app.agentAPITarget, func(c *gin.Context) {
+			t.Errorf("blocked sweep route %s %s reached handler", route.method, route.path)
+			c.Status(http.StatusNoContent)
+		})
+		req := httptest.NewRequest(route.method, route.path, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+sweepToken)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Code != http.StatusForbidden {
+			t.Errorf("blocked sweep route %s %s got %d, want 403", route.method, route.path, response.Code)
 		}
 	}
 }

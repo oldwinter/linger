@@ -61,6 +61,7 @@ import {
 import { RunnerDebugInspection } from "./runner-debug-inspection.js";
 import type {
   AgentCliCredentialEnsure,
+  AgentCliRunTokenRevoke,
   DetachedLocalHistoryRequest,
   LocalAgentRunnerOptions,
   LocalContextViewIdentity,
@@ -68,6 +69,7 @@ import type {
   RunnerAgentCliCredentialController,
   RunnerContextDebugInspector,
   RunnerGatewayConnection,
+  RunnerGatewayContext,
   RunnerGatewayControllers,
   RunnerGatewayOptions,
   RunnerGatewayPeer,
@@ -137,6 +139,7 @@ export type {
 } from "./agent-runner-desired-state.js";
 export type {
   AgentCliCredentialEnsure,
+  AgentCliRunTokenRevoke,
   DetachedLocalHistoryRequest,
   InvalidOperationFrame,
   LocalContextRunIdentity,
@@ -184,6 +187,7 @@ export class RunnerGateway
 {
   /** Serves Context View manifests and files to connected Computers. */
   readonly contextViewContent?: ContextViewContent;
+  readonly #context: RunnerGatewayContext;
   readonly #connections: RunnerConnections;
   readonly #lifecycle: AgentRunnerLifecycle;
   readonly #operations: RunnerOperations;
@@ -204,6 +208,7 @@ export class RunnerGateway
   readonly #googleDirect: RunnerGoogleDirect;
   constructor(options: RunnerGatewayOptions) {
     const context = createRunnerGatewayContext(options);
+    this.#context = context;
     const owners: RunnerGatewayControllers = {
       connections: () => this.#connections,
       lifecycle: () => this.#lifecycle,
@@ -286,6 +291,12 @@ export class RunnerGateway
         ? {
             ensureAgentCliCredential: (opts) =>
               this.#cli.ensureAgentCliCredential(opts),
+            ...(context.agentCliCredentialIssuer.revokeRunTokens
+              ? {
+                  revokeAgentRunTokens: (opts) =>
+                    this.revokeAgentRunTokens(opts),
+                }
+              : {}),
           }
         : {}),
       publishEmptyContextView: async (input) => {
@@ -456,6 +467,19 @@ export class RunnerGateway
     options: AgentCliCredentialEnsure,
   ): Promise<void> {
     return this.#cli.ensureAgentCliCredential(options);
+  }
+
+  async revokeAgentRunTokens(options: AgentCliRunTokenRevoke): Promise<void> {
+    const issuer = this.#context.agentCliCredentialIssuer;
+    if (!issuer?.revokeRunTokens) return;
+    await issuer.revokeRunTokens(
+      { tenantId: options.tenantId, agentId: options.agentId },
+      {
+        ...(options.runId ? { runId: options.runId } : {}),
+        ...(options.jti ? { jti: options.jti } : {}),
+      },
+      options.signal,
+    );
   }
 
   async inspectDetachedLocalHistory(

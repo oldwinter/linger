@@ -201,6 +201,7 @@ export interface LocalContextRuntimeGateway
   readonly inspectDetachedLocalHistory?: RunnerContextDebugInspector["inspectDetachedLocalHistory"];
   readonly inspectLocalContext?: RunnerContextDebugInspector["inspectLocalContext"];
   readonly ensureAgentCliCredential?: RunnerAgentCliCredentialController["ensureAgentCliCredential"];
+  readonly revokeAgentRunTokens?: RunnerAgentCliCredentialController["revokeAgentRunTokens"];
   readonly ensureLocalModelLoaded?: RunnerGateway["ensureLocalModelLoaded"];
 }
 
@@ -441,6 +442,16 @@ async function activateLocalContextRuntime(
       run: async () => {
         if (activeRelayRun) options.mcpRelay.revoke(activeRelayRun);
         activeRelayRun = null;
+        if (activeRunContext && options.gateway.revokeAgentRunTokens) {
+          const runId = activeRunContext.runId;
+          await options.gateway
+            .revokeAgentRunTokens({
+              tenantId: contextIdentity.tenantId,
+              agentId: contextIdentity.agentId,
+              runId,
+            })
+            .catch(() => undefined);
+        }
         activeRunContext = null;
       },
     });
@@ -694,10 +705,24 @@ async function activateLocalContextRuntime(
         resources: Object.freeze({ mcpServers: Object.freeze([]) }),
       }),
       setActiveRunContext(context: ToolRunContext | null): void {
+        const previousRunId = activeRunContext?.runId;
         cliRuntimeConfiguration?.setActiveRunContext(context);
         if (!context && activeRelayRun) {
           options.mcpRelay.revoke(activeRelayRun);
           activeRelayRun = null;
+        }
+        if (
+          previousRunId &&
+          previousRunId !== context?.runId &&
+          options.gateway.revokeAgentRunTokens
+        ) {
+          void options.gateway
+            .revokeAgentRunTokens({
+              tenantId: contextIdentity.tenantId,
+              agentId: contextIdentity.agentId,
+              runId: previousRunId,
+            })
+            .catch(() => undefined);
         }
         activeRunContext = context;
       },

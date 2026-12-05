@@ -854,7 +854,7 @@ SELECT wi.id, wi.tenant_id, wi.number, wi.kind, wi.title, wi.description, wi.pri
        wi.task_control_requested_at, wi.task_control_payload,
        wi.task_execution_updated_at, wi.task_next_reconcile_at, wi.task_worker_id,
        wi.task_lease_token_hash, wi.task_lease_generation, wi.task_lease_expires_at, wi.quiet,
-       wi.wait_reason, wi.wake_source, snooze.snoozed_until AS snoozed_until, wi.external_links
+       wi.wait_reason, wi.wake_source, snooze.snoozed_until AS snoozed_until, wi.external_links, wi.external_taint
 FROM work_items wi
 LEFT JOIN needs_you_inbox_snoozes snooze
   ON snooze.tenant_id = wi.tenant_id
@@ -959,6 +959,7 @@ type ListWaitingWorkItemsForHumanRow struct {
 	WakeSource                    pgtype.Text        `json:"wake_source"`
 	SnoozedUntil                  pgtype.Timestamptz `json:"snoozed_until"`
 	ExternalLinks                 []byte             `json:"external_links"`
+	ExternalTaint                 []byte             `json:"external_taint"`
 }
 
 // Lists non-archived Work Items in waiting state or delegated Tasks waiting for
@@ -1020,6 +1021,7 @@ func (q *Queries) ListWaitingWorkItemsForHuman(ctx context.Context, arg ListWait
 			&i.WakeSource,
 			&i.SnoozedUntil,
 			&i.ExternalLinks,
+			&i.ExternalTaint,
 		); err != nil {
 			return nil, err
 		}

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -80,10 +81,34 @@ type state struct {
 	SHA256             string `json:"sha256"`
 }
 
-// Store keeps one owner-only directory per Agent under its root.
+// Store keeps one owner-only directory per Agent under its root for the
+// Daemon-private th_agent_* bootstrap credential and exchanges it for
+// short-lived th_run_* Run Tokens per Run.
 type Store struct {
-	root string
-	mu   sync.Mutex
+	root              string
+	mu                sync.Mutex
+	httpClient        *http.Client
+	runTokenExchanger RunTokenExchanger
+}
+
+// SetHTTPClient overrides the HTTP client used for Run Token exchange.
+func (s *Store) SetHTTPClient(client *http.Client) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.httpClient = client
+	s.mu.Unlock()
+}
+
+// SetRunTokenExchanger overrides the Run Token exchange function for tests.
+func (s *Store) SetRunTokenExchanger(exchanger RunTokenExchanger) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.runTokenExchanger = exchanger
+	s.mu.Unlock()
 }
 
 // Open creates the private root directory and returns the store.

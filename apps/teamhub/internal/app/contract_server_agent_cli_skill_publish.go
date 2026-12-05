@@ -17,6 +17,10 @@ func (a *App) publishAgentSkillPackage(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if p.IsReadOnlySweep() {
+		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Skill package publishing is forbidden under read_only_sweep policy")
+		return
+	}
 	if p.AgentType != "general" && p.AgentType != "anotherme" {
 		a.writeError(c, http.StatusForbidden, "FORBIDDEN", "Agent type cannot publish Skill packages")
 		return

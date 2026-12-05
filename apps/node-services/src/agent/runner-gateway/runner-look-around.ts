@@ -83,6 +83,11 @@ export interface RunnerLookAroundDependencies {
     readonly workspaceGrantId: string;
     readonly signal?: AbortSignal;
   }) => Promise<void>;
+  readonly revokeAgentRunTokens?: (options: {
+    readonly tenantId: string;
+    readonly agentId: string;
+    readonly runId: string;
+  }) => Promise<void>;
   readonly publishEmptyContextView?: (input: {
     readonly computerId: string;
     readonly ref: ExecutionContextRef;
@@ -297,6 +302,15 @@ export class RunnerLookAround {
     } finally {
       clearTimeout(timeoutTimer);
       publishedView?.release();
+      if (this.deps.revokeAgentRunTokens) {
+        await this.deps
+          .revokeAgentRunTokens({
+            tenantId: command.tenantId,
+            agentId: command.agentId,
+            runId: command.runId,
+          })
+          .catch(() => undefined);
+      }
     }
   }
 }

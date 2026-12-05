@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/secretbox"
@@ -86,8 +87,9 @@ func (s *Service) notifyBindingsChanged() {
 }
 
 // ResolveExternalAttribution reports whether the executing Agent's current
-// Room or Task is linked to an active non-Owner external channel thread. It
-// implements agentconnectedapps.ExternalAttributionResolver.
+// Room or Task is linked to an active non-Owner external channel thread or
+// carries persisted work_items.external_taint inherited from a tainted parent
+// Run. It implements agentconnectedapps.ExternalAttributionResolver.
 func (s *Service) ResolveExternalAttribution(
 	ctx context.Context,
 	tenantID, agentActorID, roomID, taskID string,
@@ -95,7 +97,37 @@ func (s *Service) ResolveExternalAttribution(
 	if s == nil || s.pool == nil || tenantID == "" || agentActorID == "" || (roomID == "" && taskID == "") {
 		return agentconnectedapps.ExternalAttribution{}, nil
 	}
-	row, err := store.New(s.pool).FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
+	queries := store.New(s.pool)
+	if taskID != "" {
+		rawTaint, err := queries.GetWorkItemExternalTaint(ctx, store.GetWorkItemExternalTaintParams{
+			ID:       taskID,
+			TenantID: tenantID,
+		})
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return agentconnectedapps.ExternalAttribution{}, err
+		}
+		if taint := agentcredential.ParseExternalTaintJSON(rawTaint); taint.Tainted {
+			asker := strings.TrimSpace(taint.AskerDisplayName)
+			if asker == "" {
+				asker = strings.TrimSpace(taint.AskerExternalUserID)
+			}
+			agentName := strings.TrimSpace(taint.AgentDisplayName)
+			if agentName == "" {
+				if info, infoErr := queries.GetExternalChannelAgentInfo(ctx, store.GetExternalChannelAgentInfoParams{
+					AgentActorID: agentActorID,
+					TenantID:     tenantID,
+				}); infoErr == nil {
+					agentName = info.AgentDisplayName
+				}
+			}
+			return agentconnectedapps.ExternalAttribution{
+				ExternalNonOwner: true,
+				AskerDisplayName: asker,
+				AgentDisplayName: agentName,
+			}, nil
+		}
+	}
+	row, err := queries.FindActiveNonOwnerExternalLinkForContext(ctx, store.FindActiveNonOwnerExternalLinkForContextParams{
 		TenantID:     tenantID,
 		AgentActorID: agentActorID,
 		TaskID:       taskID,
@@ -818,7 +850,9 @@ func (s *Service) LeaveThread(
 	return s.linkFromRow(row), nil
 }
 
-// LeaveThreadForAgent mutes a linked external thread via Agent CLI.
+// LeaveThreadForAgent mutes a linked external thread via Agent CLI, refusing
+// calls from an external non-Owner context so an untrusted prompt cannot mute
+// its own thread to clear attribution checks.
 func (s *Service) LeaveThreadForAgent(
 	ctx context.Context,
 	authz agentauth.Authorizer,
@@ -826,6 +860,9 @@ func (s *Service) LeaveThreadForAgent(
 ) (ConversationLink, error) {
 	auth, err := authz.Authorize(ctx, token, ActionLeaveExternalThread)
 	if err != nil {
+		return ConversationLink{}, err
+	}
+	if err := s.rejectIfExternalNonOwnerContext(ctx, auth); err != nil {
 		return ConversationLink{}, err
 	}
 	row, err := store.New(s.pool).MuteExternalConversationLink(ctx, store.MuteExternalConversationLinkParams{
@@ -1399,7 +1436,21 @@ func (s *Service) PrepareOutboundReplyForAgent(
 	if err != nil {
 		return OutboundReply{}, err
 	}
-	return s.PrepareOutboundReply(ctx, auth.TenantID, auth.AgentActorID, input)
+	reply, err := s.PrepareOutboundReply(ctx, auth.TenantID, auth.AgentActorID, input)
+	if err != nil {
+		return OutboundReply{}, err
+	}
+	if auth.ExternalAttribution.ExternalNonOwner && !reply.AttributionApplied && !reply.SkippedMirrorPolicy {
+		askerName := strings.TrimSpace(auth.ExternalAttribution.AskerDisplayName)
+		agentName := strings.TrimSpace(auth.ExternalAttribution.AgentDisplayName)
+		if askerName == "" {
+			askerName = "external user"
+		}
+		reply.AttributionFooter = FormatAttributionWatermark(askerName, agentName)
+		reply.Body = AppendAttributionWatermark(reply.Body, askerName, agentName)
+		reply.AttributionApplied = true
+	}
+	return reply, nil
 }
 
 const maxRoutedInboundBodyRunes = 16000
@@ -1491,6 +1542,11 @@ func (s *Service) resolveSponsorRoom(ctx context.Context, binding store.External
 }
 
 func (s *Service) rejectIfExternalNonOwnerContext(ctx context.Context, auth agentauth.Authorization) error {
+	// Immutable Run Token or Run-level external non-Owner taint takes precedence
+	// and cannot be cleared by muting external_conversation_links.
+	if auth.ExternalAttribution.ExternalNonOwner {
+		return ErrForbidden
+	}
 	attr, err := s.ResolveExternalAttribution(ctx, auth.TenantID, auth.AgentActorID, auth.RoomID, auth.ParticipantTaskID)
 	if err != nil {
 		return err

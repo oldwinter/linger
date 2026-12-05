@@ -93,6 +93,7 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	}
 	active := &activeOperation{identity: identity, ctx: operationCtx, cancel: cancel}
 	emitEvent := d.operationEventEmitter(command, identity, active)
+	var preparedCLI lingercontext.PreparedRunCLI
 	if spec.OperationKind == "run.start" {
 		// Only run.start rewrites the per-run CLI files, after the Context
 		// occupancy check and before any provider process starts or is reused.
@@ -100,11 +101,13 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 		if d.cliCredentials != nil {
 			credentials = d.cliCredentials
 		}
-		if err := lingercontext.PrepareRunCLI(spec.WorkingDirectory, command.TenantID, command.AgentID,
-			credentials, command.Payload); err != nil {
+		var prepErr error
+		preparedCLI, prepErr = lingercontext.PrepareRunCLIWithContext(ctx, spec.WorkingDirectory, command.TenantID, command.AgentID,
+			credentials, command.Payload)
+		if prepErr != nil {
 			cancel()
 			d.discardPreparedOperationAsync(prepared, "cli_run_context_failure")
-			return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, err.Error())
+			return d.finishFailure(ctx, stream, command, operationCodeExecutionFailed, prepErr.Error())
 		}
 	}
 	acceptedAppendStartedAt := time.Now()
@@ -150,9 +153,50 @@ func (d *Daemon) handleOperationStart(ctx context.Context, stream transport.Stre
 	d.operationWG.Add(1)
 	go func() {
 		defer d.operationWG.Done()
+		var stopRenew context.CancelFunc
+		if preparedCLI.CanRenew() && d.cliCredentials != nil {
+			var renewCtx context.Context
+			renewCtx, stopRenew = context.WithCancel(operationCtx)
+			go d.renewRunTokenLoop(renewCtx, preparedCLI)
+		}
+		if stopRenew != nil {
+			defer stopRenew()
+		}
 		d.startAcceptedOperation(operationCtx, command, spec, prepared, acceptedRevision, modelGatewayUnavailable, operationBackgroundWait, emitEvent, cancel)
 	}()
 	return acceptanceSendErr
+}
+
+// renewRunTokenLoop silently refreshes the workspace's isolated th_run_* token
+// at half its remaining TTL while the Run remains active.
+func (d *Daemon) renewRunTokenLoop(ctx context.Context, prepared lingercontext.PreparedRunCLI) {
+	const minRenewInterval = 5 * time.Second
+	expiresAt := prepared.ExpiresAt
+	for {
+		remaining := time.Until(expiresAt)
+		wait := remaining / 2
+		if wait < minRenewInterval {
+			wait = minRenewInterval
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		nextExpiry, err := lingercontext.RenewRunCLIToken(ctx, prepared, d.cliCredentials)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			slog.Warn("runner.cli_run_token.renew_failed", "run_id", prepared.Request.RunID, "error", err)
+			return
+		}
+		if !nextExpiry.IsZero() {
+			expiresAt = nextExpiry
+		}
+	}
 }
 
 // finishStaleEpochStart answers an unknown start sent on another connection
