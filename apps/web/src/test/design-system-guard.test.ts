@@ -193,15 +193,31 @@ describe("design-system guardrails", () => {
     const lightSuccess = parseHslTriplet(
       readCssVar(lightCss, "--town-success"),
     );
+    const lightWarning = parseHslTriplet(
+      readCssVar(lightCss, "--town-warning"),
+    );
+    const lightWarningTextValue = readOptionalCssVar(
+      lightCss,
+      "--app-status-warning-text",
+    );
+    const lightWarningText =
+      lightWarningTextValue && !lightWarningTextValue.includes("var(")
+        ? parseHslFunction(lightWarningTextValue)
+        : lightWarning;
     const lightDanger = parseHslTriplet(
       readCssVar(lightCss, "--town-destructive"),
     );
     const lightSuccessSurface = blendRgb(lightSuccess, lightBg, 0.1);
+    const lightWarningSurface = blendRgb(lightWarning, lightBg, 0.1);
     const lightDangerSurface = blendRgb(lightDanger, lightBg, 0.08);
 
     expect(
       contrastRatio(lightSuccess, lightSuccessSurface),
       "Light --app-status-success-text on --app-status-success-surface",
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(lightWarningText, lightWarningSurface),
+      "Light --app-status-warning-text on --app-status-warning-surface",
     ).toBeGreaterThanOrEqual(4.5);
     expect(
       contrastRatio(lightDanger, lightDangerSurface),
@@ -211,6 +227,7 @@ describe("design-system guardrails", () => {
     const darkBg = parseHslTriplet(readCssVar(darkCss, "--town-background"));
     const darkCard = parseHslTriplet(readCssVar(darkCss, "--town-card"));
     const darkSuccess = parseHslTriplet(readCssVar(darkCss, "--town-success"));
+    const darkWarning = parseHslTriplet(readCssVar(darkCss, "--town-warning"));
     const darkDestructive = parseHslTriplet(
       readCssVar(darkCss, "--town-destructive"),
     );
@@ -222,12 +239,22 @@ describe("design-system guardrails", () => {
       ? parseHslFunction(darkDangerTextValue)
       : darkDestructive;
     const darkSuccessSurface = blendRgb(darkSuccess, darkBg, 0.14);
+    const darkWarningSurface = blendRgb(darkWarning, darkBg, 0.14);
+    const darkWarningCardSurface = blendRgb(darkWarning, darkCard, 0.14);
     const darkDangerSurface = blendRgb(darkDestructive, darkBg, 0.14);
     const darkDangerCardSurface = blendRgb(darkDestructive, darkCard, 0.14);
 
     expect(
       contrastRatio(darkSuccess, darkSuccessSurface),
       "Dark --app-status-success-text on --app-status-success-surface",
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(darkWarning, darkWarningSurface),
+      "Dark --app-status-warning-text on --app-status-warning-surface (bg)",
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(darkWarning, darkWarningCardSurface),
+      "Dark --app-status-warning-text on --app-status-warning-surface (card)",
     ).toBeGreaterThanOrEqual(4.5);
     expect(
       contrastRatio(darkDangerText, darkDangerSurface),
@@ -237,6 +264,24 @@ describe("design-system guardrails", () => {
       contrastRatio(darkDangerText, darkDangerCardSurface),
       "Dark --app-status-danger-text on --app-status-danger-surface (card)",
     ).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("uses data-theme status tokens instead of OS-media dark: utilities across Look Around, Subscription Pool, Agent Package, and Live Topology", async () => {
+    const guardedFiles = [
+      "features/look-around/agent-look-around-section.tsx",
+      "features/local-models/subscription-accounts-panel.tsx",
+      "features/agents/package/agent-package-panel.tsx",
+      "features/rooms/collaboration/live-topology-view.tsx",
+    ];
+    const violations: string[] = [];
+    for (const relPath of guardedFiles) {
+      const content = await readFile(join(srcRoot, relPath), "utf8");
+      violations.push(...matchingLines(relPath, content, /\bdark:/u));
+    }
+    expect(
+      violations,
+      "Use [data-theme] --app-status-* tokens instead of OS-media dark:* utilities.",
+    ).toEqual([]);
   });
 
   it("gates every infinite Tailwind animation behind motion-safe or motion-reduce:animate-none", async () => {

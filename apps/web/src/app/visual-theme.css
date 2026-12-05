@@ -113,7 +113,7 @@
   --app-status-neutral-text: hsl(var(--town-secondary-foreground));
   --app-status-warning-surface: hsl(var(--town-warning) / 0.1);
   --app-status-warning-border: hsl(var(--town-warning) / 0.3);
-  --app-status-warning-text: hsl(var(--town-warning));
+  --app-status-warning-text: hsl(34 95% 30%);
   --app-status-success-surface: hsl(var(--town-success) / 0.1);
   --app-status-success-border: hsl(var(--town-success) / 0.3);
   --app-status-success-text: hsl(var(--town-success));
@@ -292,6 +292,7 @@
   --app-danger-border: hsl(var(--town-destructive) / 0.38);
   --app-status-warning-surface: hsl(var(--town-warning) / 0.14);
   --app-status-warning-border: hsl(var(--town-warning) / 0.35);
+  --app-status-warning-text: hsl(var(--town-warning));
   --app-status-success-surface: hsl(var(--town-success) / 0.14);
   --app-status-success-border: hsl(var(--town-success) / 0.35);
   --app-status-danger-surface: hsl(var(--town-destructive) / 0.14);

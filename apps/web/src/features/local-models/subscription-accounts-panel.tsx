@@ -41,11 +41,11 @@ const inputClassName =
 function accountStatusTone(status: SubscriptionAccountStatus) {
   switch (status) {
     case "ready":
-      return "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400";
+      return "bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]";
     case "rate_limited":
-      return "bg-amber-500/12 text-amber-800 dark:text-amber-300";
+      return "bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]";
     case "auth_expired":
-      return "bg-destructive/10 text-destructive";
+      return "bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]";
     case "disabled":
       return "bg-muted text-muted-foreground";
   }
@@ -517,7 +517,7 @@ export function SubscriptionAccountsPanel({
                           {statusLabel(account.status)}
                         </span>
                         {countdown ? (
-                          <span className="font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                          <span className="font-mono text-[11px] text-[var(--app-status-warning-text)]">
                             {t(m.subscriptionPoolResetsIn, {
                               countdown,
                             })}
