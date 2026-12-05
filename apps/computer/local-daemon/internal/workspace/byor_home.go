@@ -23,6 +23,49 @@ const (
 	byorHermesManagedMCP      = `{"mcpServers":{}}` + "\n"
 )
 
+// BYORManagedReadOnlyPaths returns the Linger-managed lockdown configuration
+// file paths inside an isolated BYOR RuntimeHome that OS sandboxes should
+// protect from tampering by the child process.
+func BYORManagedReadOnlyPaths(providerType, homePath string) []string {
+	if strings.TrimSpace(homePath) == "" {
+		return nil
+	}
+	var rels []string
+	switch strings.ToLower(strings.TrimSpace(providerType)) {
+	case "gemini":
+		rels = []string{
+			filepath.Join("gemini", ".gemini", "settings.json"),
+			filepath.Join("home", ".gemini", "settings.json"),
+		}
+	case "cursor":
+		rels = []string{
+			filepath.Join("cursor", "mcp.json"),
+			filepath.Join("cursor", "cli-config.json"),
+			filepath.Join("home", ".cursor", "mcp.json"),
+			filepath.Join("home", ".cursor", "cli-config.json"),
+		}
+	case "opencode":
+		rels = []string{
+			filepath.Join("opencode", "opencode.json"),
+			filepath.Join("xdg-config", "opencode", "opencode.json"),
+		}
+	case "hermes":
+		rels = []string{
+			filepath.Join("hermes", "config.yaml"),
+			filepath.Join("hermes", "mcp.json"),
+			filepath.Join("home", ".hermes", "config.yaml"),
+			filepath.Join("home", ".hermes", "mcp.json"),
+		}
+	default:
+		return nil
+	}
+	out := make([]string, 0, len(rels))
+	for _, rel := range rels {
+		out = append(out, filepath.Join(homePath, rel))
+	}
+	return out
+}
+
 // IsBYORProviderType reports whether providerType is one of the BYOR ACP
 // runtimes managed with an isolated RuntimeHome.
 func IsBYORProviderType(providerType string) bool {

@@ -37,6 +37,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/platform/privatefs"
 	localprocess "github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/native"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider/redact"
@@ -74,6 +75,10 @@ func main() {
 	// Antigravity runs this for managed PreInvocation, PreToolUse, and Stop hooks.
 	if len(os.Args) == 3 && os.Args[1] == "antigravity-hook" {
 		os.Exit(native.AntigravityRunHook(os.Stdin, os.Stdout, os.Stderr, os.Args[2]))
+	}
+	// Linux Landlock LSM re-exec helper for OS-level child process sandboxing.
+	if len(os.Args) >= 2 && os.Args[1] == "sandbox-exec" {
+		os.Exit(sandbox.RunHelper(os.Args[2:]))
 	}
 	if code, handled, err := platformExecEntry(os.Args[1:]); handled {
 		if err != nil {
@@ -622,6 +627,7 @@ func run(args []string) (resultErr error) {
 			ManagedPiRoots:        managedPiRoots.Roots,
 			WithPiSettingsSync:    withPiSettingsSync,
 			ShellTextHook:         executable,
+			SandboxHelper:         executable,
 		}, OperationResolver: resolver,
 		Ledger: daemon.NewMemoryLedger(), Registrations: registrationStore, Assignments: assignmentStore, ContextViews: views,
 		LocalSkills: localSkills, LocalTools: toolBinder,

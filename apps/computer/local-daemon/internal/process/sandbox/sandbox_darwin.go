@@ -65,15 +65,22 @@ func BuildSeatbeltProfile(policy Policy) (string, error) {
 
 	if policy.ReadOnlySweep {
 		b.WriteString("(deny file-write*)\n")
-		b.WriteString("(allow file-write* (literal \"/dev/null\"))\n")
+		b.WriteString("(allow file-write*\n")
+		b.WriteString("  (literal \"/dev/null\")\n")
+		b.WriteString("  (literal \"/dev/zero\")\n")
+		b.WriteString("  (literal \"/dev/tty\")\n")
+		b.WriteString("  (literal \"/dev/stdout\")\n")
+		b.WriteString("  (literal \"/dev/stderr\")\n")
+		b.WriteString("  (subpath \"/dev/fd\")\n")
 		for _, p := range expandDarwinPaths(policy.WritablePaths) {
-			fmt.Fprintf(&b, "(allow file-write* (subpath %q))\n", sbplEscape(p))
+			fmt.Fprintf(&b, "  (subpath %q)\n  (literal %q)\n", sbplEscape(p), sbplEscape(p))
 		}
+		b.WriteString(")\n")
 	}
 
 	// Managed read-only paths: deny all write mutations (including chmod/unlink/rename).
 	for _, p := range expandDarwinPaths(policy.ReadOnlyPaths) {
-		fmt.Fprintf(&b, "(deny file-write* (subpath %q))\n", sbplEscape(p))
+		fmt.Fprintf(&b, "(deny file-write* (subpath %q) (literal %q))\n", sbplEscape(p), sbplEscape(p))
 	}
 
 	// Host sensitive credential paths: deny both read and write access.
@@ -137,6 +144,38 @@ func expandDarwinPaths(paths []string) []string {
 		}
 	}
 	return out
+}
+
+func applyPlatform(cmd *exec.Cmd, policy Policy, _ ApplyOptions) (Applied, error) {
+	caps := Probe()
+	if !caps.Available || caps.Backend != BackendSeatbelt {
+		return Applied{
+			Enforced:       false,
+			Backend:        BackendNone,
+			FallbackReason: caps.DegradedReason,
+		}, nil
+	}
+	targetPath, targetArgs, err := resolveCommandPath(cmd)
+	if err != nil {
+		return Applied{}, err
+	}
+	profile, err := BuildSeatbeltProfile(policy)
+	if err != nil {
+		return Applied{}, err
+	}
+	wrappedArgs := make([]string, 0, 5+len(targetArgs))
+	wrappedArgs = append(wrappedArgs, macOSSandboxExecPath, "-p", profile, "--", targetPath)
+	wrappedArgs = append(wrappedArgs, targetArgs...)
+	cmd.Path = macOSSandboxExecPath
+	cmd.Args = wrappedArgs
+	return Applied{
+		Enforced: true,
+		Backend:  BackendSeatbelt,
+	}, nil
+}
+
+func runHelperPlatform(_ Policy, _ string, _ []string) int {
+	return 2
 }
 
 func sbplEscape(path string) string {

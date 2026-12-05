@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process/sandbox"
 )
 
 // ErrSessionNotFound reports that a retained native session cannot be resumed
@@ -97,6 +98,15 @@ type Profile struct {
 	// TempBase holds private temporary directories inside the Daemon's state
 	// directory; empty falls back to the OS temporary directory.
 	TempBase string
+	// SandboxPolicy configures optional OS-level confinement applied when
+	// spawning child Runtime processes.
+	SandboxPolicy *sandbox.Policy
+	// SandboxApplyOptions carries Linux helper executable and telemetry options
+	// for SandboxPolicy.
+	SandboxApplyOptions sandbox.ApplyOptions
+	// OnSandboxCleanup registers host-side cleanup callbacks (such as unlocking
+	// Windows read-only DACL seals) once the Operation finishes.
+	OnSandboxCleanup func(func())
 }
 
 type RunSpec struct {

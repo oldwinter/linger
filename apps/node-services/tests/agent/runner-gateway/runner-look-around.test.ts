@@ -230,6 +230,39 @@ describe("RunnerLookAround live sweep dispatch", () => {
     expect(sent.length).toBe(initialSentCount);
   });
 
+  it("refuses unverified BYOR runtimes for read_only_sweep fail-closed", async () => {
+    const { gateway, sent } = await connectReadyComputer();
+    const initialSentCount = sent.length;
+
+    for (const runtimeType of [
+      "gemini",
+      "cursor",
+      "opencode",
+      "hermes",
+    ] as const) {
+      await expect(
+        gateway.runLookAroundSweep({
+          tenantId: target.tenantId,
+          ownerActorId: target.ownerActorId,
+          computerId: target.computerId,
+          agentId: target.agentId,
+          runId: `look-run-${runtimeType}`,
+          runtimeType,
+          modelId: `${runtimeType}-default`,
+          workspaceGrantId: target.workspaceGrantId,
+          assignmentRevision: 1,
+          policyMode: "read_only_sweep",
+          prompt: "Should be rejected by capability gate",
+          maxDurationSec: 30,
+        }),
+      ).rejects.toMatchObject({
+        name: "LocalLookAroundSweepError",
+        code: "LOOK_AROUND_RUNTIME_UNSUPPORTED",
+      });
+    }
+    expect(sent.length).toBe(initialSentCount);
+  });
+
   it("rejects offline computers and cross-owner dispatch", async () => {
     const { gateway } = await connectReadyComputer();
 

@@ -97,7 +97,7 @@ done
 		}
 		home := captured[run].Env["CODEX_HOME"]
 		want := []string{
-			"-c", `sandbox_mode="danger-full-access"`,
+			"-c", `sandbox_mode="workspace-write"`,
 			"-c", `shell_environment_policy.set.TEAMHUB_CONFIG="/private/teamhub.json"`,
 			"-c", `shell_environment_policy.set.TEAMHUB_PROFILE="runtime"`,
 			"-c", `shell_environment_policy.set.PATH="/trusted:/bin"`,

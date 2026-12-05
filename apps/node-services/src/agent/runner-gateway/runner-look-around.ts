@@ -15,6 +15,75 @@ const DEFAULT_LOOK_AROUND_MAX_DURATION_SEC = 180;
 const MIN_LOOK_AROUND_MAX_DURATION_SEC = 1;
 const MAX_LOOK_AROUND_MAX_DURATION_SEC = 900;
 
+export interface RuntimeSecurityCapabilities {
+  readonly isolatedHome: boolean;
+  readonly forcedApprovalFlags: boolean;
+  readonly readOnlySweepHardEnforced: boolean;
+  readonly unverifiedIsolation: boolean;
+}
+
+export const RUNTIME_SECURITY_CAPABILITIES: Readonly<
+  Record<LocalRuntimeType, RuntimeSecurityCapabilities>
+> = {
+  codex: {
+    isolatedHome: true,
+    forcedApprovalFlags: true,
+    readOnlySweepHardEnforced: true,
+    unverifiedIsolation: false,
+  },
+  claude: {
+    isolatedHome: true,
+    forcedApprovalFlags: true,
+    readOnlySweepHardEnforced: true,
+    unverifiedIsolation: false,
+  },
+  pi: {
+    isolatedHome: true,
+    forcedApprovalFlags: true,
+    readOnlySweepHardEnforced: true,
+    unverifiedIsolation: false,
+  },
+  antigravity: {
+    isolatedHome: true,
+    forcedApprovalFlags: true,
+    readOnlySweepHardEnforced: true,
+    unverifiedIsolation: false,
+  },
+  gemini: {
+    isolatedHome: true,
+    forcedApprovalFlags: true,
+    readOnlySweepHardEnforced: false,
+    unverifiedIsolation: true,
+  },
+  cursor: {
+    isolatedHome: true,
+    forcedApprovalFlags: false,
+    readOnlySweepHardEnforced: false,
+    unverifiedIsolation: true,
+  },
+  opencode: {
+    isolatedHome: true,
+    forcedApprovalFlags: false,
+    readOnlySweepHardEnforced: false,
+    unverifiedIsolation: true,
+  },
+  hermes: {
+    isolatedHome: true,
+    forcedApprovalFlags: false,
+    readOnlySweepHardEnforced: false,
+    unverifiedIsolation: true,
+  },
+};
+
+export function supportsLookAroundReadOnlySweep(
+  runtimeType: LocalRuntimeType,
+): boolean {
+  const caps = RUNTIME_SECURITY_CAPABILITIES[runtimeType];
+  return Boolean(
+    caps && caps.readOnlySweepHardEnforced && !caps.unverifiedIsolation,
+  );
+}
+
 export interface LocalLookAroundSweepCommand {
   readonly tenantId: string;
   readonly ownerActorId: string;
@@ -118,6 +187,13 @@ export class RunnerLookAround {
       throw new LocalLookAroundSweepError(
         "LOOK_AROUND_POLICY_MODE_INVALID",
         'Look Around sweeps require policy_mode "read_only_sweep"',
+        false,
+      );
+    }
+    if (!supportsLookAroundReadOnlySweep(command.runtimeType)) {
+      throw new LocalLookAroundSweepError(
+        "LOOK_AROUND_RUNTIME_UNSUPPORTED",
+        `Runtime "${command.runtimeType}" does not guarantee hard read-only sweep enforcement; switch to a supported runtime (codex, claude, pi, or antigravity) or upgrade to a verified release`,
         false,
       );
     }
