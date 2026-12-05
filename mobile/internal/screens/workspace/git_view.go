@@ -78,6 +78,9 @@ func (s *Screen) openDiff(wsID, targetPath string, staged bool) {
 		s.diffScroll.X = 0
 		s.diffScroll.Y = 0
 	})
+	if s.deps.OnOpenDiff != nil {
+		s.deps.OnOpenDiff(wsID, targetPath, staged)
+	}
 	if targetPath == "" {
 		// Full aggregate diff uses the overview gitData if matching staged flag; still fetch fresh.
 		go s.loadDiffForView(context.Background(), wsID, "", staged)
@@ -333,7 +336,7 @@ func (s *Screen) viewCommitsSegment(c *ui.Context, ws api.WorkspaceSummary) {
 	})
 }
 
-func (s *Screen) viewDiffReader(c *ui.Context, wsID string) {
+func (s *Screen) viewDiffReader(c *ui.Context, wsID string, showInlineBack bool) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 	m := layout.Of(c)
@@ -357,17 +360,21 @@ func (s *Screen) viewDiffReader(c *ui.Context, wsID string) {
 			ui.Column(c).FillWidth().Padding(8, 14, 8, 14).Gap(8).Shrink(0).
 				BorderWidth(0, 0, 0.75, 0).BorderColor(ex.Divider).Children(func() {
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-					backBtn := components.CompactSecondaryButton(c, i18n.T("ws.back_to_changes"), theme.IconBack, false)
-					backBtn.MinHeight(theme.TouchTarget)
-					if backBtn.Clicked() {
-						components.HapticLight()
-						s.mu.Lock()
-						s.selectedDiff = false
-						s.diffTarget = ""
-						s.mu.Unlock()
-						return
+					if showInlineBack {
+						backBtn := components.CompactSecondaryButton(c, i18n.T("ws.back_to_changes"), theme.IconBack, false)
+						backBtn.MinHeight(theme.TouchTarget)
+						if backBtn.Clicked() {
+							components.HapticLight()
+							s.mu.Lock()
+							s.selectedDiff = false
+							s.diffTarget = ""
+							s.mu.Unlock()
+							return
+						}
+						ui.Spacer(c)
+					} else {
+						ui.Text(c, headerTitle).FontSize(13.5).FontWeight(600).TextColor(t.Text).Grow(1).Basis(0).MaxLines(2)
 					}
-					ui.Spacer(c)
 					if diffData != nil && strings.TrimSpace(diffData.Diff) != "" {
 						shareBtn := components.CompactSecondaryButton(c, i18n.T("ws.share_btn"), theme.IconShare, false)
 						shareBtn.MinHeight(theme.TouchTarget)
@@ -376,15 +383,16 @@ func (s *Screen) viewDiffReader(c *ui.Context, wsID string) {
 							s.shareText(diffData.Diff)
 						}
 					}
-					refBtn := components.CompactSecondaryButton(c, i18n.T("common.refresh"), theme.IconRefresh, loading)
-					refBtn.MinHeight(theme.TouchTarget)
+					refBtn := components.CompactIconButton(c, i18n.T("common.refresh"), theme.IconRefresh, loading)
 					if refBtn.Clicked() {
 						components.HapticLight()
 						go s.loadDiffForView(context.Background(), wsID, target, staged)
 					}
 				})
 
-				ui.Text(c, headerTitle).FontSize(14.5).FontWeight(700).TextColor(t.Text).MaxLines(2)
+				if showInlineBack {
+					ui.Text(c, headerTitle).FontSize(14.5).FontWeight(700).TextColor(t.Text).MaxLines(2)
+				}
 
 				modeIdx := 0
 				if staged {
@@ -425,11 +433,14 @@ func (s *Screen) viewDiffReader(c *ui.Context, wsID string) {
 					if s.diffWrap {
 						wrapLbl = i18n.T("terminals.detail.wrap_on")
 					}
-					wrapBtn := ui.Row(c.Key("ws_diff_wrap")).MinHeight(26).Padding(3, 8).Radius(6).
-						Background(plateCol.PillBg).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+					wrapBtn := ui.Row(c.Key("ws_diff_wrap")).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+						AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 						Role(ui.RoleButton).Label(wrapLbl).Checked(s.diffWrap)
 					wrapBtn.Children(func() {
-						ui.Text(c, wrapLbl).FontSize(11).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+						ui.Row(c).Height(30).Padding(0, 10).Radius(8).Background(plateCol.PillBg).
+							AlignItems(ui.Center).Justify(ui.Center).Children(func() {
+							ui.Text(c, wrapLbl).FontSize(11.5).FontWeight(600).TextColor(plateCol.Ink).NoWrap()
+						})
 					})
 					if wrapBtn.Clicked() {
 						components.HapticLight()

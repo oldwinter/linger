@@ -37,6 +37,7 @@ type Screen struct {
 	mu            sync.Mutex
 	open          bool
 	wasOpen       bool
+	sheetOpen     bool // UI-thread-only stable pointer for mobile.Sheet state identity
 	roomID        string
 	roomName      string
 	lastSuspended bool
@@ -109,11 +110,84 @@ func (s *Screen) Controller() *voicecore.Controller {
 	return s.ctl
 }
 
+func isActiveCallPhase(p voicecore.SessionPhase) bool {
+	switch p {
+	case voicecore.PhaseCheckingPolicy,
+		voicecore.PhaseRequestingPermission,
+		voicecore.PhaseConnecting,
+		voicecore.PhaseConnected,
+		voicecore.PhaseReconnecting:
+		return true
+	default:
+		return false
+	}
+}
+
 // IsOpen reports whether the Voice Sheet is currently presented.
 func (s *Screen) IsOpen() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.open
+}
+
+// IsCallActive reports whether a live or connecting voice session is currently active.
+func (s *Screen) IsCallActive() bool {
+	return isActiveCallPhase(s.ctl.Snapshot().Phase)
+}
+
+// IsMinimizedActive reports whether an active voice session is minimized into a floating bar.
+func (s *Screen) IsMinimizedActive() bool {
+	return !s.IsOpen() && s.IsCallActive()
+}
+
+// ActiveRoomName returns the display name of the active voice room.
+func (s *Screen) ActiveRoomName() string {
+	vsnap := s.ctl.Snapshot()
+	if strings.TrimSpace(vsnap.RoomName) != "" {
+		return strings.TrimSpace(vsnap.RoomName)
+	}
+	s.mu.Lock()
+	name := s.roomName
+	s.mu.Unlock()
+	if strings.TrimSpace(name) != "" {
+		return strings.TrimSpace(name)
+	}
+	return i18n.T("voice.room_fallback")
+}
+
+// Minimize hides the Voice Sheet while keeping any active or connecting call alive.
+func (s *Screen) Minimize() {
+	s.mu.Lock()
+	s.open = false
+	s.wasOpen = false
+	s.mu.Unlock()
+	if s.store != nil {
+		s.store.Notify()
+	}
+}
+
+// Reopen presents the Voice Sheet again for an ongoing minimized call without resetting it.
+func (s *Screen) Reopen() {
+	s.mu.Lock()
+	s.open = true
+	s.mu.Unlock()
+	if s.store != nil {
+		s.store.Notify()
+	}
+}
+
+// EndCall explicitly hangs up the voice session and closes the Voice Sheet.
+func (s *Screen) EndCall() {
+	s.mu.Lock()
+	s.open = false
+	s.wasOpen = false
+	s.mu.Unlock()
+	s.launchAsync(func() {
+		s.ctl.Disconnect(context.Background())
+	})
+	if s.store != nil {
+		s.store.Notify()
+	}
 }
 
 // Open opens the Voice Sheet for roomID and refreshes Voice Media Policy and mic permission.
@@ -184,23 +258,31 @@ func (s *Screen) ViewSheet(c *ui.Context, snap state.Snapshot) {
 		return
 	}
 
-	sheetOpen := open
-	mobile.Sheet(c, &sheetOpen, mobile.SheetOptions{
-		Detents: []float32{0.82, 0.94},
+	s.sheetOpen = open
+	mobile.Sheet(c, &s.sheetOpen, mobile.SheetOptions{
+		Detents: []float32{0.90},
 		Label:   i18n.T("voice.sheet_a11y"),
 	}, func() {
 		s.ViewBody(c)
 	})
+	sheetOpen := s.sheetOpen
 
 	if wasOpen && !sheetOpen {
-		// User dismissed the sheet via swipe or backdrop tap — tear down active call cleanly.
+		// Swiping down or tapping the backdrop minimizes an active/connecting call into the
+		// compact floating call pill instead of silently hanging up. Only the explicit End Call
+		// button disconnects an active session.
 		s.mu.Lock()
 		s.open = false
 		s.wasOpen = false
 		s.mu.Unlock()
-		s.launchAsync(func() {
-			s.ctl.Disconnect(context.Background())
-		})
+		if !isActiveCallPhase(s.ctl.Snapshot().Phase) {
+			s.launchAsync(func() {
+				s.ctl.Disconnect(context.Background())
+			})
+		}
+		if s.store != nil {
+			s.store.Notify()
+		}
 	} else {
 		s.mu.Lock()
 		s.open = sheetOpen
@@ -234,87 +316,108 @@ func (s *Screen) ViewBody(c *ui.Context) {
 		vsnap.Phase == voicecore.PhaseRequestingPermission ||
 		vsnap.Phase == voicecore.PhaseConnecting
 
-	ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
-		layout.ReadableWrap(c, layout.Of(c).SheetMaxWidth, func() {
-			ui.Column(c).FillWidth().Padding(14, 20, 32, 20).Gap(18).Children(func() {
-				// Clean borderless header: bold title + room context + soft status capsule.
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).Children(func() {
-					ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-						ui.Text(c, i18n.T("voice.title")).FontSize(22).FontWeight(700).LetterSpacing(-0.4).TextColor(t.Text).MaxLines(1)
-						ui.Text(c, roomName).FontSize(13.5).FontWeight(500).TextColor(t.TextMuted).MaxLines(1)
-					})
-					statusLbl, statusTone := phaseBadge(vsnap.Phase)
-					components.StatusDotPill(c, statusLbl, statusTone)
-				})
+	m := layout.Of(c)
+	dockBottomPad := float32(20)
+	if safe := m.SafeBottom + 14; safe > dockBottomPad {
+		dockBottomPad = safe
+	}
 
-				// Mode selector while not actively streaming.
-				if !isLive && !isBusy {
-					modeIdx := 0
-					if vsnap.Purpose == api.VoicePurposeChatDictation {
-						modeIdx = 1
-					}
-					if components.SegmentedControl(c, &modeIdx, i18n.T("voice.mode_live"), i18n.T("voice.mode_dictation")) {
-						if modeIdx == 1 {
-							s.ctl.SelectPurpose(api.VoicePurposeChatDictation)
-						} else {
-							s.ctl.SelectPurpose(api.VoicePurposeChatLive)
-						}
-					}
-				}
-
-				// Background/suspend clean disconnect notice.
-				if vsnap.SuspendedDisconnected {
-					components.StatusBanner(c, components.ToneWarning, i18n.T("voice.suspend_notice"), "", nil)
-				}
-
-				// Policy-blocked recovery card (never bypasses Voice Media Policy).
-				if vsnap.Phase == voicecore.PhasePolicyBlocked {
-					s.viewPolicyBlockedCard(c, vsnap)
-				}
-
-				// Microphone permission prompt / denied recovery cards.
-				if vsnap.Phase == voicecore.PhasePermissionDenied || vsnap.Permission == voicecore.PermissionDenied {
-					s.viewPermissionDeniedCard(c, roomID, roomName)
-				} else if vsnap.Permission == voicecore.PermissionNotDetermined && !isLive && !isBusy {
-					s.viewPermissionPromptCard(c)
-				}
-
-				// Transient / connection error banner with retry. Localize the structured
-				// error code instead of rendering the controller's diagnostic string.
-				if vsnap.Phase == voicecore.PhaseError {
-					errText := i18n.VoiceErrorLabel(vsnap.ErrorCode)
-					if strings.TrimSpace(errText) == "" {
-						errText = i18n.T("voice.status.error")
-					}
-					errText += i18n.DetailSuffix(vsnap.ErrorMessage)
-					components.ErrorInline(c, errText, func() {
-						s.launchAsync(func() {
-							_ = s.ctl.Connect(context.Background(), roomID, roomName, vsnap.Purpose)
+	ui.Column(c).FillWidth().Grow(1).Basis(0).Children(func() {
+		ui.Scroll(c).FillWidth().Grow(1).Basis(0).Children(func() {
+			layout.ReadableWrap(c, m.SheetMaxWidth, func() {
+				ui.Column(c).FillWidth().Padding(14, 20, 20, 20).Gap(18).Children(func() {
+					// Clean borderless header: bold title + room context + soft status capsule + minimize chevron.
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+						ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
+							ui.Text(c, i18n.T("voice.title")).FontSize(22).FontWeight(700).LetterSpacing(-0.4).TextColor(t.Text).MaxLines(1)
+							ui.Text(c, roomName).FontSize(13.5).FontWeight(500).TextColor(t.TextMuted).MaxLines(1)
 						})
-					})
-				}
-
-				// Hark Pro / Grok Voice atmospheric orb stage directly on canvas (no boxy card cage).
-				ui.Column(c).FillWidth().Padding(8, 8, 6, 8).Gap(14).AlignItems(ui.Center).Children(func() {
-					renderAcousticOrb(c, vsnap)
-
-					ui.Column(c).FillWidth().AlignItems(ui.Center).Gap(5).Children(func() {
-						ui.Text(c, voiceHeadline(vsnap)).FontSize(20).FontWeight(600).LetterSpacing(-0.3).TextColor(t.Text).TextAlign(ui.Center)
-						if !isLive && !isBusy {
-							ui.Text(c, i18n.T("voice.ready_hint")).FontSize(13.5).LineHeight(1.45).TextColor(t.TextMuted).TextAlign(ui.Center)
+						statusLbl, statusTone := phaseBadge(vsnap.Phase)
+						components.StatusDotPill(c, statusLbl, statusTone)
+						if isLive || isBusy {
+							minBtn := components.CompactIconButton(c, i18n.T("voice.btn.minimize"), theme.IconChevronDown, false)
+							if minBtn.Clicked() {
+								components.HapticLight()
+								s.Minimize()
+							}
 						}
 					})
 
-					// Sculpted equalizer waveform strip replacing diagnostic horizontal progress bars.
-					renderAcousticWaveStrip(c, vsnap)
+					// Mode selector while not actively streaming.
+					if !isLive && !isBusy {
+						modeIdx := 0
+						if vsnap.Purpose == api.VoicePurposeChatDictation {
+							modeIdx = 1
+						}
+						if components.SegmentedControl(c, &modeIdx, i18n.T("voice.mode_live"), i18n.T("voice.mode_dictation")) {
+							if modeIdx == 1 {
+								s.ctl.SelectPurpose(api.VoicePurposeChatDictation)
+							} else {
+								s.ctl.SelectPurpose(api.VoicePurposeChatLive)
+							}
+						}
+					}
+
+					// Background/suspend clean disconnect notice.
+					if vsnap.SuspendedDisconnected {
+						components.StatusBanner(c, components.ToneWarning, i18n.T("voice.suspend_notice"), "", nil)
+					}
+
+					// Policy-blocked recovery card (never bypasses Voice Media Policy).
+					if vsnap.Phase == voicecore.PhasePolicyBlocked {
+						s.viewPolicyBlockedCard(c, vsnap)
+					}
+
+					// Microphone permission prompt / denied recovery cards.
+					if vsnap.Phase == voicecore.PhasePermissionDenied || vsnap.Permission == voicecore.PermissionDenied {
+						s.viewPermissionDeniedCard(c, roomID, roomName)
+					} else if vsnap.Permission == voicecore.PermissionNotDetermined && !isLive && !isBusy {
+						s.viewPermissionPromptCard(c)
+					}
+
+					// Transient / connection error banner with retry. Localize the structured
+					// error code instead of rendering the controller's diagnostic string.
+					if vsnap.Phase == voicecore.PhaseError {
+						errText := i18n.VoiceErrorLabel(vsnap.ErrorCode)
+						if strings.TrimSpace(errText) == "" {
+							errText = i18n.T("voice.status.error")
+						}
+						errText += i18n.DetailSuffix(vsnap.ErrorMessage)
+						components.ErrorInline(c, errText, func() {
+							s.launchAsync(func() {
+								_ = s.ctl.Connect(context.Background(), roomID, roomName, vsnap.Purpose)
+							})
+						})
+					}
+
+					// Hark Pro / Grok Voice atmospheric orb stage directly on canvas (no boxy card cage).
+					ui.Column(c).FillWidth().Padding(8, 8, 6, 8).Gap(14).AlignItems(ui.Center).Children(func() {
+						renderAcousticOrb(c, vsnap)
+
+						ui.Column(c).FillWidth().AlignItems(ui.Center).Gap(5).Children(func() {
+							ui.Text(c, voiceHeadline(vsnap)).FontSize(20).FontWeight(600).LetterSpacing(-0.3).TextColor(t.Text).TextAlign(ui.Center)
+							if !isLive && !isBusy {
+								ui.Text(c, i18n.T("voice.ready_hint")).FontSize(13.5).LineHeight(1.45).TextColor(t.TextMuted).TextAlign(ui.Center)
+							}
+						})
+
+						// Sculpted equalizer waveform strip replacing diagnostic horizontal progress bars.
+						renderAcousticWaveStrip(c, vsnap)
+					})
+
+					// Borderless editorial Live Transcript stream (no boxes-inside-boxes).
+					s.viewTranscriptStream(c, vsnap, isLive)
 				})
+			})
+		})
 
-				// Borderless editorial Live Transcript stream (no boxes-inside-boxes).
-				s.viewTranscriptStream(c, vsnap, isLive)
-
-				// Hark/Grok tactile circular bottom call control dock (>=44pt touch targets).
+		// Anchored thumb-zone Call Control dock outside scroll so Mute / Speaker / End Call
+		// never scroll out of reach while reading live subtitles.
+		layout.ReadableWrap(c, m.SheetMaxWidth, func() {
+			ui.Column(c).FillWidth().Padding(12, 20, dockBottomPad, 20).
+				BorderWidth(0.5, 0, 0, 0).BorderColor(ex.Divider).Shrink(0).Children(func() {
 				if isLive {
-					ui.Row(c).FillWidth().Padding(6, 8, 4, 8).Justify(ui.SpaceEvenly).AlignItems(ui.Start).Gap(14).Children(func() {
+					ui.Row(c).FillWidth().Padding(2, 4).Justify(ui.SpaceEvenly).AlignItems(ui.Start).Gap(14).Children(func() {
 						muteLbl := i18n.T("voice.btn.mute")
 						muteIcon := theme.IconMic
 						if vsnap.Muted {
@@ -352,9 +455,7 @@ func (s *Screen) ViewBody(c *ui.Context) {
 						endBtn := voiceRoundControl(c, "voice_end", i18n.T("voice.btn.disconnect"), theme.IconPhoneOff, false, true)
 						if endBtn.Clicked() {
 							components.HapticLight()
-							s.launchAsync(func() {
-								s.ctl.Disconnect(context.Background())
-							})
+							s.EndCall()
 						}
 					})
 				} else {
@@ -371,7 +472,6 @@ func (s *Screen) ViewBody(c *ui.Context) {
 						})
 					}
 				}
-				_ = ex
 			})
 		})
 	})

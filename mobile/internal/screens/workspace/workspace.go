@@ -30,6 +30,8 @@ const (
 type Deps struct {
 	Store         *state.AppStore
 	OnOpenConnect func()
+	OnOpenFile    func(wsID, relPath string)
+	OnOpenDiff    func(wsID, targetPath string, staged bool)
 	ShowToast     func(msg string)
 	OnNotify      func()
 }
@@ -379,15 +381,114 @@ func (s *Screen) drainPending() {
 	}
 }
 
-// View renders the Workspace Inspector overview, file reader, or git diff viewer.
+// FileTitle returns the top-bar title for the active file reader route.
+func (s *Screen) FileTitle() string {
+	s.mu.Lock()
+	rel := strings.TrimSpace(s.selectedFile)
+	s.mu.Unlock()
+	if rel == "" {
+		return i18n.T("ws.tab.files")
+	}
+	if idx := strings.LastIndex(rel, "/"); idx >= 0 && idx+1 < len(rel) {
+		return rel[idx+1:]
+	}
+	return rel
+}
+
+// DiffTitle returns the top-bar title for the active git diff reader route.
+func (s *Screen) DiffTitle() string {
+	s.mu.Lock()
+	target := strings.TrimSpace(s.diffTarget)
+	s.mu.Unlock()
+	if target == "" {
+		return i18n.T("ws.git.full_diff_title")
+	}
+	if idx := strings.LastIndex(target, "/"); idx >= 0 && idx+1 < len(target) {
+		return target[idx+1:]
+	}
+	return target
+}
+
+// ExitSubView clears active file/diff reader selection when popping back to /live/workspaces.
+func (s *Screen) ExitSubView() {
+	s.mu.Lock()
+	s.selectedFile = ""
+	s.fileData = nil
+	s.fileErr = ""
+	s.selectedDiff = false
+	s.diffTarget = ""
+	s.diffData = nil
+	s.diffErr = ""
+	s.mu.Unlock()
+}
+
+// View renders the Workspace Inspector overview, file reader, or git diff viewer in standalone mode.
 func (s *Screen) View(c *ui.Context) {
 	s.drainPending()
-	t := c.Theme()
-	ex := theme.Extra(t)
-	m := layout.Of(c)
+	s.syncClientState()
 
 	cl := s.activeClient()
+	s.mu.Lock()
+	unavailable := s.unavailable
+	selectedWSID := s.selectedWSID
+	selectedFile := s.selectedFile
+	selectedDiff := s.selectedDiff
+	s.mu.Unlock()
 
+	if cl != nil && !unavailable && cl.Mode() == api.AuthModeCompanion {
+		if selectedFile != "" {
+			s.viewFileReader(c, selectedWSID, selectedFile, s.deps.OnOpenFile == nil)
+			return
+		}
+		if selectedDiff {
+			s.viewDiffReader(c, selectedWSID, s.deps.OnOpenDiff == nil)
+			return
+		}
+	}
+	s.viewOverviewBody(c)
+}
+
+// ViewOverview renders the /live/workspaces route inside Shell's TabLive router stack.
+func (s *Screen) ViewOverview(c *ui.Context, _ bool) {
+	s.drainPending()
+	s.syncClientState()
+	s.viewOverviewBody(c)
+}
+
+// ViewFileRoute renders /live/workspaces/file inside Shell's TabLive router stack
+// without duplicating the top-bar back button.
+func (s *Screen) ViewFileRoute(c *ui.Context, _ bool) {
+	s.drainPending()
+	s.syncClientState()
+	s.mu.Lock()
+	wsID := s.selectedWSID
+	relPath := s.selectedFile
+	s.mu.Unlock()
+	if relPath == "" {
+		ui.Box(c).Fill().Background(c.Theme().Background)
+		return
+	}
+	s.viewFileReader(c, wsID, relPath, false)
+}
+
+// ViewDiffRoute renders /live/workspaces/diff inside Shell's TabLive router stack
+// without duplicating the top-bar back button.
+func (s *Screen) ViewDiffRoute(c *ui.Context, _ bool) {
+	s.drainPending()
+	s.syncClientState()
+	s.mu.Lock()
+	wsID := s.selectedWSID
+	hasDiff := s.selectedDiff
+	s.mu.Unlock()
+	if !hasDiff {
+		ui.Box(c).Fill().Background(c.Theme().Background)
+		return
+	}
+	s.viewDiffReader(c, wsID, false)
+}
+
+func (s *Screen) syncClientState() {
+	cl := s.activeClient()
 	s.mu.Lock()
 	if cl == nil {
 		if s.lastClient != nil || len(s.workspaces) > 0 || s.selectedFile != "" || s.selectedDiff {
@@ -401,6 +502,16 @@ func (s *Screen) View(c *ui.Context) {
 	} else if s.lastClient != nil && s.lastClient != cl {
 		s.clearStateLocked(cl, false)
 	}
+	s.mu.Unlock()
+}
+
+func (s *Screen) viewOverviewBody(c *ui.Context) {
+	t := c.Theme()
+	ex := theme.Extra(t)
+	m := layout.Of(c)
+
+	cl := s.activeClient()
+	s.mu.Lock()
 	loading := s.loading
 	loadedOnce := s.loadedOnce
 	unavailable := s.unavailable
@@ -408,20 +519,7 @@ func (s *Screen) View(c *ui.Context) {
 	notice := s.inlineNotice
 	workspaces := append([]api.WorkspaceSummary(nil), s.workspaces...)
 	selectedWSID := s.selectedWSID
-	selectedFile := s.selectedFile
-	selectedDiff := s.selectedDiff
 	s.mu.Unlock()
-
-	if cl != nil && !unavailable && cl.Mode() == api.AuthModeCompanion {
-		if selectedFile != "" {
-			s.viewFileReader(c, selectedWSID, selectedFile)
-			return
-		}
-		if selectedDiff {
-			s.viewDiffReader(c, selectedWSID)
-			return
-		}
-	}
 
 	ui.Column(c).Fill().Background(t.Background).Children(func() {
 		if cl == nil {

@@ -1065,11 +1065,26 @@ func (s *C2FakeServer) handleCreateWorkItem(w http.ResponseWriter, r *http.Reque
 		kind = "issue"
 	}
 	s.mu.Lock()
+	var assignees []api.WorkItemAssignment
+	for _, aid := range req.AssigneeActorIDs {
+		aid = strings.TrimSpace(aid)
+		if aid == "" {
+			continue
+		}
+		ref := api.ActorRef{ID: aid, TenantID: s.TenantID, Kind: "agent", DisplayName: aid}
+		for _, a := range s.Actors {
+			if a.ID == aid {
+				ref = api.ActorRef{ID: a.ID, TenantID: s.TenantID, Kind: a.Kind, DisplayName: a.DisplayName}
+				break
+			}
+		}
+		assignees = append(assignees, api.WorkItemAssignment{Actor: ref, AssignedAt: now})
+	}
 	num := int64(20 + len(s.WorkItems))
 	wi := api.WorkItem{
 		ID: s.nextID("wi"), TenantID: s.TenantID, Number: num, Kind: kind,
 		Title: strings.TrimSpace(req.Title), Description: desc, State: "open", Priority: prio,
-		Version: 1, OriginRoomID: req.OriginRoomID, CreatedBy: human, UpdatedBy: human,
+		Version: 1, OriginRoomID: req.OriginRoomID, Assignees: assignees, CreatedBy: human, UpdatedBy: human,
 		CreatedAt: now, UpdatedAt: now,
 	}
 	s.WorkItems = append([]api.WorkItem{wi}, s.WorkItems...)

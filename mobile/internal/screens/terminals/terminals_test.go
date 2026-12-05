@@ -839,7 +839,7 @@ func TestTerminalsGracefulUnavailableAndOfflineStates(t *testing.T) {
 		scr.View(c)
 	}, testutil.StandardMobileViewports[1])
 	ttUnavail.Frame()
-	if !ttUnavail.HasText("Live Terminals Unavailable") || !ttUnavail.HasText("Retry") || !ttUnavail.HasText("Check Host Connection") {
+	if !ttUnavail.HasText("Remote Terminals Unavailable") || !ttUnavail.HasText("Retry") || !ttUnavail.HasText("Check Host Connection") {
 		t.Fatalf("expected friendly unavailable empty state with Check Host Connection, texts=%v", ttUnavail.Texts())
 	}
 	if err := ttUnavail.Click("Check Host Connection"); err != nil {

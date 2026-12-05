@@ -94,6 +94,7 @@ type Screen struct {
 	createTitle        string
 	createDesc         string
 	createOriginRoomID string
+	createAssigneeIDs  map[string]bool
 
 	detailOpen            bool
 	detailItemID          string
@@ -170,6 +171,7 @@ func New(deps Deps) *Screen {
 		workerCancel:       cancel,
 		pocketState:        PocketStateSaved,
 		createPriority:     1,
+		createAssigneeIDs:  map[string]bool{},
 		routineFormIntvIdx: 1,
 	}
 	s.initRoutineDefaults()
@@ -542,8 +544,7 @@ func (s *Screen) View(c *ui.Context) {
 					if loading {
 						refreshLabel = i18n.T("common.syncing")
 					}
-					refBtn := components.CompactSecondaryButton(c, refreshLabel, theme.IconRefresh, loading)
-					refBtn.MinHeight(theme.TouchTarget)
+					refBtn := components.CompactIconButton(c, refreshLabel, theme.IconRefresh, loading)
 					if refBtn.Clicked() {
 						go s.Refresh(context.Background())
 					}
@@ -618,6 +619,9 @@ func (s *Screen) syncStoreFallback() {
 	}
 	if len(s.rooms) == 0 && len(snap.Rooms) > 0 {
 		s.rooms = append([]api.RoomListItem(nil), snap.Rooms...)
+	}
+	if len(s.actors) == 0 && len(snap.Actors) > 0 {
+		s.actors = append([]api.Actor(nil), snap.Actors...)
 	}
 	if len(s.pocketNotes) == 0 && len(snap.PocketNotes) > 0 {
 		for _, pn := range snap.PocketNotes {

@@ -93,21 +93,41 @@ func (s *Shell) viewHostSwitcherSheet(c *ui.Context, snap state.Snapshot) {
 								sseTone = components.ToneSuccess
 							}
 							components.StatusDotPill(c, i18n.Tf("conn.badge.sse_status", map[string]any{"status": i18n.SSEStatusLabel(string(snap.SSEState))}), sseTone)
-							if snap.CompanionHealth != nil {
-								ch := snap.CompanionHealth
-								components.StatusPill(c, i18n.Tf("live.telemetry.gw_conns", map[string]any{
-									"total": ch.ActiveConnections.Total,
-									"sse":   ch.ActiveConnections.SSE,
-									"ws":    ch.ActiveConnections.WS,
-								}), components.ToneInfo)
-								components.StatusPill(c, i18n.Tf("live.telemetry.gw_uptime", map[string]any{
-									"uptime": i18n.FormatElapsed(ch.UptimeSec),
-								}), components.ToneNeutral)
-							}
 							if snap.CacheStats.Outbox > 0 {
 								components.StatusPill(c, i18n.Tf("switcher.outbox_queued", map[string]any{"count": snap.CacheStats.Outbox}), components.ToneWarning)
 							}
 						})
+
+						if snap.CompanionHealth != nil {
+							ch := snap.CompanionHealth
+							diagRow := ui.Row(c.Key("switcher_diag_toggle")).FillWidth().MinHeight(theme.TouchTarget).
+								Padding(4, 2).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(6).
+								Role(ui.RoleButton).Label(i18n.T("switcher.diagnostics_toggle")).Checked(s.hostDiagOpen)
+							diagRow.Children(func() {
+								ui.Text(c, i18n.T("switcher.diagnostics_toggle")).FontSize(12.5).FontWeight(600).TextColor(t.TextMuted)
+								chev := theme.IconChevronRight
+								if s.hostDiagOpen {
+									chev = theme.IconChevronDown
+								}
+								theme.IconBox(c, 14, ex.TextSubtle, chev)
+							})
+							if diagRow.Clicked() {
+								components.HapticLight()
+								s.hostDiagOpen = !s.hostDiagOpen
+							}
+							if s.hostDiagOpen {
+								ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+									components.StatusPill(c, i18n.Tf("live.telemetry.gw_conns", map[string]any{
+										"total": ch.ActiveConnections.Total,
+										"sse":   ch.ActiveConnections.SSE,
+										"ws":    ch.ActiveConnections.WS,
+									}), components.ToneInfo)
+									components.StatusPill(c, i18n.Tf("live.telemetry.gw_uptime", map[string]any{
+										"uptime": i18n.FormatElapsed(ch.UptimeSec),
+									}), components.ToneNeutral)
+								})
+							}
+						}
 
 						ui.Row(c).FillWidth().Gap(8).Children(func() {
 							recBtn := components.PrimaryTouchButton(c, i18n.T("switcher.reconnect_btn"), busy)
