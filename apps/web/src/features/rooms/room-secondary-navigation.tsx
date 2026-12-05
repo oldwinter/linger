@@ -150,10 +150,8 @@ import {
   toggleSidebarSectionCollapsed,
   type SidebarSection,
 } from "./sidebar-organization/sidebar-organization";
-import {
-  useRoomSidebarOrganization,
-  type RoomSidebarSortMode,
-} from "./sidebar-organization/sidebar-organization-storage";
+import type { RoomSidebarSortMode } from "./sidebar-organization/sidebar-organization-storage";
+import { useSyncedRoomSidebarOrganization } from "./sidebar-organization/sidebar-organization-sync";
 import { SidebarSectionHeader } from "./sidebar-organization/sidebar-section-header";
 import { SidebarSortMenu } from "./sidebar-organization/sidebar-sort-menu";
 import { useSidebarDragDrop } from "./sidebar-organization/use-sidebar-drag-drop";
@@ -270,8 +268,11 @@ export function RoomSecondaryNavigation({
   const mentionSnooze = useRoomMentionSnooze(accountId);
   const mentionMute = useRoomMentionMute(accountId);
   const roomSnooze = useRoomSnooze(accountId);
-  const [organization, updateOrganization] =
-    useRoomSidebarOrganization(accountId);
+  const [organization, updateOrganization] = useSyncedRoomSidebarOrganization({
+    accountId,
+    client,
+    tenantId: tenant.id,
+  });
   const [sectionDialogIntent, setSectionDialogIntent] =
     useState<CustomSectionDialogIntent | null>(null);
   const [manualOrderNoticeVisible, setManualOrderNoticeVisible] =

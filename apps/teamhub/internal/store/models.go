@@ -2024,6 +2024,13 @@ type RoomRoutineListener struct {
 	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
 }
 
+type RoomSidebarOrganization struct {
+	AccountID    string             `json:"account_id"`
+	TenantID     string             `json:"tenant_id"`
+	Organization []byte             `json:"organization"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
 type RoutineEventDelivery struct {
 	RoutineID       string             `json:"routine_id"`
 	Source          string             `json:"source"`

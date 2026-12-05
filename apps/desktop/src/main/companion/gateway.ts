@@ -258,6 +258,8 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["GET", "/v0/tenants"],
   ["GET", "/v0/tenants/:"],
   ["GET", "/v0/tenants/:/room-activity"],
+  ["GET", "/v0/tenants/:/sidebar-organization"],
+  ["PUT", "/v0/tenants/:/sidebar-organization"],
   ["POST", "/v0/tenants/:/rooms"],
   ["PATCH", "/v0/rooms/:"],
   ["PUT", "/v0/rooms/:/pin"],
