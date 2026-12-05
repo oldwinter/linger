@@ -1,6 +1,7 @@
 import {
   AlarmClockIcon,
   ArrowRight01Icon,
+  Cancel01Icon,
   CheckmarkCircle02Icon,
   HeadphonesIcon,
   Message01Icon,
@@ -27,12 +28,17 @@ import {
   type SegmentedTab,
 } from "@/components/ui/segmented-tabs";
 import { StatusPill } from "@/components/ui/status-pill";
+import {
+  pauseBotFmForExclusiveAudio,
+  registerBotFmExclusiveAudioListener,
+} from "@/features/bot-fm/store";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type {
   BargeInHandoffPayload,
   BargeInReceipt,
+  BriefingChapterManifest,
   BriefingContextCounts,
   BriefingPodcastStyle,
   BriefingRoutineState,
@@ -82,6 +88,43 @@ function teardownVoiceCapture(capture: ActiveVoiceCapture): void {
   }
   stopMediaTracks(capture.stream);
   void capture.audioContext.close().catch(() => {});
+}
+
+function findChapterForPositionMs(
+  chapters: readonly BriefingChapterManifest[],
+  positionMs: number,
+): BriefingChapterManifest | null {
+  if (chapters.length === 0) return null;
+  const clamped = Math.max(0, positionMs);
+  for (let index = 0; index < chapters.length; index += 1) {
+    const chapter = chapters[index]!;
+    const isLast = index === chapters.length - 1;
+    if (clamped >= chapter.startMs && (clamped < chapter.endMs || isLast)) {
+      return chapter;
+    }
+  }
+  return chapters[chapters.length - 1] ?? null;
+}
+
+function isAutoplayBlockedError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const name = "name" in error ? String(error.name) : "";
+  return name === "NotAllowedError";
+}
+
+function isPointerOutsideElement(
+  clientX: number,
+  clientY: number,
+  element: HTMLElement,
+): boolean {
+  const rect = element.getBoundingClientRect();
+  if (rect.width <= 0 && rect.height <= 0) return false;
+  return (
+    clientX < rect.left ||
+    clientX > rect.right ||
+    clientY < rect.top ||
+    clientY > rect.bottom
+  );
 }
 
 export interface CommutePodcastPlayerProps {
@@ -144,7 +187,11 @@ export function CommutePodcastPlayer({
   );
   const [bargeInDraft, setBargeInDraft] = useState("");
   const [bargeInOpen, setBargeInOpen] = useState(false);
+  const [bargeInFailed, setBargeInFailed] = useState(false);
   const [localReceipt, setLocalReceipt] = useState<BargeInReceipt | null>(null);
+  const [autoplayBlockedForKey, setAutoplayBlockedForKey] = useState<
+    string | null
+  >(null);
 
   const [fallbackChapterKey, setFallbackChapterKey] = useState<string | null>(
     null,
@@ -166,8 +213,27 @@ export function CommutePodcastPlayer({
   const mountedRef = useRef(true);
   const startingCaptureRef = useRef(false);
   const pointerDownAtRef = useRef<number | null>(null);
+  const activePointerIdRef = useRef<number | null>(null);
+  const activePointerTargetRef = useRef<HTMLElement | null>(null);
   const suppressNextClickRef = useRef(false);
+  const suppressClickResetTimerRef = useRef<number | null>(null);
+  const pendingChapterSeekRef = useRef<{
+    readonly briefingId: string;
+    readonly chapterIndex: number;
+    readonly offsetSec: number;
+  } | null>(null);
+  const prevPlayingRef = useRef(false);
   const bargeInContainerRef = useRef<HTMLDivElement>(null);
+  const focusStateRef = useRef<{
+    readonly briefingId: string | null;
+    readonly isPlaying: boolean;
+    readonly onControlPlayback: CommutePodcastPlayerProps["onControlPlayback"];
+  }>({
+    briefingId: null,
+    isPlaying: false,
+    onControlPlayback,
+  });
+  const stopVoiceCaptureRef = useRef<() => void>(() => {});
 
   const manifest = session?.manifest ?? null;
   const playback = session?.playback ?? null;
@@ -216,6 +282,44 @@ export function CommutePodcastPlayer({
   const resolvedChapterAudioSrc = shouldUseBase64Chapter
     ? (decodedChapterAudio?.url ?? null)
     : streamUrl;
+  const chapterAudioPlayKey = resolvedChapterAudioSrc
+    ? `${chapterKey ?? "briefing"}:${resolvedChapterAudioSrc}`
+    : null;
+  const showAutoplayBlocked = Boolean(
+    isPlaying &&
+    chapterAudioPlayKey &&
+    autoplayBlockedForKey === chapterAudioPlayKey,
+  );
+
+  // Sync latest playback state into refs for cross-source audio focus handoff.
+  useEffect(() => {
+    focusStateRef.current = {
+      briefingId: manifest?.id ?? null,
+      isPlaying,
+      onControlPlayback,
+    };
+  }, [isPlaying, manifest?.id, onControlPlayback]);
+
+  // Pause Bot FM whenever Commute Briefing enters playing state.
+  useEffect(() => {
+    const wasPlaying = prevPlayingRef.current;
+    prevPlayingRef.current = isPlaying;
+    if (isPlaying && !wasPlaying) {
+      pauseBotFmForExclusiveAudio();
+    }
+  }, [isPlaying]);
+
+  // Pause Commute Briefing whenever the user explicitly starts or resumes Bot FM.
+  useEffect(() => {
+    return registerBotFmExclusiveAudioListener(() => {
+      chapterAudioRef.current?.pause();
+      ackAudioRef.current?.pause();
+      const current = focusStateRef.current;
+      if (current.isPlaying && current.briefingId) {
+        void current.onControlPlayback(current.briefingId, { action: "pause" });
+      }
+    });
+  }, []);
 
   // Sync HTMLAudioElement playback state and playbackRate with session state.
   useEffect(() => {
@@ -223,13 +327,30 @@ export function CommutePodcastPlayer({
     if (!audio || !resolvedChapterAudioSrc || !playback) return;
     audio.playbackRate = playback.playbackRate;
     if (playback.kind === "playing") {
-      void audio.play().catch(() => {
-        // Browser autoplay policy or headless environment without media playback.
-      });
-    } else {
-      audio.pause();
+      let cancelled = false;
+      void Promise.resolve(audio.play())
+        .then(() => {
+          if (!cancelled && mountedRef.current) {
+            setAutoplayBlockedForKey(null);
+          }
+        })
+        .catch((error: unknown) => {
+          if (
+            !cancelled &&
+            mountedRef.current &&
+            isAutoplayBlockedError(error) &&
+            chapterAudioPlayKey
+          ) {
+            setAutoplayBlockedForKey(chapterAudioPlayKey);
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
     }
-  }, [playback, resolvedChapterAudioSrc]);
+    audio.pause();
+    return undefined;
+  }, [chapterAudioPlayKey, playback, resolvedChapterAudioSrc]);
 
   // Play short verbal acknowledgement audio immediately when returned on barge-in.
   const decodedAckAudio = useMemo(() => {
@@ -249,17 +370,96 @@ export function CommutePodcastPlayer({
   useEffect(() => {
     const ackAudio = ackAudioRef.current;
     if (!ackAudio || !ackAudioSrc) return;
+    pauseBotFmForExclusiveAudio();
     void ackAudio.play().catch(() => {
       // Ignore autoplay blocks in non-interactive test environments.
     });
   }, [ackAudioSrc]);
 
-  // Tear down any active microphone capture on unmount.
+  // Tear down any active microphone capture and pointer listeners on unmount.
   useEffect(() => {
     mountedRef.current = true;
+    const clearTimer = () => {
+      if (suppressClickResetTimerRef.current !== null) {
+        window.clearTimeout(suppressClickResetTimerRef.current);
+        suppressClickResetTimerRef.current = null;
+      }
+    };
+    const releasePointer = () => {
+      const pointerId = activePointerIdRef.current;
+      const target = activePointerTargetRef.current;
+      activePointerIdRef.current = null;
+      activePointerTargetRef.current = null;
+      if (pointerId === null || !target) return;
+      try {
+        if (
+          typeof target.hasPointerCapture === "function" &&
+          typeof target.releasePointerCapture === "function" &&
+          target.hasPointerCapture(pointerId)
+        ) {
+          target.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // Pointer capture may already have been released.
+      }
+    };
+    const handleWindowPointerUp = (event: PointerEvent) => {
+      if (pointerDownAtRef.current === null) return;
+      if (
+        activePointerIdRef.current !== null &&
+        event.pointerId !== activePointerIdRef.current
+      ) {
+        return;
+      }
+      const downAt = pointerDownAtRef.current;
+      const targetElement = activePointerTargetRef.current;
+      pointerDownAtRef.current = null;
+      releasePointer();
+      const targetNode = event.target;
+      const releasedInside = Boolean(
+        targetElement &&
+        targetNode instanceof Node &&
+        targetElement.contains(targetNode) &&
+        !isPointerOutsideElement(event.clientX, event.clientY, targetElement),
+      );
+      if (Date.now() - downAt >= HOLD_THRESHOLD_MS && voiceCaptureRef.current) {
+        stopVoiceCaptureRef.current();
+      }
+      if (!releasedInside) {
+        clearTimer();
+        suppressNextClickRef.current = false;
+      } else {
+        clearTimer();
+        suppressClickResetTimerRef.current = window.setTimeout(() => {
+          suppressClickResetTimerRef.current = null;
+          suppressNextClickRef.current = false;
+        }, 0);
+      }
+    };
+    const handleWindowPointerReset = () => {
+      if (pointerDownAtRef.current === null && !suppressNextClickRef.current) {
+        return;
+      }
+      clearTimer();
+      releasePointer();
+      pointerDownAtRef.current = null;
+      suppressNextClickRef.current = false;
+    };
+
+    window.addEventListener("pointerup", handleWindowPointerUp);
+    window.addEventListener("pointercancel", handleWindowPointerReset);
+    window.addEventListener("blur", handleWindowPointerReset);
+
     return () => {
       mountedRef.current = false;
       startingCaptureRef.current = false;
+      window.removeEventListener("pointerup", handleWindowPointerUp);
+      window.removeEventListener("pointercancel", handleWindowPointerReset);
+      window.removeEventListener("blur", handleWindowPointerReset);
+      clearTimer();
+      releasePointer();
+      pointerDownAtRef.current = null;
+      suppressNextClickRef.current = false;
       const active = voiceCaptureRef.current;
       if (!active) return;
       voiceCaptureRef.current = null;
@@ -297,10 +497,97 @@ export function CommutePodcastPlayer({
     ackAudioRef.current?.pause();
   }
 
+  function clearSuppressClickResetTimer() {
+    if (suppressClickResetTimerRef.current !== null) {
+      window.clearTimeout(suppressClickResetTimerRef.current);
+      suppressClickResetTimerRef.current = null;
+    }
+  }
+
+  function scheduleSuppressClickReset() {
+    clearSuppressClickResetTimer();
+    suppressClickResetTimerRef.current = window.setTimeout(() => {
+      suppressClickResetTimerRef.current = null;
+      suppressNextClickRef.current = false;
+    }, 0);
+  }
+
+  function releaseCapturedPointer() {
+    const pointerId = activePointerIdRef.current;
+    const target = activePointerTargetRef.current;
+    activePointerIdRef.current = null;
+    activePointerTargetRef.current = null;
+    if (pointerId === null || !target) return;
+    try {
+      if (
+        typeof target.hasPointerCapture === "function" &&
+        typeof target.releasePointerCapture === "function" &&
+        target.hasPointerCapture(pointerId)
+      ) {
+        target.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Pointer capture may already have been released.
+    }
+  }
+
+  function resetPointerStateImmediate() {
+    clearSuppressClickResetTimer();
+    releaseCapturedPointer();
+    pointerDownAtRef.current = null;
+    suppressNextClickRef.current = false;
+  }
+
+  function applyPendingChapterSeek(audio: HTMLAudioElement) {
+    const pending = pendingChapterSeekRef.current;
+    if (
+      !pending ||
+      !manifest ||
+      !activeChapter ||
+      pending.briefingId !== manifest.id ||
+      pending.chapterIndex !== activeChapter.index
+    ) {
+      return;
+    }
+    const maxDuration =
+      Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : activeChapter.durationMs / 1_000;
+    audio.currentTime = Math.max(0, Math.min(pending.offsetSec, maxDuration));
+    pendingChapterSeekRef.current = null;
+  }
+
+  function handleEnableBlockedAudio() {
+    pauseBotFmForExclusiveAudio();
+    const audio = chapterAudioRef.current;
+    if (!audio) return;
+    void Promise.resolve(audio.play())
+      .then(() => {
+        if (mountedRef.current) {
+          setAutoplayBlockedForKey(null);
+        }
+      })
+      .catch((error: unknown) => {
+        if (
+          mountedRef.current &&
+          isAutoplayBlockedError(error) &&
+          chapterAudioPlayKey
+        ) {
+          setAutoplayBlockedForKey(chapterAudioPlayKey);
+        }
+      });
+  }
+
   async function sendCommand(command: PlaybackCommandRequest) {
     if (!manifest) return undefined;
     if (command.action === "pause" || command.action === "barge_in") {
       pauseAudioImmediately();
+    } else if (
+      command.action === "play" ||
+      command.action === "resume" ||
+      (command.action === "complete_handoff" && command.resume !== false)
+    ) {
+      pauseBotFmForExclusiveAudio();
     }
     const handoff = await onControlPlayback(manifest.id, command);
     if (handoff && onBargeInHandoff) {
@@ -312,16 +599,31 @@ export function CommutePodcastPlayer({
     return handoff;
   }
 
-  async function submitBargeInUtterance(rawUtterance: string) {
+  async function submitBargeInUtterance(
+    rawUtterance: string,
+  ): Promise<boolean> {
     const utterance = rawUtterance.trim();
-    if (!utterance || !manifest) return;
+    if (!utterance || !manifest) return false;
     pauseAudioImmediately();
     setVoiceCaptureError(null);
+    setBargeInFailed(false);
     setBargeInOpen(true);
-    await sendCommand({ action: "barge_in", utterance });
+    try {
+      await sendCommand({ action: "barge_in", utterance });
+    } catch (error) {
+      if (mountedRef.current) {
+        setBargeInFailed(true);
+        setVoiceCaptureError(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      return false;
+    }
     if (mountedRef.current) {
+      setBargeInFailed(false);
       setBargeInDraft("");
     }
+    return true;
   }
 
   async function handleSubmitBargeIn() {
@@ -330,8 +632,11 @@ export function CommutePodcastPlayer({
 
   async function handleResumeAfterHandoff() {
     if (!manifest) return;
+    pauseBotFmForExclusiveAudio();
     ackAudioRef.current?.pause();
     setBargeInOpen(false);
+    setBargeInFailed(false);
+    setVoiceCaptureError(null);
     setLocalReceipt(null);
     onClearBargeInReceipt?.();
     if (
@@ -387,7 +692,10 @@ export function CommutePodcastPlayer({
         focusBargeInInput();
         return;
       }
-      await submitBargeInUtterance(transcript);
+      const sent = await submitBargeInUtterance(transcript);
+      if (!sent && mountedRef.current) {
+        setBargeInDraft((previous) => previous || transcript);
+      }
     } catch (error) {
       if (!mountedRef.current) return;
       setVoiceCaptureError(
@@ -409,8 +717,9 @@ export function CommutePodcastPlayer({
     ) {
       return;
     }
-    // Pause briefing audio synchronously (<500ms) on barge-in start.
+    // Pause briefing audio and Bot FM synchronously (<500ms) on barge-in start.
     pauseAudioImmediately();
+    pauseBotFmForExclusiveAudio();
     if (isPlaying) {
       void sendCommand({ action: "pause" });
     }
@@ -518,6 +827,23 @@ export function CommutePodcastPlayer({
     void finalizeVoiceCapture(active);
   }
 
+  function cancelVoiceCapture() {
+    startingCaptureRef.current = false;
+    resetPointerStateImmediate();
+    const active = voiceCaptureRef.current;
+    if (active) {
+      voiceCaptureRef.current = null;
+      teardownVoiceCapture(active);
+    }
+    setIsRecordingVoice(false);
+    setRecordingSeconds(0);
+    setVoiceCaptureError(null);
+  }
+
+  useEffect(() => {
+    stopVoiceCaptureRef.current = stopVoiceCapture;
+  });
+
   const playbackKey = playback
     ? `${playback.kind}:${playback.chapterIndex}:${playback.positionMs}`
     : "";
@@ -581,7 +907,11 @@ export function CommutePodcastPlayer({
       {/* eslint-disable-next-line jsx-a11y/media-has-caption -- synchronized chapter transcript is rendered directly below */}
       <audio
         data-testid="briefing-chapter-audio"
+        onCanPlay={(event) => {
+          applyPendingChapterSeek(event.currentTarget);
+        }}
         onEnded={() => {
+          pendingChapterSeekRef.current = null;
           if (
             manifest &&
             activeChapter &&
@@ -599,6 +929,12 @@ export function CommutePodcastPlayer({
           ) {
             setFallbackChapterKey(chapterKey);
           }
+        }}
+        onLoadedMetadata={(event) => {
+          applyPendingChapterSeek(event.currentTarget);
+        }}
+        onPlaying={() => {
+          setAutoplayBlockedForKey(null);
         }}
         onTimeUpdate={(event) => {
           if (!manifest || !activeChapter || !isPlaying) return;
@@ -797,15 +1133,32 @@ export function CommutePodcastPlayer({
                 min={0}
                 onChange={(event) => {
                   const nextMs = Number(event.target.value);
-                  if (
-                    chapterAudioRef.current &&
-                    activeChapter &&
-                    nextMs >= activeChapter.startMs &&
-                    nextMs <= activeChapter.endMs
-                  ) {
-                    chapterAudioRef.current.currentTime =
-                      (nextMs - activeChapter.startMs) / 1_000;
+                  const targetChapter = findChapterForPositionMs(
+                    manifest.chapters,
+                    nextMs,
+                  );
+                  if (targetChapter) {
+                    const offsetSec = Math.max(
+                      0,
+                      (nextMs - targetChapter.startMs) / 1_000,
+                    );
+                    if (
+                      activeChapter &&
+                      targetChapter.index === activeChapter.index
+                    ) {
+                      pendingChapterSeekRef.current = null;
+                      if (chapterAudioRef.current) {
+                        chapterAudioRef.current.currentTime = offsetSec;
+                      }
+                    } else {
+                      pendingChapterSeekRef.current = {
+                        briefingId: manifest.id,
+                        chapterIndex: targetChapter.index,
+                        offsetSec,
+                      };
+                    }
                   }
+                  setLivePosition({ key: playbackKey, positionMs: nextMs });
                   void sendCommand({ action: "seek", positionMs: nextMs });
                 }}
                 type="range"
@@ -815,6 +1168,24 @@ export function CommutePodcastPlayer({
                 <span>{formatTimeMs(displayedPositionMs)}</span>
                 <span>{formatTimeMs(manifest.totalDurationMs)}</span>
               </div>
+
+              {showAutoplayBlocked ? (
+                <div
+                  className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-3 py-2 text-xs text-(--app-status-warning-text)"
+                  data-testid="briefing-autoplay-blocked-prompt"
+                  role="status"
+                >
+                  <span>{t(m.autoplayBlockedNotice)}</span>
+                  <Button
+                    data-voice-risk="confirm"
+                    onClick={handleEnableBlockedAudio}
+                    size="compact"
+                    tone="secondary"
+                  >
+                    {t(m.tapToEnableAudio)}
+                  </Button>
+                </div>
+              ) : null}
 
               {/* Chapter jump chips */}
               <div className="mt-2.5 flex flex-wrap gap-1.5">
@@ -833,6 +1204,7 @@ export function CommutePodcastPlayer({
                       disabled={isControlling}
                       key={chapter.chapterId}
                       onClick={() => {
+                        pendingChapterSeekRef.current = null;
                         void sendCommand({
                           action: "chapter",
                           chapterIndex: chapter.index,
@@ -858,6 +1230,7 @@ export function CommutePodcastPlayer({
                   data-voice-risk="confirm"
                   disabled={isControlling}
                   onClick={() => {
+                    pendingChapterSeekRef.current = null;
                     void sendCommand({ action: "previous_chapter" });
                   }}
                   size="icon"
@@ -889,6 +1262,7 @@ export function CommutePodcastPlayer({
                   data-voice-risk="confirm"
                   disabled={isControlling}
                   onClick={() => {
+                    pendingChapterSeekRef.current = null;
                     void sendCommand({ action: "next_chapter" });
                   }}
                   size="icon"
@@ -1023,7 +1397,7 @@ export function CommutePodcastPlayer({
                       ) : null}
                     </div>
                   </div>
-                ) : playback.kind === "handed_off" ? (
+                ) : playback.kind === "handed_off" && !bargeInFailed ? (
                   <p className="mt-2.5 rounded-lg bg-app-surface px-3 py-2 text-xs text-app-ink">
                     {t(m.interruptSentNotice, {
                       utterance: playback.handoff.userUtterance,
@@ -1031,7 +1405,7 @@ export function CommutePodcastPlayer({
                   </p>
                 ) : (
                   <div className="mt-3 flex flex-col gap-2.5">
-                    {voiceCaptureError ? (
+                    {voiceCaptureError && voiceCaptureError !== errorMessage ? (
                       <FormFeedback tone="danger">
                         {voiceCaptureError}
                       </FormFeedback>
@@ -1047,6 +1421,7 @@ export function CommutePodcastPlayer({
                           onClick={() => {
                             if (suppressNextClickRef.current) {
                               suppressNextClickRef.current = false;
+                              clearSuppressClickResetTimer();
                               return;
                             }
                             if (isRecordingVoice) {
@@ -1055,21 +1430,66 @@ export function CommutePodcastPlayer({
                               void startVoiceCapture();
                             }
                           }}
-                          onPointerDown={() => {
-                            if (isRecordingVoice || isTranscribing) return;
+                          onPointerCancel={() => {
+                            resetPointerStateImmediate();
+                          }}
+                          onPointerDown={(event) => {
+                            if (
+                              event.pointerType === "mouse" &&
+                              event.button !== 0
+                            ) {
+                              return;
+                            }
+                            if (
+                              isRecordingVoice ||
+                              isTranscribing ||
+                              startingCaptureRef.current ||
+                              voiceCaptureRef.current
+                            ) {
+                              return;
+                            }
+                            clearSuppressClickResetTimer();
                             pointerDownAtRef.current = Date.now();
                             suppressNextClickRef.current = true;
+                            activePointerIdRef.current = event.pointerId;
+                            activePointerTargetRef.current =
+                              event.currentTarget;
+                            try {
+                              if (
+                                typeof event.currentTarget.setPointerCapture ===
+                                "function"
+                              ) {
+                                event.currentTarget.setPointerCapture(
+                                  event.pointerId,
+                                );
+                              }
+                            } catch {
+                              // Pointer capture unsupported or unavailable.
+                            }
                             void startVoiceCapture();
                           }}
-                          onPointerUp={() => {
+                          onPointerUp={(event) => {
                             const downAt = pointerDownAtRef.current;
+                            if (downAt === null) return;
+                            const targetElement = event.currentTarget;
                             pointerDownAtRef.current = null;
+                            releaseCapturedPointer();
+                            const releasedOutside = isPointerOutsideElement(
+                              event.clientX,
+                              event.clientY,
+                              targetElement,
+                            );
                             if (
-                              downAt !== null &&
                               Date.now() - downAt >= HOLD_THRESHOLD_MS &&
                               voiceCaptureRef.current
                             ) {
                               stopVoiceCapture();
+                            }
+                            if (releasedOutside) {
+                              clearSuppressClickResetTimer();
+                              suppressNextClickRef.current = false;
+                            } else {
+                              scheduleSuppressClickReset();
                             }
                           }}
                           tone={isRecordingVoice ? "danger" : "secondary"}
@@ -1086,6 +1506,19 @@ export function CommutePodcastPlayer({
                                 })
                               : t(m.pushToTalkButton)}
                         </Button>
+
+                        {isRecordingVoice ? (
+                          <Button
+                            data-testid="barge-in-ptt-cancel-button"
+                            data-voice-risk="never"
+                            disabled={isControlling || isTranscribing}
+                            onClick={cancelVoiceCapture}
+                            tone="secondary"
+                          >
+                            <Icon icon={Cancel01Icon} size={14} />
+                            {t(m.cancelButton)}
+                          </Button>
+                        ) : null}
                       </div>
                     ) : null}
 
@@ -1155,6 +1588,7 @@ export function CommutePodcastPlayer({
                       data-active-chapter={active ? "true" : "false"}
                       data-voice-risk="confirm"
                       onClick={() => {
+                        pendingChapterSeekRef.current = null;
                         void sendCommand({
                           action: "chapter",
                           chapterIndex: chapter.index,

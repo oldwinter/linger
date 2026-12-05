@@ -4,6 +4,7 @@ export const botFmMessages = defineMessages("botFm", {
   miniBarLabel: "Bot FM companion audio bar",
   brandTitle: "Bot FM",
   statusOff: "Off",
+  statusPaused: "Paused",
   statusOnAir: "On air",
   statusMuted: "Muted",
   statusSuspended: "Audio paused by browser",

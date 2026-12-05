@@ -1,7 +1,7 @@
 import { defineMessages } from "@/i18n/messages";
 
 export const voiceCompanionStrings = defineMessages("voiceCompanion", {
-  pageTitle: "Offline Voice Companion",
+  pageTitle: "Bot FM & Briefing",
   pageSubtitle:
     "Clone your voice locally, listen to commute briefings, and get private real-time meeting hints.",
   localPrivacyBadge: "100% Local Audio — Zero Cloud Upload",
@@ -62,6 +62,9 @@ export const voiceCompanionStrings = defineMessages("voiceCompanion", {
   briefingEmptyTitle: "No commute briefing generated yet",
   briefingEmptyBody:
     "Pick Solo Host or Duo Banter and generate today's offline audio briefing.",
+  defaultDateLabel: "Today",
+  autoplayBlockedNotice: "Audio paused by browser",
+  tapToEnableAudio: "Tap to enable companion audio",
   contextSourcesHeading: "Ready for today's briefing",
   contextAwayRecapCount: "{count} overnight threads",
   contextCalendarCount: "{count} schedule items",

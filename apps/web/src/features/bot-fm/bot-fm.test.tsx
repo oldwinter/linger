@@ -25,6 +25,8 @@ import {
   dispatchBotFmActivityEvent,
   enableBotFm,
   getBotFmState,
+  pauseBotFmForExclusiveAudio,
+  registerBotFmExclusiveAudioListener,
   resetBotFmForTest,
   setBotFmAudioEngineLoaderForTest,
   setBotFmDjMode,
@@ -312,7 +314,7 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
     }
   });
 
-  it("strictly lazy-loads the audio engine only on Play, persists across Room switches, and surfaces suspended autoplay prompt", async () => {
+  it("hides the mini bar by default when idle, strictly lazy-loads audio on Play, persists across Room switches, deep-links to ?tab=bot-fm, and hides Open full view on /briefing", async () => {
     let audioStatus: "playing" | "suspended" = "suspended";
     const mockEngine: BotFmAudioEngine = {
       start: vi.fn(async () => audioStatus),
@@ -341,14 +343,29 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
           >
             Switch to Room 2
           </button>
+          <button
+            onClick={() => void navigate("/t/tenant-a/briefing?tab=bot-fm")}
+            type="button"
+          >
+            Go to Briefing
+          </button>
           <Routes>
             <Route
-              element={<p>Room 1 view</p>}
+              element={
+                <div>
+                  <p>Room 1 view</p>
+                  <BotFmControls />
+                </div>
+              }
               path="/t/:tenantId/rooms/room-1/chat"
             />
             <Route
               element={<p>Room 2 view</p>}
               path="/t/:tenantId/rooms/room-2/chat"
+            />
+            <Route
+              element={<p>Briefing view</p>}
+              path="/t/:tenantId/briefing"
             />
           </Routes>
           <BotFmMiniBar tenantId="tenant-a" />
@@ -364,26 +381,24 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
       </QueryClientProvider>,
     );
 
-    // Before clicking Play, the lazy audio engine loader has NEVER been called.
+    // Before ever activating Bot FM, the mini bar stays hidden and audio engine is never loaded.
     expect(loader).not.toHaveBeenCalled();
-    expect(screen.getByTestId("bot-fm-mini-bar")).toBeVisible();
+    expect(screen.queryByTestId("bot-fm-mini-bar")).toBeNull();
+
+    // Activating Bot FM dynamically imports the audio engine and surfaces the mini bar + suspended prompt.
+    fireEvent.click(screen.getByRole("button", { name: "Start Bot FM" }));
+    expect(await screen.findByTestId("bot-fm-mini-bar")).toBeVisible();
     expect(
       screen.getByRole("link", { name: "Open full view" }),
-    ).toHaveAttribute("href", "/t/tenant-a/briefing");
-
-    // Clicking Play dynamically imports the audio engine; suspended autoplay shows the calm inline prompt.
-    fireEvent.click(screen.getByRole("button", { name: "Play Bot FM" }));
-    expect(
-      await screen.findByRole("button", {
-        name: "Tap to enable companion audio",
-      }),
-    ).toBeVisible();
+    ).toHaveAttribute("href", "/t/tenant-a/briefing?tab=bot-fm");
+    const tapButtons = await screen.findAllByRole("button", {
+      name: "Tap to enable companion audio",
+    });
+    expect(tapButtons.length).toBeGreaterThanOrEqual(1);
     expect(loader).toHaveBeenCalledTimes(1);
 
     // Tapping the inline prompt resumes audio.
-    fireEvent.click(
-      screen.getByRole("button", { name: "Tap to enable companion audio" }),
-    );
+    fireEvent.click(tapButtons[0]!);
     await waitFor(() => {
       expect(getBotFmState().audioStatus).toBe("playing");
     });
@@ -395,14 +410,67 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
     expect(getBotFmState().audioStatus).toBe("playing");
     expect(mockEngine.stop).not.toHaveBeenCalled();
 
-    // Mute and pause controls update state cleanly.
+    // Navigating onto /t/:tenantId/briefing hides the redundant "Open full view" link.
+    fireEvent.click(screen.getByRole("button", { name: "Go to Briefing" }));
+    expect(await screen.findByText("Briefing view")).toBeVisible();
+    expect(screen.getByTestId("bot-fm-mini-bar")).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Open full view" })).toBeNull();
+
+    // Mute and pause controls update state cleanly; paused active session stays resumable until dismissed.
     fireEvent.click(screen.getByRole("button", { name: "Mute Bot FM" }));
     expect(getBotFmState().muted).toBe(true);
     expect(getBotFmState().audioStatus).toBe("muted");
 
     fireEvent.click(screen.getByRole("button", { name: "Pause Bot FM" }));
     expect(getBotFmState().enabled).toBe(false);
+    expect(getBotFmState().hasActiveSession).toBe(true);
     expect(mockEngine.stop).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("bot-fm-mini-bar")).toBeVisible();
+
+    // Dismissing the paused bar hides it cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "Hide Bot FM bar" }));
+    expect(screen.queryByTestId("bot-fm-mini-bar")).toBeNull();
+  });
+
+  it("pauses Bot FM cleanly for exclusive foreground audio without surfacing the bar when idle, and notifies listeners on resume", async () => {
+    const mockEngine: BotFmAudioEngine = {
+      start: vi.fn(async () => "playing" as const),
+      resume: vi.fn(async () => "playing" as const),
+      updateConfig: vi.fn(),
+      playEarcon: vi.fn(async () => "playing" as const),
+      playVoiceDrop: vi.fn(async () => true),
+      stop: vi.fn(),
+      getStatus: () => "playing",
+    };
+    setBotFmAudioEngineLoaderForTest(async () => ({
+      createBotFmAudioEngine: () => mockEngine,
+    }));
+
+    // Pausing when never enabled is a no-op and keeps the mini bar hidden.
+    expect(pauseBotFmForExclusiveAudio()).toBe(false);
+    expect(getBotFmState().hasActiveSession).toBe(false);
+
+    const onBotFmResumed = vi.fn();
+    const unregister = registerBotFmExclusiveAudioListener(onBotFmResumed);
+
+    await enableBotFm();
+    expect(onBotFmResumed).toHaveBeenCalledTimes(1);
+    expect(getBotFmState().enabled).toBe(true);
+
+    // Exclusive audio (e.g. Commute Briefing or PTT mic) stops the engine immediately.
+    expect(pauseBotFmForExclusiveAudio()).toBe(true);
+    expect(getBotFmState().enabled).toBe(false);
+    expect(getBotFmState().audioStatus).toBe("off");
+    expect(getBotFmState().pausedForExclusiveAudio).toBe(true);
+    expect(getBotFmState().hasActiveSession).toBe(true);
+    expect(mockEngine.stop).toHaveBeenCalledTimes(1);
+
+    // Explicitly re-enabling Bot FM notifies exclusive-audio subscribers again.
+    await enableBotFm();
+    expect(onBotFmResumed).toHaveBeenCalledTimes(2);
+    expect(getBotFmState().pausedForExclusiveAudio).toBe(false);
+
+    unregister();
   });
 
   it("enforces the 90s DJ drop cooldown while letting Needs You bypass it, and supports all 4 earcon previews in BotFmControls", async () => {

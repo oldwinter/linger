@@ -989,6 +989,7 @@
     "statusMuted": "已静音",
     "statusOff": "已关闭",
     "statusOnAir": "播音中",
+    "statusPaused": "已暂停",
     "statusSuspended": "浏览器已暂停音频",
     "statusUnsupported": "当前不支持 Web Audio",
     "tapToEnableAudio": "点击开启伴随音频",
@@ -6605,6 +6606,7 @@
   "voiceCompanion": {
     "assignmentsDescription": "为不同离线伴侣角色指定发言所用的本地音色档案。",
     "assignmentsHeading": "角色声线分配",
+    "autoplayBlockedNotice": "浏览器已暂停音频",
     "bargeInFallbackAck": "记下了，已转交 Another Me 处理。",
     "bargeInReceiptLink": "已派给 Another Me · 打开对话",
     "briefingEmptyBody": "选择单人播报或双人闲聊模式，立即离线生成今日专属音频播客。",
@@ -6633,6 +6635,7 @@
     "contextHighlightsCount": "{count} 条重点摘录",
     "contextPocketNotesCount": "{count} 条随手记",
     "contextSourcesHeading": "今日早报已就绪素材",
+    "defaultDateLabel": "今天",
     "deleteConfirmButton": "确认删除",
     "deleteDialogDescription": "此操作将从本机移除“{name}”及其参考音频。正在使用它的角色将回退为系统默认声线。",
     "deleteDialogTitle": "删除此音色档案？",
@@ -6659,7 +6662,7 @@
     "morningRoutineScheduled": "已开启每日 07:30 早报定时任务",
     "nextChapterButton": "下一章节",
     "pageSubtitle": "本机 10 秒音色克隆、通勤个人早报播客，以及零云端泄露的实时会议军师。",
-    "pageTitle": "全离线本地语音伴侣",
+    "pageTitle": "Bot FM 与早报",
     "pauseButton": "暂停",
     "pinToNotes": "钉入随手记",
     "pinnedNotesCount": "已钉入 {count} 条",
@@ -6714,6 +6717,7 @@
     "tabBriefing": "通勤播客",
     "tabMeetingCoach": "会议军师",
     "tabVoiceStudio": "音色工坊",
+    "tapToEnableAudio": "点击开启伴随音频",
     "uploadWavButton": "上传 WAV 音频"
   },
   "voiceKey": {

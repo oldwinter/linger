@@ -12,6 +12,8 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { createVoiceCompanionClient } from "./api";
@@ -33,6 +35,8 @@ function createQueryClient(): QueryClient {
 
 afterEach(() => {
   cleanup();
+  resetLanguageForTest();
+  vi.restoreAllMocks();
 });
 
 describe("VoiceCompanionPage", () => {
@@ -383,6 +387,7 @@ describe("VoiceCompanionPage", () => {
     });
     expect(capturedBody?.input).toMatchObject({
       dateLabel: "2026-12-04",
+      locale: "en",
       pocketNotes: [
         expect.objectContaining({
           content: "Ship desktop pairing fix",
@@ -615,6 +620,13 @@ describe("VoiceCompanionPage", () => {
       </QueryClientProvider>,
     );
 
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: "Bot FM & Briefing",
+      }),
+    ).toBeVisible();
+
     const countsBox = await screen.findByTestId("briefing-context-counts");
     await waitFor(() => {
       expect(countsBox).toHaveTextContent("1 overnight threads");
@@ -684,5 +696,217 @@ describe("VoiceCompanionPage", () => {
 
     pauseSpy.mockRestore();
     playSpy.mockRestore();
+  });
+
+  it("aligns the page heading with nav, honors ?tab=bot-fm deep links, forwards active locale + localized dateLabel, and preserves text barge-in draft on error", async () => {
+    await setLanguage("zh-CN");
+
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/voice-companion/briefing-context",
+      () => new Response("unavailable", { status: 501 }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/me/pocket-notes",
+      () => new Response("unavailable", { status: 501 }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/tenants/{tenantId}/voice-companion/barge-in",
+      () => new Response("unavailable", { status: 503 }),
+    );
+    runtime.server.on(
+      "POST",
+      "/v0/rooms/{roomId}/messages",
+      () => new Response("server error", { status: 500 }),
+    );
+
+    let capturedGenerateInput: Record<string, unknown> | undefined;
+    let currentBriefing: BriefingSessionView | null = null;
+    const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(requestUrlText(input));
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as Record<string, unknown>)
+          : {};
+
+      if (method === "GET" && url.pathname.endsWith("/voices")) {
+        return Response.json({
+          profiles: [],
+          assignments: { another_me: null, podcast_host: null, co_host: null },
+        });
+      }
+      if (method === "GET" && url.pathname.endsWith("/briefings/latest")) {
+        return Response.json({ briefing: currentBriefing });
+      }
+      if (method === "GET" && url.pathname.endsWith("/meeting-coach/state")) {
+        return Response.json({
+          privacy: {
+            localOnly: true,
+            cloudUploadBlocked: true,
+            asrEndpointHost: "127.0.0.1",
+            llmEndpointHost: null,
+          },
+          quietMode: false,
+          cards: [],
+          pinnedCardIds: [],
+          windowChunkCount: 0,
+        });
+      }
+      if (method === "POST" && url.pathname.endsWith("/briefings/generate")) {
+        capturedGenerateInput = body.input as Record<string, unknown>;
+        currentBriefing = {
+          manifest: {
+            id: "brief_zh",
+            title: `${zhCN.voiceCompanion.defaultDateLabel} ${zhCN.voiceCompanion.tabBriefing}`,
+            style: "duo",
+            generatedBy: "deterministic_fallback",
+            createdAt: "2026-12-05T07:30:00Z",
+            totalDurationMs: 60_000,
+            targetDurationSec: 240,
+            audioFormat: "script_only",
+            voiceProfiles: {
+              hostProfileId: null,
+              coHostProfileId: null,
+              anotherMeProfileId: null,
+            },
+            chapters: [
+              {
+                chapterId: "ch_1",
+                index: 0,
+                title: "Overnight Recap",
+                speaker: zhCN.voiceCompanion.rolePodcastHost,
+                speakerRole: "podcast_host",
+                voiceProfileId: null,
+                text: "All overnight builds succeeded cleanly.",
+                startMs: 0,
+                endMs: 60_000,
+                durationMs: 60_000,
+              },
+            ],
+          },
+          playback: {
+            kind: "paused",
+            positionMs: 5_000,
+            chapterIndex: 0,
+            playbackRate: 1,
+            reason: "user_pause",
+          },
+        };
+        return Response.json(currentBriefing, { status: 201 });
+      }
+      if (
+        method === "POST" &&
+        url.pathname.endsWith("/briefings/brief_zh/playback")
+      ) {
+        const handoff = {
+          handoffId: "ho_zh",
+          briefingId: "brief_zh",
+          targetVoiceProfileId: null,
+          interruptedAtMs: 5_000,
+          resumePositionMs: 3_000,
+          chapterId: "ch_1",
+          chapterIndex: 0,
+          chapterTitle: "Overnight Recap",
+          chapterSpeaker: zhCN.voiceCompanion.rolePodcastHost,
+          chapterExcerpt: "All overnight builds succeeded cleanly.",
+          userUtterance:
+            typeof body.utterance === "string" ? body.utterance : "",
+          createdAtMs: 1_700_000_000_000,
+        };
+        return Response.json({
+          playback: {
+            kind: "handed_off",
+            positionMs: 5_000,
+            chapterIndex: 0,
+            playbackRate: 1,
+            handoff,
+          },
+          handoff,
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    const client = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: fetchMock,
+    });
+
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter
+            initialEntries={["/t/tenant-northstar/briefing?tab=bot-fm"]}
+          >
+            <Routes>
+              <Route
+                element={<VoiceCompanionPage client={client} />}
+                path="/t/:tenantId/briefing"
+              />
+            </Routes>
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    // P2-2: Heading matches primary navigation in zh-CN.
+    expect(
+      await screen.findByRole("heading", {
+        level: 1,
+        name: zhCN.voiceCompanion.pageTitle,
+      }),
+    ).toBeVisible();
+
+    // P2-1: Deep link ?tab=bot-fm opens directly on the Bot FM tab.
+    expect(await screen.findByText(zhCN.botFm.controlsHeading)).toBeVisible();
+
+    // Switch back to Commute Briefing tab and generate -> forwards locale: "zh" and localized dateLabel.
+    fireEvent.click(
+      screen.getByRole("tab", { name: zhCN.voiceCompanion.tabBriefing }),
+    );
+    const generateBtn = await screen.findByRole("button", {
+      name: zhCN.voiceCompanion.generateBriefing,
+    });
+    await waitFor(() => expect(generateBtn).toBeEnabled());
+    fireEvent.click(generateBtn);
+
+    expect(
+      await screen.findByText("All overnight builds succeeded cleanly."),
+    ).toBeVisible();
+    expect(capturedGenerateInput).toMatchObject({
+      dateLabel: zhCN.voiceCompanion.defaultDateLabel,
+      locale: "zh",
+    });
+
+    // P1-3: When barge-in handoff fails, user's draft text stays intact for retry.
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhCN.voiceCompanion.interruptAskButton,
+      }),
+    );
+    const input = screen.getByLabelText(
+      zhCN.voiceCompanion.interruptInputLabel,
+    );
+    fireEvent.change(input, {
+      target: { value: "Confirm the release checklist" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: zhCN.voiceCompanion.interruptSendButton,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeVisible();
+    });
+    expect(
+      screen.getByLabelText(zhCN.voiceCompanion.interruptInputLabel),
+    ).toHaveValue("Confirm the release checklist");
   });
 });

@@ -86,7 +86,9 @@ export function BotFmControls() {
           ? t(m.statusMuted)
           : botFm.audioStatus === "unsupported"
             ? t(m.statusUnsupported)
-            : t(m.statusOff);
+            : botFm.hasActiveSession
+              ? t(m.statusPaused)
+              : t(m.statusOff);
 
   return (
     <div
