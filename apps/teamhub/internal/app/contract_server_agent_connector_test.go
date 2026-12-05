@@ -609,4 +609,40 @@ func TestZeroComposioGoogleCLIPromptsForKeyWhenDirectGoogleInactiveOrUnscoped(t 
 			t.Fatalf("invalid credential posted %d cards, want 0", len(fixture.postedCards))
 		}
 	})
+
+	t.Run("ungranted general agent does not implicitly activate Sponsor Direct Google", func(t *testing.T) {
+		fixture := newZeroComposioConnectorFixture(t, fixedNow, nil)
+		statusConnected := httpapi.GoogleDirectOAuthStatusConnected
+		expiresAt := fixedNow.Add(time.Hour)
+		if _, err := fixture.directSvc.SaveConfig(ctx, "tenant_zero", "acct_owner", httpapi.GoogleDirectOAuthConfigPutRequest{
+			ClientId:       "111222333444-general.apps.googleusercontent.com",
+			ClientSecret:   &secret,
+			Status:         &statusConnected,
+			AccountEmail:   &email,
+			TokenExpiresAt: &expiresAt,
+			Scopes:         []httpapi.GoogleDirectOAuthScope{httpapi.GoogleDirectOAuthScopeGmailReadonly},
+		}); err != nil {
+			t.Fatalf("SaveConfig: %v", err)
+		}
+		fixture.app.agentAuth = stubConnectorAuthorizer{
+			auth: agentauth.Authorization{
+				Principal: &agentcredential.Principal{
+					TenantID:       "tenant_zero",
+					AgentID:        "agent_general_1",
+					AgentActorID:   "actor_general_1",
+					AgentType:      "general",
+					SponsorActorID: "actor_owner",
+				},
+				RoomID:           "room_zero",
+				SponsorAccountID: "acct_owner",
+			},
+		}
+		active, err := fixture.app.directGoogleActiveForToken(ctx, fixture.token, "gmail")
+		if err != nil {
+			t.Fatalf("directGoogleActiveForToken: %v", err)
+		}
+		if active {
+			t.Fatal("general Agent must not implicitly activate Sponsor Direct Google without explicit grant")
+		}
+	})
 }
