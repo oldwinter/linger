@@ -583,6 +583,9 @@ export function SubscriptionAccountsPanel({
                       {account.status === "rate_limited" ||
                       account.status === "auth_expired" ? (
                         <Button
+                          aria-label={t(m.subscriptionPoolResetCooldownAria, {
+                            label: account.label,
+                          })}
                           data-voice-risk="confirm"
                           disabled={isMutating}
                           onClick={() => resetMutation.mutate(account.id)}
@@ -594,6 +597,12 @@ export function SubscriptionAccountsPanel({
                         </Button>
                       ) : null}
                       <Button
+                        aria-label={t(
+                          account.enabled
+                            ? m.subscriptionPoolDisableAria
+                            : m.subscriptionPoolEnableAria,
+                          { label: account.label },
+                        )}
                         disabled={isMutating}
                         onClick={() =>
                           updateMutation.mutate({

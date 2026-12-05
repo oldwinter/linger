@@ -324,13 +324,15 @@ describe("SubscriptionAccountsPanel", () => {
     });
 
     // Reset cooldown on rate-limited profile
-    fireEvent.click(screen.getByRole("button", { name: "Reset cooldown" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Reset cooldown for Work Max" }),
+    );
     await waitFor(() => {
       expect(resetCalls).toEqual(["subacct_1"]);
     });
     await waitFor(() => {
       expect(
-        screen.queryByRole("button", { name: "Reset cooldown" }),
+        screen.queryByRole("button", { name: "Reset cooldown for Work Max" }),
       ).not.toBeInTheDocument();
     });
 
@@ -433,5 +435,75 @@ describe("SubscriptionAccountsPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add account" }));
     expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
     expect(screen.getByLabelText("Runtime")).toHaveValue("codex");
+  });
+
+  it("disambiguates Reset cooldown and Disable/Enable buttons per account in English and zh-CN", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const futureReset = new Date(Date.now() + 30 * 60 * 1_000).toISOString();
+    const accounts: SubscriptionAccount[] = [
+      sampleAccount({
+        cooldown_until: futureReset,
+        enabled: true,
+        id: "subacct_primary",
+        label: "Codex Work Pool",
+        priority: 1,
+        runtime: "codex",
+        status: "rate_limited",
+      }),
+      sampleAccount({
+        enabled: false,
+        id: "subacct_backup",
+        label: "Codex Backup Pool",
+        priority: 2,
+        runtime: "codex",
+        status: "disabled",
+      }),
+    ];
+    runtime.server.on("GET", collectionPath, () =>
+      buildPoolView(accounts, true),
+    );
+
+    renderPanel(runtime, "codex");
+
+    expect(
+      await screen.findByRole("button", {
+        name: "Reset cooldown for Codex Work Pool",
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Disable Codex Work Pool" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Enable Codex Backup Pool" }),
+    ).toBeInTheDocument();
+
+    cleanup();
+    await setLanguage("zh-CN");
+    renderPanel(runtime, "codex");
+
+    expect(
+      await screen.findByRole("button", {
+        name: zhCN.localModels.subscriptionPoolResetCooldownAria.replace(
+          "{label}",
+          "Codex Work Pool",
+        ),
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: zhCN.localModels.subscriptionPoolDisableAria.replace(
+          "{label}",
+          "Codex Work Pool",
+        ),
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: zhCN.localModels.subscriptionPoolEnableAria.replace(
+          "{label}",
+          "Codex Backup Pool",
+        ),
+      }),
+    ).toBeInTheDocument();
   });
 });
