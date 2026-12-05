@@ -16,6 +16,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -117,8 +118,8 @@ func NewFCMBackend(cfg FCMConfig) (*FCMBackend, error) {
 	}, nil
 }
 
-// Deliver sends one content-free alert through FCM HTTP v1 and reports whether
-// the registration token is permanently invalid.
+// Deliver sends one content-free alert or data-only Live Activity fallback
+// through FCM HTTP v1 and reports whether the registration token is permanently invalid.
 func (b *FCMBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, error) {
 	regToken := strings.TrimSpace(msg.Token)
 	if !isValidFCMToken(regToken) {
@@ -129,39 +130,51 @@ func (b *FCMBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, er
 		return DeliveryOK, err
 	}
 
-	collapse := collapseKey(msg.Kind, msg.Data["room_id"])
-	notifPriority := "PRIORITY_DEFAULT"
-	if msg.Level == "time-sensitive" {
-		notifPriority = "PRIORITY_HIGH"
-	}
-	androidNotif := map[string]any{
-		"sound":                 "default",
-		"channel_id":            fcmChannelID(msg.Kind),
-		"notification_priority": notifPriority,
-	}
-	if collapse != "" {
-		androidNotif["tag"] = collapse
-	}
-	androidCfg := map[string]any{
-		"priority":     "HIGH",
-		"notification": androidNotif,
-	}
-	if collapse != "" {
-		androidCfg["collapse_key"] = collapse
-	}
-	payload, err := json.Marshal(map[string]any{
-		"message": map[string]any{
-			"token": regToken,
-			"notification": map[string]string{
-				"title": msg.Title,
-				"body":  msg.Body,
+	var payload []byte
+	if msg.Kind == KindLiveActivity {
+		la := msg.LiveActivity
+		if la == nil {
+			return DeliveryOK, errors.New("fcm liveactivity payload is required")
+		}
+		payload, err = b.marshalLiveActivityPayload(regToken, msg, la)
+		if err != nil {
+			return DeliveryOK, fmt.Errorf("fcm marshal liveactivity payload: %w", err)
+		}
+	} else {
+		collapse := collapseKey(msg.Kind, msg.Data["room_id"])
+		notifPriority := "PRIORITY_DEFAULT"
+		if msg.Level == "time-sensitive" {
+			notifPriority = "PRIORITY_HIGH"
+		}
+		androidNotif := map[string]any{
+			"sound":                 "default",
+			"channel_id":            fcmChannelID(msg.Kind),
+			"notification_priority": notifPriority,
+		}
+		if collapse != "" {
+			androidNotif["tag"] = collapse
+		}
+		androidCfg := map[string]any{
+			"priority":     "HIGH",
+			"notification": androidNotif,
+		}
+		if collapse != "" {
+			androidCfg["collapse_key"] = collapse
+		}
+		payload, err = json.Marshal(map[string]any{
+			"message": map[string]any{
+				"token": regToken,
+				"notification": map[string]string{
+					"title": msg.Title,
+					"body":  msg.Body,
+				},
+				"data":    msg.Data,
+				"android": androidCfg,
 			},
-			"data":    msg.Data,
-			"android": androidCfg,
-		},
-	})
-	if err != nil {
-		return DeliveryOK, fmt.Errorf("fcm marshal payload: %w", err)
+		})
+		if err != nil {
+			return DeliveryOK, fmt.Errorf("fcm marshal payload: %w", err)
+		}
 	}
 
 	reqURL := b.endpoint + "/v1/projects/" + url.PathEscape(b.projectID) + "/messages:send"
@@ -206,6 +219,68 @@ func (b *FCMBackend) Deliver(ctx context.Context, msg Alert) (DeliveryStatus, er
 	default:
 		return DeliveryOK, fmt.Errorf("fcm answered %d", resp.StatusCode)
 	}
+}
+
+func (b *FCMBackend) marshalLiveActivityPayload(regToken string, msg Alert, la *LiveActivity) ([]byte, error) {
+	ts := la.Timestamp
+	if ts <= 0 {
+		ts = b.now().Unix()
+	}
+	state := la.ContentState.State
+	if state == "" {
+		state = "idle"
+	}
+	riskTier := la.ContentState.RiskTier
+	if riskTier == "" {
+		riskTier = "none"
+	}
+	data := map[string]string{
+		"kind":                KindLiveActivity,
+		"event":               la.Event,
+		"timestamp":           strconv.FormatInt(ts, 10),
+		"host_id":             la.Handle.HostID,
+		"room_id":             la.Handle.RoomID,
+		"event_id":            la.Handle.EventID,
+		"active_count":        strconv.Itoa(la.ContentState.ActiveCount),
+		"primary_agent_label": la.ContentState.PrimaryAgentLabel,
+		"primary_avatar_key":  la.ContentState.PrimaryAvatarKey,
+		"state":               state,
+		"progress_current":    strconv.Itoa(la.ContentState.ProgressCurrent),
+		"progress_total":      strconv.Itoa(la.ContentState.ProgressTotal),
+		"needs_you_count":     strconv.Itoa(la.ContentState.NeedsYouCount),
+		"risk_tier":           riskTier,
+	}
+	if la.Handle.DecisionID != "" {
+		data["decision_id"] = la.Handle.DecisionID
+	}
+	if la.Event == LiveActivityEventEnd && la.DismissalDate > 0 {
+		data["dismissal_date"] = strconv.FormatInt(la.DismissalDate, 10)
+	}
+	if la.HostName != "" {
+		data["host_name"] = la.HostName
+	}
+
+	priority := "NORMAL"
+	if liveActivityHighPriority(la) {
+		priority = "HIGH"
+	}
+	androidCfg := map[string]any{
+		"priority": priority,
+	}
+	hostID := la.Handle.HostID
+	if hostID == "" {
+		hostID = msg.Data["host_id"]
+	}
+	if collapse := collapseKey(KindLiveActivity, hostID); collapse != "" {
+		androidCfg["collapse_key"] = collapse
+	}
+	return json.Marshal(map[string]any{
+		"message": map[string]any{
+			"token":   regToken,
+			"data":    data,
+			"android": androidCfg,
+		},
+	})
 }
 
 func fcmChannelID(kind string) string {

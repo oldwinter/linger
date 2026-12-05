@@ -23,8 +23,9 @@ self-host it; see `README.md`.
 - `internal/push`: the Push Service (`/v1/push/grants`, `/v1/push/send`),
   mounted only when `RELAY_PUSH_SEAL_KEY` is set. It seals push grants with
   XChaCha20-Poly1305 and delivers content-free alerts through Expo Push
-  Service or directly to Apple APNs (HTTP/2 ES256 JWT) and Firebase Cloud
-  Messaging (HTTP v1 RS256 OAuth2).
+  Service or directly to Apple APNs (HTTP/2 ES256 JWT, including
+  `liveactivity` pushes via `apns-la:` grants) and Firebase Cloud Messaging
+  (HTTP v1 RS256 OAuth2, including data-only Live Activity progress fallback).
 - `internal/connectoringress`: stateless external channel webhook ingress
   (`/v1/connectors/ingress/{provider}/{routeId}` and host outbound tunnel
   `/v1/connectors/hosts/{hostId}/{routes,poll,ack,ws}`), mounted only when
@@ -51,9 +52,12 @@ self-host it; see `README.md`.
   links per host, 30 phone dials and 10 host dials per minute per client
   address, 20-second pings, 60-second silence timeout, 10-second hello and open
   timeouts.
-- The Push Service stores nothing either: a grant carries the Expo token,
-  Host ID and expiry sealed under the service key, and quotas live in memory.
-  Alert text names only the event kind. Never log tokens or grants.
+- The Push Service stores nothing either: a grant carries the canonical push
+  token (`ExponentPushToken[...]`, `apns:`, `apns-la:`, or `fcm:`), Host ID,
+  and expiry sealed under the service key, and quotas live in memory with
+  isolated alert vs Live Activity buckets. Alert text names only the event
+  kind, and Live Activity `content-state` carries only strictly sanitized
+  zero-secret progress metadata. Never log tokens, grants, or labels.
 - Close codes: `4404` host offline, `4408` host did not answer, `4413` message
   too large, `4429` too many phone links. Rate-limited dials get HTTP 429 before
   the upgrade.
