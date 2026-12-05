@@ -228,3 +228,133 @@ func TestLocalMediaServiceRejectsNonLoopbackBind(t *testing.T) {
 		t.Fatal("expected non-loopback bind address to be rejected")
 	}
 }
+
+var testMP4Bytes = []byte{
+	0x00, 0x00, 0x00, 0x18,
+	'f', 't', 'y', 'p',
+	'i', 's', 'o', 'm',
+	0x00, 0x00, 0x02, 0x00,
+	'i', 's', 'o', 'm', 'm', 'p', '4', '1',
+}
+
+func TestLocalMediaAsyncVideoGenerationLifecycleAnd14BGuard(t *testing.T) {
+	mockWan := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/videos/generations" {
+			http.NotFound(w, r)
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write(testMP4Bytes)
+	}))
+	defer mockWan.Close()
+
+	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		PinnedBytes:          multimodal.DefaultPinnedReserveBytes,
+	})
+	wan, err := multimodal.NewWanVideoAdapter(multimodal.WanVideoConfig{
+		BaseURL:    mockWan.URL,
+		HTTPClient: mockWan.Client(),
+		Arbiter:    arbiter,
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter: %v", err)
+	}
+
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arbiter,
+		WanVideo:       wan,
+		StateDirectory: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("NewLocalMediaService: %v", err)
+	}
+	if err := svc.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(ctx)
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 14B OOM video model must be rejected synchronously with 409 MEMORY_BUDGET_EXCEEDED.
+	oomReq, _ := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		svc.GatewayURL()+"/v1/local-media/videos/generations",
+		bytes.NewReader([]byte(`{"model":"wan2.1-t2v-14b","prompt":"snowy pine forest"}`)),
+	)
+	oomReq.Header.Set("Authorization", "Bearer "+svc.BearerToken())
+	oomReq.Header.Set("Content-Type", "application/json")
+	oomResp, err := client.Do(oomReq)
+	if err != nil {
+		t.Fatalf("14b video POST: %v", err)
+	}
+	_ = oomResp.Body.Close()
+	if oomResp.StatusCode != http.StatusConflict {
+		t.Fatalf("14b video status = %d, want 409", oomResp.StatusCode)
+	}
+
+	// Valid Wan2.1-T2V-1.3B job returns 202 Accepted asynchronously.
+	genReq, _ := http.NewRequestWithContext(
+		t.Context(),
+		http.MethodPost,
+		svc.GatewayURL()+"/v1/local-media/videos/generations",
+		bytes.NewReader([]byte(`{"model":"wan2.1-t2v-1.3b","prompt":"snowy pine forest","duration_seconds":2}`)),
+	)
+	genReq.Header.Set("Authorization", "Bearer "+svc.BearerToken())
+	genReq.Header.Set("Content-Type", "application/json")
+	genResp, err := client.Do(genReq)
+	if err != nil {
+		t.Fatalf("video POST: %v", err)
+	}
+	var queued LocalMediaJobRecord
+	if err := json.NewDecoder(genResp.Body).Decode(&queued); err != nil {
+		t.Fatalf("decode queued video job: %v", err)
+	}
+	_ = genResp.Body.Close()
+	if genResp.StatusCode != http.StatusAccepted || queued.RequestID == "" || queued.Status != "queued" || queued.ArbiterStrategy != multimodal.StrategyExclusiveLease {
+		t.Fatalf("unexpected async video response status=%d job=%+v", genResp.StatusCode, queued)
+	}
+
+	// Poll GET /v1/local-media/jobs/{id} until completed.
+	var completed LocalMediaJobRecord
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		pollReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, svc.GatewayURL()+"/v1/local-media/jobs/"+queued.RequestID, nil)
+		pollReq.Header.Set("Authorization", "Bearer "+svc.BearerToken())
+		pollResp, err := client.Do(pollReq)
+		if err != nil {
+			t.Fatalf("poll video job: %v", err)
+		}
+		_ = json.NewDecoder(pollResp.Body).Decode(&completed)
+		_ = pollResp.Body.Close()
+		if completed.Status == "completed" {
+			break
+		}
+		if completed.Status == "failed" {
+			t.Fatalf("video job failed unexpectedly: %+v", completed)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if completed.Status != "completed" || completed.ArtifactID == "" || completed.ContentType != "video/mp4" {
+		t.Fatalf("expected completed video job with artifact_id, got %+v", completed)
+	}
+
+	// Download generated MP4 bytes via artifact endpoint.
+	artReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, svc.GatewayURL()+"/v1/local-media/artifacts/"+completed.ArtifactID, nil)
+	artReq.Header.Set("Authorization", "Bearer "+svc.BearerToken())
+	artResp, err := client.Do(artReq)
+	if err != nil {
+		t.Fatalf("video artifact GET: %v", err)
+	}
+	got, _ := io.ReadAll(artResp.Body)
+	_ = artResp.Body.Close()
+	if artResp.StatusCode != http.StatusOK || !bytes.Equal(got, testMP4Bytes) {
+		t.Fatalf("video artifact status=%d len=%d", artResp.StatusCode, len(got))
+	}
+}

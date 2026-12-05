@@ -33,7 +33,7 @@ func (a *App) registerLocalMedia(cfg config.Config, deps Deps) {
 }
 
 // registerLocalMediaRoutes mounts the authenticated Agent API routes for zero-cost
-// local image generation backed by the co-located Local Computer Daemon.
+// local image and video generation backed by the co-located Local Computer Daemon.
 func (a *App) registerLocalMediaRoutes(engine *gin.Engine) {
 	engine.POST(
 		"/api/agent/v1/computer/local-media/models",
@@ -44,6 +44,11 @@ func (a *App) registerLocalMediaRoutes(engine *gin.Engine) {
 		"/api/agent/v1/computer/local-media/images/generations",
 		a.agentAPITarget,
 		a.generateAgentLocalMediaImage,
+	)
+	engine.POST(
+		"/api/agent/v1/computer/local-media/videos/generations",
+		a.agentAPITarget,
+		a.generateAgentLocalMediaVideo,
 	)
 	engine.POST(
 		"/api/agent/v1/computer/local-media/jobs/:jobId",
@@ -111,7 +116,8 @@ func (a *App) resolveLocalMediaPlacement(ctx context.Context, tenantID, agentAct
 }
 
 type agentLocalMediaModelsRequest struct {
-	Model string `json:"model,omitempty"`
+	Model      string `json:"model,omitempty"`
+	OutputType string `json:"output_type,omitempty"`
 }
 
 func (a *App) listAgentLocalMediaModels(c *gin.Context) {
@@ -124,7 +130,15 @@ func (a *App) listAgentLocalMediaModels(c *gin.Context) {
 			return
 		}
 	}
-	result, err := a.localMediaService().ListModels(c.Request.Context(), req.Model)
+	var (
+		result localmedia.ModelsResponse
+		err    error
+	)
+	if strings.TrimSpace(req.OutputType) != "" {
+		result, err = a.localMediaService().ListModelsByType(c.Request.Context(), req.OutputType, req.Model)
+	} else {
+		result, err = a.localMediaService().ListModels(c.Request.Context(), req.Model)
+	}
 	if err != nil {
 		a.writeLocalMediaError(c, err)
 		return
@@ -162,6 +176,56 @@ func (a *App) generateAgentLocalMediaImage(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, job)
+}
+
+type agentLocalMediaVideoGenerateRequest struct {
+	Model             string   `json:"model,omitempty"`
+	Prompt            string   `json:"prompt"`
+	NegativePrompt    string   `json:"negative_prompt,omitempty"`
+	Width             int      `json:"width,omitempty"`
+	Height            int      `json:"height,omitempty"`
+	FPS               int      `json:"fps,omitempty"`
+	DurationSeconds   int      `json:"duration_seconds,omitempty"`
+	NumFrames         int      `json:"num_frames,omitempty"`
+	Steps             int      `json:"steps,omitempty"`
+	Guidance          *float64 `json:"guidance,omitempty"`
+	Seed              *int64   `json:"seed,omitempty"`
+	DisallowSoftYield bool     `json:"disallow_soft_yield,omitempty"`
+}
+
+func (a *App) generateAgentLocalMediaVideo(c *gin.Context) {
+	_, scope, ok := a.authorizeLocalMediaAgent(c)
+	if !ok {
+		return
+	}
+	var body agentLocalMediaVideoGenerateRequest
+	if !a.decodeAgentRequest(c, &body) {
+		return
+	}
+	job, err := a.localMediaService().GenerateVideo(c.Request.Context(), scope, localmedia.GenerateVideoRequest{
+		Model:             body.Model,
+		Prompt:            body.Prompt,
+		NegativePrompt:    body.NegativePrompt,
+		Width:             body.Width,
+		Height:            body.Height,
+		FPS:               body.FPS,
+		DurationSeconds:   body.DurationSeconds,
+		NumFrames:         body.NumFrames,
+		Steps:             body.Steps,
+		Guidance:          body.Guidance,
+		Seed:              body.Seed,
+		DisallowSoftYield: body.DisallowSoftYield,
+	})
+	if err != nil {
+		a.writeLocalMediaError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	statusCode := http.StatusAccepted
+	if job.Status == "completed" {
+		statusCode = http.StatusOK
+	}
+	c.JSON(statusCode, job)
 }
 
 func (a *App) getAgentLocalMediaJob(c *gin.Context) {

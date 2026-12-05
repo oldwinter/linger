@@ -37,6 +37,10 @@ func TestMain(m *testing.M) {
 		runMockMFluxHelperProcess(os.Args[1:])
 		return
 	}
+	if os.Getenv("LINGER_TEST_WAN_HELPER") == "1" {
+		runMockWanHelperProcess(os.Args[1:])
+		return
+	}
 	os.Exit(m.Run())
 }
 

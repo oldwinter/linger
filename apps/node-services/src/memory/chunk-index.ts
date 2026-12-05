@@ -6,6 +6,14 @@ import type postgres from "postgres";
 
 import { memoryDatabase } from "./database.js";
 import {
+  createLocalDecisionClientFromEnvironment,
+  type LocalDecisionClient,
+  type MemoryDecisionEntry,
+  type MemoryDecisionInput,
+  type MemoryDecisionResult,
+  type MemoryDecisionSummary,
+} from "./local-decision-client.js";
+import {
   createLocalRetrievalClientFromEnvironment,
   formatHalfvecLiteral,
   type LocalRetrievalClient,
@@ -145,6 +153,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   afterAgentSync?: (agentId: string) => Promise<unknown>;
   readonly #sql: postgres.Sql;
   readonly #localRetrieval?: LocalRetrievalClient;
+  readonly #localDecision?: LocalDecisionClient;
   readonly #coordinator: ChunkSyncCoordinator;
   readonly #pendingAfterSync = new Set<Promise<unknown>>();
   #queue = Promise.resolve<ChunkIndexSyncResult>({
@@ -162,6 +171,8 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     sourceConcurrency?: number;
     /** Optional local oMLX embedding/rerank client; degrades to pure lexical when absent. */
     localRetrieval?: LocalRetrievalClient;
+    /** Optional local oMLX /v1/systemone memory decision client; degrades silently when absent. */
+    localDecision?: LocalDecisionClient;
   }) {
     this.#dataRoot = options.dataRoot;
     this.#coordinator = new ChunkSyncCoordinator(
@@ -169,6 +180,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     );
     this.#sql = options.sql;
     this.#localRetrieval = options.localRetrieval;
+    this.#localDecision = options.localDecision;
   }
 
   /**
@@ -386,6 +398,44 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
       return this.#rerankMatches(input, fused, limit);
     }
     return fused.slice(0, limit);
+  }
+
+  /**
+   * Optional zero-decode oMLX `/v1/systemone` four-way memory decision helper
+   * (`current` / `superseded` / `conflict` / `unrelated`). Returns `null` when
+   * disabled or unavailable so callers fall back to existing behavior.
+   */
+  async decideMemoryStatus(
+    input: MemoryDecisionInput,
+  ): Promise<MemoryDecisionResult | null> {
+    if (!this.#localDecision) return null;
+    return this.#localDecision.decideMemoryStatus(input);
+  }
+
+  /**
+   * Batch memory-entry classification helper backed by oMLX `/v1/systemone`.
+   * Gracefully returns `degraded: true` with null decisions when disabled.
+   */
+  async classifyMemoryEntries(
+    candidateEvidence: string,
+    entries: readonly MemoryDecisionEntry[],
+    options?: { candidateDate?: string; minConfidence?: number },
+  ): Promise<MemoryDecisionSummary> {
+    if (!this.#localDecision) {
+      return {
+        decisions: entries.map((entry) => ({ id: entry.id, decision: null })),
+        current: [],
+        superseded: [],
+        conflict: [],
+        unrelated: [],
+        degraded: entries.length > 0,
+      };
+    }
+    return this.#localDecision.classifyMemoryEntries(
+      candidateEvidence,
+      entries,
+      options,
+    );
   }
 
   /**
@@ -1183,6 +1233,7 @@ export function createMemoryChunkIndexFromEnvironment(
     dataRoot,
     sql: memoryDatabase(environment),
     localRetrieval: createLocalRetrievalClientFromEnvironment(environment),
+    localDecision: createLocalDecisionClientFromEnvironment(environment),
   });
 }
 

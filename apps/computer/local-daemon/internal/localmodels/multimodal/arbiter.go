@@ -431,6 +431,17 @@ func (a *MemoryArbiter) WithLease(ctx context.Context, req LeaseRequest, fn func
 	return fn(ctx, lease)
 }
 
+// WithExclusiveLease acquires a serialized ExclusiveLease for req, runs fn,
+// and guarantees lease.Release() even if fn returns an error or panics.
+func (a *MemoryArbiter) WithExclusiveLease(ctx context.Context, req LeaseRequest, fn func(context.Context, *Lease) error) error {
+	lease, err := a.AcquireExclusive(ctx, req)
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
+	return fn(ctx, lease)
+}
+
 // Status returns a snapshot of the arbiter's current budget and active leases.
 func (a *MemoryArbiter) Status() ArbiterStatus {
 	if a == nil {

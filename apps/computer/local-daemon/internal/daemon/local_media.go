@@ -30,7 +30,7 @@ const (
 	localMediaGatewayDirName      = "local-media"
 	localMediaGatewayFileName     = "gateway.json"
 	localMediaDefaultBindAddr     = "127.0.0.1:0"
-	localMediaMaxCachedBytes      = 64 << 20 // 64 MiB bounded artifact cache on 24 GiB hosts
+	localMediaMaxCachedBytes      = 128 << 20 // 128 MiB bounded artifact cache on 24 GiB hosts (images + short clips)
 	localMediaMaxCachedItems      = 32
 	localMediaArtifactTTL         = 15 * time.Minute
 	localMediaMaxJSONBodyBytes    = 24 << 20 // covers up to 16 MiB base64 reference image + prompt
@@ -52,14 +52,18 @@ type LocalMediaGatewayDescriptor struct {
 }
 
 // LocalMediaJobRecord captures the status and integrity metadata of one local
-// image generation job. Raw image bytes live in the bounded artifact store and
-// are fetched separately via GET /v1/local-media/artifacts/{artifactId}.
+// image or video generation job. Raw media bytes live in the bounded artifact
+// store and are fetched separately via GET /v1/local-media/artifacts/{artifactId}.
 type LocalMediaJobRecord struct {
 	RequestID       string              `json:"request_id"`
+	Modality        string              `json:"modality,omitempty"`
 	Model           string              `json:"model"`
 	Status          string              `json:"status"`
 	Width           int                 `json:"width,omitempty"`
 	Height          int                 `json:"height,omitempty"`
+	FPS             int                 `json:"fps,omitempty"`
+	DurationSeconds int                 `json:"duration_seconds,omitempty"`
+	NumFrames       int                 `json:"num_frames,omitempty"`
 	Steps           int                 `json:"steps,omitempty"`
 	Seed            *int64              `json:"seed,omitempty"`
 	SizeBytes       int                 `json:"size_bytes,omitempty"`
@@ -85,6 +89,7 @@ type cachedLocalMediaArtifact struct {
 type LocalMediaOptions struct {
 	Arbiter        *multimodal.MemoryArbiter
 	MFlux          *multimodal.MFluxAdapter
+	WanVideo       *multimodal.WanVideoAdapter
 	StateDirectory string
 	ListenAddress  string
 	BearerToken    string
@@ -94,11 +99,12 @@ type LocalMediaOptions struct {
 }
 
 // LocalMediaService owns 24 GiB multimodal arbitration, on-demand mflux image
-// generation, bounded artifact caching, and an owner-authenticated loopback
-// HTTP gateway.
+// generation, exclusive Wan2.1 local video generation, bounded artifact
+// caching, and an owner-authenticated loopback HTTP gateway.
 type LocalMediaService struct {
 	arbiter        *multimodal.MemoryArbiter
 	mflux          *multimodal.MFluxAdapter
+	wanVideo       *multimodal.WanVideoAdapter
 	stateDirectory string
 	listenAddress  string
 	bearerToken    string
@@ -106,7 +112,12 @@ type LocalMediaService struct {
 	artifactTTL    time.Duration
 	now            func() time.Time
 
+	serviceCtx    context.Context
+	serviceCancel context.CancelFunc
+	videoWG       sync.WaitGroup
+
 	mu             sync.Mutex
+	closed         bool
 	listener       net.Listener
 	server         *http.Server
 	gatewayURL     string
@@ -144,6 +155,17 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 			return nil, err
 		}
 	}
+	wanVideo := opts.WanVideo
+	if wanVideo == nil {
+		var err error
+		wanVideo, err = multimodal.NewWanVideoAdapter(multimodal.WanVideoConfig{
+			BinaryPath: strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_WAN_BIN")),
+			Arbiter:    arbiter,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 	listenAddr := strings.TrimSpace(opts.ListenAddress)
 	if listenAddr == "" {
 		listenAddr = strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_GATEWAY_ADDR"))
@@ -174,15 +196,19 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	serviceCtx, serviceCancel := context.WithCancel(context.Background())
 	return &LocalMediaService{
 		arbiter:        arbiter,
 		mflux:          mflux,
+		wanVideo:       wanVideo,
 		stateDirectory: strings.TrimSpace(opts.StateDirectory),
 		listenAddress:  listenAddr,
 		bearerToken:    token,
 		maxCachedBytes: maxCached,
 		artifactTTL:    ttl,
 		now:            nowFn,
+		serviceCtx:     serviceCtx,
+		serviceCancel:  serviceCancel,
 		jobs:           make(map[string]LocalMediaJobRecord),
 		artifacts:      make(map[string]cachedLocalMediaArtifact),
 	}, nil
@@ -301,17 +327,19 @@ func (s *LocalMediaService) BearerToken() string {
 }
 
 // StatusPayload returns a lightweight JSON-friendly summary of local media
-// presets, mflux installation state, and 24 GiB MemoryArbiter state suitable
-// for control-plane frames (< 4 KiB).
+// presets, mflux/Wan2.1 installation state, and 24 GiB MemoryArbiter state
+// suitable for control-plane frames (< 4 KiB).
 func (s *LocalMediaService) StatusPayload() map[string]any {
 	if s == nil {
 		return map[string]any{
-			"available": false,
-			"installed": false,
-			"models":    multimodal.BuiltinImagePresets(),
+			"available":    false,
+			"installed":    false,
+			"models":       multimodal.BuiltinImagePresets(),
+			"video_models": multimodal.BuiltinVideoPresets(),
 		}
 	}
 	mf := s.mflux.Status()
+	wv := s.wanVideo.Status()
 	arb := s.arbiter.Status()
 	return map[string]any{
 		"available":        true,
@@ -324,16 +352,27 @@ func (s *LocalMediaService) StatusPayload() map[string]any {
 		"gateway_url":      s.GatewayURL(),
 		"arbiter":          arb,
 		"models":           mf.Presets,
+		"video": map[string]any{
+			"installed":    wv.Installed,
+			"install_hint": wv.InstallHint,
+			"running":      wv.Running,
+			"attached":     wv.Attached,
+			"active_model": wv.ActiveModel,
+			"models":       wv.Presets,
+		},
+		"video_models": wv.Presets,
 	}
 }
 
 // Close shuts down the HTTP gateway, removes the descriptor file, stops any
-// running mflux sidecar, and closes the MemoryArbiter.
+// running mflux/Wan2.1 workers, waits for async video jobs to finish, and
+// closes the MemoryArbiter.
 func (s *LocalMediaService) Close(ctx context.Context) error {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
+	s.closed = true
 	srv := s.server
 	descPath := s.descriptorPath
 	s.server = nil
@@ -341,6 +380,10 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 	s.gatewayURL = ""
 	s.descriptorPath = ""
 	s.mu.Unlock()
+
+	if s.serviceCancel != nil {
+		s.serviceCancel()
+	}
 
 	var errs []error
 	if srv != nil {
@@ -351,6 +394,11 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 	if descPath != "" {
 		_ = os.Remove(descPath)
 	}
+	if s.wanVideo != nil {
+		if err := s.wanVideo.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if s.mflux != nil {
 		if err := s.mflux.Close(ctx); err != nil {
 			errs = append(errs, err)
@@ -358,6 +406,16 @@ func (s *LocalMediaService) Close(ctx context.Context) error {
 	}
 	if s.arbiter != nil {
 		s.arbiter.Close()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.videoWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		errs = append(errs, ctx.Err())
 	}
 	return errors.Join(errs...)
 }
@@ -368,6 +426,7 @@ func (s *LocalMediaService) Handler() http.Handler {
 	mux.HandleFunc("/v1/local-media/models", s.handleModels)
 	mux.HandleFunc("/v1/local-media/status", s.handleModels)
 	mux.HandleFunc("/v1/local-media/images/generations", s.handleGenerateImage)
+	mux.HandleFunc("/v1/local-media/videos/generations", s.handleGenerateVideo)
 	mux.HandleFunc("/v1/local-media/jobs/", s.handleJob)
 	mux.HandleFunc("/v1/local-media/artifacts/", s.handleArtifact)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -443,6 +502,7 @@ func (s *LocalMediaService) handleGenerateImage(w http.ResponseWriter, r *http.R
 
 	record := LocalMediaJobRecord{
 		RequestID:       requestID,
+		Modality:        string(multimodal.ModalityImage),
 		Model:           res.Model,
 		Status:          "completed",
 		Width:           res.Width,
@@ -467,6 +527,169 @@ func (s *LocalMediaService) handleGenerateImage(w http.ResponseWriter, r *http.R
 	})
 
 	writeLocalMediaJSON(w, http.StatusOK, record)
+}
+
+type localMediaVideoGenerateBody struct {
+	Model             string   `json:"model"`
+	Prompt            string   `json:"prompt"`
+	NegativePrompt    string   `json:"negative_prompt,omitempty"`
+	Width             int      `json:"width,omitempty"`
+	Height            int      `json:"height,omitempty"`
+	FPS               int      `json:"fps,omitempty"`
+	DurationSeconds   int      `json:"duration_seconds,omitempty"`
+	NumFrames         int      `json:"num_frames,omitempty"`
+	Steps             int      `json:"steps,omitempty"`
+	Guidance          *float64 `json:"guidance,omitempty"`
+	Seed              *int64   `json:"seed,omitempty"`
+	DisallowSoftYield bool     `json:"disallow_soft_yield,omitempty"`
+}
+
+func (s *LocalMediaService) handleGenerateVideo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeLocalMediaError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST for local video generation.")
+		return
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, localMediaMaxJSONBodyBytes+1))
+	if err != nil {
+		writeLocalMediaError(w, http.StatusBadRequest, "INVALID_INPUT", "failed to read JSON request body")
+		return
+	}
+	if len(rawBody) > localMediaMaxJSONBodyBytes {
+		writeLocalMediaError(w, http.StatusBadRequest, "INVALID_INPUT", "JSON request body exceeds size limit")
+		return
+	}
+	var body localMediaVideoGenerateBody
+	if err := json.Unmarshal(rawBody, &body); err != nil {
+		writeLocalMediaError(w, http.StatusBadRequest, "INVALID_INPUT", "invalid JSON request body")
+		return
+	}
+
+	req := multimodal.VideoGenerateRequest{
+		Model:             body.Model,
+		Prompt:            body.Prompt,
+		NegativePrompt:    body.NegativePrompt,
+		Width:             body.Width,
+		Height:            body.Height,
+		FPS:               body.FPS,
+		DurationSeconds:   body.DurationSeconds,
+		NumFrames:         body.NumFrames,
+		Steps:             body.Steps,
+		Guidance:          body.Guidance,
+		Seed:              body.Seed,
+		DisallowSoftYield: body.DisallowSoftYield,
+	}
+
+	// Validate request, reject 14B OOM models, and verify worker installation
+	// synchronously BEFORE queueing or unloading any resident LLM.
+	normalized, preset, err := s.wanVideo.Preflight(req)
+	if err != nil {
+		status, code := classifyLocalMediaError(err)
+		writeLocalMediaError(w, status, code, err.Error())
+		return
+	}
+
+	requestID, err := randomPrefixedID("lvid_")
+	if err != nil {
+		writeLocalMediaError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to allocate job ID.")
+		return
+	}
+
+	createdAt := s.now().UTC()
+	queued := LocalMediaJobRecord{
+		RequestID:       requestID,
+		Modality:        string(multimodal.ModalityVideo),
+		Model:           preset.ID,
+		Status:          "queued",
+		Width:           normalized.Width,
+		Height:          normalized.Height,
+		FPS:             normalized.FPS,
+		DurationSeconds: normalized.DurationSeconds,
+		NumFrames:       normalized.NumFrames,
+		Steps:           normalized.Steps,
+		Seed:            normalized.Seed,
+		ArbiterStrategy: multimodal.StrategyExclusiveLease,
+		CreatedAt:       createdAt.Format(time.RFC3339),
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		writeLocalMediaError(w, http.StatusServiceUnavailable, "LOCAL_MEDIA_UNAVAILABLE", "Local media service is shutting down.")
+		return
+	}
+	s.upsertJobLocked(queued)
+	s.videoWG.Add(1)
+	s.mu.Unlock()
+
+	go s.runAsyncVideoJob(requestID, normalized, createdAt)
+
+	writeLocalMediaJSON(w, http.StatusAccepted, queued)
+}
+
+func (s *LocalMediaService) runAsyncVideoJob(requestID string, req multimodal.VideoGenerateRequest, startedAt time.Time) {
+	defer s.videoWG.Done()
+
+	s.mu.Lock()
+	if rec, ok := s.jobs[requestID]; ok {
+		rec.Status = "running"
+		s.jobs[requestID] = rec
+	}
+	s.mu.Unlock()
+
+	res, err := s.wanVideo.Generate(s.serviceCtx, req)
+	if err != nil {
+		s.mu.Lock()
+		if rec, ok := s.jobs[requestID]; ok {
+			rec.Status = "failed"
+			rec.Error = err.Error()
+			rec.DurationMs = max(int64(0), s.now().UTC().Sub(startedAt).Milliseconds())
+			s.jobs[requestID] = rec
+		}
+		s.mu.Unlock()
+		return
+	}
+
+	artifactID, idErr := randomPrefixedID("lart_")
+	if idErr != nil {
+		s.mu.Lock()
+		if rec, ok := s.jobs[requestID]; ok {
+			rec.Status = "failed"
+			rec.Error = "failed to allocate artifact ID"
+			rec.DurationMs = max(int64(0), s.now().UTC().Sub(startedAt).Milliseconds())
+			s.jobs[requestID] = rec
+		}
+		s.mu.Unlock()
+		return
+	}
+
+	completed := LocalMediaJobRecord{
+		RequestID:       requestID,
+		Modality:        string(multimodal.ModalityVideo),
+		Model:           res.Model,
+		Status:          "completed",
+		Width:           res.Width,
+		Height:          res.Height,
+		FPS:             res.FPS,
+		DurationSeconds: res.DurationSeconds,
+		NumFrames:       res.NumFrames,
+		Steps:           res.Steps,
+		Seed:            res.Seed,
+		SizeBytes:       res.SizeBytes,
+		SHA256:          res.SHA256,
+		ContentType:     res.ContentType,
+		ArtifactID:      artifactID,
+		ArbiterStrategy: res.ArbiterStrategy,
+		YieldedModels:   res.YieldedModels,
+		YieldReason:     res.YieldReason,
+		DurationMs:      res.DurationMs,
+		CreatedAt:       startedAt.Format(time.RFC3339),
+	}
+	s.storeResult(completed, cachedLocalMediaArtifact{
+		id:          artifactID,
+		contentType: res.ContentType,
+		data:        res.VideoBytes,
+		createdAt:   s.now().UTC(),
+	})
 }
 
 func (s *LocalMediaService) handleJob(w http.ResponseWriter, r *http.Request) {
@@ -516,19 +739,26 @@ func (s *LocalMediaService) handleArtifact(w http.ResponseWriter, r *http.Reques
 	_, _ = w.Write(art.data)
 }
 
+func (s *LocalMediaService) upsertJobLocked(job LocalMediaJobRecord) {
+	_, existed := s.jobs[job.RequestID]
+	s.jobs[job.RequestID] = job
+	if !existed {
+		s.jobOrder = append(s.jobOrder, job.RequestID)
+		for len(s.jobOrder) > localMediaMaxCachedItems {
+			oldest := s.jobOrder[0]
+			s.jobOrder[0] = ""
+			s.jobOrder = s.jobOrder[1:]
+			delete(s.jobs, oldest)
+		}
+	}
+}
+
 func (s *LocalMediaService) storeResult(job LocalMediaJobRecord, art cachedLocalMediaArtifact) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.evictExpiredLocked()
 
-	s.jobs[job.RequestID] = job
-	s.jobOrder = append(s.jobOrder, job.RequestID)
-	for len(s.jobOrder) > localMediaMaxCachedItems {
-		oldest := s.jobOrder[0]
-		s.jobOrder[0] = ""
-		s.jobOrder = s.jobOrder[1:]
-		delete(s.jobs, oldest)
-	}
+	s.upsertJobLocked(job)
 
 	s.artifacts[art.id] = art
 	s.artifactOrder = append(s.artifactOrder, art.id)
@@ -730,11 +960,17 @@ func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (mult
 
 func classifyLocalMediaError(err error) (int, string) {
 	switch {
-	case errors.Is(err, multimodal.ErrUnknownImagePreset), errors.Is(err, multimodal.ErrInvalidImageRequest), errors.Is(err, multimodal.ErrInvalidLeaseRequest):
+	case errors.Is(err, multimodal.ErrUnknownImagePreset),
+		errors.Is(err, multimodal.ErrInvalidImageRequest),
+		errors.Is(err, multimodal.ErrUnknownVideoPreset),
+		errors.Is(err, multimodal.ErrInvalidVideoRequest),
+		errors.Is(err, multimodal.ErrInvalidLeaseRequest):
 		return http.StatusBadRequest, "INVALID_INPUT"
-	case errors.Is(err, multimodal.ErrMFluxNotInstalled):
+	case errors.Is(err, multimodal.ErrMFluxNotInstalled),
+		errors.Is(err, multimodal.ErrWanVideoNotInstalled):
 		return http.StatusServiceUnavailable, "LOCAL_MEDIA_NOT_INSTALLED"
-	case errors.Is(err, multimodal.ErrExceedsMemoryBudget):
+	case errors.Is(err, multimodal.ErrExceedsMemoryBudget),
+		errors.Is(err, multimodal.ErrUnsupportedHeavyVideoModel):
 		return http.StatusConflict, "MEMORY_BUDGET_EXCEEDED"
 	case errors.Is(err, multimodal.ErrSoftYieldDisallowed):
 		return http.StatusConflict, "SOFT_YIELD_DISALLOWED"

@@ -85,6 +85,7 @@ import { AdvancedDialog } from "./local-model-details";
 import { ModelRow } from "./local-model-row";
 import { DownloadSourceControl } from "./download-source-control";
 import { ModelStorageSummaryRow } from "./model-storage-location";
+import { MultimodalBudgetSection } from "./multimodal-budget-section";
 import {
   MakeRoomDialog,
   RemoveModelDialog,
@@ -2085,6 +2086,7 @@ function Library({
               ) : null}
             </section>
           ) : null}
+          <MultimodalBudgetSection view={view} />
           {failure ? (
             <div className="mt-6">
               <FormFeedback tone="danger">

@@ -170,3 +170,147 @@ func TestServiceRejectsNonLoopbackSSRFAndPropagatesNotInstalled(t *testing.T) {
 		t.Fatalf("expected ErrNotInstalled, got %v", err)
 	}
 }
+
+var sampleMP4 = []byte{
+	0x00, 0x00, 0x00, 0x18,
+	'f', 't', 'y', 'p',
+	'i', 's', 'o', 'm',
+	0x00, 0x00, 0x02, 0x00,
+	'i', 's', 'o', 'm', 'm', 'p', '4', '1',
+}
+
+func TestServiceAsyncVideoJobLazyArtifactBindingAnd14BGuard(t *testing.T) {
+	const token = "video-loopback-secret"
+	var pollCount int
+	daemonSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/models":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"available": true,
+				"installed": true,
+				"video": map[string]any{
+					"installed": true,
+					"running":   false,
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/local-media/videos/generations":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(JobResponse{
+				RequestID:       "lvid_daemon_1",
+				Modality:        "video",
+				Model:           PresetWan21T2V13B,
+				Status:          "queued",
+				Width:           832,
+				Height:          480,
+				FPS:             16,
+				DurationSeconds: 3,
+				ArbiterStrategy: "exclusive_lease",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/jobs/lvid_daemon_1":
+			pollCount++
+			w.Header().Set("Content-Type", "application/json")
+			if pollCount == 1 {
+				_ = json.NewEncoder(w).Encode(JobResponse{
+					RequestID:       "lvid_daemon_1",
+					Modality:        "video",
+					Model:           PresetWan21T2V13B,
+					Status:          "running",
+					ArbiterStrategy: "exclusive_lease",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(JobResponse{
+				RequestID:       "lvid_daemon_1",
+				Modality:        "video",
+				Model:           PresetWan21T2V13B,
+				Status:          "completed",
+				Width:           832,
+				Height:          480,
+				FPS:             16,
+				DurationSeconds: 3,
+				SizeBytes:       len(sampleMP4),
+				ContentType:     "video/mp4",
+				ArtifactID:      "lart_vid_1",
+				ArbiterStrategy: "exclusive_lease",
+				YieldReason:     "yielded_to_modality:video",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/local-media/artifacts/lart_vid_1":
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write(sampleMP4)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer daemonSrv.Close()
+
+	svc := NewService(Config{
+		GatewayURL:   daemonSrv.URL,
+		GatewayToken: token,
+		HTTPClient:   daemonSrv.Client(),
+	})
+
+	// ListModelsByType("video") returns zero-cost Wan2.1-T2V-1.3B preset.
+	videoModels, err := svc.ListModelsByType(t.Context(), "video", "")
+	if err != nil {
+		t.Fatalf("ListModelsByType(video): %v", err)
+	}
+	if !videoModels.Available || !videoModels.Installed || len(videoModels.Models) != 1 || videoModels.Models[0].ModelID != PresetWan21T2V13B || videoModels.Models[0].UnitPrice != 0 {
+		t.Fatalf("unexpected video models response: %+v", videoModels)
+	}
+
+	scopeA := OwnerScope{TenantID: "tenant_a", AgentID: "agent_a", ComputerID: "comp_1"}
+	scopeB := OwnerScope{TenantID: "tenant_b", AgentID: "agent_b", ComputerID: "comp_1"}
+
+	// 14B OOM model rejected with ErrBudgetExceeded.
+	if _, err := svc.GenerateVideo(t.Context(), scopeA, GenerateVideoRequest{
+		Model:  "wan2.1-t2v-14b",
+		Prompt: "mountain sunrise",
+	}); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded for 14B video model, got %v", err)
+	}
+
+	// Start async video job -> queued with no artifact yet.
+	started, err := svc.GenerateVideo(t.Context(), scopeA, GenerateVideoRequest{
+		Model:  PresetWan21T2V13B,
+		Prompt: "calm cedar forest in mist",
+	})
+	if err != nil {
+		t.Fatalf("GenerateVideo: %v", err)
+	}
+	if started.Status != "queued" || started.ArtifactID != "" || started.RequestID == "lvid_daemon_1" {
+		t.Fatalf("unexpected queued video job: %+v", started)
+	}
+
+	// First poll -> still running.
+	running, err := svc.GetJob(t.Context(), scopeA, started.RequestID)
+	if err != nil || running.Status != "running" || running.ArtifactID != "" {
+		t.Fatalf("first poll = %+v, err=%v", running, err)
+	}
+
+	// Second poll -> completed, lazily binds opaque TeamHub artifact ID.
+	done, err := svc.GetJob(t.Context(), scopeA, started.RequestID)
+	if err != nil || done.Status != "completed" || done.ArtifactID == "" || done.ArtifactID == "lart_vid_1" {
+		t.Fatalf("second poll = %+v, err=%v", done, err)
+	}
+
+	// Third poll preserves the exact same TeamHub artifact ID (idempotent binding).
+	doneAgain, err := svc.GetJob(t.Context(), scopeA, started.RequestID)
+	if err != nil || doneAgain.ArtifactID != done.ArtifactID {
+		t.Fatalf("third poll artifact_id=%q want %q err=%v", doneAgain.ArtifactID, done.ArtifactID, err)
+	}
+
+	// Owner downloads verified video/mp4 artifact; other tenant gets ErrNotFound.
+	art, err := svc.DownloadArtifact(t.Context(), scopeA, done.ArtifactID)
+	if err != nil || art.ContentType != "video/mp4" || !bytes.Equal(art.Data, sampleMP4) {
+		t.Fatalf("DownloadArtifact(video) ct=%q len=%d err=%v", art.ContentType, len(art.Data), err)
+	}
+	if _, err := svc.DownloadArtifact(t.Context(), scopeB, done.ArtifactID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-tenant video download err=%v, want ErrNotFound", err)
+	}
+}
