@@ -76,22 +76,34 @@ const ALLOWED_OPEN_APPS: ReadonlySet<string> = new Set<DesktopWorktreeOpenApp>([
   "finder",
 ]);
 
-const HARDENED_GIT_PREFIX_ARGS = [
-  "--no-pager",
-  "--literal-pathspecs",
-  "-c",
-  "core.quotepath=false",
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "status.relativePaths=true",
-  "-c",
-  "diff.external=",
-  "-c",
-  "diff.mnemonicPrefix=false",
-  "-c",
-  "diff.noprefix=false",
-] as const;
+function gitDevNullPath(platform: NodeJS.Platform): string {
+  return platform === "win32" ? "NUL" : "/dev/null";
+}
+
+export function hardenedGitPrefixArgs(
+  platform: NodeJS.Platform = process.platform,
+): readonly string[] {
+  return [
+    "--no-pager",
+    "--literal-pathspecs",
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    `core.hooksPath=${gitDevNullPath(platform)}`,
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "status.relativePaths=true",
+    "-c",
+    "diff.external=",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.noprefix=false",
+  ];
+}
 
 interface PorcelainWorktree {
   readonly path: string;
@@ -121,14 +133,30 @@ export interface HerdrCoreWorktreeServiceOptions {
   readonly now?: () => Date;
 }
 
-function hardenedGitEnv(
+export function hardenedGitEnv(
   env?: Readonly<Record<string, string | undefined>>,
 ): NodeJS.ProcessEnv {
-  return {
-    ...(env ?? process.env),
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_LITERAL_PATHSPECS: "1",
-  };
+  const source = env ?? process.env;
+  const cleaned: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (key.toUpperCase().startsWith("GIT_")) {
+      continue;
+    }
+    cleaned[key] = value;
+  }
+  cleaned.GIT_TERMINAL_PROMPT = "0";
+  cleaned.GIT_LITERAL_PATHSPECS = "1";
+  return cleaned;
+}
+
+function countPorcelainV2DirtyEntries(stdout: string): number {
+  let count = 0;
+  for (const rawLine of stdout.split("\n")) {
+    const line = rawLine.replace(/\r$/u, "");
+    if (!line || line.startsWith("# ")) continue;
+    count += 1;
+  }
+  return count;
 }
 
 function sameCanonicalPath(
@@ -356,6 +384,7 @@ function parseWorktreeListPorcelain(stdout: string): PorcelainWorktree[] {
 async function defaultDetectPr(
   dirReal: string,
   env?: Readonly<Record<string, string | undefined>>,
+  platform: NodeJS.Platform = process.platform,
 ): Promise<WorktreePRInfo | null> {
   try {
     const { stdout } = await execFileAsync(
@@ -372,9 +401,16 @@ async function defaultDetectPr(
         maxBuffer: 64 * 1024,
         encoding: "utf8",
         env: {
-          ...(env ?? process.env),
+          ...hardenedGitEnv(env),
           GH_PROMPT_DISABLED: "1",
           NO_COLOR: "1",
+          GIT_CONFIG_COUNT: "3",
+          GIT_CONFIG_KEY_0: "core.fsmonitor",
+          GIT_CONFIG_VALUE_0: "false",
+          GIT_CONFIG_KEY_1: "core.hooksPath",
+          GIT_CONFIG_VALUE_1: gitDevNullPath(platform),
+          GIT_CONFIG_KEY_2: "protocol.ext.allow",
+          GIT_CONFIG_VALUE_2: "never",
         },
       },
     );
@@ -464,7 +500,8 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
       options.runAppCommand ??
       ((command, args) => defaultRunAppCommand(command, args, this.#env));
     this.#detectPr =
-      options.detectPr ?? ((dirReal) => defaultDetectPr(dirReal, this.#env));
+      options.detectPr ??
+      ((dirReal) => defaultDetectPr(dirReal, this.#env, this.#platform));
     this.#getAllowedOpenRoots = options.getAllowedOpenRoots;
     this.#now = options.now ?? (() => new Date());
   }
@@ -479,7 +516,7 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     try {
       const { stdout } = await execFileAsync(
         "git",
-        [...HARDENED_GIT_PREFIX_ARGS, ...args],
+        [...hardenedGitPrefixArgs(this.#platform), ...args],
         {
           cwd,
           timeout: GIT_TIMEOUT_MS,
@@ -995,14 +1032,29 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     }
 
     if (!input.force) {
-      const wsRoot = this.#toWorkspaceRoot(matched.path);
-      const gitCheck = await inspectWorkspaceGit(wsRoot, {});
-      if (gitCheck.ok && gitCheck.data.dirty_count > 0) {
+      const statusRes = await this.#runGit(matched.path, [
+        "status",
+        "--porcelain=v2",
+        "--",
+        ".",
+      ]);
+      if (!statusRes.ok) {
+        return {
+          ok: false,
+          status: 500,
+          code: "GIT_FAILED",
+          message: statusRes.stderr
+            ? `Unable to verify worktree cleanliness before removal: ${statusRes.stderr}`
+            : "Unable to verify worktree cleanliness before removal.",
+        };
+      }
+      const dirtyCount = countPorcelainV2DirtyEntries(statusRes.stdout);
+      if (dirtyCount > 0) {
         return {
           ok: false,
           status: 409,
           code: "WORKTREE_DIRTY",
-          message: `Worktree has ${gitCheck.data.dirty_count} uncommitted change(s); confirm force removal to proceed.`,
+          message: `Worktree has ${dirtyCount} uncommitted change(s); confirm force removal to proceed.`,
         };
       }
     }

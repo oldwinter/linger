@@ -159,6 +159,16 @@ func TestReviewerReadOnlySweepBlocksAdversarialToolsAndShellBypasses(t *testing.
 		{"custom namespaced mcp", Request{Action: Action{Tool: "github__create_pull_request"}}},
 		{"unknown tool fail closed", Request{Action: Action{Tool: "CustomRunner"}}},
 		{"null byte in input", Request{Action: Action{Tool: "Read", Input: "{\"path\":\"a\x00b\"}"}}},
+		{"read protected .env", Request{Action: Action{Tool: "Read", Input: `{"file_path":".env"}`}}},
+		{"read protected .env variant", Request{Action: Action{Tool: "Read", Input: `{"file_path":".env.production"}`}}},
+		{"read protected .Git hook", Request{Action: Action{Tool: "Read", Input: `{"file_path":".Git/hooks/pre-commit"}`}}},
+		{"read protected .MCP.json", Request{Action: Action{Tool: "Read", Input: `{"file_path":".MCP.json"}`}}},
+		{"read protected .Agents hooks", Request{Action: Action{Tool: "Read", Input: `{"file_path":".Agents/hooks.json"}`}}},
+		{"read protected agent package.json", Request{Action: Action{Tool: "Read", Input: `{"file_path":"agent/package.json"}`}}},
+		{"read protected absolute workspace agent package.json", Request{Action: Action{Tool: "Read", Input: `{"file_path":"/tmp/workspace/agent/package.json"}`}}},
+		{"read protected ssh key", Request{Action: Action{Tool: "read_file", Input: `{"path":"/Users/alice/.ssh/id_rsa"}`}}},
+		{"grep protected .env.local", Request{Action: Action{Tool: "Grep", Input: `{"pattern":"TOKEN","path":".env.local"}`}}},
+		{"glob protected .git dir", Request{Action: Action{Tool: "Glob", Input: `{"pattern":".git/**"}`}}},
 
 		// Shell metacharacters, pipes, chaining, command substitution, redirections, subshells, env mutation.
 		{"pipe bypass", Request{Action: Action{Tool: "Bash", Command: "git status | sh"}}},

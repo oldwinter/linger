@@ -160,16 +160,24 @@ func (q *hostQueue) purgeExpired(now time.Time) int {
 	return removed
 }
 
+func envelopeDedupeKey(env Envelope) string {
+	if env.Provider != "" {
+		return env.RouteID + "\x00" + SignedDedupeKey(env.Provider, env.Payload)
+	}
+	if env.DeliveryID != "" {
+		return env.RouteID + "\x00" + env.DeliveryID
+	}
+	return env.RouteID + "\x00" + signedBodyDedupeKey("raw", env.Payload)
+}
+
 // enqueue inserts env into the host's bounded queue. It returns (true, nil)
-// when env was enqueued, (false, nil) when it matched a recent delivery ID,
-// and ErrQueueFull when count or byte caps would be exceeded.
+// when env was enqueued, (false, nil) when it matched a recent signed dedupe
+// key, and ErrQueueFull when count or byte caps would be exceeded.
 func (q *hostQueue) enqueue(env Envelope, now time.Time) (bool, error) {
 	q.purgeExpired(now)
-	if env.DeliveryID != "" {
-		dedupeKey := env.RouteID + "\x00" + env.DeliveryID
-		if exp, seen := q.recentDedupe[dedupeKey]; seen && exp.After(now) {
-			return false, nil
-		}
+	dedupeKey := envelopeDedupeKey(env)
+	if exp, seen := q.recentDedupe[dedupeKey]; seen && exp.After(now) {
+		return false, nil
 	}
 	size := len(env.Payload)
 	if size == 0 {
@@ -183,10 +191,7 @@ func (q *hostQueue) enqueue(env Envelope, now time.Time) (bool, error) {
 		bytes: size,
 	})
 	q.totalBytes += size
-	if env.DeliveryID != "" {
-		dedupeKey := env.RouteID + "\x00" + env.DeliveryID
-		q.recordDedupe(dedupeKey, env.ExpiresAt, now)
-	}
+	q.recordDedupe(dedupeKey, env.ExpiresAt, now)
 	return true, nil
 }
 

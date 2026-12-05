@@ -1,5 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -14,6 +16,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { HerdrCoreLocalBridge } from "./local-bridge.js";
 import {
   buildWorktreeBranchName,
+  hardenedGitEnv,
+  hardenedGitPrefixArgs,
   HerdrCoreWorktreeService,
   validateWorktreeBranchName,
   validateWorktreeRefName,
@@ -276,5 +280,93 @@ describe("HerdrCoreWorktreeService", () => {
     } finally {
       await bridge.stop();
     }
+  });
+
+  it("hardens Git prefix args and strips inherited GIT_* env vars (F-09 parity)", () => {
+    const posixArgs = hardenedGitPrefixArgs("darwin");
+    expect(posixArgs).toContain("core.hooksPath=/dev/null");
+    expect(posixArgs).toContain("protocol.ext.allow=never");
+    expect(posixArgs).toContain("core.fsmonitor=false");
+
+    const winArgs = hardenedGitPrefixArgs("win32");
+    expect(winArgs).toContain("core.hooksPath=NUL");
+    expect(winArgs).toContain("protocol.ext.allow=never");
+
+    const env = hardenedGitEnv({
+      PATH: "/usr/bin",
+      HOME: "/tmp/home",
+      GIT_DIR: "/evil/.git",
+      GIT_WORK_TREE: "/evil",
+      GIT_COMMON_DIR: "/evil/common",
+      GIT_INDEX_FILE: "/evil/index",
+      GIT_SSH_COMMAND: "touch /tmp/pwn",
+      GIT_CONFIG_PARAMETERS: "'core.hooksPath=/evil/hooks'",
+      GIT_CONFIG_COUNT: "1",
+      git_external_diff: "/evil/diff",
+    });
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.HOME).toBe("/tmp/home");
+    expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(env.GIT_LITERAL_PATHSPECS).toBe("1");
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase().startsWith("GIT_")) {
+        expect(["GIT_TERMINAL_PROMPT", "GIT_LITERAL_PATHSPECS"]).toContain(key);
+      }
+    }
+  });
+
+  it("blocks repository git hooks during worktree creation and fails closed on dirty check errors", async () => {
+    const repo = createTempGitRepo();
+    const stateDir = path.join(path.dirname(repo), "wt-state");
+    const hookMarker = path.join(path.dirname(repo), "hook-ran.txt");
+    const customHooksDir = path.join(repo, ".evil-hooks");
+    mkdirSync(customHooksDir, { recursive: true });
+    const hookScript = path.join(customHooksDir, "post-checkout");
+    writeFileSync(
+      hookScript,
+      `#!/bin/sh\necho pwned > ${JSON.stringify(hookMarker)}\n`,
+      "utf8",
+    );
+    chmodSync(hookScript, 0o755);
+    execFileSync("git", ["config", "core.hooksPath", customHooksDir], {
+      cwd: repo,
+    });
+
+    const service = new HerdrCoreWorktreeService({
+      stateDir,
+      env: {
+        ...process.env,
+        GIT_SSH_COMMAND: "false",
+        GIT_CONFIG_PARAMETERS: "'core.fsmonitor=true'",
+      },
+      detectPr: async () => null,
+    });
+
+    const created = await service.createWorktree({
+      repo_path: repo,
+      task_id: "workitem_f09check",
+      slug: "no-hooks",
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(existsSync(hookMarker)).toBe(false);
+
+    // Corrupt the worktree's .git file so git status fails; non-force removal MUST fail closed.
+    writeFileSync(
+      path.join(created.data.path, ".git"),
+      "gitdir: /nonexistent/invalid/gitdir\n",
+      "utf8",
+    );
+    const failedCleanCheck = await service.removeWorktree({
+      repo_path: repo,
+      path: created.data.path,
+      force: false,
+    });
+    expect(failedCleanCheck.ok).toBe(false);
+    if (!failedCleanCheck.ok) {
+      expect(failedCleanCheck.code).toBe("GIT_FAILED");
+      expect(failedCleanCheck.status).toBe(500);
+    }
+    expect(existsSync(created.data.path)).toBe(true);
   });
 });

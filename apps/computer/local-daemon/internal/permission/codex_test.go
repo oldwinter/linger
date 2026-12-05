@@ -39,9 +39,25 @@ func TestPatchAllowedOnlyForOrdinaryWorkspaceFiles(t *testing.T) {
 		{"absolute outside", patch("*** Add File: " + filepath.Join(outside, "x")), false},
 		{"through a symlink", patch("*** Add File: linked/x"), false},
 		{"git internals", patch("*** Update File: .git/config"), false},
+		{"case-insensitive git hook", patch("*** Add File: .Git/hooks/pre-commit"), false},
 		{"nested agent config", patch("*** Add File: src/.claude/settings.json"), false},
+		{"case-insensitive agents hooks", patch("*** Add File: .Agents/hooks.json"), false},
+		{"case-insensitive mcp config", patch("*** Update File: .MCP.json"), false},
+		{"context agent package.json", patch("*** Update File: agent/package.json"), false},
+		{"case-insensitive context agent package.json", patch("*** Update File: Agent/package.json"), false},
+		{"github workflow", patch("*** Update File: .github/workflows/ci.yml"), false},
+		{"dotenv secret", patch("*** Add File: .env"), false},
+		{"dotenv variant", patch("*** Add File: .env.local"), false},
+		{"ssh config", patch("*** Add File: .ssh/config"), false},
+		{"npmrc", patch("*** Update File: .npmrc"), false},
+		{"gitconfig", patch("*** Update File: .gitconfig"), false},
+		{"gitmodules", patch("*** Update File: .gitmodules"), false},
+		{"gemini config", patch("*** Add File: .gemini/settings.json"), false},
+		{"cursor config", patch("*** Add File: .cursor/mcp.json"), false},
+		{"pi config", patch("*** Add File: .pi/config.json"), false},
 		{"shell startup", patch("*** Update File: .zshrc"), false},
 		{"mcp config", patch("*** Update File: .mcp.json"), false},
+		{"ordinary nested agent source", patch("*** Update File: src/agent/runner.go"), true},
 		{"workspace itself", patch("*** Delete File: ."), false},
 		{"unknown header", patch("*** Rename File: src/a.go"), false},
 		{"no file", "*** Begin Patch\n*** End Patch\n", false},
@@ -284,6 +300,27 @@ func TestReviewAllowsWorkspacePatchesWithoutAsking(t *testing.T) {
 	event := CodexHookEvent{ToolName: "apply_patch", Cwd: workspace, SessionID: "thread", ToolInput: map[string]any{"command": "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\n"}}
 	if verdict := CodexReview(context.Background(), reviewer, event, workspace, t.TempDir(), CodexTaskLink{}); verdict.Decision != Allow {
 		t.Fatalf("verdict = %+v", verdict)
+	}
+}
+
+func TestCodexReviewBlocksApplyPatchInReadOnlySweepMode(t *testing.T) {
+	workspace := t.TempDir()
+	reviewer := &Reviewer{
+		Requester: failingRequester{t},
+		Mode:      PolicyModeReadOnlySweep,
+		Environment: Environment{
+			Workspace: workspace,
+		},
+	}
+	event := CodexHookEvent{
+		ToolName:  "apply_patch",
+		Cwd:       workspace,
+		SessionID: "thread",
+		ToolInput: map[string]any{"command": "*** Begin Patch\n*** Add File: a.txt\n+x\n*** End Patch\n"},
+	}
+	verdict := CodexReview(context.Background(), reviewer, event, workspace, t.TempDir(), CodexTaskLink{})
+	if verdict.Decision != Deny || !strings.HasPrefix(verdict.Message, ReadOnlySweepBlockedPrefix) {
+		t.Fatalf("read_only_sweep apply_patch verdict = %+v, want hard Deny", verdict)
 	}
 }
 

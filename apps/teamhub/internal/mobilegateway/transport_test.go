@@ -108,7 +108,28 @@ func TestCheckRelayDialAddressEnforcesPublicOnly(t *testing.T) {
 			t.Errorf("checkRelayDialAddress(%q, false) = %v, want nil", addr, err)
 		}
 	}
-	for _, addr := range []string{"169.254.169.254:80", "0.0.0.0:7787", "224.0.0.1:7787"} {
+	for _, addr := range []string{
+		"169.254.169.254:80",
+		"100.100.100.200:80",
+		"[fd00:ec2::254]:80",
+		"[fd00:ec2::254%en0]:80",
+		"[fe80::1%en0]:7787",
+		"[::1%lo0]:7787",
+		"2852039166:80",
+		"0.0.0.0:7787",
+		"0.1.2.3:7787",
+		"[64:ff9b::7f00:1]:7787",
+		"[64:ff9b:1::1]:7787",
+		"[2002:7f00:1::]:7787",
+		"[2001::1]:7787",
+		"198.18.0.1:7787",
+		"240.0.0.1:7787",
+		"255.255.255.255:7787",
+		"224.0.0.1:7787",
+		"[100::1]:7787",
+		"[fec0::1]:7787",
+		"[::ffff:0.1.2.3]:7787",
+	} {
 		if err := checkRelayDialAddress(addr, false); !errors.Is(err, errRelayAddress) {
 			t.Errorf("checkRelayDialAddress(%q, false) = %v, want errRelayAddress", addr, err)
 		}
@@ -116,8 +137,18 @@ func TestCheckRelayDialAddressEnforcesPublicOnly(t *testing.T) {
 			t.Errorf("checkRelayDialAddress(%q, true) = %v, want errRelayAddress", addr, err)
 		}
 	}
-	if err := checkRelayDialAddress("120.26.232.218:7787", true); err != nil {
-		t.Errorf("public address rejected: %v", err)
+	for _, addr := range []string{"192.0.2.1:7787", "203.0.113.7:7787", "[2001:db8::1]:7787"} {
+		if err := checkRelayDialAddress(addr, true); !errors.Is(err, errRelayAddress) {
+			t.Errorf("checkRelayDialAddress(%q, true) = %v, want errRelayAddress", addr, err)
+		}
+	}
+	for _, addr := range []string{"120.26.232.218:7787", "[2606:4700:4700::1111]:443"} {
+		if err := checkRelayDialAddress(addr, true); err != nil {
+			t.Errorf("public address %q rejected: %v", addr, err)
+		}
+	}
+	if dialer := relayDialer(true); dialer.Proxy != nil {
+		t.Error("relayDialer(true).Proxy must be nil")
 	}
 }
 

@@ -20,7 +20,7 @@ type CodexHook struct {
 // everything else goes to the Reviewer with the thread's recent history.
 // taskLink is the Context's own shared Task link, or empty.
 func CodexReview(ctx context.Context, reviewer *Reviewer, event CodexHookEvent, workspace, codexHome string, taskLink CodexTaskLink) Verdict {
-	if event.ToolName == "apply_patch" {
+	if reviewer.PolicyMode() != PolicyModeReadOnlySweep && event.ToolName == "apply_patch" {
 		if patch, _ := event.ToolInput["command"].(string); CodexPatchAllowed(patch, event.Cwd, workspace, taskLink) {
 			return Verdict{Decision: Allow}
 		}
