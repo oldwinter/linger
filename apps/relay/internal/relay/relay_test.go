@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -553,4 +555,85 @@ func TestPendingQueueCapsEmptyMessageCount(t *testing.T) {
 		}
 	}
 	expectClose(t, phone, CloseTooLarge)
+}
+
+func TestHandleHostSignsChallengeWithStaticIdentityKey(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Options{
+		Logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		IdentityKey: priv,
+	})
+	if !bytes.Equal(srv.IdentityPublicKey(), pub) {
+		t.Fatal("IdentityPublicKey mismatch")
+	}
+	httpSrv := httptest.NewServer(srv.Handler())
+	defer httpSrv.Close()
+	wsBase := "ws" + strings.TrimPrefix(httpSrv.URL, "http")
+
+	control, _, err := dial(t, wsBase+"/v1/host")
+	if err != nil {
+		t.Fatalf("dial host: %v", err)
+	}
+	challenge := readJSON(t, control)
+	if challenge.Type != "challenge" {
+		t.Fatalf("expected challenge, got %+v", challenge)
+	}
+	relayKey, err := base64.RawURLEncoding.DecodeString(challenge.RelayKey)
+	if err != nil || len(relayKey) != 32 {
+		t.Fatalf("bad relay_key: %v", err)
+	}
+	nonce, err := base64.RawURLEncoding.DecodeString(challenge.Nonce)
+	if err != nil || len(nonce) != 24 {
+		t.Fatalf("bad nonce: %v", err)
+	}
+	gotPub, err := base64.RawURLEncoding.DecodeString(challenge.RelayIdentityKey)
+	if err != nil || !bytes.Equal(gotPub, pub) {
+		t.Fatalf("challenge relay_identity_key mismatch: err=%v", err)
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(challenge.ChallengeSig)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		t.Fatalf("bad challenge_sig: err=%v len=%d", err, len(sig))
+	}
+
+	parsed, err := url.Parse(httpSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostEndpoint := strings.ToLower(parsed.Host) + "/v1/host"
+	if !VerifyChallengeSignature(pub, relayKey, nonce, hostEndpoint, sig) {
+		t.Fatalf("VerifyChallengeSignature rejected valid signature for endpoint %q", hostEndpoint)
+	}
+	if VerifyChallengeSignature(pub, relayKey, nonce, "attacker.example:7787/v1/host", sig) {
+		t.Fatal("VerifyChallengeSignature accepted signature for wrong host_endpoint")
+	}
+	tamperedNonce := append([]byte(nil), nonce...)
+	tamperedNonce[0] ^= 0xff
+	if VerifyChallengeSignature(pub, relayKey, tamperedNonce, hostEndpoint, sig) {
+		t.Fatal("VerifyChallengeSignature accepted signature for tampered nonce")
+	}
+	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if VerifyChallengeSignature(otherPub, relayKey, nonce, hostEndpoint, sig) {
+		t.Fatal("VerifyChallengeSignature accepted signature under wrong public key")
+	}
+}
+
+func TestHandleHostOmitsIdentitySignatureWhenUnconfigured(t *testing.T) {
+	srv, base := newTestServer(t, nil)
+	if srv.IdentityPublicKey() != nil {
+		t.Fatal("expected nil IdentityPublicKey when unconfigured")
+	}
+	control, _, err := dial(t, base+"/v1/host")
+	if err != nil {
+		t.Fatalf("dial host: %v", err)
+	}
+	challenge := readJSON(t, control)
+	if challenge.RelayIdentityKey != "" || challenge.ChallengeSig != "" {
+		t.Fatalf("expected unsigned challenge when identity key unconfigured, got %+v", challenge)
+	}
 }

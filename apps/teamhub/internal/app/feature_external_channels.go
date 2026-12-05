@@ -35,12 +35,13 @@ func (a *App) registerExternalChannels(cfg config.Config) error {
 	}
 	hostID := a.resolveConnectorRelayHostID(cfg)
 	tunnel, err := externalchannel.NewTunnelClient(externalchannel.TunnelConfig{
-		RelayBaseURL:  cfg.ExternalChannels.RelayURL,
-		HostID:        hostID,
-		IngressSecret: cfg.ExternalChannels.RelaySecret,
-		Ingest:        a.externalChannels.IngestInbound,
-		Routes:        a.externalChannels.ListActiveRelayRoutes,
-		Logger:        a.logger,
+		RelayBaseURL:     cfg.ExternalChannels.RelayURL,
+		HostID:           hostID,
+		IngressSecret:    cfg.ExternalChannels.RelaySecret,
+		PinnedSPKISHA256: cfg.ExternalChannels.RelaySPKIPins,
+		Ingest:           a.externalChannels.IngestInbound,
+		Routes:           a.externalChannels.ListActiveRelayRoutes,
+		Logger:           a.logger,
 	})
 	if err != nil {
 		return fmt.Errorf("configure external channel relay tunnel: %w", err)

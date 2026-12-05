@@ -174,12 +174,17 @@ The Relay keeps no state beyond the hosts online now and its rate-limit
 counters. It can see connection timing, sizes, the Host ID and client
 addresses, and it can delay or drop traffic; it cannot read or alter it.
 
-- **Host control link.** The Gateway dials `wss://<relay>/v1/host`. The Relay
-  sends `{"type":"challenge","relay_key":<b64url X25519>,"nonce":<b64url>}`.
-  The Gateway answers `{"type":"hello","host_key":<b64url>,"proof":<b64url>}`
-  where `proof = HMAC-SHA256(X25519(host_private, relay_key),
-"linger-relay-host/1" || nonce || host_key)`, and the Relay answers
-  `{"type":"ready"}`. A newer link for the same Host ID replaces the older one.
+- **Host control link.** The Gateway dials `wss://<relay>/v1/host` (TLS 1.2+,
+  with optional constant-time leaf SPKI pinning). The Relay sends
+  `{"type":"challenge","relay_key":<b64url X25519>,"nonce":<b64url>,"relay_identity_key"?:<b64url Ed25519>,"challenge_sig"?:<b64url Ed25519 sig>}`.
+  When the Relay configures `RELAY_IDENTITY_KEY_FILE`, `challenge_sig` signs
+  `"linger-relay-challenge/1" || u32be(len(relay_key)) || relay_key || u32be(len(nonce)) || nonce || u32be(len(host_endpoint)) || host_endpoint`.
+  If the node has a pinned `StaticPublicKey`, the Gateway verifies this
+  signature BEFORE computing or sending its proof. The Gateway answers
+  `{"type":"hello","host_key":<b64url>,"proof":<b64url>}` where
+  `proof = HMAC-SHA256(X25519(host_private, relay_key), "linger-relay-host/1" || nonce || host_key)`,
+  and the Relay answers `{"type":"ready"}`. A newer link for the same Host ID
+  replaces the older one.
 - **Phone link.** The phone dials `wss://<relay>/v1/connect/<host_id>`. When
   the host is online, the Relay sends `{"type":"open","conn":<id>,"ticket":<b64url>}`
   on the control link and waits up to 10 seconds for the Gateway to dial
@@ -205,10 +210,11 @@ addresses, and it can delay or drop traffic; it cannot read or alter it.
 
 TeamHub keeps one control link to every enabled node in its Relay node list
 (`mobile_relay_nodes`, `internal/mobilerelay`), each reconnecting on its own
-and logging `mobile.relay_connected` with its `relay`. The list holds the
-official nodes, `wss://relay.heylinger.com` abroad and
-`ws://120.26.232.218:7787` in mainland China, which TeamHub adds at start, and
-custom nodes the Human adds. Official nodes can be turned off but not removed.
+and logging `mobile.relay_connected` with its `relay`. The list holds the official nodes, `wss://relay.heylinger.com` abroad and
+`wss://120.26.232.218:7787` in mainland China, which TeamHub adds (and upgrades
+from legacy `ws://120.26.232.218:7787` in place while preserving `enabled`) at
+start, and custom nodes the Human adds. Official nodes can be turned off but
+not removed.
 `TEAMHUB_MOBILE_RELAY_URL` adds one more node at start (a Quick Install sets it
 in the instance's `user.env`); set to `off` (or empty in the process
 environment), TeamHub keeps no Relay link at all.
@@ -226,15 +232,16 @@ unspecified addresses; loopback and private addresses stay allowed for local
 and LAN nodes. Each control link keeps at most one spare data socket and 32
 data sockets, all closed when the control link ends.
 
-A node forwards only end-to-end encrypted bytes and the phone pins the
-computer's key, so a node on an IP address may serve plain `ws://`; the
-mainland node does, because a mainland domain needs a filing.
+All official Relay nodes use `wss://` (TLS 1.2+) and support compiled-in
+primary + backup leaf SPKI SHA-256 pins (`SPKIPins`) and persistent Ed25519
+static identity key verification (`StaticPublicKey`) so IP-only nodes without a
+filed domain still authenticate both the TLS layer and the host challenge.
 
 The pairing code carries the first four enabled nodes and every welcome
-carries all of them as `relays`, `{"id","url","label"}` in list order, and
-`relay`, the first node's URL, for phones that know only one. An empty
-`relays` means every node is off. A phone keeps reading `relay` alone from a
-computer that sends no `relays`. docs/adr/0005 records why.
+carries all of them as `relays`, `{"id","url","label","spki_pins"?}` in list
+order, and `relay`, the first node's URL, for phones that know only one. An
+empty `relays` means every node is off. A phone keeps reading `relay` alone
+from a computer that sends no `relays`. docs/adr/0005 records why.
 
 ### Choosing a route
 

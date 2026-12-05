@@ -10,6 +10,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,15 +64,25 @@ type Relay struct {
 	// PublicOnly restricts dials for this node to public IPs after DNS,
 	// preventing DNS rebinding on phone-added custom Relay nodes.
 	PublicOnly bool `json:"-"`
+	// SPKIPins lists accepted leaf certificate DER SubjectPublicKeyInfo SHA-256
+	// digests (unpadded base64url, primary + backup for rotation). Advertised
+	// to paired phones in Welcome and pairing payloads when non-empty.
+	SPKIPins []string `json:"spki_pins,omitempty"`
+	// StaticPublicKey is the optional unpadded base64url 32-byte Ed25519
+	// static identity public key of this Relay node, verified on host
+	// control-link challenges before sending the host proof.
+	StaticPublicKey string `json:"-"`
 }
 
 // relayLink is the Gateway's control link to one Relay node.
 type relayLink struct {
 	// url never changes: a node with a new URL is a new link.
-	url        string
-	publicOnly bool
-	cancel     context.CancelFunc
-	ready      atomic.Bool
+	url             string
+	publicOnly      bool
+	spkiPins        []string
+	staticPublicKey string
+	cancel          context.CancelFunc
+	ready           atomic.Bool
 }
 
 // Config is everything the Gateway needs; the app builds it from config.
@@ -114,11 +125,22 @@ type Gateway struct {
 	relayWG sync.WaitGroup
 }
 
+func cloneRelays(src []Relay) []Relay {
+	out := make([]Relay, len(src))
+	for i, r := range src {
+		out[i] = r
+		if len(r.SPKIPins) > 0 {
+			out[i].SPKIPins = append([]string(nil), r.SPKIPins...)
+		}
+	}
+	return out
+}
+
 // New builds a Gateway that dispatches into handler. It starts nothing.
 func New(cfg Config, handler http.Handler, phones Phones, logger *slog.Logger) *Gateway {
 	return &Gateway{
 		key: cfg.Key, computerName: cfg.ComputerName, lanAddress: cfg.LANAddress,
-		relays: append([]Relay(nil), cfg.Relays...), voiceBridgeURL: cfg.VoiceBridgeURL,
+		relays: cloneRelays(cfg.Relays), voiceBridgeURL: cfg.VoiceBridgeURL,
 		voiceBridgeToken: cfg.VoiceBridgeToken, handler: handler, phones: phones,
 		logger: logger, sessions: map[*session]struct{}{}, links: map[string]*relayLink{},
 		pairing: newRateLimiter(pairingPerMinute, time.Minute),
@@ -138,7 +160,7 @@ func (g *Gateway) Relays() []Relay {
 	defer g.mu.Unlock()
 	// Never nil: an empty list is sent as [] and tells a phone every node
 	// is off, where a missing one would leave it on its old list.
-	return append([]Relay{}, g.relays...)
+	return cloneRelays(g.relays)
 }
 
 // RelayConnected reports whether the link to the node at url is up now.
@@ -154,7 +176,7 @@ func (g *Gateway) RelayConnected(url string) bool {
 func (g *Gateway) SetRelays(relays []Relay) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.relays = append([]Relay(nil), relays...)
+	g.relays = cloneRelays(relays)
 	g.reconcileRelaysLocked()
 }
 
@@ -168,7 +190,9 @@ func (g *Gateway) reconcileRelaysLocked() {
 	}
 	for url, link := range g.links {
 		relay, ok := wanted[url]
-		if !ok || link.publicOnly != relay.PublicOnly {
+		if !ok || link.publicOnly != relay.PublicOnly ||
+			!slices.Equal(link.spkiPins, relay.SPKIPins) ||
+			link.staticPublicKey != relay.StaticPublicKey {
 			link.cancel()
 			delete(g.links, url)
 		}
@@ -178,7 +202,13 @@ func (g *Gateway) reconcileRelaysLocked() {
 			continue
 		}
 		ctx, cancel := context.WithCancel(g.runCtx)
-		link := &relayLink{url: relay.URL, publicOnly: relay.PublicOnly, cancel: cancel}
+		link := &relayLink{
+			url:             relay.URL,
+			publicOnly:      relay.PublicOnly,
+			spkiPins:        append([]string(nil), relay.SPKIPins...),
+			staticPublicKey: relay.StaticPublicKey,
+			cancel:          cancel,
+		}
 		g.links[url] = link
 		g.relayWG.Add(1)
 		go func() {

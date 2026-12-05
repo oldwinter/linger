@@ -306,14 +306,16 @@ func classifyDirectAddresses(endpoints []string) ([]string, []string) {
 }
 
 type relayMessage struct {
-	Type     string `json:"type"`
-	RelayKey string `json:"relay_key,omitempty"`
-	Nonce    string `json:"nonce,omitempty"`
-	HostKey  string `json:"host_key,omitempty"`
-	Proof    string `json:"proof,omitempty"`
-	Conn     string `json:"conn,omitempty"`
-	Ticket   string `json:"ticket,omitempty"`
-	Code     string `json:"code,omitempty"`
+	Type             string `json:"type"`
+	RelayKey         string `json:"relay_key,omitempty"`
+	Nonce            string `json:"nonce,omitempty"`
+	RelayIdentityKey string `json:"relay_identity_key,omitempty"`
+	ChallengeSig     string `json:"challenge_sig,omitempty"`
+	HostKey          string `json:"host_key,omitempty"`
+	Proof            string `json:"proof,omitempty"`
+	Conn             string `json:"conn,omitempty"`
+	Ticket           string `json:"ticket,omitempty"`
+	Code             string `json:"code,omitempty"`
 	// Spares in the hello offers to hold a spare data socket, which a Relay
 	// that knows it then requests with "spare" messages.
 	Spares bool `json:"spares,omitempty"`
@@ -382,7 +384,10 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	if err != nil {
 		return err
 	}
-	dialer := relayDialer(link.publicOnly)
+	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint)
+	if err != nil {
+		return err
+	}
 	conn, response, err := dialer.DialContext(ctx, endpoint, nil)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close()
@@ -451,6 +456,12 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 			if err1 != nil || err2 != nil || len(relayKey) != 32 || len(nonce) < 16 {
 				return errors.New("relay sent a malformed challenge")
 			}
+			// Verify the Relay's static Ed25519 identity signature BEFORE
+			// computing or sending the host proof so an unauthenticated MITM
+			// cannot harvest a valid host proof or hijack this host's slot.
+			if err := verifyRelayChallenge(endpoint, link.staticPublicKey, relayKey, nonce, message.RelayIdentityKey, message.ChallengeSig); err != nil {
+				return err
+			}
 			proof, err := relayProof(g.key.pair.Private, relayKey, nonce, g.key.pair.Public)
 			if err != nil {
 				return err
@@ -467,13 +478,13 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 			link.ready.Store(true)
 			g.logger.Info("mobile.relay_connected", "relay", base, "host_id", g.HostID())
 		case "open":
-			_ = withSlot(func() { g.dialRelayData(ctx, base, link.publicOnly, message.Conn, message.Ticket) })
+			_ = withSlot(func() { g.dialRelayData(ctx, link, message.Conn, message.Ticket) })
 		case "spare":
 			// One spare at a time; a Relay asking for more is ignored.
 			if !spareHeld.CompareAndSwap(false, true) {
 				continue
 			}
-			if !withSlot(func() { g.holdRelaySpare(ctx, base, link.publicOnly, message.Conn, message.Ticket, &spareHeld) }) {
+			if !withSlot(func() { g.holdRelaySpare(ctx, link, message.Conn, message.Ticket, &spareHeld) }) {
 				spareHeld.Store(false)
 			}
 		case "error":
@@ -482,8 +493,8 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	}
 }
 
-func (g *Gateway) dialRelayData(ctx context.Context, base string, publicOnly bool, connID, ticket string) {
-	wire := g.dialRelaySocket(ctx, base, publicOnly, connID, ticket)
+func (g *Gateway) dialRelayData(ctx context.Context, link *relayLink, connID, ticket string) {
+	wire := g.dialRelaySocket(ctx, link, connID, ticket)
 	if wire == nil {
 		return
 	}
@@ -493,8 +504,8 @@ func (g *Gateway) dialRelayData(ctx context.Context, base string, publicOnly boo
 // holdRelaySpare dials a data socket before any phone needs it and waits,
 // without a deadline, for the Relay to splice a phone onto it; the handshake
 // clock starts with the phone's first message. The Relay pings it while idle.
-func (g *Gateway) holdRelaySpare(ctx context.Context, base string, publicOnly bool, connID, ticket string, held *atomic.Bool) {
-	wire := g.dialRelaySocket(ctx, base, publicOnly, connID, ticket)
+func (g *Gateway) holdRelaySpare(ctx context.Context, link *relayLink, connID, ticket string, held *atomic.Bool) {
+	wire := g.dialRelaySocket(ctx, link, connID, ticket)
 	if wire == nil {
 		held.Store(false)
 		return
@@ -508,21 +519,25 @@ func (g *Gateway) holdRelaySpare(ctx context.Context, base string, publicOnly bo
 	g.serve(ctx, &primedWire{wire: wire, first: first}, "relay")
 }
 
-func (g *Gateway) dialRelaySocket(ctx context.Context, base string, publicOnly bool, connID, ticket string) *wsWire {
+func (g *Gateway) dialRelaySocket(ctx context.Context, link *relayLink, connID, ticket string) *wsWire {
 	if connID == "" || ticket == "" || strings.ContainsAny(connID, "/?#") {
 		return nil
 	}
-	endpoint, err := relayEndpoint(base, "/v1/host/data/"+url.PathEscape(connID)+"?ticket="+url.QueryEscape(ticket))
+	endpoint, err := relayEndpoint(link.url, "/v1/host/data/"+url.PathEscape(connID)+"?ticket="+url.QueryEscape(ticket))
 	if err != nil {
 		return nil
 	}
-	dialer := relayDialer(publicOnly)
+	dialer, err := relayDialerForLink(link.publicOnly, link.spkiPins, endpoint)
+	if err != nil {
+		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
+		return nil
+	}
 	conn, response, err := dialer.DialContext(ctx, endpoint, nil)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close()
 	}
 	if err != nil {
-		g.logger.Warn("mobile.relay_data_dial_failed", "relay", base, "error", err)
+		g.logger.Warn("mobile.relay_data_dial_failed", "relay", link.url, "error", err)
 		return nil
 	}
 	return newWSWire(conn)

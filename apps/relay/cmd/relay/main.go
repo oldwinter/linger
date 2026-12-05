@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -36,7 +37,11 @@ func run(logger *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	server := relay.New(relay.Options{Logger: logger, TrustedProxies: cfg.TrustedProxies})
+	server := relay.New(relay.Options{
+		Logger:         logger,
+		TrustedProxies: cfg.TrustedProxies,
+		IdentityKey:    cfg.IdentityPrivateKey,
+	})
 	handler := server.Handler()
 	var connectorService *connectoringress.Service
 	if cfg.PushSealKey != nil || cfg.ConnectorIngressKey != nil {
@@ -95,14 +100,21 @@ func run(logger *slog.Logger) error {
 		mux.Handle("/", handler)
 		handler = mux
 	}
-	httpServer := &http.Server{
-		Addr:              cfg.HTTPAddress,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	httpServer := buildHTTPServer(cfg, handler)
 	serveErr := make(chan error, 1)
-	go func() { serveErr <- httpServer.ListenAndServe() }()
-	logger.Info("relay.listening", "address", cfg.HTTPAddress, "trusted_proxies", len(cfg.TrustedProxies))
+	go func() {
+		if cfg.TLSEnabled() {
+			serveErr <- httpServer.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile)
+			return
+		}
+		serveErr <- httpServer.ListenAndServe()
+	}()
+	logger.Info("relay.listening",
+		"address", cfg.HTTPAddress,
+		"tls", cfg.TLSEnabled(),
+		"identity_key", len(cfg.IdentityPrivateKey) > 0,
+		"trusted_proxies", len(cfg.TrustedProxies),
+	)
 
 	select {
 	case err := <-serveErr:
@@ -122,4 +134,18 @@ func run(logger *slog.Logger) error {
 		_ = connectorService.Shutdown(shutdownCtx)
 	}
 	return nil
+}
+
+func buildHTTPServer(cfg config.Config, handler http.Handler) *http.Server {
+	srv := &http.Server{
+		Addr:              cfg.HTTPAddress,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	if cfg.TLSEnabled() {
+		srv.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+	}
+	return srv
 }
