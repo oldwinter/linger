@@ -207,8 +207,10 @@ func (c *airlockCore) inspectAndRewriteRequest(ctx context.Context, r *http.Requ
 	}
 
 	decision := c.policy.Evaluate(allFindings)
-	choice := DecisionChoice(strings.TrimSpace(r.Header.Get(HeaderDecisionChoice)))
-	if decision.Action == ActionBlock && choice == "" && c.decisionResolver != nil {
+	// Never trust client-supplied X-Linger-Privacy-Decision headers: override
+	// choices may only come from the Daemon's authenticated DecisionResolver.
+	var choice DecisionChoice
+	if decision.Action == ActionBlock && c.decisionResolver != nil {
 		choice = c.decisionResolver(ctx, sessionID, decision)
 	}
 	resolved := c.policy.ApplyDecision(decision, choice)
