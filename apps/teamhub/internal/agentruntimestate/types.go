@@ -50,7 +50,8 @@ type Context struct {
 	TerminalReason    string     `json:"terminal_reason,omitempty"`
 	TerminatedAt      *time.Time `json:"terminated_at,omitempty"`
 	// SharedTaskScope names the shared Task directory this Context reads
-	// (Room Meta) or writes (alter_ego of a Meta-coordinated Task).
+	// (Room Meta) or writes (alter_ego of a Meta-coordinated Task, including
+	// cross-Agent specialist delegation within the same Sponsor).
 	SharedTaskScope *SharedTaskScope `json:"shared_task_scope,omitempty"`
 	// CompactionState holds durable periodic compaction progress when persisted.
 	CompactionState *CompactionState `json:"compaction_state,omitempty"`

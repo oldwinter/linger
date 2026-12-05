@@ -97,16 +97,17 @@ func (d *Daemon) handleGoogleDirectCommand(ctx context.Context, stream transport
 		})
 	}
 
+	now := d.now()
 	switch {
 	case request.RunnerID != d.computerID || !d.ownedBy(request.TenantID, request.OwnerActorID):
 		return sendFailed("GOOGLE_DIRECT_FORBIDDEN", "This Computer does not belong to the owner.", false, nil)
-	case !expiresAt.After(d.now()):
+	case !expiresAt.After(now):
 		return sendFailed("GOOGLE_DIRECT_EXPIRED", "The Direct Google OAuth command expired; try again.", true, nil)
 	case d.googleOAuth == nil:
 		return sendFailed("GOOGLE_DIRECT_UNSUPPORTED", "Direct Google OAuth is not initialized on this Computer.", false, nil)
 	}
 
-	callCtx, cancel := context.WithDeadline(ctx, expiresAt)
+	callCtx, cancel := context.WithTimeout(ctx, expiresAt.Sub(now))
 	defer cancel()
 
 	result, execErr := d.executeGoogleDirectAction(callCtx, request.Action, request.Arguments)

@@ -3372,23 +3372,49 @@ func (q *Queries) ListRuntimePresentationRunsForAccountByRoom(ctx context.Contex
 }
 
 const listTaskCoordinatorContextKeys = `-- name: ListTaskCoordinatorContextKeys :many
-SELECT item.id AS task_id, item.tenant_id, generation.coordinator_context_key
+SELECT item.id AS task_id,
+       item.tenant_id,
+       generation.coordinator_context_key,
+       participant.agent_management_id AS participant_agent_management_id,
+       COALESCE(coordinator_reg.agent_management_id, '')::text AS coordinator_agent_management_id,
+       (
+           generation.coordinator_actor_id = participant.actor_id
+           OR (
+               coordinator_reg.created_by_actor_id IS NOT NULL
+               AND participant_reg.created_by_actor_id IS NOT NULL
+               AND coordinator_reg.created_by_actor_id = participant_reg.created_by_actor_id
+           )
+       )::boolean AS same_sponsor
 FROM work_items item
 JOIN task_execution_generations generation
   ON generation.task_id=item.id AND generation.tenant_id=item.tenant_id
  AND generation.generation=item.task_execution_generation
+JOIN task_execution_participants participant
+  ON participant.task_id=item.id AND participant.tenant_id=item.tenant_id
+ AND participant.generation=item.task_execution_generation
+LEFT JOIN agent_registrations coordinator_reg
+  ON coordinator_reg.actor_id=generation.coordinator_actor_id
+ AND coordinator_reg.tenant_id=item.tenant_id
+LEFT JOIN agent_registrations participant_reg
+  ON participant_reg.actor_id=participant.actor_id
+ AND participant_reg.tenant_id=item.tenant_id
 WHERE item.id = ANY($1::text[])
   AND generation.coordinator_context_key IS NOT NULL
 `
 
 type ListTaskCoordinatorContextKeysRow struct {
-	TaskID                string      `json:"task_id"`
-	TenantID              string      `json:"tenant_id"`
-	CoordinatorContextKey pgtype.Text `json:"coordinator_context_key"`
+	TaskID                       string      `json:"task_id"`
+	TenantID                     string      `json:"tenant_id"`
+	CoordinatorContextKey        pgtype.Text `json:"coordinator_context_key"`
+	ParticipantAgentManagementID string      `json:"participant_agent_management_id"`
+	CoordinatorAgentManagementID string      `json:"coordinator_agent_management_id"`
+	SameSponsor                  bool        `json:"same_sponsor"`
 }
 
 // Shared Task directories key on the frozen coordinator of the current
-// generation; one batched read serves a Context list.
+// generation; one batched read serves a Context list. Cross-Agent delegation
+// shares the coordinator's Room directory only when the executing participant
+// belongs to the same Tenant and Sponsor as the coordinator.
 func (q *Queries) ListTaskCoordinatorContextKeys(ctx context.Context, taskIds []string) ([]ListTaskCoordinatorContextKeysRow, error) {
 	rows, err := q.db.Query(ctx, listTaskCoordinatorContextKeys, taskIds)
 	if err != nil {
@@ -3398,7 +3424,14 @@ func (q *Queries) ListTaskCoordinatorContextKeys(ctx context.Context, taskIds []
 	items := []ListTaskCoordinatorContextKeysRow{}
 	for rows.Next() {
 		var i ListTaskCoordinatorContextKeysRow
-		if err := rows.Scan(&i.TaskID, &i.TenantID, &i.CoordinatorContextKey); err != nil {
+		if err := rows.Scan(
+			&i.TaskID,
+			&i.TenantID,
+			&i.CoordinatorContextKey,
+			&i.ParticipantAgentManagementID,
+			&i.CoordinatorAgentManagementID,
+			&i.SameSponsor,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

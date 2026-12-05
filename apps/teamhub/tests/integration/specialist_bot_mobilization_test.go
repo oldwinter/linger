@@ -1004,3 +1004,169 @@ func TestCrossAgentRoutineAndLookAroundProvisioning(t *testing.T) {
 		}
 	})
 }
+
+func TestSpecialistDelegationSharedTaskScopeBoundaries(t *testing.T) {
+	allowParallelIntegrationTest(t)
+
+	management := &recordingAgentManagement{}
+	env, alice := newAgentProfileMcpEnv(t, management)
+	seedPeerHumanActor(t, env.pool)
+
+	coordinator := registerGeneralSpecialist(t, env, alice, acmeTenant, "Coordinator Scope Bot", "Coordinate work.", "reg-coord-scope")
+	specialist := registerGeneralSpecialist(t, env, alice, acmeTenant, "Specialist Scope Bot", "Run specialist tasks.", "reg-spec-scope")
+	bobAgentActorID := seedCrossSponsorGeneralAgent(t, env, "actor_bob_scope_specialist", "actor_acme_bob")
+	bobAgentMgmtID := "management-" + bobAgentActorID
+
+	coordDirect := requestDirectRoom(alice, env.server.URL, coordinator.actorID)
+	if coordDirect.err != nil || coordDirect.roomID == "" {
+		t.Fatalf("coordinator direct room=%+v", coordDirect)
+	}
+	roomHeaders := taskDelegationRoomContext(coordDirect.roomID)
+
+	type sharedScope struct {
+		Version      int    `json:"version"`
+		TenantID     string `json:"tenant_id"`
+		AgentID      string `json:"agent_id"`
+		OriginRoomID string `json:"origin_room_id"`
+		Role         string `json:"role"`
+		TaskID       string `json:"task_id"`
+	}
+	type ensuredResponse struct {
+		Context struct {
+			ContextKey      string       `json:"context_key"`
+			SharedTaskScope *sharedScope `json:"shared_task_scope"`
+		} `json:"context"`
+	}
+
+	// 1. Same-Agent delegation binds alter_ego scope to coordinator's Room and Agent ID.
+	status, body := doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/tasks", coordinator.token, map[string]any{
+		"invocation_id": agentInvocation("scope-self-task"),
+		"name":          "Self task",
+		"requirement":   "Produce self output.",
+	}, roomHeaders)
+	if status != http.StatusOK {
+		t.Fatalf("create self task=%d %s", status, body)
+	}
+	var selfTask struct {
+		TaskID string `json:"task_id"`
+	}
+	decode(t, body, &selfTask)
+
+	status, body = agentRuntimeStateRequest(t, env.server.Config.Handler, http.MethodPost, "/v0/agent-runtime/contexts", teamHubInternalToken, map[string]any{
+		"target_residency": "active",
+		"ref":              map[string]any{"kind": "alter_ego", "agent_id": coordinator.agentManagementID, "task_id": selfTask.TaskID},
+	})
+	var selfEnsured ensuredResponse
+	if status != http.StatusOK || json.Unmarshal(body, &selfEnsured) != nil || selfEnsured.Context.SharedTaskScope == nil {
+		t.Fatalf("ensure self alter_ego=%d %s", status, body)
+	}
+	if got := *selfEnsured.Context.SharedTaskScope; got != (sharedScope{
+		Version: 1, TenantID: acmeTenant, AgentID: coordinator.agentManagementID,
+		OriginRoomID: coordDirect.roomID, Role: "alter_ego", TaskID: selfTask.TaskID,
+	}) {
+		t.Fatalf("self alter_ego scope=%+v", got)
+	}
+
+	// 2. Cross-specialist delegation (same Sponsor) binds specialist's alter_ego
+	// scope to the coordinating Meta's Agent ID and origin Room so the
+	// coordinator mounts ./playground/<task-id> automatically.
+	status, body = doAgentAPIJSON(t, env, http.MethodPost, "/api/agent/v1/tasks", coordinator.token, map[string]any{
+		"invocation_id": agentInvocation("scope-specialist-task"),
+		"name":          "Specialist audit",
+		"requirement":   "Write report to ./playground/<task-id>/report.md.",
+		"agent_id":      specialist.actorID,
+	}, roomHeaders)
+	if status != http.StatusOK {
+		t.Fatalf("create specialist task=%d %s", status, body)
+	}
+	var specTask struct {
+		TaskID string `json:"task_id"`
+	}
+	decode(t, body, &specTask)
+
+	status, body = agentRuntimeStateRequest(t, env.server.Config.Handler, http.MethodPost, "/v0/agent-runtime/contexts", teamHubInternalToken, map[string]any{
+		"target_residency": "active",
+		"ref":              map[string]any{"kind": "alter_ego", "agent_id": specialist.agentManagementID, "task_id": specTask.TaskID},
+	})
+	var specEnsured ensuredResponse
+	if status != http.StatusOK || json.Unmarshal(body, &specEnsured) != nil || specEnsured.Context.SharedTaskScope == nil {
+		t.Fatalf("ensure specialist alter_ego=%d %s", status, body)
+	}
+	wantSpecScope := sharedScope{
+		Version: 1, TenantID: acmeTenant, AgentID: coordinator.agentManagementID,
+		OriginRoomID: coordDirect.roomID, Role: "alter_ego", TaskID: specTask.TaskID,
+	}
+	if got := *specEnsured.Context.SharedTaskScope; got != wantSpecScope {
+		t.Fatalf("specialist alter_ego scope=%+v want %+v", got, wantSpecScope)
+	}
+
+	// ListContexts for the specialist must return the identical coordinator-bound scope.
+	status, body = agentRuntimeStateRequest(t, env.server.Config.Handler, http.MethodGet,
+		"/v0/agent-runtime/contexts?agent_id="+specialist.agentManagementID, teamHubInternalToken, nil)
+	var listed struct {
+		Contexts []struct {
+			ContextKey      string       `json:"context_key"`
+			SharedTaskScope *sharedScope `json:"shared_task_scope"`
+		} `json:"contexts"`
+	}
+	if status != http.StatusOK || json.Unmarshal(body, &listed) != nil {
+		t.Fatalf("list specialist contexts=%d %s", status, body)
+	}
+	foundSpec := false
+	for _, ctx := range listed.Contexts {
+		if ctx.ContextKey == specEnsured.Context.ContextKey {
+			foundSpec = true
+			if ctx.SharedTaskScope == nil || *ctx.SharedTaskScope != wantSpecScope {
+				t.Fatalf("listed specialist scope=%+v want %+v", ctx.SharedTaskScope, wantSpecScope)
+			}
+		}
+	}
+	if !foundSpec {
+		t.Fatalf("specialist alter_ego context %s missing from ListContexts", specEnsured.Context.ContextKey)
+	}
+
+	// 3. Defense-in-depth: a task generation whose participant belongs to a
+	// different Sponsor in the same Tenant must NEVER receive the coordinator's
+	// SharedTaskScope.
+	const crossSponsorTaskID = "workitem_cross_sponsor_scope_denied"
+	coordMetaKey := fmt.Sprintf(`["meta",%q,"room",%q]`, coordinator.agentManagementID, coordDirect.roomID)
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO work_items(
+			id,tenant_id,number,kind,title,created_by_actor_id,updated_by_actor_id,state,
+			task_execution_generation,task_execution_status,
+			task_execution_revision,task_desired_control,task_control_revision,
+			task_control_settled_revision,task_execution_updated_at,
+			task_next_reconcile_at,task_lease_generation
+		) VALUES(
+			$1,$2,98765,'task','Cross sponsor probe',$3,$3,'in_progress',
+			1,'running',1,'run',0,0,clock_timestamp(),clock_timestamp(),0
+		)`, crossSponsorTaskID, acmeTenant, coordinator.actorID); err != nil {
+		t.Fatalf("insert cross-sponsor task: %v", err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO task_execution_generations(
+			task_id,tenant_id,generation,result_agent_actor_id,spec,spec_hash,
+			coordinator_actor_id,coordinator_context_key
+		) VALUES($1,$2,1,$3,'{}'::jsonb,decode(repeat('00',32),'hex'),$4,$5)`,
+		crossSponsorTaskID, acmeTenant, bobAgentActorID, coordinator.actorID, coordMetaKey); err != nil {
+		t.Fatalf("insert cross-sponsor generation: %v", err)
+	}
+	if _, err := env.pool.Exec(t.Context(), `
+		INSERT INTO task_execution_participants(
+			task_id,tenant_id,generation,actor_id,agent_management_id,execution_context_ref
+		) VALUES($1,$2,1,$3,$4,jsonb_build_object('kind','alter_ego','agentId',$4::text,'taskId',$1::text))`,
+		crossSponsorTaskID, acmeTenant, bobAgentActorID, bobAgentMgmtID); err != nil {
+		t.Fatalf("insert cross-sponsor participant: %v", err)
+	}
+	status, body = agentRuntimeStateRequest(t, env.server.Config.Handler, http.MethodPost, "/v0/agent-runtime/contexts", teamHubInternalToken, map[string]any{
+		"target_residency": "active",
+		"ref":              map[string]any{"kind": "alter_ego", "agent_id": bobAgentMgmtID, "task_id": crossSponsorTaskID},
+	})
+	var bobEnsured ensuredResponse
+	if status != http.StatusOK || json.Unmarshal(body, &bobEnsured) != nil {
+		t.Fatalf("ensure cross-sponsor alter_ego=%d %s", status, body)
+	}
+	if bobEnsured.Context.SharedTaskScope != nil {
+		t.Fatalf("cross-sponsor alter_ego leaked shared_task_scope=%+v, want nil", bobEnsured.Context.SharedTaskScope)
+	}
+}

@@ -568,3 +568,201 @@ func TestSharedTaskScopeNeedsConfiguredStorage(t *testing.T) {
 		t.Fatalf("scope without storage = %v", err)
 	}
 }
+
+func scopedViewForAgent(generation, tenantID, agentID, key string, scope *SharedTaskScope) View {
+	view := testView(generation)
+	view.TenantID = tenantID
+	view.AgentID = agentID
+	view.ExecutionContextKey = key
+	view.SharedTaskScope = scope
+	return view
+}
+
+func TestCrossSpecialistDelegatedTaskMountsIntoCoordinatorRoomOnly(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+
+	// Coordinator Meta in origin room-1 and a second unrelated room-2.
+	coordRoom1 := applyScoped(t, fixture.store, scopedViewForAgent("coord-r1", "tenant-1", "agent-1", testMetaKey, metaScope()))
+	coordRoom2 := applyScoped(t, fixture.store, scopedViewForAgent("coord-r2", "tenant-1", "agent-1",
+		`["meta","agent-1","room","room-2"]`,
+		&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-1", OriginRoomID: "room-2", Role: "meta"}))
+
+	// Specialist's own Meta in room-1 and an unrelated third Agent's Meta in room-1.
+	specMetaRoom1 := applyScoped(t, fixture.store, scopedViewForAgent("spec-r1", "tenant-1", "agent-specialist",
+		`["meta","agent-specialist","room","room-1"]`,
+		&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-specialist", OriginRoomID: "room-1", Role: "meta"}))
+	otherMetaRoom1 := applyScoped(t, fixture.store, scopedViewForAgent("other-r1", "tenant-1", "agent-other",
+		`["meta","agent-other","room","room-1"]`,
+		&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-other", OriginRoomID: "room-1", Role: "meta"}))
+
+	// 1. Same-Agent delegated Task in room-1.
+	selfAlter := applyScoped(t, fixture.store, scopedViewForAgent("self-1", "tenant-1", "agent-1",
+		`["alter_ego","agent-1","workitem_self_1"]`, alterScope("workitem_self_1", "room-1")))
+	if err := os.WriteFile(filepath.Join(selfAlter.WorkspacePath, "playground", "workitem_self_1", "self.txt"), []byte("from-self"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Cross-specialist delegated Task executed by agent-specialist on behalf
+	// of coordinator agent-1 in room-1.
+	specAlterKey := `["alter_ego","agent-specialist","workitem_spec_1"]`
+	specScope := &SharedTaskScope{
+		Version:      1,
+		TenantID:     "tenant-1",
+		AgentID:      "agent-1",
+		OriginRoomID: "room-1",
+		Role:         "alter_ego",
+		TaskID:       "workitem_spec_1",
+	}
+	specAlter := applyScoped(t, fixture.store, scopedViewForAgent("spec-alter-1", "tenant-1", "agent-specialist", specAlterKey, specScope))
+
+	specTaskRoot := filepath.Join(fixture.roomTasks(), "workitem_spec_1")
+	specLink := filepath.Join(specAlter.WorkspacePath, "playground", "workitem_spec_1")
+	if target, err := os.Readlink(specLink); err != nil || filepath.Clean(target) != filepath.Clean(specTaskRoot) {
+		t.Fatalf("specialist alter_ego link = %q %v, want %q", target, err, specTaskRoot)
+	}
+	if err := os.WriteFile(filepath.Join(specLink, "report.md"), []byte("specialist-v1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Coordinator's room-1 Meta immediately mounts both the self-delegated and
+	// cross-specialist delegated Task directories and sees live updates.
+	coordSpecReport := filepath.Join(coordRoom1.WorkspacePath, "playground", "workitem_spec_1", "report.md")
+	coordSelfFile := filepath.Join(coordRoom1.WorkspacePath, "playground", "workitem_self_1", "self.txt")
+	waitFor(t, 2*time.Second, "coordinator to mount specialist task", readsAs(coordSpecReport, "specialist-v1"))
+	waitFor(t, 2*time.Second, "coordinator to mount self task", readsAs(coordSelfFile, "from-self"))
+
+	// Live atomic update while task is running is visible to coordinator.
+	tmp := filepath.Join(specLink, ".report.md.tmp")
+	if err := os.WriteFile(tmp, []byte("specialist-v2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(specLink, "report.md")); err != nil {
+		t.Fatal(err)
+	}
+	if !readsAs(coordSpecReport, "specialist-v2")() {
+		t.Fatal("coordinator did not read updated specialist output")
+	}
+
+	// Sibling tasks within the same coordinator Room see each other.
+	if !readsAs(filepath.Join(specAlter.WorkspacePath, "playground", "workitem_self_1", "self.txt"), "from-self")() {
+		t.Fatal("specialist task cannot read earlier self-delegated sibling task in same origin room")
+	}
+	if !readsAs(filepath.Join(selfAlter.WorkspacePath, "playground", "workitem_spec_1", "report.md"), "specialist-v2")() {
+		t.Fatal("earlier self-delegated task cannot read later specialist sibling task in same origin room")
+	}
+
+	// SharedTaskAccess grants specialist write access ONLY to its own task dir,
+	// and grants coordinator Meta read-only access to the Room tasks root.
+	specAccess, err := fixture.store.SharedTaskAccess(context.Background(), specAlterKey, specAlter.View.ViewDigest)
+	if err != nil || specAccess.WritableTaskRoot != specTaskRoot ||
+		specAccess.WritableTaskLink != filepath.Join("playground", "workitem_spec_1") ||
+		specAccess.ReadableTasksRoot != fixture.roomTasks() {
+		t.Fatalf("specialist SharedTaskAccess = %+v %v", specAccess, err)
+	}
+	coordAccess, err := fixture.store.SharedTaskAccess(context.Background(), testMetaKey, coordRoom1.View.ViewDigest)
+	if err != nil || coordAccess.WritableTaskRoot != "" || coordAccess.ReadableTasksRoot != fixture.roomTasks() {
+		t.Fatalf("coordinator SharedTaskAccess = %+v %v", coordAccess, err)
+	}
+
+	// Non-origin Room (room-2), specialist's own Meta, and unrelated Agent's Meta
+	// MUST NEVER mount the delegated specialist task directory.
+	time.Sleep(3 * fixture.store.shared.poll)
+	for name, workspaceDir := range map[string]string{
+		"coordinator other room": coordRoom2.WorkspacePath,
+		"specialist own meta":    specMetaRoom1.WorkspacePath,
+		"unrelated agent meta":   otherMetaRoom1.WorkspacePath,
+	} {
+		for _, taskID := range []string{"workitem_spec_1", "workitem_self_1"} {
+			entry := filepath.Join(workspaceDir, "playground", taskID)
+			if _, err := os.Lstat(entry); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s leaked %s: %v", name, taskID, err)
+			}
+		}
+	}
+}
+
+func TestEnsureFastPathRefreshesSharedTaskLinksBeforeOperation(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	fixture.store.shared.poll = time.Hour // Disable periodic polling to verify synchronous reuse refresh.
+	content := newTestContent(t)
+	metaDigest := content.publish(t, testMetaKey, "runtime-1", nil, metaScope(), nil)
+	metaReq := testRequest(testMetaKey, metaDigest)
+	meta, err := fixture.store.Ensure(context.Background(), metaReq, ContentSource{ContentURL: content.url()})
+	if err != nil {
+		t.Fatalf("initial Meta Ensure: %v", err)
+	}
+
+	// Simulate ForgetAgent stopping discovery, then a specialist task finishes and
+	// writes output before the coordinator Meta's callback reuses the cached View.
+	fixture.store.ForgetAgent("tenant-1", "agent-1")
+	specAlterKey := `["alter_ego","agent-specialist","workitem_spec_reuse"]`
+	specScope := &SharedTaskScope{
+		Version:      1,
+		TenantID:     "tenant-1",
+		AgentID:      "agent-1",
+		OriginRoomID: "room-1",
+		Role:         "alter_ego",
+		TaskID:       "workitem_spec_reuse",
+	}
+	specAlter := applyScoped(t, fixture.store, scopedViewForAgent("spec-reuse", "tenant-1", "agent-specialist", specAlterKey, specScope))
+	if err := os.WriteFile(filepath.Join(specAlter.WorkspacePath, "playground", "workitem_spec_reuse", "result.txt"), []byte("ready"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reusing the exact same Meta ViewDigest must synchronously link the new task
+	// before returning so the callback turn never races with discovery.
+	reused, err := fixture.store.Ensure(context.Background(), metaReq, ContentSource{ContentURL: content.url()})
+	if err != nil {
+		t.Fatalf("cached Meta Ensure: %v", err)
+	}
+	if !readsAs(filepath.Join(reused.WorkspacePath, "playground", "workitem_spec_reuse", "result.txt"), "ready")() {
+		t.Fatalf("cached Meta Ensure did not mount specialist task synchronously in %s", meta.WorkspacePath)
+	}
+}
+
+func TestCrossSpecialistSharedTaskScopeSecurityBoundaries(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	store := fixture.store
+	for name, command := range map[string]View{
+		"meta cannot mount another agent": scopedViewForAgent("bad-meta-agent", "tenant-1", "agent-specialist",
+			`["meta","agent-specialist","room","room-1"]`,
+			&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-1", OriginRoomID: "room-1", Role: "meta"}),
+		"cross-tenant specialist alter_ego": scopedViewForAgent("bad-cross-tenant", "tenant-2", "agent-specialist",
+			`["alter_ego","agent-specialist","task-1"]`,
+			&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-1", OriginRoomID: "room-1", Role: "alter_ego", TaskID: "task-1"}),
+		"alter_ego key agent mismatch": scopedViewForAgent("bad-key-agent", "tenant-1", "agent-specialist",
+			`["alter_ego","agent-other","task-1"]`,
+			&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-1", OriginRoomID: "room-1", Role: "alter_ego", TaskID: "task-1"}),
+		"path traversal in coordinator agent_id": scopedViewForAgent("bad-agent-traversal", "tenant-1", "agent-specialist",
+			`["alter_ego","agent-specialist","task-1"]`,
+			&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "../agent-1", OriginRoomID: "room-1", Role: "alter_ego", TaskID: "task-1"}),
+		"path traversal in origin_room_id": scopedViewForAgent("bad-room-traversal", "tenant-1", "agent-specialist",
+			`["alter_ego","agent-specialist","task-1"]`,
+			&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-1", OriginRoomID: "../room-1", Role: "alter_ego", TaskID: "task-1"}),
+		"path traversal in task_id": scopedViewForAgent("bad-task-traversal", "tenant-1", "agent-specialist",
+			`["alter_ego","agent-specialist","../escape"]`,
+			&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-1", OriginRoomID: "room-1", Role: "alter_ego", TaskID: "../escape"}),
+		"slash in coordinator agent_id": scopedViewForAgent("bad-agent-slash", "tenant-1", "agent-specialist",
+			`["alter_ego","agent-specialist","task-1"]`,
+			&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "a/b", OriginRoomID: "room-1", Role: "alter_ego", TaskID: "task-1"}),
+		"dot-prefixed task_id": scopedViewForAgent("bad-dot-task", "tenant-1", "agent-specialist",
+			`["alter_ego","agent-specialist",".hidden"]`,
+			&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-1", OriginRoomID: "room-1", Role: "alter_ego", TaskID: ".hidden"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := store.applyTestView(context.Background(), command, ""); !errors.Is(err, ErrSharedTaskScope) {
+				t.Fatalf("got err=%v, want ErrSharedTaskScope", err)
+			}
+		})
+	}
+
+	// Mutating the registered coordinator agent_id on refresh must be refused.
+	key := `["alter_ego","agent-specialist","task-immutable"]`
+	applyScoped(t, store, scopedViewForAgent("spec-init", "tenant-1", "agent-specialist", key,
+		&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-1", OriginRoomID: "room-1", Role: "alter_ego", TaskID: "task-immutable"}))
+	mutated := scopedViewForAgent("spec-mutated", "tenant-1", "agent-specialist", key,
+		&SharedTaskScope{Version: 1, TenantID: "tenant-1", AgentID: "agent-other", OriginRoomID: "room-1", Role: "alter_ego", TaskID: "task-immutable"})
+	if _, err := store.applyTestView(context.Background(), mutated, ""); !errors.Is(err, ErrSharedTaskScopeConflict) {
+		t.Fatalf("mutating coordinator agent_id = %v, want ErrSharedTaskScopeConflict", err)
+	}
+}

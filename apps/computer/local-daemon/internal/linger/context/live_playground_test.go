@@ -128,3 +128,37 @@ func TestLivePlaygroundReadsTheMetaRoomFolder(t *testing.T) {
 		}
 	}
 }
+
+func TestLivePlaygroundReadsCrossSpecialistDelegatedTaskForCoordinatorOnly(t *testing.T) {
+	fixture := openSharedTaskFixture(t)
+	specScope := &SharedTaskScope{
+		Version:      1,
+		TenantID:     "tenant-1",
+		AgentID:      "agent-1",
+		OriginRoomID: "room-1",
+		Role:         "alter_ego",
+		TaskID:       "workitem_spec_live",
+	}
+	alter := applyScoped(t, fixture.store, scopedViewForAgent("spec-live", "tenant-1", "agent-specialist",
+		`["alter_ego","agent-specialist","workitem_spec_live"]`, specScope))
+	if err := os.WriteFile(filepath.Join(alter.WorkspacePath, "playground", "workitem_spec_live", "summary.md"), []byte("specialist output"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	folder := PlaygroundFolder{TaskID: "workitem_spec_live", OriginRoomID: "room-1"}
+	if got := readWholePlaygroundFile(t, fixture.store, folder, "summary.md"); string(got) != "specialist output" {
+		t.Fatalf("coordinator read = %q", got)
+	}
+	for _, wrong := range []struct {
+		tenant, agent string
+		folder        PlaygroundFolder
+	}{
+		{"tenant-1", "agent-specialist", folder},
+		{"tenant-1", "agent-other", folder},
+		{"tenant-2", "agent-1", folder},
+		{"tenant-1", "agent-1", PlaygroundFolder{TaskID: "workitem_spec_live", OriginRoomID: "room-2"}},
+	} {
+		if _, err := fixture.store.ReadPlayground(t.Context(), wrong.tenant, wrong.agent, wrong.folder, "summary.md", 0, 32); !errors.Is(err, ErrPlaygroundFolder) {
+			t.Fatalf("unauthorized cross-specialist read %+v = %v, want ErrPlaygroundFolder", wrong, err)
+		}
+	}
+}

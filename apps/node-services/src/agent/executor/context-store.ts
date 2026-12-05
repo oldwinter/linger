@@ -854,6 +854,8 @@ export function toWireCompactionState(
   };
 }
 
+const SHARED_TASK_SCOPE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
 function contextSharedTaskScope(
   ref: ExecutionContextRef,
   context: RuntimeContext,
@@ -866,12 +868,18 @@ function contextSharedTaskScope(
     agentId: scope.agent_id,
     originRoomId: scope.origin_room_id,
   } as const;
-  if (scope.agent_id !== ref.agentId || scope.tenant_id !== context.tenant_id)
+  if (
+    scope.tenant_id !== context.tenant_id ||
+    !SHARED_TASK_SCOPE_ID.test(scope.tenant_id) ||
+    !SHARED_TASK_SCOPE_ID.test(scope.agent_id) ||
+    !SHARED_TASK_SCOPE_ID.test(scope.origin_room_id)
+  )
     throw new Error("Shared Task scope does not match its Context");
   if (
     scope.role === "meta" &&
     ref.kind === "meta" &&
     "roomId" in ref &&
+    scope.agent_id === ref.agentId &&
     scope.origin_room_id === ref.roomId &&
     scope.task_id === undefined
   )
@@ -879,7 +887,8 @@ function contextSharedTaskScope(
   if (
     scope.role === "alter_ego" &&
     ref.kind === "alter_ego" &&
-    scope.task_id === ref.taskId
+    scope.task_id === ref.taskId &&
+    SHARED_TASK_SCOPE_ID.test(scope.task_id)
   )
     return Object.freeze({ ...base, role: "alter_ego", taskId: ref.taskId });
   throw new Error("Shared Task scope does not match its Context");

@@ -259,6 +259,91 @@ describe("atomic message resource execution", () => {
     ).rejects.toThrow();
     expect(payloads).toEqual(["projected report"]);
   });
+  it("attaches files from a mounted delegated task playground directory and rejects leaf symlinks inside it", async () => {
+    const cwd = await root();
+    const sharedRoot = await root();
+    const taskDir = path.join(
+      sharedRoot,
+      "task-workspaces",
+      "tenants",
+      "0a96abb33b07ff0e8f48bcc4893e0e7346bff899dd316979",
+      "agents",
+      "1b77abb33b07ff0e8f48bcc4893e0e7346bff899dd316979",
+      "rooms",
+      "2c88abb33b07ff0e8f48bcc4893e0e7346bff899dd316979",
+      "tasks",
+      "workitem_specialist_1",
+    );
+    await mkdir(path.join(taskDir, "assets"), { recursive: true });
+    await writeFile(path.join(taskDir, "assets", "capture.png"), "png-bytes");
+    await writeFile(
+      path.join(taskDir, "report.md"),
+      "# Audit\n\nAll checks passed.\n",
+    );
+    await mkdir(path.join(cwd, "playground"), { recursive: true });
+    await symlink(
+      taskDir,
+      path.join(cwd, "playground", "workitem_specialist_1"),
+      "junction",
+    );
+
+    const payloads: string[] = [];
+    const transport = client(async (body) => {
+      for (const entry of body.getAll("file")) {
+        payloads.push(await (entry as File).text());
+      }
+      return result(body);
+    });
+    const context = {
+      client: transport,
+      cwd,
+      stateRoot: cwd,
+      operationId: "attach-specialist-task-files",
+      target: { type: "room" as const, id: "room_example" },
+    };
+    await executeMessageSend(
+      {
+        inbox_id: "room_example",
+        message_segments: [
+          {
+            type: "document",
+            "content-path": "./playground/workitem_specialist_1/report.md",
+            mode: "file",
+          },
+          {
+            type: "document",
+            "content-path":
+              "./playground/workitem_specialist_1/assets/capture.png",
+            mode: "file",
+          },
+        ],
+      },
+      context,
+    );
+    expect(payloads).toEqual(["# Audit\n\nAll checks passed.\n", "png-bytes"]);
+
+    // A symlinked leaf file inside the mounted task playground must still be rejected.
+    const outsideSecret = path.join(sharedRoot, "secret.txt");
+    await writeFile(outsideSecret, "do-not-leak");
+    if (process.platform !== "win32") {
+      await symlink(outsideSecret, path.join(taskDir, "leak.txt"));
+      await expect(
+        executeMessageSend(
+          {
+            inbox_id: "room_example",
+            message_segments: [
+              {
+                type: "document",
+                "content-path": "./playground/workitem_specialist_1/leak.txt",
+                mode: "file",
+              },
+            ],
+          },
+          { ...context, operationId: "attach-specialist-task-symlink-denied" },
+        ),
+      ).rejects.toThrow(/regular files|alias/i);
+    }
+  });
   it("keeps no local state: a retry rereads its files under the same invocation", async () => {
     const cwd = await root();
     await writeFile(path.join(cwd, "report.pdf"), "original");
