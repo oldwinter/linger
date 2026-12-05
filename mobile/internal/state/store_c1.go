@@ -301,6 +301,9 @@ func (s *AppStore) SendMessageForDraftSeq(ctx context.Context, roomID, text stri
 // DrainMessageOutbox replays any queued offline "message.create" entries from
 // the per-host SQLite outbox without touching other outbox kinds (such as pocket_note.put).
 func (s *AppStore) DrainMessageOutbox(ctx context.Context) (int, error) {
+	s.messageDrainMu.Lock()
+	defer s.messageDrainMu.Unlock()
+
 	client := s.Client()
 	cs := s.Cache()
 	if client == nil || cs == nil {
@@ -309,11 +312,11 @@ func (s *AppStore) DrainMessageOutbox(ctx context.Context) (int, error) {
 	sent, err := cs.DrainOutboxByKind(ctx, "message.create", func(dCtx context.Context, item cache.OutboxItem) error {
 		var req api.CreateMessageRequest
 		if uErr := json.Unmarshal([]byte(item.PayloadJSON), &req); uErr != nil {
-			return uErr
+			return cache.PermanentOutboxError(uErr)
 		}
 		msg, sendErr := client.CreateMessage(dCtx, item.TargetID, req, item.IdempotencyKey)
 		if sendErr != nil {
-			return sendErr
+			return classifyOutboxSendError(sendErr)
 		}
 		s.mu.Lock()
 		s.upsertRoomMessageLocked(item.TargetID, msg)
@@ -321,7 +324,7 @@ func (s *AppStore) DrainMessageOutbox(ctx context.Context) (int, error) {
 		_ = cs.UpsertMessages(dCtx, []api.Message{msg})
 		return nil
 	})
-	if sent > 0 {
+	if sent > 0 || err != nil {
 		if st, sErr := cs.Stats(ctx); sErr == nil {
 			s.mu.Lock()
 			s.cacheStats = st

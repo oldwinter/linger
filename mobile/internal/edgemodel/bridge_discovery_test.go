@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -385,7 +386,15 @@ func TestAutoDiscoverRejectsNonLoopbackAndBlocksRedirects(t *testing.T) {
 }
 
 func TestUnixAppGroupSocketAndBearerTokenAuth(t *testing.T) {
-	sockPath := filepath.Join(t.TempDir(), "edge.sock")
+	// Use a short /tmp directory so Unix socket sun_path stays well under macOS's 104-byte limit
+	// even when the caller's TMPDIR is deeply nested.
+	sockDir, err := os.MkdirTemp("/tmp", "le-*")
+	if err != nil {
+		sockDir = t.TempDir()
+	} else {
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	}
+	sockPath := filepath.Join(sockDir, "edge.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("net.Listen unix: %v", err)

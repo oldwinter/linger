@@ -35,6 +35,10 @@ const (
 	defaultMaxBargeInDuration    = 60 * time.Second
 	defaultBriefingDurationSec   = 240
 	briefingProgressNotifyStep   = 150 * time.Millisecond
+
+	defaultMaxAudioCacheBytes   = 16 << 20 // 16 MiB bounded LRU cache for decoded chapter PCM
+	defaultMaxAudioCacheEntries = 2        // keep at most current + 1 adjacent chapter decoded
+	maxInlineChapterAudioBytes  = 24 << 20 // reject oversized base64 payloads before decoding
 )
 
 var (
@@ -136,6 +140,7 @@ type BriefingPlayerDeps struct {
 	OnChange           func()
 	ChunkInterval      time.Duration
 	MaxBargeInDuration time.Duration
+	MaxAudioCacheBytes int
 }
 
 // BriefingPlayer drives Bot FM Commute Briefing WAV playback and Voice Barge-In handoff.
@@ -147,9 +152,12 @@ type BriefingPlayer struct {
 	closed bool
 	snap   BriefingSnapshot
 
-	// Per-chapter decoded WAV cache for the active briefing ID.
-	audioCacheID string
-	audioCache   map[int]*WAVAudio
+	// Per-chapter decoded WAV cache for the active briefing ID (bounded LRU).
+	audioCacheID    string
+	audioCache      map[int]*WAVAudio
+	audioCacheLRU   map[int]uint64
+	audioCacheBytes int
+	audioCacheTick  uint64
 
 	// Active chapter playback loop state.
 	playGen    uint64
@@ -192,16 +200,94 @@ func NewBriefingPlayer(deps BriefingPlayerDeps) *BriefingPlayer {
 	if deps.MaxBargeInDuration <= 0 {
 		deps.MaxBargeInDuration = defaultMaxBargeInDuration
 	}
+	if deps.MaxAudioCacheBytes <= 0 {
+		deps.MaxAudioCacheBytes = defaultMaxAudioCacheBytes
+	}
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &BriefingPlayer{
-		deps:       deps,
-		audioCache: map[int]*WAVAudio{},
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
+		deps:          deps,
+		audioCache:    map[int]*WAVAudio{},
+		audioCacheLRU: map[int]uint64{},
+		baseCtx:       baseCtx,
+		baseCancel:    baseCancel,
 		snap: BriefingSnapshot{
 			Status:       BriefingStatusIdle,
 			PlaybackRate: 1.0,
 		},
+	}
+}
+
+// AudioCacheStats returns the current decoded chapter cache entry count and approximate PCM byte footprint.
+func (p *BriefingPlayer) AudioCacheStats() (entries int, bytes int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.audioCache), p.audioCacheBytes
+}
+
+func wavMemoryBytes(w *WAVAudio) int {
+	if w == nil {
+		return 0
+	}
+	return len(w.Samples) * 4
+}
+
+func (p *BriefingPlayer) resetAudioCacheLocked(briefingID string) {
+	p.audioCacheID = briefingID
+	p.audioCache = map[int]*WAVAudio{}
+	p.audioCacheLRU = map[int]uint64{}
+	p.audioCacheBytes = 0
+}
+
+func (p *BriefingPlayer) evictAudioCacheLocked(keepIdx int) {
+	budget := p.deps.MaxAudioCacheBytes
+	if budget <= 0 {
+		budget = defaultMaxAudioCacheBytes
+	}
+	for (p.audioCacheBytes > budget || len(p.audioCache) > defaultMaxAudioCacheEntries) && len(p.audioCache) > 0 {
+		victim := -1
+		var oldestTick uint64
+		// First pass: prefer evicting chapters other than keepIdx and the active playing chapter.
+		for idx := range p.audioCache {
+			if idx == keepIdx || idx == p.snap.ChapterIndex {
+				continue
+			}
+			t := p.audioCacheLRU[idx]
+			if victim == -1 || t < oldestTick {
+				victim = idx
+				oldestTick = t
+			}
+		}
+		// Second pass: if budget is still exceeded, evict any chapter other than keepIdx.
+		if victim == -1 {
+			for idx := range p.audioCache {
+				if idx == keepIdx {
+					continue
+				}
+				t := p.audioCacheLRU[idx]
+				if victim == -1 || t < oldestTick {
+					victim = idx
+					oldestTick = t
+				}
+			}
+		}
+		// Final fallback: evict keepIdx itself if a single chapter alone exceeds the byte budget.
+		if victim == -1 {
+			if p.audioCacheBytes > budget {
+				victim = keepIdx
+			} else {
+				break
+			}
+		}
+		if w, ok := p.audioCache[victim]; ok {
+			p.audioCacheBytes -= wavMemoryBytes(w)
+			if p.audioCacheBytes < 0 {
+				p.audioCacheBytes = 0
+			}
+			delete(p.audioCache, victim)
+			delete(p.audioCacheLRU, victim)
+		} else {
+			break
+		}
 	}
 }
 
@@ -420,6 +506,7 @@ func (p *BriefingPlayer) SetSession(session *api.BriefingSessionView) {
 	if session != nil {
 		p.applySessionLocked(session, true)
 	} else {
+		p.resetAudioCacheLocked("")
 		p.snap.Manifest = nil
 		p.snap.Status = BriefingStatusIdle
 		p.snap.ChapterIndex = 0
@@ -519,8 +606,7 @@ func (p *BriefingPlayer) applySessionLocked(session *api.BriefingSessionView, fo
 
 	sameBriefing := p.snap.Manifest != nil && p.snap.Manifest.ID == manCopy.ID
 	if !sameBriefing || forceReplace {
-		p.audioCacheID = manCopy.ID
-		p.audioCache = map[int]*WAVAudio{}
+		p.resetAudioCacheLocked(manCopy.ID)
 		p.snap.Manifest = &manCopy
 		p.snap.Receipt = nil
 		p.snap.HandoffActive = false
@@ -1130,9 +1216,11 @@ func (p *BriefingPlayer) SubmitBargeIn(ctx context.Context, utterance string) (B
 	p.notify()
 
 	if b64 := strings.TrimSpace(resp.AcknowledgementAudioB64); b64 != "" {
-		if raw, decErr := base64.StdEncoding.DecodeString(b64); decErr == nil {
-			if wav, wavErr := DecodeWAV(raw); wavErr == nil && len(wav.Samples) > 0 {
-				p.playAcknowledgementWAV(wav)
+		if base64.StdEncoding.DecodedLen(len(b64)) <= maxInlineChapterAudioBytes {
+			if raw, decErr := base64.StdEncoding.DecodeString(b64); decErr == nil {
+				if wav, wavErr := DecodeWAV(raw); wavErr == nil && len(wav.Samples) > 0 {
+					p.playAcknowledgementWAV(wav)
+				}
 			}
 		}
 	}
@@ -1224,8 +1312,7 @@ func (p *BriefingPlayer) ResetForHostChange() {
 	cleanupRec()
 
 	p.mu.Lock()
-	p.audioCacheID = ""
-	p.audioCache = map[int]*WAVAudio{}
+	p.resetAudioCacheLocked("")
 	p.recSamples = nil
 	p.snap = BriefingSnapshot{
 		Status:       BriefingStatusIdle,
@@ -1407,6 +1494,8 @@ func (p *BriefingPlayer) resolveChapterWAV(ctx context.Context, manifest api.Bri
 	p.mu.Lock()
 	if p.audioCacheID == manifest.ID {
 		if cached, ok := p.audioCache[ch.Index]; ok {
+			p.audioCacheTick++
+			p.audioCacheLRU[ch.Index] = p.audioCacheTick
 			p.mu.Unlock()
 			return cached, nil
 		}
@@ -1428,11 +1517,16 @@ func (p *BriefingPlayer) resolveChapterWAV(ctx context.Context, manifest api.Bri
 
 	// Transparent fallback to inline chapter.AudioBase64 if binary stream route is
 	// unavailable (404/501) or client is absent.
-	if len(rawWAV) == 0 && strings.TrimSpace(ch.AudioBase64) != "" {
-		decoded, b64Err := base64.StdEncoding.DecodeString(strings.TrimSpace(ch.AudioBase64))
-		if b64Err == nil && len(decoded) > 0 {
-			rawWAV = decoded
-			fetchErr = nil
+	if len(rawWAV) == 0 {
+		if trimmedB64 := strings.TrimSpace(ch.AudioBase64); trimmedB64 != "" {
+			if base64.StdEncoding.DecodedLen(len(trimmedB64)) > maxInlineChapterAudioBytes {
+				return nil, errors.New("voice: inline chapter audio exceeds safety limit")
+			}
+			decoded, b64Err := base64.StdEncoding.DecodeString(trimmedB64)
+			if b64Err == nil && len(decoded) > 0 {
+				rawWAV = decoded
+				fetchErr = nil
+			}
 		}
 	}
 
@@ -1454,12 +1548,33 @@ func (p *BriefingPlayer) resolveChapterWAV(ctx context.Context, manifest api.Bri
 	}
 
 	p.mu.Lock()
+	// Drop redundant base64 copy on the in-memory manifest once decoded PCM is available.
+	if p.snap.Manifest != nil && p.snap.Manifest.ID == manifest.ID {
+		for i := range p.snap.Manifest.Chapters {
+			if p.snap.Manifest.Chapters[i].Index == ch.Index && p.snap.Manifest.Chapters[i].AudioBase64 != "" {
+				p.snap.Manifest.Chapters[i].AudioBase64 = ""
+			}
+		}
+	}
 	if p.audioCacheID != manifest.ID {
-		p.audioCacheID = manifest.ID
-		p.audioCache = map[int]*WAVAudio{}
+		p.resetAudioCacheLocked(manifest.ID)
 	}
 	wavCopy := wav
-	p.audioCache[ch.Index] = &wavCopy
+	entryBytes := wavMemoryBytes(&wavCopy)
+	budget := p.deps.MaxAudioCacheBytes
+	if budget <= 0 {
+		budget = defaultMaxAudioCacheBytes
+	}
+	if entryBytes <= budget {
+		if prev, exists := p.audioCache[ch.Index]; exists {
+			p.audioCacheBytes -= wavMemoryBytes(prev)
+		}
+		p.audioCache[ch.Index] = &wavCopy
+		p.audioCacheBytes += entryBytes
+		p.audioCacheTick++
+		p.audioCacheLRU[ch.Index] = p.audioCacheTick
+		p.evictAudioCacheLocked(ch.Index)
+	}
 	p.mu.Unlock()
 	return &wavCopy, nil
 }

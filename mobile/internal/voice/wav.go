@@ -16,7 +16,7 @@ const (
 
 	maxWAVChannels   = 8
 	maxWAVSampleRate = 192000
-	maxWAVSamples    = 32 << 20 // 32M float32 samples (~128 MiB guard)
+	maxWAVSamples    = 6 << 20 // 6M float32 samples (~24 MiB hard cap per decoded clip)
 )
 
 // WAVAudio holds decoded interleaved float32 PCM samples and stream metadata.

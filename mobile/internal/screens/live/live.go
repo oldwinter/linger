@@ -175,6 +175,12 @@ type Controller struct {
 	speechRemoveID      string
 	speechRemoveName    string
 
+	// Background lifecycle management for async tasks (Approval Focus, etc.)
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
+	closed   bool
+
 	// Deep-linked Pocket Handoff Approval Focus sheet & High-Risk Biometric Guard state
 	approvalFocusOpen        bool
 	approvalFocusWasOpen     bool
@@ -182,7 +188,8 @@ type Controller struct {
 	focusHighRiskConfirmOpen bool // UI-thread-only pointer for 2-step ActionSheet when biometrics unsupported
 	focusDecisionID          string
 	focusRoomID              string
-	focusRefreshing          bool
+	focusRefreshGen          uint64
+	focusRefreshActiveGen    uint64
 	focusRefreshTried        bool
 	focusTriageKey           string
 	focusTriageEnrichKey     string
@@ -194,9 +201,39 @@ type Controller struct {
 	focusHighRiskTarget      state.PendingDecisionItem
 }
 
-// Close releases any active background telemetry SSE stream owned by the Live controller.
+func (ctl *Controller) launchBg(fn func(ctx context.Context)) {
+	ctl.mu.Lock()
+	if ctl.closed {
+		ctl.mu.Unlock()
+		return
+	}
+	parent := ctl.bgCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctl.bgWG.Add(1)
+	ctl.mu.Unlock()
+	go func() {
+		defer ctl.bgWG.Done()
+		fn(parent)
+	}()
+}
+
+func (ctl *Controller) isFocusRefreshingLocked() bool {
+	return ctl.focusRefreshActiveGen != 0 && ctl.focusRefreshActiveGen == ctl.focusRefreshGen
+}
+
+// Close releases active background telemetry streams and cancels/waits for async tasks.
 func (ctl *Controller) Close() {
+	ctl.mu.Lock()
+	ctl.closed = true
+	cancel := ctl.bgCancel
+	ctl.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	ctl.stopTelemetryStream()
+	ctl.bgWG.Wait()
 }
 
 // StopTelemetry cancels any active live system telemetry SSE stream and clears live state.
@@ -237,7 +274,8 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.approvalFocusWasOpen = false
 	ctl.focusDecisionID = ""
 	ctl.focusRoomID = ""
-	ctl.focusRefreshing = false
+	ctl.focusRefreshGen++
+	ctl.focusRefreshActiveGen = 0
 	ctl.focusRefreshTried = false
 	ctl.focusTriageKey = ""
 	ctl.focusTriageEnrichKey = ""
@@ -301,7 +339,8 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.approvalFocusWasOpen = false
 	ctl.focusDecisionID = ""
 	ctl.focusRoomID = ""
-	ctl.focusRefreshing = false
+	ctl.focusRefreshGen++
+	ctl.focusRefreshActiveGen = 0
 	ctl.focusRefreshTried = false
 	ctl.focusTriageKey = ""
 	ctl.focusTriageEnrichKey = ""
@@ -319,9 +358,12 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 
 // NewController constructs a Tab 2 Live Ops controller.
 func NewController(store *state.AppStore, nav NavigationHooks) *Controller {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Controller{
 		store:           store,
 		nav:             nav,
+		bgCtx:           bgCtx,
+		bgCancel:        bgCancel,
 		decisionStates:  map[string]*components.DecisionCardState{},
 		swipeStates:     map[string]*mobile.SwipeState{},
 		modelBusy:       map[string]string{},

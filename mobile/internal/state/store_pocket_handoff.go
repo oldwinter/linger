@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 
@@ -19,6 +20,9 @@ import (
 // Mac host is asleep or offline, automatically drained to POST /quick-ask on reconnect.
 const OutboxKindQuickAsk = "pocket_handoff.quick_ask"
 
+// maxMemOutboxItems bounds in-memory fallback outbox slices when SQLite cache is not open.
+const maxMemOutboxItems = 64
+
 type quickAskOutboxPayload struct {
 	TenantID  string    `json:"tenant_id"`
 	Utterance string    `json:"utterance"`
@@ -29,6 +33,24 @@ type quickAskOutboxPayload struct {
 type quickAskMemJob struct {
 	IdempotencyKey string
 	Payload        quickAskOutboxPayload
+	Attempts       int
+}
+
+func classifyOutboxSendError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var apiErr *api.APIError
+	if errors.As(err, &apiErr) {
+		// Treat non-retryable 4xx client rejections (except 408 and 429) as permanent
+		// so a poison-pill item never blocks subsequent valid outbox entries.
+		if apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 &&
+			apiErr.StatusCode != http.StatusRequestTimeout &&
+			apiErr.StatusCode != http.StatusTooManyRequests {
+			return cache.PermanentOutboxError(err)
+		}
+	}
+	return err
 }
 
 // QuickAskQueuedItem describes one persisted offline Quick-Talk prompt waiting for Mac wake.
@@ -222,6 +244,9 @@ func (s *AppStore) QueueQuickAsk(ctx context.Context, utterance, source string) 
 		s.refreshQuickAskCount(ctx)
 	} else {
 		s.mu.Lock()
+		if len(s.memQuickAsks) >= maxMemOutboxItems {
+			s.memQuickAsks = append([]quickAskMemJob(nil), s.memQuickAsks[len(s.memQuickAsks)-maxMemOutboxItems+1:]...)
+		}
 		s.memQuickAsks = append(s.memQuickAsks, quickAskMemJob{
 			IdempotencyKey: ikey,
 			Payload:        pl,
@@ -271,6 +296,9 @@ func (s *AppStore) PendingQuickAskItems(ctx context.Context) []QuickAskQueuedIte
 // DrainQuickAskOutbox replays queued Quick-Talk utterances to POST /v0/tenants/{tenantId}/quick-ask
 // once the Mac host is connected and reachable.
 func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
+	s.quickAskDrainMu.Lock()
+	defer s.quickAskDrainMu.Unlock()
+
 	client := s.Client()
 	if client == nil {
 		return 0, nil
@@ -280,7 +308,7 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	sendOne := func(dCtx context.Context, pl quickAskOutboxPayload) error {
+	sendOne := func(dCtx context.Context, ikey string, pl quickAskOutboxPayload) error {
 		tid := strings.TrimSpace(pl.TenantID)
 		if tid == "" {
 			tid = s.Snapshot().TenantID
@@ -289,49 +317,74 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 			return errors.New("state: missing tenant ID for quick-ask flush")
 		}
 		_, err := client.SubmitQuickAsk(dCtx, tid, api.TenantQuickAskRequest{
-			Utterance:    pl.Utterance,
-			Source:       api.NormalizeQuickAskSource(pl.Source),
-			IncludeAudio: false,
-			TimeoutMs:    15000,
+			Utterance:      pl.Utterance,
+			Source:         api.NormalizeQuickAskSource(pl.Source),
+			IncludeAudio:   false,
+			TimeoutMs:      15000,
+			IdempotencyKey: ikey,
 		})
-		return err
+		return classifyOutboxSendError(err)
 	}
 
 	totalSent := 0
+	var lastErr error
 	if cs := s.Cache(); cs != nil {
 		sent, err := cs.DrainOutboxByKind(ctx, OutboxKindQuickAsk, func(dCtx context.Context, item cache.OutboxItem) error {
 			var pl quickAskOutboxPayload
 			if uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl); uErr != nil {
-				return uErr
+				return cache.PermanentOutboxError(uErr)
 			}
-			return sendOne(dCtx, pl)
+			return sendOne(dCtx, item.IdempotencyKey, pl)
 		})
 		totalSent += sent
 		s.refreshQuickAskCount(ctx)
 		if err != nil {
-			s.notify()
-			return totalSent, err
+			lastErr = err
+			if !errors.Is(err, cache.ErrPermanentOutboxFailure) {
+				s.notify()
+				return totalSent, err
+			}
 		}
 	}
 
 	s.mu.Lock()
 	mem := append([]quickAskMemJob(nil), s.memQuickAsks...)
 	s.mu.Unlock()
-	for _, job := range mem {
-		if err := sendOne(ctx, job.Payload); err != nil {
-			s.notify()
-			return totalSent, err
-		}
-		totalSent++
+	removeMemJob := func(ikey string) {
 		s.mu.Lock()
 		filtered := s.memQuickAsks[:0]
 		for _, cur := range s.memQuickAsks {
-			if cur.IdempotencyKey != job.IdempotencyKey {
+			if cur.IdempotencyKey != ikey {
 				filtered = append(filtered, cur)
 			}
 		}
 		s.memQuickAsks = filtered
 		s.mu.Unlock()
+	}
+	for _, job := range mem {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		if err := sendOne(ctx, job.IdempotencyKey, job.Payload); err != nil {
+			if errors.Is(err, cache.ErrPermanentOutboxFailure) || job.Attempts+1 >= cache.MaxOutboxAttempts {
+				removeMemJob(job.IdempotencyKey)
+				lastErr = err
+				continue
+			}
+			s.mu.Lock()
+			for i := range s.memQuickAsks {
+				if s.memQuickAsks[i].IdempotencyKey == job.IdempotencyKey {
+					s.memQuickAsks[i].Attempts++
+					break
+				}
+			}
+			s.mu.Unlock()
+			s.notify()
+			return totalSent, err
+		}
+		totalSent++
+		removeMemJob(job.IdempotencyKey)
 	}
 
 	if totalSent > 0 {
@@ -343,8 +396,10 @@ func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
 			onFlushed(totalSent)
 		}
 		s.notify()
+	} else if lastErr != nil {
+		s.notify()
 	}
-	return totalSent, nil
+	return totalSent, lastErr
 }
 
 func (s *AppStore) refreshQuickAskCount(ctx context.Context) {

@@ -27,6 +27,7 @@ type edgeHandoffPayload struct {
 type edgeHandoffJob struct {
 	IdempotencyKey string
 	Payload        edgeHandoffPayload
+	Attempts       int
 }
 
 // EdgeModel returns the active on-device EdgeModel runtime manager.
@@ -289,6 +290,9 @@ func (s *AppStore) QueueEmergencyHandoff(ctx context.Context, question, handoffM
 		s.refreshEdgeHandoffCount(ctx)
 	} else {
 		s.mu.Lock()
+		if len(s.memHandoffs) >= maxMemOutboxItems {
+			s.memHandoffs = append([]edgeHandoffJob(nil), s.memHandoffs[len(s.memHandoffs)-maxMemOutboxItems+1:]...)
+		}
 		s.memHandoffs = append(s.memHandoffs, edgeHandoffJob{IdempotencyKey: ikey, Payload: pl})
 		s.mu.Unlock()
 	}
@@ -306,6 +310,9 @@ func (s *AppStore) QueueEmergencyHandoff(ctx context.Context, question, handoffM
 // DrainEdgeHandoffOutbox relays queued Scenario E handoff notes to full Another Me
 // without touching message.create or pocket_note.put outbox entries.
 func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
+	s.edgeHandoffDrainMu.Lock()
+	defer s.edgeHandoffDrainMu.Unlock()
+
 	client := s.Client()
 	if client == nil {
 		return 0, nil
@@ -324,7 +331,7 @@ func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
 		}
 		am, err := client.GetAnotherMe(dCtx, tid)
 		if err != nil {
-			return err
+			return classifyOutboxSendError(err)
 		}
 		if am.RoomID == nil || strings.TrimSpace(*am.RoomID) == "" {
 			return errors.New("state: Another Me room unavailable")
@@ -335,7 +342,7 @@ func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
 			Segments:   []api.MessageSegment{{Type: "text", Content: markdown}},
 		}, ikey)
 		if err != nil {
-			return err
+			return classifyOutboxSendError(err)
 		}
 		s.mu.Lock()
 		s.upsertRoomMessageLocked(targetRoomID, msg)
@@ -347,19 +354,23 @@ func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
 	}
 
 	totalSent := 0
+	var lastErr error
 	if cs := s.Cache(); cs != nil {
 		sent, err := cs.DrainOutboxByKind(ctx, OutboxKindEdgeHandoff, func(dCtx context.Context, item cache.OutboxItem) error {
 			var pl edgeHandoffPayload
 			if uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl); uErr != nil {
-				return uErr
+				return cache.PermanentOutboxError(uErr)
 			}
 			return sendOne(dCtx, pl.TenantID, pl.Markdown, item.IdempotencyKey)
 		})
 		totalSent += sent
 		s.refreshEdgeHandoffCount(ctx)
 		if err != nil {
-			s.notify()
-			return totalSent, err
+			lastErr = err
+			if !errors.Is(err, cache.ErrPermanentOutboxFailure) {
+				s.notify()
+				return totalSent, err
+			}
 		}
 	}
 
@@ -367,27 +378,47 @@ func (s *AppStore) DrainEdgeHandoffOutbox(ctx context.Context) (int, error) {
 	s.mu.Lock()
 	mem := append([]edgeHandoffJob(nil), s.memHandoffs...)
 	s.mu.Unlock()
-	for _, job := range mem {
-		if err := sendOne(ctx, job.Payload.TenantID, job.Payload.Markdown, job.IdempotencyKey); err != nil {
-			s.notify()
-			return totalSent, err
-		}
-		totalSent++
+	removeMemHandoff := func(ikey string) {
 		s.mu.Lock()
 		filtered := s.memHandoffs[:0]
 		for _, cur := range s.memHandoffs {
-			if cur.IdempotencyKey != job.IdempotencyKey {
+			if cur.IdempotencyKey != ikey {
 				filtered = append(filtered, cur)
 			}
 		}
 		s.memHandoffs = filtered
 		s.mu.Unlock()
 	}
+	for _, job := range mem {
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		if err := sendOne(ctx, job.Payload.TenantID, job.Payload.Markdown, job.IdempotencyKey); err != nil {
+			if errors.Is(err, cache.ErrPermanentOutboxFailure) || job.Attempts+1 >= cache.MaxOutboxAttempts {
+				removeMemHandoff(job.IdempotencyKey)
+				lastErr = err
+				continue
+			}
+			s.mu.Lock()
+			for i := range s.memHandoffs {
+				if s.memHandoffs[i].IdempotencyKey == job.IdempotencyKey {
+					s.memHandoffs[i].Attempts++
+					break
+				}
+			}
+			s.mu.Unlock()
+			s.notify()
+			return totalSent, err
+		}
+		totalSent++
+		removeMemHandoff(job.IdempotencyKey)
+	}
 
-	if totalSent > 0 {
+	if totalSent > 0 || lastErr != nil {
 		s.notify()
 	}
-	return totalSent, nil
+	return totalSent, lastErr
 }
 
 func (s *AppStore) refreshEdgeHandoffCount(ctx context.Context) {

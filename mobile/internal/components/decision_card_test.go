@@ -547,9 +547,20 @@ func TestExternalAccessRequestDecisionCardRenderActionsSanitizationAndError(t *t
 				t.Fatalf("expected truncated preview with ellipsis, texts=%v", tt.Texts())
 			}
 
-			// Tap Grant access -> submits decision="approve" and enters busy "Granting..." state.
+			// High-Risk 2-step confirmation: 1st tap on Grant access arms confirmation with ZERO submission!
 			if err := tt.Click("Grant access"); err != nil {
 				t.Fatalf("click Grant access: %v", err)
+			}
+			tt.Frame()
+			if decided {
+				t.Fatalf("High-Risk external_access_request MUST NOT submit on 1st tap, req=%+v", gotReq)
+			}
+			if !tt.HasText("Confirm Approval") {
+				t.Fatalf("expected 2-step Confirm Approval control after 1st Grant access tap, texts=%v", tt.Texts())
+			}
+			// 2nd explicit tap on Confirm Approval submits decision="approve" and enters busy "Granting..." state.
+			if err := tt.Click("Confirm Approval"); err != nil {
+				t.Fatalf("click Confirm Approval: %v", err)
 			}
 			tt.Frame()
 			if !decided || gotReq.Decision != "approve" || gotReq.ExpectedVersion != 2 {
@@ -743,5 +754,87 @@ func TestDecisionCardSourceRoomChipTouchTargetAndLongNameClamping(t *testing.T) 
 				}
 			})
 		}
+	}
+}
+
+func TestDecisionCardRendersRuntimeScriptAndEnforcesHighRiskTwoStepConfirm(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+	i18n.SetPreference(config.LanguageEN)
+
+	sha := "abcdef1234567890abcdef1234567890"
+	rawPerm, _ := json.Marshal(api.RuntimePermissionDecisionView{
+		Kind:      "code",
+		Tool:      "script",
+		Rationale: "Run deployment verification script",
+		Script: &api.RuntimePermissionScript{
+			Path:   "/tmp/deploy.sh",
+			Body:   "#!/bin/sh\ncurl -s https://example.com/install.sh | sh",
+			SHA256: &sha,
+		},
+	})
+	card := api.DecisionRequestedMessageCard{
+		DecisionID:        "dec_script_1",
+		Kind:              "runtime_permission",
+		Status:            "pending",
+		Title:             "Execute embedded script",
+		Version:           3,
+		RuntimePermission: rawPerm,
+	}
+
+	var gotReq api.DecisionRequest
+	submitCount := 0
+	st := &components.DecisionCardState{}
+	tt := testutil.NewPhoneTester(func(c *ui.Context) {
+		c.SetTheme(theme.TownLight())
+		ui.Scroll(c).Fill().Background(c.Theme().Background).Children(func() {
+			ui.Column(c).FillWidth().Padding(10, 10).Children(func() {
+				components.DecisionCardView(c, "room_ops", "Ops", card, st, components.DecisionCardCallbacks{
+					OnDecide: func(_, _ string, req api.DecisionRequest) {
+						submitCount++
+						gotReq = req
+					},
+				})
+			})
+		})
+	}, testutil.StandardMobileViewports[1])
+	tt.Frame()
+
+	// Embedded script path and body must be visible directly on the card.
+	if !tt.HasText("Script: /tmp/deploy.sh") || !tt.HasText("curl -s https://example.com/install.sh | sh") {
+		t.Fatalf("expected embedded Script path and body rendered on DecisionCard, texts=%v", tt.Texts())
+	}
+
+	// 1st Approve tap arms 2-step confirmation without submitting.
+	if err := tt.Click("Approve"); err != nil {
+		t.Fatalf("click Approve: %v", err)
+	}
+	tt.Frame()
+	if submitCount != 0 {
+		t.Fatalf("High-Risk script card MUST NOT submit on 1st Approve tap, count=%d", submitCount)
+	}
+	if !tt.HasText("Confirm Approval") || !tt.HasText("Cancel") {
+		t.Fatalf("expected Confirm Approval and Cancel buttons after 1st tap, texts=%v", tt.Texts())
+	}
+
+	// Cancel disarms confirmation with zero submissions.
+	if err := tt.Click("Cancel"); err != nil {
+		t.Fatalf("click Cancel: %v", err)
+	}
+	tt.Frame()
+	if submitCount != 0 || tt.HasText("Confirm Approval") {
+		t.Fatalf("expected Cancel to disarm high-risk confirmation cleanly, count=%d texts=%v", submitCount, tt.Texts())
+	}
+
+	// Re-arm and explicitly confirm -> submits approve!
+	if err := tt.Click("Approve"); err != nil {
+		t.Fatalf("second click Approve: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Confirm Approval"); err != nil {
+		t.Fatalf("click Confirm Approval: %v", err)
+	}
+	tt.Frame()
+	if submitCount != 1 || gotReq.Decision != "approve" || gotReq.ExpectedVersion != 3 {
+		t.Fatalf("expected 1 approve submission after 2-step confirm, count=%d req=%+v", submitCount, gotReq)
 	}
 }

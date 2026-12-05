@@ -53,6 +53,19 @@ func sampleLiveActivityPayload(event string) map[string]any {
 	}
 }
 
+func TestSanitizeLiveActivityLabelStripsURLsPathsAndBidi(t *testing.T) {
+	if DefaultLiveActivityAttributesType != "PocketHandoffActivityAttributes" {
+		t.Fatalf("DefaultLiveActivityAttributesType = %q, want PocketHandoffActivityAttributes", DefaultLiveActivityAttributesType)
+	}
+	got := sanitizeLiveActivityLabel("Scout\u202e https://secret.example/token /Users/alice/.ssh/id_rsa ~/secrets/key C:\\Users\\alice\\cred.json ready")
+	if strings.Contains(got, "https://") || strings.Contains(got, "/Users/") || strings.Contains(got, "~/") || strings.Contains(got, `C:\`) || strings.ContainsRune(got, '\u202e') {
+		t.Fatalf("expected URLs, paths, and bidi controls stripped, got %q", got)
+	}
+	if got != "Scout ready" {
+		t.Fatalf("sanitizeLiveActivityLabel = %q, want %q", got, "Scout ready")
+	}
+}
+
 func TestParseTokenLiveActivityAndGrantIsolation(t *testing.T) {
 	validHex := strings.Repeat("aB", 32)
 	lowerHex := strings.ToLower(validHex)
@@ -410,7 +423,7 @@ func TestAPNsLiveActivityHTTP2StartUpdateEndAndGone(t *testing.T) {
 		"event":           "update",
 		"timestamp":       int64(1733400010),
 		"dismissal_date":  int64(1733400090),
-		"attributes_type": "PocketHandoffAttributes",
+		"attributes_type": "PocketHandoffActivityAttributes",
 		"attributes":      map[string]any{"host_id": host, "host_name": "ShouldNotBeInUpdate"},
 		"content_state": map[string]any{
 			"active_count":        1,

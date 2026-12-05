@@ -58,7 +58,7 @@ const (
 	KindLiveActivity = "liveactivity"
 	// DefaultLiveActivityAttributesType is the default iOS ActivityAttributes
 	// Swift type name when starting a Live Activity.
-	DefaultLiveActivityAttributesType = "PocketHandoffAttributes"
+	DefaultLiveActivityAttributesType = "PocketHandoffActivityAttributes"
 	// LiveActivityEventStart starts a Live Activity via APNs push-to-start or
 	// creates an Android ongoing progress notification.
 	LiveActivityEventStart = "start"
@@ -604,6 +604,17 @@ type sendRequest struct {
 	LiveActivity *liveActivityRequest `json:"live_activity,omitempty"`
 }
 
+var (
+	liveActivityURLRe  = regexp.MustCompile(`(?i)\b(?:https?|wss?|file)://\S+`)
+	liveActivityPathRe = regexp.MustCompile(`(?:~[/\\]\S+|(?:\b[A-Za-z]:\\[^\s"']+)|(?:/(?:Users|home|etc|var|tmp|private|opt|srv|root|Volumes|Library|System)\b[^\s"']*))`)
+)
+
+func isBidiControlRune(r rune) bool {
+	return r == '\u061C' || r == '\u200E' || r == '\u200F' ||
+		(r >= '\u202A' && r <= '\u202E') ||
+		(r >= '\u2066' && r <= '\u2069')
+}
+
 func sanitizeLiveActivityLabel(raw string) string {
 	if raw == "" {
 		return ""
@@ -612,12 +623,14 @@ func sanitizeLiveActivityLabel(raw string) string {
 	var b strings.Builder
 	b.Grow(len(valid))
 	for _, r := range valid {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || isBidiControlRune(r) {
 			continue
 		}
 		b.WriteRune(r)
 	}
-	trimmed := strings.TrimSpace(b.String())
+	cleaned := liveActivityURLRe.ReplaceAllString(b.String(), " ")
+	cleaned = liveActivityPathRe.ReplaceAllString(cleaned, " ")
+	trimmed := strings.Join(strings.Fields(cleaned), " ")
 	if utf8.RuneCountInString(trimmed) <= maxLiveActivityLabelRunes {
 		return trimmed
 	}

@@ -49,6 +49,9 @@ type DecisionCardState struct {
 	// Cached Scenario C on-device commute risk triage result per card revision.
 	triageKey    string
 	triageResult *edgemodel.DecisionTriageResult
+	// Two-step confirmation arming for High-Risk decisions inside DecisionCardView.
+	highRiskArmedAction string
+	highRiskArmedReq    api.DecisionRequest
 }
 
 // SetBusy marks a decision action in flight (or clears it when empty) to prevent duplicate taps.
@@ -57,6 +60,8 @@ func (s *DecisionCardState) SetBusy(action string) {
 	s.busyAction = action
 	if action != "" {
 		s.errorMsg = ""
+		s.highRiskArmedAction = ""
+		s.highRiskArmedReq = api.DecisionRequest{}
 	}
 	s.mu.Unlock()
 }
@@ -158,6 +163,88 @@ func (s *DecisionCardState) triageForCard(card api.DecisionRequestedMessageCard,
 	s.triageResult = computed
 	s.mu.Unlock()
 	return computed
+}
+
+func isDecisionHighRisk(card api.DecisionRequestedMessageCard, st *DecisionCardState) bool {
+	if st != nil {
+		key := fmt.Sprintf("%s:%d:%s", card.DecisionID, card.Version, card.Status)
+		st.mu.Lock()
+		cached := st.triageResult
+		sameKey := st.triageKey == key
+		st.mu.Unlock()
+		if sameKey && cached != nil && cached.Risk == edgemodel.RiskHigh {
+			return true
+		}
+	}
+	return edgemodel.TriageTeamHubDecisionFast(card).Risk == edgemodel.RiskHigh
+}
+
+func triggerCardApprove(
+	roomID string,
+	card api.DecisionRequestedMessageCard,
+	st *DecisionCardState,
+	actionKey string,
+	req api.DecisionRequest,
+	cb DecisionCardCallbacks,
+) {
+	if cb.OnDecide == nil {
+		return
+	}
+	if isDecisionHighRisk(card, st) {
+		HapticWarning()
+		st.mu.Lock()
+		st.highRiskArmedAction = actionKey
+		st.highRiskArmedReq = req
+		st.mu.Unlock()
+		return
+	}
+	HapticSuccess()
+	st.SetBusy(actionKey)
+	cb.OnDecide(roomID, card.DecisionID, req)
+}
+
+func renderHighRiskConfirmBox(
+	c *ui.Context,
+	roomID string,
+	card api.DecisionRequestedMessageCard,
+	st *DecisionCardState,
+	pending, busy bool,
+	cb DecisionCardCallbacks,
+) {
+	if !pending || st == nil {
+		return
+	}
+	st.mu.Lock()
+	armedAction := st.highRiskArmedAction
+	armedReq := st.highRiskArmedReq
+	st.mu.Unlock()
+	if armedAction == "" {
+		return
+	}
+	t := c.Theme()
+	ex := theme.Extra(t)
+	ui.Column(c.Key("hr_confirm_"+card.DecisionID)).FillWidth().Padding(11, 13).Radius(14).
+		Background(ex.DangerTint).Border(1, t.Danger.Alpha(0.42)).Gap(8).
+		Role(ui.RoleAlert).Children(func() {
+		ui.Text(c, i18n.T("decision.high_risk_confirm_note")).FontSize(12.5).FontWeight(600).LineHeight(1.38).TextColor(t.Text)
+		ui.Row(c).FillWidth().Gap(8).Children(func() {
+			confirmBtn := DangerTouchButton(c, i18n.T("decision.high_risk_confirm_btn"), busy)
+			confirmBtn.Grow(1).Basis(0)
+			if confirmBtn.Clicked() && cb.OnDecide != nil {
+				HapticWarning()
+				st.SetBusy(armedAction)
+				cb.OnDecide(roomID, card.DecisionID, armedReq)
+			}
+			cancelBtn := SecondaryTouchButton(c, i18n.T("common.cancel"), busy)
+			if cancelBtn.Clicked() {
+				HapticLight()
+				st.mu.Lock()
+				st.highRiskArmedAction = ""
+				st.highRiskArmedReq = api.DecisionRequest{}
+				st.mu.Unlock()
+			}
+		})
+	})
 }
 
 // EdgeTriageStrip renders a compact, glanceable commute risk triage card
@@ -325,6 +412,9 @@ func DecisionCardView(
 			renderApproveDenyBar(c, roomID, card, st, pending, busy, busyAction, i18n.T("decision.approve"), i18n.T("decision.deny"), false, cb)
 		}
 
+		// High-risk 2-step confirmation bar (armed on 1st approve tap for High-Risk decisions).
+		renderHighRiskConfirmBox(c, roomID, card, st, pending, busy, cb)
+
 		// Inline submission error feedback (never swallows submit errors).
 		if errMsg := st.Error(); errMsg != "" {
 			errBg, errFg := toneColors(t, ToneDanger)
@@ -385,6 +475,21 @@ func renderRuntimePermissionCard(
 			ui.Text(c, v.Input).Font("monospace").FontSize(12).LineHeight(1.4).TextColor(t.Text)
 		})
 	}
+	if v.Script != nil && (strings.TrimSpace(v.Script.Path) != "" || strings.TrimSpace(v.Script.Body) != "") {
+		ui.Column(c).FillWidth().Padding(11, 13).Radius(14).Background(ex.MutedBg).Gap(4).Children(func() {
+			header := i18n.T("decision.script_label")
+			if p := strings.TrimSpace(v.Script.Path); p != "" {
+				header += ": " + p
+			}
+			if v.Script.SHA256 != nil && strings.TrimSpace(*v.Script.SHA256) != "" {
+				header += " (" + truncateEllipsis(strings.TrimSpace(*v.Script.SHA256), 16) + ")"
+			}
+			ui.Text(c, header).FontSize(11.5).FontWeight(600).TextColor(ex.TextSubtle)
+			if body := strings.TrimSpace(v.Script.Body); body != "" {
+				ui.Text(c, body).Font("monospace").FontSize(12).LineHeight(1.4).TextColor(t.Text)
+			}
+		})
+	}
 	if v.Patch != nil && strings.TrimSpace(*v.Patch) != "" {
 		ui.Column(c).FillWidth().Radius(14).Clip().Border(0.5, ex.SubtleBorder).MaxHeight(220).Children(func() {
 			editor.DiffView(c, st.diffForPatch(*v.Patch)).FillWidth()
@@ -414,13 +519,11 @@ func renderRuntimePermissionCard(
 			taskBtn := SecondaryTouchButton(c, taskLbl, busy)
 			taskBtn.Grow(1).Basis(0)
 			if taskBtn.Clicked() && cb.OnDecide != nil {
-				HapticSuccess()
-				st.SetBusy("approve_task")
-				cb.OnDecide(roomID, card.DecisionID, api.DecisionRequest{
+				triggerCardApprove(roomID, card, st, "approve_task", api.DecisionRequest{
 					Decision:        "approve",
 					ExpectedVersion: card.Version,
 					ApprovalScope:   "task",
-				})
+				}, cb)
 			}
 			if v.ComputerApp.CanRemember && strings.TrimSpace(v.ComputerApp.ComputerID) != "" {
 				alwaysLbl := i18n.T("decision.scope_always")
@@ -430,13 +533,11 @@ func renderRuntimePermissionCard(
 				alwaysBtn := SecondaryTouchButton(c, alwaysLbl, busy)
 				alwaysBtn.Grow(1).Basis(0)
 				if alwaysBtn.Clicked() && cb.OnDecide != nil {
-					HapticSuccess()
-					st.SetBusy("approve_always")
-					cb.OnDecide(roomID, card.DecisionID, api.DecisionRequest{
+					triggerCardApprove(roomID, card, st, "approve_always", api.DecisionRequest{
 						Decision:        "approve",
 						ExpectedVersion: card.Version,
 						ApprovalScope:   "always",
-					})
+					}, cb)
 				}
 			}
 		})
@@ -509,13 +610,11 @@ func renderConnectorWriteCard(
 		remBtn := SecondaryTouchButton(c, remLbl, busy)
 		remBtn.FillWidth()
 		if remBtn.Clicked() && cb.OnDecide != nil {
-			HapticSuccess()
-			st.SetBusy("approve_remember")
-			cb.OnDecide(roomID, card.DecisionID, api.DecisionRequest{
+			triggerCardApprove(roomID, card, st, "approve_remember", api.DecisionRequest{
 				Decision:        "approve",
 				ExpectedVersion: card.Version,
 				Remember:        true,
-			})
+			}, cb)
 		}
 	}
 }
@@ -1072,12 +1171,10 @@ func renderApproveDenyBarWithBusy(
 		appBtn := PrimaryTouchButton(c, appTxt, busy)
 		appBtn.Grow(1).Basis(0)
 		if appBtn.Clicked() && cb.OnDecide != nil {
-			HapticSuccess()
-			st.SetBusy("approve")
-			cb.OnDecide(roomID, card.DecisionID, api.DecisionRequest{
+			triggerCardApprove(roomID, card, st, "approve", api.DecisionRequest{
 				Decision:        "approve",
 				ExpectedVersion: card.Version,
-			})
+			}, cb)
 		}
 
 		denTxt := denyLabel
@@ -1087,6 +1184,10 @@ func renderApproveDenyBarWithBusy(
 		denBtn := DangerTouchButton(c, denTxt, busy)
 		denBtn.Grow(1).Basis(0)
 		if denBtn.Clicked() && cb.OnDecide != nil {
+			st.mu.Lock()
+			st.highRiskArmedAction = ""
+			st.highRiskArmedReq = api.DecisionRequest{}
+			st.mu.Unlock()
 			reason := strings.TrimSpace(st.denyReason)
 			if requireDenyReason && reason == "" {
 				st.denyExpanded = true

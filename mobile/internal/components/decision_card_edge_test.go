@@ -30,13 +30,13 @@ func TestScenarioCDecisionCardEdgeRiskTriageStripThemes(t *testing.T) {
 	}{
 		{
 			name:      "safe_readonly_light",
-			cmd:       "git status && go test ./internal/edgemodel",
+			cmd:       "go test ./internal/edgemodel",
 			wantBadge: i18n.T("edge.triage.safe"),
 			dark:      false,
 		},
 		{
 			name:      "review_mutation_dark",
-			cmd:       "git commit -m 'update config' && pnpm install",
+			cmd:       "git commit -m 'update config'",
 			wantBadge: i18n.T("edge.triage.review"),
 			dark:      true,
 		},

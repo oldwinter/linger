@@ -785,12 +785,38 @@ func (s *Store) DrainOutboxByKind(ctx context.Context, kind string, sendFn func(
 	return s.drainItems(ctx, items, sendFn)
 }
 
+// MaxOutboxAttempts caps retry attempts for a single outbox entry before it is
+// quarantined/removed so a poison-pill mutation cannot head-of-line block newer writes forever.
+const MaxOutboxAttempts = 5
+
+// ErrPermanentOutboxFailure marks an outbox delivery error as non-retryable (for example
+// a corrupt payload or a permanent 4xx rejection) so DrainOutbox skips and removes that item.
+var ErrPermanentOutboxFailure = errors.New("cache: permanent outbox failure")
+
+// PermanentOutboxError wraps err with ErrPermanentOutboxFailure so drainItems isolates
+// the failing entry instead of blocking the remainder of the queue.
+func PermanentOutboxError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrPermanentOutboxFailure) {
+		return err
+	}
+	return fmt.Errorf("%w: %v", ErrPermanentOutboxFailure, err)
+}
+
 func (s *Store) drainItems(ctx context.Context, items []OutboxItem, sendFn func(context.Context, OutboxItem) error) (sent int, err error) {
+	var lastErr error
 	for _, item := range items {
 		if ctx.Err() != nil {
 			return sent, ctx.Err()
 		}
 		if sendErr := sendFn(ctx, item); sendErr != nil {
+			if errors.Is(sendErr, ErrPermanentOutboxFailure) || item.Attempts+1 >= MaxOutboxAttempts {
+				_ = s.AckOutbox(ctx, item.ID)
+				lastErr = sendErr
+				continue
+			}
 			_ = s.MarkOutboxAttempt(ctx, item.ID, sendErr.Error())
 			return sent, sendErr
 		}
@@ -799,7 +825,7 @@ func (s *Store) drainItems(ctx context.Context, items []OutboxItem, sendFn func(
 		}
 		sent++
 	}
-	return sent, nil
+	return sent, lastErr
 }
 
 // Stats returns row counts for each cached table.

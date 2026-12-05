@@ -1015,12 +1015,8 @@ func (ctl *Controller) decisionCallbacks(snap state.Snapshot) components.Decisio
 		OnZoomImage:       ctl.openZoom,
 	}
 	if snap.Prefs.EdgeAI.DecisionTriageEnabled() && ctl.store.EdgeModel() != nil {
-		em := ctl.store.EdgeModel()
 		cb.TriageCard = func(card api.DecisionRequestedMessageCard) *edgemodel.DecisionTriageResult {
-			res, err := em.TriageTeamHubDecision(context.Background(), card)
-			if err != nil {
-				return nil
-			}
+			res := edgemodel.TriageTeamHubDecisionFast(card)
 			return &res
 		}
 	}

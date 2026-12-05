@@ -22,8 +22,9 @@ func TestBiometricLockFailsClosedOnUnsupportedHardware(t *testing.T) {
 
 	appShell := New(store, func() bool { return false })
 	defer appShell.Close()
+	var authErr error = errors.ErrUnsupported
 	appShell.authenticateFn = func(_ context.Context, _ string) error {
-		return errors.ErrUnsupported
+		return authErr
 	}
 
 	tt := testutil.NewPhoneTester(appShell.View, testutil.StandardMobileViewports[1])
@@ -38,29 +39,40 @@ func TestBiometricLockFailsClosedOnUnsupportedHardware(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		tt.Frame()
-		if tt.HasText("Disable Biometric Lock") {
+		if tt.HasText("Enable a device passcode in system settings") {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	// Must remain LOCKED rather than failing open on ErrUnsupported!
+	// Must remain strictly LOCKED on ErrUnsupported with NO zero-auth disable bypass!
 	if !store.Snapshot().BiometricLocked {
 		t.Fatal("expected BiometricLock to fail closed when biometrics returns ErrUnsupported")
 	}
-	if !tt.HasText("Disable Biometric Lock") {
-		t.Fatalf("expected explicit recovery action when biometrics unsupported, texts=%v", tt.Texts())
+	if tt.HasText("Disable Biometric Lock") {
+		t.Fatalf("lock gate MUST NOT expose zero-auth Disable Biometric Lock bypass, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("Enable a device passcode in system settings") {
+		t.Fatalf("expected OS passcode guidance when biometrics unsupported, texts=%v", tt.Texts())
+	}
+	if !store.Snapshot().Prefs.BiometricLock {
+		t.Fatal("expected BiometricLock preference to remain enabled while locked")
 	}
 
-	// Explicit confirmation disables Biometric Lock and unlocks.
-	if err := tt.Click("Disable Biometric Lock"); err != nil {
-		t.Fatalf("click Disable Biometric Lock: %v", err)
+	// Once OS device passcode / biometrics succeeds, Unlock clears the lock cleanly.
+	authErr = nil
+	if err := tt.Click("Unlock"); err != nil {
+		t.Fatalf("second click Unlock: %v", err)
 	}
-	tt.Frame()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if !store.Snapshot().BiometricLocked {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if store.Snapshot().BiometricLocked {
-		t.Fatal("expected unlock after explicit Disable Biometric Lock confirmation")
-	}
-	if store.Snapshot().Prefs.BiometricLock {
-		t.Fatal("expected BiometricLock preference persisted as false")
+		t.Fatal("expected unlock after OS authentication succeeds")
 	}
 }

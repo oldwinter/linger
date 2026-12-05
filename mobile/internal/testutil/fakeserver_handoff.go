@@ -13,18 +13,19 @@ import (
 // HandoffServerState tracks simulated #01 Pocket Handoff endpoints on FakeServer:
 // PUT/DELETE /v0/me/phone/live-activity-grant and POST /v0/tenants/{tenantId}/quick-ask.
 type HandoffServerState struct {
-	LiveActivityGrants       map[string]api.PhoneLiveActivityGrantRequest
-	RecordedGrantPuts        []api.PhoneLiveActivityGrantRequest
-	RecordedGrantDeletes     []string
-	FailLiveActivityStatus   int
-	QuickAskMode             string // "answered" (default) | "queued"
-	QuickAskRoomID           string
-	QuickAskReplyText        string
-	QuickAskReplyWAV         []byte
-	QuickAskFriendlyQueued   string
-	FailQuickAskStatus       int
-	NextQuickAskSeq          int
-	RecordedQuickAskRequests []api.TenantQuickAskRequest
+	LiveActivityGrants              map[string]api.PhoneLiveActivityGrantRequest
+	RecordedGrantPuts               []api.PhoneLiveActivityGrantRequest
+	RecordedGrantDeletes            []string
+	FailLiveActivityStatus          int
+	QuickAskMode                    string // "answered" (default) | "queued"
+	QuickAskRoomID                  string
+	QuickAskReplyText               string
+	QuickAskReplyWAV                []byte
+	QuickAskFriendlyQueued          string
+	FailQuickAskStatus              int
+	NextQuickAskSeq                 int
+	RecordedQuickAskRequests        []api.TenantQuickAskRequest
+	RecordedQuickAskIdempotencyKeys []string
 }
 
 func defaultHandoffState() *HandoffServerState {
@@ -60,6 +61,16 @@ func (f *FakeServer) SnapshotQuickAskRequests() []api.TenantQuickAskRequest {
 		return nil
 	}
 	return append([]api.TenantQuickAskRequest(nil), f.handoffState.RecordedQuickAskRequests...)
+}
+
+// SnapshotQuickAskIdempotencyKeys returns a thread-safe copy of recorded Idempotency-Key headers on POST /quick-ask.
+func (f *FakeServer) SnapshotQuickAskIdempotencyKeys() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.handoffState == nil {
+		return nil
+	}
+	return append([]string(nil), f.handoffState.RecordedQuickAskIdempotencyKeys...)
 }
 
 // SnapshotLiveActivityGrants returns a thread-safe copy of active Live Activity grants on FakeServer.
@@ -197,6 +208,7 @@ func (f *FakeServer) handleSubmitQuickAsk(w http.ResponseWriter, r *http.Request
 	st.NextQuickAskSeq++
 	seq := st.NextQuickAskSeq
 	st.RecordedQuickAskRequests = append(st.RecordedQuickAskRequests, req)
+	st.RecordedQuickAskIdempotencyKeys = append(st.RecordedQuickAskIdempotencyKeys, strings.TrimSpace(r.Header.Get("Idempotency-Key")))
 	mode := st.QuickAskMode
 	roomID := st.QuickAskRoomID
 	if roomID == "" {

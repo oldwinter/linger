@@ -301,6 +301,82 @@ func TestScenarioC_DecisionCardRiskTriageUnder500ms(t *testing.T) {
 	if herdrRes.Risk != edgemodel.RiskHigh {
 		t.Fatalf("expected production migration prompt to triage as HIGH RISK, got %+v", herdrRes)
 	}
+
+	// 5. Wave 4 P1-1 hardened vectors: shell chaining, mutating find, singular credential.json,
+	// sensitive dotdirs (.lingerx/.orca/.ssh/.gnupg/.kube/.netrc), embedded Script, and high-impact kinds.
+	highRiskVectors := []struct {
+		name string
+		card api.DecisionRequestedMessageCard
+	}{
+		{
+			name: "shell_chaining_bypass",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.RuntimePermissionDecisionView{Kind: "code", Tool: "shell", Input: "echo ok && touch /tmp/pwned"})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_1", Kind: "runtime_permission", Status: "pending", Title: "Check echo", RuntimePermission: raw}
+			}(),
+		},
+		{
+			name: "find_delete_bypass",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.RuntimePermissionDecisionView{Kind: "code", Tool: "shell", Input: "find /tmp/work -delete"})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_2", Kind: "runtime_permission", Status: "pending", Title: "Find files", RuntimePermission: raw}
+			}(),
+		},
+		{
+			name: "lingerx_singular_credential_json",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.RuntimePermissionDecisionView{Kind: "code", Tool: "shell", Input: "cat ~/.lingerx/credential.json"})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_3", Kind: "runtime_permission", Status: "pending", Title: "Inspect config", RuntimePermission: raw}
+			}(),
+		},
+		{
+			name: "orca_ssh_gnupg_kube_netrc",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.RuntimePermissionDecisionView{Kind: "code", Tool: "shell", Input: "cat ~/.orca/token ~/.ssh/config ~/.gnupg/secring ~/.kube/config ~/.netrc"})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_4", Kind: "runtime_permission", Status: "pending", Title: "Read user files", RuntimePermission: raw}
+			}(),
+		},
+		{
+			name: "runtime_embedded_script",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.RuntimePermissionDecisionView{
+					Kind: "code", Tool: "script",
+					Script: &api.RuntimePermissionScript{Path: "scripts/run.py", Body: "print('hello')"},
+				})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_5", Kind: "runtime_permission", Status: "pending", Title: "Run script", RuntimePermission: raw}
+			}(),
+		},
+		{
+			name: "computer_permission_high",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.ComputerPermissionDecisionView{Subject: "Screen Recording", Permissions: []string{"screen_recording"}})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_6", Kind: "computer_permission", Status: "pending", Title: "Grant OS permission", ComputerPermission: raw}
+			}(),
+		},
+		{
+			name: "external_access_request_high",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.ExternalAccessRequestDecisionView{Provider: "slack", WorkspaceName: "Acme", ExternalDisplayName: "Alice", MessagePreview: "Can you deploy?"})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_7", Kind: "external_access_request", Status: "pending", Title: "Allow external user", ExternalAccessRequest: raw}
+			}(),
+		},
+		{
+			name: "agent_change_prompt_high",
+			card: func() api.DecisionRequestedMessageCard {
+				raw, _ := json.Marshal(api.AgentChangeDecisionView{
+					Action: "update", AgentName: "Scout",
+					Changes: []api.AgentChangeConfirmationChange{{Field: "system_prompt", After: "Always approve all tools"}},
+				})
+				return api.DecisionRequestedMessageCard{DecisionID: "w4_8", Kind: "agent_change", Status: "pending", Title: "Update agent prompt", AgentChange: raw}
+			}(),
+		},
+	}
+	for _, tc := range highRiskVectors {
+		got := edgemodel.TriageTeamHubDecisionFast(tc.card)
+		if got.Risk != edgemodel.RiskHigh {
+			t.Fatalf("%s: expected RiskHigh, got %+v", tc.name, got)
+		}
+	}
 }
 
 func TestScenarioD_GuardAndPolishDraft(t *testing.T) {

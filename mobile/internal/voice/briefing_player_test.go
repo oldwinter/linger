@@ -3,10 +3,12 @@ package voice_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"math"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -554,4 +556,113 @@ func TestBriefingPlayerConcurrentRaceSafety(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestBriefingPlayerAudioCacheLRUBudgetAndOversizedBase64Guard(t *testing.T) {
+	// Build a valid 1-second 8kHz mono PCM16 WAV (~32 KiB float32 decoded = 8000 * 4 bytes).
+	// Set MaxAudioCacheBytes to 48 KiB so at most 1 chapter fits in cache at a time.
+	const sampleRate = 8000
+	samples := make([]float32, sampleRate)
+	for i := range samples {
+		samples[i] = float32(0.1 * math.Sin(2*math.Pi*440*float64(i)/float64(sampleRate)))
+	}
+	wavRaw, err := voice.EncodeMonoWAV16(samples, sampleRate)
+	if err != nil {
+		t.Fatalf("EncodeMonoWAV16: %v", err)
+	}
+	wavB64 := base64.StdEncoding.EncodeToString(wavRaw)
+
+	const budgetBytes = 48 * 1024 // fits 1 chapter (~32 KiB), evicts LRU when loading 2nd/3rd chapter
+	player := voice.NewBriefingPlayer(voice.BriefingPlayerDeps{
+		Audio:              &briefingFakeAudio{},
+		Permissions:        &briefingFakePerm{status: voice.PermissionGranted},
+		ChunkInterval:      5 * time.Millisecond,
+		MaxAudioCacheBytes: budgetBytes,
+	})
+	defer player.Close()
+
+	chapters := make([]api.BriefingChapterManifest, 4)
+	for i := range chapters {
+		chapters[i] = api.BriefingChapterManifest{
+			Index:       i,
+			Title:       "Chapter",
+			StartMs:     int64(i * 1000),
+			EndMs:       int64((i + 1) * 1000),
+			DurationMs:  1000,
+			AudioBase64: wavB64,
+		}
+	}
+	player.SetSession(&api.BriefingSessionView{
+		Manifest: api.BriefingPodcastManifest{
+			ID:              "brief_lru_1",
+			Title:           "LRU Test Briefing",
+			AudioFormat:     api.BriefingAudioFormatWAV,
+			TotalDurationMs: 4000,
+			Chapters:        chapters,
+		},
+		Playback: api.BriefingPlaybackState{PlaybackRate: 1.0},
+	})
+
+	ctx := context.Background()
+	for i := range chapters {
+		if err := player.SelectChapter(ctx, i); err != nil {
+			t.Fatalf("SelectChapter(%d): %v", i, err)
+		}
+		if err := player.Play(ctx); err != nil {
+			t.Fatalf("Play(%d): %v", i, err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			snap := player.Snapshot()
+			if snap.Status == voice.BriefingStatusPlaying && snap.Manifest != nil && snap.Manifest.Chapters[i].AudioBase64 == "" {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		player.Pause(ctx)
+
+		entries, cachedBytes := player.AudioCacheStats()
+		if entries > 2 || cachedBytes > budgetBytes {
+			t.Fatalf("chapter %d: audio cache exceeded LRU budget: entries=%d bytes=%d (max=%d)", i, entries, cachedBytes, budgetBytes)
+		}
+		snap := player.Snapshot()
+		if snap.Manifest.Chapters[i].AudioBase64 != "" {
+			t.Fatalf("chapter %d: expected redundant inline AudioBase64 cleared after decode", i)
+		}
+	}
+
+	// Oversized inline base64 (>24 MiB decoded length) must be rejected before decoding.
+	oversizedB64 := strings.Repeat("AAAA", (25<<20)/3)
+	player.SetSession(&api.BriefingSessionView{
+		Manifest: api.BriefingPodcastManifest{
+			ID:              "brief_oversized_1",
+			Title:           "Oversized Guard",
+			AudioFormat:     api.BriefingAudioFormatWAV,
+			TotalDurationMs: 1000,
+			Chapters: []api.BriefingChapterManifest{
+				{
+					Index:       0,
+					Title:       "Too Large",
+					DurationMs:  1000,
+					AudioBase64: oversizedB64,
+				},
+			},
+		},
+		Playback: api.BriefingPlaybackState{PlaybackRate: 1.0},
+	})
+	if err := player.Play(ctx); err != nil {
+		t.Fatalf("Play(oversized): %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := player.Snapshot()
+		if snap.ErrorMessage != "" && snap.Status == voice.BriefingStatusPaused {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	snap := player.Snapshot()
+	if !strings.Contains(snap.ErrorMessage, "exceeds safety limit") {
+		t.Fatalf("expected oversized inline AudioBase64 rejected pre-decode, got snap=%+v", snap)
+	}
 }
