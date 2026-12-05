@@ -88,6 +88,7 @@ export class HerdrCoreBridgeModule implements Module, HerdrCoreBridgeHost {
     const bridge = this.#bridge;
     this.#bridge = undefined;
     this.#worktreeService = undefined;
+    this.#ctx = undefined;
     if (bridge) {
       await bridge.stop();
     }
