@@ -627,8 +627,15 @@ func normalizeArgumentsForDaemonAction(action string, args map[string]any) map[s
 				out["to"] = recipients
 			}
 		}
-		if _, hasBodyText := out["body_text"]; !hasBodyText {
-			copyAlias("body", "message_body")
+		if rawBodyText, ok := out["body_text"].(string); !ok || strings.TrimSpace(rawBodyText) == "" {
+			if curBody, ok := out["body"].(string); !ok || strings.TrimSpace(curBody) == "" {
+				for _, alias := range []string{"message_body", "html_body", "body_html", "content"} {
+					if val, ok := out[alias].(string); ok && strings.TrimSpace(val) != "" {
+						out["body"] = val
+						break
+					}
+				}
+			}
 		}
 		copyAlias("thread_id", "threadId")
 	case ActionCalendarListCalendars:
