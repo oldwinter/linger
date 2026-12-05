@@ -87,6 +87,7 @@ type Snapshot struct {
 	Tenants             []api.Tenant
 	TenantID            string
 	Rooms               []api.RoomListItem
+	RoomOrganization    config.RoomSidebarOrganization
 	ActiveRuns          []api.RoomRunStatus
 	RunningTasks        []api.TenantRunningTask
 	RunningTasksByRoom  map[string][]api.TenantRunningTask
@@ -503,6 +504,7 @@ func (s *AppStore) Snapshot() Snapshot {
 		Tenants:             append([]api.Tenant(nil), s.tenants...),
 		TenantID:            s.tenantID,
 		Rooms:               append([]api.RoomListItem(nil), s.rooms...),
+		RoomOrganization:    s.loadRoomOrganizationLocked(),
 		ActiveRuns:          append([]api.RoomRunStatus(nil), s.activeRuns...),
 		RunningTasks:        runningTasksCopy,
 		RunningTasksByRoom:  runningTasksByRoomCopy,
@@ -1345,8 +1347,12 @@ func (s *AppStore) ConnectHost(ctx context.Context, hostID string) error {
 
 	profile.LastConnectedAt = time.Now().UTC()
 	profile.LastRTTMs = int(client.LastRTT().Milliseconds())
-	if tid := s.Snapshot().TenantID; tid != "" {
-		profile.TenantID = tid
+	snapAfter := s.Snapshot()
+	if snapAfter.TenantID != "" {
+		profile.TenantID = snapAfter.TenantID
+	}
+	if snapAfter.Identity != nil && strings.TrimSpace(snapAfter.Identity.Account.ID) != "" {
+		profile.AccountID = strings.TrimSpace(snapAfter.Identity.Account.ID)
 	}
 	_ = s.cfg.UpsertHost(profile)
 
@@ -1606,6 +1612,12 @@ func (s *AppStore) RefreshActiveHost(ctx context.Context) error {
 	cs := s.cacheStore
 	stream := s.stream
 	s.mu.Unlock()
+
+	if strings.TrimSpace(me.Account.ID) != "" {
+		if ah, ok := s.cfg.ActiveHost(); ok && ah.AccountID != strings.TrimSpace(me.Account.ID) {
+			_, _ = s.cfg.UpdateHostAccountID(ah.ID, me.Account.ID)
+		}
+	}
 
 	if stream != nil {
 		for _, r := range rooms {

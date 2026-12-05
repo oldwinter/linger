@@ -683,6 +683,17 @@ func IconChevronDown(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.StrokePath(&chevron, sw, color)
 }
 
+// IconSort draws a refined three-bar descending sort/organize glyph for the Rooms toolbar.
+func IconSort(p *ui.Painter, r ui.Rect, color ui.Color) {
+	sw := iconStrokeWidth(r) * 1.05
+	var bars ui.Path
+	bars.Cap(ui.RoundCap)
+	bars.MoveTo(r.X+r.W*0.18, r.Y+r.H*0.30).LineTo(r.X+r.W*0.82, r.Y+r.H*0.30)
+	bars.MoveTo(r.X+r.W*0.28, r.Y+r.H*0.52).LineTo(r.X+r.W*0.72, r.Y+r.H*0.52)
+	bars.MoveTo(r.X+r.W*0.40, r.Y+r.H*0.74).LineTo(r.X+r.W*0.60, r.Y+r.H*0.74)
+	p.StrokePath(&bars, sw, color)
+}
+
 // IconBox renders a sized icon inside a layout box.
 func IconBox(c *ui.Context, size float32, color ui.Color, draw IconFunc) ui.Element {
 	return ui.Box(c).Size(size, size).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {

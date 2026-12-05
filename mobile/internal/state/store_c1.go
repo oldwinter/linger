@@ -12,6 +12,7 @@ import (
 
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/config"
 	"github.com/oldwinter/linger/mobile/internal/herdr"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/updater"
@@ -353,6 +354,14 @@ func (s *AppStore) ToggleRoomPin(ctx context.Context, roomID string, pinned bool
 		}
 	}
 	s.transientError = ""
+	primary, fallback := s.roomOrgScopeKeysLocked()
+	curOrg := s.loadRoomOrganizationLocked()
+	nextOrg := ApplyRoomPinChange(curOrg, roomID, pinned)
+	if !config.IsDefaultRoomSidebarOrganization(curOrg) || !config.IsDefaultRoomSidebarOrganization(nextOrg) {
+		if err := s.cfg.SetRoomSidebarOrganization(primary, nextOrg); err == nil && fallback != "" && fallback != primary {
+			_ = s.cfg.DeleteRoomSidebarOrganization(fallback)
+		}
+	}
 	s.mu.Unlock()
 	s.notify()
 	return nil
