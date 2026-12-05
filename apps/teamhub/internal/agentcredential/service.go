@@ -299,8 +299,10 @@ func Authenticate(ctx context.Context, pool *pgxpool.Pool, token string) (Princi
 	return principal, tx.Commit(ctx)
 }
 
-// The shared row locks keep Agent deactivation ordered with a business
-// transaction that authorizes and commits using this principal.
+// AuthenticateInTx validates a durable th_agent_* credential or short-lived
+// th_run_* Run Token inside tx. The shared row locks keep Agent deactivation
+// ordered with a business transaction that authorizes and commits using this
+// principal.
 func AuthenticateInTx(ctx context.Context, tx pgx.Tx, token string) (Principal, error) {
 	if tx == nil {
 		return Principal{}, ErrInvalid

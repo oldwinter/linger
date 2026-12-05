@@ -22,7 +22,7 @@ const (
 	RunTokenPrefix = "th_run_"
 	// RunTokenSigningDomain isolates Run Token HMAC signatures from other
 	// secretbox signing uses sharing the TeamHub signing key.
-	RunTokenSigningDomain = "teamhub.run_token.v1"
+	RunTokenSigningDomain = "teamhub.run_token.v1" //nolint:gosec // G101: HMAC signing domain separator, not a credential
 	// DefaultRunTokenTTL is the default validity window of a signed Run Token.
 	DefaultRunTokenTTL = 15 * time.Minute
 	// MaxRunTokenTTL caps the lifetime of any issued Run Token.
