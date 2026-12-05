@@ -494,13 +494,35 @@ func TestIsOMLXPiModelAndCacheStoreOffExtension(t *testing.T) {
 		{"localmodels-library/localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", true},
 		{"localmodels-lib-mlx-gemma/Gemma-4-26B", true},
 		{"omlx/qwen3.5-9b", true},
+		{"omlx-server/qwen3.5-9b", true},
+		{"o-mlx/qwen3.5-9b", true},
 		{"mlx/qwen3.5-9b", true},
+		{"mlx-lm/qwen3.5-9b", true},
 		{"localmodels-lib-llama/Qwen3.5-9B", false},
 		{"anthropic/claude-sonnet", false},
 		{"", false},
 	} {
 		if got := native.IsOMLXPiModel(tc.model); got != tc.want {
 			t.Fatalf("IsOMLXPiModel(%q) = %v, want %v", tc.model, got, tc.want)
+		}
+	}
+
+	for _, tc := range []struct {
+		engine string
+		want   bool
+	}{
+		{"omlx", true},
+		{"o-mlx", true},
+		{"omlx-server", true},
+		{"omlx-serve", true},
+		{"mlx", true},
+		{"mlx-lm", true},
+		{"llama.cpp", false},
+		{"polystrata", false},
+		{"", false},
+	} {
+		if got := native.IsOMLXLocalEngine(tc.engine); got != tc.want {
+			t.Fatalf("IsOMLXLocalEngine(%q) = %v, want %v", tc.engine, got, tc.want)
 		}
 	}
 

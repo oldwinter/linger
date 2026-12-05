@@ -3465,6 +3465,291 @@ it("emits non-mutating per-turn KV prefix telemetry across Turn 0, Turn 1 deferr
   ]);
 });
 
+it("detects oMLX aliases/loopback port 8000 and extracts raw SSE cache usage cleanly", async () => {
+  const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
+  const {
+    KV_CACHE_STATUS_KEY,
+    extractRawKvUsage,
+    isOMLXModel,
+    registerKvCacheTelemetry,
+    summarizeTurnKvUsage,
+  } = (await import(entry)) as {
+    KV_CACHE_STATUS_KEY: string;
+    extractRawKvUsage: (raw: unknown) => {
+      promptTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+      outputTokens: number;
+    } | null;
+    isOMLXModel: (model: unknown) => boolean;
+    registerKvCacheTelemetry: (pi: {
+      on: (
+        event: string,
+        handler: (event: unknown, ctx: unknown) => unknown,
+      ) => void;
+      getActiveTools: () => string[];
+      getAllTools: () => Array<{ name: string; exposure?: string }>;
+    }) => void;
+    summarizeTurnKvUsage: (
+      usage: unknown,
+      streamTimings?: unknown,
+      rawStreamUsage?: unknown,
+    ) => {
+      inputTokens: number;
+      cacheReadTokens: number;
+      cacheWriteTokens: number;
+      promptTokens: number;
+      outputTokens: number;
+      kvHitRatio: number;
+    } | null;
+  };
+
+  expect(isOMLXModel({ provider: "omlx-server", id: "Qwen3.5-9B" })).toBe(true);
+  expect(isOMLXModel({ provider: "o-mlx", id: "Qwen3.5-9B" })).toBe(true);
+  expect(isOMLXModel({ provider: "mlx-lm", id: "Qwen3.5-9B" })).toBe(true);
+  expect(
+    isOMLXModel({
+      provider: "custom-local",
+      id: "Qwen3.5-9B",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+    }),
+  ).toBe(true);
+  expect(
+    isOMLXModel({
+      provider: "custom-local",
+      id: "Qwen3.5-9B",
+      api: "openai-completions",
+      baseUrl: "http://localhost:8000/v1",
+    }),
+  ).toBe(true);
+  expect(
+    isOMLXModel({
+      provider: "llama.cpp",
+      id: "Qwen3.5-9B",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+    }),
+  ).toBe(false);
+  expect(
+    isOMLXModel({
+      provider: "localmodels-byok",
+      id: "Qwen3.5-9B",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+    }),
+  ).toBe(false);
+  expect(
+    isOMLXModel({
+      provider: "custom-local",
+      id: "Qwen3.5-9B",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:18100/v1",
+    }),
+  ).toBe(false);
+
+  expect(
+    extractRawKvUsage({
+      prompt_tokens: 4000,
+      completion_tokens: 80,
+      cache_read_input_tokens: 3200,
+      cache_creation_input_tokens: 400,
+    }),
+  ).toEqual({
+    promptTokens: 4000,
+    cacheReadTokens: 3200,
+    cacheWriteTokens: 400,
+    outputTokens: 80,
+  });
+
+  expect(
+    extractRawKvUsage({
+      prompt_cache_hit_tokens: 1800,
+      prompt_cache_miss_tokens: 200,
+      completion_tokens: 25,
+    }),
+  ).toEqual({
+    promptTokens: 2000,
+    cacheReadTokens: 1800,
+    cacheWriteTokens: 0,
+    outputTokens: 25,
+  });
+
+  expect(
+    summarizeTurnKvUsage(
+      { input: 4000, cacheRead: 0, cacheWrite: 0, output: 80 },
+      null,
+      extractRawKvUsage({
+        prompt_tokens: 4000,
+        completion_tokens: 80,
+        cache_read_input_tokens: 3600,
+        cache_creation_input_tokens: 200,
+      }),
+    ),
+  ).toEqual({
+    inputTokens: 200,
+    cacheReadTokens: 3600,
+    cacheWriteTokens: 200,
+    promptTokens: 4000,
+    outputTokens: 80,
+    kvHitRatio: 0.9,
+  });
+
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>();
+  let activeTools = ["bash", "read", "tool_search"];
+  const statuses: Array<{ key: string; text: string }> = [];
+  registerKvCacheTelemetry({
+    on: (name, handler) => handlers.set(name, handler),
+    getActiveTools: () => activeTools,
+    getAllTools: () => [
+      { name: "bash" },
+      { name: "read" },
+      { name: "tool_search", exposure: "model-only" },
+      { name: "mcp__github__pr_view", exposure: "deferred" },
+    ],
+  });
+
+  const omlxCtx = {
+    model: {
+      provider: "custom-local",
+      id: "Qwen3.5-9B-oQ4e",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+    },
+    ui: {
+      setStatus: (key: string, text: string) => statuses.push({ key, text }),
+    },
+  };
+
+  handlers.get("agent_start")!({ type: "agent_start" }, omlxCtx);
+  handlers.get("turn_start")!({ type: "turn_start", turnIndex: 0 }, omlxCtx);
+  handlers.get("before_provider_request")!(
+    { type: "before_provider_request", payload: {} },
+    omlxCtx,
+  );
+  handlers.get("message_start")!(
+    { type: "message_start", message: { role: "assistant" } },
+    omlxCtx,
+  );
+  // Mismatched provider chunk (e.g. auxiliary CacheWarmer call) must be ignored.
+  handlers.get("provider_stream_event")!(
+    {
+      type: "provider_stream_event",
+      provider: "other-provider",
+      model: "Other-Model",
+      data: {
+        usage: {
+          prompt_tokens: 9999,
+          cache_read_input_tokens: 9999,
+        },
+      },
+    },
+    omlxCtx,
+  );
+  // Matching oMLX SSE chunk carrying Anthropic-style cache_read_input_tokens +
+  // cache_creation_input_tokens that pi-ai's openai-completions parser drops.
+  handlers.get("provider_stream_event")!(
+    {
+      type: "provider_stream_event",
+      provider: "custom-local",
+      model: "Qwen3.5-9B-oQ4e",
+      data: {
+        usage: {
+          prompt_tokens: 3000,
+          completion_tokens: 55,
+          cache_read_input_tokens: 2400,
+          cache_creation_input_tokens: 300,
+        },
+      },
+    },
+    omlxCtx,
+  );
+  handlers.get("message_end")!(
+    {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider: "custom-local",
+        model: "Qwen3.5-9B-oQ4e",
+        usage: { input: 3000, cacheRead: 0, cacheWrite: 0, output: 55 },
+      },
+    },
+    omlxCtx,
+  );
+
+  // Turn 1 with prompt_tokens_details.cached_tokens + deferred external MCP tool loaded.
+  activeTools = ["bash", "read", "tool_search", "mcp__github__pr_view"];
+  handlers.get("turn_start")!({ type: "turn_start", turnIndex: 1 }, omlxCtx);
+  handlers.get("before_provider_request")!(
+    { type: "before_provider_request", payload: {} },
+    omlxCtx,
+  );
+  handlers.get("message_start")!(
+    { type: "message_start", message: { role: "assistant" } },
+    omlxCtx,
+  );
+  handlers.get("provider_stream_event")!(
+    {
+      type: "provider_stream_event",
+      provider: "custom-local",
+      model: "Qwen3.5-9B-oQ4e",
+      data: {
+        usage: {
+          prompt_tokens: 5000,
+          completion_tokens: 90,
+          prompt_tokens_details: { cached_tokens: 4500 },
+        },
+      },
+    },
+    omlxCtx,
+  );
+  handlers.get("message_end")!(
+    {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        provider: "custom-local",
+        model: "Qwen3.5-9B-oQ4e",
+        usage: { input: 5000, cacheRead: 0, cacheWrite: 0, output: 90 },
+      },
+    },
+    omlxCtx,
+  );
+
+  expect(statuses.map((entry) => entry.key)).toEqual([
+    KV_CACHE_STATUS_KEY,
+    KV_CACHE_STATUS_KEY,
+  ]);
+  expect(statuses.map((entry) => JSON.parse(entry.text))).toEqual([
+    {
+      turnIndex: 0,
+      provider: "custom-local",
+      model: "Qwen3.5-9B-oQ4e",
+      strataPinActive: false,
+      inputTokens: 300,
+      cacheReadTokens: 2400,
+      cacheWriteTokens: 300,
+      promptTokens: 3000,
+      outputTokens: 55,
+      kvHitRatio: 0.8,
+      deferredToolsLoaded: false,
+    },
+    {
+      turnIndex: 1,
+      provider: "custom-local",
+      model: "Qwen3.5-9B-oQ4e",
+      strataPinActive: false,
+      inputTokens: 500,
+      cacheReadTokens: 4500,
+      cacheWriteTokens: 0,
+      promptTokens: 5000,
+      outputTokens: 90,
+      kvHitRatio: 0.9,
+      deferredToolsLoaded: true,
+    },
+  ]);
+});
+
 it("evaluates 3-tier compaction admission and UTF-8 token estimates without mutating inputs", async () => {
   const entry = new URL("../tools/pi-mcp.mjs", import.meta.url).href;
   const {

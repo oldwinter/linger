@@ -1062,6 +1062,7 @@ func TestModelInvokeSetsPiNativeJSONSchemaOnlyForLlamaCppModels(t *testing.T) {
 		engines: map[string]string{
 			normalizedLlama: "llama.cpp",
 			"localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M": "polystrata",
+			"localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e":        "omlx",
 		},
 	}
 	d, err := newTestDaemon(t, Options{
@@ -1087,6 +1088,7 @@ func TestModelInvokeSetsPiNativeJSONSchemaOnlyForLlamaCppModels(t *testing.T) {
 	}{
 		{id: "pi-llama-legacy", runtime: "pi", model: localRunModel, want: true, wantEngine: "llama.cpp"},
 		{id: "pi-polystrata", runtime: "pi", model: "localmodels-lib-gemma-4-26b-q4-k-m/Gemma-4-26B-Q4_K_M", want: false, wantEngine: "polystrata"},
+		{id: "pi-omlx", runtime: "pi", model: "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e", want: false, wantEngine: "omlx"},
 		{id: "pi-byok", runtime: "pi", model: "localmodels-byok/vendor/model", want: false, wantEngine: ""},
 		{id: "codex-with-llama-name", runtime: "codex", model: localRunModel, want: false, wantEngine: ""},
 	}
@@ -1113,5 +1115,15 @@ func TestModelInvokeSetsPiNativeJSONSchemaOnlyForLlamaCppModels(t *testing.T) {
 	d.applyLocalModelPiProfile(&runSpec)
 	if runSpec.LocalEngine != "polystrata" {
 		t.Fatalf("applyLocalModelPiProfile LocalEngine = %q, want polystrata", runSpec.LocalEngine)
+	}
+
+	defaultRunSpec := provider.OperationSpec{
+		Provider:     "pi",
+		Model:        "",
+		DefaultModel: "localmodels-lib-omlx-qwen35-9b/Qwen3.5-9B-oQ4e",
+	}
+	d.applyLocalModelPiProfile(&defaultRunSpec)
+	if defaultRunSpec.LocalEngine != "omlx" || defaultRunSpec.Model != "" {
+		t.Fatalf("applyLocalModelPiProfile default oMLX = (engine=%q, model=%q), want (omlx, \"\")", defaultRunSpec.LocalEngine, defaultRunSpec.Model)
 	}
 }

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  KV_CACHE_STATUS_KEY,
   OMLX_CACHE_STORE_HEADER,
   OMLX_CACHE_STORE_OFF,
   createObservingCompactionFetch,
@@ -11,6 +12,7 @@ import {
   loadManagedMcpConfig,
   managedServerExposure,
   registerCompactionGuard,
+  registerKvCacheTelemetry,
   registerOMLXPrefixWarmupHooks,
   repairAndValidateToolCallInput,
   sortActiveToolNames,
@@ -1313,6 +1315,100 @@ export const TOOL_CALLING_REGRESSION_CASES = [
       assert.equal(warmupPayload.max_tokens, 1);
       assert.equal(warmupPayload.max_completion_tokens, 1);
       assert.equal("strata_pin" in warmupPayload, false);
+
+      // 5. Verify oMLX loopback :8000 / alias detection and KV cache telemetry
+      // capture from raw OpenAI-compatible SSE usage fields.
+      assert.equal(
+        isOMLXModel({
+          provider: "omlx-server",
+          id: "Qwen3.5-9B-oQ4e",
+        }),
+        true,
+      );
+      assert.equal(
+        isOMLXModel({
+          provider: "custom-local",
+          id: "Qwen3.5-9B-oQ4e",
+          api: "openai-completions",
+          baseUrl: "http://127.0.0.1:8000/v1",
+        }),
+        true,
+      );
+      const kvHandlers = new Map();
+      const kvStatuses = [];
+      registerKvCacheTelemetry({
+        on(name, handler) {
+          kvHandlers.set(name, handler);
+        },
+        getActiveTools() {
+          return ["bash", "read", "tool_search"];
+        },
+      });
+      const kvCtx = {
+        model: {
+          provider: "omlx-server",
+          id: "Qwen3.5-9B-oQ4e",
+          api: "openai-completions",
+          baseUrl: "http://127.0.0.1:8000/v1",
+        },
+        ui: {
+          setStatus(key, text) {
+            kvStatuses.push({ key, text });
+          },
+        },
+      };
+      kvHandlers.get("agent_start")({ type: "agent_start" }, kvCtx);
+      kvHandlers.get("turn_start")({ type: "turn_start", turnIndex: 0 }, kvCtx);
+      kvHandlers.get("before_provider_request")(
+        { type: "before_provider_request", payload: {} },
+        kvCtx,
+      );
+      kvHandlers.get("message_start")(
+        { type: "message_start", message: { role: "assistant" } },
+        kvCtx,
+      );
+      kvHandlers.get("provider_stream_event")(
+        {
+          type: "provider_stream_event",
+          provider: "omlx-server",
+          model: "Qwen3.5-9B-oQ4e",
+          data: {
+            usage: {
+              prompt_tokens: 4000,
+              completion_tokens: 40,
+              cache_read_input_tokens: 3400,
+            },
+          },
+        },
+        kvCtx,
+      );
+      kvHandlers.get("message_end")(
+        {
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "omlx-server",
+            model: "Qwen3.5-9B-oQ4e",
+            usage: { input: 4000, cacheRead: 0, cacheWrite: 0, output: 40 },
+          },
+        },
+        kvCtx,
+      );
+      assert.equal(kvStatuses.length, 1);
+      assert.equal(kvStatuses[0].key, KV_CACHE_STATUS_KEY);
+      assert.deepEqual(JSON.parse(kvStatuses[0].text), {
+        turnIndex: 0,
+        provider: "omlx-server",
+        model: "Qwen3.5-9B-oQ4e",
+        strataPinActive: false,
+        inputTokens: 600,
+        cacheReadTokens: 3400,
+        cacheWriteTokens: 0,
+        promptTokens: 4000,
+        outputTokens: 40,
+        kvHitRatio: 0.85,
+        deferredToolsLoaded: false,
+      });
     },
   },
 ];

@@ -343,11 +343,19 @@ func parseRuntimeIndexModel(doc rawRuntimeIndexModel) (diskModelRecord, bool) {
 	if !ok {
 		return diskModelRecord{}, false
 	}
+	rawEngine := strings.TrimSpace(doc.Engine)
+	if rawEngine == "" && piSpec != nil {
+		rawEngine = strings.TrimSpace(piSpec.Engine)
+	}
+	normalizedEngine := ""
+	if rawEngine != "" {
+		normalizedEngine = normalizeEngineName(rawEngine)
+	}
 	rec := diskModelRecord{
 		ID:         id,
 		State:      strings.TrimSpace(doc.State),
 		Pool:       strings.TrimSpace(doc.Pool),
-		Engine:     normalizeEngineName(doc.Engine),
+		Engine:     normalizedEngine,
 		BaseURL:    strings.TrimSpace(doc.BaseURL),
 		HealthURL:  strings.TrimSpace(doc.HealthURL),
 		SlotsURL:   derefString(doc.SlotsURL),
@@ -528,6 +536,7 @@ func parseDiskModelRecord(raw []byte) (diskModelRecord, bool) {
 		ID:    id,
 		State: strings.TrimSpace(doc.State),
 	}
+	hasExplicitPlanEngine := false
 	if doc.Plan != nil {
 		if doc.Plan.Endpoint != nil {
 			rec.BaseURL = strings.TrimSpace(doc.Plan.Endpoint.BaseURL)
@@ -539,6 +548,9 @@ func parseDiskModelRecord(raw []byte) (diskModelRecord, bool) {
 		if doc.Plan.Launch != nil {
 			launchRuntime = doc.Plan.Launch.Runtime
 		}
+		trimmedPlanEngine := bytes.TrimSpace(doc.Plan.Engine)
+		hasExplicitPlanEngine = (len(trimmedPlanEngine) > 0 && !bytes.Equal(trimmedPlanEngine, []byte("null"))) ||
+			strings.TrimSpace(launchRuntime) != ""
 		rec.Engine = engineFromPlan(doc.Plan.Engine, launchRuntime)
 		if doc.Plan.Placement != nil {
 			rec.Pool = strings.TrimSpace(doc.Plan.Placement.Pool)
@@ -599,6 +611,9 @@ func parseDiskModelRecord(raw []byte) (diskModelRecord, bool) {
 		return diskModelRecord{}, false
 	}
 	rec.PiSpec = piSpec
+	if piSpec != nil && strings.TrimSpace(piSpec.Engine) != "" && (!hasExplicitPlanEngine || rec.Engine == "") {
+		rec.Engine = normalizeEngineName(piSpec.Engine)
+	}
 
 	piModel := strings.TrimSpace(doc.PiModel)
 	if piModel == "" && doc.Registration != nil {
@@ -725,6 +740,27 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		if spec.APIKeyFile == "" {
 			spec.APIKeyFile = rec.APIKeyFile
 		}
+		if strings.TrimSpace(spec.Engine) == "" && rec.Engine != "" {
+			spec.Engine = rec.Engine
+		}
+		if isOMLXSpec(spec) {
+			if strings.TrimSpace(spec.Family) == "" {
+				spec.Family = DetectOMLXModelFamily(spec.Model, "")
+			}
+			if len(spec.Efforts) == 0 || strings.TrimSpace(spec.DefaultEffort) == "" {
+				ctxTokens := spec.ContextTokens
+				if ctxTokens == 0 {
+					ctxTokens = defaultLocalContext
+				}
+				profile := ResolveOMLXProfile(spec.Model, spec.Family, ctxTokens)
+				if len(spec.Efforts) == 0 {
+					spec.Efforts = slices.Clone(profile.Efforts)
+				}
+				if strings.TrimSpace(spec.DefaultEffort) == "" {
+					spec.DefaultEffort = ResolveLocalDefaultEffort(spec.Efforts, profile.DefaultEffort)
+				}
+			}
+		}
 		return spec, true
 	}
 
@@ -754,8 +790,20 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		ctxTokens = defaultLocalContext
 	}
 	efforts := rec.ReasoningEfforts
-	if len(efforts) == 0 {
-		efforts = []string{"low", "medium", "high"}
+	family := ""
+	var defaultEffort string
+	if rec.Engine == EngineOMLX || rec.Engine == EngineMLX {
+		family = DetectOMLXModelFamily(servedModel, "")
+		profile := ResolveOMLXProfile(servedModel, family, ctxTokens)
+		if len(efforts) == 0 {
+			efforts = slices.Clone(profile.Efforts)
+		}
+		defaultEffort = ResolveLocalDefaultEffort(efforts, profile.DefaultEffort)
+	} else {
+		if len(efforts) == 0 {
+			efforts = []string{"low", "medium", "high"}
+		}
+		defaultEffort = ResolveLocalDefaultEffort(efforts, "")
 	}
 	return DirectPiModelSpec{
 		Provider:      providerID,
@@ -767,8 +815,10 @@ func (rec diskModelRecord) toDirectPiSpec() (DirectPiModelSpec, bool) {
 		ContextTokens: ctxTokens,
 		Vision:        rec.Vision,
 		Efforts:       efforts,
-		DefaultEffort: ResolveLocalDefaultEffort(efforts, ""),
+		DefaultEffort: defaultEffort,
 		APIKeyFile:    rec.APIKeyFile,
+		Engine:        rec.Engine,
+		Family:        family,
 	}, true
 }
 

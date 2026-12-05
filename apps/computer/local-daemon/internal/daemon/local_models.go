@@ -375,7 +375,13 @@ func (d *Daemon) managedPiDirForModel(runtimeType, model string) (piDir, normali
 // rewrites legacy Bifrost localmodels-library/ selectors to direct form, and
 // aligns omitted or unsupported thinking levels with the loaded model's spec.
 func (d *Daemon) applyLocalModelPiProfile(spec *provider.OperationSpec) {
-	if spec == nil || spec.Provider != "pi" || spec.Model == "" {
+	if spec == nil || spec.Provider != "pi" {
+		return
+	}
+	if spec.Model == "" || spec.Model == "default" || spec.Model == "pi-default" {
+		if spec.DefaultModel != "" {
+			spec.LocalEngine = d.resolveLocalPiEngine(spec.Provider, spec.DefaultModel)
+		}
 		return
 	}
 	piDir, normalized := d.managedPiDirForModel(spec.Provider, spec.Model)

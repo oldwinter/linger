@@ -882,19 +882,38 @@ func managedPiMatchesByok(stateDir string, creds ByokCredentials, piBaseURL, piA
 		samePiModelCompat(entry.Models[0].Compat, expected.Models[0].Compat)
 }
 
-// specsFromSnapshot extracts DirectPiModelSpecs from parsed status specs or
-// falls back to synthesizing specs from loaded snapshot rows when a fixture or
-// older tool omitted pi_spec.
+// specsFromSnapshot extracts DirectPiModelSpecs from parsed status specs and
+// fills in any loaded snapshot rows that omitted pi_spec (for example older
+// tool fixtures or mixed backend snapshots), preserving oMLX/MLX engine and
+// 24 GiB family profiles.
 func specsFromSnapshot(stateDir string, snapshot wire.LocalModelsSnapshot, parsed []DirectPiModelSpec) []DirectPiModelSpec {
-	if len(parsed) > 0 {
-		return parsed
+	specs := make([]DirectPiModelSpec, 0, max(len(parsed), len(snapshot.Models)))
+	seen := make(map[string]int, len(parsed))
+	for _, spec := range parsed {
+		idx := len(specs)
+		specs = append(specs, spec)
+		if key := NormalizeLocalPiModel(spec.PiModel); key != "" {
+			seen[key] = idx
+		}
 	}
-	var specs []DirectPiModelSpec
 	for _, row := range snapshot.Models {
 		if row.State != "loaded" || row.Endpoint == nil || row.Endpoint.BaseURL == "" {
 			continue
 		}
 		normalizedPiModel := NormalizeLocalPiModel(row.PiModel)
+		if idx, exists := seen[normalizedPiModel]; exists {
+			if strings.TrimSpace(specs[idx].Engine) == "" && row.Engine != "" {
+				specs[idx].Engine = row.Engine
+			}
+			if strings.TrimSpace(specs[idx].Family) == "" {
+				if strings.TrimSpace(row.Family) != "" {
+					specs[idx].Family = strings.TrimSpace(row.Family)
+				} else if isOMLXSpec(specs[idx]) {
+					specs[idx].Family = DetectOMLXModelFamily(specs[idx].Model, row.Family)
+				}
+			}
+			continue
+		}
 		providerID, servedModel, ok := strings.Cut(normalizedPiModel, "/")
 		if !ok || providerID == "" || servedModel == "" {
 			continue
@@ -903,6 +922,16 @@ func specsFromSnapshot(stateDir string, snapshot wire.LocalModelsSnapshot, parse
 		if stateDir != "" {
 			keyFile = lookupDeployAPIKeyFile(stateDir, row.ID, row.Endpoint.BaseURL)
 		}
+		efforts := []string{"low", "medium", "high"}
+		defaultEffort := "medium"
+		family := row.Family
+		if row.Engine == EngineOMLX || row.Engine == EngineMLX {
+			family = DetectOMLXModelFamily(servedModel, row.Family)
+			profile := ResolveOMLXProfile(servedModel, family, row.ContextTokens)
+			efforts = slices.Clone(profile.Efforts)
+			defaultEffort = profile.DefaultEffort
+		}
+		seen[normalizedPiModel] = len(specs)
 		specs = append(specs, DirectPiModelSpec{
 			Provider:      providerID,
 			Model:         servedModel,
@@ -912,9 +941,11 @@ func specsFromSnapshot(stateDir string, snapshot wire.LocalModelsSnapshot, parse
 			BaseURL:       row.Endpoint.BaseURL,
 			ContextTokens: row.ContextTokens,
 			Vision:        slices.Contains(row.Capabilities, "vision"),
-			Efforts:       []string{"low", "medium", "high"},
-			DefaultEffort: "medium",
+			Efforts:       efforts,
+			DefaultEffort: defaultEffort,
 			APIKeyFile:    keyFile,
+			Engine:        row.Engine,
+			Family:        family,
 		})
 	}
 	return specs

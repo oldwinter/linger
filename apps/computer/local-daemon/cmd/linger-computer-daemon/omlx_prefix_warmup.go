@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -178,7 +179,7 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 	}
 
 	opts := native.PiOMLXWarmupOptions{
-		ContextWindow: int(target.ContextTokens),
+		ContextWindow: int(min(target.ContextTokens, uint64(math.MaxInt))),
 	}
 	for _, entry := range entries {
 		assembled := lingercontext.AssembleWarmupSystemPrompt(entry.prefix, guides)
@@ -189,7 +190,9 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		if err := os.WriteFile(instructionsPath, []byte(assembled), 0o600); err != nil {
 			return false, fmt.Errorf("write oMLX prefix warm-up instructions: %w", err)
 		}
-		if err := run(warmupCtx, profile, workDir, instructionsPath, target.PiModel, mcpConfig, opts); err != nil {
+		entryProfile := profile
+		entryProfile.TaskID = "prefix-warmup:" + entry.name
+		if err := run(warmupCtx, entryProfile, workDir, instructionsPath, target.PiModel, mcpConfig, opts); err != nil {
 			return false, err
 		}
 	}

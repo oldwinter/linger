@@ -23,6 +23,13 @@ var piStructuredOutputExtensionSource []byte
 //go:embed pi_omlx_cache_off.mjs
 var piOMLXCacheOffExtensionSource []byte
 
+// IsOMLXLocalEngine reports whether engine names a local oMLX or MLX server
+// that supports X-oMLX-Cache-Store: off cache-pollution protection.
+func IsOMLXLocalEngine(engine string) bool {
+	normalized := normalizePiLocalEngine(engine)
+	return normalized == "omlx" || normalized == "mlx"
+}
+
 // IsOMLXPiModel reports whether model names an oMLX- or MLX-backed Pi model ID.
 func IsOMLXPiModel(model string) bool {
 	lower := strings.ToLower(strings.TrimSpace(model))
@@ -33,7 +40,11 @@ func IsOMLXPiModel(model string) bool {
 	return strings.HasPrefix(lower, "localmodels-lib-omlx-") ||
 		strings.HasPrefix(lower, "localmodels-lib-mlx-") ||
 		strings.HasPrefix(lower, "omlx/") ||
-		strings.HasPrefix(lower, "mlx/")
+		strings.HasPrefix(lower, "omlx-") ||
+		strings.HasPrefix(lower, "o-mlx/") ||
+		strings.HasPrefix(lower, "o-mlx-") ||
+		strings.HasPrefix(lower, "mlx/") ||
+		strings.HasPrefix(lower, "mlx-")
 }
 
 // WritePiOMLXCacheStoreOffExtension writes a minimal Pi extension into
