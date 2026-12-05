@@ -12,6 +12,7 @@ import mark16 from "../../resources/tray/mark-16.png";
 import mark32 from "../../resources/tray/mark-32.png";
 import tile16 from "../../resources/tray/tile-16.png";
 import tile32 from "../../resources/tray/tile-32.png";
+import { IPC } from "../shared/api.js";
 import type { BundleUpdaterModule } from "./bundle-updater.js";
 import type {
   ComputerDaemonModule,
@@ -37,6 +38,7 @@ import {
   type TrayArtwork,
 } from "./tray-icon.js";
 import {
+  ACTION_CENTER_NAVIGATE_PATH,
   trayMenu,
   type TrayAction,
   type TrayMenuItem,
@@ -134,6 +136,7 @@ export class TrayModule implements Module, DesktopTrayHost {
   #ctx: ModuleContext | undefined;
   #tray: Tray | undefined;
   #unreadCount = 0;
+  #lastTitle: string | undefined;
   #started = false;
   #frame = 0;
   #animation: NodeJS.Timeout | undefined;
@@ -148,6 +151,7 @@ export class TrayModule implements Module, DesktopTrayHost {
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
     this.#started = false;
+    this.#lastTitle = undefined;
     try {
       if (headlessDisplay()) throw new Error("No display");
       this.#tray = new Tray(this.#icon());
@@ -189,6 +193,7 @@ export class TrayModule implements Module, DesktopTrayHost {
       this.#animation = undefined;
     }
     this.#frame = 0;
+    this.#lastTitle = undefined;
     this.#tray?.destroy();
     this.#tray = undefined;
     this.#icons.clear();
@@ -223,6 +228,24 @@ export class TrayModule implements Module, DesktopTrayHost {
 
   #status() {
     return this.#ctx!.get<StatusModule>("Status").current();
+  }
+
+  // Shows the active running task count beside the macOS menu bar icon.
+  #applyTitle(): void {
+    if (!this.#tray || process.platform !== "darwin") return;
+    if (typeof this.#tray.setTitle !== "function") return;
+    const status = this.#status();
+    const title =
+      status.tone === "busy" && status.running > 0
+        ? String(status.running)
+        : "";
+    if (title === this.#lastTitle) return;
+    this.#lastTitle = title;
+    if (title) {
+      this.#tray.setTitle(title, { fontType: "monospacedDigit" });
+    } else {
+      this.#tray.setTitle("");
+    }
   }
 
   // The status stays in the tooltip; the count is appended while there is one.
@@ -267,6 +290,7 @@ export class TrayModule implements Module, DesktopTrayHost {
     }
     if (!this.#tray) return;
     this.#tray.setImage(this.#icon());
+    this.#applyTitle();
     this.#applyToolTip();
     this.#tray.setContextMenu(this.#menu());
   }
@@ -381,6 +405,19 @@ export class TrayModule implements Module, DesktopTrayHost {
     windows?.show();
   }
 
+  #openActionCenter(): void {
+    this.#openApp();
+    const windows = this.#optional<WindowManagerModule>("WindowManager");
+    if (typeof windows?.navigate === "function") {
+      windows.navigate(ACTION_CENTER_NAVIGATE_PATH);
+      return;
+    }
+    const contents = windows?.webContents?.();
+    if (contents && !contents.isDestroyed?.()) {
+      contents.send(IPC.windowNavigate, ACTION_CENTER_NAVIGATE_PATH);
+    }
+  }
+
   #run(action: TrayAction, app?: ComputerUseApp): void {
     const ctx = this.#ctx!;
     switch (action) {
@@ -391,6 +428,9 @@ export class TrayModule implements Module, DesktopTrayHost {
         break;
       case "open":
         this.#openApp();
+        break;
+      case "open-action-center":
+        this.#openActionCenter();
         break;
       case "quick-note":
         ctx.get<QuickNoteModule>("QuickNote").show();

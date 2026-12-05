@@ -18,6 +18,7 @@ export const appMenuMessages = defineMessages("appMenu", {
   delete: "Delete",
   selectAll: "Select All",
   view: "View",
+  actionCenter: "Action Center",
   reload: "Reload",
   actualSize: "Actual Size",
   zoomIn: "Zoom In",

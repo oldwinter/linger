@@ -14,7 +14,10 @@ import type { Module, ModuleContext } from "./modules.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { QuickNoteModule } from "./quick-note.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
-import type { TrayUpdateState } from "./tray-menu.js";
+import {
+  ACTION_CENTER_NAVIGATE_PATH,
+  type TrayUpdateState,
+} from "./tray-menu.js";
 import { trayMessages as tm } from "./tray.messages.js";
 import {
   installDesktopUpdate,
@@ -27,6 +30,7 @@ import type { WindowManagerModule } from "./window-manager.js";
 
 export interface AppMenuActions {
   readonly openSettings?: () => void;
+  readonly openActionCenter?: () => void;
   readonly showMainWindow?: () => void;
   readonly checkForUpdates: () => void;
   readonly installUpdate: () => void;
@@ -211,6 +215,13 @@ export function buildMacAppMenuTemplate({
     {
       label: t(am.view),
       submenu: [
+        // Cmd/Ctrl+. stays owned by the web renderer's Action Center shortcut
+        // so NSMenu does not steal it from editable fields or shortcut rehearsal.
+        {
+          label: t(am.actionCenter),
+          click: () => actions.openActionCenter?.(),
+        },
+        { type: "separator" },
         { role: "reload", label: t(am.reload) },
         { type: "separator" },
         { role: "resetZoom", label: t(am.actualSize) },
@@ -321,13 +332,25 @@ export class AppMenuModule implements Module {
     this.#options.focusApp?.();
   }
 
-  #openSettings(): void {
+  #navigate(targetPath: string): void {
     this.#showMainWindow();
-    const contents =
-      this.#optional<WindowManagerModule>("WindowManager")?.webContents();
-    if (contents && !contents.isDestroyed?.()) {
-      contents.send(IPC.windowNavigate, "/settings");
+    const windows = this.#optional<WindowManagerModule>("WindowManager");
+    if (typeof windows?.navigate === "function") {
+      windows.navigate(targetPath);
+      return;
     }
+    const contents = windows?.webContents?.();
+    if (contents && !contents.isDestroyed?.()) {
+      contents.send(IPC.windowNavigate, targetPath);
+    }
+  }
+
+  #openSettings(): void {
+    this.#navigate("/settings");
+  }
+
+  #openActionCenter(): void {
+    this.#navigate(ACTION_CENTER_NAVIGATE_PATH);
   }
 
   #refresh(): void {
@@ -355,6 +378,7 @@ export class AppMenuModule implements Module {
         : DEFAULT_QUICK_NOTE_ACCELERATOR,
       actions: {
         openSettings: () => this.#openSettings(),
+        openActionCenter: () => this.#openActionCenter(),
         showMainWindow: () => this.#showMainWindow(),
         checkForUpdates: () => {
           void updater.check();

@@ -5,6 +5,8 @@ import type { StatusSummary } from "./status.js";
 import { trayMessages as m } from "./tray.messages.js";
 import type { AnnouncedUpdate, UpdateState } from "./updater.js";
 
+export const ACTION_CENTER_NAVIGATE_PATH = "/__action-center";
+
 export type TrayUpdateState = UpdateState & {
   readonly scope?: UpdateScope;
 };
@@ -12,6 +14,7 @@ export type TrayUpdateState = UpdateState & {
 export type TrayAction =
   | "enroll"
   | "open"
+  | "open-action-center"
   | "quick-note"
   | "mobile-companion"
   | "toggle-prevent-sleep"
@@ -59,53 +62,75 @@ export interface TrayMenuState {
 export const trayMenu = (
   state: TrayMenuState,
   t: Translate,
-): TrayMenuItem[] => [
-  { kind: "label", label: state.status.label },
-  ...computerUseItems(state.computerUseApps, t),
-  ...updateItems(state.update, t),
-  { kind: "separator" },
-  { kind: "action", action: "open", label: t(m.open) },
-  // Capture without opening the app.
-  { kind: "action", action: "quick-note", label: t(m.newNote) },
-  // Reconnecting re-enrolls the same computer, e.g. after its credential
-  // was rejected or the server moved.
-  {
-    kind: "action",
-    action: "enroll",
-    label: state.enrolled ? t(m.reconnect) : t(m.connect),
-  },
-  {
-    kind: "action",
-    action: "toggle-prevent-sleep",
-    label: t(m.preventSleep),
-    checked: state.preventSleep,
-  },
-  {
-    kind: "action",
-    action: "mobile-companion",
-    label: t(m.mobileCompanion),
-  },
-  { kind: "separator" },
-  // What to send when something goes wrong.
-  { kind: "action", action: "show-logs", label: t(m.showLogs) },
-  {
-    kind: "action",
-    action: "save-diagnostics",
-    label: t(m.saveDiagnostics),
-  },
-  ...(state.canSendDiagnostics
-    ? [
-        {
-          kind: "action" as const,
-          action: "send-diagnostics" as const,
-          label: t(m.sendDiagnostics),
-        },
-      ]
-    : []),
-  { kind: "separator" },
-  // Tasks run in the app, so quitting takes the computer offline.
-  { kind: "action", action: "quit", label: t(m.quit) },
-];
+): TrayMenuItem[] => {
+  const hasRunningTasks =
+    state.status.tone === "busy" && state.status.running > 0;
+  return [
+    { kind: "label", label: state.status.label },
+    ...(hasRunningTasks
+      ? [
+          {
+            kind: "action" as const,
+            action: "open-action-center" as const,
+            label: t(m.viewRunningTasks, { count: state.status.running }),
+          },
+        ]
+      : []),
+    ...computerUseItems(state.computerUseApps, t),
+    ...updateItems(state.update, t),
+    { kind: "separator" },
+    { kind: "action", action: "open", label: t(m.open) },
+    // Capture without opening the app.
+    { kind: "action", action: "quick-note", label: t(m.newNote) },
+    ...(!hasRunningTasks && state.enrolled && state.status.tone !== "setup"
+      ? [
+          {
+            kind: "action" as const,
+            action: "open-action-center" as const,
+            label: t(m.actionCenter),
+          },
+        ]
+      : []),
+    // Reconnecting re-enrolls the same computer, e.g. after its credential
+    // was rejected or the server moved.
+    {
+      kind: "action",
+      action: "enroll",
+      label: state.enrolled ? t(m.reconnect) : t(m.connect),
+    },
+    {
+      kind: "action",
+      action: "toggle-prevent-sleep",
+      label: t(m.preventSleep),
+      checked: state.preventSleep,
+    },
+    {
+      kind: "action",
+      action: "mobile-companion",
+      label: t(m.mobileCompanion),
+    },
+    { kind: "separator" },
+    // What to send when something goes wrong.
+    { kind: "action", action: "show-logs", label: t(m.showLogs) },
+    {
+      kind: "action",
+      action: "save-diagnostics",
+      label: t(m.saveDiagnostics),
+    },
+    ...(state.canSendDiagnostics
+      ? [
+          {
+            kind: "action" as const,
+            action: "send-diagnostics" as const,
+            label: t(m.sendDiagnostics),
+          },
+        ]
+      : []),
+    { kind: "separator" },
+    // Tasks run in the app, so quitting takes the computer offline.
+    { kind: "action", action: "quit", label: t(m.quit) },
+  ];
+};
 
 // Long native errors would stretch the menu; the log has the full text.
 const REASON_LENGTH = 80;
