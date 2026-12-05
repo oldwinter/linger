@@ -11,12 +11,12 @@ This harness never targets host desktop instances (`127.0.0.1:3000`, default por
 
 ## Launch
 
-Prepare the evidence directory outside the per-run scratch `run_dir` (for example `/tmp/linger-verify-evidence-<id>` when `$TMPDIR` is `/var/folders/...`, or a distinct `/tmp/...-evidence` path), launch the stack, and record the JSON output:
+Prepare the evidence directory outside the per-run scratch `run_dir` (for example `/tmp/linger-verify-evidence-<id>` when `$TMPDIR` is `/var/folders/...`, or a distinct `/tmp/...-evidence` path), launch the stack, and record the JSON output. In environments where `$TMPDIR` contains spaces or long paths (such as macOS `"Application Support"` sandboxes), prefix `verify-linger.mjs` commands with `TMPDIR=/tmp` so Unix domain socket paths stay short and space-free:
 
 ```bash
 EVIDENCE_DIR="/tmp/linger-verify-evidence-<id>"
 mkdir -p "$EVIDENCE_DIR"
-./.agents/skills/verify/scripts/verify-linger.mjs up \
+TMPDIR=/tmp ./.agents/skills/verify/scripts/verify-linger.mjs up \
   --run-id "<id>" \
   --evidence-dir "$EVIDENCE_DIR" \
   > "$EVIDENCE_DIR/up.json"
@@ -26,10 +26,10 @@ mkdir -p "$EVIDENCE_DIR"
 
 Options for `up`:
 
-- `--live-provider`: use the local Codex binary directly instead of the default `codex-app-server-fixture` stand-in (note: omit only when Runner Gateway `RuntimeDiagnostics` supports all discovered runtimes; fixture mode scopes `enabled_runtimes: ["codex"]`).
+- `--live-provider`: use the local runtime binaries directly instead of the default `codex-app-server-fixture` stand-in (fixture mode scopes `enabled_runtimes: ["codex"]`; Runner Gateway `RuntimeDiagnostics` and public `LocalComputer.runtimes` support all 8 local runtimes).
 - `--browser-backend <auto|agent-browser|playwright>`: choose the browser driver (default `auto`: uses `agent-browser` when on `PATH`, otherwise falls back to [playwright-browser-session.mjs](scripts/playwright-browser-session.mjs) backed by the workspace's `@playwright/test`).
 - Stand-in boundary: default mode runs the Vite dev server instead of the production static-host container and substitutes `codex-app-server-fixture` (scoped to `enabled_runtimes: ["codex"]`, which ends its turn with `"fixture complete"` without running `teamhub message send` into the Room timeline, so `room-reply-guard` terminates Room runs with `agent_local_runs.status = 'failed'` and `terminal.failure.code = 'reply_not_sent'`, rendering an inline timeline pill `.room-notice-row[role="alert"]` reading `"<Agent>: Couldn't finish. It finished without replying. Ask again. Details"` while unmounting `[data-testid="agent-streaming-status-dock"]`). Pass `--live-provider` when testing real agent replies or live model behavior.
-- No-backend Web shell smoke: unreachable TeamHub recovery (`"Can't reach LingerX"`, loopback `"Local service isn't responding"`, auto-retry countdown, and `Connection diagnostics`) cannot be reached while the isolated stack's TeamHub is healthy; verify those states via `apps/web/src/app/route-error-surfaces.test.tsx` (`pnpm --filter @linger/web test -- src/app/route-error-surfaces.test.tsx`). (`tests/web-smoke.e2e.ts` / `pnpm test:e2e:smoke` covers pre-auth `/login` smoke without a backend, though its `"Linger"` / `/shared-documents` assertions lag behind the `LingerX` rebrand and removal of public document link sharing.)
+- No-backend Web shell smoke: unreachable TeamHub recovery (`"Can't reach LingerX"`, loopback 502/503/504 `"Local service isn't responding"`, `HEAD /readyz` -> `GET /v0/me` auto-retry countdown, and `Connection diagnostics`) cannot be reached while the isolated stack's TeamHub is healthy; verify those states via `apps/web/src/app/route-error-surfaces.test.tsx` (`pnpm --filter @linger/web test src/app/route-error-surfaces.test.tsx` — omit `--`, which under pnpm v11 runs the entire web test suite). (`tests/web-smoke.e2e.ts` / `pnpm test:e2e:smoke` covers pre-auth `/login` smoke without a backend, though its `"Linger"` / `/shared-documents` assertions lag behind the `LingerX` rebrand and removal of public document link sharing.)
 
 ## Doctor
 
