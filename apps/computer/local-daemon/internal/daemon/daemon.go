@@ -94,6 +94,10 @@ type Options struct {
 	// LocalTts runs localmodels tts actions and loopback TTS synthesis; nil
 	// refuses each with TOOL_NOT_INSTALLED.
 	LocalTts LocalTtsLibrary
+	// LocalMedia manages 24 GiB unified memory multimodal arbitration and the
+	// loopback HTTP mflux image generation gateway. When nil and StateDirectory
+	// or LocalModels is set, Daemon initializes a default instance automatically.
+	LocalMedia *LocalMediaService
 	// ModelSource inspects, tests and switches the Computer's active model source.
 	ModelSource ModelSourceManager
 	// DownloadSourceFile is runtime/region.json. Empty disables download-source commands.
@@ -307,6 +311,7 @@ type Daemon struct {
 	localModels        LocalModelLibrary
 	localSpeech        LocalSpeechLibrary
 	localTts           LocalTtsLibrary
+	localMedia         *LocalMediaService
 	modelSource        ModelSourceManager
 	systemTelemetry    SystemTelemetryProvider
 	localAiControl     *LocalAiController
@@ -457,6 +462,7 @@ func New(options Options) (*Daemon, error) {
 		localModels:           options.LocalModels,
 		localSpeech:           options.LocalSpeech,
 		localTts:              options.LocalTts,
+		localMedia:            resolveDefaultLocalMedia(options.LocalMedia, options.StateDirectory, options.LocalModels),
 		ttsStreams:            make(map[string]*ttsStreamEntry),
 		modelSource:           options.ModelSource,
 		downloadSourceFile:    options.DownloadSourceFile,
@@ -507,7 +513,28 @@ func New(options Options) (*Daemon, error) {
 			go d.PublishSubscriptionPool(snapshot)
 		})
 	}
+	if d.localAiControl != nil && d.localMedia != nil {
+		d.localAiControl.SetLocalMedia(d.localMedia)
+	}
 	return d, nil
+}
+
+// LocalMedia exposes the Daemon's multimodal memory arbiter and loopback local
+// media gateway service, or nil when disabled.
+func (d *Daemon) LocalMedia() *LocalMediaService {
+	if d == nil {
+		return nil
+	}
+	return d.localMedia
+}
+
+// LocalMediaGatewayURL returns the active loopback URL of the local media HTTP
+// gateway, or empty if not running.
+func (d *Daemon) LocalMediaGatewayURL() string {
+	if d == nil || d.localMedia == nil {
+		return ""
+	}
+	return d.localMedia.GatewayURL()
 }
 
 // Run loads or creates the Daemon Identity and keeps the Gateway stream
@@ -516,7 +543,17 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if base := d.operationTempBase(); base != "" {
 		native.ConfigureAntigravityHookTempBase(base)
 	}
+	if d.localMedia != nil && d.stateDirectory != "" {
+		if mediaErr := d.localMedia.Start(); mediaErr != nil {
+			slog.Warn("local_media.gateway_start_failed", "error", mediaErr)
+		}
+	}
 	defer func() {
+		if d.localMedia != nil {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = d.localMedia.Close(closeCtx)
+			closeCancel()
+		}
 		_, _ = native.StopAllParkedResidents()
 		_ = native.CloseAntigravitySharedHookEndpoint()
 		if d.stateDirectory != "" {

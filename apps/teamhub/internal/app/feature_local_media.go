@@ -1,0 +1,338 @@
+package app
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/localmedia"
+	agentapi "github.com/simplexai-labs/linger/contracts-go/teamhubagentapi"
+)
+
+const localMediaMaxMultipartBytes = 20 << 20
+
+// registerLocalMedia initializes the local multimodal media relay service.
+func (a *App) registerLocalMedia(cfg config.Config, deps Deps) {
+	if deps.LocalMedia != nil {
+		a.localMedia = deps.LocalMedia
+		return
+	}
+	a.localMedia = localmedia.NewService(localmedia.Config{
+		GatewayURL:            cfg.LocalMedia.GatewayURL,
+		GatewayToken:          cfg.LocalMedia.GatewayToken,
+		GatewayDescriptorFile: cfg.LocalMedia.GatewayDescriptorFile,
+	})
+}
+
+// registerLocalMediaRoutes mounts the authenticated Agent API routes for zero-cost
+// local image generation backed by the co-located Local Computer Daemon.
+func (a *App) registerLocalMediaRoutes(engine *gin.Engine) {
+	engine.POST(
+		"/api/agent/v1/computer/local-media/models",
+		a.agentAPITarget,
+		a.listAgentLocalMediaModels,
+	)
+	engine.POST(
+		"/api/agent/v1/computer/local-media/images/generations",
+		a.agentAPITarget,
+		a.generateAgentLocalMediaImage,
+	)
+	engine.POST(
+		"/api/agent/v1/computer/local-media/jobs/:jobId",
+		a.agentAPITarget,
+		a.getAgentLocalMediaJob,
+	)
+	engine.GET(
+		"/api/agent/v1/computer/local-media/artifacts/:artifactId",
+		a.agentAPITarget,
+		a.downloadAgentLocalMediaArtifact,
+	)
+}
+
+func (a *App) localMediaService() *localmedia.Service {
+	if a.localMedia != nil {
+		return a.localMedia
+	}
+	return localmedia.NewService(localmedia.Config{})
+}
+
+func (a *App) authorizeLocalMediaAgent(c *gin.Context) (agentauth.Authorization, localmedia.OwnerScope, bool) {
+	token, ok := a.agentCommandBearer(c)
+	if !ok {
+		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
+	}
+	ctx := c.Request.Context()
+	if a.agentAuth == nil {
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, agentapi.AgentApiErrorCodeDependencyUnavailable, "Local media authorization is unavailable")
+		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
+	}
+	auth, err := a.agentAuth.Authorize(ctx, token, "generate_local_media")
+	if a.writeAgentAuthError(c, "generate local media", err) {
+		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
+	}
+	if auth.Principal == nil {
+		a.writeAgentAPIError(c, http.StatusForbidden, agentapi.AgentApiErrorCodeForbidden, "Local media generation requires an Agent identity")
+		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
+	}
+	computerID, ownerID, placeErr := a.resolveLocalMediaPlacement(ctx, auth.TenantID, auth.AgentActorID)
+	if errors.Is(placeErr, pgx.ErrNoRows) || (placeErr == nil && auth.UserArtifactOwnerActorID != "" && ownerID != auth.UserArtifactOwnerActorID) {
+		a.writeAgentAPIError(c, http.StatusForbidden, agentapi.AgentApiErrorCodeOperationForbidden, "Agent is not placed on an authorized owner Local Computer")
+		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
+	}
+	if placeErr != nil {
+		a.logger.Error("read local media agent placement", "error", placeErr)
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, agentapi.AgentApiErrorCodeDependencyUnavailable, "Local media generation is temporarily unavailable")
+		return agentauth.Authorization{}, localmedia.OwnerScope{}, false
+	}
+	scope := localmedia.OwnerScope{
+		TenantID:   auth.TenantID,
+		AgentID:    auth.AgentID,
+		ComputerID: computerID,
+	}
+	return auth, scope, true
+}
+
+func (a *App) resolveLocalMediaPlacement(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error) {
+	if a.localMediaPlacement != nil {
+		return a.localMediaPlacement(ctx, tenantID, agentActorID)
+	}
+	if a.agents == nil {
+		return "", "", pgx.ErrNoRows
+	}
+	return a.agents.LocalComputerPlacement(ctx, tenantID, agentActorID)
+}
+
+type agentLocalMediaModelsRequest struct {
+	Model string `json:"model,omitempty"`
+}
+
+func (a *App) listAgentLocalMediaModels(c *gin.Context) {
+	if _, _, ok := a.authorizeLocalMediaAgent(c); !ok {
+		return
+	}
+	var req agentLocalMediaModelsRequest
+	if c.Request.Body != nil && c.Request.ContentLength != 0 {
+		if !a.decodeAgentRequest(c, &req) {
+			return
+		}
+	}
+	result, err := a.localMediaService().ListModels(c.Request.Context(), req.Model)
+	if err != nil {
+		a.writeLocalMediaError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, result)
+}
+
+type agentLocalMediaGenerateRequest struct {
+	Model                string   `json:"model,omitempty"`
+	Prompt               string   `json:"prompt"`
+	NegativePrompt       string   `json:"negative_prompt,omitempty"`
+	Width                int      `json:"width,omitempty"`
+	Height               int      `json:"height,omitempty"`
+	Steps                int      `json:"steps,omitempty"`
+	Guidance             *float64 `json:"guidance,omitempty"`
+	Seed                 *int64   `json:"seed,omitempty"`
+	ReferenceImageBase64 string   `json:"reference_image_base64,omitempty"`
+	DisallowSoftYield    bool     `json:"disallow_soft_yield,omitempty"`
+}
+
+func (a *App) generateAgentLocalMediaImage(c *gin.Context) {
+	_, scope, ok := a.authorizeLocalMediaAgent(c)
+	if !ok {
+		return
+	}
+	req, parseOK := a.decodeLocalMediaGenerateRequest(c)
+	if !parseOK {
+		return
+	}
+	job, err := a.localMediaService().GenerateImage(c.Request.Context(), scope, req)
+	if err != nil {
+		a.writeLocalMediaError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, job)
+}
+
+func (a *App) getAgentLocalMediaJob(c *gin.Context) {
+	_, scope, ok := a.authorizeLocalMediaAgent(c)
+	if !ok {
+		return
+	}
+	jobID := strings.TrimSpace(c.Param("jobId"))
+	job, err := a.localMediaService().GetJob(c.Request.Context(), scope, jobID)
+	if err != nil {
+		a.writeLocalMediaError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, job)
+}
+
+func (a *App) downloadAgentLocalMediaArtifact(c *gin.Context) {
+	_, scope, ok := a.authorizeLocalMediaAgent(c)
+	if !ok {
+		return
+	}
+	artifactID := strings.TrimSpace(c.Param("artifactId"))
+	payload, err := a.localMediaService().DownloadArtifact(c.Request.Context(), scope, artifactID)
+	if err != nil {
+		a.writeLocalMediaError(c, err)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("Content-Length", strconv.Itoa(len(payload.Data)))
+	c.Data(http.StatusOK, payload.ContentType, payload.Data)
+}
+
+func (a *App) decodeLocalMediaGenerateRequest(c *gin.Context) (localmedia.GenerateImageRequest, bool) {
+	if strings.EqualFold(c.ContentType(), "multipart/form-data") {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, localMediaMaxMultipartBytes)
+		mr, err := c.Request.MultipartReader()
+		if err != nil {
+			a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Multipart local image generation request is invalid or exceeds the 20 MiB limit")
+			return localmedia.GenerateImageRequest{}, false
+		}
+		var req localmedia.GenerateImageRequest
+		for {
+			part, nextErr := mr.NextPart()
+			if errors.Is(nextErr, io.EOF) {
+				break
+			}
+			if nextErr != nil {
+				a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Multipart local image generation request is invalid or exceeds the 20 MiB limit")
+				return localmedia.GenerateImageRequest{}, false
+			}
+			name := part.FormName()
+			if name == "image" {
+				raw, readErr := io.ReadAll(io.LimitReader(part, localmedia.MaxReferenceImageBytes+1))
+				_ = part.Close()
+				if readErr != nil || len(raw) > localmedia.MaxReferenceImageBytes {
+					a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Reference image exceeds the 16 MiB limit")
+					return localmedia.GenerateImageRequest{}, false
+				}
+				req.ReferenceImageBytes = raw
+				continue
+			}
+			rawVal, readErr := io.ReadAll(io.LimitReader(part, localmedia.MaxPromptLength+1))
+			_ = part.Close()
+			if readErr != nil || len(rawVal) > localmedia.MaxPromptLength {
+				a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "Multipart form field exceeds the allowed size limit")
+				return localmedia.GenerateImageRequest{}, false
+			}
+			val := strings.TrimSpace(string(rawVal))
+			switch name {
+			case "model":
+				req.Model = val
+			case "prompt":
+				req.Prompt = string(rawVal)
+			case "negative_prompt":
+				req.NegativePrompt = string(rawVal)
+			case "width":
+				if val != "" {
+					v, convErr := strconv.Atoi(val)
+					if convErr != nil {
+						a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "width must be an integer")
+						return localmedia.GenerateImageRequest{}, false
+					}
+					req.Width = v
+				}
+			case "height":
+				if val != "" {
+					v, convErr := strconv.Atoi(val)
+					if convErr != nil {
+						a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "height must be an integer")
+						return localmedia.GenerateImageRequest{}, false
+					}
+					req.Height = v
+				}
+			case "steps":
+				if val != "" {
+					v, convErr := strconv.Atoi(val)
+					if convErr != nil {
+						a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "steps must be an integer")
+						return localmedia.GenerateImageRequest{}, false
+					}
+					req.Steps = v
+				}
+			case "guidance":
+				if val != "" {
+					v, convErr := strconv.ParseFloat(val, 64)
+					if convErr != nil {
+						a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "guidance must be a number")
+						return localmedia.GenerateImageRequest{}, false
+					}
+					req.Guidance = &v
+				}
+			case "seed":
+				if val != "" {
+					v, convErr := strconv.ParseInt(val, 10, 64)
+					if convErr != nil {
+						a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "seed must be an integer")
+						return localmedia.GenerateImageRequest{}, false
+					}
+					req.Seed = &v
+				}
+			}
+		}
+		return req, true
+	}
+
+	var body agentLocalMediaGenerateRequest
+	if !a.decodeAgentRequest(c, &body) {
+		return localmedia.GenerateImageRequest{}, false
+	}
+	var refBytes []byte
+	if b64 := strings.TrimSpace(body.ReferenceImageBase64); b64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, "reference_image_base64 must be valid base64")
+			return localmedia.GenerateImageRequest{}, false
+		}
+		refBytes = decoded
+	}
+	return localmedia.GenerateImageRequest{
+		Model:               body.Model,
+		Prompt:              body.Prompt,
+		NegativePrompt:      body.NegativePrompt,
+		Width:               body.Width,
+		Height:              body.Height,
+		Steps:               body.Steps,
+		Guidance:            body.Guidance,
+		Seed:                body.Seed,
+		ReferenceImageBytes: refBytes,
+		DisallowSoftYield:   body.DisallowSoftYield,
+	}, true
+}
+
+func (a *App) writeLocalMediaError(c *gin.Context, err error) {
+	var upstream *localmedia.UpstreamError
+	msg := err.Error()
+	if errors.As(err, &upstream) && strings.TrimSpace(upstream.Message) != "" {
+		msg = upstream.Message
+	}
+	switch {
+	case errors.Is(err, localmedia.ErrInvalidInput):
+		a.writeAgentAPIError(c, http.StatusBadRequest, agentapi.AgentApiErrorCodeInvalidInput, msg)
+	case errors.Is(err, localmedia.ErrNotFound):
+		a.writeAgentAPIError(c, http.StatusNotFound, agentapi.AgentApiErrorCodeNotFound, "Local media resource was not found")
+	case errors.Is(err, localmedia.ErrBudgetExceeded):
+		a.writeAgentAPIError(c, http.StatusConflict, agentapi.AgentApiErrorCodeOperationForbidden, msg)
+	case errors.Is(err, localmedia.ErrNotInstalled), errors.Is(err, localmedia.ErrUnavailable):
+		a.writeAgentAPIError(c, http.StatusServiceUnavailable, agentapi.AgentApiErrorCodeDependencyUnavailable, msg)
+	default:
+		a.logger.Warn("local media relay failed", "error", err)
+		a.writeAgentAPIError(c, http.StatusBadGateway, agentapi.AgentApiErrorCodeDependencyUnavailable, msg)
+	}
+}

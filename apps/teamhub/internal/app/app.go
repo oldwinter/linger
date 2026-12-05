@@ -46,6 +46,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localailab"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/localidentity"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/localmedia"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mailcanvas"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/mcpcontext"
@@ -190,6 +191,8 @@ type App struct {
 	pairedPhones                   *pairedphone.Service
 	benchmarkHandler               *benchmark.Handler
 	localAiLab                     *localailab.Service
+	localMedia                     *localmedia.Service
+	localMediaPlacement            func(ctx context.Context, tenantID, agentActorID string) (computerID, ownerID string, err error)
 	mobileEnabled                  bool
 	mobileGateway                  *mobilegateway.Gateway
 	mobileRelays                   *mobilerelay.Service
@@ -252,6 +255,8 @@ type Deps struct {
 	// SubscriptionPoolSyncPusher delivers authoritative subscription profile
 	// snapshots from TeamHub to connected Local Computer Daemons.
 	SubscriptionPoolSyncPusher subscriptionpool.SyncPusher
+	// LocalMedia overrides the local multimodal image generation relay service.
+	LocalMedia *localmedia.Service
 	// RealtimeBroker lets a test watch committed-event wakes.
 	RealtimeBroker *realtime.Broker
 	// QueryTracer observes TeamHub database queries.
@@ -586,6 +591,7 @@ func (a *App) registerFeatures(ctx context.Context, cfg config.Config, deps Deps
 	a.registerTasks()
 	a.registerLookAround(cfg, deps)
 	a.registerSubscriptionAccounts(cfg, deps)
+	a.registerLocalMedia(cfg, deps)
 	a.registerPersonalData(cfg, deps, core.models)
 	if err := a.registerProactive(cfg, deps); err != nil {
 		return err
@@ -1125,6 +1131,7 @@ func (a *App) routes() *gin.Engine {
 	engine.GET("/v0/document-previews/:token/*previewPath", a.serveDocumentPreview)
 	engine.HEAD("/v0/document-previews/:token/*previewPath", a.headDocumentPreview)
 	a.registerInternalSubscriptionSyncRoutes(engine)
+	a.registerLocalMediaRoutes(engine)
 	a.registerContractRoutes(engine)
 	return engine
 }

@@ -1,0 +1,392 @@
+import path from "node:path";
+import { readConnectorFile, saveConnectorBytes } from "./connector-files.js";
+import { displayText } from "./display-text.js";
+import { savedFiles, type GenerationProvider } from "./connector-media.js";
+import {
+  optionalFields,
+  record,
+  requiredString,
+  type ConnectorRuntime,
+  type Json,
+} from "./connector-runtime.js";
+import { array, id, rootSchema, str } from "./connector-schemas.js";
+import { CliError } from "./errors.js";
+import { readBounded } from "./http-client.js";
+
+export const LOCAL_DEFAULT_IMAGE_MODEL = "flux2-klein-4b";
+export const LOCAL_SUPPORTED_IMAGE_MODELS = [
+  "flux2-klein-4b",
+  "z-image-turbo",
+] as const;
+
+const MAX_LOCAL_REFERENCE_BYTES = 16 * 1024 * 1024;
+const MAX_LOCAL_ARTIFACT_BYTES = 20 * 1024 * 1024;
+
+const ALLOWED_LOCAL_PARAMETER_KEYS = new Set([
+  "prompt",
+  "negative_prompt",
+  "width",
+  "height",
+  "steps",
+  "guidance",
+  "seed",
+  "disallow_soft_yield",
+]);
+
+const localImageOutput = rootSchema(
+  {
+    requestId: id,
+    model: id,
+    status: { enum: ["queued", "running", "completed", "failed"] },
+    width: { type: "integer", minimum: 1 },
+    height: { type: "integer", minimum: 1 },
+    steps: { type: "integer", minimum: 1 },
+    seed: { type: "integer", minimum: 0 },
+    sizeBytes: { type: "integer", minimum: 0 },
+    sha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+    contentType: str,
+    artifactPath: str,
+    arbiterStrategy: { enum: ["coexist", "soft_yield", "exclusive_lease"] },
+    yieldedModels: array(str),
+    yieldReason: str,
+    durationMs: { type: "integer", minimum: 0 },
+    error: str,
+    files: savedFiles,
+    nextCommand: str,
+    warning: str,
+  },
+  ["requestId", "model", "status"],
+);
+
+export const localGeneration: GenerationProvider = {
+  outputSchema: localImageOutput,
+  bindings: () => [],
+  execute: executeLocal,
+};
+
+const mimeExtensions: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+};
+
+function extensionWarning(
+  output: string,
+  contentType: string,
+): string | undefined {
+  const actual = mimeExtensions[contentType.toLowerCase()];
+  if (!actual) return undefined;
+  const named = path
+    .extname(output)
+    .slice(1)
+    .toLowerCase()
+    .replace(/^jpeg$/u, "jpg");
+  if (named === actual) return undefined;
+  return `The file holds ${actual} data but ${named ? `is named .${named}` : "has no extension"}; rename it to end in .${actual} before opening or sharing it.`;
+}
+
+function localResumeCommand(input: Json, requestId: string): string {
+  const quote = (value: unknown) =>
+    `'${String(value).replaceAll("'", "'\\''")}'`;
+  return [
+    `teamhub ${input.type as string}-gen --provider local --model ${input.model as string}`,
+    `--job ${quote(requestId)}`,
+    ...(input.output === undefined ? [] : [`--output ${quote(input.output)}`]),
+  ].join(" ");
+}
+
+async function readJsonBody(response: Response): Promise<Json> {
+  const text = await response.text();
+  try {
+    return record(JSON.parse(text), "local media response");
+  } catch {
+    throw new CliError(
+      "incomplete_response",
+      "The local media response was not valid JSON.",
+    );
+  }
+}
+
+async function listLocalModels(
+  input: Json,
+  runtime: ConnectorRuntime,
+): Promise<Json> {
+  const response = await runtime.context.client.request(
+    "/api/agent/v1/computer/local-media/models",
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(
+        input.model === undefined ? {} : { model: input.model },
+      ),
+    },
+  );
+  const data = await readJsonBody(response);
+  const rawModels = Array.isArray(data.models) ? data.models : [];
+  const models = rawModels.map((item) => {
+    const row = record(item, "local model preset");
+    return optionalFields({
+      modelId: requiredString(row.model_id, "local model ID"),
+      name: typeof row.name === "string" ? row.name : undefined,
+      outputType:
+        row.output_type === "image" || row.output_type === "video"
+          ? row.output_type
+          : "image",
+      description:
+        typeof row.description === "string" ? row.description : undefined,
+      price: {
+        unitPrice: typeof row.unit_price === "number" ? row.unit_price : 0,
+        unit: typeof row.unit === "string" ? row.unit : "image",
+        currency: typeof row.currency === "string" ? row.currency : "USD",
+      },
+      parameters: Array.isArray(row.parameters) ? row.parameters : undefined,
+      inputs: Array.isArray(row.inputs) ? row.inputs : undefined,
+    });
+  });
+  return optionalFields({
+    models,
+    hasMore: false,
+    pricingStatus:
+      data.pricing_status === "available" ||
+      data.pricing_status === "partial" ||
+      data.pricing_status === "unavailable"
+        ? data.pricing_status
+        : "available",
+    warning: typeof data.warning === "string" ? data.warning : undefined,
+  });
+}
+
+async function saveLocalArtifact(
+  artifactPath: string,
+  output: string,
+  runtime: ConnectorRuntime,
+): Promise<Json[]> {
+  if (
+    !artifactPath.startsWith("/api/agent/v1/computer/local-media/artifacts/")
+  ) {
+    throw new CliError(
+      "incomplete_response",
+      "The local media artifact path is invalid.",
+    );
+  }
+  const response = await runtime.context.client.request(artifactPath, {
+    method: "GET",
+  });
+  const contentType =
+    response.headers.get("content-type")?.split(";", 1)[0]?.trim() ?? "";
+  const bytes = await readBounded(response, MAX_LOCAL_ARTIFACT_BYTES);
+  const saved = await saveConnectorBytes(bytes, output, runtime.context);
+  return [
+    optionalFields({
+      url: artifactPath,
+      ...saved,
+      warning: extensionWarning(output, contentType),
+    }),
+  ];
+}
+
+async function formatLocalJobResult(
+  data: Json,
+  input: Json,
+  runtime: ConnectorRuntime,
+): Promise<Json> {
+  const requestId = requiredString(data.request_id, "local media request ID");
+  const model = requiredString(data.model, "local media model ID");
+  const status = requiredString(data.status, "local media status");
+  const artifactPath =
+    typeof data.artifact_path === "string" ? data.artifact_path : undefined;
+
+  let files: Json[] | undefined;
+  if (status === "completed" && typeof input.output === "string") {
+    if (!artifactPath)
+      throw new CliError(
+        "incomplete_response",
+        "The completed local image job did not return an artifact path.",
+      );
+    files = await saveLocalArtifact(artifactPath, input.output, runtime);
+  }
+
+  const needsFollowUp =
+    status === "queued" ||
+    status === "running" ||
+    (status === "completed" &&
+      input.output === undefined &&
+      artifactPath !== undefined);
+
+  return optionalFields({
+    requestId,
+    model,
+    status,
+    width: typeof data.width === "number" ? data.width : undefined,
+    height: typeof data.height === "number" ? data.height : undefined,
+    steps: typeof data.steps === "number" ? data.steps : undefined,
+    seed: typeof data.seed === "number" ? data.seed : undefined,
+    sizeBytes:
+      typeof data.size_bytes === "number" ? data.size_bytes : undefined,
+    sha256: typeof data.sha256 === "string" ? data.sha256 : undefined,
+    contentType:
+      typeof data.content_type === "string" ? data.content_type : undefined,
+    artifactPath,
+    arbiterStrategy:
+      typeof data.arbiter_strategy === "string"
+        ? data.arbiter_strategy
+        : undefined,
+    yieldedModels: Array.isArray(data.yielded_models)
+      ? data.yielded_models.filter(
+          (item): item is string => typeof item === "string",
+        )
+      : undefined,
+    yieldReason:
+      typeof data.yield_reason === "string" ? data.yield_reason : undefined,
+    durationMs:
+      typeof data.duration_ms === "number" ? data.duration_ms : undefined,
+    error: typeof data.error === "string" ? data.error : undefined,
+    files,
+    nextCommand: needsFollowUp
+      ? localResumeCommand(input, requestId)
+      : undefined,
+  });
+}
+
+async function checkLocalJob(
+  input: Json,
+  runtime: ConnectorRuntime,
+): Promise<Json> {
+  const jobId = (input.jobIds as string[])[0]!;
+  const response = await runtime.context.client.request(
+    `/api/agent/v1/computer/local-media/jobs/${encodeURIComponent(jobId)}`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    },
+  );
+  const data = await readJsonBody(response);
+  return formatLocalJobResult(data, input, runtime);
+}
+
+async function generateLocalImage(
+  input: Json,
+  runtime: ConnectorRuntime,
+): Promise<Json> {
+  const model =
+    (input.model as string | undefined) ?? LOCAL_DEFAULT_IMAGE_MODEL;
+  if (!(LOCAL_SUPPORTED_IMAGE_MODELS as readonly string[]).includes(model)) {
+    throw new CliError(
+      "invalid_input",
+      `Unsupported local image model ${model}; run teamhub image-gen --provider local --price.`,
+    );
+  }
+  const parameters = record(input.parameters ?? {}, "parameters");
+  for (const key of Object.keys(parameters)) {
+    if (!ALLOWED_LOCAL_PARAMETER_KEYS.has(key)) {
+      throw new CliError(
+        "invalid_input",
+        `Local image model ${model} has no parameter ${key}; run teamhub image-gen --provider local --price --model ${model}.`,
+      );
+    }
+  }
+  const files = (input.files ?? []) as { field: string; path: string }[];
+  if (files.length > 1) {
+    throw new CliError(
+      "invalid_input",
+      "Local image editing accepts at most one --file image=<path> reference.",
+    );
+  }
+  const reference = files[0];
+  if (reference) {
+    if (reference.field !== "image") {
+      throw new CliError(
+        "invalid_input",
+        `Local image editing uses --file image=<path>, not ${reference.field}.`,
+      );
+    }
+    if (model !== LOCAL_DEFAULT_IMAGE_MODEL) {
+      throw new CliError(
+        "invalid_input",
+        `Local model ${model} does not support reference image editing; use --model ${LOCAL_DEFAULT_IMAGE_MODEL}.`,
+      );
+    }
+  }
+
+  let response: Response;
+  if (reference) {
+    const snapshot = runtime.files.find(
+      (item) => item.localPath === reference.path,
+    );
+    if (!snapshot) {
+      throw new CliError(
+        "incomplete_response",
+        "An input file snapshot is missing.",
+      );
+    }
+    if (snapshot.sizeBytes > MAX_LOCAL_REFERENCE_BYTES) {
+      throw new CliError(
+        "invalid_input",
+        "Local reference image exceeds the 16 MiB limit.",
+      );
+    }
+    const bytes = await readConnectorFile(snapshot);
+    const form = new FormData();
+    form.set("model", model);
+    form.set("prompt", displayText(parameters.prompt ?? ""));
+    if (parameters.negative_prompt !== undefined)
+      form.set("negative_prompt", displayText(parameters.negative_prompt));
+    if (parameters.width !== undefined)
+      form.set("width", displayText(parameters.width));
+    if (parameters.height !== undefined)
+      form.set("height", displayText(parameters.height));
+    if (parameters.steps !== undefined)
+      form.set("steps", displayText(parameters.steps));
+    if (parameters.guidance !== undefined)
+      form.set("guidance", displayText(parameters.guidance));
+    if (parameters.seed !== undefined)
+      form.set("seed", displayText(parameters.seed));
+    form.set(
+      "image",
+      new Blob([new Uint8Array(bytes)], {
+        type: snapshot.mimetype || "application/octet-stream",
+      }),
+      snapshot.name,
+    );
+    response = await runtime.context.client.request(
+      "/api/agent/v1/computer/local-media/images/generations",
+      {
+        method: "POST",
+        body: form,
+      },
+    );
+  } else {
+    const body = optionalFields({
+      model,
+      prompt: parameters.prompt,
+      negative_prompt: parameters.negative_prompt,
+      width: parameters.width,
+      height: parameters.height,
+      steps: parameters.steps,
+      guidance: parameters.guidance,
+      seed: parameters.seed,
+      disallow_soft_yield: parameters.disallow_soft_yield,
+    });
+    response = await runtime.context.client.request(
+      "/api/agent/v1/computer/local-media/images/generations",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    );
+  }
+
+  const data = await readJsonBody(response);
+  return formatLocalJobResult(data, { ...input, model }, runtime);
+}
+
+async function executeLocal(
+  input: Json,
+  runtime: ConnectorRuntime,
+): Promise<Json> {
+  if (input.mode === "price") return listLocalModels(input, runtime);
+  if (input.mode === "job") return checkLocalJob(input, runtime);
+  return generateLocalImage(input, runtime);
+}

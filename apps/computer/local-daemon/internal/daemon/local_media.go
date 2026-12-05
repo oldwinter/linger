@@ -1,0 +1,798 @@
+package daemon
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
+	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
+)
+
+const (
+	localMediaGatewayDirName      = "local-media"
+	localMediaGatewayFileName     = "gateway.json"
+	localMediaDefaultBindAddr     = "127.0.0.1:0"
+	localMediaMaxCachedBytes      = 64 << 20 // 64 MiB bounded artifact cache on 24 GiB hosts
+	localMediaMaxCachedItems      = 32
+	localMediaArtifactTTL         = 15 * time.Minute
+	localMediaMaxJSONBodyBytes    = 24 << 20 // covers up to 16 MiB base64 reference image + prompt
+	localMediaMaxMultipartBytes   = 20 << 20
+	localMediaUnloadActionTimeout = 20 * time.Second
+)
+
+var localMediaIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$`)
+
+// LocalMediaGatewayDescriptor records the live loopback endpoint and Bearer
+// token written to <StateDirectory>/local-media/gateway.json (mode 0600) so
+// co-located TeamHub instances can relay large images without using the 4 MiB
+// WebSocket control frame channel.
+type LocalMediaGatewayDescriptor struct {
+	URL       string `json:"url"`
+	Token     string `json:"token"`
+	PID       int    `json:"pid"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// LocalMediaJobRecord captures the status and integrity metadata of one local
+// image generation job. Raw image bytes live in the bounded artifact store and
+// are fetched separately via GET /v1/local-media/artifacts/{artifactId}.
+type LocalMediaJobRecord struct {
+	RequestID       string              `json:"request_id"`
+	Model           string              `json:"model"`
+	Status          string              `json:"status"`
+	Width           int                 `json:"width,omitempty"`
+	Height          int                 `json:"height,omitempty"`
+	Steps           int                 `json:"steps,omitempty"`
+	Seed            *int64              `json:"seed,omitempty"`
+	SizeBytes       int                 `json:"size_bytes,omitempty"`
+	SHA256          string              `json:"sha256,omitempty"`
+	ContentType     string              `json:"content_type,omitempty"`
+	ArtifactID      string              `json:"artifact_id,omitempty"`
+	ArbiterStrategy multimodal.Strategy `json:"arbiter_strategy,omitempty"`
+	YieldedModels   []string            `json:"yielded_models,omitempty"`
+	YieldReason     string              `json:"yield_reason,omitempty"`
+	DurationMs      int64               `json:"duration_ms,omitempty"`
+	Error           string              `json:"error,omitempty"`
+	CreatedAt       string              `json:"created_at"`
+}
+
+type cachedLocalMediaArtifact struct {
+	id          string
+	contentType string
+	data        []byte
+	createdAt   time.Time
+}
+
+// LocalMediaOptions configures LocalMediaService and its loopback HTTP gateway.
+type LocalMediaOptions struct {
+	Arbiter        *multimodal.MemoryArbiter
+	MFlux          *multimodal.MFluxAdapter
+	StateDirectory string
+	ListenAddress  string
+	BearerToken    string
+	MaxCachedBytes int
+	ArtifactTTL    time.Duration
+	Now            func() time.Time
+}
+
+// LocalMediaService owns 24 GiB multimodal arbitration, on-demand mflux image
+// generation, bounded artifact caching, and an owner-authenticated loopback
+// HTTP gateway.
+type LocalMediaService struct {
+	arbiter        *multimodal.MemoryArbiter
+	mflux          *multimodal.MFluxAdapter
+	stateDirectory string
+	listenAddress  string
+	bearerToken    string
+	maxCachedBytes int
+	artifactTTL    time.Duration
+	now            func() time.Time
+
+	mu             sync.Mutex
+	listener       net.Listener
+	server         *http.Server
+	gatewayURL     string
+	descriptorPath string
+	jobs           map[string]LocalMediaJobRecord
+	jobOrder       []string
+	artifacts      map[string]cachedLocalMediaArtifact
+	artifactOrder  []string
+	cachedBytes    int
+}
+
+type localModelSnapshotReader interface {
+	Snapshot() *wire.LocalModelsSnapshot
+}
+
+// NewLocalMediaService builds a LocalMediaService with safe 24 GiB defaults.
+func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
+	arbiter := opts.Arbiter
+	if arbiter == nil {
+		hostTotal, hostMetal := localmodels.DetectHostUnifiedMemory()
+		arbiter = multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+			HostTotalMemoryBytes:     hostTotal,
+			HostMetalWorkingSetBytes: hostMetal,
+			PinnedBytes:              multimodal.DefaultPinnedReserveBytes,
+		})
+	}
+	mflux := opts.MFlux
+	if mflux == nil {
+		var err error
+		mflux, err = multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
+			BinaryPath: strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_MFLUX_BIN")),
+			Arbiter:    arbiter,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	listenAddr := strings.TrimSpace(opts.ListenAddress)
+	if listenAddr == "" {
+		listenAddr = strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_GATEWAY_ADDR"))
+	}
+	if listenAddr == "" {
+		listenAddr = localMediaDefaultBindAddr
+	}
+	if err := validateLoopbackBindAddr(listenAddr); err != nil {
+		return nil, err
+	}
+	token := strings.TrimSpace(opts.BearerToken)
+	if token == "" {
+		generated, err := randomHexToken(32)
+		if err != nil {
+			return nil, fmt.Errorf("generate local media gateway token: %w", err)
+		}
+		token = generated
+	}
+	maxCached := opts.MaxCachedBytes
+	if maxCached <= 0 {
+		maxCached = localMediaMaxCachedBytes
+	}
+	ttl := opts.ArtifactTTL
+	if ttl <= 0 {
+		ttl = localMediaArtifactTTL
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &LocalMediaService{
+		arbiter:        arbiter,
+		mflux:          mflux,
+		stateDirectory: strings.TrimSpace(opts.StateDirectory),
+		listenAddress:  listenAddr,
+		bearerToken:    token,
+		maxCachedBytes: maxCached,
+		artifactTTL:    ttl,
+		now:            nowFn,
+		jobs:           make(map[string]LocalMediaJobRecord),
+		artifacts:      make(map[string]cachedLocalMediaArtifact),
+	}, nil
+}
+
+func resolveDefaultLocalMedia(explicit *LocalMediaService, stateDirectory string, lib LocalModelLibrary) *LocalMediaService {
+	if explicit != nil {
+		return explicit
+	}
+	if strings.TrimSpace(stateDirectory) == "" && lib == nil {
+		return nil
+	}
+	hostTotal, hostMetal := localmodels.DetectHostUnifiedMemory()
+	var llmCtrl multimodal.LLMController
+	if lib != nil {
+		snapReader, hasSnap := lib.(localModelSnapshotReader)
+		llmCtrl = multimodal.NewSnapshotLLMController(
+			func() *wire.LocalModelsSnapshot {
+				if !hasSnap {
+					return nil
+				}
+				return snapReader.Snapshot()
+			},
+			func(ctx context.Context, modelID string) error {
+				deadline := time.Now().Add(localMediaUnloadActionTimeout)
+				if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+					deadline = d
+				}
+				refusal, answered := lib.Act(ctx, localmodels.Action{
+					Name:  localmodels.ActionUnload,
+					Model: modelID,
+				}, deadline)
+				if !answered {
+					return errors.New("timed out waiting for local LLM unload")
+				}
+				if refusal != nil {
+					return fmt.Errorf("local LLM unload refused (%s): %s", refusal.Code, refusal.Detail)
+				}
+				return nil
+			},
+		)
+	}
+	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes:     hostTotal,
+		HostMetalWorkingSetBytes: hostMetal,
+		PinnedBytes:              multimodal.DefaultPinnedReserveBytes,
+		LLM:                      llmCtrl,
+	})
+	svc, err := NewLocalMediaService(LocalMediaOptions{
+		Arbiter:        arbiter,
+		StateDirectory: stateDirectory,
+	})
+	if err != nil {
+		slog.Warn("local_media.init_failed", "error", err)
+		return nil
+	}
+	return svc
+}
+
+// Start binds the loopback HTTP LocalMediaGateway and publishes its descriptor
+// file when StateDirectory is set. Calling Start when already started is a no-op.
+func (s *LocalMediaService) Start() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.listener != nil {
+		s.mu.Unlock()
+		return nil
+	}
+	ln, err := net.Listen("tcp", s.listenAddress)
+	if err != nil {
+		s.mu.Unlock()
+		return fmt.Errorf("listen local media gateway on %s: %w", s.listenAddress, err)
+	}
+	url := "http://" + ln.Addr().String()
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	s.listener = ln
+	s.server = srv
+	s.gatewayURL = url
+	s.mu.Unlock()
+
+	if s.stateDirectory != "" {
+		if err := s.writeGatewayDescriptor(url); err != nil {
+			slog.Warn("local_media.descriptor_write_failed", "error", err)
+		}
+	}
+
+	go func() {
+		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			slog.Warn("local_media.gateway_stopped", "error", serveErr)
+		}
+	}()
+	return nil
+}
+
+// GatewayURL returns the active loopback base URL, or empty if not started.
+func (s *LocalMediaService) GatewayURL() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gatewayURL
+}
+
+// BearerToken returns the per-process loopback Bearer token for the gateway.
+func (s *LocalMediaService) BearerToken() string {
+	if s == nil {
+		return ""
+	}
+	return s.bearerToken
+}
+
+// StatusPayload returns a lightweight JSON-friendly summary of local media
+// presets, mflux installation state, and 24 GiB MemoryArbiter state suitable
+// for control-plane frames (< 4 KiB).
+func (s *LocalMediaService) StatusPayload() map[string]any {
+	if s == nil {
+		return map[string]any{
+			"available": false,
+			"installed": false,
+			"models":    multimodal.BuiltinImagePresets(),
+		}
+	}
+	mf := s.mflux.Status()
+	arb := s.arbiter.Status()
+	return map[string]any{
+		"available":        true,
+		"installed":        mf.Installed,
+		"install_hint":     mf.InstallHint,
+		"running":          mf.Running,
+		"attached":         mf.Attached,
+		"active_model":     mf.ActiveModel,
+		"idle_ttl_seconds": mf.IdleTTLSeconds,
+		"gateway_url":      s.GatewayURL(),
+		"arbiter":          arb,
+		"models":           mf.Presets,
+	}
+}
+
+// Close shuts down the HTTP gateway, removes the descriptor file, stops any
+// running mflux sidecar, and closes the MemoryArbiter.
+func (s *LocalMediaService) Close(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	srv := s.server
+	descPath := s.descriptorPath
+	s.server = nil
+	s.listener = nil
+	s.gatewayURL = ""
+	s.descriptorPath = ""
+	s.mu.Unlock()
+
+	var errs []error
+	if srv != nil {
+		if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs = append(errs, err)
+		}
+	}
+	if descPath != "" {
+		_ = os.Remove(descPath)
+	}
+	if s.mflux != nil {
+		if err := s.mflux.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.arbiter != nil {
+		s.arbiter.Close()
+	}
+	return errors.Join(errs...)
+}
+
+// Handler returns the authenticated HTTP handler serving the local media API.
+func (s *LocalMediaService) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/local-media/models", s.handleModels)
+	mux.HandleFunc("/v1/local-media/status", s.handleModels)
+	mux.HandleFunc("/v1/local-media/images/generations", s.handleGenerateImage)
+	mux.HandleFunc("/v1/local-media/jobs/", s.handleJob)
+	mux.HandleFunc("/v1/local-media/artifacts/", s.handleArtifact)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorizeRequest(r) {
+			writeLocalMediaError(w, http.StatusUnauthorized, "UNAUTHENTICATED", "Valid local media gateway Bearer token is required.")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *LocalMediaService) authorizeRequest(r *http.Request) bool {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if !strings.HasPrefix(auth, "Bearer ") {
+		return false
+	}
+	got := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	if got == "" || s.bearerToken == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.bearerToken)) == 1
+}
+
+func (s *LocalMediaService) handleModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeLocalMediaError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use GET for local media models.")
+		return
+	}
+	writeLocalMediaJSON(w, http.StatusOK, s.StatusPayload())
+}
+
+type localMediaGenerateBody struct {
+	Model                string   `json:"model"`
+	Prompt               string   `json:"prompt"`
+	NegativePrompt       string   `json:"negative_prompt,omitempty"`
+	Width                int      `json:"width,omitempty"`
+	Height               int      `json:"height,omitempty"`
+	Steps                int      `json:"steps,omitempty"`
+	Guidance             *float64 `json:"guidance,omitempty"`
+	Seed                 *int64   `json:"seed,omitempty"`
+	ReferenceImageBase64 string   `json:"reference_image_base64,omitempty"`
+	DisallowSoftYield    bool     `json:"disallow_soft_yield,omitempty"`
+}
+
+func (s *LocalMediaService) handleGenerateImage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeLocalMediaError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use POST for local image generation.")
+		return
+	}
+	req, err := parseGenerateImageHTTPRequest(w, r)
+	if err != nil {
+		writeLocalMediaError(w, http.StatusBadRequest, "INVALID_INPUT", err.Error())
+		return
+	}
+
+	res, err := s.mflux.Generate(r.Context(), req)
+	if err != nil {
+		status, code := classifyLocalMediaError(err)
+		writeLocalMediaError(w, status, code, err.Error())
+		return
+	}
+
+	requestID, err := randomPrefixedID("limg_")
+	if err != nil {
+		writeLocalMediaError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to allocate job ID.")
+		return
+	}
+	artifactID, err := randomPrefixedID("lart_")
+	if err != nil {
+		writeLocalMediaError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Failed to allocate artifact ID.")
+		return
+	}
+
+	record := LocalMediaJobRecord{
+		RequestID:       requestID,
+		Model:           res.Model,
+		Status:          "completed",
+		Width:           res.Width,
+		Height:          res.Height,
+		Steps:           res.Steps,
+		Seed:            res.Seed,
+		SizeBytes:       res.SizeBytes,
+		SHA256:          res.SHA256,
+		ContentType:     res.ContentType,
+		ArtifactID:      artifactID,
+		ArbiterStrategy: res.ArbiterStrategy,
+		YieldedModels:   res.YieldedModels,
+		YieldReason:     res.YieldReason,
+		DurationMs:      res.DurationMs,
+		CreatedAt:       res.CreatedAt.UTC().Format(time.RFC3339),
+	}
+	s.storeResult(record, cachedLocalMediaArtifact{
+		id:          artifactID,
+		contentType: res.ContentType,
+		data:        res.ImageBytes,
+		createdAt:   s.now().UTC(),
+	})
+
+	writeLocalMediaJSON(w, http.StatusOK, record)
+}
+
+func (s *LocalMediaService) handleJob(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeLocalMediaError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use GET for local media jobs.")
+		return
+	}
+	jobID := strings.TrimPrefix(r.URL.Path, "/v1/local-media/jobs/")
+	if !localMediaIDPattern.MatchString(jobID) {
+		writeLocalMediaError(w, http.StatusBadRequest, "INVALID_INPUT", "Invalid local media job ID.")
+		return
+	}
+	s.mu.Lock()
+	s.evictExpiredLocked()
+	job, ok := s.jobs[jobID]
+	s.mu.Unlock()
+	if !ok {
+		writeLocalMediaError(w, http.StatusNotFound, "NOT_FOUND", "Local media job not found or expired.")
+		return
+	}
+	writeLocalMediaJSON(w, http.StatusOK, job)
+}
+
+func (s *LocalMediaService) handleArtifact(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeLocalMediaError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Use GET for local media artifacts.")
+		return
+	}
+	artifactID := strings.TrimPrefix(r.URL.Path, "/v1/local-media/artifacts/")
+	if !localMediaIDPattern.MatchString(artifactID) {
+		writeLocalMediaError(w, http.StatusBadRequest, "INVALID_INPUT", "Invalid local media artifact ID.")
+		return
+	}
+	s.mu.Lock()
+	s.evictExpiredLocked()
+	art, ok := s.artifacts[artifactID]
+	s.mu.Unlock()
+	if !ok {
+		writeLocalMediaError(w, http.StatusNotFound, "NOT_FOUND", "Local media artifact not found or expired.")
+		return
+	}
+	w.Header().Set("Content-Type", art.contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(art.data)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(art.data)
+}
+
+func (s *LocalMediaService) storeResult(job LocalMediaJobRecord, art cachedLocalMediaArtifact) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.evictExpiredLocked()
+
+	s.jobs[job.RequestID] = job
+	s.jobOrder = append(s.jobOrder, job.RequestID)
+	for len(s.jobOrder) > localMediaMaxCachedItems {
+		oldest := s.jobOrder[0]
+		s.jobOrder[0] = ""
+		s.jobOrder = s.jobOrder[1:]
+		delete(s.jobs, oldest)
+	}
+
+	s.artifacts[art.id] = art
+	s.artifactOrder = append(s.artifactOrder, art.id)
+	s.cachedBytes += len(art.data)
+	for len(s.artifactOrder) > 1 && (len(s.artifactOrder) > localMediaMaxCachedItems || s.cachedBytes > s.maxCachedBytes) {
+		oldest := s.artifactOrder[0]
+		s.artifactOrder[0] = ""
+		s.artifactOrder = s.artifactOrder[1:]
+		if removed, ok := s.artifacts[oldest]; ok {
+			s.cachedBytes -= len(removed.data)
+			delete(s.artifacts, oldest)
+		}
+	}
+}
+
+func (s *LocalMediaService) evictExpiredLocked() {
+	cutoff := s.now().UTC().Add(-s.artifactTTL)
+	kept := s.artifactOrder[:0]
+	for _, id := range s.artifactOrder {
+		art, ok := s.artifacts[id]
+		if !ok {
+			continue
+		}
+		if art.createdAt.Before(cutoff) {
+			s.cachedBytes -= len(art.data)
+			delete(s.artifacts, id)
+			continue
+		}
+		kept = append(kept, id)
+	}
+	s.artifactOrder = kept
+}
+
+func (s *LocalMediaService) writeGatewayDescriptor(gatewayURL string) error {
+	dir := filepath.Join(s.stateDirectory, localMediaGatewayDirName)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	desc := LocalMediaGatewayDescriptor{
+		URL:       gatewayURL,
+		Token:     s.bearerToken,
+		PID:       os.Getpid(),
+		UpdatedAt: s.now().UTC().Format(time.RFC3339),
+	}
+	data, err := json.MarshalIndent(desc, "", "  ")
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(dir, localMediaGatewayFileName)
+	tmp, err := os.CreateTemp(dir, "gateway-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	s.mu.Lock()
+	s.descriptorPath = target
+	s.mu.Unlock()
+	return nil
+}
+
+func parseGenerateImageHTTPRequest(w http.ResponseWriter, r *http.Request) (multimodal.ImageGenerateRequest, error) {
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+	if ct == "multipart/form-data" {
+		r.Body = http.MaxBytesReader(w, r.Body, localMediaMaxMultipartBytes)
+		mr, err := r.MultipartReader()
+		if err != nil {
+			return multimodal.ImageGenerateRequest{}, errors.New("invalid multipart image generation payload")
+		}
+		var req multimodal.ImageGenerateRequest
+		for {
+			part, nextErr := mr.NextPart()
+			if errors.Is(nextErr, io.EOF) {
+				break
+			}
+			if nextErr != nil {
+				return multimodal.ImageGenerateRequest{}, errors.New("invalid multipart image generation payload")
+			}
+			name := part.FormName()
+			if name == "image" {
+				raw, readErr := io.ReadAll(io.LimitReader(part, multimodal.MaxReferenceImageBytes+1))
+				_ = part.Close()
+				if readErr != nil {
+					return multimodal.ImageGenerateRequest{}, errors.New("failed to read reference image")
+				}
+				if len(raw) > multimodal.MaxReferenceImageBytes {
+					return multimodal.ImageGenerateRequest{}, errors.New("reference image exceeds size limit")
+				}
+				req.ReferenceImageBytes = raw
+				continue
+			}
+			rawVal, readErr := io.ReadAll(io.LimitReader(part, multimodal.MaxPromptLength+1))
+			_ = part.Close()
+			if readErr != nil || len(rawVal) > multimodal.MaxPromptLength {
+				return multimodal.ImageGenerateRequest{}, errors.New("multipart field exceeds size limit")
+			}
+			val := strings.TrimSpace(string(rawVal))
+			switch name {
+			case "model":
+				req.Model = val
+			case "prompt":
+				req.Prompt = string(rawVal)
+			case "negative_prompt":
+				req.NegativePrompt = string(rawVal)
+			case "width":
+				if val != "" {
+					v, convErr := strconv.Atoi(val)
+					if convErr != nil {
+						return multimodal.ImageGenerateRequest{}, errors.New("width must be an integer")
+					}
+					req.Width = v
+				}
+			case "height":
+				if val != "" {
+					v, convErr := strconv.Atoi(val)
+					if convErr != nil {
+						return multimodal.ImageGenerateRequest{}, errors.New("height must be an integer")
+					}
+					req.Height = v
+				}
+			case "steps":
+				if val != "" {
+					v, convErr := strconv.Atoi(val)
+					if convErr != nil {
+						return multimodal.ImageGenerateRequest{}, errors.New("steps must be an integer")
+					}
+					req.Steps = v
+				}
+			case "guidance":
+				if val != "" {
+					v, convErr := strconv.ParseFloat(val, 64)
+					if convErr != nil {
+						return multimodal.ImageGenerateRequest{}, errors.New("guidance must be a number")
+					}
+					req.Guidance = &v
+				}
+			case "seed":
+				if val != "" {
+					v, convErr := strconv.ParseInt(val, 10, 64)
+					if convErr != nil {
+						return multimodal.ImageGenerateRequest{}, errors.New("seed must be an integer")
+					}
+					req.Seed = &v
+				}
+			}
+		}
+		return req, nil
+	}
+
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, localMediaMaxJSONBodyBytes+1))
+	if err != nil {
+		return multimodal.ImageGenerateRequest{}, errors.New("failed to read JSON request body")
+	}
+	if len(rawBody) > localMediaMaxJSONBodyBytes {
+		return multimodal.ImageGenerateRequest{}, errors.New("JSON request body exceeds size limit")
+	}
+	var body localMediaGenerateBody
+	if err := json.Unmarshal(rawBody, &body); err != nil {
+		return multimodal.ImageGenerateRequest{}, errors.New("invalid JSON request body")
+	}
+	var refBytes []byte
+	if b64 := strings.TrimSpace(body.ReferenceImageBase64); b64 != "" {
+		decoded, decErr := base64.StdEncoding.DecodeString(b64)
+		if decErr != nil {
+			return multimodal.ImageGenerateRequest{}, errors.New("reference_image_base64 must be valid standard base64")
+		}
+		refBytes = decoded
+	}
+	return multimodal.ImageGenerateRequest{
+		Model:               body.Model,
+		Prompt:              body.Prompt,
+		NegativePrompt:      body.NegativePrompt,
+		Width:               body.Width,
+		Height:              body.Height,
+		Steps:               body.Steps,
+		Guidance:            body.Guidance,
+		Seed:                body.Seed,
+		ReferenceImageBytes: refBytes,
+		DisallowSoftYield:   body.DisallowSoftYield,
+	}, nil
+}
+
+func classifyLocalMediaError(err error) (int, string) {
+	switch {
+	case errors.Is(err, multimodal.ErrUnknownImagePreset), errors.Is(err, multimodal.ErrInvalidImageRequest), errors.Is(err, multimodal.ErrInvalidLeaseRequest):
+		return http.StatusBadRequest, "INVALID_INPUT"
+	case errors.Is(err, multimodal.ErrMFluxNotInstalled):
+		return http.StatusServiceUnavailable, "LOCAL_MEDIA_NOT_INSTALLED"
+	case errors.Is(err, multimodal.ErrExceedsMemoryBudget):
+		return http.StatusConflict, "MEMORY_BUDGET_EXCEEDED"
+	case errors.Is(err, multimodal.ErrSoftYieldDisallowed):
+		return http.StatusConflict, "SOFT_YIELD_DISALLOWED"
+	case errors.Is(err, multimodal.ErrSoftYieldFailed):
+		return http.StatusServiceUnavailable, "SOFT_YIELD_FAILED"
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout, "LOCAL_MEDIA_TIMEOUT"
+	default:
+		return http.StatusBadGateway, "LOCAL_MEDIA_FAILED"
+	}
+}
+
+func validateLoopbackBindAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("local media gateway bind address %q must be host:port", addr)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("local media gateway port %q is invalid", portStr)
+	}
+	if !strings.EqualFold(host, "localhost") {
+		ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "["))
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("local media gateway bind host %q must be a loopback address", host)
+		}
+	}
+	return nil
+}
+
+func randomHexToken(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func randomPrefixedID(prefix string) (string, error) {
+	tok, err := randomHexToken(12)
+	if err != nil {
+		return "", err
+	}
+	return prefix + tok, nil
+}
+
+func writeLocalMediaJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeLocalMediaError(w http.ResponseWriter, status int, code, message string) {
+	writeLocalMediaJSON(w, status, map[string]any{
+		"error": map[string]any{
+			"code":    code,
+			"message": message,
+		},
+	})
+}

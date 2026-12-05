@@ -109,6 +109,8 @@
         "LINGER_DAEMON_LAUNCH_NONCE",
         "LINGER_GO_LOCAL_DAEMON_PATH",
         "LINGER_LOCALMODELS_IDLE_UNLOAD_TTL",
+        "LINGER_LOCAL_MEDIA_GATEWAY_ADDR",
+        "LINGER_LOCAL_MEDIA_MFLUX_BIN",
         "LINGER_PI_PATH",
         "LINGER_PI_SESSION_ROOT",
         "LINGER_TOOLS_NODE_PATH",
@@ -245,6 +247,15 @@
         "TEAMHUB_CONNECTOR_RELAY_URL",
         "TEAMHUB_CONNECTOR_RELAY_SECRET",
         "TEAMHUB_CONNECTOR_RELAY_HOST_ID"
+      ]
+    },
+    "local-media": {
+      "owner": "docs",
+      "description": "Optional loopback Local Media Gateway relay settings read by TeamHub to reach the co-located Local Computer Daemon's on-demand mflux image generation service without pushing large images over 4 MiB WebSocket frames.",
+      "names": [
+        "TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE",
+        "TEAMHUB_LOCAL_MEDIA_GATEWAY_TOKEN",
+        "TEAMHUB_LOCAL_MEDIA_GATEWAY_URL"
       ]
     }
   }
