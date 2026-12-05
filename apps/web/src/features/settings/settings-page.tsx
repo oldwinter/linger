@@ -16,7 +16,7 @@ import {
   UserIcon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
-import { Suspense, type ReactNode } from "react";
+import { Suspense, useEffect, useRef, type ReactNode } from "react";
 import { NavLink, Outlet, useLocation } from "react-router";
 
 import { Skeleton } from "@/components/ui/skeleton";
@@ -37,21 +37,32 @@ export function SettingsLayout() {
   const labOptedIn = useLocalAiLabEnabled();
   const onLabRoute = isLocalAiLabPath(pathname);
   const showLocalAiLab = labOptedIn || onLabRoute;
+  const navRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const activeLink = navRef.current?.querySelector<HTMLElement>(
+      '[aria-current="page"]',
+    );
+    if (activeLink && typeof activeLink.scrollIntoView === "function") {
+      activeLink.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [pathname]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
       <aside
         aria-label={t(settingsMessages.navigation)}
-        className="flex shrink-0 flex-col border-b border-border px-3 py-2.5 md:w-[228px] md:border-r md:border-b-0 md:py-4"
+        className="flex shrink-0 flex-row items-center gap-2 border-b border-border px-3 py-2 md:w-[228px] md:flex-col md:items-stretch md:gap-0 md:border-r md:border-b-0 md:py-4"
       >
-        <div className="flex items-center pt-0.5 pb-2 md:pb-3.5">
-          <p className="text-base font-medium text-foreground md:text-lg">
+        <div className="flex shrink-0 items-center border-r border-border pr-2 md:border-r-0 md:pt-0.5 md:pr-0 md:pb-3.5">
+          <p className="whitespace-nowrap text-sm font-medium text-foreground md:text-lg">
             {t(settingsMessages.title)}
           </p>
         </div>
         <nav
           aria-label={t(settingsMessages.sections)}
-          className="workspace-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto pb-1 [scrollbar-width:thin] md:min-h-0 md:flex-1 md:flex-col md:items-stretch md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:pb-0"
+          className="workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto pb-1 [scrollbar-width:thin] md:flex-col md:items-stretch md:gap-0.5 md:overflow-x-visible md:overflow-y-auto md:pb-0"
+          ref={navRef}
         >
           <SettingsLink
             icon={<Icon icon={UserIcon} size={14} />}
@@ -148,7 +159,7 @@ export function SettingsLayout() {
             </div>
           ) : null}
         </nav>
-        <SaveDiagnosticsButton className="mt-2 md:mt-3" />
+        <SaveDiagnosticsButton className="shrink-0 md:mt-3" />
       </aside>
       <main className="workspace-content-viewport workspace-scrollbar flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto px-4 py-4 [scrollbar-gutter:stable] md:px-8 md:py-6">
         <Suspense
