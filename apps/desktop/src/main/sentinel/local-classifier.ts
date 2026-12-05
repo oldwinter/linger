@@ -45,6 +45,64 @@ export interface LoopbackChatClientOptions {
 }
 
 const HOUR_MS = 60 * 60 * 1000;
+const MAX_CLASSIFIER_RESPONSE_BYTES = 256 * 1024; // 256 KiB
+
+async function readBoundedJsonResponse<T>(
+  response: Response,
+  maxBytes: number,
+): Promise<T> {
+  const declaredLen = response.headers?.get?.("content-length");
+  if (declaredLen !== null && declaredLen !== undefined) {
+    const parsedLen = Number.parseInt(declaredLen, 10);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      await response.body?.cancel?.().catch(() => undefined);
+      throw new Error(
+        `Local classifier response exceeds ${maxBytes} byte limit`,
+      );
+    }
+  }
+
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(
+            `Local classifier response exceeds ${maxBytes} byte limit`,
+          );
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const text = Buffer.concat(chunks).toString("utf8");
+    return JSON.parse(text) as T;
+  }
+
+  if (typeof response.text === "function") {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(
+        `Local classifier response exceeds ${maxBytes} byte limit`,
+      );
+    }
+    return JSON.parse(text) as T;
+  }
+
+  const parsed = (await response.json()) as T;
+  if (Buffer.byteLength(JSON.stringify(parsed) ?? "", "utf8") > maxBytes) {
+    throw new Error(`Local classifier response exceeds ${maxBytes} byte limit`);
+  }
+  return parsed;
+}
 
 function parseMinutesOfDay(hhmm: string): number {
   const [hoursText, minutesText] = hhmm.split(":");
@@ -174,7 +232,10 @@ export function createLoopbackModelClassifier(
       };
     }
 
-    const payload = (await response.json()) as ChatCompletionResponseShape;
+    const payload = await readBoundedJsonResponse<ChatCompletionResponseShape>(
+      response,
+      MAX_CLASSIFIER_RESPONSE_BYTES,
+    );
     const content = payload.choices?.[0]?.message?.content;
     if (typeof content !== "string") {
       return {
@@ -306,18 +367,26 @@ export class AmbientClassifier {
     this.#lastTriggerMs = nowMs;
     this.#triggerTimestamps.push(nowMs);
 
+    // Prevent untrusted-data prompt injection from escalating a passive
+    // quick_note_prompt rule into waking an autonomous Agent.
+    const effectiveDecision =
+      bestMatch.rule.preferredAction === "quick_note_prompt" &&
+      modelResult.decision === "wake_another_me"
+        ? "quick_note_prompt"
+        : modelResult.decision;
+
     const trigger: SentinelTriggerRecord = {
       id: randomUUID(),
       createdAt: new Date(nowMs).toISOString(),
       source: event.source,
       ruleId: bestMatch.rule.id,
       ruleName: bestMatch.rule.name,
-      decision: modelResult.decision,
+      decision: effectiveDecision,
       confidence: modelResult.confidence,
       summary: event.summary,
       suggestedAction:
         modelResult.suggestedAction ||
-        (modelResult.decision === "quick_note_prompt"
+        (effectiveDecision === "quick_note_prompt"
           ? "Save summary to Quick Note"
           : "Ask Another Me to follow up"),
       reason: modelResult.reason || "Matched compiled ambient rule",

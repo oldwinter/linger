@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -187,10 +188,7 @@ func NewOMLXTelemetryClient(opts OMLXTelemetryOptions) (*OMLXTelemetryClient, er
 	if timeout <= 0 {
 		timeout = defaultOMLXTelemetryTimeout
 	}
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = newDirectLoopbackHTTPClient(timeout)
-	}
+	httpClient := wrapDirectLoopbackHTTPClient(opts.HTTPClient, timeout)
 	nowFunc := opts.Now
 	if nowFunc == nil {
 		nowFunc = time.Now
@@ -499,9 +497,34 @@ func clampUnitFloat(v float64) float64 {
 	return v
 }
 
+func dialDirectLoopbackOnly(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("invalid loopback dial target %q: %w", address, err)
+	}
+	if !isLoopbackHost(host) {
+		return nil, fmt.Errorf("refusing non-loopback dial target %q", host)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	if ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")); ip != nil {
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	for _, resolved := range ips {
+		if resolved.IP != nil && resolved.IP.IsLoopback() {
+			return dialer.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+		}
+	}
+	return nil, fmt.Errorf("loopback host %q resolved to non-loopback address", host)
+}
+
 func newDirectLoopbackHTTPClient(timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	transport.DialContext = dialDirectLoopbackOnly
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
@@ -509,4 +532,28 @@ func newDirectLoopbackHTTPClient(timeout time.Duration) *http.Client {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func wrapDirectLoopbackHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
+	if base == nil {
+		return newDirectLoopbackHTTPClient(timeout)
+	}
+	cloned := *base
+	if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
+		trClone := tr.Clone()
+		trClone.Proxy = nil
+		if trClone.DialContext == nil {
+			trClone.DialContext = dialDirectLoopbackOnly
+		}
+		cloned.Transport = trClone
+	} else if base.Transport == nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.Proxy = nil
+		transport.DialContext = dialDirectLoopbackOnly
+		cloned.Transport = transport
+	}
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cloned
 }

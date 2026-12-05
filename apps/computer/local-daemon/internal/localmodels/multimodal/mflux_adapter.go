@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -22,7 +23,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
@@ -195,6 +198,9 @@ type MFluxConfig struct {
 	LookPath func(file string) (string, error)
 	// ExtraArgs appends validated non-network CLI arguments to the sidecar.
 	ExtraArgs []string
+	// Env optionally appends validated KEY=VALUE environment entries to the
+	// isolated sidecar environment (never inheriting ambient host secrets).
+	Env []string
 	// Now overrides time.Now (tests).
 	Now func() time.Time
 }
@@ -214,20 +220,11 @@ func (c MFluxConfig) Validate() error {
 			return fmt.Errorf("%w: %w", ErrInvalidMFluxConfig, err)
 		}
 	}
-	for _, arg := range c.ExtraArgs {
-		trimmed := strings.TrimSpace(arg)
-		if trimmed == "" {
-			continue
-		}
-		if strings.ContainsAny(trimmed, "\x00\r\n;|&$`<>") {
-			return fmt.Errorf("%w: extra arg contains forbidden control or shell characters", ErrInvalidMFluxConfig)
-		}
-		lower := strings.ToLower(trimmed)
-		for _, blocked := range []string{"--host", "--bind", "--listen", "--port", "--mcp-config"} {
-			if lower == blocked || strings.HasPrefix(lower, blocked+"=") {
-				return fmt.Errorf("%w: extra arg %q is forbidden", ErrInvalidMFluxConfig, blocked)
-			}
-		}
+	if err := validateSidecarExtraArgs(c.ExtraArgs); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidMFluxConfig, err)
+	}
+	if err := validateSidecarExtraEnv(c.Env); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidMFluxConfig, err)
 	}
 	return nil
 }
@@ -292,6 +289,7 @@ type MFluxAdapter struct {
 	lookPath            func(string) (string, error)
 	now                 func() time.Time
 
+	launchMu    sync.Mutex
 	mu          sync.Mutex
 	closed      bool
 	cmd         *exec.Cmd
@@ -324,10 +322,7 @@ func NewMFluxAdapter(cfg MFluxConfig) (*MFluxAdapter, error) {
 	if gracefulStop <= 0 {
 		gracefulStop = DefaultMFluxGracefulStopTimeout
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = newLoopbackHTTPClient(requestTimeout)
-	}
+	httpClient := wrapLoopbackHTTPClient(cfg.HTTPClient, requestTimeout)
 	lookPath := cfg.LookPath
 	if lookPath == nil {
 		lookPath = exec.LookPath
@@ -535,6 +530,9 @@ func (a *MFluxAdapter) acquireSidecar(ctx context.Context, preset ImagePreset) (
 		}, nil
 	}
 
+	a.launchMu.Lock()
+	defer a.launchMu.Unlock()
+
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -586,8 +584,8 @@ func (a *MFluxAdapter) acquireSidecar(ctx context.Context, preset ImagePreset) (
 
 	args := buildMFluxServeArgs(bin, preset, port, a.cfg.ExtraArgs)
 	cmd := exec.Command(bin, args...)
-	process.Prepare(cmd)
-	if err := cmd.Start(); err != nil {
+	cmd.Env = buildIsolatedSidecarEnv(os.Environ(), a.cfg.Env)
+	if err := process.Start(cmd); err != nil {
 		a.releaseManagedRef()
 		return "", nil, fmt.Errorf("%w: start mflux sidecar: %w", ErrMFluxSidecarFailed, err)
 	}
@@ -596,6 +594,9 @@ func (a *MFluxAdapter) acquireSidecar(ctx context.Context, preset ImagePreset) (
 	sidecarURL := fmt.Sprintf("http://%s:%d", DefaultMFluxHost, port)
 	go func() {
 		_ = cmd.Wait()
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		_ = process.WaitEmpty(cmd, 2*time.Second)
+		process.Release(cmd)
 		a.mu.Lock()
 		if a.cmd == cmd {
 			a.cmd = nil
@@ -797,7 +798,7 @@ func (a *MFluxAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited <-
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	_ = signalSidecarStop(cmd.Process)
+	_ = signalSidecarGroupStop(cmd)
 	if exited == nil {
 		return nil
 	}
@@ -807,11 +808,11 @@ func (a *MFluxAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited <-
 	case <-exited:
 		return nil
 	case <-timer.C:
-		_ = cmd.Process.Kill()
+		_ = killSidecarGroup(cmd)
 		<-exited
 		return nil
 	case <-ctx.Done():
-		_ = cmd.Process.Kill()
+		_ = killSidecarGroup(cmd)
 		<-exited
 		return ctx.Err()
 	}
@@ -936,10 +937,10 @@ func normalizeImageRequest(req ImageGenerateRequest) (ImageGenerateRequest, Imag
 			ErrUnknownImagePreset, modelID, PresetFlux2Klein4BID, PresetZImageTurboID)
 	}
 	prompt := strings.TrimSpace(req.Prompt)
-	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') {
+	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') || !utf8.ValidString(prompt) {
 		return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: prompt must be non-empty UTF-8 up to %d characters without NUL", ErrInvalidImageRequest, MaxPromptLength)
 	}
-	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') {
+	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') || !utf8.ValidString(req.NegativePrompt) {
 		return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: negative_prompt is invalid", ErrInvalidImageRequest)
 	}
 
@@ -966,7 +967,7 @@ func normalizeImageRequest(req ImageGenerateRequest) (ImageGenerateRequest, Imag
 		return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: steps must be between 1 and %d", ErrInvalidImageRequest, MaxInferenceSteps)
 	}
 
-	if req.Guidance != nil && (*req.Guidance < 0 || *req.Guidance > 30) {
+	if req.Guidance != nil && (math.IsNaN(*req.Guidance) || math.IsInf(*req.Guidance, 0) || *req.Guidance < 0 || *req.Guidance > 30) {
 		return ImageGenerateRequest{}, ImagePreset{}, fmt.Errorf("%w: guidance must be between 0 and 30", ErrInvalidImageRequest)
 	}
 	if req.Seed != nil && *req.Seed < 0 {
@@ -999,9 +1000,150 @@ func normalizeImageRequest(req ImageGenerateRequest) (ImageGenerateRequest, Imag
 	return normalized, preset, nil
 }
 
+var allowedSidecarEnvKeys = map[string]struct{}{
+	"PATH":                      {},
+	"HOME":                      {},
+	"USER":                      {},
+	"LOGNAME":                   {},
+	"TMPDIR":                    {},
+	"TEMP":                      {},
+	"TMP":                       {},
+	"LANG":                      {},
+	"LC_ALL":                    {},
+	"LC_CTYPE":                  {},
+	"XDG_CACHE_HOME":            {},
+	"XDG_CONFIG_HOME":           {},
+	"XDG_DATA_HOME":             {},
+	"HF_HOME":                   {},
+	"HF_HUB_CACHE":              {},
+	"HF_ENDPOINT":               {},
+	"HUGGINGFACE_HUB_CACHE":     {},
+	"MLX_CACHE_DIR":             {},
+	"METAL_DEVICE_WRAPPER_TYPE": {},
+	"SYSTEMROOT":                {},
+	"WINDIR":                    {},
+	"COMSPEC":                   {},
+	"USERPROFILE":               {},
+	"LOCALAPPDATA":              {},
+	"APPDATA":                   {},
+}
+
+var forbiddenSidecarEnvKeys = map[string]struct{}{
+	"PYTHONSTARTUP":         {},
+	"PYTHONINSPECT":         {},
+	"PYTHONPATH":            {},
+	"PYTHONHOME":            {},
+	"LD_PRELOAD":            {},
+	"LD_LIBRARY_PATH":       {},
+	"DYLD_INSERT_LIBRARIES": {},
+	"DYLD_LIBRARY_PATH":     {},
+	"DYLD_FRAMEWORK_PATH":   {},
+	"BASH_ENV":              {},
+	"ENV":                   {},
+	"NODE_OPTIONS":          {},
+	"HTTP_PROXY":            {},
+	"HTTPS_PROXY":           {},
+	"ALL_PROXY":             {},
+}
+
+var blockedSidecarLongFlags = []string{
+	"--host",
+	"--bind",
+	"--listen",
+	"--port",
+	"--model",
+	"--output",
+	"--quantize",
+	"--mcp-config",
+	"--api-key",
+	"--ssl-keyfile",
+	"--ssl-certfile",
+	"--config",
+}
+
+var blockedSidecarShortFlags = []string{"-H", "-b", "-p", "-m", "-o", "-q"}
+
+func validateSidecarExtraArgs(extraArgs []string) error {
+	for _, arg := range extraArgs {
+		trimmed := strings.TrimSpace(arg)
+		if trimmed == "" {
+			continue
+		}
+		if strings.ContainsAny(trimmed, "\x00\r\n;|&$`<>") {
+			return errors.New("extra arg contains forbidden control or shell characters")
+		}
+		lower := strings.ToLower(trimmed)
+		for _, blocked := range blockedSidecarLongFlags {
+			if lower == blocked || strings.HasPrefix(lower, blocked+"=") {
+				return fmt.Errorf("extra arg %q is forbidden", blocked)
+			}
+		}
+		for _, blocked := range blockedSidecarShortFlags {
+			if trimmed == blocked || strings.HasPrefix(trimmed, blocked+"=") {
+				return fmt.Errorf("extra arg %q is forbidden", blocked)
+			}
+		}
+	}
+	return nil
+}
+
+func validateSidecarExtraEnv(extraEnv []string) error {
+	for _, entry := range extraEnv {
+		if strings.ContainsAny(entry, "\x00\r\n") {
+			return errors.New("env entry contains forbidden control characters")
+		}
+		key, _, ok := strings.Cut(entry, "=")
+		key = strings.TrimSpace(key)
+		if !ok || key == "" {
+			return errors.New("env entry must be KEY=VALUE")
+		}
+		if _, blocked := forbiddenSidecarEnvKeys[strings.ToUpper(key)]; blocked {
+			return fmt.Errorf("env key %q is forbidden", key)
+		}
+	}
+	return nil
+}
+
+func buildIsolatedSidecarEnv(hostEnv, extraEnv []string) []string {
+	merged := make(map[string]string, len(allowedSidecarEnvKeys)+len(extraEnv)+2)
+	for _, entry := range hostEnv {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			continue
+		}
+		upper := strings.ToUpper(key)
+		if _, allowed := allowedSidecarEnvKeys[upper]; !allowed {
+			continue
+		}
+		merged[key] = val
+	}
+	merged["NO_PROXY"] = "127.0.0.1,localhost,::1"
+	merged["no_proxy"] = "127.0.0.1,localhost,::1"
+	for _, entry := range extraEnv {
+		key, val, ok := strings.Cut(entry, "=")
+		key = strings.TrimSpace(key)
+		if !ok || key == "" {
+			continue
+		}
+		if _, blocked := forbiddenSidecarEnvKeys[strings.ToUpper(key)]; blocked {
+			continue
+		}
+		merged[key] = val
+	}
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	slices.Sort(out)
+	return out
+}
+
 func validateExecutableToken(bin string) error {
 	if strings.ContainsAny(bin, "\x00\r\n;|&$`<>") {
 		return errors.New("binary path contains forbidden control or shell characters")
+	}
+	if !filepath.IsAbs(bin) && strings.HasPrefix(bin, "-") {
+		return errors.New("binary name must not start with '-'")
 	}
 	// Reject path traversal in relative or absolute executable paths.
 	cleaned := filepath.Clean(bin)
@@ -1059,18 +1201,67 @@ func allocateLoopbackPort() (int, error) {
 	return addr.Port, nil
 }
 
+func dialLoopbackOnly(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("invalid loopback dial target %q: %w", address, err)
+	}
+	if !isLoopbackHost(host) {
+		return nil, fmt.Errorf("refusing non-loopback dial target %q", host)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	if ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")); ip != nil {
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	for _, resolved := range ips {
+		if resolved.IP != nil && resolved.IP.IsLoopback() {
+			return dialer.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+		}
+	}
+	return nil, fmt.Errorf("loopback host %q resolved to non-loopback address", host)
+}
+
 func newLoopbackHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
 			Proxy:                 nil,
-			DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+			DialContext:           dialLoopbackOnly,
 			ResponseHeaderTimeout: timeout,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+}
+
+func wrapLoopbackHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
+	if base == nil {
+		return newLoopbackHTTPClient(timeout)
+	}
+	cloned := *base
+	if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
+		trClone := tr.Clone()
+		trClone.Proxy = nil
+		if trClone.DialContext == nil {
+			trClone.DialContext = dialLoopbackOnly
+		}
+		cloned.Transport = trClone
+	} else if base.Transport == nil {
+		cloned.Transport = &http.Transport{
+			Proxy:                 nil,
+			DialContext:           dialLoopbackOnly,
+			ResponseHeaderTimeout: timeout,
+		}
+	}
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cloned
 }
 
 func readBoundedImage(r io.Reader, limit int64) ([]byte, error) {
@@ -1120,12 +1311,29 @@ func imageExtensionForMime(mime string) string {
 	}
 }
 
-func signalSidecarStop(proc *os.Process) error {
-	if proc == nil {
+func signalSidecarGroupStop(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
 	if runtime.GOOS == "windows" {
-		return proc.Kill()
+		if err := process.Signal(cmd, syscall.SIGTERM); err == nil {
+			return nil
+		}
+		return cmd.Process.Kill()
 	}
-	return proc.Signal(os.Interrupt)
+	if err := process.Signal(cmd, syscall.SIGINT); err == nil {
+		return nil
+	}
+	return cmd.Process.Signal(os.Interrupt)
+}
+
+func killSidecarGroup(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	err := process.Signal(cmd, syscall.SIGKILL)
+	if err != nil {
+		return cmd.Process.Kill()
+	}
+	return nil
 }

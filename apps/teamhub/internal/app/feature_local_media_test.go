@@ -394,3 +394,110 @@ func TestLocalMediaVideoRouteAsyncPollAndDownload(t *testing.T) {
 		t.Fatalf("video artifact download status=%d len=%d", artRec.Code, artRec.Body.Len())
 	}
 }
+
+func TestLocalMediaRoutesSecurityGuards(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const daemonToken = "daemon-sec-secret"
+	busySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"code":"LOCAL_MEDIA_BUSY","message":"Too many pending video jobs"}}`))
+	}))
+	defer busySrv.Close()
+
+	authz := stubLocalMediaAuthorizer{
+		byToken: map[string]agentauth.Authorization{
+			"th_agent_alice": {
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_1",
+					AgentID:                  "agent_alice",
+					AgentActorID:             "actor_alice",
+					AgentType:                "anotherme",
+					UserArtifactOwnerActorID: "owner_1",
+				},
+			},
+			"th_agent_empty_comp": {
+				Principal: &agentcredential.Principal{
+					TenantID:                 "tenant_1",
+					AgentID:                  "agent_empty",
+					AgentActorID:             "actor_empty",
+					AgentType:                "general",
+					UserArtifactOwnerActorID: "owner_1",
+				},
+			},
+		},
+	}
+
+	app := &App{
+		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		agentAuth: authz,
+		localMedia: localmedia.NewService(localmedia.Config{
+			GatewayURL:   busySrv.URL,
+			GatewayToken: daemonToken,
+			HTTPClient:   busySrv.Client(),
+		}),
+		localMediaPlacement: func(_ context.Context, _, agentActorID string) (string, string, error) {
+			if agentActorID == "actor_empty" {
+				return "", "owner_1", nil
+			}
+			return "comp_1", "owner_1", nil
+		},
+	}
+
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) { c.Set("request_id", "req-local-media-sec-test") })
+	app.registerLocalMediaRoutes(engine)
+
+	// 1. Empty computerID placement must fail closed with 403.
+	emptyCompRec := httptest.NewRecorder()
+	emptyCompReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/models", bytes.NewReader([]byte(`{}`)))
+	emptyCompReq.Header.Set("Authorization", "Bearer th_agent_empty_comp")
+	emptyCompReq.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(emptyCompRec, emptyCompReq)
+	if emptyCompRec.Code != http.StatusForbidden {
+		t.Fatalf("empty computerID status = %d, want 403", emptyCompRec.Code)
+	}
+
+	// 2. Multipart part-flood (> localMediaMaxMultipartParts) rejected with 400.
+	var flood bytes.Buffer
+	mw := multipart.NewWriter(&flood)
+	for range localMediaMaxMultipartParts + 2 {
+		_ = mw.WriteField("spam", "x")
+	}
+	_ = mw.Close()
+	floodRec := httptest.NewRecorder()
+	floodReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/images/generations", &flood)
+	floodReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	floodReq.Header.Set("Content-Type", mw.FormDataContentType())
+	engine.ServeHTTP(floodRec, floodReq)
+	if floodRec.Code != http.StatusBadRequest {
+		t.Fatalf("multipart flood status = %d, want 400", floodRec.Code)
+	}
+
+	// 3. Multipart guidance=NaN rejected with 400.
+	var nanMP bytes.Buffer
+	nanW := multipart.NewWriter(&nanMP)
+	_ = nanW.WriteField("prompt", "fox")
+	_ = nanW.WriteField("guidance", "NaN")
+	_ = nanW.Close()
+	nanRec := httptest.NewRecorder()
+	nanReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/images/generations", &nanMP)
+	nanReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	nanReq.Header.Set("Content-Type", nanW.FormDataContentType())
+	engine.ServeHTTP(nanRec, nanReq)
+	if nanRec.Code != http.StatusBadRequest {
+		t.Fatalf("NaN guidance multipart status = %d, want 400", nanRec.Code)
+	}
+
+	// 4. Daemon HTTP 429 LOCAL_MEDIA_BUSY maps to HTTP 429 PROVIDER_RATE_LIMITED.
+	busyRec := httptest.NewRecorder()
+	busyReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/local-media/videos/generations", bytes.NewReader([]byte(`{"model":"wan2.1-t2v-1.3b","prompt":"snow"}`)))
+	busyReq.Header.Set("Authorization", "Bearer th_agent_alice")
+	busyReq.Header.Set("Content-Type", "application/json")
+	engine.ServeHTTP(busyRec, busyReq)
+	if busyRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("busy status = %d, want 429 body=%s", busyRec.Code, busyRec.Body.String())
+	}
+	assertAgentAPIError(t, busyRec, agentapi.AgentApiErrorCodeProviderRateLimited)
+}

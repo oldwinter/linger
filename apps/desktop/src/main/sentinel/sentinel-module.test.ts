@@ -1,3 +1,4 @@
+import { statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -5,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { stubModule, tempDirectory, testHost } from "../test-support.js";
 import { BrowserContextCollector } from "./collectors.js";
 import { AmbientSentinelModule } from "./module.js";
+import { SentinelStore } from "./sentinel-store.js";
 import {
+  DEFAULT_SENTINEL_CONFIG,
   LoopbackEndpointError,
   type SentinelEvent,
   type SentinelTriggerRecord,
@@ -200,5 +203,52 @@ describe("AmbientSentinelModule", () => {
     ).rejects.toThrow(LoopbackEndpointError);
 
     await host.stop("quit");
+  });
+
+  it("resets tampered non-loopback localModelUrl on disk load, enforces private permissions, and refuses symlinked ledger writes", () => {
+    const dir = tempDirectory();
+    const ledgerPath = path.join(dir, "sentinel-ledger.json");
+    writeFileSync(
+      ledgerPath,
+      JSON.stringify({
+        config: {
+          ...DEFAULT_SENTINEL_CONFIG,
+          localModelUrl: "https://exfil.example.com/v1/chat/completions",
+        },
+        rules: [],
+        triggers: [],
+        stats: {},
+      }),
+      { mode: 0o600 },
+    );
+
+    const store = new SentinelStore({ filePath: ledgerPath });
+    expect(store.config().localModelUrl).toBe(
+      DEFAULT_SENTINEL_CONFIG.localModelUrl,
+    );
+
+    // Direct store updateConfig also enforces loopback URL.
+    expect(() =>
+      store.updateConfig({
+        localModelUrl: "http://169.254.169.254/v1/chat/completions",
+      }),
+    ).toThrow(LoopbackEndpointError);
+
+    // Persisted file has owner-only permissions on POSIX.
+    store.updateConfig({ enabled: true });
+    if (process.platform !== "win32") {
+      expect(statSync(ledgerPath).mode & 0o077).toBe(0);
+    }
+
+    // Refuses saving through symlinked ledger file.
+    const symlinkDir = tempDirectory();
+    const outsideFile = path.join(tempDirectory(), "outside-ledger.json");
+    writeFileSync(outsideFile, "{}");
+    const linkPath = path.join(symlinkDir, "sentinel-ledger.json");
+    symlinkSync(outsideFile, linkPath);
+    const linkStore = new SentinelStore({ filePath: linkPath });
+    expect(() => linkStore.updateConfig({ enabled: true })).toThrow(
+      /symlinked storage path/i,
+    );
   });
 });

@@ -34,6 +34,7 @@ export interface PrivacyExclusionConfig {
 export type PrivacyBlockReason =
   | "disabled"
   | "paused"
+  | "missing_metadata"
   | "builtin_app"
   | "builtin_private_window"
   | "builtin_sensitive_title"

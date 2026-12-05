@@ -1,11 +1,20 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import { z } from "zod";
 
 import { compileRule } from "./rule-compiler.js";
 import {
+  assertLoopbackUrl,
   DEFAULT_SENTINEL_CONFIG,
   EMPTY_SENTINEL_STATS,
   sentinelConfigSchema,
@@ -156,6 +165,7 @@ export class SentinelStore {
         ...(patch.quietHours ?? {}),
       },
     });
+    assertLoopbackUrl(merged.localModelUrl);
     this.#config = merged;
     // Recompile rules if default cooldown changed.
     this.#compiledRules = this.#ruleInputs.map((input) =>
@@ -332,6 +342,8 @@ export class SentinelStore {
   #load(): void {
     let raw: string;
     try {
+      this.#assertNotSymlink(path.dirname(this.#filePath));
+      this.#assertNotSymlink(this.#filePath);
       raw = readFileSync(this.#filePath, "utf8");
     } catch {
       return;
@@ -341,6 +353,7 @@ export class SentinelStore {
       const validated = persistedStateSchema.safeParse(parsed);
       if (!validated.success) return;
       const data = validated.data;
+      assertLoopbackUrl(data.config.localModelUrl);
       this.#config = data.config;
       this.#paused = data.paused;
       this.#pausedUntilMs = data.pausedUntilMs;
@@ -357,6 +370,20 @@ export class SentinelStore {
     }
   }
 
+  #assertNotSymlink(targetPath: string): void {
+    try {
+      const info = lstatSync(targetPath);
+      if (info.isSymbolicLink()) {
+        throw new Error(
+          `Ambient Sentinel refuses symlinked storage path: ${targetPath}`,
+        );
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+  }
+
   #save(): void {
     const payload: PersistedSentinelState = {
       version: 1,
@@ -367,11 +394,34 @@ export class SentinelStore {
       stats: this.#stats,
       triggers: this.#triggers,
     };
-    mkdirSync(path.dirname(this.#filePath), { recursive: true, mode: 0o700 });
+    const parentDir = path.dirname(this.#filePath);
+    this.#assertNotSymlink(parentDir);
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+    if (process.platform !== "win32") {
+      try {
+        chmodSync(parentDir, 0o700);
+      } catch {
+        // Ignore chmod errors on restricted filesystems.
+      }
+    }
+    this.#assertNotSymlink(this.#filePath);
     const staged = `${this.#filePath}.${randomBytes(4).toString("hex")}.tmp`;
-    writeFileSync(staged, `${JSON.stringify(payload, null, 2)}\n`, {
-      mode: 0o600,
-    });
-    renameSync(staged, this.#filePath);
+    try {
+      writeFileSync(staged, `${JSON.stringify(payload, null, 2)}\n`, {
+        mode: 0o600,
+        flag: "wx",
+      });
+      if (process.platform !== "win32") {
+        chmodSync(staged, 0o600);
+      }
+      renameSync(staged, this.#filePath);
+    } catch (error) {
+      try {
+        rmSync(staged, { force: true });
+      } catch {
+        // Best-effort cleanup of staged file.
+      }
+      throw error;
+    }
   }
 }

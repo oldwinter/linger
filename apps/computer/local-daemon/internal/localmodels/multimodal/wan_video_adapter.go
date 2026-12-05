@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,7 +19,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
@@ -205,6 +208,9 @@ type WanVideoConfig struct {
 	LookPath func(file string) (string, error)
 	// ExtraArgs appends validated non-network CLI arguments to the worker.
 	ExtraArgs []string
+	// Env optionally appends validated KEY=VALUE environment entries to the
+	// isolated worker environment (never inheriting ambient host secrets).
+	Env []string
 	// Now overrides time.Now (tests).
 	Now func() time.Time
 }
@@ -224,20 +230,11 @@ func (c WanVideoConfig) Validate() error {
 			return fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
 		}
 	}
-	for _, arg := range c.ExtraArgs {
-		trimmed := strings.TrimSpace(arg)
-		if trimmed == "" {
-			continue
-		}
-		if strings.ContainsAny(trimmed, "\x00\r\n;|&$`<>") {
-			return fmt.Errorf("%w: extra arg contains forbidden control or shell characters", ErrInvalidWanConfig)
-		}
-		lower := strings.ToLower(trimmed)
-		for _, blocked := range []string{"--host", "--bind", "--listen", "--port", "--mcp-config"} {
-			if lower == blocked || strings.HasPrefix(lower, blocked+"=") {
-				return fmt.Errorf("%w: extra arg %q is forbidden", ErrInvalidWanConfig, blocked)
-			}
-		}
+	if err := validateSidecarExtraArgs(c.ExtraArgs); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
+	}
+	if err := validateSidecarExtraEnv(c.Env); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
 	}
 	return nil
 }
@@ -305,6 +302,7 @@ type WanVideoAdapter struct {
 	lookPath            func(string) (string, error)
 	now                 func() time.Time
 
+	launchMu    sync.Mutex
 	mu          sync.Mutex
 	closed      bool
 	cmd         *exec.Cmd
@@ -329,10 +327,7 @@ func NewWanVideoAdapter(cfg WanVideoConfig) (*WanVideoAdapter, error) {
 	if gracefulStop <= 0 {
 		gracefulStop = DefaultWanGracefulStopTimeout
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = newLoopbackHTTPClient(requestTimeout)
-	}
+	httpClient := wrapLoopbackHTTPClient(cfg.HTTPClient, requestTimeout)
 	lookPath := cfg.LookPath
 	if lookPath == nil {
 		lookPath = exec.LookPath
@@ -539,6 +534,9 @@ func (a *WanVideoAdapter) runOneShotWorker(
 		return a.invokeWorker(ctx, a.attachedBaseURL, preset, req)
 	}
 
+	a.launchMu.Lock()
+	defer a.launchMu.Unlock()
+
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
@@ -562,8 +560,8 @@ func (a *WanVideoAdapter) runOneShotWorker(
 
 	args := buildWanWorkerServeArgs(preset, port, a.cfg.ExtraArgs)
 	cmd := exec.Command(bin, args...)
-	process.Prepare(cmd)
-	if err := cmd.Start(); err != nil {
+	cmd.Env = buildIsolatedSidecarEnv(os.Environ(), a.cfg.Env)
+	if err := process.Start(cmd); err != nil {
 		return nil, "", fmt.Errorf("%w: start wan video worker: %w", ErrWanWorkerFailed, err)
 	}
 
@@ -575,6 +573,9 @@ func (a *WanVideoAdapter) runOneShotWorker(
 		a.mu.Unlock()
 		go func() {
 			_ = cmd.Wait()
+			_ = process.Signal(cmd, syscall.SIGKILL)
+			_ = process.WaitEmpty(cmd, 2*time.Second)
+			process.Release(cmd)
 			close(exited)
 		}()
 		_ = a.stopProcess(context.Background(), cmd, exited)
@@ -587,6 +588,9 @@ func (a *WanVideoAdapter) runOneShotWorker(
 
 	go func() {
 		_ = cmd.Wait()
+		_ = process.Signal(cmd, syscall.SIGKILL)
+		_ = process.WaitEmpty(cmd, 2*time.Second)
+		process.Release(cmd)
 		a.mu.Lock()
 		if a.cmd == cmd {
 			a.cmd = nil
@@ -766,7 +770,7 @@ func (a *WanVideoAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	_ = signalSidecarStop(cmd.Process)
+	_ = signalSidecarGroupStop(cmd)
 	if exited == nil {
 		return nil
 	}
@@ -776,11 +780,11 @@ func (a *WanVideoAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited
 	case <-exited:
 		return nil
 	case <-timer.C:
-		_ = cmd.Process.Kill()
+		_ = killSidecarGroup(cmd)
 		<-exited
 		return nil
 	case <-ctx.Done():
-		_ = cmd.Process.Kill()
+		_ = killSidecarGroup(cmd)
 		<-exited
 		return ctx.Err()
 	}
@@ -821,10 +825,10 @@ func normalizeVideoRequest(req VideoGenerateRequest) (VideoGenerateRequest, Vide
 		)
 	}
 	prompt := strings.TrimSpace(req.Prompt)
-	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') {
+	if prompt == "" || len(prompt) > MaxPromptLength || strings.ContainsRune(prompt, '\x00') || !utf8.ValidString(prompt) {
 		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: prompt must be non-empty UTF-8 up to %d characters without NUL", ErrInvalidVideoRequest, MaxPromptLength)
 	}
-	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') {
+	if len(req.NegativePrompt) > MaxPromptLength || strings.ContainsRune(req.NegativePrompt, '\x00') || !utf8.ValidString(req.NegativePrompt) {
 		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: negative_prompt is invalid", ErrInvalidVideoRequest)
 	}
 
@@ -877,7 +881,7 @@ func normalizeVideoRequest(req VideoGenerateRequest) (VideoGenerateRequest, Vide
 	if steps < 1 || steps > MaxVideoInferenceSteps {
 		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: steps must be between 1 and %d", ErrInvalidVideoRequest, MaxVideoInferenceSteps)
 	}
-	if req.Guidance != nil && (*req.Guidance < 0 || *req.Guidance > 30) {
+	if req.Guidance != nil && (math.IsNaN(*req.Guidance) || math.IsInf(*req.Guidance, 0) || *req.Guidance < 0 || *req.Guidance > 30) {
 		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: guidance must be between 0 and 30", ErrInvalidVideoRequest)
 	}
 	if req.Seed != nil && *req.Seed < 0 {

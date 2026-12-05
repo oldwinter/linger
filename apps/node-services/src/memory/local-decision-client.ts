@@ -7,6 +7,25 @@ export const DEFAULT_LOCAL_DECISION_CONCURRENCY = 2;
 export const DEFAULT_LOCAL_DECISION_BREAKER_THRESHOLD = 3;
 export const DEFAULT_LOCAL_DECISION_BREAKER_COOLDOWN_MS = 30_000;
 export const MAX_DECISION_TEXT_CHARS = 4_000;
+export const MAX_LOCAL_DECISION_RESPONSE_BYTES = 256 * 1024;
+
+const IPV4_LOOPBACK_RE =
+  /^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/u;
+const IPV4_LINK_LOCAL_RE =
+  /^169\.254\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/u;
+const IPV6_LINK_LOCAL_RE = /^fe[89ab][0-9a-f]:/iu;
+const FORBIDDEN_RECORD_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+class ResponseTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Local decision response exceeded ${maxBytes} byte limit`);
+    this.name = "ResponseTooLargeError";
+  }
+}
 
 export const MEMORY_DECISION_LABELS = [
   "current",
@@ -159,6 +178,32 @@ interface RawSystemOnePayload {
   usage?: unknown;
 }
 
+function isBlockedMetadataOrLinkLocalHost(hostname: string): boolean {
+  const bare = hostname
+    .toLowerCase()
+    .replace(/^\[|\]$/gu, "")
+    .replace(/\.+$/u, "");
+  if (!bare) return true;
+  if (
+    bare === "0.0.0.0" ||
+    bare === "::" ||
+    bare === "0:0:0:0:0:0:0:0" ||
+    bare === "metadata.google.internal" ||
+    bare === "metadata.goog" ||
+    bare.endsWith(".metadata.google.internal") ||
+    bare === "instance-data" ||
+    bare === "fd00:ec2::254" ||
+    bare === "100.100.100.200" ||
+    bare === "::ffff:6464:64c8" ||
+    bare === "::ffff:100.100.100.200" ||
+    bare.startsWith("::ffff:a9fe:") ||
+    bare.startsWith("::ffff:169.254.")
+  ) {
+    return true;
+  }
+  return IPV4_LINK_LOCAL_RE.test(bare) || IPV6_LINK_LOCAL_RE.test(bare);
+}
+
 function normalizeLoopbackBaseUrl(
   rawUrl: string,
   allowRemoteHost: boolean,
@@ -177,19 +222,66 @@ function normalizeLoopbackBaseUrl(
   if (parsed.username || parsed.password || parsed.search || parsed.hash) {
     return undefined;
   }
+  const host = parsed.hostname.toLowerCase();
+  if (isBlockedMetadataOrLinkLocalHost(host)) {
+    return undefined;
+  }
   if (!allowRemoteHost) {
     if (parsed.protocol !== "http:") return undefined;
-    const host = parsed.hostname.toLowerCase();
     const isLoopback =
       host === "localhost" ||
-      host === "127.0.0.1" ||
       host === "::1" ||
       host === "[::1]" ||
-      host.startsWith("127.");
+      IPV4_LOOPBACK_RE.test(host);
     if (!isLoopback) return undefined;
   }
   const cleanPath = parsed.pathname.replace(/\/+$/u, "").replace(/\/v1$/u, "");
   return `${parsed.origin}${cleanPath}`;
+}
+
+async function readBoundedJson<T>(
+  response: Response,
+  maxBytes: number,
+): Promise<T> {
+  const contentLength = response.headers?.get("content-length");
+  if (contentLength) {
+    const declared = Number.parseInt(contentLength, 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new ResponseTooLargeError(maxBytes);
+    }
+  }
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new ResponseTooLargeError(maxBytes);
+        }
+        chunks.push(
+          Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+        );
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return JSON.parse(Buffer.concat(chunks, totalBytes).toString("utf8")) as T;
+  }
+  if (typeof response.text === "function") {
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new ResponseTooLargeError(maxBytes);
+    }
+    return JSON.parse(text) as T;
+  }
+  return (await response.json()) as T;
 }
 
 function parsePositiveInt(
@@ -223,6 +315,7 @@ function parseProbabilityMap(raw: unknown): Record<string, number> | undefined {
     const out: Record<string, number> = {};
     let count = 0;
     for (const [key, value] of Object.entries(raw)) {
+      if (FORBIDDEN_RECORD_KEYS.has(key)) continue;
       if (typeof value !== "number" || !Number.isFinite(value)) continue;
       if (value < 0 || value > 1.0001) continue;
       out[key] = Math.min(1, Math.max(0, value));
@@ -246,6 +339,7 @@ function parseProbabilityMap(raw: unknown): Record<string, number> | undefined {
       const prob = entry.probability;
       if (
         !label ||
+        FORBIDDEN_RECORD_KEYS.has(label) ||
         typeof prob !== "number" ||
         !Number.isFinite(prob) ||
         prob < 0 ||
@@ -346,7 +440,9 @@ function normalizeMemoryProbabilities(answer: SystemOneChoiceAnswer): {
   };
   let hasAnyProb = false;
   for (const label of MEMORY_DECISION_LABELS) {
-    const value = answer.probabilities[label];
+    const value = Object.hasOwn(answer.probabilities, label)
+      ? answer.probabilities[label]
+      : undefined;
     if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
       probs[label] = Math.min(1, value);
       hasAnyProb = true;
@@ -496,18 +592,24 @@ export class LocalDecisionClient {
           state: request.state,
           questions: request.questions,
         }),
+        redirect: "error",
         signal: AbortSignal.timeout(this.#timeoutMs),
       });
       if (!response.ok) {
         this.#recordFailure(`http_${response.status}`);
         return null;
       }
-      rawPayload = (await response.json()) as RawSystemOnePayload;
+      rawPayload = await readBoundedJson<RawSystemOnePayload>(
+        response,
+        MAX_LOCAL_DECISION_RESPONSE_BYTES,
+      );
     } catch (error) {
       const reason =
-        error instanceof Error && error.name === "TimeoutError"
-          ? "timeout"
-          : "request_failed";
+        error instanceof ResponseTooLargeError
+          ? "response_too_large"
+          : error instanceof Error && error.name === "TimeoutError"
+            ? "timeout"
+            : "request_failed";
       this.#recordFailure(reason);
       return null;
     }
@@ -526,6 +628,9 @@ export class LocalDecisionClient {
 
     const parsedAnswers: Record<string, SystemOneAnswer> = {};
     for (const name of questionNames) {
+      if (FORBIDDEN_RECORD_KEYS.has(name) || !Object.hasOwn(rawAnswers, name)) {
+        continue;
+      }
       const parsed = parseSystemOneAnswer(rawAnswers[name]);
       if (parsed) {
         parsedAnswers[name] = parsed;
