@@ -113,6 +113,62 @@ function resolveEarliestQuotaReset(
   return earliest;
 }
 
+function useQuotaCountdownNow(active: boolean): number {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return nowMs;
+}
+
+function QuotaWallCountdownBadge({
+  resetAt,
+  visible,
+}: {
+  readonly resetAt: string | null;
+  readonly visible: boolean;
+}) {
+  const t = useT();
+  const nowMs = useQuotaCountdownNow(visible && Boolean(resetAt));
+  const countdown = formatQuotaCountdown(resetAt, nowMs);
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 rounded-full border border-border bg-app-surface-soft px-2.5 py-0.5 text-xs font-medium text-app-ink tabular-nums"
+      data-testid="quota-wall-countdown"
+    >
+      <Icon icon={Clock01Icon} size={12} />
+      <span>
+        {countdown
+          ? t(m.quotaCountdownLabel, { countdown })
+          : t(m.quotaReadySoon)}
+      </span>
+    </span>
+  );
+}
+
+function QuotaDeskCountdownLabel({
+  resetAt,
+  visible,
+}: {
+  readonly resetAt: string | null | undefined;
+  readonly visible: boolean;
+}) {
+  const t = useT();
+  const nowMs = useQuotaCountdownNow(visible && Boolean(resetAt));
+  const countdown = formatQuotaCountdown(resetAt, nowMs);
+  if (!countdown) return null;
+  return (
+    <span className="shrink-0 font-medium text-app-warning">
+      {t(m.quotaDeskReset, { countdown })}
+    </span>
+  );
+}
+
 /**
  * Seven-state real-event micro-office radar reusing all 24 curated animated
  * WebP avatars, paper-plane handoff arcs, context-compaction robot vacuum,
@@ -139,22 +195,10 @@ export function StudioMicroOffice({
       : "day";
   const isNightQuota = effectiveLighting === "night_quota_wait";
 
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!isNightQuota || !visible) return;
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1_000);
-    return () => window.clearInterval(timer);
-  }, [isNightQuota, visible]);
-
   const effectiveQuotaResetAt = useMemo(
     () => resolveEarliestQuotaReset(quotaResetAt, agents),
     [agents, quotaResetAt],
   );
-  const wallCountdown = isNightQuota
-    ? formatQuotaCountdown(effectiveQuotaResetAt, nowMs)
-    : null;
 
   const deskIndexByActor = useMemo(() => {
     const map = new Map<string, number>();
@@ -223,17 +267,10 @@ export function StudioMicroOffice({
           </StatusPill>
 
           {isNightQuota ? (
-            <span
-              className="inline-flex items-center gap-1.5 rounded-full border border-border bg-app-surface-soft px-2.5 py-0.5 text-xs font-medium text-app-ink tabular-nums"
-              data-testid="quota-wall-countdown"
-            >
-              <Icon icon={Clock01Icon} size={12} />
-              <span>
-                {wallCountdown
-                  ? t(m.quotaCountdownLabel, { countdown: wallCountdown })
-                  : t(m.quotaReadySoon)}
-              </span>
-            </span>
+            <QuotaWallCountdownBadge
+              resetAt={effectiveQuotaResetAt}
+              visible={visible}
+            />
           ) : null}
         </div>
 
@@ -349,7 +386,6 @@ export function StudioMicroOffice({
             <StudioAgentDeskCard
               agent={agent}
               key={agent.actor_id}
-              nowMs={nowMs}
               onSelect={onSelectAgent}
               reducedMotion={reducedMotion}
               selected={selectedActorId === agent.actor_id}
@@ -364,7 +400,6 @@ export function StudioMicroOffice({
 
 interface StudioAgentDeskCardProps {
   readonly agent: LiveStudioAgentEntry;
-  readonly nowMs: number;
   readonly onSelect: (agent: LiveStudioAgentEntry) => void;
   readonly reducedMotion: boolean;
   readonly selected: boolean;
@@ -373,7 +408,6 @@ interface StudioAgentDeskCardProps {
 
 function StudioAgentDeskCard({
   agent,
-  nowMs,
   onSelect,
   reducedMotion,
   selected,
@@ -393,10 +427,6 @@ function StudioAgentDeskCard({
     (agent.state === "working" || agent.state === "look_around");
   const showMonitorSmoke = agent.state === "error" && agent.error_streak >= 3;
   const showConfetti = agent.state === "done" && !reducedMotion;
-  const deskQuotaCountdown =
-    agent.state === "waiting_quota"
-      ? formatQuotaCountdown(agent.quota_reset_at, nowMs)
-      : null;
 
   const hoverTitle =
     agent.state === "idle"
@@ -573,11 +603,10 @@ function StudioAgentDeskCard({
           <span className="truncate">
             {agent.activity_label || t(m.lightingNightQuotaLabel)}
           </span>
-          {deskQuotaCountdown ? (
-            <span className="shrink-0 font-medium text-app-warning">
-              {t(m.quotaDeskReset, { countdown: deskQuotaCountdown })}
-            </span>
-          ) : null}
+          <QuotaDeskCountdownLabel
+            resetAt={agent.quota_reset_at}
+            visible={visible}
+          />
         </div>
       ) : null}
 

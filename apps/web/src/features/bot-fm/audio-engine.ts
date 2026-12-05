@@ -11,6 +11,7 @@ export interface BotFmEngineConfig {
 export interface BotFmAudioEngine {
   start(config: BotFmEngineConfig): Promise<BotFmEngineStatus>;
   resume(): Promise<BotFmEngineStatus>;
+  suspend?(): Promise<void>;
   updateConfig(config: BotFmEngineConfig): void;
   playEarcon(kind: BotFmEarconKind): Promise<BotFmEngineStatus>;
   playVoiceDrop(audioBase64: string): Promise<boolean>;
@@ -234,10 +235,11 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
   let ambientNodes: AudioNode[] = [];
   let ambientSources: (AudioBufferSourceNode | OscillatorNode)[] = [];
 
-  const activeEarconSources = new Set<OscillatorNode>();
+  const activeEarconCleanups = new Set<() => void>();
   const activeTimers = new Set<ReturnType<typeof setTimeout>>();
 
-  let activeVoiceDropSource: AudioBufferSourceNode | null = null;
+  let activeVoiceDropCleanup: (() => void) | null = null;
+  let voiceDropGen = 0;
   let isDucking = false;
   let status: BotFmEngineStatus = "off";
   let config: BotFmEngineConfig = {
@@ -433,21 +435,14 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
   }
 
   function stopActiveVoiceDrop() {
-    if (!activeVoiceDropSource) return;
-    const source = activeVoiceDropSource;
-    activeVoiceDropSource = null;
-    source.onended = null;
-    try {
-      source.stop();
-    } catch {
-      // Already stopped.
+    voiceDropGen += 1;
+    const cleanup = activeVoiceDropCleanup;
+    activeVoiceDropCleanup = null;
+    if (cleanup) {
+      cleanup();
+    } else if (isDucking) {
+      restoreTrack1();
     }
-    try {
-      source.disconnect();
-    } catch {
-      // Already disconnected.
-    }
-    restoreTrack1();
   }
 
   return {
@@ -479,6 +474,20 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
       }
       applyGainLevels(0.08);
       return nextStatus;
+    },
+
+    async suspend() {
+      if (!ctx || ctx.state === "closed") return;
+      if (ctx.state === "running") {
+        try {
+          await ctx.suspend();
+        } catch {
+          // Ignore browser-specific suspend errors.
+        }
+      }
+      if (ctx && ctx.state === "suspended") {
+        status = "suspended";
+      }
     },
 
     updateConfig(nextConfig) {
@@ -533,8 +542,9 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
         env.gain.setValueAtTime(notePeak, releaseStart);
         env.gain.exponentialRampToValueAtTime(0.0001, stopAt);
 
+        let filter: BiquadFilterNode | null = null;
         if (note.filterHz) {
-          const filter = ctx.createBiquadFilter();
+          filter = ctx.createBiquadFilter();
           filter.type = "lowpass";
           filter.frequency.setValueAtTime(note.filterHz, startAt);
           osc.connect(filter);
@@ -544,15 +554,42 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
         }
         env.connect(earconBusGain);
 
-        activeEarconSources.add(osc);
-        osc.onended = () => {
-          activeEarconSources.delete(osc);
+        let cleaned = false;
+        const cleanupEarcon = (stopOsc: boolean) => {
+          if (cleaned) return;
+          cleaned = true;
+          activeEarconCleanups.delete(cleanupOnStop);
+          osc.onended = null;
+          if (stopOsc) {
+            try {
+              osc.stop();
+            } catch {
+              // Already stopped.
+            }
+          }
           try {
             osc.disconnect();
+          } catch {
+            // Already cleaned up.
+          }
+          if (filter) {
+            try {
+              filter.disconnect();
+            } catch {
+              // Already cleaned up.
+            }
+          }
+          try {
             env.disconnect();
           } catch {
             // Already cleaned up.
           }
+        };
+        const cleanupOnStop = () => cleanupEarcon(true);
+
+        activeEarconCleanups.add(cleanupOnStop);
+        osc.onended = () => {
+          cleanupEarcon(false);
         };
 
         osc.start(startAt);
@@ -570,6 +607,7 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
       }
 
       stopActiveVoiceDrop();
+      const myGen = voiceDropGen;
       let decoded: AudioBuffer;
       try {
         const bytes = base64ToArrayBuffer(audioBase64);
@@ -578,74 +616,88 @@ export function createBotFmAudioEngine(): BotFmAudioEngine {
         return false;
       }
 
-      if (!ctx || ctx.state === "closed" || !voiceDropBusGain) {
+      if (
+        myGen !== voiceDropGen ||
+        !ctx ||
+        ctx.state === "closed" ||
+        !voiceDropBusGain
+      ) {
         return false;
       }
 
       const source = ctx.createBufferSource();
       source.buffer = decoded;
       source.connect(voiceDropBusGain);
-      activeVoiceDropSource = source;
       duckTrack1();
 
       return await new Promise<boolean>((resolve) => {
         let settled = false;
-        const finish = (played: boolean) => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+
+        const finish = (played: boolean, stopSource: boolean) => {
           if (settled) return;
           settled = true;
-          if (activeVoiceDropSource === source) {
-            activeVoiceDropSource = null;
+          if (timer !== null) {
+            clearTimeout(timer);
+            activeTimers.delete(timer);
+            timer = null;
+          }
+          if (activeVoiceDropCleanup === interrupt) {
+            activeVoiceDropCleanup = null;
+          }
+          source.onended = null;
+          if (stopSource) {
+            try {
+              source.stop();
+            } catch {
+              // Already stopped.
+            }
           }
           try {
             source.disconnect();
           } catch {
             // Already disconnected.
           }
-          restoreTrack1();
+          // Only restore Track 1 if this drop is still the active generation;
+          // otherwise a newer drop or stop() owns Track 1 gain state.
+          if (myGen === voiceDropGen) {
+            restoreTrack1();
+          }
           resolve(played);
         };
+
+        const interrupt = () => {
+          finish(false, true);
+        };
+        activeVoiceDropCleanup = interrupt;
 
         const fallbackMs = Math.max(
           500,
           Math.ceil((decoded.duration || 2) * 1000) + 250,
         );
-        const timer = scheduleTimer(() => finish(true), fallbackMs);
+        timer = scheduleTimer(() => finish(true, false), fallbackMs);
 
         source.onended = () => {
-          clearTimeout(timer);
-          activeTimers.delete(timer);
-          finish(true);
+          finish(true, false);
         };
 
         try {
           source.start();
         } catch {
-          clearTimeout(timer);
-          activeTimers.delete(timer);
-          finish(false);
+          finish(false, false);
         }
       });
     },
 
     stop() {
-      clearAllTimers();
       stopActiveVoiceDrop();
+      clearAllTimers();
       teardownAmbientGraph();
 
-      for (const osc of activeEarconSources) {
-        osc.onended = null;
-        try {
-          osc.stop();
-        } catch {
-          // Already stopped.
-        }
-        try {
-          osc.disconnect();
-        } catch {
-          // Already disconnected.
-        }
+      for (const cleanupEarcon of [...activeEarconCleanups]) {
+        cleanupEarcon();
       }
-      activeEarconSources.clear();
+      activeEarconCleanups.clear();
 
       if (ctx) {
         const closing = ctx;

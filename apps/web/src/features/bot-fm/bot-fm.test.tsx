@@ -22,10 +22,12 @@ import { BotFmControls } from "./bot-fm-controls";
 import { BotFmMiniBar } from "./bot-fm-mini-bar";
 import {
   BOT_FM_DJ_COOLDOWN_MS,
+  BOT_FM_PREVIEW_SUSPEND_DELAY_MS,
   dispatchBotFmActivityEvent,
   enableBotFm,
   getBotFmState,
   pauseBotFmForExclusiveAudio,
+  previewBotFmEarcon,
   registerBotFmExclusiveAudioListener,
   resetBotFmForTest,
   setBotFmAudioEngineLoaderForTest,
@@ -154,9 +156,11 @@ class MockAudioContext {
   sampleRate = 44_100;
   destination = {};
   readonly gains: MockGainNode[] = [];
+  readonly filters: MockFilterNode[] = [];
   readonly oscillators: MockOscillatorNode[] = [];
   readonly bufferSources: MockBufferSourceNode[] = [];
   closed = false;
+  suspendCalls = 0;
 
   createGain() {
     const node = new MockGainNode();
@@ -165,7 +169,9 @@ class MockAudioContext {
   }
 
   createBiquadFilter() {
-    return new MockFilterNode() as unknown as BiquadFilterNode;
+    const filter = new MockFilterNode();
+    this.filters.push(filter);
+    return filter as unknown as BiquadFilterNode;
   }
 
   createOscillator() {
@@ -204,6 +210,13 @@ class MockAudioContext {
   async resume() {
     if (this.state === "suspended") {
       this.state = "running";
+    }
+  }
+
+  async suspend() {
+    this.suspendCalls += 1;
+    if (this.state === "running") {
+      this.state = "suspended";
     }
   }
 
@@ -620,5 +633,155 @@ describe("Bot FM Three-Track Audio Engine & UI", () => {
       expect(playEarcon).toHaveBeenCalledWith("needs_you");
       expect(playVoiceDrop).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("settles playVoiceDrop on stop, prevents overlapping drops from prematurely unducking Track 1, and disconnects earcon filter nodes", async () => {
+    vi.useFakeTimers();
+    try {
+      const createdContexts: MockAudioContext[] = [];
+      class TrackedAudioContext extends MockAudioContext {
+        constructor() {
+          super();
+          createdContexts.push(this);
+        }
+      }
+      vi.stubGlobal("AudioContext", TrackedAudioContext);
+
+      const engine = createBotFmAudioEngine();
+      await engine.start({
+        ambientEnabled: true,
+        ambientVolume: 0.6,
+        muted: false,
+      });
+      const ctx = createdContexts[0]!;
+      const ambientBus = ctx.gains[1]!;
+
+      // Earcon filter nodes are explicitly disconnected on oscillator end.
+      await engine.playEarcon("needs_you");
+      expect(ctx.filters.length).toBeGreaterThanOrEqual(3); // 2 ambient + earcon filters
+      const earconFilters = ctx.filters.slice(2);
+      for (const osc of ctx.oscillators.slice(3)) {
+        osc.onended?.();
+      }
+      for (const filter of earconFilters) {
+        expect(filter.disconnected).toBe(true);
+      }
+
+      // Preempting drop #1 with drop #2 settles drop #1 cleanly without unducking drop #2.
+      const drop1 = engine.playVoiceDrop(btoa("RIFF0001WAVE"));
+      await vi.waitFor(() => {
+        expect(ctx.bufferSources).toHaveLength(2);
+      });
+      const drop1Source = ctx.bufferSources[1]!;
+
+      const drop2 = engine.playVoiceDrop(btoa("RIFF0002WAVE"));
+      await expect(drop1).resolves.toBe(false);
+      expect(drop1Source.stopped).toBe(true);
+      expect(drop1Source.disconnected).toBe(true);
+
+      await vi.waitFor(() => {
+        expect(ctx.bufferSources).toHaveLength(3);
+      });
+      const drop2Source = ctx.bufferSources[2]!;
+      const linearAfterDrop2Start = ambientBus.gain.events
+        .filter((e) => e.kind === "linear")
+        .at(-1);
+      expect(linearAfterDrop2Start?.value).toBeCloseTo(0.6 * DJ_DUCK_FACTOR, 3);
+
+      // Advancing past drop #1's original fallback must NOT unduck while drop #2 is active
+      // (only drop #2's own completion or stop() should restore Track 1).
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(
+        ambientBus.gain.events.filter((e) => e.kind === "linear").at(-1)?.value,
+      ).toBeCloseTo(0.6 * DJ_DUCK_FACTOR, 3);
+
+      // Calling stop() mid-drop #2 resolves the Promise immediately with false (no hang).
+      engine.stop();
+      await expect(drop2).resolves.toBe(false);
+      expect(drop2Source.stopped).toBe(true);
+      expect(drop2Source.disconnected).toBe(true);
+      expect(ctx.closed).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("auto-suspends AudioContext after closed-state earcon preview, recovers from chunk-load errors, and resets session on unmount or tenant change", async () => {
+    vi.useFakeTimers();
+    try {
+      let loadAttempts = 0;
+      const suspend = vi.fn(async () => undefined);
+      const stop = vi.fn();
+      const mockEngine: BotFmAudioEngine = {
+        start: vi.fn(async () => "playing" as const),
+        resume: vi.fn(async () => "playing" as const),
+        suspend,
+        updateConfig: vi.fn(),
+        playEarcon: vi.fn(async () => "playing" as const),
+        playVoiceDrop: vi.fn(async () => true),
+        stop,
+        getStatus: () => "playing",
+      };
+      setBotFmAudioEngineLoaderForTest(async () => {
+        loadAttempts += 1;
+        if (loadAttempts === 1) {
+          throw new Error("Transient chunk failure");
+        }
+        return { createBotFmAudioEngine: () => mockEngine };
+      });
+
+      // First enable fails cleanly and clears the cached rejected promise.
+      const firstStatus = await enableBotFm();
+      expect(firstStatus).toBe("off");
+      expect(getBotFmState().enabled).toBe(false);
+
+      // Next preview retries the loader and succeeds, then auto-suspends once preview completes.
+      const previewStatus = await previewBotFmEarcon("done");
+      expect(previewStatus).toBe("playing");
+      expect(loadAttempts).toBe(2);
+      expect(suspend).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(BOT_FM_PREVIEW_SUSPEND_DELAY_MS + 50);
+      expect(suspend).toHaveBeenCalledTimes(1);
+
+      // Switching tenants or unmounting BotFmMiniBar stops active audio and clears session state.
+      const qc = createQueryClient();
+      const { rerender, unmount } = render(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter>
+            <BotFmMiniBar needsYouCount={0} tenantId="tenant-a" />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+      await enableBotFm();
+      await dispatchBotFmActivityEvent({
+        kind: "working",
+        summary: "Tenant A task",
+        nowMs: 1_700_000_000_000,
+      });
+      expect(getBotFmState().enabled).toBe(true);
+      expect(getBotFmState().lastEvent?.label).toBe("Tenant A task");
+
+      rerender(
+        <QueryClientProvider client={qc}>
+          <MemoryRouter>
+            <BotFmMiniBar needsYouCount={0} tenantId="tenant-b" />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      expect(getBotFmState().enabled).toBe(false);
+      expect(getBotFmState().lastEvent).toBeNull();
+      expect(stop).toHaveBeenCalled();
+
+      await enableBotFm();
+      const stopCallsBeforeUnmount = stop.mock.calls.length;
+      unmount();
+      expect(getBotFmState().enabled).toBe(false);
+      expect(getBotFmState().hasActiveSession).toBe(false);
+      expect(stop.mock.calls.length).toBeGreaterThan(stopCallsBeforeUnmount);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

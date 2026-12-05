@@ -33,7 +33,9 @@ import {
 } from "./timelapse-palette";
 import {
   buildTimelapseMetricItems,
+  collectDeskAnchors,
   createSampleTimelapseData,
+  createTimelapseBackdropCanvas,
   formatTimelapseTitleWindow,
   renderTimelapseFrame,
   TIMELAPSE_DIMENSIONS,
@@ -80,6 +82,11 @@ export function StudioTimelapsePanel({
   const rafRef = useRef<number | null>(null);
   const exportAbortRef = useRef<AbortController | null>(null);
   const progressRef = useRef(reducedMotion ? 0.92 : 0.45);
+  const backdropCacheRef = useRef<{
+    readonly canvas: HTMLCanvasElement;
+    readonly key: string;
+  } | null>(null);
+  const wasHiddenRef = useRef(!visible);
 
   const [aspectRatio, setAspectRatio] = useState<TimelapseAspectRatio>("16:9");
   const [previewSample, setPreviewSample] = useState(false);
@@ -178,43 +185,104 @@ export function StudioTimelapsePanel({
     [startReplay],
   );
 
-  // Repaint automatically when Town Light/Dark theme changes via MutationObserver.
-  useEffect(
-    () => subscribeThemePaletteChanges(() => setThemeTick((tick) => tick + 1)),
-    [],
+  // Cache live CSS palette tokens and refresh only on Town Light/Dark theme changes.
+  const palette = useMemo(
+    () =>
+      themeTick >= 0
+        ? readTimelapseThemePalette()
+        : readTimelapseThemePalette(),
+    [themeTick],
   );
 
-  // Paint the current frame whenever data, progress, aspect, redaction, or theme updates.
+  const deskAnchors = useMemo(
+    () =>
+      effectiveData
+        ? collectDeskAnchors(
+            effectiveData.events,
+            dimensions.width,
+            dimensions.height,
+            aspectRatio,
+          )
+        : undefined,
+    [aspectRatio, dimensions.height, dimensions.width, effectiveData],
+  );
+
+  const paintFrame = useCallback(
+    (frameProgress: number) => {
+      if (!effectiveData) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      const backdropKey = `${dimensions.width}x${dimensions.height}|${palette.canvas}|${palette.border}`;
+      let backdropCanvas: HTMLCanvasElement | null;
+      if (backdropCacheRef.current?.key === backdropKey) {
+        backdropCanvas = backdropCacheRef.current.canvas;
+      } else {
+        backdropCanvas = createTimelapseBackdropCanvas(
+          dimensions.width,
+          dimensions.height,
+          palette,
+        );
+        backdropCacheRef.current = backdropCanvas
+          ? { canvas: backdropCanvas, key: backdropKey }
+          : null;
+      }
+
+      renderTimelapseFrame(ctx, {
+        anchors: deskAnchors,
+        aspectRatio,
+        backdropCanvas,
+        data: effectiveData,
+        height: dimensions.height,
+        labels: canvasLabels,
+        palette,
+        progress: frameProgress,
+        redact,
+        width: dimensions.width,
+      });
+    },
+    [
+      aspectRatio,
+      canvasLabels,
+      deskAnchors,
+      dimensions.height,
+      dimensions.width,
+      effectiveData,
+      palette,
+      redact,
+    ],
+  );
+
+  // Repaint automatically when Town Light/Dark theme changes while visible.
+  useEffect(() => {
+    if (!visible) {
+      wasHiddenRef.current = true;
+      return;
+    }
+    if (wasHiddenRef.current) {
+      wasHiddenRef.current = false;
+      setThemeTick((tick) => tick + 1);
+    }
+    return subscribeThemePaletteChanges(() => setThemeTick((tick) => tick + 1));
+  }, [visible]);
+
+  // Repaint immediately when data, aspect, redaction, labels, or theme change.
   useEffect(() => {
     if (!effectiveData) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    paintFrame(progressRef.current);
+  }, [effectiveData, paintFrame]);
 
-    const palette = readTimelapseThemePalette();
-    renderTimelapseFrame(ctx, {
-      aspectRatio,
-      data: effectiveData,
-      height: dimensions.height,
-      labels: canvasLabels,
-      palette,
-      progress,
-      redact,
-      width: dimensions.width,
-    });
-  }, [
-    aspectRatio,
-    canvasLabels,
-    dimensions.height,
-    dimensions.width,
-    effectiveData,
-    progress,
-    redact,
-    themeTick,
-  ]);
+  // Repaint when scrubbing or stepping while paused (rAF paints directly while playing).
+  useEffect(() => {
+    if (playing || !effectiveData) return;
+    paintFrame(progress);
+  }, [effectiveData, paintFrame, playing, progress]);
 
-  // Playback requestAnimationFrame loop; halts immediately when tab is hidden or reducedMotion is active.
+  // Playback requestAnimationFrame loop: paints Canvas directly at 60-120fps and
+  // throttles React scrubber/clock updates to 1% (100ms) steps. Halts when hidden
+  // or reducedMotion is active.
   useEffect(() => {
     if (!playing || !visible || reducedMotion || !effectiveData) {
       if (rafRef.current !== null) {
@@ -225,19 +293,26 @@ export function StudioTimelapsePanel({
     }
 
     let lastTime = performance.now();
+    let lastCommittedStep = Math.round(progressRef.current * 100);
     const tick = (now: number) => {
       const deltaMs = Math.max(0, Math.min(120, now - lastTime));
       lastTime = now;
       const next = progressRef.current + deltaMs / TIMELAPSE_DURATION_MS;
       if (next >= 1) {
         progressRef.current = 1;
+        paintFrame(1);
         setProgress(1);
         setPlaying(false);
         rafRef.current = null;
         return;
       }
       progressRef.current = next;
-      setProgress(next);
+      paintFrame(next);
+      const nextStep = Math.round(next * 100);
+      if (nextStep !== lastCommittedStep) {
+        lastCommittedStep = nextStep;
+        setProgress(next);
+      }
       rafRef.current = window.requestAnimationFrame(tick);
     };
 
@@ -248,7 +323,7 @@ export function StudioTimelapsePanel({
         rafRef.current = null;
       }
     };
-  }, [effectiveData, playing, reducedMotion, visible]);
+  }, [effectiveData, paintFrame, playing, reducedMotion, visible]);
 
   // Abort any in-flight export on unmount.
   useEffect(() => {
@@ -279,7 +354,6 @@ export function StudioTimelapsePanel({
     try {
       // Dynamic import keeps pure-TS GIF89a & WebM encoders outside the initial JS bundle.
       const exporter = await import("./timelapse-exporter");
-      const palette = readTimelapseThemePalette();
       const exportOptions = {
         aspectRatio,
         data: effectiveData,

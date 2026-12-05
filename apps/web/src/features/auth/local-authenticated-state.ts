@@ -1,5 +1,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 
+import { resetBotFmSession } from "@/features/bot-fm/store";
 import { clearAllRecentDocuments } from "@/features/library/recent-documents-storage";
 import { clearLastModelsComputer } from "@/features/local-models/last-models-computer";
 import { resetMeetingPlaybackSession } from "@/features/memory/meeting-carry";
@@ -14,6 +15,7 @@ import { clearAccountPreferenceKeys } from "@/lib/local-preference-keys";
 
 export function clearLocalAuthenticatedStorage() {
   resetMeetingPlaybackSession();
+  resetBotFmSession();
   clearAccountPreferenceKeys();
   clearRoomDrafts();
   clearGlobalSearchHistory();
