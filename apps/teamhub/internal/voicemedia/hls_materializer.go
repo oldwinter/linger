@@ -2,6 +2,7 @@ package voicemedia
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -19,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,6 +34,73 @@ const maximumPlaylistBytes = 4 << 20
 const maximumSegmentDownloads = 16
 
 const maximumSegmentBytes = 8 << 20
+
+const (
+	voiceMediaCmdWaitDelay = 5 * time.Second
+	voiceMediaProbeTimeout = 30 * time.Second
+	maxFFmpegOutputBytes   = 64 << 10
+	maxFFprobeOutputBytes  = 1 << 20
+	maxDownloadOutputBytes = 4 << 30
+)
+
+// limitedOutputBuffer retains up to limit bytes and discards the rest so a
+// chatty child process can neither exhaust memory nor block on a full pipe.
+type limitedOutputBuffer struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedOutputBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if remaining := b.limit - b.buf.Len(); remaining > 0 {
+		if len(p) <= remaining {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:remaining])
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedOutputBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.buf.Bytes()...)
+}
+
+func withFallbackTimeout(ctx context.Context, fallback time.Duration) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, fallback)
+}
+
+func runBoundedCombinedOutput(ctx context.Context, fallbackTimeout time.Duration, name string, args ...string) ([]byte, error) {
+	cmdCtx, cancel := withFallbackTimeout(ctx, fallbackTimeout)
+	defer cancel()
+	command := exec.CommandContext(cmdCtx, name, args...)
+	command.WaitDelay = voiceMediaCmdWaitDelay
+	out := &limitedOutputBuffer{limit: maxFFmpegOutputBytes}
+	command.Stdout = out
+	command.Stderr = out
+	err := command.Run()
+	return out.Bytes(), err
+}
+
+func runBoundedStdout(ctx context.Context, fallbackTimeout time.Duration, maxStdout int, name string, args ...string) ([]byte, []byte, error) {
+	cmdCtx, cancel := withFallbackTimeout(ctx, fallbackTimeout)
+	defer cancel()
+	command := exec.CommandContext(cmdCtx, name, args...)
+	command.WaitDelay = voiceMediaCmdWaitDelay
+	stdout := &limitedOutputBuffer{limit: maxStdout}
+	stderr := &limitedOutputBuffer{limit: maxFFmpegOutputBytes}
+	command.Stdout = stdout
+	command.Stderr = stderr
+	err := command.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
+}
 
 // FFmpeg 6 defaults to one demuxed packet, causing excessive thread handoffs on long audio.
 const voiceMediaPacketQueueSize = "1024"
@@ -155,6 +225,9 @@ func findExecutableInDir(dir, name string) string {
 
 // DeleteCaptureStaging removes every epoch the recorder wrote for the Capture.
 func (m *HLSMaterializer) DeleteCaptureStaging(ctx context.Context, captureID string) error {
+	if m.staging == nil {
+		return ErrProviderUnavailable
+	}
 	return m.staging.DeletePrefix(ctx, captureStagingPrefix(captureID))
 }
 
@@ -282,6 +355,12 @@ func finalMediaExclusions(request MaterializeRequest, ranges []store.CaptureMedi
 // downloadOutput copies a saved recording into path after checking its size
 // and digest.
 func (m *HLSMaterializer) downloadOutput(ctx context.Context, output store.CaptureMediaOutput, path string) error {
+	if m.objects == nil {
+		return ErrProviderUnavailable
+	}
+	if output.SizeBytes < 0 || output.SizeBytes > maxDownloadOutputBytes {
+		return errors.New("saved voice media size is out of bounds")
+	}
 	body, err := m.objects.Open(ctx, output.ObjectKey)
 	if err != nil {
 		return err
@@ -341,6 +420,9 @@ func (m *HLSMaterializer) joinSegments(
 	temporary string,
 	outputPath string,
 ) error {
+	if m.staging == nil {
+		return ErrProviderUnavailable
+	}
 	if len(segmentKeys) == 0 {
 		return ErrCaptureConflict
 	}
@@ -371,6 +453,15 @@ func (m *HLSMaterializer) joinSegments(
 		var downloads sync.WaitGroup
 		for index, key := range batch {
 			downloads.Go(func() {
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						select {
+						case failures <- fmt.Errorf("voice media segment download panic: %v", recovered):
+						default:
+						}
+						cancel()
+					}
+				}()
 				body, err := m.readSegment(batchCtx, key)
 				if err != nil {
 					select {
@@ -403,12 +494,11 @@ func (m *HLSMaterializer) joinSegments(
 	if err != nil {
 		return err
 	}
-	command := exec.CommandContext(ctx, ffmpeg,
+	if output, commandErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg,
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-thread_queue_size", voiceMediaPacketQueueSize, "-f", inputFormat, "-i", transportPath,
 		"-map", "0:a:0", "-c:a", "copy", "-movflags", "+faststart", outputPath,
-	)
-	if output, commandErr := command.CombinedOutput(); commandErr != nil {
+	); commandErr != nil {
 		return fmt.Errorf("materialize LiveKit voice media: %w: %s", commandErr, strings.TrimSpace(string(output)))
 	}
 	return nil
@@ -458,12 +548,11 @@ func (m *HLSMaterializer) excludeMediaRanges(ctx context.Context, inputPath, tem
 	if err != nil {
 		return "", err
 	}
-	command := exec.CommandContext(ctx, ffmpeg,
+	if output, commandErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg,
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-thread_queue_size", voiceMediaPacketQueueSize, "-i", inputPath, "-map", "0:a:0", "-c:a", "copy", "-bsf:a", bitstream,
 		"-movflags", "+faststart", outputPath,
-	)
-	if output, commandErr := command.CombinedOutput(); commandErr != nil {
+	); commandErr != nil {
 		return "", fmt.Errorf("exclude Voice media audio: %w: %s", commandErr, strings.TrimSpace(string(output)))
 	}
 	return outputPath, nil
@@ -485,13 +574,12 @@ func (m *HLSMaterializer) trimToRange(
 	if err != nil {
 		return "", err
 	}
-	command := exec.CommandContext(ctx, ffmpeg,
+	if output, commandErr := runBoundedCombinedOutput(ctx, materializationTimeout, ffmpeg,
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-ss", fmt.Sprintf("%.3f", float64(startMS)/1000),
 		"-thread_queue_size", voiceMediaPacketQueueSize, "-i", joinedPath, "-t", fmt.Sprintf("%.3f", float64(durationMS)/1000),
 		"-map", "0:a:0", "-c:a", "copy", "-movflags", "+faststart", outputPath,
-	)
-	if output, commandErr := command.CombinedOutput(); commandErr != nil {
+	); commandErr != nil {
 		return "", fmt.Errorf("trim LiveKit voice media: %w: %s", commandErr, strings.TrimSpace(string(output)))
 	}
 	return outputPath, nil
@@ -628,6 +716,9 @@ func (m *HLSMaterializer) SegmentCount(ctx context.Context, prefix string, confi
 }
 
 func (m *HLSMaterializer) readPlaylist(ctx context.Context, key string) ([]string, error) {
+	if m.staging == nil {
+		return nil, ErrProviderUnavailable
+	}
 	if strings.HasSuffix(key, salvagedPlaylistSuffix) {
 		return m.listContiguousSegments(ctx, strings.TrimSuffix(key, salvagedPlaylistSuffix), 0)
 	}
@@ -655,7 +746,7 @@ func (m *HLSMaterializer) readPlaylist(ctx context.Context, key string) ([]strin
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if strings.Contains(line, "://") || strings.HasPrefix(line, "/") || strings.Contains(line, "..") {
+		if strings.Contains(line, "://") || strings.HasPrefix(line, "/") || strings.Contains(line, "..") || strings.Contains(line, "\\") {
 			return nil, errors.New("voice media playlist contains an unsafe segment reference")
 		}
 		resolved := path.Clean(path.Join(base, line))
@@ -668,6 +759,9 @@ func (m *HLSMaterializer) readPlaylist(ctx context.Context, key string) ([]strin
 }
 
 func (m *HLSMaterializer) listContiguousSegments(ctx context.Context, prefix string, confirmed int64) ([]string, error) {
+	if m.staging == nil {
+		return nil, ErrProviderUnavailable
+	}
 	if confirmed < 0 {
 		return nil, ErrCaptureConflict
 	}
@@ -717,12 +811,18 @@ func (m *HLSMaterializer) probe(ctx context.Context, file string) (int64, error)
 	if err != nil {
 		return 0, err
 	}
-	output, err := exec.CommandContext(ctx, ffprobe,
+	output, stderr, err := runBoundedStdout(ctx, voiceMediaProbeTimeout, maxFFprobeOutputBytes+1, ffprobe,
 		"-v", "error", "-show_entries", "format=duration:stream=codec_type",
 		"-of", "json", file,
-	).Output()
+	)
 	if err != nil {
+		if msg := strings.TrimSpace(string(stderr)); msg != "" {
+			return 0, fmt.Errorf("probe materialized voice media: %w: %s", err, msg)
+		}
 		return 0, fmt.Errorf("probe materialized voice media: %w", err)
+	}
+	if len(output) > maxFFprobeOutputBytes {
+		return 0, errors.New("probe materialized voice media output exceeds size limit")
 	}
 	var result struct {
 		Format struct {
@@ -742,7 +842,7 @@ func (m *HLSMaterializer) probe(ctx context.Context, file string) (int64, error)
 		}
 	}
 	seconds, err := strconv.ParseFloat(result.Format.Duration, 64)
-	if err != nil || seconds <= 0 || audioStreams != 1 {
+	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds <= 0 || seconds*1000 > float64(math.MaxInt64/2) || audioStreams != 1 {
 		return 0, errors.New("materialized voice media must contain exactly one non-empty audio stream")
 	}
 	return int64(seconds * 1000), nil

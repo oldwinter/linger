@@ -404,3 +404,127 @@ func TestLocalSegmentsPreservesTrailingAndNonFiniteTimestamps(t *testing.T) {
 		t.Fatalf("late-only segments = %+v", lateOnly)
 	}
 }
+
+func TestLocalTranscriberDefaultClientBlocksRedirects(t *testing.T) {
+	redirectHit := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/steal", http.StatusFound)
+	}))
+	defer relay.Close()
+
+	transcriber, err := NewLocalTranscriber(LocalConfig{
+		RelayURL:   relay.URL,
+		RelayToken: "relay-bearer-secret",
+	}, LocalTarget{TenantID: "t1", OwnerActorID: "a1", ComputerID: "c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = transcriber.TranscribeArchivePCM(t.Context(), make([]byte, 3200))
+	if !errors.Is(err, ErrProviderFailure) {
+		t.Fatalf("redirect error = %v, want ErrProviderFailure", err)
+	}
+	if redirectHit {
+		t.Fatal("local transcriber followed redirect and could leak relay token")
+	}
+	if strings.Contains(err.Error(), "relay-bearer-secret") {
+		t.Fatalf("error leaked relay token: %v", err)
+	}
+}
+
+func TestLocalTranscriberRelayBoundsOversizedMalformedAndSlowBodies(t *testing.T) {
+	t.Run("oversized 200 body", func(t *testing.T) {
+		closed := false
+		client := &http.Client{
+			Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body: &trackingReadCloser{
+						Reader: strings.NewReader(`{"text":"` + strings.Repeat("x", maxLocalResponseBytes+64) + `"}`),
+						onClose: func() {
+							closed = true
+						},
+					},
+				}, nil
+			}),
+		}
+		transcriber, err := NewLocalTranscriber(LocalConfig{
+			RelayURL:   "http://node-services.local",
+			RelayToken: "relay-secret",
+			HTTPClient: client,
+		}, LocalTarget{TenantID: "t1", OwnerActorID: "a1", ComputerID: "c1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = transcriber.TranscribeArchivePCM(t.Context(), make([]byte, 3200))
+		if !errors.Is(err, ErrInvalidProviderPayload) {
+			t.Fatalf("oversized relay body = %v, want ErrInvalidProviderPayload", err)
+		}
+		if !closed {
+			t.Fatal("relay response body was not closed")
+		}
+	})
+
+	t.Run("truncated 200 json body", func(t *testing.T) {
+		client := testHandlerClient(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"text":"truncated`))
+		})
+		transcriber, err := NewLocalTranscriber(LocalConfig{
+			RelayURL:   "http://node-services.local",
+			RelayToken: "relay-secret",
+			HTTPClient: client,
+		}, LocalTarget{TenantID: "t1", OwnerActorID: "a1", ComputerID: "c1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = transcriber.TranscribeArchivePCM(t.Context(), make([]byte, 3200))
+		if !errors.Is(err, ErrInvalidProviderPayload) {
+			t.Fatalf("truncated relay json = %v, want ErrInvalidProviderPayload", err)
+		}
+	})
+
+	t.Run("slow 200 body maps to timeout", func(t *testing.T) {
+		client := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       blockingReadCloser{ctx: r.Context()},
+				}, nil
+			}),
+		}
+		transcriber, err := NewLocalTranscriber(LocalConfig{
+			RelayURL:   "http://node-services.local",
+			RelayToken: "relay-secret",
+			HTTPClient: client,
+		}, LocalTarget{TenantID: "t1", OwnerActorID: "a1", ComputerID: "c1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		_, err = transcriber.TranscribeArchivePCM(ctx, make([]byte, 3200))
+		if !errors.Is(err, ErrProviderTimeout) {
+			t.Fatalf("slow relay body = %v, want ErrProviderTimeout", err)
+		}
+	})
+}
+
+type trackingReadCloser struct {
+	io.Reader
+	onClose func()
+}
+
+func (r *trackingReadCloser) Close() error {
+	if r.onClose != nil {
+		r.onClose()
+	}
+	return nil
+}

@@ -20,8 +20,11 @@ import (
 // Asynchronous transcription needs an async model; Voice Runtime streams with
 // stt-rt-v6.
 const (
-	defaultSonioxBaseURL     = "https://api.soniox.com"
-	sonioxTranscriptionModel = "stt-async-v6"
+	defaultSonioxBaseURL        = "https://api.soniox.com"
+	sonioxTranscriptionModel    = "stt-async-v6"
+	sonioxArchiveRequestTimeout = 45 * time.Second
+	maxSonioxResponseBytes      = 4 << 20
+	maxSonioxErrorDrainBytes    = 4096
 )
 
 // SonioxLanguageHints bias short, ambiguous openings without excluding other
@@ -43,6 +46,8 @@ type SonioxTranscriber struct {
 	languageHints []string
 }
 
+// NewSonioxTranscriber validates cfg and returns an ArchiveTranscriber backed
+// by Soniox's asynchronous transcription API.
 func NewSonioxTranscriber(cfg SonioxConfig) (*SonioxTranscriber, error) {
 	baseURL := strings.TrimSpace(cfg.BaseURL)
 	if baseURL == "" {
@@ -59,7 +64,14 @@ func NewSonioxTranscriber(cfg SonioxConfig) (*SonioxTranscriber, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = http.DefaultClient
+		// Refuse redirects so a Soniox bearer key is never forwarded elsewhere,
+		// and leave Transport nil to share http.DefaultTransport's pool.
+		client = &http.Client{
+			Timeout: sonioxArchiveRequestTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	languageHints := make([]string, 0, len(cfg.LanguageHints))
 	for _, hint := range cfg.LanguageHints {
@@ -103,7 +115,7 @@ func (t *SonioxTranscriber) TranscribeArchivePCM(ctx context.Context, pcm []byte
 	if len(pcm) == 0 || len(pcm)%2 != 0 || len(pcm) > 60*16000*2 {
 		return nil, ErrInvalidInput
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, sonioxArchiveRequestTimeout)
 	defer cancel()
 	transcript, err := t.recognize(ctx, wrapPCM16MonoWAV(pcm, 16000))
 	if err != nil {
@@ -220,10 +232,17 @@ func (t *SonioxTranscriber) doJSON(ctx context.Context, method, endpoint, conten
 	}
 	defer response.Body.Close()
 	if err := mapProviderHTTPStatus(response.StatusCode); err != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxSonioxErrorDrainBytes))
 		return err
 	}
-	decoder := json.NewDecoder(io.LimitReader(response.Body, 4<<20))
-	if err := decoder.Decode(parsed); err != nil {
+	rawBody, readErr := io.ReadAll(io.LimitReader(response.Body, maxSonioxResponseBytes+1))
+	if readErr != nil {
+		return mapProviderTransportError(ctx, readErr)
+	}
+	if len(rawBody) > maxSonioxResponseBytes {
+		return ErrInvalidProviderResponse
+	}
+	if err := json.Unmarshal(rawBody, parsed); err != nil {
 		return ErrInvalidProviderResponse
 	}
 	return nil

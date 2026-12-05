@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { createServer, type AddressInfo } from "node:net";
+import { createServer } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isNodeError, isRecord } from "@linger/service-kit";
@@ -25,6 +25,7 @@ import {
   VOICE_COMPANION_PREFIX,
 } from "./companion-proxy.js";
 import { readVoiceConfig, type VoiceConfig } from "./config.js";
+import { sanitizeErrorForLog } from "./sanitize-error.js";
 
 export type VoiceWorker = "asr" | "recorder" | "live" | "bridge" | "companion";
 /** Workers that run on a provider key; the Bridge and Companion need none. */
@@ -38,6 +39,7 @@ const RECONCILE_PATH = "/v1/voice/workers:reconcile";
 /** Bounds how long a reconcile request waits for the wanted workers. */
 export const VOICE_READY_WAIT_MS = 20_000;
 const VOICE_READY_POLL_MS = 250;
+const MAX_PROVIDER_KEYS_RESPONSE_BYTES = 64 * 1024;
 
 type ProviderKeys = components["schemas"]["VoiceRuntimeProviderKeys"];
 
@@ -99,19 +101,52 @@ type FetchResult =
   | { readonly ok: true; readonly keys: ProviderKeys }
   | { readonly ok: false; readonly reason: string; readonly status?: number };
 
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+): Promise<string | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const text = await response.text();
+    return Buffer.byteLength(text, "utf8") <= maxBytes ? text : undefined;
+  }
+  const chunks: Buffer[] = [];
+  let sizeBytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return Buffer.concat(chunks, sizeBytes).toString("utf8");
+      sizeBytes += value.byteLength;
+      if (sizeBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return undefined;
+      }
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function fetchProviderKeys(
   config: VoiceConfig,
   fetchImpl: typeof fetch,
+  stopSignal?: AbortSignal,
 ): Promise<FetchResult> {
   if (!config.teamHubCredential)
     return { ok: false, reason: "credential_missing" };
   let response: Response;
+  const timeoutSignal = AbortSignal.timeout(10_000);
+  const signal = stopSignal
+    ? AbortSignal.any([stopSignal, timeoutSignal])
+    : timeoutSignal;
   try {
     response = await fetchImpl(
       new URL("/internal/v1/voice/provider-keys", config.teamHubBaseUrl),
       {
         headers: { authorization: `Bearer ${config.teamHubCredential}` },
-        signal: AbortSignal.timeout(10_000),
+        redirect: "manual",
+        signal,
       },
     );
   } catch {
@@ -123,7 +158,14 @@ async function fetchProviderKeys(
   }
   let body: unknown;
   try {
-    body = await response.json();
+    const rawText = await readBoundedResponseText(
+      response,
+      MAX_PROVIDER_KEYS_RESPONSE_BYTES,
+    );
+    if (rawText === undefined) {
+      return { ok: false, reason: "invalid_response" };
+    }
+    body = JSON.parse(rawText);
   } catch {
     return { ok: false, reason: "invalid_response" };
   }
@@ -161,7 +203,14 @@ function freeWorkerPort(): Promise<number> {
     const server = createServer();
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as AddressInfo;
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        server.close(() =>
+          reject(new Error("Voice worker port server returned no TCP address")),
+        );
+        return;
+      }
+      const { port } = address;
       server.close((error) => (error ? reject(error) : resolve(port)));
     });
   });
@@ -171,11 +220,11 @@ function freeWorkerPort(): Promise<number> {
  * registered with LiveKit, so this is when it can take a dispatched job. */
 async function probeVoiceWorker(port: number): Promise<boolean> {
   try {
-    return (
-      await fetch(`http://127.0.0.1:${port}/`, {
-        signal: AbortSignal.timeout(1_000),
-      })
-    ).ok;
+    const response = await fetch(`http://127.0.0.1:${port}/`, {
+      signal: AbortSignal.timeout(1_000),
+    });
+    await response.body?.cancel().catch(() => undefined);
+    return response.ok;
   } catch {
     return false;
   }
@@ -256,7 +305,9 @@ export async function startVoiceService(options: {
       else process.kill(-child.pid, "SIGKILL");
     } catch (error) {
       if (!isNodeError(error, "ESRCH"))
-        options.logger.log("error", "voice.worker_cleanup_failed", { error });
+        options.logger.log("error", "voice.worker_cleanup_failed", {
+          error: sanitizeErrorForLog(error),
+        });
     }
   };
   const drain = async (
@@ -264,16 +315,24 @@ export async function startVoiceService(options: {
     exited: Promise<void> | undefined,
   ) => {
     const timer = setTimeout(() => killGroup(child), VOICE_DRAIN_MS);
-    if (process.platform === "win32" && child.connected) {
-      try {
-        child.send({ type: "linger.drain" });
-      } catch {
-        child.kill("SIGTERM");
-      }
-    } else {
-      child.kill("SIGTERM");
-    }
     try {
+      try {
+        if (process.platform === "win32" && child.connected) {
+          try {
+            child.send({ type: "linger.drain" });
+          } catch {
+            child.kill("SIGTERM");
+          }
+        } else {
+          child.kill("SIGTERM");
+        }
+      } catch (error) {
+        if (!isNodeError(error, "ESRCH")) {
+          options.logger.log("warn", "voice.worker_signal_failed", {
+            error: sanitizeErrorForLog(error),
+          });
+        }
+      }
       await exited;
     } finally {
       clearTimeout(timer);
@@ -286,16 +345,24 @@ export async function startVoiceService(options: {
     const generation = entry.generation;
     const current = () => !stopping && generation === entry.generation;
     const startedAt = Date.now();
+    const secrets = Object.values(activation.env);
     function restart(error: unknown) {
       if (!current()) return;
-      options.logger.log("warn", "voice.worker_restarting", { worker, error });
+      options.logger.log("warn", "voice.worker_restarting", {
+        worker,
+        error: sanitizeErrorForLog(error, secrets),
+      });
       entry.failures = Date.now() - startedAt > 60_000 ? 0 : entry.failures + 1;
+      clearTimeout(entry.retry);
       entry.retry = setTimeout(
         () => {
           entry.retry = undefined;
           if (current()) start(worker);
         },
-        Math.min(30_000, 1_000 * 2 ** Math.min(entry.failures - 1, 5)),
+        Math.min(
+          30_000,
+          1_000 * 2 ** Math.min(Math.max(0, entry.failures - 1), 5),
+        ),
       );
     }
     if (
@@ -367,7 +434,11 @@ export async function startVoiceService(options: {
         const finish = (error?: unknown) => {
           if (settled) return;
           settled = true;
-          if (entry.child === child) entry.child = undefined;
+          if (entry.child === child) {
+            entry.child = undefined;
+            entry.childGeneration = undefined;
+            entry.port = undefined;
+          }
           killGroup(child);
           resolve();
           restart(error);
@@ -402,9 +473,16 @@ export async function startVoiceService(options: {
         continue;
       }
       // The replacement starts after the old worker drains its jobs.
-      void drain(child, entry.exited).then(() => {
-        if (generation === entry.generation) start(worker);
-      });
+      void drain(child, entry.exited)
+        .then(() => {
+          if (!stopping && generation === entry.generation) start(worker);
+        })
+        .catch((error: unknown) => {
+          options.logger.log("warn", "voice.worker_drain_failed", {
+            worker,
+            error: sanitizeErrorForLog(error),
+          });
+        });
     }
   };
   let running: Promise<boolean> | undefined;
@@ -414,7 +492,7 @@ export async function startVoiceService(options: {
     let applied: boolean;
     do {
       again = false;
-      const result = await fetchProviderKeys(config, fetchImpl);
+      const result = await fetchProviderKeys(config, fetchImpl, stopped.signal);
       if (stopping) return false;
       applied = result.ok;
       if (result.ok) apply(result.keys);
@@ -442,7 +520,9 @@ export async function startVoiceService(options: {
   // a key is saved fits TeamHub's media start timeout. A worker start retries.
   if (!modelPackagesInstalled(models, env))
     install().catch((error: unknown) => {
-      options.logger.log("warn", "voice.model_install_failed", { error });
+      options.logger.log("warn", "voice.model_install_failed", {
+        error: sanitizeErrorForLog(error),
+      });
     });
   // TeamHub may still be starting; a failed first reconcile retries on the poll.
   void reconcile();
@@ -520,6 +600,10 @@ export async function startVoiceService(options: {
       const remaining = deadline - Date.now();
       if (remaining <= 0) return false;
       await new Promise<void>((resolve) => {
+        if (stopping || stopped.signal.aborted) {
+          resolve();
+          return;
+        }
         const finish = () => {
           clearTimeout(timer);
           stopped.signal.removeEventListener("abort", finish);
@@ -583,25 +667,32 @@ export async function startVoiceService(options: {
         : { ready: false, reason: "voice_worker_reconnecting" };
     },
   });
+  let stopPromise: Promise<void> | undefined;
   return {
     /** Runs one reconcile now, or joins the one in flight; resolves whether
      * the keys were read and applied. */
     reconcile,
-    async stop() {
-      stopping = true;
-      stopped.abort();
-      clearInterval(poll);
-      unmount();
-      unmountBridge();
-      for (const socket of bridgeSockets) socket.terminate();
-      // Signal all workers together, so recorder flushing never waits for ASR.
-      await Promise.all(
-        [...entries.values()].map(async (entry) => {
-          clearTimeout(entry.retry);
-          const child = entry.child;
-          if (child) await drain(child, entry.exited);
-        }),
-      );
+    stop() {
+      if (stopPromise) return stopPromise;
+      stopPromise = (async () => {
+        stopping = true;
+        stopped.abort();
+        clearInterval(poll);
+        unmount();
+        unmountBridge();
+        for (const socket of [...bridgeSockets]) socket.terminate();
+        bridgeSockets.clear();
+        // Signal all workers together, so recorder flushing never waits for ASR.
+        await Promise.all(
+          [...entries.values()].map(async (entry) => {
+            clearTimeout(entry.retry);
+            entry.retry = undefined;
+            const child = entry.child;
+            if (child) await drain(child, entry.exited);
+          }),
+        );
+      })();
+      return stopPromise;
     },
   };
 }

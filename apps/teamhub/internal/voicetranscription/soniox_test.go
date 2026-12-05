@@ -7,8 +7,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSonioxTranscriberSendsLanguageHintsWhenConfigured(t *testing.T) {
@@ -178,5 +179,94 @@ func TestGroupSonioxTokensSplitsOnSpeaker(t *testing.T) {
 	})
 	if len(groups) != 2 || sonioxGroupSpeakerID(groups[0]) != "spk_1" || sonioxGroupSpeakerID(groups[1]) != "spk_2" {
 		t.Fatalf("groups=%#v", groups)
+	}
+}
+
+func TestSonioxTranscriberDefaultClientSetsTimeoutAndBlocksRedirects(t *testing.T) {
+	redirectHit := false
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/v1/files", http.StatusFound)
+	}))
+	defer source.Close()
+
+	adapter, err := NewSonioxTranscriber(SonioxConfig{
+		APIKey:  "soniox-secret-token",
+		BaseURL: source.URL,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adapter.httpClient == nil || adapter.httpClient.Timeout <= 0 {
+		t.Fatalf("default httpClient must have a timeout: %+v", adapter.httpClient)
+	}
+	_, err = adapter.TranscribeArchivePCM(t.Context(), make([]byte, 3200))
+	if !errors.Is(err, ErrProviderFailure) {
+		t.Fatalf("redirect error = %v, want ErrProviderFailure", err)
+	}
+	if redirectHit {
+		t.Fatal("Soniox transcriber followed redirect")
+	}
+	if strings.Contains(err.Error(), "soniox-secret-token") {
+		t.Fatalf("error leaked API key: %v", err)
+	}
+}
+
+func TestSonioxTranscriberSlowBodyMapsToTimeoutAndBoundsOversizedResponses(t *testing.T) {
+	slowClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       blockingReadCloser{ctx: r.Context()},
+			}, nil
+		}),
+	}
+	adapter, err := NewSonioxTranscriber(SonioxConfig{
+		APIKey:     "soniox-secret-token",
+		BaseURL:    "http://soniox.local",
+		HTTPClient: slowClient,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	_, err = adapter.TranscribeArchivePCM(ctx, make([]byte, 3200))
+	if !errors.Is(err, ErrProviderTimeout) {
+		t.Fatalf("slow 200 body error = %v, want ErrProviderTimeout", err)
+	}
+	if errors.Is(err, ErrInvalidProviderResponse) {
+		t.Fatalf("slow 200 body must not be treated as permanent ErrInvalidProviderResponse")
+	}
+	if strings.Contains(err.Error(), "soniox-secret-token") {
+		t.Fatalf("error leaked API key: %v", err)
+	}
+
+	oversizedClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"id":"` + strings.Repeat("a", maxSonioxResponseBytes+64) + `"}`)),
+			}, nil
+		}),
+	}
+	oversizedAdapter, err := NewSonioxTranscriber(SonioxConfig{
+		APIKey:     "soniox-secret-token",
+		BaseURL:    "http://soniox.local",
+		HTTPClient: oversizedClient,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = oversizedAdapter.TranscribeArchivePCM(t.Context(), make([]byte, 3200))
+	if !errors.Is(err, ErrInvalidProviderResponse) {
+		t.Fatalf("oversized 200 body error = %v, want ErrInvalidProviderResponse", err)
 	}
 }

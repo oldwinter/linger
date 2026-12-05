@@ -53,6 +53,11 @@ const voiceRuntimeAgentName = "linger-voice-runtime"
 // Capture media, so recording never shares an ASR job process.
 const voiceRecorderAgentName = "linger-voice-recorder"
 
+const (
+	liveKitDefaultRPCTimeout   = 15 * time.Second
+	defaultLiveKitPollInterval = 200 * time.Millisecond
+)
+
 // recordingEpochs reads the recorder reports Voice Runtime stores for an epoch.
 type recordingEpochs interface {
 	GetVoiceMediaEpochByStagingPrefix(context.Context, string) (store.VoiceMediaEpoch, error)
@@ -100,7 +105,11 @@ func validateLiveKitConfig(cfg *LiveKitConfig) error {
 	return nil
 }
 
+// EnsureSession creates the LiveKit Room when required, verifies publisher
+// presence when requested, and maintains the expected Voice Runtime dispatches.
 func (p *LiveKitProvider) EnsureSession(ctx context.Context, session providerSession) error {
+	ctx, cancel := context.WithTimeout(ctx, liveKitDefaultRPCTimeout)
+	defer cancel()
 	if !session.RequirePublisher {
 		if _, err := p.rooms.CreateRoom(ctx, &livekit.CreateRoomRequest{
 			Name: session.RoomName, EmptyTimeout: 300, DepartureTimeout: 10, MaxParticipants: 8,
@@ -115,8 +124,12 @@ func (p *LiveKitProvider) EnsureSession(ctx context.Context, session providerSes
 	if err != nil {
 		return err
 	}
-	participantIdentities := make(map[string]struct{}, len(participants.Participants))
-	for _, participant := range participants.Participants {
+	var participantList []*livekit.ParticipantInfo
+	if participants != nil {
+		participantList = participants.Participants
+	}
+	participantIdentities := make(map[string]struct{}, len(participantList))
+	for _, participant := range participantList {
 		if participant != nil && participant.Identity != "" && participant.State == livekit.ParticipantInfo_ACTIVE {
 			participantIdentities[participant.Identity] = struct{}{}
 		}
@@ -130,12 +143,16 @@ func (p *LiveKitProvider) EnsureSession(ctx context.Context, session providerSes
 	if err != nil {
 		return err
 	}
+	var dispatchList []*livekit.AgentDispatch
+	if dispatches != nil {
+		dispatchList = dispatches.AgentDispatches
+	}
 	metadata := voiceRuntimeDispatchMetadata(session.CreatedAt, session.Purpose, session.SpeechConfig)
 	agentName := voiceRuntimeAgentName
 	if session.Purpose == PurposeChatLive {
 		agentName = "linger-live-runtime"
 	}
-	if err = p.ensureAgentDispatch(ctx, session.RoomName, agentName, dispatches.AgentDispatches, metadata, participantIdentities, session.LastInputStartedAt); err != nil {
+	if err = p.ensureAgentDispatch(ctx, session.RoomName, agentName, dispatchList, metadata, participantIdentities, session.LastInputStartedAt); err != nil {
 		return err
 	}
 	if session.Purpose != "" && session.Purpose != PurposeHardwareControl {
@@ -143,7 +160,7 @@ func (p *LiveKitProvider) EnsureSession(ctx context.Context, session providerSes
 	}
 	// Only hardware Captures are recorded. The recorder consumes no ASR input,
 	// so it keeps the initial join grace rather than the ASR input evidence.
-	return p.ensureAgentDispatch(ctx, session.RoomName, voiceRecorderAgentName, dispatches.AgentDispatches, metadata, participantIdentities, time.Time{})
+	return p.ensureAgentDispatch(ctx, session.RoomName, voiceRecorderAgentName, dispatchList, metadata, participantIdentities, time.Time{})
 }
 
 func (p *LiveKitProvider) ensureAgentDispatch(
@@ -184,10 +201,14 @@ func voiceRuntimeDispatchMetadata(createdAt time.Time, purpose string, speechCon
 	return string(encoded)
 }
 
+// CommitDictationTurn sends a reliable dictation commit control packet to the
+// Voice Runtime agent in the session's LiveKit Room.
 func (p *LiveKitProvider) CommitDictationTurn(ctx context.Context, session providerSession, requestID string) error {
 	if session.Purpose != PurposeChatDictation {
 		return ErrCaptureConflict
 	}
+	ctx, cancel := context.WithTimeout(ctx, liveKitDefaultRPCTimeout)
+	defer cancel()
 	data, err := json.Marshal(httpapi.VoiceDictationCommitRequest{RequestId: requestID})
 	if err != nil {
 		return err
@@ -268,6 +289,9 @@ func (p *LiveKitProvider) RuntimeInputStatus(ctx context.Context, session provid
 	if err != nil {
 		return RuntimeInputStatus{}, err
 	}
+	if participants == nil {
+		return RuntimeInputStatus{}, nil
+	}
 	generationStr := strconv.FormatInt(generation, 10)
 	publisherTracks := make(map[string]bool)
 	for _, participant := range participants.Participants {
@@ -328,7 +352,11 @@ func agentAsrFailure(attributes map[string]string, generationStr string) (string
 	return "", false
 }
 
+// RevokePublisher deletes the session's LiveKit Room, ignoring not-found
+// responses when the room has already been removed.
 func (p *LiveKitProvider) RevokePublisher(ctx context.Context, session providerSession) error {
+	ctx, cancel := context.WithTimeout(ctx, liveKitDefaultRPCTimeout)
+	defer cancel()
 	_, err := p.rooms.DeleteRoom(ctx, &livekit.DeleteRoomRequest{
 		Room: session.RoomName,
 	})
@@ -342,6 +370,8 @@ func (p *LiveKitProvider) RevokePublisher(ctx context.Context, session providerS
 // recorder and ASR workers can finish draining after Stop without deleting the
 // Room prematurely.
 func (p *LiveKitProvider) DisconnectPublisher(ctx context.Context, session providerSession) error {
+	ctx, cancel := context.WithTimeout(ctx, liveKitDefaultRPCTimeout)
+	defer cancel()
 	_, err := p.rooms.RemoveParticipant(ctx, &livekit.RoomParticipantIdentity{
 		Room:     session.RoomName,
 		Identity: session.ParticipantIdentity,
@@ -471,15 +501,19 @@ type recordingDirectiveEpoch struct {
 	SegmentSeconds uint32 `json:"segment_seconds"`
 }
 
+// StartCapture writes the recording directive to Room metadata and waits for
+// the recorder worker to report an active epoch within StartTimeout.
 func (p *LiveKitProvider) StartCapture(ctx context.Context, capture providerCapture) (providerObservation, error) {
 	started := time.Now()
-	if err := p.setRecordingDirective(ctx, capture.RoomName, &recordingDirectiveEpoch{
+	startCtx, cancel := context.WithTimeout(ctx, p.cfg.StartTimeout)
+	defer cancel()
+	if err := p.setRecordingDirective(startCtx, capture.RoomName, &recordingDirectiveEpoch{
 		StagingPrefix: capture.StagingPrefix, SegmentSeconds: p.cfg.SegmentDuration,
 	}); err != nil {
 		slog.WarnContext(ctx, "voice recording start failed", "phase", "directive", "error_code", providerFailureCode(err), "capture_session_id", capture.CaptureSessionID)
 		return providerObservation{}, err
 	}
-	observation, err := p.waitForRecorderStart(ctx, capture)
+	observation, err := p.waitForRecorderStart(startCtx, capture)
 	if err != nil {
 		slog.WarnContext(ctx, "voice recording start failed", "phase", "activation", "error_code", providerFailureCode(err), "capture_session_id", capture.CaptureSessionID, "elapsed_ms", time.Since(started).Milliseconds())
 	}
@@ -526,7 +560,7 @@ func (p *LiveKitProvider) StopCapture(ctx context.Context, capture providerCaptu
 			return providerObservation{}, err
 		}
 	}
-	observation, err := p.ObserveCapture(ctx, capture)
+	observation, err := p.ObserveCapture(requestCtx, capture)
 	if err != nil {
 		return providerObservation{}, err
 	}
@@ -541,7 +575,7 @@ func (p *LiveKitProvider) recordingDirective(ctx context.Context, roomName strin
 	if err != nil {
 		return recordingDirective{}, err
 	}
-	if len(response.Rooms) == 0 {
+	if response == nil || len(response.Rooms) == 0 || response.Rooms[0] == nil {
 		return recordingDirective{}, twirp.NotFoundError("room does not exist")
 	}
 	var directive recordingDirective
@@ -565,6 +599,12 @@ func (p *LiveKitProvider) setRecordingDirective(ctx context.Context, roomName st
 func (p *LiveKitProvider) waitForRecorderStart(ctx context.Context, capture providerCapture) (providerObservation, error) {
 	deadlineCtx, cancel := context.WithTimeout(ctx, p.cfg.StartTimeout)
 	defer cancel()
+	poll := p.poll
+	if poll <= 0 {
+		poll = defaultLiveKitPollInterval
+	}
+	timer := time.NewTimer(poll)
+	defer timer.Stop()
 	last := providerObservation{State: "unknown", Missing: true}
 	for {
 		observation, err := p.ObserveCapture(deadlineCtx, capture)
@@ -578,10 +618,17 @@ func (p *LiveKitProvider) waitForRecorderStart(ctx context.Context, capture prov
 		if observation.State == "failed" {
 			return observation, errors.New("voice recorder failed")
 		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(poll)
 		select {
 		case <-deadlineCtx.Done():
 			return last, deadlineCtx.Err()
-		case <-time.After(p.poll):
+		case <-timer.C:
 		}
 	}
 }

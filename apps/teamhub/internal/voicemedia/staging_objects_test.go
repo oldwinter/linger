@@ -88,3 +88,32 @@ func TestLocalStagingStoreDeletePrefixRemovesOnlyThatCapture(t *testing.T) {
 		t.Fatalf("broad prefix accepted: %v", err)
 	}
 }
+
+func TestLocalStagingStoreListRejectsTraversalPrefixes(t *testing.T) {
+	staging := NewLocalStagingStore(nil, t.TempDir())
+	for _, prefix := range []string{
+		"",
+		"voice-staging/",
+		"voice-staging/capture_a/../other/epoch-0",
+		"../../etc/passwd",
+		"voice-staging/capture_a/epoch-0_00000.ts",
+	} {
+		if _, err := staging.List(t.Context(), prefix, ""); !errors.Is(err, ErrRecordingInvalid) {
+			t.Fatalf("List(%q) err = %v, want ErrRecordingInvalid", prefix, err)
+		}
+	}
+}
+
+func TestReadBoundedStagingFileCapsReadSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "segment.ts")
+	if err := os.WriteFile(path, make([]byte, 256), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readBoundedStagingFile(path, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 65 {
+		t.Fatalf("readBoundedStagingFile len = %d, want 65 (limit+1 sentinel)", len(got))
+	}
+}

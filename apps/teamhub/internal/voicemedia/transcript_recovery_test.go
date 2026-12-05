@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -209,5 +211,88 @@ func TestRecoveredPunctuationOnlyWindowsAreNotInsertable(t *testing.T) {
 	}
 	if recoveredTranscriptInsertable("uh", "uh", 100, 100) {
 		t.Fatal("zero-length window was kept")
+	}
+}
+
+func TestTranscriptRecoveryTimeoutBoundsNegativeAndHugeValues(t *testing.T) {
+	if got := transcriptRecoveryTimeout(-5_000); got != transcriptRecoveryBaseTimeout {
+		t.Fatalf("negative duration timeout = %v, want %v", got, transcriptRecoveryBaseTimeout)
+	}
+	if got := transcriptRecoveryTimeout(1 << 60); got != maxTranscriptRecoveryTimeout {
+		t.Fatalf("huge duration timeout = %v, want %v", got, maxTranscriptRecoveryTimeout)
+	}
+}
+
+func TestReadRecoveryBlockRejectsInvalidCursorAndClampsQuietBoundary(t *testing.T) {
+	reader := bytes.NewReader(make([]byte, 10_000*32))
+	if _, _, _, err := readRecoveryBlockWithOptions(reader, -1, 10_000, defaultRecoveryBlockOptions); !errors.Is(err, ErrCaptureConflict) {
+		t.Fatalf("negative cursor err = %v, want ErrCaptureConflict", err)
+	}
+	if _, _, _, err := readRecoveryBlockWithOptions(reader, 10_000, 10_000, defaultRecoveryBlockOptions); !errors.Is(err, ErrCaptureConflict) {
+		t.Fatalf("cursor at total err = %v, want ErrCaptureConflict", err)
+	}
+	_, _, end, err := readRecoveryBlockWithOptions(reader, 5_000, 10_000, recoveryBlockOptions{
+		maxBlockMS:   4_000,
+		overlapMS:    2_000,
+		quietAfterMS: 0,
+		quietSamples: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end <= 5_000 {
+		t.Fatalf("quiet boundary end = %d must strictly advance past cursor 5000", end)
+	}
+}
+
+type closeCheckedReaderAt struct {
+	data   []byte
+	closed atomic.Bool
+}
+
+func (r *closeCheckedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if r.closed.Load() {
+		return 0, errors.New("use after close")
+	}
+	if off < 0 || off >= int64(len(r.data)) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[off:])
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestRecoveryBlockPipelineRecoversPanicsAndWaitsForAllGoroutines(t *testing.T) {
+	const total = 200_000
+	reader := &closeCheckedReaderAt{data: make([]byte, total*32)}
+
+	err := runRecoveryBlockPipeline(t.Context(), reader, 0, total, 3, func(_ context.Context, cursor, end int64) (recoveryBlock, error) {
+		if cursor > 0 {
+			panic("worker panic")
+		}
+		return plannedRecoveryBlock(cursor, end), nil
+	}, func(context.Context, recoveryBlock) error { return nil })
+	// Mark reader closed immediately after return; any leaked planner or worker
+	// goroutine calling ReadAt would race under -race or trip use-after-close.
+	reader.closed.Store(true)
+	if err == nil || !strings.Contains(err.Error(), "panic") {
+		t.Fatalf("worker panic err = %v, want recovered panic", err)
+	}
+
+	cancelReader := &closeCheckedReaderAt{data: make([]byte, total*32)}
+	ctx, cancel := context.WithCancel(t.Context())
+	var started atomic.Int32
+	err = runRecoveryBlockPipeline(ctx, cancelReader, 0, total, 3, func(blockCtx context.Context, _, _ int64) (recoveryBlock, error) {
+		if started.Add(1) == 2 {
+			cancel()
+		}
+		<-blockCtx.Done()
+		return recoveryBlock{}, blockCtx.Err()
+	}, func(context.Context, recoveryBlock) error { return nil })
+	cancelReader.closed.Store(true)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled pipeline err = %v, want context.Canceled", err)
 	}
 }

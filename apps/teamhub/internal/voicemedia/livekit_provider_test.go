@@ -804,3 +804,63 @@ func TestVoiceRuntimeDispatchWithWrongSessionEpochMustBeReplaced(t *testing.T) {
 		t.Fatalf("stale dispatches=%v want one", got)
 	}
 }
+
+func TestStartCaptureBoundsHangingDirectiveWithStartTimeout(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		server.Close()
+	}()
+
+	provider, err := NewLiveKitProvider(LiveKitConfig{
+		APIURL:       server.URL,
+		PublicURL:    "ws://127.0.0.1",
+		APIKey:       "lk-secret-key",
+		APISecret:    "lk-super-secret-value",
+		StartTimeout: 80 * time.Millisecond,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	_, err = provider.StartCapture(context.Background(), providerCapture{
+		RoomName:      "voice-room",
+		StagingPrefix: "voice-staging/cap/epoch-0",
+	})
+	if err == nil {
+		t.Fatal("StartCapture succeeded against hanging directive server")
+	}
+	if elapsed := time.Since(began); elapsed > 2*time.Second {
+		t.Fatalf("StartCapture took %v, expected StartTimeout bound", elapsed)
+	}
+	if strings.Contains(err.Error(), "lk-super-secret-value") {
+		t.Fatalf("StartCapture error leaked API secret: %v", err)
+	}
+}
+
+func TestWaitForRecorderStartZeroPollDoesNotSpinAndExitsOnCancel(t *testing.T) {
+	provider, err := NewLiveKitProvider(LiveKitConfig{
+		APIURL:       "http://127.0.0.1:7880",
+		PublicURL:    "ws://127.0.0.1",
+		APIKey:       "test",
+		APISecret:    "test",
+		StartTimeout: 120 * time.Millisecond,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.poll = 0
+	provider.epochs = fakeRecordingEpochs{}
+	_, err = provider.waitForRecorderStart(t.Context(), providerCapture{
+		StagingPrefix: "voice-staging/cap/epoch-0",
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waitForRecorderStart = %v, want context.DeadlineExceeded", err)
+	}
+}
