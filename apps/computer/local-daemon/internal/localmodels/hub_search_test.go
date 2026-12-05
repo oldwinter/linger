@@ -478,3 +478,207 @@ func (a *atomicAuth) get() string {
 	defer a.mu.Unlock()
 	return a.value
 }
+
+func TestSearchCustomHubAppleSiliconOMLXRecognitionAnd24GBFitRanking(t *testing.T) {
+	var seenFilter string
+	hf := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenFilter = r.URL.Query().Get("filter")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"id":"mlx-community/Qwen2.5-72B-Instruct-4bit","downloads":9000,"likes":400,"tags":["mlx"],"library_name":"mlx"},
+			{"id":"mlx-community/Qwen3-30B-A3B-4bit","downloads":8000,"likes":350,"tags":["mlx"],"library_name":"mlx"},
+			{"id":"Qwen/Qwen2.5-7B-Instruct-GGUF","downloads":5000,"likes":250,"tags":["gguf"],"library_name":"gguf"},
+			{"id":"org/Qwen3-8B-MLX-bf16","downloads":4500,"likes":180,"tags":["mlx"],"library_name":"mlx"},
+			{"id":"mlx-community/gpt-oss-20b-MXFP4-Q8","downloads":3000,"likes":150,"tags":["mlx","omlx"],"library_name":"mlx-lm"},
+			{"id":"org/Qwen3.5-9B-oQ4e","downloads":1200,"likes":90,"tags":["omlx"],"library_name":"omlx"},
+			{"id":"lmstudio-community/Qwen3-14B-MLX-4bit","downloads":900,"likes":60,"tags":["mlx"]},
+			{"id":"mlx-community/Qwen3-8B-4bit","downloads":700,"likes":50,"tags":["mlx"],"library_name":"mlx"},
+			{"id":"org/Raw-Safetensors-7B","downloads":6000,"likes":100,"tags":["safetensors"],"library_name":"transformers"}
+		]`))
+	}))
+	t.Cleanup(hf.Close)
+
+	response, err := SearchCustomHub(context.Background(), CustomHubSearchRequest{
+		Hub:                "huggingface",
+		Query:              "qwen",
+		Format:             "auto",
+		Platform:           "darwin",
+		Arch:               "arm64",
+		TotalMemoryBytes:   24 << 30,
+		OMLXAvailable:      true,
+		HuggingFaceAPIBase: hf.URL,
+	})
+	if err != nil {
+		t.Fatalf("SearchCustomHub darwin/arm64 auto: %v", err)
+	}
+	if seenFilter != "" {
+		t.Fatalf("darwin/arm64 auto should not restrict HF filter to gguf, got %q", seenFilter)
+	}
+	if response.MemoryBudget == nil ||
+		response.MemoryBudget.SafeBudgetBytes != UnifiedMemory24GiBSafeRedlineBytes ||
+		!response.MemoryBudget.Constrained24GB ||
+		response.MemoryBudget.SystemReserveBytes != (24<<30)-UnifiedMemory24GiBSafeRedlineBytes {
+		t.Fatalf("unexpected 24GB memory budget: %+v", response.MemoryBudget)
+	}
+
+	byRepo := make(map[string]CustomHubSearchResult, len(response.Results))
+	indexByRepo := make(map[string]int, len(response.Results))
+	for i, r := range response.Results {
+		byRepo[r.RepoID] = r
+		indexByRepo[r.RepoID] = i
+	}
+	if _, hasSafe := byRepo["org/Raw-Safetensors-7B"]; hasSafe {
+		t.Fatal("auto filter should exclude raw safetensors")
+	}
+
+	// Verify oQ4e / omlx classification and engine metadata.
+	oq4 := byRepo["org/Qwen3.5-9B-oQ4e"]
+	if oq4.Format != "mlx" || !oq4.Compatible || oq4.PreferredEngine != EngineOMLX || oq4.Fit != HubFitFitsComfortably {
+		t.Fatalf("unexpected oQ4e metadata: %+v", oq4)
+	}
+	// Verify gpt-oss 20B MXFP4-Q8 lands in tight_fit on 24GB Mac (<= 15.5 GiB).
+	gpt20 := byRepo["mlx-community/gpt-oss-20b-MXFP4-Q8"]
+	if gpt20.Family != "openai" || gpt20.Fit != HubFitTightFit || gpt20.PreferredEngine != EngineOMLX {
+		t.Fatalf("unexpected gpt-oss-20b metadata: %+v", gpt20)
+	}
+	// Verify 14B 4-bit fits comfortably on 24GB Mac.
+	if byRepo["lmstudio-community/Qwen3-14B-MLX-4bit"].Fit != HubFitFitsComfortably {
+		t.Fatalf("14B 4bit fit = %+v, want fits_comfortably", byRepo["lmstudio-community/Qwen3-14B-MLX-4bit"])
+	}
+	// Verify 30B-A3B 4bit, 72B 4bit, and 8B bf16 exceed 15.5 GiB budget.
+	for _, oversized := range []string{
+		"mlx-community/Qwen2.5-72B-Instruct-4bit",
+		"mlx-community/Qwen3-30B-A3B-4bit",
+		"org/Qwen3-8B-MLX-bf16",
+	} {
+		if got := byRepo[oversized].Fit; got != HubFitExceedsBudget {
+			t.Fatalf("%s fit = %q (estimated=%d), want %s", oversized, got, byRepo[oversized].EstimatedMemoryBytes, HubFitExceedsBudget)
+		}
+	}
+	// Verify ranking on 24GB Apple Silicon:
+	// fitting MLX/oMLX models rank ahead of GGUF, and all fitting models rank ahead of exceeds_budget.
+	if indexByRepo["org/Qwen3.5-9B-oQ4e"] >= indexByRepo["Qwen/Qwen2.5-7B-Instruct-GGUF"] {
+		t.Fatalf("fitting oMLX model should rank ahead of GGUF on Apple Silicon: %+v", indexByRepo)
+	}
+	if indexByRepo["mlx-community/gpt-oss-20b-MXFP4-Q8"] >= indexByRepo["Qwen/Qwen2.5-7B-Instruct-GGUF"] {
+		t.Fatalf("tight_fit MLX model should rank ahead of GGUF on Apple Silicon: %+v", indexByRepo)
+	}
+	if indexByRepo["Qwen/Qwen2.5-7B-Instruct-GGUF"] >= indexByRepo["mlx-community/Qwen2.5-72B-Instruct-4bit"] {
+		t.Fatalf("fitting GGUF should rank ahead of exceeds_budget 72B MLX: %+v", indexByRepo)
+	}
+
+	// Verify format=omlx queries HF with filter=mlx and returns only MLX/oMLX repos.
+	omlxOnly, err := SearchCustomHub(context.Background(), CustomHubSearchRequest{
+		Hub:                "huggingface",
+		Query:              "qwen",
+		Format:             "omlx",
+		Platform:           "darwin",
+		Arch:               "arm64",
+		TotalMemoryBytes:   24 << 30,
+		HuggingFaceAPIBase: hf.URL,
+	})
+	if err != nil {
+		t.Fatalf("SearchCustomHub format=omlx: %v", err)
+	}
+	if seenFilter != "mlx" {
+		t.Fatalf("format=omlx HF filter = %q, want mlx", seenFilter)
+	}
+	for _, r := range omlxOnly.Results {
+		if r.Format != "mlx" {
+			t.Fatalf("format=omlx returned non-mlx result: %+v", r)
+		}
+	}
+
+	// Verify Linux/amd64 keeps default GGUF preference and does not reorder by Apple Silicon MLX.
+	linuxResp, err := SearchCustomHub(context.Background(), CustomHubSearchRequest{
+		Hub:                "huggingface",
+		Query:              "qwen",
+		Format:             "all",
+		Platform:           "linux",
+		Arch:               "amd64",
+		HuggingFaceAPIBase: hf.URL,
+	})
+	if err != nil {
+		t.Fatalf("SearchCustomHub linux/amd64: %v", err)
+	}
+	if linuxResp.Results[0].RepoID != "mlx-community/Qwen2.5-72B-Instruct-4bit" || linuxResp.Results[0].Compatible {
+		t.Fatalf("linux format=all should preserve pure download order and mark mlx incompatible: %+v", linuxResp.Results[0])
+	}
+}
+
+func TestSearchCustomHubHTTPSecurityBoundaries(t *testing.T) {
+	t.Run("empty_and_null_bodies_degrade_cleanly", func(t *testing.T) {
+		for name, body := range map[string]string{
+			"empty":      "",
+			"whitespace": "   \n\t ",
+			"null_json":  "null",
+		} {
+			t.Run(name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					_, _ = w.Write([]byte(body))
+				}))
+				t.Cleanup(srv.Close)
+				resp, err := SearchCustomHub(context.Background(), CustomHubSearchRequest{
+					Hub: "huggingface", Query: "qwen", Format: "all", HuggingFaceAPIBase: srv.URL,
+				})
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if len(resp.Results) != 0 || len(resp.Warnings) != 1 || resp.Warnings[0].Code != "HUB_SCHEMA_DRIFT" {
+					t.Fatalf("unexpected response for %s: %+v", name, resp)
+				}
+			})
+		}
+	})
+
+	t.Run("redirect_from_loopback_cannot_escape_to_private_or_userinfo", func(t *testing.T) {
+		loopbackOrigin, err := url.Parse("http://127.0.0.1:8080/api/models")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, targetRaw := range []string{
+			"https://10.0.0.1/api/models",
+			"https://169.254.169.254/latest/meta-data",
+			"https://user:pass@huggingface.co/api/models",
+		} {
+			target, parseErr := url.Parse(targetRaw)
+			if parseErr != nil {
+				t.Fatal(parseErr)
+			}
+			if err := validateHubRedirect(target, loopbackOrigin); err == nil {
+				t.Fatalf("expected redirect to %q to be rejected", targetRaw)
+			}
+		}
+	})
+
+	t.Run("validate_endpoint_rejects_control_chars_and_opaque", func(t *testing.T) {
+		for _, bad := range []string{
+			"https://huggingface.co\r\nX-Injected: 1",
+			"https:opaque.example.com",
+		} {
+			if err := validateHubEndpoint(bad, false); err == nil {
+				t.Fatalf("expected %q to fail validateHubEndpoint", bad)
+			}
+		}
+	})
+
+	t.Run("mixed_loopback_and_public_bases_do_not_use_loopback_dialer", func(t *testing.T) {
+		req := CustomHubSearchRequest{
+			HuggingFaceAPIBase: "http://127.0.0.1:9999",
+		}
+		if hubBasesAreLoopback(req, []string{"huggingface", "modelscope"}) {
+			t.Fatal("mixed loopback + public target set must not enable loopback-only dialer")
+		}
+		if !hubBasesAreLoopback(req, []string{"huggingface"}) {
+			t.Fatal("single loopback target should enable loopback-only dialer")
+		}
+	})
+
+	t.Run("public_addrs_rejects_private_cgnat_imds_and_doc_ips", func(t *testing.T) {
+		for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.169.254", "192.0.2.1"} {
+			if _, err := publicHubAddrs(context.Background(), blocked); err == nil {
+				t.Fatalf("expected %s to be rejected by publicHubAddrs", blocked)
+			}
+		}
+	})
+}

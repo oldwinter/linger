@@ -1,6 +1,7 @@
 package localmodels
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,11 @@ const (
 	defaultOMLXTelemetryTimeout = 2 * time.Second
 	defaultOMLXStallTimeout     = 60 * time.Second
 	maxOMLXAdminResponseBytes   = 256 << 10
+
+	// UnifiedMemory24GiBSafeRedlineBytes is the 15.5 GiB unified-memory safety
+	// redline on 24 GiB Apple Silicon Macs, leaving ~8.5 GiB for macOS,
+	// LingerX Desktop, and PostgreSQL/pgvector without Swap thrashing.
+	UnifiedMemory24GiBSafeRedlineBytes uint64 = (15 << 30) + (512 << 20)
 )
 
 // Closed reason codes emitted by OMLXHealthAssessment. Raw upstream bodies and
@@ -330,14 +336,21 @@ func (c *OMLXTelemetryClient) getLoopback(ctx context.Context, rawURL string) ([
 		return nil, 0, errors.New("omlx telemetry endpoint unreachable")
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXAdminResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXAdminResponseBytes+1))
 	if err != nil {
 		return nil, resp.StatusCode, errors.New("failed reading omlx telemetry response")
+	}
+	if len(body) > maxOMLXAdminResponseBytes {
+		return nil, resp.StatusCode, errors.New("omlx telemetry response exceeded size cap")
 	}
 	return body, resp.StatusCode, nil
 }
 
 func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return OMLXStatsSnapshot{}, errors.New("invalid omlx stats payload")
+	}
 	var raw struct {
 		CacheEfficiency     *float64 `json:"cache_efficiency"`
 		CacheHitRatio       *float64 `json:"cache_hit_ratio"`
@@ -351,7 +364,7 @@ func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
 			Enabled   *bool `json:"enabled"`
 		} `json:"native_kernel_status"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return OMLXStatsSnapshot{}, errors.New("invalid omlx stats payload")
 	}
 	snap := OMLXStatsSnapshot{ObservedAt: now}
@@ -387,6 +400,10 @@ func decodeOMLXStats(body []byte, now time.Time) (OMLXStatsSnapshot, error) {
 }
 
 func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
+	}
 	var raw struct {
 		Waiting              int      `json:"waiting"`
 		WaitingRequests      int      `json:"waiting_requests"`
@@ -406,7 +423,7 @@ func decodeOMLXActivity(body []byte, now time.Time) (OMLXActivitySnapshot, error
 			Tokens         *float64 `json:"generated_tokens"`
 		} `json:"requests"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
 		return OMLXActivitySnapshot{}, errors.New("invalid omlx activity payload")
 	}
 
@@ -497,34 +514,64 @@ func clampUnitFloat(v float64) float64 {
 	return v
 }
 
-func dialDirectLoopbackOnly(ctx context.Context, network, address string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, fmt.Errorf("invalid loopback dial target %q: %w", address, err)
+// computeUnifiedMemorySafeRedlineBytes computes the Apple Silicon unified-memory
+// safety redline in bytes: 15.5 GiB on 24 GiB Macs (capped by 90% of Metal's
+// recommendedMaxWorkingSetSize when lower), matching MemoryArbiter's budget.
+func computeUnifiedMemorySafeRedlineBytes(totalBytes, metalWorkingSetBytes uint64) uint64 {
+	if totalBytes == 0 {
+		return 0
 	}
-	if !isLoopbackHost(host) {
-		return nil, fmt.Errorf("refusing non-loopback dial target %q", host)
-	}
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	if ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")); ip != nil {
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	for _, resolved := range ips {
-		if resolved.IP != nil && resolved.IP.IsLoopback() {
-			return dialer.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+	switch {
+	case totalBytes <= UnifiedMemory16GiBThresholdBytes:
+		return ComputeUnifiedMemoryBudget(totalBytes, metalWorkingSetBytes).SafeCeiling
+	case totalBytes <= UnifiedMemory24GiBThresholdBytes:
+		safe := UnifiedMemory24GiBSafeRedlineBytes
+		if metalWorkingSetBytes > 0 {
+			metalBound := (metalWorkingSetBytes * 90) / 100
+			if metalBound > 0 && metalBound < safe {
+				safe = metalBound
+			}
 		}
+		return safe
+	default:
+		return ComputeUnifiedMemoryBudget(totalBytes, metalWorkingSetBytes).SafeCeiling
 	}
-	return nil, fmt.Errorf("loopback host %q resolved to non-loopback address", host)
+}
+
+func dialDirectLoopbackWithTimeout(timeout time.Duration) func(ctx context.Context, network, address string) (net.Conn, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	dialer := &net.Dialer{Timeout: timeout}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, fmt.Errorf("invalid loopback dial target %q: %w", address, err)
+		}
+		if !isLoopbackHost(host) {
+			return nil, fmt.Errorf("refusing non-loopback dial target %q", host)
+		}
+		if ip := net.ParseIP(strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")); ip != nil {
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		for _, resolved := range ips {
+			if resolved.IP != nil && resolved.IP.IsLoopback() {
+				return dialer.DialContext(ctx, network, net.JoinHostPort(resolved.IP.String(), port))
+			}
+		}
+		return nil, fmt.Errorf("loopback host %q resolved to non-loopback address", host)
+	}
 }
 
 func newDirectLoopbackHTTPClient(timeout time.Duration) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	transport.DialContext = dialDirectLoopbackOnly
+	transport.ResponseHeaderTimeout = timeout
+	transport.DialContext = dialDirectLoopbackWithTimeout(timeout)
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
@@ -539,17 +586,24 @@ func wrapDirectLoopbackHTTPClient(base *http.Client, timeout time.Duration) *htt
 		return newDirectLoopbackHTTPClient(timeout)
 	}
 	cloned := *base
+	if timeout > 0 && (cloned.Timeout == 0 || cloned.Timeout > timeout) {
+		cloned.Timeout = timeout
+	}
 	if tr, ok := base.Transport.(*http.Transport); ok && tr != nil {
 		trClone := tr.Clone()
 		trClone.Proxy = nil
+		if timeout > 0 && (trClone.ResponseHeaderTimeout == 0 || trClone.ResponseHeaderTimeout > timeout) {
+			trClone.ResponseHeaderTimeout = timeout
+		}
 		if trClone.DialContext == nil {
-			trClone.DialContext = dialDirectLoopbackOnly
+			trClone.DialContext = dialDirectLoopbackWithTimeout(timeout)
 		}
 		cloned.Transport = trClone
 	} else if base.Transport == nil {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.Proxy = nil
-		transport.DialContext = dialDirectLoopbackOnly
+		transport.ResponseHeaderTimeout = timeout
+		transport.DialContext = dialDirectLoopbackWithTimeout(timeout)
 		cloned.Transport = transport
 	}
 	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {

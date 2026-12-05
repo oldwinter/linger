@@ -265,7 +265,14 @@ func mapStatusWithSpecs(encoded []byte, now time.Time) (wire.LocalModelsSnapshot
 				PiSpec *DirectPiModelSpec `json:"pi_spec"`
 			}
 			if json.Unmarshal(rawModel, &extra) == nil && extra.PiSpec != nil {
-				specs = append(specs, *extra.PiSpec)
+				spec := *extra.PiSpec
+				if strings.TrimSpace(spec.Engine) == "" && model.Engine != "" {
+					spec.Engine = model.Engine
+				}
+				if strings.TrimSpace(spec.Family) == "" && model.Family != "" {
+					spec.Family = model.Family
+				}
+				specs = append(specs, spec)
 			}
 		}
 		// concurrency_probing is owned by the Daemon's post-load probe and
@@ -405,9 +412,10 @@ func sanitizeModel(model *wire.LocalModel) {
 	model.License = clip(strings.TrimSpace(model.License), 120)
 	model.SourceURL = strings.TrimSpace(model.SourceURL)
 	rawEngine := strings.TrimSpace(model.Engine)
+	canonicalEngine := canonicalWireEngine(rawEngine)
 	model.EngineLabel = clip(strings.TrimSpace(model.EngineLabel), 120)
-	if rawEngine != "" && slices.Contains(engines, rawEngine) {
-		model.Engine = rawEngine
+	if canonicalEngine != "" && slices.Contains(engines, canonicalEngine) {
+		model.Engine = canonicalEngine
 	} else {
 		if model.EngineLabel == "" {
 			if safe := sanitizeSafeASCIIEngine(rawEngine); safe != "" {
@@ -747,6 +755,20 @@ func (e libraryEvent) cause() *wire.LocalModelError {
 		return nil
 	}
 	return result
+}
+
+// canonicalWireEngine maps case and alias variants of known MLX/oMLX engines
+// to their wire enum value while keeping unknown future engines unchanged so
+// sanitizeModel degrades them forward-compatibly.
+func canonicalWireEngine(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "omlx", "o-mlx":
+		return EngineOMLX
+	case "mlx", "mlx-lm":
+		return EngineMLX
+	default:
+		return strings.TrimSpace(raw)
+	}
 }
 
 // sanitizeSafeASCIIEngine accepts a bounded printable ASCII engine token (1..64 bytes).

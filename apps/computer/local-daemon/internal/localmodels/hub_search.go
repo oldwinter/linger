@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -26,8 +27,24 @@ const (
 	// CustomHubSearchSchema is the document id for in-process community hub search.
 	CustomHubSearchSchema = "localmodels.library-custom-search/v1"
 
+	// HubFitFitsComfortably indicates estimated weights + KV/runtime overhead
+	// stay comfortably within 80% of the host's safe memory redline (for example
+	// <= ~12.4 GiB on a 24 GiB Apple Silicon Mac).
+	HubFitFitsComfortably = "fits_comfortably"
+	// HubFitTightFit indicates estimated footprint fits under the host's safe
+	// memory redline (<= 15.5 GiB on a 24 GiB Mac) with tighter headroom for
+	// concurrent requests or multimodal bursts.
+	HubFitTightFit = "tight_fit"
+	// HubFitExceedsBudget indicates estimated footprint exceeds the host's safe
+	// memory redline and risks Swap thrashing or Metal OOM.
+	HubFitExceedsBudget = "exceeds_budget"
+	// HubFitUnknown indicates parameter count could not be inferred from hub
+	// metadata to estimate memory fit.
+	HubFitUnknown = "unknown"
+
 	defaultHubSearchLimit = 20
 	maxHubSearchLimit     = 50
+	maxHubDecodedItems    = 512
 	hubSearchTimeout      = 6 * time.Second
 	maxHubSearchBody      = 1 << 20
 	maxHubSearchTags      = 32
@@ -37,6 +54,11 @@ const (
 	huggingFaceAPI    = "https://huggingface.co"
 	huggingFaceMirror = "https://hf-mirror.com"
 	modelScopeAPI     = "https://modelscope.cn"
+)
+
+var (
+	hubMoEParamPattern   = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d+)x(\d+(?:\.\d+)?)\s*b(?:$|[^a-z0-9])`)
+	hubParamCountPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d+(?:\.\d+)?)\s*b(?:$|[^a-z0-9])`)
 )
 
 // CustomHubSearchRequest is an in-memory hub search. Tokens are never logged
@@ -59,12 +81,33 @@ type CustomHubSearchRequest struct {
 	// Platform and Arch override the host for compatibility tagging.
 	Platform string
 	Arch     string
+	// TotalMemoryBytes overrides the host's unified/system memory in bytes for
+	// model fit grading. When zero on Apple Silicon without a cross-platform
+	// override, SearchCustomHub auto-detects unified memory without Python.
+	TotalMemoryBytes uint64
+	// MetalWorkingSetBytes optionally bounds Apple Silicon Metal working set
+	// size in bytes for model fit grading.
+	MetalWorkingSetBytes uint64
+	// OMLXAvailable hints that a local oMLX engine is configured or running on
+	// this host, elevating MLX/oMLX compatibility metadata and ranking priority.
+	OMLXAvailable bool
 	// HuggingFaceAPIBase and ModelScopeAPIBase override origins for tests.
 	HuggingFaceAPIBase string
 	ModelScopeAPIBase  string
 
 	// roundTripper replaces the netguard client in same-package tests.
 	roundTripper http.RoundTripper
+}
+
+// HubSearchMemoryBudget records the host memory budget used to grade custom
+// hub search candidates (such as the 15.5 GiB safe redline on 24 GiB Macs).
+type HubSearchMemoryBudget struct {
+	TotalBytes           uint64 `json:"total_bytes"`
+	MetalWorkingSetBytes uint64 `json:"metal_working_set_bytes,omitempty"`
+	SystemReserveBytes   uint64 `json:"system_reserve_bytes"`
+	SafeBudgetBytes      uint64 `json:"safe_budget_bytes"`
+	ComfortableBytes     uint64 `json:"comfortable_bytes"`
+	Constrained24GB      bool   `json:"constrained_24gb"`
 }
 
 // CustomHubSearchResponse is a normalized, ranked hub search result.
@@ -77,27 +120,33 @@ type CustomHubSearchResponse struct {
 	Platform         string                   `json:"platform"`
 	Arch             string                   `json:"arch"`
 	SupportedFormats []string                 `json:"supported_formats"`
+	MemoryBudget     *HubSearchMemoryBudget   `json:"memory_budget,omitempty"`
 	Results          []CustomHubSearchResult  `json:"results"`
 	Warnings         []CustomHubSearchWarning `json:"warnings"`
 }
 
 // CustomHubSearchResult is one normalized repository.
 type CustomHubSearchResult struct {
-	Hub                 string   `json:"hub"`
-	RepoID              string   `json:"repo_id"`
-	URL                 string   `json:"url"`
-	Title               string   `json:"title"`
-	Owner               string   `json:"owner"`
-	Format              string   `json:"format"`
-	Family              string   `json:"family,omitempty"`
-	Compatible          bool     `json:"compatible"`
-	Gated               bool     `json:"gated"`
-	Downloads           int64    `json:"downloads"`
-	Likes               int64    `json:"likes"`
-	UpdatedAt           string   `json:"updated_at,omitempty"`
-	Tags                []string `json:"tags,omitempty"`
-	License             string   `json:"license,omitempty"`
-	IncompatibilityCode string   `json:"incompatibility_code,omitempty"`
+	Hub                  string   `json:"hub"`
+	RepoID               string   `json:"repo_id"`
+	URL                  string   `json:"url"`
+	Title                string   `json:"title"`
+	Owner                string   `json:"owner"`
+	Format               string   `json:"format"`
+	Family               string   `json:"family,omitempty"`
+	Compatible           bool     `json:"compatible"`
+	CompatibleEngines    []string `json:"compatible_engines,omitempty"`
+	PreferredEngine      string   `json:"preferred_engine,omitempty"`
+	Quantization         string   `json:"quantization,omitempty"`
+	EstimatedMemoryBytes uint64   `json:"estimated_memory_bytes,omitempty"`
+	Fit                  string   `json:"fit,omitempty"`
+	Gated                bool     `json:"gated"`
+	Downloads            int64    `json:"downloads"`
+	Likes                int64    `json:"likes"`
+	UpdatedAt            string   `json:"updated_at,omitempty"`
+	Tags                 []string `json:"tags,omitempty"`
+	License              string   `json:"license,omitempty"`
+	IncompatibilityCode  string   `json:"incompatibility_code,omitempty"`
 }
 
 // CustomHubSearchWarning names a hub that degraded without failing the search.
@@ -138,6 +187,7 @@ func SearchCustomHub(ctx context.Context, req CustomHubSearchRequest) (CustomHub
 		ctx = context.Background()
 	}
 	platform, arch := searchPlatform(req)
+	memoryBudget := resolveHubMemoryBudget(req, platform, arch)
 	response := CustomHubSearchResponse{
 		Schema:           CustomHubSearchSchema,
 		Query:            strings.TrimSpace(req.Query),
@@ -146,6 +196,7 @@ func SearchCustomHub(ctx context.Context, req CustomHubSearchRequest) (CustomHub
 		Platform:         platform,
 		Arch:             arch,
 		SupportedFormats: supportedHubFormats(platform, arch),
+		MemoryBudget:     memoryBudget,
 		Results:          []CustomHubSearchResult{},
 		Warnings:         []CustomHubSearchWarning{},
 	}
@@ -162,12 +213,12 @@ func SearchCustomHub(ctx context.Context, req CustomHubSearchRequest) (CustomHub
 		return response, &HubSearchError{Code: "invalid_request", Message: "hub must be all, huggingface, or modelscope"}
 	}
 	if !validFormatChoice(response.Format) {
-		return response, &HubSearchError{Code: "invalid_request", Message: "format must be auto, compatible, gguf, mlx, or all"}
+		return response, &HubSearchError{Code: "invalid_request", Message: "format must be auto, compatible, gguf, mlx, omlx, or all"}
 	}
 	limit := clampHubSearchLimit(req.Limit)
 	tokens := []string{req.HuggingFaceToken, req.ModelScopeToken}
 	targets := hubTargets(response.Hub, resolveSearchRegion(req))
-	client := newHubSearchClient(req, hubSearchTimeout)
+	client := newHubSearchClient(req, targets, hubSearchTimeout)
 	defer client.CloseIdleConnections()
 
 	outcomes := make([]hubSearchOutcome, len(targets))
@@ -191,7 +242,7 @@ func SearchCustomHub(ctx context.Context, req CustomHubSearchRequest) (CustomHub
 		reachedAny = reachedAny || outcome.reached
 	}
 	filtered := filterHubResults(merged, response.Format, response.SupportedFormats)
-	ranked := rankHubResults(filtered, limit)
+	ranked := rankHubResults(filtered, limit, platform, arch, response.Format, req.OMLXAvailable)
 	response.Results = ranked
 	response.OK = reachedAny
 	if !reachedAny {
@@ -254,7 +305,7 @@ func searchOneHub(ctx context.Context, client *http.Client, req CustomHubSearchR
 			lastDetail = "hub returned HTTP " + strconv.Itoa(status) + " " + scrubHubText(string(body), tokens...)
 			continue
 		}
-		results, ok := decodeHubSearch(hub, body, response.SupportedFormats)
+		results, ok := decodeHubSearch(hub, body, response.SupportedFormats, response.MemoryBudget)
 		if !ok {
 			return hubFailure(hub, "HUB_SCHEMA_DRIFT", "unexpected hub search response shape", tokens, true)
 		}
@@ -306,7 +357,7 @@ func attemptBudget(ctx context.Context, attempts int) time.Duration {
 	return share
 }
 
-func newHubSearchClient(req CustomHubSearchRequest, timeout time.Duration) *http.Client {
+func newHubSearchClient(req CustomHubSearchRequest, targets []string, timeout time.Duration) *http.Client {
 	if req.roundTripper != nil {
 		return &http.Client{
 			Transport:     req.roundTripper,
@@ -314,11 +365,13 @@ func newHubSearchClient(req CustomHubSearchRequest, timeout time.Duration) *http
 			CheckRedirect: hubCheckRedirect,
 		}
 	}
-	loopbackOnly := hubBasesAreLoopback(req)
+	loopbackOnly := hubBasesAreLoopback(req, targets)
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	transport.ResponseHeaderTimeout = timeout
+	transport.TLSHandshakeTimeout = min(timeout, 5*time.Second)
 	if loopbackOnly {
-		transport.DialContext = netguard.DialContext(true, timeout)
+		transport.DialContext = dialDirectLoopbackWithTimeout(timeout)
 	} else {
 		transport.DialContext = publicHubDialContext(timeout)
 	}
@@ -386,10 +439,10 @@ func publicHubDialContext(timeout time.Duration) func(ctx context.Context, netwo
 
 func publicHubAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if netguard.IsDisallowedIP(ip) || netguard.IsPrivateIP(ip) {
+		if !netguard.IsPublicIP(ip) {
 			return nil, errors.New("hub dial to a private address is not allowed")
 		}
-		return []netip.Addr{ip}, nil
+		return []netip.Addr{ip.Unmap()}, nil
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
@@ -397,10 +450,10 @@ func publicHubAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
 	}
 	allowed := make([]netip.Addr, 0, len(ips))
 	for _, ip := range ips {
-		if netguard.IsDisallowedIP(ip) || netguard.IsPrivateIP(ip) {
+		if !netguard.IsPublicIP(ip) {
 			continue
 		}
-		allowed = append(allowed, ip)
+		allowed = append(allowed, ip.Unmap())
 	}
 	if len(allowed) == 0 {
 		return nil, errors.New("hub dial to a private address is not allowed")
@@ -416,7 +469,7 @@ func sameHubOrigin(a, b *url.URL) bool {
 }
 
 func validateHubRedirect(target, original *url.URL) error {
-	if target == nil || target.Hostname() == "" {
+	if target == nil || target.Hostname() == "" || target.User != nil {
 		return errors.New("hub redirect target is invalid")
 	}
 	private, err := netguard.ClassifyHost(target.Hostname())
@@ -424,14 +477,15 @@ func validateHubRedirect(target, original *url.URL) error {
 		return err
 	}
 	originLoopback := original != nil && isLoopbackHostname(original.Hostname())
-	if private && !originLoopback {
+	targetLoopback := isLoopbackHostname(target.Hostname())
+	if private && !(originLoopback && targetLoopback) {
 		return errors.New("hub redirect to a private address is not allowed")
 	}
 	switch strings.ToLower(target.Scheme) {
 	case "https":
 		return nil
 	case "http":
-		if originLoopback && isLoopbackHostname(target.Hostname()) {
+		if originLoopback && targetLoopback {
 			return nil
 		}
 		return errors.New("hub redirect must use https")
@@ -498,7 +552,7 @@ func buildHubCall(endpoint, hub, query, format, platform, arch string, limit int
 			values.Set("search", clean)
 		}
 		switch format {
-		case "mlx":
+		case "mlx", "omlx":
 			values.Set("filter", "mlx")
 		case "gguf":
 			values.Set("filter", "gguf")
@@ -537,8 +591,9 @@ func buildHubCall(endpoint, hub, query, format, platform, arch string, limit int
 
 func modelScopeSearchTerm(query, format, platform, arch string) string {
 	preferGGUF := !mlxSupported(platform, arch)
+	isMLXQuery := format == "mlx" || format == "omlx"
 	switch {
-	case query == "" && format == "mlx":
+	case query == "" && isMLXQuery:
 		return "MLX"
 	case query == "" && (format == "all" || ((format == "auto" || format == "compatible") && !preferGGUF)):
 		return ""
@@ -546,7 +601,7 @@ func modelScopeSearchTerm(query, format, platform, arch string) string {
 		return "GGUF"
 	case (format == "gguf" || ((format == "compatible" || format == "auto") && preferGGUF)) && !strings.Contains(strings.ToLower(query), "gguf"):
 		return query + " GGUF"
-	case format == "mlx" && !strings.Contains(strings.ToLower(query), "mlx"):
+	case isMLXQuery && !strings.Contains(strings.ToLower(query), "mlx"):
 		return query + " MLX"
 	default:
 		return query
@@ -554,8 +609,12 @@ func modelScopeSearchTerm(query, format, platform, arch string) string {
 }
 
 func validateHubEndpoint(raw string, allowLoopbackHTTP bool) error {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsed.Hostname() == "" || parsed.User != nil {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return errors.New("hub endpoint is invalid")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.Opaque != "" {
 		return errors.New("hub endpoint is invalid")
 	}
 	if allowLoopbackHTTP && isLoopbackHostname(parsed.Hostname()) && (parsed.Scheme == "http" || parsed.Scheme == "https") {
@@ -730,24 +789,33 @@ func isLoopbackHostname(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func hubBasesAreLoopback(req CustomHubSearchRequest) bool {
-	bases := []string{req.HuggingFaceAPIBase, req.ModelScopeAPIBase}
-	saw := false
-	for _, base := range bases {
-		base = strings.TrimSpace(base)
-		if base == "" {
-			continue
+func hubBasesAreLoopback(req CustomHubSearchRequest, targets []string) bool {
+	if len(targets) == 0 {
+		return false
+	}
+	for _, target := range targets {
+		var base string
+		switch target {
+		case "huggingface":
+			base = strings.TrimSpace(req.HuggingFaceAPIBase)
+		case "modelscope":
+			base = strings.TrimSpace(req.ModelScopeAPIBase)
 		}
-		saw = true
+		if base == "" {
+			return false
+		}
 		parsed, err := url.Parse(base)
 		if err != nil || !isLoopbackHostname(parsed.Hostname()) {
 			return false
 		}
 	}
-	return saw
+	return true
 }
 
-func decodeHubSearch(hub string, body []byte, supported []string) ([]CustomHubSearchResult, bool) {
+func decodeHubSearch(hub string, body []byte, supported []string, memoryBudget *HubSearchMemoryBudget) ([]CustomHubSearchResult, bool) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, false
+	}
 	var payload any
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, false
@@ -756,13 +824,14 @@ func decodeHubSearch(hub string, body []byte, supported []string) ([]CustomHubSe
 	if items == nil {
 		return nil, false
 	}
-	results := make([]CustomHubSearchResult, 0, len(items))
-	for _, item := range items {
-		record, ok := item.(map[string]any)
+	limit := min(len(items), maxHubDecodedItems)
+	results := make([]CustomHubSearchResult, 0, limit)
+	for i := 0; i < limit; i++ {
+		record, ok := items[i].(map[string]any)
 		if !ok {
 			continue
 		}
-		decoded, ok := decodeHubItem(hub, record, supported)
+		decoded, ok := decodeHubItem(hub, record, supported, memoryBudget)
 		if ok {
 			results = append(results, decoded)
 		}
@@ -808,7 +877,7 @@ func extractHubItems(hub string, payload any) []any {
 	return nil
 }
 
-func decodeHubItem(hub string, item map[string]any, supported []string) (CustomHubSearchResult, bool) {
+func decodeHubItem(hub string, item map[string]any, supported []string, memoryBudget *HubSearchMemoryBudget) (CustomHubSearchResult, bool) {
 	owner, title := "", ""
 	switch hub {
 	case "huggingface":
@@ -829,26 +898,213 @@ func decodeHubItem(hub string, item map[string]any, supported []string) (CustomH
 	libraryName := firstString(item, "library_name", "LibraryName")
 	format := classifyHubFormat(repoID, tags, libraryName)
 	compatible := formatIn(format, supported)
+	quantLabel, estimatedBytes := estimateHubModelMemory(repoID, format, tags, item)
 	result := CustomHubSearchResult{
-		Hub:        hub,
-		RepoID:     repoID,
-		URL:        repoWebURL(hub, repoID),
-		Title:      title,
-		Owner:      owner,
-		Format:     format,
-		Family:     inferHubFamily(repoID, tags),
-		Compatible: compatible,
-		Gated:      hubGated(item),
-		Downloads:  firstInt(item, "downloads", "Downloads", "DownloadCount"),
-		Likes:      firstInt(item, "likes", "Stars", "Likes"),
-		UpdatedAt:  hubUpdatedAt(item),
-		Tags:       tags,
-		License:    hubLicense(item, tags),
+		Hub:                  hub,
+		RepoID:               repoID,
+		URL:                  repoWebURL(hub, repoID),
+		Title:                title,
+		Owner:                owner,
+		Format:               format,
+		Family:               inferHubFamily(repoID, tags),
+		Compatible:           compatible,
+		Quantization:         quantLabel,
+		EstimatedMemoryBytes: estimatedBytes,
+		Fit:                  gradeHubModelFit(estimatedBytes, memoryBudget),
+		Gated:                hubGated(item),
+		Downloads:            firstInt(item, "downloads", "Downloads", "DownloadCount"),
+		Likes:                firstInt(item, "likes", "Stars", "Likes"),
+		UpdatedAt:            hubUpdatedAt(item),
+		Tags:                 tags,
+		License:              hubLicense(item, tags),
 	}
+	populateHubEngineMetadata(&result)
 	if !compatible {
 		result.IncompatibilityCode = incompatibilityForFormat(format)
 	}
 	return result, true
+}
+
+func populateHubEngineMetadata(result *CustomHubSearchResult) {
+	if result == nil || !result.Compatible {
+		return
+	}
+	switch result.Format {
+	case "mlx":
+		result.CompatibleEngines = []string{EngineOMLX, EngineMLX}
+		result.PreferredEngine = EngineOMLX
+	case "gguf":
+		result.CompatibleEngines = []string{"llama.cpp"}
+		result.PreferredEngine = "llama.cpp"
+	}
+}
+
+func resolveHubMemoryBudget(req CustomHubSearchRequest, platform, arch string) *HubSearchMemoryBudget {
+	totalBytes := req.TotalMemoryBytes
+	metalBytes := req.MetalWorkingSetBytes
+	if totalBytes == 0 && mlxSupported(platform, arch) {
+		sameHost := req.Platform == "" ||
+			(strings.EqualFold(req.Platform, runtime.GOOS) && (req.Arch == "" || strings.EqualFold(req.Arch, runtime.GOARCH)))
+		if sameHost {
+			totalBytes, metalBytes = DetectHostUnifiedMemory()
+		}
+	}
+	if totalBytes == 0 {
+		return nil
+	}
+	var safeBudget uint64
+	if mlxSupported(platform, arch) {
+		safeBudget = computeUnifiedMemorySafeRedlineBytes(totalBytes, metalBytes)
+	} else {
+		safeBudget = ComputeUnifiedMemoryBudget(totalBytes, metalBytes).SafeCeiling
+	}
+	if safeBudget == 0 {
+		return nil
+	}
+	var reserveBytes uint64
+	if totalBytes > safeBudget {
+		reserveBytes = totalBytes - safeBudget
+	}
+	comfortableBytes := (safeBudget * 80) / 100
+	return &HubSearchMemoryBudget{
+		TotalBytes:           totalBytes,
+		MetalWorkingSetBytes: metalBytes,
+		SystemReserveBytes:   reserveBytes,
+		SafeBudgetBytes:      safeBudget,
+		ComfortableBytes:     comfortableBytes,
+		Constrained24GB:      totalBytes <= UnifiedMemory24GiBThresholdBytes,
+	}
+}
+
+func estimateHubModelMemory(repoID, format string, tags []string, item map[string]any) (string, uint64) {
+	quantLabel, bpw := inferHubQuantization(repoID, format, tags)
+	paramsB := inferHubParameterCountBillions(repoID, tags, item)
+	if paramsB <= 0 || bpw <= 0 {
+		return quantLabel, 0
+	}
+	weightBytes := uint64(paramsB * 1e9 * (bpw / 8.0))
+	if weightBytes == 0 {
+		return quantLabel, 0
+	}
+	overhead := max(uint64(1)<<30, (weightBytes*15)/100)
+	return quantLabel, weightBytes + overhead
+}
+
+func inferHubQuantization(repoID, format string, tags []string) (string, float64) {
+	haystack := strings.ToLower(repoID + " " + strings.Join(tags, " "))
+	rules := []struct {
+		needle string
+		label  string
+		bpw    float64
+	}{
+		{"mxfp4-q8", "MXFP4-Q8", 5.0},
+		{"mxfp4_q8", "MXFP4-Q8", 5.0},
+		{"mxfp4", "MXFP4", 4.6},
+		{"oq4e", "oQ4e", 4.6},
+		{"oq4", "oQ4", 4.6},
+		{"q4_k_m", "Q4_K_M", 4.8},
+		{"q4_k_s", "Q4_K_S", 4.6},
+		{"q4_k_l", "Q4_K_L", 5.0},
+		{"iq4_xs", "IQ4_XS", 4.3},
+		{"iq4_nl", "IQ4_NL", 4.5},
+		{"4bit", "4bit", 4.6},
+		{"4-bit", "4bit", 4.6},
+		{"int4", "int4", 4.6},
+		{"fp4", "fp4", 4.6},
+		{"q4_0", "Q4_0", 4.6},
+		{"awq", "AWQ", 4.6},
+		{"gptq", "GPTQ", 4.6},
+		{"2bit", "2bit", 2.5},
+		{"2-bit", "2bit", 2.5},
+		{"iq2", "IQ2", 2.5},
+		{"q2_k", "Q2_K", 2.8},
+		{"3bit", "3bit", 3.5},
+		{"3-bit", "3bit", 3.5},
+		{"oq3", "oQ3", 3.5},
+		{"iq3", "IQ3", 3.5},
+		{"q3_k", "Q3_K", 3.6},
+		{"5bit", "5bit", 5.5},
+		{"5-bit", "5bit", 5.5},
+		{"q5_k", "Q5_K", 5.6},
+		{"6bit", "6bit", 6.6},
+		{"6-bit", "6bit", 6.6},
+		{"oq6", "oQ6", 6.6},
+		{"q6_k", "Q6_K", 6.6},
+		{"8bit", "8bit", 8.5},
+		{"8-bit", "8bit", 8.5},
+		{"oq8", "oQ8", 8.5},
+		{"q8_0", "Q8_0", 8.5},
+		{"fp8", "FP8", 8.5},
+		{"int8", "int8", 8.5},
+		{"bf16", "BF16", 16.0},
+		{"fp16", "FP16", 16.0},
+		{"f16", "F16", 16.0},
+		{"16bit", "16bit", 16.0},
+		{"16-bit", "16bit", 16.0},
+		{"fp32", "FP32", 32.0},
+		{"f32", "F32", 32.0},
+	}
+	for _, rule := range rules {
+		if strings.Contains(haystack, rule.needle) {
+			return rule.label, rule.bpw
+		}
+	}
+	switch format {
+	case "mlx", "gguf":
+		return "", 4.6
+	case "safetensors":
+		return "BF16", 16.0
+	default:
+		return "", 0
+	}
+}
+
+func inferHubParameterCountBillions(repoID string, tags []string, item map[string]any) float64 {
+	if st, ok := item["safetensors"].(map[string]any); ok {
+		if total := firstInt(st, "total"); total >= 100_000_000 {
+			paramsB := float64(total) / 1e9
+			if paramsB >= 0.1 && paramsB <= 2000 {
+				return paramsB
+			}
+		}
+	}
+	candidates := append([]string{repoID}, tags...)
+	for _, text := range candidates {
+		if m := hubMoEParamPattern.FindStringSubmatch(text); len(m) == 3 {
+			experts, err1 := strconv.ParseFloat(m[1], 64)
+			sizeB, err2 := strconv.ParseFloat(m[2], 64)
+			if err1 == nil && err2 == nil {
+				// Account for shared attention layers in sparse MoE checkpoints (~0.84x).
+				total := experts * sizeB * 0.84
+				if total >= 0.1 && total <= 2000 {
+					return total
+				}
+			}
+		}
+		if m := hubParamCountPattern.FindStringSubmatch(text); len(m) == 2 {
+			parsed, err := strconv.ParseFloat(m[1], 64)
+			if err == nil && parsed >= 0.1 && parsed <= 2000 {
+				return parsed
+			}
+		}
+	}
+	return 0
+}
+
+func gradeHubModelFit(estimatedBytes uint64, budget *HubSearchMemoryBudget) string {
+	if budget == nil || budget.SafeBudgetBytes == 0 {
+		return ""
+	}
+	if estimatedBytes == 0 {
+		return HubFitUnknown
+	}
+	if estimatedBytes <= budget.ComfortableBytes {
+		return HubFitFitsComfortably
+	}
+	if estimatedBytes <= budget.SafeBudgetBytes {
+		return HubFitTightFit
+	}
+	return HubFitExceedsBudget
 }
 
 func filterHubResults(results []CustomHubSearchResult, format string, supported []string) []CustomHubSearchResult {
@@ -861,6 +1117,10 @@ func filterHubResults(results []CustomHubSearchResult, format string, supported 
 			if result.Format == format {
 				filtered = append(filtered, result)
 			}
+		case "omlx":
+			if result.Format == "mlx" {
+				filtered = append(filtered, result)
+			}
 		default:
 			if result.Compatible || (format == "auto" && formatIn(result.Format, supported)) {
 				filtered = append(filtered, result)
@@ -870,7 +1130,7 @@ func filterHubResults(results []CustomHubSearchResult, format string, supported 
 	return filtered
 }
 
-func rankHubResults(results []CustomHubSearchResult, limit int) []CustomHubSearchResult {
+func rankHubResults(results []CustomHubSearchResult, limit int, platform, arch, format string, omlxAvailable bool) []CustomHubSearchResult {
 	best := make(map[string]CustomHubSearchResult, len(results))
 	order := make([]string, 0, len(results))
 	for _, result := range results {
@@ -889,7 +1149,35 @@ func rankHubResults(results []CustomHubSearchResult, limit int) []CustomHubSearc
 	for _, key := range order {
 		ranked = append(ranked, best[key])
 	}
+	appleSiliconPrioritized := mlxSupported(platform, arch) && format != "all" && format != "gguf"
+	preferMLXFormat := format == "auto" || format == "compatible" || omlxAvailable
 	sort.SliceStable(ranked, func(i, j int) bool {
+		if appleSiliconPrioritized {
+			aFits := ranked[i].Fit != HubFitExceedsBudget
+			bFits := ranked[j].Fit != HubFitExceedsBudget
+			if aFits != bFits {
+				return aFits
+			}
+			if preferMLXFormat {
+				aMLX := ranked[i].Format == "mlx"
+				bMLX := ranked[j].Format == "mlx"
+				if aMLX != bMLX {
+					return aMLX
+				}
+			}
+			aFitRank := hubFitSortRank(ranked[i].Fit)
+			bFitRank := hubFitSortRank(ranked[j].Fit)
+			if aFitRank != bFitRank {
+				return aFitRank > bFitRank
+			}
+			if ranked[i].Format == "mlx" && ranked[j].Format == "mlx" {
+				aPref := isPreferredOMLXHubCandidate(ranked[i])
+				bPref := isPreferredOMLXHubCandidate(ranked[j])
+				if aPref != bPref {
+					return aPref
+				}
+			}
+		}
 		if ranked[i].Downloads != ranked[j].Downloads {
 			return ranked[i].Downloads > ranked[j].Downloads
 		}
@@ -909,6 +1197,43 @@ func rankHubResults(results []CustomHubSearchResult, limit int) []CustomHubSearc
 	return ranked
 }
 
+func hubFitSortRank(fit string) int {
+	switch fit {
+	case HubFitFitsComfortably:
+		return 3
+	case HubFitTightFit:
+		return 2
+	case HubFitUnknown, "":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func isPreferredOMLXHubCandidate(result CustomHubSearchResult) bool {
+	if result.Format != "mlx" {
+		return false
+	}
+	lowerOwner := strings.ToLower(result.Owner)
+	lowerRepo := strings.ToLower(result.RepoID)
+	if lowerOwner == "mlx-community" || lowerOwner == "omlx-community" {
+		return true
+	}
+	for _, tag := range result.Tags {
+		if strings.EqualFold(tag, "omlx") {
+			return true
+		}
+	}
+	if strings.Contains(lowerRepo, "omlx") ||
+		strings.Contains(lowerRepo, "-mlx-4bit") ||
+		strings.Contains(lowerRepo, "-4bit") ||
+		strings.Contains(lowerRepo, "oq4") ||
+		strings.Contains(lowerRepo, "mxfp4") {
+		return true
+	}
+	return false
+}
+
 func classifyHubFormat(repoID string, tags []string, libraryName string) string {
 	lowerRepo := strings.ToLower(repoID)
 	lowerLib := strings.ToLower(libraryName)
@@ -925,11 +1250,20 @@ func classifyHubFormat(repoID string, tags []string, libraryName string) string 
 		return "gguf"
 	}
 	for _, tag := range tags {
-		if strings.EqualFold(tag, "mlx") {
+		switch strings.ToLower(tag) {
+		case "mlx", "omlx", "mlx-lm", "mlx-vlm", "mlx-swift", "apple-mlx":
 			return "mlx"
 		}
 	}
-	if owner == "mlx-community" || strings.Contains(lowerRepo, "-mlx") || strings.Contains(lowerRepo, "_mlx") || lowerLib == "mlx" {
+	switch lowerLib {
+	case "mlx", "omlx", "mlx-lm", "mlx-vlm":
+		return "mlx"
+	}
+	if owner == "mlx-community" || owner == "omlx-community" ||
+		strings.Contains(lowerRepo, "-mlx") || strings.Contains(lowerRepo, "_mlx") ||
+		strings.Contains(lowerRepo, "/mlx-") || strings.Contains(lowerRepo, "/mlx_") ||
+		strings.Contains(lowerRepo, ".mlx") || strings.Contains(lowerRepo, "omlx") ||
+		strings.Contains(lowerRepo, "-oq4") || strings.Contains(lowerRepo, "_oq4") {
 		return "mlx"
 	}
 	for _, tag := range tags {
@@ -952,10 +1286,12 @@ func inferHubFamily(repoID string, tags []string) string {
 		{"qwen", []string{"qwen"}},
 		{"gemma", []string{"gemma"}},
 		{"llama", []string{"llama", "codellama"}},
+		{"openai", []string{"gpt-oss", "gpt_oss"}},
 		{"deepseek", []string{"deepseek"}},
-		{"mistral", []string{"mistral", "mixtral"}},
+		{"mistral", []string{"mistral", "mixtral", "devstral"}},
 		{"phi", []string{"phi"}},
 		{"glm", []string{"glm", "chatglm"}},
+		{"kimi", []string{"kimi"}},
 	}
 	for _, rule := range rules {
 		for _, needle := range rule.needles {
@@ -1207,7 +1543,7 @@ func validHubChoice(hub string) bool {
 
 func validFormatChoice(format string) bool {
 	switch format {
-	case "auto", "compatible", "gguf", "mlx", "all":
+	case "auto", "compatible", "gguf", "mlx", "omlx", "all":
 		return true
 	default:
 		return false

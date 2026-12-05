@@ -124,9 +124,9 @@ const serviceFeatureLocalModelsBestForTier = "local_models_best_for_tier"
 const serviceFeatureLocalModelsDownloadSource = "local_models_download_source"
 
 // serviceFeatureLocalModelsForwardCompat in runner.welcome's service_features
-// says the Agent Service accepts extended LocalModelEngine values (mlx) and up
-// to 1024 catalog rows in LocalModelsSnapshot.models. Older services reject
-// unknown engine values or more than 256 model rows with protocol violation.
+// says the Agent Service accepts extended LocalModelEngine values (omlx, mlx)
+// and up to 1024 catalog rows in LocalModelsSnapshot.models. Older services
+// reject unknown engine values or more than 256 model rows with protocol violation.
 const serviceFeatureLocalModelsForwardCompat = "local_models_forward_compat"
 
 const legacyLocalModelsSnapshotMaxItems = 256
@@ -292,7 +292,8 @@ func (d *Daemon) resolveLocalPiThinkingLevel(runtimeType, model, requested strin
 }
 
 // piSupportsNativeJSONSchema reports whether runtimeType and model target a
-// managed local llama.cpp model that supports GBNF response_format json_schema.
+// managed local model (llama.cpp, oMLX, or MLX) that supports native
+// response_format json_schema output.
 func (d *Daemon) piSupportsNativeJSONSchema(runtimeType, model string) bool {
 	if runtimeType != "pi" || model == "" {
 		return false
@@ -837,13 +838,24 @@ func downgradeLocalModelsForwardCompat(snapshot wire.LocalModelsSnapshot) wire.L
 	selected := snapshot.Models
 	if len(selected) > legacyLocalModelsSnapshotMaxItems {
 		prioritized := make([]wire.LocalModel, 0, legacyLocalModelsSnapshotMaxItems)
-		// Keep installed, active, and recommended rows first when truncating for
-		// older Agent Services that enforce maxItems: 256.
+		// Keep installed and active rows (including loaded oMLX/MLX models)
+		// ahead of absent catalog recommendations when truncating for older
+		// Agent Services that enforce maxItems: 256.
 		for _, model := range selected {
-			if model.State != "absent" || model.Recommended {
+			if model.State != "absent" {
 				prioritized = append(prioritized, model)
 				if len(prioritized) == legacyLocalModelsSnapshotMaxItems {
 					break
+				}
+			}
+		}
+		if len(prioritized) < legacyLocalModelsSnapshotMaxItems {
+			for _, model := range selected {
+				if model.State == "absent" && model.Recommended {
+					prioritized = append(prioritized, model)
+					if len(prioritized) == legacyLocalModelsSnapshotMaxItems {
+						break
+					}
 				}
 			}
 		}
@@ -863,6 +875,16 @@ func downgradeLocalModelsForwardCompat(snapshot wire.LocalModelsSnapshot) wire.L
 	for i, model := range selected {
 		switch model.Engine {
 		case "", "llama.cpp", "polystrata", "strata":
+		case localmodels.EngineOMLX:
+			if model.EngineLabel == "" {
+				model.EngineLabel = "oMLX"
+			}
+			model.Engine = ""
+		case localmodels.EngineMLX:
+			if model.EngineLabel == "" {
+				model.EngineLabel = "MLX"
+			}
+			model.Engine = ""
 		default:
 			model.Engine = ""
 		}

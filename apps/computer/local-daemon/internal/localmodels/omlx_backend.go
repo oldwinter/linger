@@ -572,15 +572,21 @@ func (b *OMLXBackend) AssessHealth(ctx context.Context) OMLXHealthAssessment {
 // SupportsNativeJSONSchema reports whether an oMLX- or MLX-backed model
 // supports OpenAI-compatible structured json_schema output.
 func (b *OMLXBackend) SupportsNativeJSONSchema(model wire.LocalModel) bool {
-	return model.Engine == EngineOMLX || model.Engine == EngineMLX
+	if model.Engine == EngineOMLX || model.Engine == EngineMLX {
+		return true
+	}
+	return model.Engine == "" && b.HandlesModel(model)
 }
 
 // HandlesModel reports whether model is served by this oMLX backend instance.
+// An empty Engine is accepted when endpoint or served-model tracking matches so
+// forward-compatibility engine downgrades never hide active oMLX models from
+// MemoryArbiter or idle unloading.
 func (b *OMLXBackend) HandlesModel(model wire.LocalModel) bool {
 	if b == nil {
 		return false
 	}
-	if model.Engine != EngineOMLX && model.Engine != EngineMLX {
+	if model.Engine != "" && model.Engine != EngineOMLX && model.Engine != EngineMLX {
 		return false
 	}
 	if model.Endpoint != nil && normalizeEndpointURL(model.Endpoint.BaseURL) == normalizeEndpointURL(b.baseURL+"/v1") {
@@ -991,6 +997,9 @@ func (b *OMLXBackend) Snapshot(ctx context.Context, now time.Time) (wire.LocalMo
 	}
 
 	host := omlxHostInfo(b.cfg.ModelDir)
+	if b.cfg.TotalMemoryBytes > 0 {
+		host.RamTotalBytes = min(b.cfg.TotalMemoryBytes, maxWireInteger)
+	}
 	snapshot := wire.LocalModelsSnapshot{
 		Available:   true,
 		ObservedAt:  now.UTC().Format(time.RFC3339Nano),
@@ -1023,9 +1032,12 @@ func (b *OMLXBackend) listModels(ctx context.Context) ([]omlxModelListEntry, err
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("omlx models endpoint returned HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXModelsBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxOMLXModelsBodyBytes+1))
 	if err != nil {
 		return nil, errors.New("read omlx models response")
+	}
+	if len(body) > maxOMLXModelsBodyBytes {
+		return nil, errors.New("omlx models response exceeded size cap")
 	}
 	var doc struct {
 		Data []omlxModelListEntry `json:"data"`
@@ -1136,7 +1148,9 @@ func killOMLXGroup(cmd *exec.Cmd) error {
 // mergeBackendSnapshots combines pluggable backend snapshots with the legacy
 // Tool snapshot. When the legacy Tool is unavailable or not installed, any
 // healthy pluggable backend still produces an Available=true snapshot so
-// LingerX operates cleanly without the closed-source kit.
+// LingerX operates cleanly without the closed-source kit. Duplicate pool IDs
+// (such as "unified") merge their holders and used bytes instead of dropping
+// backend accounting, and model/pool counts stay within wire contract caps.
 func mergeBackendSnapshots(
 	base wire.LocalModelsSnapshot,
 	baseSpecs []DirectPiModelSpec,
@@ -1146,15 +1160,15 @@ func mergeBackendSnapshots(
 	if len(backendSnapshots) == 0 {
 		return base, baseSpecs
 	}
-	merged := base
+	merged := cloneSnapshot(base)
 	specs := slices.Clone(baseSpecs)
 	seenModels := make(map[string]struct{}, len(merged.Models))
 	for _, m := range merged.Models {
 		seenModels[m.ID] = struct{}{}
 	}
-	seenPools := make(map[string]struct{}, len(merged.Pools))
-	for _, p := range merged.Pools {
-		seenPools[p.ID] = struct{}{}
+	poolIndexByID := make(map[string]int, len(merged.Pools))
+	for i, p := range merged.Pools {
+		poolIndexByID[p.ID] = i
 	}
 	seenSpecs := make(map[string]struct{}, len(specs))
 	for _, s := range specs {
@@ -1172,9 +1186,9 @@ func mergeBackendSnapshots(
 			for _, m := range merged.Models {
 				seenModels[m.ID] = struct{}{}
 			}
-			seenPools = make(map[string]struct{}, len(merged.Pools))
-			for _, p := range merged.Pools {
-				seenPools[p.ID] = struct{}{}
+			poolIndexByID = make(map[string]int, len(merged.Pools))
+			for i, p := range merged.Pools {
+				poolIndexByID[p.ID] = i
 			}
 			if idx < len(backendSpecs) {
 				for _, s := range backendSpecs[idx] {
@@ -1188,15 +1202,29 @@ func mergeBackendSnapshots(
 			continue
 		}
 		for _, pool := range bs.Pools {
-			if _, dup := seenPools[pool.ID]; !dup {
-				seenPools[pool.ID] = struct{}{}
-				merged.Pools = append(merged.Pools, pool)
+			if existingIdx, dup := poolIndexByID[pool.ID]; dup {
+				mergePoolEntry(&merged.Pools[existingIdx], pool)
+				continue
 			}
+			if len(merged.Pools) >= maxLocalModelsPools {
+				continue
+			}
+			poolIndexByID[pool.ID] = len(merged.Pools)
+			merged.Pools = append(merged.Pools, clonePool(pool))
 		}
 		for _, m := range bs.Models {
-			if _, dup := seenModels[m.ID]; !dup {
+			if _, dup := seenModels[m.ID]; dup {
+				continue
+			}
+			if len(merged.Models) < maxLocalModelsSnapshotModels {
 				seenModels[m.ID] = struct{}{}
 				merged.Models = append(merged.Models, m)
+				continue
+			}
+			if evictIdx := findEvictableAbsentModelIndex(merged.Models); evictIdx >= 0 {
+				delete(seenModels, merged.Models[evictIdx].ID)
+				merged.Models[evictIdx] = m
+				seenModels[m.ID] = struct{}{}
 			}
 		}
 		if idx < len(backendSpecs) {
@@ -1210,4 +1238,70 @@ func mergeBackendSnapshots(
 		}
 	}
 	return merged, specs
+}
+
+func clonePool(pool wire.LocalModelPool) wire.LocalModelPool {
+	copied := pool
+	if pool.GpuIndex != nil {
+		v := *pool.GpuIndex
+		copied.GpuIndex = &v
+	}
+	if pool.Holders != nil {
+		copied.Holders = slices.Clone(pool.Holders)
+	}
+	if pool.ExternalHolders != nil {
+		copied.ExternalHolders = slices.Clone(pool.ExternalHolders)
+	}
+	return copied
+}
+
+func mergePoolEntry(dst *wire.LocalModelPool, incoming wire.LocalModelPool) {
+	if dst == nil {
+		return
+	}
+	if incoming.TotalBytes > dst.TotalBytes {
+		dst.TotalBytes = min(incoming.TotalBytes, maxWireInteger)
+	}
+	seenHolders := make(map[string]struct{}, len(dst.Holders))
+	for _, holder := range dst.Holders {
+		seenHolders[holder.Kind+"\x00"+holder.ID] = struct{}{}
+	}
+	var addedBytes uint64
+	for _, holder := range incoming.Holders {
+		key := holder.Kind + "\x00" + holder.ID
+		if _, dup := seenHolders[key]; dup {
+			continue
+		}
+		seenHolders[key] = struct{}{}
+		dst.Holders = append(dst.Holders, holder)
+		if holder.Bytes > 0 {
+			addedBytes = saturatingAddWireBytes(addedBytes, holder.Bytes)
+		}
+	}
+	if addedBytes > 0 {
+		dst.UsedBytes = saturatingAddWireBytes(dst.UsedBytes, addedBytes)
+	} else if len(incoming.Holders) == 0 && incoming.UsedBytes > dst.UsedBytes {
+		dst.UsedBytes = min(incoming.UsedBytes, maxWireInteger)
+	}
+}
+
+func saturatingAddWireBytes(a, b uint64) uint64 {
+	if a >= maxWireInteger || b >= maxWireInteger-a {
+		return maxWireInteger
+	}
+	return a + b
+}
+
+func findEvictableAbsentModelIndex(models []wire.LocalModel) int {
+	for i := len(models) - 1; i >= 0; i-- {
+		if models[i].State == "absent" && !models[i].Recommended {
+			return i
+		}
+	}
+	for i := len(models) - 1; i >= 0; i-- {
+		if models[i].State == "absent" {
+			return i
+		}
+	}
+	return -1
 }

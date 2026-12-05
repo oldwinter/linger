@@ -879,3 +879,83 @@ func TestMapStatusUnknownErrorCodePreservesRefusalMetadata(t *testing.T) {
 		t.Fatalf("unknown event cause = %+v", cause)
 	}
 }
+
+func TestMapStatusNormalizesOMLXCaseVariantsAndPropagatesPiSpecEngine(t *testing.T) {
+	payload := `{
+		"schema": "localmodels.library-status/v1",
+		"tool_version": "0.2.0",
+		"observed_at": "2026-12-05T12:00:00Z",
+		"host": {
+			"platform": "darwin",
+			"arch": "arm64",
+			"os_label": "macOS 15.5 · Apple M4",
+			"engine_label": "oMLX · Apple Silicon Metal",
+			"ram_total_bytes": 25769803776,
+			"gpus": []
+		},
+		"pools": [
+			{"id": "unified", "kind": "unified", "total_bytes": 25769803776, "used_bytes": 6200000000, "holders": []}
+		],
+		"models": [
+			{
+				"id": "qwen35-9b:oq4e",
+				"name": "Qwen3.5 9B (oQ4e)",
+				"quant": "oQ4e",
+				"family": "qwen",
+				"state": "warming",
+				"compat_state": "loaded",
+				"engine": "oMLX",
+				"engine_display_name": "oMLX",
+				"engine_label": "oMLX · Apple Silicon Metal",
+				"fit": "unified",
+				"pool": "unified",
+				"memory_bytes": 6200000000,
+				"context_tokens": 65536,
+				"pi_model": "localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e",
+				"endpoint": {"base_url": "http://127.0.0.1:8000/v1"},
+				"pi_spec": {
+					"provider": "localmodels-lib-omlx-qwen35",
+					"model": "Qwen3.5-9B-oQ4e",
+					"pi_model": "localmodels-lib-omlx-qwen35/Qwen3.5-9B-oQ4e",
+					"name": "Qwen3.5 9B (oQ4e)",
+					"api": "openai-completions",
+					"base_url": "http://127.0.0.1:8000/v1",
+					"context_tokens": 65536,
+					"efforts": ["none", "low", "medium", "high"],
+					"default_effort": "medium"
+				},
+				"availability": {"downloadable": true}
+			},
+			{
+				"id": "gemma4-9b:4bit",
+				"name": "Gemma 4 9B",
+				"quant": "4bit",
+				"state": "idle",
+				"engine": "mlx-lm",
+				"engine_display_name": "MLX",
+				"fit": "unified",
+				"pool": "unified",
+				"availability": {"downloadable": true}
+			}
+		]
+	}`
+
+	snap, specs, err := mapStatusWithSpecs([]byte(payload), time.Now())
+	if err != nil {
+		t.Fatalf("mapStatusWithSpecs: %v", err)
+	}
+	if len(snap.Models) != 2 {
+		t.Fatalf("expected 2 models, got %d", len(snap.Models))
+	}
+	m0 := snap.Models[0]
+	if m0.State != "loaded" || m0.Engine != EngineOMLX || m0.EngineDisplayName != "oMLX" || m0.Endpoint == nil {
+		t.Fatalf("oMLX compat_state/case normalization failed: %+v", m0)
+	}
+	if len(specs) != 1 || specs[0].Engine != EngineOMLX || specs[0].Family != "qwen" {
+		t.Fatalf("expected pi_spec to inherit engine=omlx and family=qwen, got %+v", specs)
+	}
+	m1 := snap.Models[1]
+	if m1.Engine != EngineMLX || m1.EngineDisplayName != "MLX" {
+		t.Fatalf("mlx-lm normalization failed: %+v", m1)
+	}
+}

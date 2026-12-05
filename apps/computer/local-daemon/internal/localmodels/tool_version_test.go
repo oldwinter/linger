@@ -209,4 +209,41 @@ func TestToolCapabilitiesFromToolJSONTakesPrecedenceOverFilenameProbes(t *testin
 			t.Fatalf("legacy dev111 full shutdown fallback = false, want true")
 		}
 	})
+
+	t.Run("omlx_capabilities_stay_open_world_when_kit_missing_or_mlx_disabled", func(t *testing.T) {
+		var nilTool *Tool
+		if supported, known := nilTool.HasCapabilityFromDisk("omlx"); supported || known {
+			t.Fatalf("nil tool HasCapabilityFromDisk(omlx) = (%v, %v), want (false, false)", supported, known)
+		}
+
+		root := t.TempDir()
+		modDir := filepath.Join(root, "modules")
+		if err := os.MkdirAll(filepath.Join(modDir, "localmodels"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Kit disables python-bundled mlx, must NOT negate decoupled omlx.
+		manifest := `{"schemaVersion":1,"version":"0.2.1","capabilities":{"mlx":false}}`
+		if err := os.WriteFile(filepath.Join(root, "tool.json"), []byte(manifest), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tool := &Tool{ModuleDirectory: modDir}
+		if supported, known := tool.HasCapabilityFromDisk("mlx"); !known || supported {
+			t.Fatalf("HasCapabilityFromDisk(mlx) = (%v, %v), want (false, true)", supported, known)
+		}
+		if supported, known := tool.HasCapabilityFromDisk("omlx"); known || supported {
+			t.Fatalf("HasCapabilityFromDisk(omlx) = (%v, %v), want (false, false)", supported, known)
+		}
+
+		// Explicit omlx_v1 alias in capabilities list reports (true, true).
+		manifestList := `{"schemaVersion":1,"version":"0.2.2","capabilities":["omlx_v1"]}`
+		if err := os.WriteFile(filepath.Join(root, "tool.json"), []byte(manifestList), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if supported, known := tool.HasCapabilityFromDisk("omlx"); !known || !supported {
+			t.Fatalf("HasCapabilityFromDisk(omlx) with alias = (%v, %v), want (true, true)", supported, known)
+		}
+		if supported, known := tool.HasCapabilityFromDisk("speech"); known || supported {
+			t.Fatalf("partial list [omlx_v1] must not disable speech: (%v, %v)", supported, known)
+		}
+	})
 }
