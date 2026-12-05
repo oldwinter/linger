@@ -27,6 +27,7 @@ func (a *App) registerExternalChannels(cfg config.Config) error {
 		return err
 	}
 	a.externalChannels = externalchannel.New(a.pool, box, a.typedCards, cfg.PublicWebURL)
+	a.externalAttribution = a.externalChannels
 	if a.agentConnectedApps != nil {
 		a.agentConnectedApps.SetExternalAttributionResolver(a.externalChannels)
 	}
