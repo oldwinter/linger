@@ -865,7 +865,7 @@ it("omits speculative 27B capacity plans while tight memory holds a 24 GB Apple 
     gpus: [],
   };
   const tightReport = await inspectWithoutDaemon({
-    localmodels: runner({
+    runDaemon: runner({
       ...upstream(false),
       facts: macFacts,
       stack: {
@@ -920,7 +920,7 @@ it("omits speculative 27B capacity plans while tight memory holds a 24 GB Apple 
   expect(tightReport.recommendation).toBe("claude");
 
   const freedReport = await inspectWithoutDaemon({
-    localmodels: runner({
+    runDaemon: runner({
       ...upstream(true),
       facts: macFacts,
       stack: {
