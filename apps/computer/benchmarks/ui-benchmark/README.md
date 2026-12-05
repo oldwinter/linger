@@ -6,12 +6,12 @@ with direct speed and accuracy parity scoring against **Codex**.
 
 ## Four-Tier Pyramid
 
-| Tier       | Scope                                                                                                                                | LLM Required            | Runtime / OS                             | When to Run                                                                                                                |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------ | ----------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| **Tier 0** | Driver & `ui_exec` contract + latency probe (`TestThreeOSComputerAndBrowserBench` + `TestUnifiedUIBrowserLive`)                      | No                      | ~15–60 s                                 | Every local-daemon / UI runtime / browser change                                                                           |
-| **Tier 1** | 9 deterministic synthetic tasks (6 web + 3 native) across all 3 OSes (`tier1/`)                                                      | Yes (or scripted smoke) | ~5–10 min (1 round) / ~20 min (3 rounds) | PR A/B, prompt/helper tuning, fast Codex parity gate (27/27 accuracy, `<=110%` median in `>=8/9` cases)                    |
-| **Tier 2** | 20 hard E2E tasks/OS (`tier2/suite3os.py`: 15 frozen MiniWoB++ web + 5 native OS tasks)                                              | Yes                     | ~30–60 min                               | Major releases, full Codex parity benchmark, any future driver swap A/B                                                    |
-| **Tier 3** | 4 complex community-inspired CUA tasks (`tier3/suite_hard.py`: WorkArena++, ScreenSpot-Pro, OSWorld 2.0, WindowsAgentArena patterns) | Yes                     | ~5–12 min                                | Deep stress tests for stateful recovery, visual canvas grounding, multi-constraint math, and `file://` cross-source audits |
+| Tier       | Scope                                                                                                                                                                                             | LLM Required            | Runtime / OS                             | When to Run                                                                                                                                     |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Tier 0** | Driver & `ui_exec` contract + latency probe (`TestThreeOSComputerAndBrowserBench` + `TestUnifiedUIBrowserLive`)                                                                                   | No                      | ~15–60 s                                 | Every local-daemon / UI runtime / browser change                                                                                                |
+| **Tier 1** | 9 deterministic synthetic tasks (6 web + 3 native) across all 3 OSes (`tier1/`)                                                                                                                   | Yes (or scripted smoke) | ~5–10 min (1 round) / ~20 min (3 rounds) | PR A/B, prompt/helper tuning, fast Codex parity gate (27/27 accuracy, `<=110%` median in `>=8/9` cases)                                         |
+| **Tier 2** | 20 hard E2E tasks/OS (`tier2/suite3os.py`: 15 frozen MiniWoB++ web + 5 native OS tasks)                                                                                                           | Yes                     | ~30–60 min                               | Major releases, full Codex parity benchmark, any future driver swap A/B                                                                         |
+| **Tier 3** | Complex community-inspired CUA tasks (`tier3/suite_hard.py`: WorkArena++, ScreenSpot-Pro, OSWorld 2.0, WindowsAgentArena) + split CUA/Coding bug-fix benchmark (`tier3/checkout_fix_reverify.py`) | Yes                     | ~5–15 min                                | Deep stress tests for stateful recovery, visual canvas grounding, multi-constraint math, `file://` audits, and same-session fix re-verification |
 
 ## Quick Commands
 
@@ -91,6 +91,14 @@ python3 apps/computer/benchmarks/ui-benchmark/tier3/suite_hard.py grade enterpri
 python3 apps/computer/benchmarks/ui-benchmark/tier3/suite_hard.py report /tmp/t3 --candidate linger --reference codex --rounds 1 --markdown
 ```
 
+For the hybrid CUA + Coding workflow (`checkout-fix-reverify`), `tier3/checkout_fix_reverify.py` scores browser reproduction/same-session re-verification (`checkout-fix-reverify:cua`) separately from held-out formula unit vectors (`checkout-fix-reverify:coding`):
+
+```bash
+python3 apps/computer/benchmarks/ui-benchmark/tier3/checkout_fix_reverify.py start /tmp/chk/linger/checkout-fix-reverify/r1 --seed 41011
+python3 apps/computer/benchmarks/ui-benchmark/tier3/checkout_fix_reverify.py grade /tmp/chk/linger/checkout-fix-reverify/r1
+python3 apps/computer/benchmarks/ui-benchmark/tier3/checkout_fix_reverify.py report /tmp/chk --candidate linger --reference codex --rounds 1 --markdown
+```
+
 ### Automated Head-to-Head Linger vs Codex Runner (`run_ab.py`)
 
 Run real-model head-to-head comparisons across Tier 1, Tier 2, or Tier 3 with identical prompts, model, reasoning effort, and independent grading:
@@ -100,6 +108,16 @@ python3 apps/computer/benchmarks/ui-benchmark/run_ab.py \
   --tier tier1 --arm both --cases all --rounds 1 \
   --model gpt-6.2-astra --provider openai --effort medium \
   --out /tmp/ab-tier1
+```
+
+To evaluate a local small model (such as `Inkling-2-Mini-UD-Q4_K_M` on `llama-server -c 24576 -np 1` or `UD-Q3_K_XL` on PolyStrata) across Tier 1, Tier 2, or Tier 3 with per-turn KV prefix cache telemetry (`cache_n / (cache_n + prompt_n)`):
+
+```bash
+python3 apps/computer/benchmarks/ui-benchmark/run_ab.py \
+  --tier tier1 --arm pi-local --cases all --rounds 3 \
+  --local-model Inkling-2-Mini-UD-Q4_K_M --llama-base http://127.0.0.1:18080/v1 \
+  --llama-ctx 24576 --local-engine llama.cpp \
+  --out /tmp/pi-local-tier1
 ```
 
 ### Reusable 4-Stage Release Gate Workflow (`workflows/three_os_release_gate.py`)
