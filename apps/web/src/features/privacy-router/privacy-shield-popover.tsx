@@ -585,6 +585,7 @@ export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
               </StatusPill>
               <Button
                 aria-label={t(commonMessages.close)}
+                data-voice-close
                 onClick={() => {
                   setOpen(false);
                   triggerRef.current?.focus();
