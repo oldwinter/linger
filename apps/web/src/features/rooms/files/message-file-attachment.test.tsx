@@ -109,9 +109,10 @@ describe("MessageFileAttachment", () => {
       }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Download Q3 report" }));
-    await waitFor(() =>
-      expect(save).toHaveBeenCalledExactlyOnceWith(blob, "Q3- report.pdf"),
-    );
+    await waitFor(() => {
+      expect(save).toHaveBeenCalledExactlyOnceWith(blob, "Q3- report.pdf");
+      expect(screen.getByRole("status")).toHaveTextContent("Downloaded");
+    });
     expect(download).toHaveBeenCalledExactlyOnceWith(
       f.document.id,
       expect.objectContaining({
@@ -119,7 +120,6 @@ describe("MessageFileAttachment", () => {
         signal: expect.any(AbortSignal),
       }),
     );
-    expect(screen.getByRole("status")).toHaveTextContent("Downloaded");
     expect(screen.getByRole("status").closest("button")).toBeNull();
     expect(
       screen.getByRole("button", { name: "Download Q3 report again" }),
@@ -229,10 +229,10 @@ describe("MessageFileAttachment", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Retry downloading source.m4a" }),
     );
-    await waitFor(() =>
-      expect(save).toHaveBeenCalledExactlyOnceWith(blob, "source.m4a"),
-    );
-    expect(screen.getByRole("status")).toHaveTextContent("Downloaded");
+    await waitFor(() => {
+      expect(save).toHaveBeenCalledExactlyOnceWith(blob, "source.m4a");
+      expect(screen.getByRole("status")).toHaveTextContent("Downloaded");
+    });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -286,8 +286,10 @@ describe("MessageFileAttachment", () => {
 
     // Retry with an empty 0-byte export: completed status must not inherit stale 12 B.
     fireEvent.click(downloadButton);
-    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
-    expect(screen.getByRole("status")).toHaveTextContent("Downloaded");
+    await waitFor(() => {
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("status")).toHaveTextContent("Downloaded");
+    });
     expect(screen.queryByText(/12 B/)).not.toBeInTheDocument();
 
     // Switching to another document resets to idle immediately on first render.

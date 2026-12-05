@@ -289,8 +289,13 @@ function createFrameDocument(officePreviewFrameUrl: string, source?: string) {
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src ${scriptPolicy}; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div id="office-preview"></div>${script}</body></html>`;
 }
 
+let nextOfficeRequestId = 0;
+
 function createRequestId() {
-  return globalThis.crypto?.randomUUID?.() ?? `office-preview-${Date.now()}`;
+  return (
+    globalThis.crypto?.randomUUID?.() ??
+    `office-preview-${Date.now()}-${++nextOfficeRequestId}`
+  );
 }
 
 function terminateOfficePreviewFrame(frame: HTMLIFrameElement) {
