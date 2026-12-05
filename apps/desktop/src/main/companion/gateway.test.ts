@@ -1,16 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import tls from "node:tls";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import { silentLog, tempDirectory } from "../test-support.js";
 import {
+  ALLOWED_V0_ROUTE_SPECS,
   buildUpstreamHeaders,
   CompanionGateway,
   isAllowedV0Route,
@@ -1595,5 +1597,301 @@ describe("CompanionGateway end-to-end", () => {
     expect(built["x-linger-internal"]).toBeUndefined();
     expect(built.accept).toBe("application/json");
     expect(built.cookie).toBe("teamhub_session=tok");
+  });
+
+  it("allows legitimate mobile companion routes (local-models actions, local-speech, proactive rules, compute/workspace APIs) while rejecting invalid methods, traversal, and forbidden control-plane routes", async () => {
+    const upstreamHits: string[] = [];
+    const h = await createHarness({
+      tls: false,
+      teamhubHandler: (req, res) => {
+        upstreamHits.push(`${req.method ?? "GET"} ${req.url ?? ""}`);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+      },
+    });
+    const paired = await pairOne(h);
+
+    // Positive allow checks for restored mobile companion routes.
+    const allowedRequests: readonly (readonly [string, string])[] = [
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/local-models"],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/llama3.3-8b:Q4_K_M/actions",
+      ],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/local-speech"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/local-speech"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/local-speech/actions"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/model-source"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/model-source/test"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/model-source/models"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/permissions"],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/permissions"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/app-grants"],
+      ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1/app-grants/ag_1"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/browser-connection"],
+      ["PUT", "/v0/tenants/ten_1/local-computers/comp_1/browser-connection"],
+      ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1/browser-connection"],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/browser-connection/pairing",
+      ],
+      [
+        "DELETE",
+        "/v0/tenants/ten_1/local-computers/comp_1/browser-connection/pairing",
+      ],
+      ["POST", "/v0/tenants/ten_1/local-computers/comp_1/skill-scans"],
+      ["PATCH", "/v0/tenants/ten_1/me/proactive-rules/rule_1"],
+      ["DELETE", "/v0/tenants/ten_1/me/proactive-rules/rule_1"],
+      ["PUT", "/v0/tenants/ten_1/me/proactive-rules/rule_1/pin"],
+      ["PUT", "/v0/tenants/ten_1/me/proactive-rules/rule_1/mandate"],
+      ["POST", "/v0/tenants/ten_1/me/proactive-rules/rule_1/promotion"],
+      ["PUT", "/v0/rooms/room_1/members/act_1"],
+      ["DELETE", "/v0/rooms/room_1/members/act_1"],
+      ["POST", "/v0/rooms/room_1/messages/msg_1/forward"],
+      ["POST", "/v0/rooms/room_1/history-shares/create"],
+      ["GET", "/v0/work-items/wi_1/timeline"],
+      ["POST", "/v0/work-items/wi_1/archive"],
+      ["GET", "/v0/tenants/ten_1/me/document-tree"],
+      ["GET", "/v0/tenants/ten_1/personal-wiki/graph"],
+      ["GET", "/v0/tenants/ten_1/voice-media-policy"],
+      ["POST", "/v0/voice-captures/vc_1/questions"],
+      ["PUT", "/v0/tenants/ten_1/agents/ag_1/skill-bindings/skill.git"],
+    ];
+
+    for (const [method, allowedPath] of allowedRequests) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: allowedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${allowedPath} must return 200`).toBe(200);
+    }
+    expect(upstreamHits).toHaveLength(allowedRequests.length);
+    upstreamHits.length = 0;
+
+    // Negative HTTP method, extra segment, and high-risk control-plane denials -> 403.
+    const deniedRequests: readonly (readonly [string, string])[] = [
+      [
+        "GET",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/qwen3-4b/actions",
+      ],
+      [
+        "DELETE",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/qwen3-4b/actions",
+      ],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/qwen3-4b/actions/extra",
+      ],
+      ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1/local-models"],
+      ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1/local-speech"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/local-speech/actions"],
+      [
+        "DELETE",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-speech/actions",
+      ],
+      ["DELETE", "/v0/tenants/ten_1/local-computers/comp_1"],
+      ["GET", "/v0/tenants/ten_1/me/proactive-rules/rule_1/promotion"],
+      ["PUT", "/v0/voice-provider-keys/soniox"],
+      ["POST", "/v0/documents/doc_1/collaboration-credentials"],
+      ["POST", "/v0/tenants/ten_1/webhooks"],
+      ["PUT", "/v0/tenants/ten_1/connectors/google-direct"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/subscription-accounts"],
+      ["POST", "/v0/tenants/ten_1/agents/import-package"],
+      ["POST", "/v0/tenants/ten_1/agents/ag_1/export-package"],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router"],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/foo..bar/actions",
+      ],
+    ];
+
+    for (const [method, deniedPath] of deniedRequests) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: deniedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${deniedPath} must return 403`).toBe(403);
+    }
+
+    // Traversal, encoded slash/dot, and control-character probes on restored routes -> 400.
+    const malformedRequests: readonly (readonly [string, string])[] = [
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/../actions",
+      ],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/%2e%2e/actions",
+      ],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/a%2fb/actions",
+      ],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/a%5cb/actions",
+      ],
+      ["GET", "/v0/tenants/ten_1/local-computers/comp_1/local-speech%00"],
+      [
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-speech/actions%0d%0a",
+      ],
+    ];
+
+    for (const [method, malformedPath] of malformedRequests) {
+      const res = await requestRaw({
+        tls: false,
+        port: h.port,
+        method,
+        path: malformedPath,
+        headers: { authorization: `Bearer ${paired.token}` },
+      });
+      expect(res.status, `${method} ${malformedPath} must return 400`).toBe(
+        400,
+      );
+    }
+
+    // Direct isAllowedV0Route checks for raw control chars & traversal.
+    expect(
+      isAllowedV0Route(
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/m1\n/actions",
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedV0Route(
+        "GET",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-speech\x00",
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedV0Route(
+        "POST",
+        "/v0/tenants/ten_1/local-computers/comp_1/local-models/foo..bar/actions",
+      ),
+    ).toBe(false);
+    expect(upstreamHits).toEqual([]);
+  });
+
+  it("maintains parity with TeamHub mobilegateway/allowlist.go and validates every allowlisted route against TeamHub publicRoutes", () => {
+    const testDir = path.dirname(fileURLToPath(import.meta.url));
+    const repoRoot = path.resolve(testDir, "../../../../..");
+
+    // 1. Every route in apps/teamhub/internal/mobilegateway/allowlist.go (except intentionally
+    //    excluded mobile relay control-plane routes) must be allowed by CompanionGateway.
+    const goAllowlistPath = path.join(
+      repoRoot,
+      "apps/teamhub/internal/mobilegateway/allowlist.go",
+    );
+    const goAllowlistSource = readFileSync(goAllowlistPath, "utf8");
+    const goRoutePattern = /\{"([A-Z]+)",\s*"(\/v0[^"]+)"\}/gu;
+    const excludedGoRoutes = new Set([
+      "GET /v0/mobile/relays",
+      "POST /v0/mobile/relays",
+    ]);
+    let matchedGoRoutes = 0;
+    for (const match of goAllowlistSource.matchAll(goRoutePattern)) {
+      const method = match[1]!;
+      const pattern = match[2]!;
+      const key = `${method} ${pattern}`;
+      matchedGoRoutes += 1;
+      const samplePath = pattern
+        .split("/")
+        .map((seg, idx) => (seg === ":" ? `seg_${idx}` : seg))
+        .join("/");
+      if (excludedGoRoutes.has(key)) {
+        expect(
+          isAllowedV0Route(method, samplePath),
+          `${key} must remain excluded from CompanionGateway`,
+        ).toBe(false);
+      } else {
+        expect(
+          isAllowedV0Route(method, samplePath),
+          `${key} from mobilegateway/allowlist.go must be allowed by CompanionGateway`,
+        ).toBe(true);
+      }
+    }
+    expect(matchedGoRoutes).toBeGreaterThan(50);
+
+    // 2. Every route in ALLOWED_V0_ROUTE_SPECS must be unique, correspond to a real
+    //    TeamHub public route in routes_public.go, and never match forbidden control-plane prefixes.
+    const publicRoutesPath = path.join(
+      repoRoot,
+      "apps/teamhub/internal/app/routes_public.go",
+    );
+    const publicRoutesSource = readFileSync(publicRoutesPath, "utf8");
+    const methodLookup: Record<string, string> = {
+      "http.MethodGet": "GET",
+      "http.MethodPost": "POST",
+      "http.MethodPut": "PUT",
+      "http.MethodPatch": "PATCH",
+      "http.MethodDelete": "DELETE",
+      "http.MethodHead": "HEAD",
+    };
+    const publicRoutes = new Set<string>();
+    const publicRoutePattern = /route\((http\.Method\w+),\s*"([^"]+)"/gu;
+    for (const match of publicRoutesSource.matchAll(publicRoutePattern)) {
+      const method = methodLookup[match[1]!];
+      if (!method) continue;
+      const normalized = `/${match[2]!
+        .replace(/^\/+|\/+$/gu, "")
+        .split("/")
+        .map((seg) => (seg.startsWith(":") ? ":" : seg))
+        .join("/")}`;
+      publicRoutes.add(`${method} ${normalized}`);
+    }
+    expect(publicRoutes.size).toBeGreaterThan(100);
+
+    const forbiddenSubstrings = [
+      "/v0/auth/",
+      "/v0/account/",
+      "/v0/local/",
+      "/v0/agent-runtime/",
+      "/api/",
+      "/internal/",
+      "/v0/me/phone-pairings",
+      "/v0/me/phones",
+      "/v0/mobile/relays",
+      "/v0/voice-provider-keys",
+      "/collaboration-credentials",
+      "/local-computer-enrollments",
+      "/mcp-servers",
+      "/mcp-settings",
+      "/external-channels",
+      "/external-askers",
+      "/webhooks",
+      "/lora-forge",
+      "/local-arena",
+      "/local-benchmarks",
+      "/compute-mesh",
+      "/privacy-router",
+      "/connectors/google-direct",
+      "/subscription-accounts",
+      "/export-package",
+      "/import-package",
+    ];
+
+    const seen = new Set<string>();
+    for (const [method, pattern] of ALLOWED_V0_ROUTE_SPECS) {
+      const key = `${method} ${pattern}`;
+      expect(seen.has(key), `duplicate allowlist entry: ${key}`).toBe(false);
+      seen.add(key);
+      expect(
+        publicRoutes.has(key),
+        `${key} must exist in apps/teamhub/internal/app/routes_public.go`,
+      ).toBe(true);
+      for (const forbidden of forbiddenSubstrings) {
+        expect(
+          pattern.includes(forbidden),
+          `${key} must not match forbidden control-plane pattern ${forbidden}`,
+        ).toBe(false);
+      }
+    }
   });
 });
