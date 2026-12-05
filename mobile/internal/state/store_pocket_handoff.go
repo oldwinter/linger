@@ -1,0 +1,366 @@
+package state
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/oldwinter/linger/mobile/internal/api"
+	"github.com/oldwinter/linger/mobile/internal/cache"
+	"github.com/oldwinter/linger/mobile/internal/deeplink"
+	"github.com/oldwinter/linger/mobile/internal/i18n"
+	"github.com/oldwinter/linger/mobile/internal/pushbridge"
+)
+
+// OutboxKindQuickAsk identifies Quick-Talk utterances queued while the paired
+// Mac host is asleep or offline, automatically drained to POST /quick-ask on reconnect.
+const OutboxKindQuickAsk = "pocket_handoff.quick_ask"
+
+type quickAskOutboxPayload struct {
+	TenantID  string    `json:"tenant_id"`
+	Utterance string    `json:"utterance"`
+	Source    string    `json:"source"`
+	QueuedAt  time.Time `json:"queued_at"`
+}
+
+type quickAskMemJob struct {
+	IdempotencyKey string
+	Payload        quickAskOutboxPayload
+}
+
+// QuickAskQueuedItem describes one persisted offline Quick-Talk prompt waiting for Mac wake.
+type QuickAskQueuedItem struct {
+	IdempotencyKey string
+	Utterance      string
+	Source         string
+	QueuedAt       time.Time
+}
+
+// SetPendingDeepLink validates and queues an incoming lingerx:// or linger:// deep link.
+// Shell consumes it on the next unlocked UI frame so BiometricLocked is never bypassed.
+func (s *AppStore) SetPendingDeepLink(rawURL string) bool {
+	link, err := deeplink.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	s.mu.Lock()
+	s.pendingDeepLink = link.RawURI
+	s.mu.Unlock()
+	s.notify()
+	return true
+}
+
+// PeekPendingDeepLink returns the currently queued deep link without clearing it.
+func (s *AppStore) PeekPendingDeepLink() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.pendingDeepLink
+}
+
+// ConsumePendingDeepLink atomically returns and clears the queued deep link.
+func (s *AppStore) ConsumePendingDeepLink() string {
+	s.mu.Lock()
+	u := s.pendingDeepLink
+	s.pendingDeepLink = ""
+	s.mu.Unlock()
+	return u
+}
+
+// SetOnQuickAskFlushed registers an optional callback notified when queued offline
+// Quick-Talk utterances auto-flush upon Mac reconnect.
+func (s *AppStore) SetOnQuickAskFlushed(fn func(count int)) {
+	s.mu.Lock()
+	s.onQuickAskFlushed = fn
+	s.mu.Unlock()
+}
+
+// SetAndroidProgressNotifier configures the Android ongoing progress notification sink
+// used by Pocket Handoff FCM data-only liveactivity payloads.
+func (s *AppStore) SetAndroidProgressNotifier(n pushbridge.AndroidProgressNotifier) {
+	if s.pushMgr != nil {
+		s.pushMgr.SetAndroidProgressNotifier(n)
+	}
+}
+
+// UpdateLiveHandoff applies a liveactivity push payload through pushbridge's
+// HandoffProgressTracker and mirrors the active state into AppStore snapshots.
+func (s *AppStore) UpdateLiveHandoff(payload pushbridge.LiveActivityPushPayload) *pushbridge.LiveHandoffState {
+	if s.pushMgr != nil && s.pushMgr.HandoffTracker() != nil {
+		active := s.pushMgr.HandoffTracker().Apply(payload)
+		s.setLiveHandoffState(active)
+		return active
+	}
+	if payload.Event == pushbridge.LiveActivityEventEnd || (payload.ActiveCount <= 0 && payload.NeedsYouCount <= 0) {
+		s.setLiveHandoffState(nil)
+		return nil
+	}
+	st := &pushbridge.LiveHandoffState{
+		Active:      true,
+		Payload:     payload,
+		DeepLinkURI: payload.DeepLinkURI(),
+		UpdatedAt:   time.Now().UTC(),
+	}
+	s.setLiveHandoffState(st)
+	return st
+}
+
+// ClearLiveHandoff dismisses any active Pocket Handoff live progress banner and
+// cancels the matching Android ongoing progress notification.
+func (s *AppStore) ClearLiveHandoff(hostID string) {
+	if s.pushMgr != nil && s.pushMgr.HandoffTracker() != nil {
+		s.pushMgr.HandoffTracker().Clear(hostID)
+		s.setLiveHandoffState(s.pushMgr.HandoffTracker().Active())
+		return
+	}
+	s.setLiveHandoffState(nil)
+}
+
+func (s *AppStore) setLiveHandoffState(next *pushbridge.LiveHandoffState) {
+	s.mu.Lock()
+	if next == nil || !next.Active {
+		s.liveHandoff = nil
+	} else {
+		cp := *next
+		s.liveHandoff = &cp
+	}
+	s.mu.Unlock()
+	s.notify()
+}
+
+// SyncLiveActivityGrant exchanges an iOS Live Activity token (`apns-la:<hex>`)
+// or Android FCM fallback token with Relay and uploads the sealed grant via
+// PUT /v0/me/phone/live-activity-grant.
+func (s *AppStore) SyncLiveActivityGrant(
+	ctx context.Context,
+	tokenKind, rawToken, activityID string,
+	handoffEnabled *bool,
+) (api.PushGrantResponse, error) {
+	if s.pushMgr == nil {
+		return api.PushGrantResponse{}, errors.New("state: push bridge is unavailable")
+	}
+	ah, ok := s.cfg.ActiveHost()
+	client := s.Client()
+	if !ok || client == nil {
+		return api.PushGrantResponse{}, errors.New("state: no active host connected")
+	}
+	resp, err := s.pushMgr.SyncLiveActivityGrant(ctx, client, ah, i18n.ActiveLocale(), tokenKind, rawToken, activityID, handoffEnabled)
+	s.mu.Lock()
+	s.pushStatus = s.pushMgr.Status()
+	s.mu.Unlock()
+	s.notify()
+	return resp, err
+}
+
+// ClearLiveActivityGrant clears one token_kind grant or all Live Activity grants
+// (when tokenKind is empty) on the active host.
+func (s *AppStore) ClearLiveActivityGrant(ctx context.Context, tokenKind string) error {
+	if s.pushMgr == nil {
+		return nil
+	}
+	client := s.Client()
+	if client == nil {
+		return errors.New("state: no active host connected")
+	}
+	err := s.pushMgr.ClearLiveActivityGrant(ctx, client, tokenKind)
+	s.mu.Lock()
+	s.pushStatus = s.pushMgr.Status()
+	s.mu.Unlock()
+	s.notify()
+	return err
+}
+
+// SwitchHostByRelayOrID switches the active host asynchronously when hostID
+// matches a different saved host's profile ID or 32-char Relay Host ID.
+// It returns (true, targetProfileID) when an asynchronous host switch was
+// started so callers can defer deep-link dispatch until the new host connects.
+func (s *AppStore) SwitchHostByRelayOrID(ctx context.Context, hostID string) (bool, string) {
+	target := strings.TrimSpace(hostID)
+	if target == "" {
+		return false, ""
+	}
+	lowerTarget := strings.ToLower(target)
+	for _, host := range s.cfg.Hosts() {
+		if host.ID == target || pushbridge.ResolveHostID(host) == lowerTarget {
+			ah, hasActive := s.cfg.ActiveHost()
+			if !hasActive || ah.ID != host.ID {
+				go func(id string) {
+					_ = s.ConnectHost(ctx, id)
+				}(host.ID)
+				return true, host.ID
+			}
+			return false, host.ID
+		}
+	}
+	return false, ""
+}
+
+// QueueQuickAsk persists an offline Quick-Talk utterance into the SQLite outbox
+// (falling back to in-memory storage when no cache DB is open) so it drains
+// automatically to POST /v0/tenants/{tenantId}/quick-ask when the Mac wakes.
+func (s *AppStore) QueueQuickAsk(ctx context.Context, utterance, source string) (int, error) {
+	utt := strings.TrimSpace(utterance)
+	if utt == "" {
+		return 0, errors.New("state: quick-ask utterance is empty")
+	}
+	snap := s.Snapshot()
+	pl := quickAskOutboxPayload{
+		TenantID:  snap.TenantID,
+		Utterance: utt,
+		Source:    api.NormalizeQuickAskSource(source),
+		QueuedAt:  time.Now().UTC(),
+	}
+	ikey := fmt.Sprintf("quickask_%d", time.Now().UnixNano())
+
+	cs := s.Cache()
+	if cs != nil {
+		if err := cs.EnqueueOutbox(ctx, ikey, OutboxKindQuickAsk, snap.TenantID, pl); err != nil {
+			return 0, err
+		}
+		s.refreshQuickAskCount(ctx)
+	} else {
+		s.mu.Lock()
+		s.memQuickAsks = append(s.memQuickAsks, quickAskMemJob{
+			IdempotencyKey: ikey,
+			Payload:        pl,
+		})
+		s.mu.Unlock()
+	}
+
+	s.mu.RLock()
+	total := s.pendingQuickAsks + len(s.memQuickAsks)
+	s.mu.RUnlock()
+	s.notify()
+	return total, nil
+}
+
+// PendingQuickAskItems returns a snapshot of queued Quick-Talk prompts waiting for Mac wake.
+func (s *AppStore) PendingQuickAskItems(ctx context.Context) []QuickAskQueuedItem {
+	var out []QuickAskQueuedItem
+	if cs := s.Cache(); cs != nil {
+		if rows, err := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk); err == nil {
+			for _, row := range rows {
+				var pl quickAskOutboxPayload
+				if json.Unmarshal([]byte(row.PayloadJSON), &pl) != nil {
+					continue
+				}
+				out = append(out, QuickAskQueuedItem{
+					IdempotencyKey: row.IdempotencyKey,
+					Utterance:      pl.Utterance,
+					Source:         pl.Source,
+					QueuedAt:       pl.QueuedAt,
+				})
+			}
+		}
+	}
+	s.mu.RLock()
+	for _, job := range s.memQuickAsks {
+		out = append(out, QuickAskQueuedItem{
+			IdempotencyKey: job.IdempotencyKey,
+			Utterance:      job.Payload.Utterance,
+			Source:         job.Payload.Source,
+			QueuedAt:       job.Payload.QueuedAt,
+		})
+	}
+	s.mu.RUnlock()
+	return out
+}
+
+// DrainQuickAskOutbox replays queued Quick-Talk utterances to POST /v0/tenants/{tenantId}/quick-ask
+// once the Mac host is connected and reachable.
+func (s *AppStore) DrainQuickAskOutbox(ctx context.Context) (int, error) {
+	client := s.Client()
+	if client == nil {
+		return 0, nil
+	}
+	snap := s.Snapshot()
+	if !snap.Online {
+		return 0, nil
+	}
+
+	sendOne := func(dCtx context.Context, pl quickAskOutboxPayload) error {
+		tid := strings.TrimSpace(pl.TenantID)
+		if tid == "" {
+			tid = s.Snapshot().TenantID
+		}
+		if tid == "" {
+			return errors.New("state: missing tenant ID for quick-ask flush")
+		}
+		_, err := client.SubmitQuickAsk(dCtx, tid, api.TenantQuickAskRequest{
+			Utterance:    pl.Utterance,
+			Source:       api.NormalizeQuickAskSource(pl.Source),
+			IncludeAudio: false,
+			TimeoutMs:    15000,
+		})
+		return err
+	}
+
+	totalSent := 0
+	if cs := s.Cache(); cs != nil {
+		sent, err := cs.DrainOutboxByKind(ctx, OutboxKindQuickAsk, func(dCtx context.Context, item cache.OutboxItem) error {
+			var pl quickAskOutboxPayload
+			if uErr := json.Unmarshal([]byte(item.PayloadJSON), &pl); uErr != nil {
+				return uErr
+			}
+			return sendOne(dCtx, pl)
+		})
+		totalSent += sent
+		s.refreshQuickAskCount(ctx)
+		if err != nil {
+			s.notify()
+			return totalSent, err
+		}
+	}
+
+	s.mu.Lock()
+	mem := append([]quickAskMemJob(nil), s.memQuickAsks...)
+	s.mu.Unlock()
+	for _, job := range mem {
+		if err := sendOne(ctx, job.Payload); err != nil {
+			s.notify()
+			return totalSent, err
+		}
+		totalSent++
+		s.mu.Lock()
+		filtered := s.memQuickAsks[:0]
+		for _, cur := range s.memQuickAsks {
+			if cur.IdempotencyKey != job.IdempotencyKey {
+				filtered = append(filtered, cur)
+			}
+		}
+		s.memQuickAsks = filtered
+		s.mu.Unlock()
+	}
+
+	if totalSent > 0 {
+		s.mu.Lock()
+		onFlushed := s.onQuickAskFlushed
+		s.statusMessage = i18n.Tf("quicktalk.toast_flushed", map[string]any{"count": totalSent})
+		s.mu.Unlock()
+		if onFlushed != nil {
+			onFlushed(totalSent)
+		}
+		s.notify()
+	}
+	return totalSent, nil
+}
+
+func (s *AppStore) refreshQuickAskCount(ctx context.Context) {
+	cs := s.Cache()
+	if cs == nil {
+		return
+	}
+	items, err := cs.ListOutboxByKind(ctx, OutboxKindQuickAsk)
+	if err != nil {
+		return
+	}
+	st, stErr := cs.Stats(ctx)
+	s.mu.Lock()
+	s.pendingQuickAsks = len(items)
+	if stErr == nil {
+		s.cacheStats = st
+	}
+	s.mu.Unlock()
+}

@@ -426,9 +426,23 @@ func (m *EdgeModel) TriageDecisionCard(ctx context.Context, in DecisionTriageInp
 	return res, nil
 }
 
+// TriageTeamHubDecisionFast performs deterministic millisecond-level risk
+// classification without invoking any external local-model bridge, guaranteeing
+// zero UI-thread blocking while preserving the high-risk safety floor.
+func TriageTeamHubDecisionFast(card api.DecisionRequestedMessageCard) DecisionTriageResult {
+	start := time.Now()
+	res := triageDecisionDeterministic(teamHubDecisionInput(card))
+	res.LatencyMs = time.Since(start).Milliseconds()
+	return res
+}
+
 // TriageTeamHubDecision adapts any of TeamHub's 12 DecisionRequestedMessageCard
 // payloads into DecisionTriageInput and runs on-device risk triage.
 func (m *EdgeModel) TriageTeamHubDecision(ctx context.Context, card api.DecisionRequestedMessageCard) (DecisionTriageResult, error) {
+	return m.TriageDecisionCard(ctx, teamHubDecisionInput(card))
+}
+
+func teamHubDecisionInput(card api.DecisionRequestedMessageCard) DecisionTriageInput {
 	in := DecisionTriageInput{
 		Kind:  card.Kind,
 		Title: card.Title,
@@ -506,7 +520,7 @@ func (m *EdgeModel) TriageTeamHubDecision(ctx context.Context, card api.Decision
 			in.Rationale = v.Prompt
 		}
 	}
-	return m.TriageDecisionCard(ctx, in)
+	return in
 }
 
 // TriageHerdrPrompt triages a blocked herdr-core terminal approval prompt.

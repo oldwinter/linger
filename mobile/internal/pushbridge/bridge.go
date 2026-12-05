@@ -36,10 +36,11 @@ type TokenKind string
 
 // Supported device push token classifications.
 const (
-	TokenKindUnknown TokenKind = "unknown"
-	TokenKindExpo    TokenKind = "expo"
-	TokenKindAPNs    TokenKind = "apns"
-	TokenKindFCM     TokenKind = "fcm"
+	TokenKindUnknown          TokenKind = "unknown"
+	TokenKindExpo             TokenKind = "expo"
+	TokenKindAPNs             TokenKind = "apns"
+	TokenKindAPNsLiveActivity TokenKind = "apns_liveactivity"
+	TokenKindFCM              TokenKind = "fcm"
 )
 
 // TransportMode identifies the active push notification delivery transport.
@@ -128,10 +129,11 @@ type CanonicalToken struct {
 
 // PushHandle identifies the content-free alert handle delivered by Push Service.
 type PushHandle struct {
-	Kind    string `json:"kind"`
-	HostID  string `json:"host_id"`
-	RoomID  string `json:"room_id"`
-	EventID string `json:"event_id"`
+	Kind       string `json:"kind"`
+	HostID     string `json:"host_id"`
+	RoomID     string `json:"room_id"`
+	EventID    string `json:"event_id"`
+	DecisionID string `json:"decision_id,omitempty"`
 }
 
 // Provider abstracts native OS push notification registration and callbacks.
@@ -150,16 +152,17 @@ type TokenExchanger func(ctx context.Context, kind TokenKind, rawToken string) (
 // Status describes the current sanitized push registration state (never contains
 // raw push tokens or sealed grants).
 type Status struct {
-	Enabled        bool
-	Supported      bool
-	GrantActive    bool
-	TokenKind      TokenKind
-	Transport      TransportMode
-	TokenPreview   string
-	ServiceURL     string
-	GrantExpiresAt string
-	LastError      string
-	LastErrorCode  string
+	Enabled                 bool
+	Supported               bool
+	GrantActive             bool
+	LiveActivityGrantActive bool
+	TokenKind               TokenKind
+	Transport               TransportMode
+	TokenPreview            string
+	ServiceURL              string
+	GrantExpiresAt          string
+	LastError               string
+	LastErrorCode           string
 }
 
 // EffectiveTransport returns the active transport mode when known, or derives
@@ -173,7 +176,7 @@ func (s Status) EffectiveTransport() TransportMode {
 
 func defaultTransportForKind(kind TokenKind) TransportMode {
 	switch kind {
-	case TokenKindAPNs:
+	case TokenKindAPNs, TokenKindAPNsLiveActivity:
 		return TransportModeDirectAPNs
 	case TokenKindFCM:
 		return TransportModeDirectFCM
@@ -204,6 +207,19 @@ func ParseToken(raw string) (CanonicalToken, bool) {
 		}, true
 	}
 	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "apns-la:") {
+		hexTok := strings.TrimSpace(trimmed[len("apns-la:"):])
+		if len(hexTok)%2 != 0 || !apnsHexRE.MatchString(hexTok) {
+			return CanonicalToken{}, false
+		}
+		norm := strings.ToLower(hexTok)
+		return CanonicalToken{
+			Kind:      TokenKindAPNsLiveActivity,
+			Canonical: "apns-la:" + norm,
+			Platform:  "ios_liveactivity",
+			Raw:       norm,
+		}, true
+	}
 	if strings.HasPrefix(lower, "apns:") {
 		hexTok := strings.TrimSpace(trimmed[len("apns:"):])
 		if len(hexTok)%2 != 0 || !apnsHexRE.MatchString(hexTok) {
@@ -303,7 +319,7 @@ func PresentStatusHint(st Status) string {
 
 func backendNotConfiguredMessage(kind TokenKind) string {
 	switch kind {
-	case TokenKindAPNs:
+	case TokenKindAPNs, TokenKindAPNsLiveActivity:
 		return i18n.T("settings.push.err_backend_not_configured_apns")
 	case TokenKindFCM:
 		return i18n.T("settings.push.err_backend_not_configured_fcm")
@@ -351,10 +367,11 @@ func ParsePushHandle(raw []byte) (PushHandle, bool) {
 			return strings.TrimSpace(v)
 		}
 		return PushHandle{
-			Kind:    str("kind"),
-			HostID:  str("host_id"),
-			RoomID:  str("room_id"),
-			EventID: str("event_id"),
+			Kind:       str("kind"),
+			HostID:     str("host_id"),
+			RoomID:     str("room_id"),
+			EventID:    str("event_id"),
+			DecisionID: str("decision_id"),
 		}
 	}
 	h := extract(top)
@@ -372,24 +389,27 @@ func ParsePushHandle(raw []byte) (PushHandle, bool) {
 // Manager coordinates native push token registration, Push Service grant sealing,
 // and TeamHub push-grant/push-preferences synchronization.
 type Manager struct {
-	cfg        *config.Store
-	provider   Provider
-	httpClient *http.Client
-	exchanger  TokenExchanger
+	cfg            *config.Store
+	provider       Provider
+	httpClient     *http.Client
+	exchanger      TokenExchanger
+	handoffTracker *HandoffProgressTracker
 
-	mu        sync.RWMutex
-	started   bool
-	unsubs    []func()
-	status    Status
-	supported bool
+	mu                 sync.RWMutex
+	started            bool
+	unsubs             []func()
+	status             Status
+	supported          bool
+	onLiveActivityOpen func(rawURI string)
 }
 
 // Options configures a pushbridge Manager.
 type Options struct {
-	ConfigStore *config.Store
-	Provider    Provider
-	HTTPClient  *http.Client
-	Exchanger   TokenExchanger
+	ConfigStore             *config.Store
+	Provider                Provider
+	HTTPClient              *http.Client
+	Exchanger               TokenExchanger
+	AndroidProgressNotifier AndroidProgressNotifier
 }
 
 // NewManager creates a Push Bridge Manager backed by cfgStore and provider.
@@ -403,11 +423,12 @@ func NewManager(opts Options) *Manager {
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 	m := &Manager{
-		cfg:        opts.ConfigStore,
-		provider:   prov,
-		httpClient: httpClient,
-		exchanger:  opts.Exchanger,
-		supported:  true,
+		cfg:            opts.ConfigStore,
+		provider:       prov,
+		httpClient:     httpClient,
+		exchanger:      opts.Exchanger,
+		handoffTracker: NewHandoffProgressTracker(opts.AndroidProgressNotifier, nil),
+		supported:      true,
 	}
 	m.refreshTokenStatusLocked()
 	return m
@@ -470,11 +491,38 @@ func (m *Manager) Start(onToken func(token string), onMessage func(PushHandle), 
 		}
 	})
 	offMsg := prov.OnMessage(func(data []byte) {
+		if la, ok := ParseLiveActivityPush(data); ok {
+			if m.handoffTracker != nil {
+				m.handoffTracker.Apply(la)
+			}
+			if onMessage != nil {
+				onMessage(PushHandle{
+					Kind:       la.Kind,
+					HostID:     la.HostID,
+					RoomID:     la.RoomID,
+					EventID:    la.EventID,
+					DecisionID: la.DecisionID,
+				})
+			}
+			return
+		}
 		if h, ok := ParsePushHandle(data); ok && onMessage != nil {
 			onMessage(h)
 		}
 	})
 	offOpen := prov.OnOpened(func(data []byte) {
+		if la, ok := ParseLiveActivityPush(data); ok {
+			if m.handoffTracker != nil && la.Event == LiveActivityEventEnd {
+				m.handoffTracker.Apply(la)
+			}
+			m.mu.RLock()
+			openDL := m.onLiveActivityOpen
+			m.mu.RUnlock()
+			if uri := la.DeepLinkURI(); uri != "" && openDL != nil {
+				openDL(uri)
+				return
+			}
+		}
 		if h, ok := ParsePushHandle(data); ok && onOpened != nil {
 			onOpened(h)
 		}
@@ -585,12 +633,14 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 
 	if !host.PushEnabled {
 		_ = client.DeletePhonePushGrant(ctx)
+		_ = client.DeletePhoneLiveActivityGrant(ctx, "")
 		if m.cfg != nil {
 			_ = m.cfg.DeletePushGrant(host.ID)
 		}
 		m.mu.Lock()
 		m.status.Enabled = false
 		m.status.GrantActive = false
+		m.status.LiveActivityGrantActive = false
 		m.status.GrantExpiresAt = ""
 		m.status.ServiceURL = serviceURL
 		m.status.LastError = ""
@@ -699,9 +749,27 @@ func (m *Manager) SyncHostGrant(ctx context.Context, client *api.Client, host co
 		_ = m.cfg.SavePushGrant(host.ID, grantResp.Grant)
 	}
 
+	// Automatic Android FCM progress fallback registration: reuse the already-sealed
+	// direct FCM grant so zero extra Relay round-trip is needed, and degrade gracefully
+	// if an older TeamHub host does not expose /v0/me/phone/live-activity-grant yet.
+	laGrantActive := false
+	if parsed.Kind == TokenKindFCM && activeTransport == TransportModeDirectFCM && strings.TrimSpace(grantResp.Grant) != "" {
+		enabled := true
+		if err := client.PutPhoneLiveActivityGrant(ctx, api.PhoneLiveActivityGrantRequest{
+			TokenKind:      api.LiveActivityTokenKindPushToStart,
+			Grant:          grantResp.Grant,
+			HandoffEnabled: &enabled,
+		}); err == nil {
+			laGrantActive = true
+		}
+	}
+
 	m.mu.Lock()
 	m.status.Enabled = true
 	m.status.GrantActive = true
+	if laGrantActive {
+		m.status.LiveActivityGrantActive = true
+	}
 	m.status.ServiceURL = serviceURL
 	m.status.GrantExpiresAt = grantResp.ExpiresAt
 	m.status.LastError = ""

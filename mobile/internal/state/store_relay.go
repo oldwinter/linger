@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/config"
+	"github.com/oldwinter/linger/mobile/internal/deeplink"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/pushbridge"
@@ -471,6 +472,14 @@ func (s *AppStore) StartPushBridge() {
 	if s.pushMgr == nil {
 		return
 	}
+	s.pushMgr.SetLiveActivityCallbacks(
+		func(st *pushbridge.LiveHandoffState) {
+			s.setLiveHandoffState(st)
+		},
+		func(rawURI string) {
+			s.SetPendingDeepLink(rawURI)
+		},
+	)
 	s.pushMgr.Start(
 		func(_ string) {
 			go func() {
@@ -507,9 +516,15 @@ func (s *AppStore) StopPushBridge() {
 	}
 }
 
-// HandlePushOpened routes the app to the Room or Needs You view named by a
-// tapped content-free push notification handle.
+// HandlePushOpened routes the app to the Room, Approval Focus, or Needs You view
+// named by a tapped content-free push notification handle.
 func (s *AppStore) HandlePushOpened(h pushbridge.PushHandle) {
+	if h.Kind == "decision" && strings.TrimSpace(h.DecisionID) != "" {
+		if uri := deeplink.BuildApprovalURI(h.DecisionID, h.RoomID, h.HostID, h.EventID); uri != "" {
+			s.SetPendingDeepLink(uri)
+			return
+		}
+	}
 	if h.HostID != "" {
 		for _, host := range s.cfg.Hosts() {
 			if pushbridge.ResolveHostID(host) == h.HostID {

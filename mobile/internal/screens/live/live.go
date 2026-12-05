@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/components"
+	"github.com/oldwinter/linger/mobile/internal/edgemodel"
 	"github.com/oldwinter/linger/mobile/internal/i18n"
 	"github.com/oldwinter/linger/mobile/internal/layout"
 	"github.com/oldwinter/linger/mobile/internal/state"
@@ -47,6 +48,8 @@ type NavigationHooks struct {
 	OnOpenTerminals   func(computerID string)
 	OnOpenWorkspaces  func(preferredCwd string)
 	OnOpenBriefing    func()
+	OnAuthenticate    func(ctx context.Context, reason string) error
+	ShowToast         func(msg string)
 }
 
 // Controller manages Tab 2 Live Ops state, sheets, busy locks, and sub-segments.
@@ -171,6 +174,24 @@ type Controller struct {
 	speechRemoveConfirm bool
 	speechRemoveID      string
 	speechRemoveName    string
+
+	// Deep-linked Pocket Handoff Approval Focus sheet & High-Risk Biometric Guard state
+	approvalFocusOpen        bool
+	approvalFocusWasOpen     bool
+	approvalFocusSheetOpen   bool // UI-thread-only pointer for mobile.Sheet identity
+	focusHighRiskConfirmOpen bool // UI-thread-only pointer for 2-step ActionSheet when biometrics unsupported
+	focusDecisionID          string
+	focusRoomID              string
+	focusRefreshing          bool
+	focusRefreshTried        bool
+	focusTriageKey           string
+	focusTriageEnrichKey     string
+	focusTriage              *edgemodel.DecisionTriageResult
+	focusDetailsInspected    bool
+	focusAuthBusy            bool
+	focusBusyAction          string
+	focusErr                 string
+	focusHighRiskTarget      state.PendingDecisionItem
 }
 
 // Close releases any active background telemetry SSE stream owned by the Live controller.
@@ -212,6 +233,19 @@ func (ctl *Controller) ResetForHostChange() {
 	ctl.termReplyDrafts = map[string]*string{}
 	ctl.stopBgTaskTarget = api.TenantRunningTask{}
 	ctl.stopBgTaskRoomName = ""
+	ctl.approvalFocusOpen = false
+	ctl.approvalFocusWasOpen = false
+	ctl.focusDecisionID = ""
+	ctl.focusRoomID = ""
+	ctl.focusRefreshing = false
+	ctl.focusRefreshTried = false
+	ctl.focusTriageKey = ""
+	ctl.focusTriageEnrichKey = ""
+	ctl.focusTriage = nil
+	ctl.focusDetailsInspected = false
+	ctl.focusAuthBusy = false
+	ctl.focusBusyAction = ""
+	ctl.focusErr = ""
 	ctl.mu.Unlock()
 	ctl.store.EnqueueUI(func() {
 		ctl.telemetrySheetOpen = false
@@ -220,6 +254,8 @@ func (ctl *Controller) ResetForHostChange() {
 		ctl.permSheetOpen = false
 		ctl.browserSheetOpen = false
 		ctl.stopBgTaskConfirmOpen = false
+		ctl.approvalFocusSheetOpen = false
+		ctl.focusHighRiskConfirmOpen = false
 	})
 }
 
@@ -261,6 +297,19 @@ func (ctl *Controller) syncClientChanged(cl *api.Client) bool {
 	ctl.termReplyDrafts = map[string]*string{}
 	ctl.stopBgTaskTarget = api.TenantRunningTask{}
 	ctl.stopBgTaskRoomName = ""
+	ctl.approvalFocusOpen = false
+	ctl.approvalFocusWasOpen = false
+	ctl.focusDecisionID = ""
+	ctl.focusRoomID = ""
+	ctl.focusRefreshing = false
+	ctl.focusRefreshTried = false
+	ctl.focusTriageKey = ""
+	ctl.focusTriageEnrichKey = ""
+	ctl.focusTriage = nil
+	ctl.focusDetailsInspected = false
+	ctl.focusAuthBusy = false
+	ctl.focusBusyAction = ""
+	ctl.focusErr = ""
 	ctl.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -340,6 +389,8 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 		ctl.permSheetOpen = false
 		ctl.browserSheetOpen = false
 		ctl.stopBgTaskConfirmOpen = false
+		ctl.approvalFocusSheetOpen = false
+		ctl.focusHighRiskConfirmOpen = false
 	}
 	ctl.mu.Lock()
 	seg := ctl.segment
@@ -445,6 +496,7 @@ func (ctl *Controller) View(c *ui.Context, snap state.Snapshot) {
 	ctl.viewBYOKSheet(c, snap)
 	ctl.viewTelemetrySheet(c, snap)
 	ctl.viewSpeechSheet(c, snap)
+	ctl.viewApprovalFocusSheet(c, snap)
 }
 
 func (ctl *Controller) viewBriefingEntryCard(c *ui.Context) {

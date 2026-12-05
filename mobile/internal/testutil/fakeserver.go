@@ -96,6 +96,7 @@ type FakeServer struct {
 	voiceSSESubs  map[chan SSEFrame]struct{}
 	voiceState    *VoiceServerState
 	briefingState *BriefingServerState
+	handoffState  *HandoffServerState
 	c2            *C2FakeServer
 	vnext         *VNextFakeState
 	beforeServe   func(w http.ResponseWriter, r *http.Request) bool
@@ -604,6 +605,8 @@ func (f *FakeServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case f.serveVoiceRoute(w, r):
 		return
 	case f.serveBriefingRoute(w, r):
+		return
+	case f.serveHandoffRoute(w, r):
 		return
 	case path == "/v0/session" && (r.Method == http.MethodGet || r.Method == http.MethodPost):
 		f.handleSession(w, r)
