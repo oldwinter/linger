@@ -98,6 +98,7 @@ type BriefingSnapshot struct {
 	ChapterPositionMs   int64
 	PlaybackRate        float64
 	AudioUnlocked       bool
+	AudioUnlockNeeded   bool
 	AudioAvailable      bool
 	RecordingLevel      float32
 	RecordingDurationMs int64
@@ -201,6 +202,27 @@ func NewBriefingPlayer(deps BriefingPlayerDeps) *BriefingPlayer {
 			Status:       BriefingStatusIdle,
 			PlaybackRate: 1.0,
 		},
+	}
+}
+
+// HasActiveSession reports without copying the snapshot whether a briefing manifest is
+// currently active (loading, playing, paused, recording, submitting, or handed off).
+func (p *BriefingPlayer) HasActiveSession() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.snap.Manifest == nil {
+		return false
+	}
+	switch p.snap.Status {
+	case BriefingStatusLoading,
+		BriefingStatusPlaying,
+		BriefingStatusPaused,
+		BriefingStatusRecordingBargeIn,
+		BriefingStatusSubmittingBargeIn,
+		BriefingStatusHandedOff:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -586,6 +608,7 @@ func (p *BriefingPlayer) Play(ctx context.Context) error {
 		p.snap.PositionMs = 0
 	}
 	p.snap.AudioUnlocked = true
+	p.snap.AudioUnlockNeeded = false
 	p.snap.SuspendedPaused = false
 	p.snap.HandoffActive = false
 	p.snap.HostOffline = false
@@ -1529,6 +1552,7 @@ func (p *BriefingPlayer) streamChapterWAV(ctx context.Context, gen uint64, ch ap
 		p.mu.Lock()
 		if p.playGen == gen {
 			p.snap.Status = BriefingStatusPaused
+			p.snap.AudioUnlockNeeded = true
 			p.snap.ErrorCode = "AUDIO_PLAYBACK_ERROR"
 			p.snap.ErrorMessage = err.Error()
 		}
@@ -1543,6 +1567,7 @@ func (p *BriefingPlayer) streamChapterWAV(ctx context.Context, gen uint64, ch ap
 		_ = pb.Close()
 		return false
 	}
+	p.snap.AudioUnlockNeeded = false
 	p.playback = pb
 	p.mu.Unlock()
 

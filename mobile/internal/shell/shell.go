@@ -359,14 +359,35 @@ func (s *Shell) Voice() *voiceScreen.Screen { return s.voiceScr }
 func (s *Shell) BriefingScreen() *briefing.Screen { return s.briefingScr }
 
 // OpenBriefing presents the Bot FM & Commute Briefing player sheet.
+// To prevent stacked modal sheets or competing audio streams with Live Voice,
+// an idle Live Voice sheet is dismissed and an active Live Voice call keeps
+// audio focus (minimized while briefing stays paused).
 func (s *Shell) OpenBriefing() {
+	if s.voiceScr != nil {
+		if s.voiceScr.IsCallActive() {
+			if s.voiceScr.IsOpen() {
+				s.voiceScr.Minimize()
+			}
+			if s.briefingScr != nil {
+				s.briefingScr.Pause()
+			}
+		} else if s.voiceScr.IsOpen() {
+			s.voiceScr.Dismiss()
+		}
+	}
 	if s.briefingScr != nil {
 		s.briefingScr.Open()
 	}
 }
 
 // OpenVoice presents the Live Voice sheet bound to roomID.
+// Automatically pauses and minimizes any active Commute Briefing session so
+// Live Voice and Bot FM audio never play simultaneously or stack sheets.
 func (s *Shell) OpenVoice(roomID, roomName string) {
+	if s.briefingScr != nil {
+		s.briefingScr.Pause()
+		s.briefingScr.MinimizeIfOpen()
+	}
 	if s.voiceScr != nil {
 		s.voiceScr.Open(roomID, roomName)
 	}
@@ -777,13 +798,11 @@ func (s *Shell) View(c *ui.Context) {
 		// Editorial top navigation bar with live connection health beacon.
 		s.viewTopBar(c, snap, activeTab, router, m)
 
-		// Minimized Active Voice Call floating pill: tap to return, explicit crimson End button to hang up.
+		// Persistent minimized audio bar: never stack Live Voice and Briefing mini-bars vertically;
+		// prioritize active Live Voice call when both are minimized.
 		if s.voiceScr != nil && s.voiceScr.IsMinimizedActive() {
 			s.viewMinimizedVoiceBanner(c)
-		}
-
-		// Persistent cross-tab Bot FM & Briefing mini playback bar.
-		if s.briefingScr != nil && s.briefingScr.IsMinimizedActive() {
+		} else if s.briefingScr != nil && s.briefingScr.IsMinimizedActive() {
 			s.viewMinimizedBriefingBanner(c)
 		}
 
@@ -1294,8 +1313,8 @@ func (s *Shell) viewTopBar(c *ui.Context, snap state.Snapshot, tab int, router *
 	padLeft := float32(18)
 	barGap := float32(8)
 	if tab == state.TabLive && m.Width > 0 && m.Width < 360 {
-		padRight = 10
-		padLeft = 12
+		padRight = 8
+		padLeft = 10
 		barGap = 2
 	}
 	bar := ui.Row(c).FillWidth().MinHeight(minH).Padding(padTop, padRight, padBottom, padLeft).Gap(barGap).Background(t.Background).

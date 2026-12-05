@@ -39,15 +39,16 @@ type Screen struct {
 	onOpenRoom func(roomID string)
 	showToast  func(string)
 
-	mu            sync.Mutex
-	open          bool
-	wasOpen       bool
-	sheetOpen     bool // UI-thread-only stable pointer for mobile.Sheet state identity
-	miniDismissed bool
-	lastSuspended bool
-	textModeOpen  bool
-	textDraft     string // UI-thread-only binding for TextInput
-	bgWG          sync.WaitGroup
+	mu                sync.Mutex
+	open              bool
+	wasOpen           bool
+	sheetOpen         bool // UI-thread-only stable pointer for mobile.Sheet state identity
+	miniDismissed     bool
+	lastSuspended     bool
+	textModeOpen      bool
+	clearDraftPending bool
+	textDraft         string // UI-thread-only binding for TextInput
+	bgWG              sync.WaitGroup
 }
 
 // New constructs a Briefing Screen bound to deps.Store and a BriefingPlayer.
@@ -115,20 +116,6 @@ func (s *Screen) IsPlaying() bool {
 	return st == voicecore.BriefingStatusPlaying || st == voicecore.BriefingStatusLoading
 }
 
-func isPersistentSessionStatus(st voicecore.BriefingPlayerStatus) bool {
-	switch st {
-	case voicecore.BriefingStatusLoading,
-		voicecore.BriefingStatusPlaying,
-		voicecore.BriefingStatusPaused,
-		voicecore.BriefingStatusRecordingBargeIn,
-		voicecore.BriefingStatusSubmittingBargeIn,
-		voicecore.BriefingStatusHandedOff:
-		return true
-	default:
-		return false
-	}
-}
-
 // IsMinimizedActive reports whether the persistent cross-tab mini playback bar should display.
 func (s *Screen) IsMinimizedActive() bool {
 	s.mu.Lock()
@@ -138,8 +125,24 @@ func (s *Screen) IsMinimizedActive() bool {
 	if open || dismissed {
 		return false
 	}
-	bs := s.player.Snapshot()
-	return bs.Manifest != nil && isPersistentSessionStatus(bs.Status)
+	return s.player.HasActiveSession()
+}
+
+// Pause halts active briefing playback without discarding the loaded session.
+func (s *Screen) Pause() {
+	s.player.Pause(context.Background())
+}
+
+// MinimizeIfOpen closes the Briefing sheet without stopping or dismissing session state when open.
+func (s *Screen) MinimizeIfOpen() {
+	s.mu.Lock()
+	wasOpen := s.open
+	s.open = false
+	s.wasOpen = false
+	s.mu.Unlock()
+	if wasOpen {
+		s.notifyStore()
+	}
 }
 
 // ActiveTitle returns the current briefing title for the persistent mini-bar.
@@ -241,6 +244,7 @@ func (s *Screen) ResetForHostChange() {
 	s.wasOpen = false
 	s.miniDismissed = false
 	s.textModeOpen = false
+	s.clearDraftPending = true
 	s.mu.Unlock()
 	s.player.ResetForHostChange()
 	s.notifyStore()
@@ -269,6 +273,12 @@ func (s *Screen) ViewSheet(c *ui.Context, snap state.Snapshot) {
 		s.player.SetSuspended(true)
 	} else if !snap.Suspended && prevSuspended {
 		s.player.SetSuspended(false)
+	}
+
+	// Short-circuit idle frames (including cold launch) so no unused modal sheet tree is mounted.
+	if !open && !wasOpen {
+		s.sheetOpen = false
+		return
 	}
 
 	s.sheetOpen = open
@@ -325,6 +335,9 @@ func (s *Screen) ViewBody(c *ui.Context) {
 				ui.Column(c).FillWidth().Padding(12, 16, 18, 16).Gap(14).Children(func() {
 					s.viewHeader(c, bs)
 					s.viewStatusBanners(c, bs)
+					if bs.Receipt != nil {
+						s.viewBargeInReceiptCard(c, *bs.Receipt, bs.Manifest != nil)
+					}
 
 					if bs.Manifest == nil {
 						s.viewEmptyContextState(c, bs)
@@ -333,9 +346,6 @@ func (s *Screen) ViewBody(c *ui.Context) {
 							layout.TwoPaneRow(c, true, 14,
 								func() {
 									s.viewNowPlayingCard(c, bs)
-									if bs.Receipt != nil {
-										s.viewBargeInReceiptCard(c, *bs.Receipt)
-									}
 								},
 								func() {
 									s.viewChapterList(c, bs)
@@ -344,9 +354,6 @@ func (s *Screen) ViewBody(c *ui.Context) {
 							)
 						} else {
 							s.viewNowPlayingCard(c, bs)
-							if bs.Receipt != nil {
-								s.viewBargeInReceiptCard(c, *bs.Receipt)
-							}
 							s.viewChapterList(c, bs)
 							s.viewRegenerateRow(c, bs)
 						}
@@ -436,11 +443,11 @@ func (s *Screen) viewStatusBanners(c *ui.Context, bs voicecore.BriefingSnapshot)
 		})
 	}
 
-	if bs.Manifest != nil &&
-		bs.Manifest.AudioFormat != api.BriefingAudioFormatScriptOnly &&
-		!bs.AudioUnlocked &&
-		bs.Status != voicecore.BriefingStatusPlaying &&
-		bs.Status != voicecore.BriefingStatusLoading {
+	if bs.Generating && bs.Manifest != nil {
+		components.StatusBanner(c, components.ToneInfo, i18n.T("briefing.btn.generating"), "", nil)
+	}
+
+	if bs.AudioUnlockNeeded && bs.Manifest != nil && bs.Manifest.AudioFormat != api.BriefingAudioFormatScriptOnly {
 		components.StatusBanner(c, components.ToneInfo, i18n.T("briefing.audio_enable_hint"), i18n.T("briefing.btn.play"), func() {
 			components.HapticLight()
 			s.launchAsync(func() {
@@ -544,7 +551,7 @@ func (s *Screen) viewNowPlayingCard(c *ui.Context, bs voicecore.BriefingSnapshot
 		})
 
 		if strings.TrimSpace(ch.Text) != "" {
-			ui.Text(c, ch.Text).FontSize(14.5).LineHeight(1.48).TextColor(t.Text).MaxLines(6)
+			ui.Text(c, ch.Text).FontSize(14.5).LineHeight(1.48).TextColor(t.Text)
 		}
 
 		// Visual progress track + numeric mm:ss elapsed / total timestamps.
@@ -636,6 +643,33 @@ func (s *Screen) viewNowPlayingCard(c *ui.Context, bs voicecore.BriefingSnapshot
 				s.player.CycleRate(context.Background())
 			}
 		})
+
+		// Compact -15s / +15s seek row wired to BriefingPlayer.SeekMs (>= 44pt targets).
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(8).Children(func() {
+			backBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.seek_back_15"), theme.IconRewind, bs.PositionMs <= 0)
+			if backBtn.Clicked() {
+				components.HapticLight()
+				target := bs.PositionMs - 15000
+				if target < 0 {
+					target = 0
+				}
+				s.launchAsync(func() {
+					_ = s.player.SeekMs(context.Background(), target)
+				})
+			}
+			fwdDisabled := totalMs > 0 && bs.PositionMs >= totalMs
+			fwdBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.seek_fwd_15"), theme.IconChevronRight, fwdDisabled)
+			if fwdBtn.Clicked() {
+				components.HapticLight()
+				target := bs.PositionMs + 15000
+				if totalMs > 0 && target > totalMs {
+					target = totalMs
+				}
+				s.launchAsync(func() {
+					_ = s.player.SeekMs(context.Background(), target)
+				})
+			}
+		})
 	})
 }
 
@@ -662,7 +696,7 @@ func transportIconButton(c *ui.Context, key, label string, icon theme.IconFunc, 
 	return btn
 }
 
-func (s *Screen) viewBargeInReceiptCard(c *ui.Context, receipt voicecore.BargeInReceipt) {
+func (s *Screen) viewBargeInReceiptCard(c *ui.Context, receipt voicecore.BargeInReceipt, hasManifest bool) {
 	t := c.Theme()
 	ex := theme.Extra(t)
 
@@ -686,12 +720,14 @@ func (s *Screen) viewBargeInReceiptCard(c *ui.Context, receipt voicecore.BargeIn
 		}
 
 		ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-			resumeBtn := components.CompactPrimaryButton(c, i18n.T("briefing.receipt.resume_rewind"), theme.IconRewind, false)
-			if resumeBtn.Clicked() {
-				components.HapticLight()
-				s.launchAsync(func() {
-					_ = s.player.ResumeAfterBargeIn(context.Background())
-				})
+			if hasManifest {
+				resumeBtn := components.CompactPrimaryButton(c, i18n.T("briefing.receipt.resume_rewind"), theme.IconRewind, false)
+				if resumeBtn.Clicked() {
+					components.HapticLight()
+					s.launchAsync(func() {
+						_ = s.player.ResumeAfterBargeIn(context.Background())
+					})
+				}
 			}
 
 			if strings.TrimSpace(receipt.RoomID) != "" {
@@ -774,21 +810,26 @@ func (s *Screen) viewChapterList(c *ui.Context, bs voicecore.BriefingSnapshot) {
 }
 
 func (s *Screen) viewRegenerateRow(c *ui.Context, bs voicecore.BriefingSnapshot) {
-	ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
-		duoBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.generate_duo"), theme.IconSparkle, bs.Generating)
-		if duoBtn.Clicked() {
-			components.HapticLight()
-			s.launchAsync(func() {
-				_, _ = s.player.Generate(context.Background(), api.BriefingStyleDuo)
-			})
+	ui.Column(c).FillWidth().Gap(8).Children(func() {
+		if bs.Generating {
+			components.StatusDotPill(c, i18n.T("briefing.btn.generating"), components.ToneInfo)
 		}
-		soloBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.generate_solo"), theme.IconRefresh, bs.Generating)
-		if soloBtn.Clicked() {
-			components.HapticLight()
-			s.launchAsync(func() {
-				_, _ = s.player.Generate(context.Background(), api.BriefingStyleSolo)
-			})
-		}
+		ui.Row(c).FillWidth().Wrap().Gap(8).Children(func() {
+			duoBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.generate_duo"), theme.IconSparkle, bs.Generating)
+			if duoBtn.Clicked() {
+				components.HapticLight()
+				s.launchAsync(func() {
+					_, _ = s.player.Generate(context.Background(), api.BriefingStyleDuo)
+				})
+			}
+			soloBtn := components.CompactSecondaryButton(c, i18n.T("briefing.btn.generate_solo"), theme.IconRefresh, bs.Generating)
+			if soloBtn.Clicked() {
+				components.HapticLight()
+				s.launchAsync(func() {
+					_, _ = s.player.Generate(context.Background(), api.BriefingStyleSolo)
+				})
+			}
+		})
 	})
 }
 
@@ -797,6 +838,11 @@ func (s *Screen) viewBargeInDock(c *ui.Context, bs voicecore.BriefingSnapshot) {
 	ex := theme.Extra(t)
 
 	s.mu.Lock()
+	if s.clearDraftPending {
+		s.textDraft = ""
+		s.textModeOpen = false
+		s.clearDraftPending = false
+	}
 	textOpen := s.textModeOpen
 	s.mu.Unlock()
 
@@ -811,13 +857,14 @@ func (s *Screen) viewBargeInDock(c *ui.Context, bs voicecore.BriefingSnapshot) {
 			sendBtn := components.CompactPrimaryButton(c, i18n.T("briefing.barge_in.send_text"), theme.IconSend, !canSend)
 			if sendBtn.Clicked() && canSend {
 				utterance := strings.TrimSpace(s.textDraft)
-				s.textDraft = ""
-				s.mu.Lock()
-				s.textModeOpen = false
-				s.mu.Unlock()
 				components.HapticLight()
 				s.launchAsync(func() {
-					_, _ = s.player.SubmitBargeIn(context.Background(), utterance)
+					if _, err := s.player.SubmitBargeIn(context.Background(), utterance); err == nil {
+						s.mu.Lock()
+						s.clearDraftPending = true
+						s.mu.Unlock()
+						s.notifyStore()
+					}
 				})
 			}
 		})
@@ -909,8 +956,12 @@ func (s *Screen) viewBargeInDock(c *ui.Context, bs voicecore.BriefingSnapshot) {
 			if typeBtn.Clicked() {
 				components.HapticLight()
 				s.mu.Lock()
-				s.textModeOpen = !s.textModeOpen
+				nextOpen := !s.textModeOpen
+				s.textModeOpen = nextOpen
 				s.mu.Unlock()
+				if nextOpen && (bs.Status == voicecore.BriefingStatusPlaying || bs.Status == voicecore.BriefingStatusLoading) {
+					s.player.Pause(context.Background())
+				}
 				s.notifyStore()
 			}
 		})
