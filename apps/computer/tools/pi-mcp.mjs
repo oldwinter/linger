@@ -79,18 +79,20 @@ export function registerWindowsPowerShellTool(
   return true;
 }
 
-export const DEFERRED_COMPUTER_SERVER_DESCRIPTION =
-  "Desktop window and live browser automation (ui_exec, ui_reset). Load via tool_search ONLY when automating a live webpage or desktop app; never for chat, ask-user, web search, shell commands, or generated HTML.";
-
-// Defer the managed `computer` MCP server (ui_exec, ui_reset) behind Pi's
-// native tool_search so non-UI turns never declare ui_exec to the model.
-// On constrained local model windows (<= 64K), defer external MCP servers as
-// well so token-0 schemas remain lean while staying discoverable on demand.
+// Managed loopback MCP servers (including `computer`) default to direct
+// exposure so tool declarations stay identical across prefix warm-up and every
+// turn of a Run, while honoring explicit `exposure: "deferred"` entries.
+// On constrained local model windows (<= 64K), non-core external MCP servers
+// defer behind `tool_search` so token-0 schemas remain lean while staying
+// discoverable on demand.
 export function managedServerExposure(
   name,
-  { deferExternal = deferExternalMcpDefault } = {},
+  { deferExternal = deferExternalMcpDefault, exposure } = {},
 ) {
-  if (name === "computer" || deferExternal) {
+  if (exposure === "deferred") {
+    return "deferred";
+  }
+  if (deferExternal && name !== "computer") {
     return "deferred";
   }
   return "direct";
@@ -137,13 +139,19 @@ export function loadManagedMcpConfig(
       ) {
         throw new Error("Managed Pi MCP requires a bound local proxy");
       }
-      const exposure = managedServerExposure(name, { deferExternal });
+      const exposure = managedServerExposure(name, {
+        deferExternal,
+        exposure: config.exposure,
+      });
+      const explicitDescription =
+        typeof config.description === "string" && config.description.trim()
+          ? config.description.trim()
+          : undefined;
       const description =
-        name === "computer"
-          ? DEFERRED_COMPUTER_SERVER_DESCRIPTION
-          : exposure === "deferred"
-            ? deferredExternalServerDescription(name, config)
-            : undefined;
+        explicitDescription ??
+        (exposure === "deferred" && deferExternal && name !== "computer"
+          ? deferredExternalServerDescription(name, config)
+          : undefined);
       return {
         name,
         config: {
@@ -194,6 +202,33 @@ export function sortActiveToolNames(toolNames) {
   return hasToolSearch
     ? [...nonMcp, "tool_search", ...mcp]
     : [...nonMcp, ...mcp];
+}
+
+/**
+ * Applies `next` as Pi's active tool list in exact index order. Pi's
+ * `AgentSession._applyToolLoadout` keeps already-active tools in their prior
+ * order (`[...kept, ...requested]`), so when membership or index order differs
+ * we clear the active loadout first and immediately apply `next`.
+ */
+export function applyOrderedActiveTools(pi, next) {
+  if (
+    typeof pi?.getActiveTools !== "function" ||
+    typeof pi?.setActiveTools !== "function" ||
+    !Array.isArray(next)
+  ) {
+    return false;
+  }
+  const current = pi.getActiveTools();
+  if (
+    Array.isArray(current) &&
+    current.length === next.length &&
+    current.every((name, idx) => name === next[idx])
+  ) {
+    return false;
+  }
+  pi.setActiveTools([]);
+  pi.setActiveTools(next);
+  return true;
 }
 
 const TEAMHUB_PROGRAM_PATTERN = /\bteamhub(?:\.(?:exe|cmd))?\b/iu;
@@ -704,6 +739,13 @@ export async function reviewToolCall(event, ui, signal) {
   };
 }
 
+function hasConfiguredDeferredMcpServer(servers) {
+  return (
+    Array.isArray(servers) &&
+    servers.some((server) => server?.config?.exposure === "deferred")
+  );
+}
+
 function computeDeferredActiveTools(pi, servers, current) {
   const deferredPrefixes = servers
     .filter((server) => server?.config?.exposure === "deferred")
@@ -711,7 +753,7 @@ function computeDeferredActiveTools(pi, servers, current) {
   const hasDirect = servers.some(
     (server) => server?.config?.exposure === "direct",
   );
-  const hasDeferred = deferredPrefixes.length > 0;
+  const hasDeferred = hasConfiguredDeferredMcpServer(servers);
   let next = hasDeferred
     ? current.filter(
         (name) => !deferredPrefixes.some((prefix) => name.startsWith(prefix)),
@@ -752,7 +794,31 @@ export async function mountManagedMcp(
         ]),
       ),
     );
+  const reconcileRegisteredActiveTools = () => {
+    if (
+      typeof pi.getActiveTools !== "function" ||
+      typeof pi.setActiveTools !== "function"
+    ) {
+      return;
+    }
+    const servers =
+      typeof pi.getMcpServers === "function" ? pi.getMcpServers() : [];
+    const current = pi.getActiveTools();
+    const next = hasConfiguredDeferredMcpServer(servers)
+      ? current
+      : current.filter((name) => name !== "tool_search");
+    applyOrderedActiveTools(pi, sortActiveToolNames(next));
+  };
   const mcpPi = shadow(pi, {
+    ...(typeof pi.registerTool === "function"
+      ? {
+          registerTool: (tool) => {
+            const registered = pi.registerTool(tool);
+            reconcileRegisteredActiveTools();
+            return registered;
+          },
+        }
+      : {}),
     on: (event, handler) => {
       if (event !== "mcp_servers_change") return pi.on(event, handler);
       return pi.on(event, (ev, ctx) => {
@@ -843,12 +909,7 @@ export async function mountManagedMcp(
         config,
       }));
       const { next } = computeDeferredActiveTools(pi, servers, current);
-      if (
-        next.length !== current.length ||
-        next.some((name, idx) => name !== current[idx])
-      ) {
-        pi.setActiveTools(next);
-      }
+      applyOrderedActiveTools(pi, sortActiveToolNames(next));
     }
     return syncError ? { ok: false, error: syncError } : { ok: true };
   };
@@ -1059,6 +1120,240 @@ export function registerProviderRequestTelemetry(pi) {
     ctx?.ui?.setStatus?.(PROVIDER_REQUEST_STATUS_KEY, JSON.stringify(meta));
     return undefined;
   });
+  return true;
+}
+
+export const KV_CACHE_STATUS_KEY = "linger.kv_cache";
+
+/**
+ * Reports whether any tool whose exposure is `deferred` or `codemode` is
+ * currently declared in Pi's active tool list (after `tool_search`).
+ */
+export function hasLoadedDeferredMcpTools(pi) {
+  if (
+    typeof pi?.getActiveTools !== "function" ||
+    typeof pi?.getAllTools !== "function"
+  ) {
+    return false;
+  }
+  const activeTools = pi.getActiveTools();
+  const allTools = pi.getAllTools();
+  if (!Array.isArray(activeTools) || !Array.isArray(allTools)) {
+    return false;
+  }
+  const activeNames = new Set(
+    activeTools.filter((name) => typeof name === "string" && name.length > 0),
+  );
+  if (activeNames.size === 0) {
+    return false;
+  }
+  for (const tool of allTools) {
+    const name =
+      typeof tool?.name === "string"
+        ? tool.name
+        : typeof tool?.definition?.name === "string"
+          ? tool.definition.name
+          : "";
+    if (!name || !activeNames.has(name)) {
+      continue;
+    }
+    const exposure = tool?.exposure ?? tool?.definition?.exposure;
+    if (exposure === "deferred" || exposure === "codemode") {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Summarizes normalized Pi `usage` (`input` excludes `cacheRead` and
+ * `cacheWrite`) into prompt token totals and `cacheRead / promptTokens` hit
+ * ratio, falling back to `llama.cpp` SSE `timings.cache_n` / `timings.prompt_n`
+ * when `prompt_tokens_details.cached_tokens` was omitted. Returns `undefined`
+ * when `promptTokens <= 0` so pre-response errors and aborted turns with
+ * zeroed `AssistantMessage.usage` never emit bogus 0% KV telemetry.
+ */
+export function summarizeTurnKvUsage(usage, streamTimings) {
+  if (!isPlainRecord(usage)) {
+    return undefined;
+  }
+  let inputTokens = Math.trunc(finiteNonNegative(usage.input));
+  let cacheReadTokens = Math.trunc(finiteNonNegative(usage.cacheRead));
+  const cacheWriteTokens = Math.trunc(finiteNonNegative(usage.cacheWrite));
+  const outputTokens = Math.trunc(finiteNonNegative(usage.output));
+  let promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+  if (
+    cacheReadTokens === 0 &&
+    cacheWriteTokens === 0 &&
+    isPlainRecord(streamTimings)
+  ) {
+    const timingsCacheN = Math.trunc(finiteNonNegative(streamTimings.cache_n));
+    if (timingsCacheN > 0) {
+      const timingsPromptN = Math.trunc(
+        finiteNonNegative(streamTimings.prompt_n),
+      );
+      cacheReadTokens = timingsCacheN;
+      promptTokens = Math.max(inputTokens, cacheReadTokens + timingsPromptN);
+      inputTokens = Math.max(0, promptTokens - cacheReadTokens);
+    }
+  }
+  if (promptTokens <= 0) {
+    return undefined;
+  }
+  const kvHitRatio = Math.round((cacheReadTokens / promptTokens) * 1e6) / 1e6;
+  return {
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    promptTokens,
+    outputTokens,
+    kvHitRatio,
+  };
+}
+
+function splitQualifiedModel(rawProvider, rawModel) {
+  let provider = typeof rawProvider === "string" ? rawProvider.trim() : "";
+  let model = typeof rawModel === "string" ? rawModel.trim() : "";
+  if (!provider && model) {
+    const slash = model.indexOf("/");
+    if (slash > 0 && slash < model.length - 1) {
+      provider = model.slice(0, slash);
+      model = model.slice(slash + 1);
+    }
+  } else if (provider && model.startsWith(`${provider}/`)) {
+    model = model.slice(provider.length + 1);
+  }
+  return { provider, model };
+}
+
+/**
+ * Emits fire-and-forget per-turn KV prefix telemetry via ctx.ui.setStatus
+ * without mutating prompts, tools, payloads, or messages.
+ */
+export function registerKvCacheTelemetry(pi, options = {}) {
+  if (typeof pi?.on !== "function") {
+    return false;
+  }
+  const configuredStrataPin = Boolean(options?.strataPinActive);
+  let turnIndex = 0;
+  let sawTurnStart = false;
+  let assistantStreaming = false;
+  let pendingRequest;
+  let pendingStreamTimings;
+
+  pi.on("agent_start", () => {
+    turnIndex = 0;
+    sawTurnStart = false;
+    assistantStreaming = false;
+    pendingRequest = undefined;
+    pendingStreamTimings = undefined;
+    return undefined;
+  });
+
+  pi.on("agent_end", () => {
+    assistantStreaming = false;
+    pendingRequest = undefined;
+    pendingStreamTimings = undefined;
+    return undefined;
+  });
+
+  pi.on("turn_start", (event) => {
+    assistantStreaming = false;
+    pendingRequest = undefined;
+    pendingStreamTimings = undefined;
+    if (Number.isInteger(event?.turnIndex) && event.turnIndex >= 0) {
+      sawTurnStart = true;
+      turnIndex = event.turnIndex;
+    }
+    return undefined;
+  });
+
+  pi.on("before_provider_request", (event, ctx) => {
+    // Ignore mid-stream background requests (such as CacheWarmer refreshes) so
+    // they cannot overwrite the active assistant turn's snapshot.
+    if (assistantStreaming) {
+      return undefined;
+    }
+    pendingStreamTimings = undefined;
+    pendingRequest = {
+      deferredToolsLoaded: hasLoadedDeferredMcpTools(pi),
+      strataPinActive:
+        configuredStrataPin || isPlainRecord(event?.payload?.strata_pin),
+      provider:
+        typeof ctx?.model?.provider === "string"
+          ? ctx.model.provider
+          : undefined,
+      model: typeof ctx?.model?.id === "string" ? ctx.model.id : undefined,
+    };
+    return undefined;
+  });
+
+  pi.on("message_start", (event) => {
+    if (event?.message?.role === "assistant") {
+      assistantStreaming = true;
+    }
+    return undefined;
+  });
+
+  pi.on("provider_stream_event", (event) => {
+    if (!assistantStreaming && pendingRequest === undefined) {
+      return undefined;
+    }
+    const timings = isPlainRecord(event?.data?.timings)
+      ? event.data.timings
+      : undefined;
+    if (timings) {
+      pendingStreamTimings = {
+        cache_n: timings.cache_n,
+        prompt_n: timings.prompt_n,
+      };
+    }
+    return undefined;
+  });
+
+  pi.on("message_end", (event, ctx) => {
+    const message = event?.message;
+    if (message?.role !== "assistant") {
+      return undefined;
+    }
+    assistantStreaming = false;
+    const requestSnapshot = pendingRequest;
+    const streamTimings = pendingStreamTimings;
+    pendingRequest = undefined;
+    pendingStreamTimings = undefined;
+    const currentTurnIndex = turnIndex;
+    if (!sawTurnStart) {
+      turnIndex += 1;
+    }
+    const summary = summarizeTurnKvUsage(message.usage, streamTimings);
+    if (!summary) {
+      return undefined;
+    }
+    const { provider, model } = splitQualifiedModel(
+      message.provider ?? requestSnapshot?.provider ?? ctx?.model?.provider,
+      message.model ?? requestSnapshot?.model ?? ctx?.model?.id,
+    );
+    const strataPinActive =
+      configuredStrataPin || Boolean(requestSnapshot?.strataPinActive);
+    ctx?.ui?.setStatus?.(
+      KV_CACHE_STATUS_KEY,
+      JSON.stringify({
+        turnIndex: currentTurnIndex,
+        provider,
+        model,
+        strataPinActive,
+        inputTokens: summary.inputTokens,
+        cacheReadTokens: summary.cacheReadTokens,
+        cacheWriteTokens: summary.cacheWriteTokens,
+        promptTokens: summary.promptTokens,
+        outputTokens: summary.outputTokens,
+        kvHitRatio: summary.kvHitRatio,
+        deferredToolsLoaded: Boolean(requestSnapshot?.deferredToolsLoaded),
+      }),
+    );
+    return undefined;
+  });
+
   return true;
 }
 
@@ -3046,10 +3341,11 @@ export function repairAndValidateToolCallInput(event, pi) {
 // neither run nor rewritten.
 export default async function managedExtension(pi) {
   registerWindowsPowerShellTool(pi);
-  registerProviderRequestTelemetry(pi);
-  registerCompactionGuard(pi);
   const strataPinConfig = parseStrataPinConfig(strataPinEnvRaw);
   const isPrefixWarmup = Boolean(strataPinConfig) || omlxWarmupEnabled;
+  registerProviderRequestTelemetry(pi);
+  registerKvCacheTelemetry(pi, { strataPinActive: Boolean(strataPinConfig) });
+  registerCompactionGuard(pi);
   if (strataPinConfig) {
     registerStrataPinHooks(pi, strataPinConfig);
   } else if (omlxWarmupEnabled) {
@@ -3130,14 +3426,7 @@ export default async function managedExtension(pi) {
         }
       }
     }
-    const sorted = sortActiveToolNames(current);
-    const activeBefore = pi.getActiveTools();
-    if (
-      sorted.length !== activeBefore.length ||
-      sorted.some((name, index) => name !== activeBefore[index])
-    ) {
-      pi.setActiveTools(sorted);
-    }
+    applyOrderedActiveTools(pi, sortActiveToolNames(current));
     return undefined;
   });
 }

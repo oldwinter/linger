@@ -523,12 +523,14 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 		{
 			os: "darwin",
 			want: []string{
-				"never for chat replies, ask-user cards, web search, shell/teamhub commands, or delivering generated HTML files",
+				"ONLY for live browser or desktop GUI automation (including signed-in or bot-watched sites)—NEVER for chat replies, math/coding/writing tasks, ask-user cards, web search, shell/teamhub commands, or generating local files.",
+				"survives settled script errors",
+				"ui.humanPage(homeURL)",
 				"macOS desktop: open/attach with const app=await ui.app(nameOrBundle);",
 				"ui.help('guide')",
 				"ui.help('computer'), ui.help('browser'), or ui.help()",
 			},
-			forbid: []string{"Windows desktop:", "Linux desktop:", "v.click('AXButton',name)", "'Button' on Windows", "ui.help(namespace)"},
+			forbid: []string{"Windows desktop:", "Linux desktop:", "v.click('AXButton',name)", "'Button' on Windows", "ui.help(namespace)", "tool_search"},
 		},
 		{
 			os: "windows",
@@ -549,6 +551,9 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 		},
 	} {
 		description := uiExecDescription(tc.os)
+		if words := len(strings.Fields(description)); words < 110 || words > 175 {
+			t.Fatalf("uiExecDescription(%s) word count = %d, want 110..175: %s", tc.os, words, description)
+		}
 		for _, want := range tc.want {
 			if !strings.Contains(description, want) {
 				t.Fatalf("uiExecDescription(%s) missing %q: %s", tc.os, want, description)
@@ -559,8 +564,8 @@ func TestUnifiedUIToolGuidanceAndInvalidHelpTopic(t *testing.T) {
 				t.Fatalf("uiExecDescription(%s) leaked %q: %s", tc.os, stale, description)
 			}
 		}
-		if len(description) > 1200 {
-			t.Fatalf("uiExecDescription(%s) too verbose (%d chars > 1200): %s", tc.os, len(description), description)
+		if len(description) > 1350 {
+			t.Fatalf("uiExecDescription(%s) too verbose (%d chars > 1350): %s", tc.os, len(description), description)
 		}
 		compact := uiExecCompactDescription(tc.os)
 		if len(compact) > 480 {

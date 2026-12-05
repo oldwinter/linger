@@ -60,6 +60,9 @@ func WarmupPiOMLXPrefix(ctx context.Context, profile Profile, dir, instructionsF
 	if len(opts) > 0 && opts[0].ContextWindow > 0 && opts[0].ContextWindow <= piMinimalSkillsMaxContextWindow {
 		extraEnv[piDeferExternalMCPEnvKey] = "1"
 	}
+	if strings.TrimSpace(profile.LocalEngine) == "" {
+		profile.LocalEngine = "omlx"
+	}
 	return warmupPiPrefixCore(ctx, profile, dir, instructionsFile, model, mcpConfig, extraEnv, true)
 }
 
@@ -124,7 +127,10 @@ func warmupPiPrefixCore(
 	if err != nil {
 		return err
 	}
+	strataPinActive := strings.TrimSpace(env[piStrataPinEnvKey]) != ""
 	proc.sessionDir, proc.cancel = dir, stop
+	proc.strataPinActive = strataPinActive
+	proc.providerEndpoints = piLoadProviderEndpoints(piAgentDirFromEnv(childEnvironment(env)))
 	proc.res.bind(dir, profile)
 	proc.run()
 	defer func() {
@@ -145,7 +151,10 @@ func warmupPiPrefixCore(
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	turn := newPiTurn(runCtx, cancel, proc, false, releaseFence{}, profile.Logger)
+	turn.operationID = profile.TaskID
 	turn.oneShot = true
+	turn.strataPinActive = strataPinActive
+	turn.localEngine = normalizePiLocalEngine(profile.LocalEngine)
 	// Prefill-only warm-up stops generation right after prefilling the static
 	// prefix, so backends may legitimately emit stopReason="length".
 	turn.prefillOnly = prefillOnly

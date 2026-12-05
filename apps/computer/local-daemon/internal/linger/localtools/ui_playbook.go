@@ -14,17 +14,18 @@ func uiExecDescription(targetOS string) string {
 	var desktopLine string
 	switch targetOS {
 	case "linux":
-		desktopLine = "Linux desktop: call await ui.computer.get_window_state({}) then click_element(n), set_value(n, value), or run_actions; use ui.emit(await ui.computer.screenshot({})) for screenshot pixels."
+		desktopLine = "Linux desktop: call await ui.computer.get_window_state({}) for numbered controls, then act with click_element(n), set_value(n,value), or run_actions; ui.emit(await ui.computer.screenshot({})) for pixels."
 	case "windows":
-		desktopLine = "Windows desktop: open/attach with const app=await ui.app(name); let v=await app.observe(); return v; act with v.click/v.type/v.clickMany. All input stays in the background."
+		desktopLine = "Windows desktop: open/attach with const app=await ui.app(name); let v=await app.observe(); return v; act via v.click/clickMany/type. All input stays in the background."
 	default:
-		desktopLine = "macOS desktop: open/attach with const app=await ui.app(nameOrBundle); let v=await app.observe(); return v; act with v.click/v.type/v.clickMany or app.openSheet/saveSheet."
+		desktopLine = "macOS desktop: open/attach with const app=await ui.app(nameOrBundle); let v=await app.observe(); return v; ({screenshot:true} for pixels); act via v.click/clickMany/type or app.openSheet/saveSheet(path)."
 	}
-	return "Execute one async JavaScript body for live browser or desktop GUI automation only (never for chat replies, ask-user cards, web search, shell/teamhub commands, or delivering generated HTML files), then return the verified outcome. " +
-		"Write top-level await directly (no IIFE); v is not a Playwright Page—read v.text and `return v;` or `return await v.screenshot();`. Only plain data on global state persists across calls; state survives ordinary script errors (use ui_reset to clear; unawaited calls, timeouts, or limits still reset). " +
-		"Browser: use `let v=await ui.page(url)` (or `ui.page()` to read current) when explicitly asked to browse; act via v.click/v.type/v.select/v.press/v.scroll/v.fill using refs or (role, name); for visual grids capture then ui.clickAt(x,y,{visual:'always'}). " +
+	return "Execute one async JavaScript body ONLY for live browser or desktop GUI automation (including signed-in or bot-watched sites)—NEVER for chat replies, math/coding/writing tasks, ask-user cards, web search, shell/teamhub commands, or generating local files. " +
+		"Write top-level await directly (no IIFE); v is NOT a Playwright Page—v.text holds the snapshot/AX tree, and `return v;` or `return await v.screenshot();` delivers text/pixels. " +
+		"Only plain data on global state persists across calls (never view objects) and survives settled script errors (call ui_reset only to clear state). " +
+		"Browser: let v=await ui.page(url) (or ui.page() for current page; use ui.humanPage(homeURL) per humanlike-browse on signed-in/watched sites); act via v.click/type/select/hover/press/scroll/fill using ref 'e4' or (role,name), or return await v.capture() then await ui.clickAt(x,y,{visual:'always'}). " +
 		desktopLine + " " +
-		"First call returns the full OS playbook in ui_guide; call ui.help('guide') after compaction, or ui.help('computer'), ui.help('browser'), or ui.help() for method schemas. Never replay an unknown write."
+		"First call returns the full OS playbook in ui_guide (ui.help('guide') reloads it; ui.help('computer'), ui.help('browser'), or ui.help() lists schemas). Never replay an unknown write."
 }
 
 // uiExecCompactDescription returns an ultra-lean ui_exec tool description for

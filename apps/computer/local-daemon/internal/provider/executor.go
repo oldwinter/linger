@@ -57,6 +57,7 @@ type OperationSpec struct {
 	WorkingDirectory     string
 	Model                string
 	DefaultModel         string
+	LocalEngine          string
 	Prompt               string
 	ResumeSessionID      string
 	PreviousSession      *PreviousSession
@@ -837,6 +838,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 		CodexConfigDigest:   codexConfigDigest,
 		PiConfigDigest:      piConfigDigest,
 		ResidentSkillDigest: residentSkillDigest,
+		LocalEngine:         spec.LocalEngine,
 		SandboxPolicy:       sandboxPolicy,
 		SandboxApplyOptions: sandboxOpts,
 		OnSandboxCleanup:    registerSandboxCleanup,
