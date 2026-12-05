@@ -875,5 +875,9 @@ describe("ModelArenaForgePage", () => {
     expect(
       screen.getByText(zhCN.modelArenaForge.forgeDetailSlotsIdle),
     ).toBeVisible();
+    const checksGrid = screen.getByTestId("idle-gate-checks-grid");
+    expect(checksGrid.className).toContain("lg:grid-cols-3");
+    expect(checksGrid.className).toContain("2xl:grid-cols-5");
+    expect(checksGrid.className).not.toContain("lg:grid-cols-5");
   });
 });

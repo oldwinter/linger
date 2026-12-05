@@ -311,7 +311,10 @@ export function LoraForgePanel({
         </div>
 
         {idleGate ? (
-          <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+          <div
+            className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5"
+            data-testid="idle-gate-checks-grid"
+          >
             {idleGate.checks.map((check) => (
               <div
                 className={cn(
