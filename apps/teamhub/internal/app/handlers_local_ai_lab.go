@@ -44,14 +44,10 @@ var (
 	}
 
 	lookupLocalAiHostOwnerAccount = func(ctx context.Context, a *App) (string, error) {
-		if a.queries == nil {
+		if a.sessions == nil {
 			return "", errLocalAiHostOwnerUnavailable
 		}
-		owner, err := a.queries.GetOwnerAccount(ctx)
-		if err != nil {
-			return "", err
-		}
-		return owner.ID, nil
+		return a.sessions.OwnerAccountID(ctx)
 	}
 )
 
