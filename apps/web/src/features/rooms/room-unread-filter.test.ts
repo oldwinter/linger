@@ -9,6 +9,7 @@ import {
   mentionRoomRows,
   readRoomFilterMode,
   roomFilterRows,
+  runningRoomRows,
   unreadRoomRows,
   writeRoomFilterMode,
 } from "./room-unread-filter";
@@ -125,6 +126,17 @@ describe("roomFilterRows", () => {
       mentionRoomRows(rooms, "read"),
     );
   });
+
+  it("uses the running rule for running and always keeps the active Room", () => {
+    const runningIds = new Set(["design"]);
+    expect(
+      runningRoomRows(rooms, "read", runningIds).map((row) => row.id),
+    ).toEqual(["design", "read"]);
+    expect(
+      roomFilterRows(rooms, "read", "running", runningIds).map((row) => row.id),
+    ).toEqual(["design", "read"]);
+    expect(roomFilterRows(rooms, undefined, "running", new Set())).toEqual([]);
+  });
 });
 
 describe("Room filter storage", () => {
@@ -143,6 +155,9 @@ describe("Room filter storage", () => {
 
     writeRoomFilterMode("account-a", "mentions");
     expect(readRoomFilterMode("account-a")).toBe("mentions");
+
+    writeRoomFilterMode("account-a", "running");
+    expect(readRoomFilterMode("account-a")).toBe("running");
 
     writeRoomFilterMode("account-a", "all");
     expect(readRoomFilterMode("account-a")).toBe("all");

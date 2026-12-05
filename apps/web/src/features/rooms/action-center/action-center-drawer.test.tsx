@@ -1439,4 +1439,91 @@ describe("ActionCenterDrawer", () => {
       "Response sent.",
     );
   });
+
+  it("renders tenant background runningTasks in the Running tab with one-click Stop, origin Room link, and Task details link", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const tenantId = runtime.seed.tenant.id;
+    const canceled: Array<{ roomId: string; taskId: string }> = [];
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/inbox/needs-you", () => ({
+        counts: { needs_you: 0, snoozed: 0, waiting: 0 },
+        decisions: [],
+        generated_at: "2026-12-04T10:01:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }))
+      .on(
+        "POST",
+        "/v0/rooms/{roomId}/background-tasks/{taskId}/cancel",
+        ({ params }) => {
+          canceled.push({ roomId: params.roomId!, taskId: params.taskId! });
+          return { status: "canceled", task_id: params.taskId! };
+        },
+      );
+
+    const originRoom = makeRoom("room-origin", { name: "Release War Room" });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <ActionCenterDrawer
+              failedRoomIds={[]}
+              initialTab="running"
+              onClose={vi.fn()}
+              rooms={[originRoom]}
+              runningRoomIds={[]}
+              runningTasks={[
+                {
+                  assignee_agent_id: "actor-builder",
+                  assignee_name: "Build Specialist",
+                  latest_summary: "Running Go race tests",
+                  origin_room_id: originRoom.id,
+                  started_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+                  status: "running",
+                  task_id: "task-ac-1",
+                  title: "Verify TeamHub API",
+                  work_item_id: "task-ac-1",
+                },
+              ]}
+              tenantId={tenantId}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const bgSection = screen.getByRole("region", { name: "Background tasks" });
+    expect(within(bgSection).getByText("Verify TeamHub API")).toBeVisible();
+    expect(within(bgSection).getByText("Build Specialist")).toBeVisible();
+    expect(within(bgSection).getByText("From Release War Room")).toBeVisible();
+    expect(within(bgSection).getByText("Running Go race tests")).toBeVisible();
+    expect(within(bgSection).getByText("Running · 5m")).toBeVisible();
+
+    expect(
+      within(bgSection).getByRole("link", { name: "Open Release War Room" }),
+    ).toHaveAttribute(
+      "href",
+      `/t/${encodeURIComponent(tenantId)}/rooms/room-origin/chat`,
+    );
+    expect(
+      within(bgSection).getByRole("link", { name: "Task details" }),
+    ).toHaveAttribute(
+      "href",
+      `/t/${encodeURIComponent(tenantId)}/work-items/task-ac-1`,
+    );
+
+    fireEvent.click(
+      within(bgSection).getByRole("button", {
+        name: "Stop background task Verify TeamHub API",
+      }),
+    );
+    await waitFor(() =>
+      expect(canceled).toEqual([
+        { roomId: "room-origin", taskId: "task-ac-1" },
+      ]),
+    );
+  });
 });

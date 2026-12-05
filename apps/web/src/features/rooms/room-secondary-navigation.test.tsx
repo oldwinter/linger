@@ -18,6 +18,7 @@ import { resetThemeForTest, setThemePreference } from "@/app/theme";
 import { translate } from "@/i18n/language";
 import { roomListMessages } from "./room-list.messages";
 import { roomSurfaceMessages } from "./room-surface.messages";
+import type { TenantRunningTask } from "./use-room-activity";
 
 import {
   TeamHubRuntimeProvider,
@@ -880,18 +881,26 @@ describe("Room navigation working indicator", () => {
     );
     const view = render(navigation());
     const strip = screen.getByRole("region", { name: "Working now" });
+    const toggle = within(strip).getByTestId("live-task-pulse-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("1 chat working");
+    expect(strip).not.toHaveTextContent("Ship the brief");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(strip).toHaveTextContent("On your message");
-    expect(strip).toHaveTextContent("Ship the brief");
+    expect(strip).not.toHaveTextContent("Ship the brief");
     expect(
       within(strip).getByRole("link", { name: "Codex, On your message" }),
     ).toHaveAttribute("href", "/t/tenant-a/rooms/room-codex/chat");
+
     view.rerender(navigation(replying));
     expect(
       screen.getByRole("region", { name: "Working now" }),
     ).toHaveTextContent("Replying");
     expect(
       screen.getByRole("region", { name: "Working now" }),
-    ).toHaveTextContent("On it.");
+    ).not.toHaveTextContent("On it.");
   });
 
   it("keeps the reply when a run you started finishes in another room", async () => {
@@ -948,14 +957,14 @@ describe("Room navigation working indicator", () => {
     const view = render(navigation(asked, [asked.id]));
     expect(
       await screen.findByRole("region", { name: "Working now" }),
-    ).toHaveTextContent("Ship the brief");
+    ).toHaveTextContent("1 chat working");
     view.rerender(navigation(replied, []));
     const reply = await screen.findByRole("link", {
       name: "Codex, The brief is shipped.",
     });
     expect(reply).toHaveAttribute("href", "/t/tenant-a/rooms/room-codex/chat");
     expect(
-      screen.queryByRole("heading", { name: "Working now" }),
+      screen.queryByTestId("live-task-pulse-toggle"),
     ).not.toBeInTheDocument();
     view.rerender(navigation(replied, [], "room-codex"));
     await waitFor(() =>
@@ -2672,3 +2681,278 @@ function CachedRoomsNavigation({ rooms }: { rooms: TeamHubRoomListItem[] }) {
     />
   );
 }
+
+describe("Live task pulse, row task badges, and Running filter", () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  function directRoom(id: string, displayName: string): TeamHubRoomListItem {
+    return {
+      ...room(id, 0, 0),
+      direct_peer: {
+        display_name: displayName,
+        id: `actor-${id}`,
+        kind: "agent",
+        tenant_id: "tenant-a",
+      },
+      direct_peer_active: true,
+      kind: "direct",
+      name: displayName,
+    };
+  }
+
+  it("shows pulsing row task micro-badges on origin and assignee rows with hover/focus progress previews", () => {
+    const anotherMe = directRoom("room-another-me", "Another Me");
+    const specialist = directRoom("room-specialist", "Code Reviewer");
+    const group = room("room-group", 0, 0);
+    group.name = "Release Desk";
+
+    const delegatedTask: TenantRunningTask = {
+      assignee_agent_id: "actor-room-specialist",
+      assignee_name: "Code Reviewer",
+      assignee_room_id: specialist.id,
+      latest_summary: "Checking Vitest suites",
+      origin_room_id: anotherMe.id,
+      started_at: new Date(Date.now() - 4 * 60_000).toISOString(),
+      status: "running",
+      task_id: "task-delegated",
+      title: "Audit sidebar bundle",
+      work_item_id: "task-delegated",
+    };
+    const groupTask: TenantRunningTask = {
+      assignee_agent_id: "actor-ops",
+      assignee_name: "Ops Bot",
+      latest_summary: "Waiting for deploy approval",
+      origin_room_id: group.id,
+      started_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+      status: "waiting_for_approval",
+      task_id: "task-group",
+      title: "Promote staging build",
+      work_item_id: "task-group",
+    };
+
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          activeRoomId={anotherMe.id}
+          anotherMeRoomId={anotherMe.id}
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[anotherMe, specialist, group]}
+          runningTasks={[delegatedTask, groupTask]}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    const anotherMeBadge = screen.getByRole("button", {
+      name: "1 running background task in Another Me",
+    });
+    const specialistBadge = screen.getByRole("button", {
+      name: "1 running background task in Code Reviewer",
+    });
+    const groupBadge = screen.getByRole("button", {
+      name: "1 running background task in Release Desk",
+    });
+    expect(anotherMeBadge).toHaveTextContent("1");
+    expect(specialistBadge).toHaveTextContent("1");
+    expect(groupBadge).toHaveTextContent("1");
+
+    // Keyboard focus reveals the floating progress preview card with task title, agent, elapsed time, and summary.
+    fireEvent.focus(specialistBadge);
+    const preview = screen.getByTestId("room-running-tasks-popover");
+    expect(preview).toHaveTextContent("Audit sidebar bundle");
+    expect(preview).toHaveTextContent("Code Reviewer");
+    expect(preview).toHaveTextContent("Checking Vitest suites");
+    expect(preview).toHaveTextContent("4m");
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(
+      screen.queryByTestId("room-running-tasks-popover"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders a single-line collapsible pulse bar, expands real task cards, stops tasks, and shows a dismissible 60s completion notice", async () => {
+    const server = new TeamHubTestServer();
+    const canceled: Array<{ roomId: string; taskId: string }> = [];
+    server.on(
+      "POST",
+      "/v0/rooms/{roomId}/background-tasks/{taskId}/cancel",
+      ({ params }) => {
+        canceled.push({ roomId: params.roomId!, taskId: params.taskId! });
+        return { status: "canceled", task_id: params.taskId! };
+      },
+    );
+    const runtime = {
+      ...liveRuntime(),
+      client: createHttpTeamHubClient({
+        fetchRequest: server.fetch,
+        onAuthenticationRequired: () => undefined,
+      }),
+    };
+    const originRoom = room("room-origin", 0, 0);
+    originRoom.name = "Product Ops";
+    const runningTask: TenantRunningTask = {
+      assignee_agent_id: "actor-specialist",
+      assignee_name: "UX Reviewer",
+      latest_summary: "Verifying contrast ratios",
+      origin_room_id: originRoom.id,
+      started_at: new Date(Date.now() - 3 * 60_000).toISOString(),
+      status: "running",
+      task_id: "task-pulse-1",
+      title: "Run accessibility check",
+      work_item_id: "task-pulse-1",
+    };
+    const secondTask: TenantRunningTask = {
+      assignee_agent_id: "actor-builder",
+      assignee_name: "Build Bot",
+      latest_summary: "Compiling production assets",
+      origin_room_id: originRoom.id,
+      started_at: new Date(Date.now() - 60_000).toISOString(),
+      status: "running",
+      task_id: "task-pulse-2",
+      title: "Measure bundle size",
+      work_item_id: "task-pulse-2",
+    };
+
+    const queryClient = new QueryClient();
+    const renderStrip = (
+      tasks: readonly TenantRunningTask[],
+      pendingConfirmCount = 0,
+    ) => (
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <MemoryRouter>
+            <RoomSecondaryNavigation
+              onCloseMobile={() => undefined}
+              onCreateRoom={() => undefined}
+              pendingConfirmCount={pendingConfirmCount}
+              rooms={[originRoom]}
+              runningTasks={tasks}
+              tenant={{
+                created_at: "2026-07-24T09:00:00Z",
+                id: "tenant-a",
+                name: "Northstar",
+              }}
+            />
+          </MemoryRouter>
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>
+    );
+
+    // Idle state takes zero space (does not render the region at all).
+    const view = render(renderStrip([]));
+    expect(
+      screen.queryByRole("region", { name: "Working now" }),
+    ).not.toBeInTheDocument();
+
+    // Active state renders one compact collapsed pulse line with pending confirmation highlight.
+    view.rerender(renderStrip([runningTask, secondTask], 1));
+    const toggle = screen.getByTestId("live-task-pulse-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveTextContent("2 tasks running");
+    expect(toggle).toHaveTextContent("1 needs confirmation");
+
+    // Clicking expands in-place cards with incremental progress and Stop action.
+    fireEvent.click(toggle);
+    const panel = screen.getByTestId("live-task-pulse-panel");
+    expect(panel).toHaveTextContent("Run accessibility check");
+    expect(panel).toHaveTextContent("UX Reviewer");
+    expect(panel).toHaveTextContent("Product Ops");
+    expect(panel).toHaveTextContent("Verifying contrast ratios");
+    expect(
+      within(panel).getAllByRole("link", { name: "View" })[0],
+    ).toHaveAttribute("href", "/t/tenant-a/work-items/task-pulse-1");
+
+    fireEvent.click(
+      within(panel).getByRole("button", {
+        name: "Stop task Run accessibility check",
+      }),
+    );
+    await waitFor(() =>
+      expect(canceled).toEqual([
+        { roomId: "room-origin", taskId: "task-pulse-1" },
+      ]),
+    );
+
+    // Manually canceled task-pulse-1 leaves without triggering "Just completed";
+    // task-pulse-2 completing naturally shows a green "Just completed · View" notice.
+    view.rerender(renderStrip([secondTask]));
+    expect(
+      screen.queryByTestId("recently-completed-tasks"),
+    ).not.toBeInTheDocument();
+
+    view.rerender(renderStrip([]));
+    const completedList = await screen.findByTestId("recently-completed-tasks");
+    expect(completedList).toHaveTextContent("Just completed");
+    expect(completedList).toHaveTextContent("Measure bundle size");
+
+    fireEvent.click(
+      within(completedList).getByRole("button", {
+        name: "Dismiss completed notice for Measure bundle size",
+      }),
+    );
+    expect(
+      screen.queryByRole("region", { name: "Working now" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("adds a Running filter with live count badge that keeps running rooms, task rooms, and activeRoomId", () => {
+    const activeRoom = room("room-active", 0, 0);
+    const runningChat = room("room-chat-running", 0, 0);
+    const taskRoom = directRoom("room-task-dm", "Specialist");
+    const idleRoom = room("room-idle", 0, 0);
+    const task: TenantRunningTask = {
+      assignee_agent_id: "actor-room-task-dm",
+      assignee_name: "Specialist",
+      assignee_room_id: taskRoom.id,
+      origin_room_id: "room-another-me",
+      started_at: "2026-07-24T10:00:00Z",
+      status: "running",
+      task_id: "task-filter-1",
+      title: "Background audit",
+      work_item_id: "task-filter-1",
+    };
+
+    render(
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          accountId="account-filter"
+          activeRoomId={activeRoom.id}
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          rooms={[activeRoom, runningChat, taskRoom, idleRoom]}
+          runningRoomIds={[runningChat.id]}
+          runningTasks={[task]}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>,
+    );
+
+    const filterGroup = screen.getByRole("group", { name: "Room filter" });
+    const runningButton = within(filterGroup).getByRole("button", {
+      name: "Running (2)",
+    });
+    expect(runningButton).toHaveTextContent("2");
+
+    fireEvent.click(runningButton);
+    expect(runningButton).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("link", { name: "room-active" })).toBeVisible();
+    expect(
+      screen.getByRole("link", { name: "room-chat-running" }),
+    ).toBeVisible();
+    expect(screen.getByRole("link", { name: "Specialist" })).toBeVisible();
+    expect(
+      screen.queryByRole("link", { name: "room-idle" }),
+    ).not.toBeInTheDocument();
+  });
+});

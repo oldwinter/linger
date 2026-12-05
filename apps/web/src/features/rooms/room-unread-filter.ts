@@ -10,8 +10,8 @@ import {
 const PREFERENCE_PREFIX = ACCOUNT_PREFERENCE_KEY_PREFIXES.roomUnreadFilter;
 const FILTER_CHANGED = "room-unread-filter-changed";
 
-/** Which Rooms the list shows: everything, the unread ones, or the mentions. */
-export type RoomFilterMode = "all" | "unread" | "mentions";
+/** Which Rooms the list shows: everything, unread, mentions, or running. */
+export type RoomFilterMode = "all" | "unread" | "mentions" | "running";
 
 /**
  * The Room rows the list shows for one mode. The active Room always stays, so
@@ -21,9 +21,13 @@ export function roomFilterRows(
   rooms: readonly TeamHubRoomListItem[],
   activeRoomId: string | undefined,
   mode: RoomFilterMode,
+  runningRoomIds?: ReadonlySet<string>,
 ): TeamHubRoomListItem[] {
   if (mode === "unread") return unreadRoomRows(rooms, activeRoomId, true);
   if (mode === "mentions") return mentionRoomRows(rooms, activeRoomId);
+  if (mode === "running") {
+    return runningRoomRows(rooms, activeRoomId, runningRoomIds);
+  }
   return [...rooms];
 }
 
@@ -52,6 +56,17 @@ export function mentionRoomRows(
   );
 }
 
+/** Keeps Rooms with an active Agent run or running background Task. */
+export function runningRoomRows(
+  rooms: readonly TeamHubRoomListItem[],
+  activeRoomId: string | undefined,
+  runningRoomIds: ReadonlySet<string> = new Set(),
+): TeamHubRoomListItem[] {
+  return rooms.filter(
+    (room) => room.id === activeRoomId || runningRoomIds.has(room.id),
+  );
+}
+
 /**
  * Reads the Account's choice. The old boolean value still means what it did:
  * true was unread-only and false was every Room. Anything unreadable starts at
@@ -66,7 +81,9 @@ export function readRoomFilterMode(
       window.localStorage.getItem(preferenceKey(accountId)) ?? "null",
     );
     if (value === true) return "unread";
-    if (value === "unread" || value === "mentions") return value;
+    if (value === "unread" || value === "mentions" || value === "running") {
+      return value;
+    }
     return "all";
   } catch {
     return "all";
