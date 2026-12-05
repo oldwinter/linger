@@ -4,14 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/linger/transport"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels/multimodal"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/protocol"
 	wire "github.com/simplexai-labs/linger/contracts-go/runnergateway"
 )
@@ -874,5 +879,170 @@ func TestPublishLocalModelsGatesForwardCompatEngineAndCatalogCap(t *testing.T) {
 	}
 	if current[258].Engine != "mlx" {
 		t.Fatalf("forward-compat service lost mlx engine: %+v", current[258])
+	}
+}
+
+func TestPublishLocalModelsOMLXForwardCompatAndMultimodalArbiterPreservation(t *testing.T) {
+	var unloadHits atomic.Int32
+	var loaded atomic.Bool
+	loaded.Store(true)
+
+	omlxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/health":
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		case r.URL.Path == "/v1/models":
+			if !loaded.Load() {
+				_, _ = w.Write([]byte(`{"data":[]}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":[
+				{"id":"mlx-community/Qwen3.5-9B-oQ4e","owned_by":"Qwen","context_length":65536,"quantization":"oQ4e","memory_bytes":7500000000}
+			]}`))
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == "/admin/api/models/mlx-community%2FQwen3.5-9B-oQ4e/unload":
+			unloadHits.Add(1)
+			loaded.Store(false)
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(omlxSrv.Close)
+
+	backend, err := localmodels.NewOMLXBackend(localmodels.OMLXConfig{
+		BaseURL:          omlxSrv.URL,
+		TotalMemoryBytes: 24 << 30,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = backend.Close(context.Background()) })
+
+	// Decoupled Library (Tool: nil) powered solely by OMLXBackend.
+	omlxSnap, _, err := backend.Snapshot(context.Background(), time.Now().UTC())
+	if err != nil {
+		t.Fatalf("OMLXBackend.Snapshot: %v", err)
+	}
+	if len(omlxSnap.Models) != 1 {
+		t.Fatalf("expected 1 oMLX model, got %d", len(omlxSnap.Models))
+	}
+
+	// Build a large snapshot (>256 recommended absent catalog models + loaded oMLX at tail).
+	models := make([]wire.LocalModel, 0, 262)
+	for i := 0; i < 260; i++ {
+		models = append(models, wire.LocalModel{
+			ID:          fmt.Sprintf("recommended-absent-%03d:Q4", i),
+			Name:        "Recommended Absent",
+			Quant:       "Q4_K_M",
+			Fit:         "unified",
+			Pool:        "unified",
+			State:       "absent",
+			Recommended: true,
+		})
+	}
+	omlxLoaded := omlxSnap.Models[0]
+	omlxNoLabel := omlxLoaded
+	omlxNoLabel.ID = "omlx-no-label:oq4e"
+	omlxNoLabel.State = "idle"
+	omlxNoLabel.EngineLabel = ""
+	omlxNoLabel.Endpoint = nil
+	models = append(models, omlxLoaded, omlxNoLabel)
+
+	fullSnap := wire.LocalModelsSnapshot{
+		Available:  true,
+		ObservedAt: omlxSnap.ObservedAt,
+		Host:       omlxSnap.Host,
+		Pools:      omlxSnap.Pools,
+		Models:     models,
+	}
+
+	publish := func(forwardCompat bool) wire.LocalModelsSnapshot {
+		t.Helper()
+		stream := &browserEventStream{}
+		d := &Daemon{computerID: "computer", protocolVersion: protocol.Version, localModelsStream: stream}
+		d.localModelsEngine.Store(true)
+		d.localModelsCatalogV2.Store(true)
+		d.localModelsForwardCompat.Store(forwardCompat)
+		d.PublishLocalModels(fullSnap)
+		var frame wire.RunnerLocalModels
+		if err := json.Unmarshal(stream.events[0].Payload, &frame); err != nil {
+			t.Fatal(err)
+		}
+		return frame.LocalModels
+	}
+
+	// 1) With local_models_forward_compat=true: zero field loss across all 262 rows + unified pool.
+	modern := publish(true)
+	if len(modern.Models) != 262 || len(modern.Pools) != 1 || modern.Pools[0].UsedBytes != 7_500_000_000 {
+		t.Fatalf("modern snapshot dropped rows or pool accounting: models=%d pools=%+v", len(modern.Models), modern.Pools)
+	}
+	if modern.Models[260].Engine != localmodels.EngineOMLX || modern.Models[260].EngineDisplayName != "oMLX" ||
+		modern.Models[260].MemoryBytes != 7_500_000_000 || modern.Models[260].Endpoint == nil {
+		t.Fatalf("modern snapshot lost oMLX metadata: %+v", modern.Models[260])
+	}
+
+	// 2) With local_models_forward_compat=false: loaded oMLX models MUST NOT be evicted by
+	// 260 absent recommended catalog rows; Engine clears safely while preserving EngineLabel
+	// (and backfilling "oMLX" when blank) without mutating fullSnap.
+	legacy := publish(false)
+	if len(legacy.Models) != 256 {
+		t.Fatalf("legacy model count = %d, want 256", len(legacy.Models))
+	}
+	if legacy.Models[0].ID != omlxLoaded.ID || legacy.Models[0].State != "loaded" ||
+		legacy.Models[0].Engine != "" || legacy.Models[0].EngineLabel == "" ||
+		legacy.Models[0].EngineDisplayName != "oMLX" || legacy.Models[0].MemoryBytes != 7_500_000_000 {
+		t.Fatalf("legacy prioritized loaded oMLX model mismatch: %+v", legacy.Models[0])
+	}
+	if legacy.Models[1].ID != omlxNoLabel.ID || legacy.Models[1].Engine != "" || legacy.Models[1].EngineLabel != "oMLX" {
+		t.Fatalf("legacy should backfill oMLX EngineLabel when blank: %+v", legacy.Models[1])
+	}
+	if fullSnap.Models[260].Engine != localmodels.EngineOMLX {
+		t.Fatalf("downgrade mutated caller snapshot: %+v", fullSnap.Models[260])
+	}
+
+	// 3) Verify MemoryArbiter (mflux image + Wan2.1 video) integrates cleanly with OMLXBackend
+	// on 24 GiB Mac using the preserved snapshot (coexist for Z-Image Turbo 6 GiB, soft-yield /
+	// exclusive lease for Wan2.1 video 11 GiB without losing oMLX tracking).
+	llmCtrl := multimodal.NewOMLXLLMController(backend, func(_ context.Context) (wire.LocalModelsSnapshot, error) {
+		return fullSnap, nil
+	})
+	arbiter := multimodal.NewMemoryArbiter(multimodal.ArbiterConfig{
+		HostTotalMemoryBytes: 24 << 30,
+		PinnedBytes:          multimodal.DefaultPinnedReserveBytes,
+		LLM:                  llmCtrl,
+	})
+	t.Cleanup(arbiter.Close)
+
+	if arbiter.SafeBudgetBytes() != localmodels.UnifiedMemory24GiBSafeRedlineBytes {
+		t.Fatalf("arbiter 24GB safe budget = %d, want %d", arbiter.SafeBudgetBytes(), localmodels.UnifiedMemory24GiBSafeRedlineBytes)
+	}
+	// Coexist check: 1.3 GiB pinned + 7.0 GiB oMLX + 6.0 GiB mflux = ~14.3 GiB <= 15.5 GiB.
+	imgLease, err := arbiter.Acquire(context.Background(), multimodal.LeaseRequest{
+		Modality:           multimodal.ModalityImage,
+		ModelID:            "z-image-turbo",
+		EstimatedPeakBytes: 6 << 30,
+	})
+	if err != nil {
+		t.Fatalf("mflux coexist lease failed: %v", err)
+	}
+	if imgLease.Strategy != multimodal.StrategyCoexist || unloadHits.Load() != 0 {
+		imgLease.Release()
+		t.Fatalf("expected mflux coexist without unloading oMLX, got strategy=%s unloads=%d", imgLease.Strategy, unloadHits.Load())
+	}
+	imgLease.Release()
+
+	// Exclusive Wan2.1 video lease (11 GiB) must soft-yield oMLX cleanly via OMLXBackend.UnloadModel.
+	vidLease, err := arbiter.AcquireExclusive(context.Background(), multimodal.LeaseRequest{
+		Modality:           multimodal.ModalityVideo,
+		ModelID:            "wan2.1-t2v-1.3b",
+		EstimatedPeakBytes: 11 << 30,
+	})
+	if err != nil {
+		t.Fatalf("Wan2.1 exclusive lease failed: %v", err)
+	}
+	defer vidLease.Release()
+	if vidLease.Strategy != multimodal.StrategyExclusiveLease || unloadHits.Load() == 0 {
+		t.Fatalf("expected Wan2.1 exclusive lease to unload oMLX, got strategy=%s unloads=%d", vidLease.Strategy, unloadHits.Load())
 	}
 }

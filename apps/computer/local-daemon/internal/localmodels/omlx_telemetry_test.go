@@ -190,3 +190,36 @@ func TestOMLXHealthGracefullyAllowsMissingAdminActivityEndpoint(t *testing.T) {
 		t.Fatalf("unexpected assessment when admin activity returns 404: %+v", assessment)
 	}
 }
+
+func TestOMLXTelemetryRejectsNullAndOversizedResponses(t *testing.T) {
+	if _, err := decodeOMLXStats([]byte("null"), time.Now().UTC()); err == nil {
+		t.Fatal("expected decodeOMLXStats to reject null JSON")
+	}
+	if _, err := decodeOMLXActivity([]byte("null"), time.Now().UTC()); err == nil {
+		t.Fatal("expected decodeOMLXActivity to reject null JSON")
+	}
+	if _, err := decodeOMLXActivity([]byte("[]"), time.Now().UTC()); err == nil {
+		t.Fatal("expected decodeOMLXActivity to reject JSON array")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(make([]byte, maxOMLXAdminResponseBytes+32))
+	}))
+	defer srv.Close()
+
+	client, err := NewOMLXTelemetryClient(OMLXTelemetryOptions{
+		BaseURL:    srv.URL,
+		HTTPClient: &http.Client{}, // unbounded caller timeout must be clamped
+		Timeout:    500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewOMLXTelemetryClient: %v", err)
+	}
+	if client.client.Timeout != 500*time.Millisecond {
+		t.Fatalf("wrapped client Timeout = %v, want 500ms", client.client.Timeout)
+	}
+	if _, err := client.FetchStats(context.Background()); err == nil {
+		t.Fatal("expected oversized admin stats response to fail")
+	}
+}

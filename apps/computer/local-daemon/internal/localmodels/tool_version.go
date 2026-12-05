@@ -334,6 +334,10 @@ func capabilityAliases(capability string) []string {
 		return []string{"tts", "tts_cli", "tts_status_v1", "tts_http_v1"}
 	case "library_unload_all":
 		return []string{"library_unload_all", "library_unload", "stack_down_all", "full_shutdown"}
+	case "omlx":
+		return []string{"omlx", "omlx_v1", "omlx_backend"}
+	case "mlx":
+		return []string{"mlx", "mlx_lm", "mlx_v1"}
 	default:
 		return []string{capability}
 	}
