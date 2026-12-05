@@ -224,6 +224,9 @@
       "names": [
         "RELAY_HTTP_ADDRESS",
         "RELAY_TRUSTED_PROXIES",
+        "RELAY_TLS_CERT_FILE",
+        "RELAY_TLS_KEY_FILE",
+        "RELAY_IDENTITY_KEY_FILE",
         "RELAY_PUSH_SEAL_KEY",
         "RELAY_PUSH_EXPO_ACCESS_TOKEN",
         "RELAY_PUSH_EXPO_URL",
@@ -246,7 +249,8 @@
       "names": [
         "TEAMHUB_CONNECTOR_RELAY_URL",
         "TEAMHUB_CONNECTOR_RELAY_SECRET",
-        "TEAMHUB_CONNECTOR_RELAY_HOST_ID"
+        "TEAMHUB_CONNECTOR_RELAY_HOST_ID",
+        "TEAMHUB_CONNECTOR_RELAY_SPKI_PINS"
       ]
     },
     "local-media": {

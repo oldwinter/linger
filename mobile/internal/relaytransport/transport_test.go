@@ -3,6 +3,7 @@ package relaytransport
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +53,33 @@ func (m *mockGatewayServer) resetCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.resetsReceived)
+}
+
+func (m *mockGatewayServer) startTLS(t *testing.T, tune func(*tls.Config)) *httptest.Server {
+	t.Helper()
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/connect/", func(w http.ResponseWriter, r *http.Request) {
+		m.activeHostCalls.Add(1)
+		wantPath := "/v1/connect/" + HostIDOf(m.key.Public)
+		if r.URL.Path != wantPath {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		m.serveConn(r.Context(), conn)
+	})
+	srv := httptest.NewUnstartedServer(mux)
+	if tune != nil {
+		srv.TLS = &tls.Config{}
+		tune(srv.TLS)
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
 }
 
 func (m *mockGatewayServer) start(t *testing.T) *httptest.Server {
@@ -623,4 +651,139 @@ func TestParseAndEncodeKey(t *testing.T) {
 	if err != nil || !bytes.Equal(gotHex, kp.Public) {
 		t.Fatalf("ParseKey(hex) failed: err=%v", err)
 	}
+}
+
+func TestRelaySPKIPinningDualRotationAndTLSDowngrade(t *testing.T) {
+	hostKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	phoneKey, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v0/me", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	gwA := &mockGatewayServer{key: hostKey, handler: mux}
+	srvA := gwA.startTLS(t, nil)
+	gwB := &mockGatewayServer{key: hostKey, handler: mux}
+	srvB := gwB.startTLS(t, nil)
+
+	pinA := ComputeSPKIPin(srvA.Certificate().RawSubjectPublicKeyInfo)
+	pinB := ComputeSPKIPin(srvB.Certificate().RawSubjectPublicKeyInfo)
+	wrongPin := ComputeSPKIPin([]byte("wrong-spki-material"))
+	wssA := "wss" + strings.TrimPrefix(srvA.URL, "https")
+	wssB := "wss" + strings.TrimPrefix(srvB.URL, "https")
+
+	// 1. Primary + backup dual-pin rotation succeeds against both cert A and cert B.
+	for name, targetURL := range map[string]string{"primary": wssA, "backup": wssB} {
+		t.Run("dual_pin_"+name, func(t *testing.T) {
+			sess, err := Dial(context.Background(), DialConfig{
+				EndpointURL:       targetURL,
+				HostPublicKey:     hostKey.Public,
+				PhoneKey:          phoneKey,
+				SPKIPins:          []string{pinA, pinB},
+				KeepaliveInterval: -1,
+				RouteLabel:        RouteRelay,
+			})
+			if err != nil {
+				t.Fatalf("Dial(%s) with dual SPKI pins failed: %v", name, err)
+			}
+			_ = sess.Close()
+		})
+	}
+
+	// 2. SPKI pin mismatch fails closed with ErrSPKIPinMismatch.
+	t.Run("spki_mismatch_fails_closed", func(t *testing.T) {
+		_, err := Dial(context.Background(), DialConfig{
+			EndpointURL:       wssA,
+			HostPublicKey:     hostKey.Public,
+			PhoneKey:          phoneKey,
+			SPKIPins:          []string{wrongPin},
+			HandshakeTimeout:  2 * time.Second,
+			KeepaliveInterval: -1,
+			RouteLabel:        RouteRelay,
+		})
+		if !errors.Is(err, ErrSPKIPinMismatch) {
+			t.Fatalf("Dial with wrong SPKI pin = %v, want ErrSPKIPinMismatch", err)
+		}
+	})
+
+	// 3. Plaintext ws:// endpoint with SPKI pins configured fails closed immediately.
+	t.Run("plaintext_pinned_relay_fails_closed", func(t *testing.T) {
+		plainSrv := gwA.start(t)
+		_, err := Dial(context.Background(), DialConfig{
+			EndpointURL:       "ws" + strings.TrimPrefix(plainSrv.URL, "http"),
+			HostPublicKey:     hostKey.Public,
+			PhoneKey:          phoneKey,
+			SPKIPins:          []string{pinA},
+			HandshakeTimeout:  2 * time.Second,
+			KeepaliveInterval: -1,
+			RouteLabel:        RouteRelay,
+		})
+		if !errors.Is(err, ErrPlaintextPinnedRelay) {
+			t.Fatalf("Dial plaintext with SPKI pin = %v, want ErrPlaintextPinnedRelay", err)
+		}
+	})
+
+	// 4. TLS downgrade below TLS 1.2 fails closed.
+	t.Run("tls_downgrade_fails_closed", func(t *testing.T) {
+		downgradeSrv := gwA.startTLS(t, func(cfg *tls.Config) {
+			cfg.MinVersion = tls.VersionTLS10
+			cfg.MaxVersion = tls.VersionTLS11
+		})
+		downgradePin := ComputeSPKIPin(downgradeSrv.Certificate().RawSubjectPublicKeyInfo)
+		_, err := Dial(context.Background(), DialConfig{
+			EndpointURL:       "wss" + strings.TrimPrefix(downgradeSrv.URL, "https"),
+			HostPublicKey:     hostKey.Public,
+			PhoneKey:          phoneKey,
+			SPKIPins:          []string{downgradePin},
+			HandshakeTimeout:  2 * time.Second,
+			KeepaliveInterval: -1,
+			RouteLabel:        RouteRelay,
+		})
+		if err == nil {
+			t.Fatal("expected TLS 1.1 server to be rejected")
+		}
+	})
+
+	// 5. Transport enforces per-relay RelaySPKIPins and rotates pins cleanly via SetRelaySPKIPins and Welcome.
+	t.Run("transport_enforces_and_rotates_per_relay_pins", func(t *testing.T) {
+		tr, err := NewTransport(TransportConfig{
+			HostPublicKey:  hostKey.Public,
+			PhoneKey:       phoneKey,
+			RelayEndpoints: []string{wssA},
+			RelaySPKIPins: map[string][]string{
+				wssA: {wrongPin},
+			},
+			PreferredRoute:    RouteRelay,
+			DialTimeout:       2 * time.Second,
+			KeepaliveInterval: -1,
+		})
+		if err != nil {
+			t.Fatalf("NewTransport: %v", err)
+		}
+		defer func() { _ = tr.Close() }()
+
+		if _, err := tr.EnsureConnected(context.Background()); !errors.Is(err, ErrSPKIPinMismatch) {
+			t.Fatalf("EnsureConnected with mismatched pin = %v, want ErrSPKIPinMismatch", err)
+		}
+
+		// Dual-pin rotation: add matching pin alongside old pin, then verify connection succeeds.
+		if err := tr.SetRelaySPKIPins(wssA, []string{wrongPin, pinA}); err != nil {
+			t.Fatalf("SetRelaySPKIPins: %v", err)
+		}
+		client := &http.Client{Transport: tr}
+		resp, err := client.Get("http://mobile.invalid/v0/me")
+		if err != nil {
+			t.Fatalf("GET after adding backup pin: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+	})
 }

@@ -117,20 +117,25 @@ func NewWSWire(conn *websocket.Conn) *WSWire {
 	return &WSWire{conn: conn}
 }
 
-// DialWS dials `/v1/connect/<host_id>` on baseURL and wraps it as a WSWire.
+// DialWS dials `/v1/connect/<host_id>` on baseURL with TLS >= 1.2 enforced
+// and wraps it as a WSWire.
 func DialWS(ctx context.Context, baseURL, hostID string, dialer *websocket.Dialer) (*WSWire, error) {
+	return DialWSWithPins(ctx, baseURL, hostID, dialer, nil)
+}
+
+// DialWSWithPins dials `/v1/connect/<host_id>` on baseURL with TLS >= 1.2 and
+// optional constant-time leaf SPKI pinning (primary + backup dual pins).
+// When spkiPins is non-empty, plaintext ws:// endpoints are rejected.
+func DialWSWithPins(ctx context.Context, baseURL, hostID string, dialer *websocket.Dialer, spkiPins []string) (*WSWire, error) {
 	target, err := ConnectURL(baseURL, hostID)
 	if err != nil {
 		return nil, err
 	}
-	if dialer == nil {
-		dialer = &websocket.Dialer{
-			HandshakeTimeout: 10 * time.Second,
-			ReadBufferSize:   16 * 1024,
-			WriteBufferSize:  16 * 1024,
-		}
+	effectiveDialer, err := dialerForRelay(dialer, target, spkiPins)
+	if err != nil {
+		return nil, err
 	}
-	conn, resp, err := dialer.DialContext(ctx, target, nil)
+	conn, resp, err := effectiveDialer.DialContext(ctx, target, nil)
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}

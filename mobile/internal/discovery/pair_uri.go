@@ -48,9 +48,10 @@ type PairingPayload struct {
 
 // RelayEndpoint describes one Relay node advertised in a Noise_XK pairing URI.
 type RelayEndpoint struct {
-	ID    string `json:"id"`
-	URL   string `json:"url"`
-	Label string `json:"label"`
+	ID       string   `json:"id"`
+	URL      string   `json:"url"`
+	Label    string   `json:"label"`
+	SPKIPins []string `json:"spki_pins,omitempty"`
 }
 
 // RelayPairingPayload represents TeamHub's Noise_XK pairing URI format
@@ -99,6 +100,26 @@ func (p RelayPairingPayload) RelayURLs() []string {
 		add(r.URL)
 	}
 	add(p.Relay)
+	return out
+}
+
+// RelaySPKIPins returns the normalized URL -> SPKI pins map advertised in the
+// pairing URI's relay list, skipping endpoints with no pins.
+func (p RelayPairingPayload) RelaySPKIPins() map[string][]string {
+	var out map[string][]string
+	for _, r := range p.Relays {
+		if len(r.SPKIPins) == 0 {
+			continue
+		}
+		key := relaytransport.NormalizeRelayEndpointKey(r.URL)
+		if key == "" {
+			continue
+		}
+		if out == nil {
+			out = map[string][]string{}
+		}
+		out[key] = append([]string(nil), r.SPKIPins...)
+	}
 	return out
 }
 

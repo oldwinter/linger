@@ -35,6 +35,7 @@ func buildRelayTransport(cfg ClientConfig) (*relaytransport.Transport, string, e
 		LANEndpoints:       lanNoise,
 		TailscaleEndpoints: tsNoise,
 		RelayEndpoints:     allRelays,
+		RelaySPKIPins:      cfg.RelaySPKIPins,
 		PreferredRoute:     cfg.PreferredRoute,
 		OnWelcome:          cfg.OnRelayWelcome,
 		OnApproved:         cfg.OnRelayApproved,
