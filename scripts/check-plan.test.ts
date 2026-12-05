@@ -50,6 +50,7 @@ describe("CI outputs", () => {
       "apps/desktop/src/main/index.ts",
       "apps/computer/local-daemon/go.mod",
       "apps/computer/package.json",
+      "apps/teamhub/internal/mobilegateway/allowlist.go",
       "packages/local-installation/src/index.ts",
       "contracts/generated/typescript/src/index.ts",
     ],
