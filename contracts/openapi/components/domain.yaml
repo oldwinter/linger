@@ -1037,6 +1037,82 @@ components:
         pinned_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
           description: Omitted while the Room is unpinned.
+    RoomSidebarSortMode:
+      type: string
+      enum: [default, running-first, manual]
+      description: Ordering strategy for the Messages sidebar room list.
+    RoomSidebarCustomSection:
+      type: object
+      additionalProperties: false
+      required: [id, name, room_ids]
+      properties:
+        id:
+          type: string
+          minLength: 1
+          maxLength: 64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 48
+        room_ids:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+    RoomSidebarOrganization:
+      type: object
+      additionalProperties: false
+      required:
+        - sort_mode
+        - pinned_order
+        - manual_order
+        - custom_sections
+        - collapsed_sections
+      properties:
+        sort_mode:
+          $ref: "#/components/schemas/RoomSidebarSortMode"
+        pinned_order:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        manual_order:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+        custom_sections:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/RoomSidebarCustomSection"
+        collapsed_sections:
+          type: object
+          additionalProperties:
+            type: boolean
+    RoomSidebarOrganizationState:
+      type: object
+      additionalProperties: false
+      required: [organization]
+      properties:
+        organization:
+          $ref: "#/components/schemas/RoomSidebarOrganization"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+          description: Omitted until the Account saves sidebar organization preferences for this Tenant.
+    UpdateRoomSidebarOrganizationRequest:
+      type: object
+      additionalProperties: false
+      required: [organization]
+      properties:
+        organization:
+          $ref: "#/components/schemas/RoomSidebarOrganization"
     RoomReadStateUpdateRequest:
       type: object
       additionalProperties: false

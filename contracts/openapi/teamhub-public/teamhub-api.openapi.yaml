@@ -2052,6 +2052,49 @@ paths:
     $ref: '../paths/teamhub-public-needs-you-inbox.yaml#/needsYouInboxUnsnooze'
   /v0/tenants/{tenantId}/room-activity:
     $ref: '../paths/room-run-control.yaml#/tenantRoomActivity'
+  /v0/tenants/{tenantId}/sidebar-organization:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Rooms]
+      operationId: getRoomSidebarOrganization
+      summary: Read the caller's sidebar room ordering and custom sections in one Tenant.
+      responses:
+        '200':
+          description: Current sidebar organization preferences (default empty layout with updated_at omitted before first save).
+          content:
+            application/json:
+              schema:
+                $ref: '../components/domain.yaml#/components/schemas/RoomSidebarOrganizationState'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+    put:
+      tags: [Rooms]
+      operationId: putRoomSidebarOrganization
+      summary: Replace and normalize the caller's sidebar room ordering and custom sections in one Tenant.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '../components/domain.yaml#/components/schemas/UpdateRoomSidebarOrganizationRequest'
+      responses:
+        '200':
+          description: Normalized sidebar organization preferences after persistence.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/domain.yaml#/components/schemas/RoomSidebarOrganizationState'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '413':
+          $ref: '../components/common.yaml#/components/responses/PayloadTooLarge'
   /v0/rooms/{roomId}/background-tasks:
     $ref: '../paths/room-run-control.yaml#/backgroundTasks'
   /v0/rooms/{roomId}/background-tasks/{taskId}/cancel:

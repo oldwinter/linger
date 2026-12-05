@@ -739,7 +739,40 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
   >();
   let nextExternalSeq = 1;
 
+  const sidebarOrgByTenant = new Map<
+    string,
+    import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["RoomSidebarOrganizationState"]
+  >();
+
   server
+    .on("GET", "/v0/tenants/{tenantId}/sidebar-organization", ({ params }) => {
+      const existing = sidebarOrgByTenant.get(params.tenantId!);
+      if (existing) return existing;
+      return {
+        organization: {
+          collapsed_sections: {},
+          custom_sections: [],
+          manual_order: [],
+          pinned_order: [],
+          sort_mode: "default" as const,
+        },
+      };
+    })
+    .on(
+      "PUT",
+      "/v0/tenants/{tenantId}/sidebar-organization",
+      ({ body, params }) => {
+        const input =
+          body as import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["UpdateRoomSidebarOrganizationRequest"];
+        const saved: import("@linger/wire-contracts/teamhub-public/types").components["schemas"]["RoomSidebarOrganizationState"] =
+          {
+            organization: input.organization,
+            updated_at: new Date().toISOString(),
+          };
+        sidebarOrgByTenant.set(params.tenantId!, saved);
+        return saved;
+      },
+    )
     .on(
       "GET",
       "/v0/tenants/{tenantId}/agents/{agentId}/mcp-servers",

@@ -1463,6 +1463,26 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/sidebar-organization": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** Read the caller's sidebar room ordering and custom sections in one Tenant. */
+    get: operations["getRoomSidebarOrganization"];
+    /** Replace and normalize the caller's sidebar room ordering and custom sections in one Tenant. */
+    put: operations["putRoomSidebarOrganization"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/rooms/{roomId}/background-tasks": {
     parameters: {
       query?: never;
@@ -9905,6 +9925,33 @@ export interface components {
       /** @description Non-quiet background Tasks currently running (or waiting for approval) for visible Rooms in this Tenant, oldest first. Optional for backward compatibility with older clients. */
       running_tasks?: components["schemas"]["TenantRunningTask"][];
     };
+    /**
+     * @description Ordering strategy for the Messages sidebar room list.
+     * @enum {string}
+     */
+    RoomSidebarSortMode: "default" | "running-first" | "manual";
+    RoomSidebarCustomSection: {
+      id: string;
+      name: string;
+      room_ids: string[];
+    };
+    RoomSidebarOrganization: {
+      sort_mode: components["schemas"]["RoomSidebarSortMode"];
+      pinned_order: string[];
+      manual_order: string[];
+      custom_sections: components["schemas"]["RoomSidebarCustomSection"][];
+      collapsed_sections: {
+        [key: string]: boolean;
+      };
+    };
+    RoomSidebarOrganizationState: {
+      organization: components["schemas"]["RoomSidebarOrganization"];
+      /** @description Omitted until the Account saves sidebar organization preferences for this Tenant. */
+      updated_at?: components["schemas"]["Timestamp"];
+    };
+    UpdateRoomSidebarOrganizationRequest: {
+      organization: components["schemas"]["RoomSidebarOrganization"];
+    };
     RoomBackgroundTask: {
       id: components["schemas"]["Id"];
       title: string;
@@ -16931,6 +16978,60 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
+    };
+  };
+  getRoomSidebarOrganization: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current sidebar organization preferences (default empty layout with updated_at omitted before first save). */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomSidebarOrganizationState"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putRoomSidebarOrganization: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateRoomSidebarOrganizationRequest"];
+      };
+    };
+    responses: {
+      /** @description Normalized sidebar organization preferences after persistence. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["RoomSidebarOrganizationState"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      413: components["responses"]["PayloadTooLarge"];
     };
   };
   listRoomBackgroundTasks: {

@@ -5549,6 +5549,27 @@ func (e RoomRunVisibilityKind) Valid() bool {
 	}
 }
 
+// Defines values for RoomSidebarSortMode.
+const (
+	Default      RoomSidebarSortMode = "default"
+	Manual       RoomSidebarSortMode = "manual"
+	RunningFirst RoomSidebarSortMode = "running-first"
+)
+
+// Valid indicates whether the value is a known member of the RoomSidebarSortMode enum.
+func (e RoomSidebarSortMode) Valid() bool {
+	switch e {
+	case Default:
+		return true
+	case Manual:
+		return true
+	case RunningFirst:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for RoomSnapshotPayloadKind.
 const (
 	RoomCreated RoomSnapshotPayloadKind = "room.created"
@@ -14251,6 +14272,35 @@ type RoomRunVisibilityKind string
 // RoomSeq Monotonically increasing sequence allocated within one Room.
 type RoomSeq = int64
 
+// RoomSidebarCustomSection defines model for RoomSidebarCustomSection.
+type RoomSidebarCustomSection struct {
+	Id      string   `json:"id"`
+	Name    string   `json:"name"`
+	RoomIds []string `json:"room_ids"`
+}
+
+// RoomSidebarOrganization defines model for RoomSidebarOrganization.
+type RoomSidebarOrganization struct {
+	CollapsedSections map[string]bool            `json:"collapsed_sections"`
+	CustomSections    []RoomSidebarCustomSection `json:"custom_sections"`
+	ManualOrder       []string                   `json:"manual_order"`
+	PinnedOrder       []string                   `json:"pinned_order"`
+
+	// SortMode Ordering strategy for the Messages sidebar room list.
+	SortMode RoomSidebarSortMode `json:"sort_mode"`
+}
+
+// RoomSidebarOrganizationState defines model for RoomSidebarOrganizationState.
+type RoomSidebarOrganizationState struct {
+	Organization RoomSidebarOrganization `json:"organization"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt *Timestamp `json:"updated_at,omitempty"`
+}
+
+// RoomSidebarSortMode Ordering strategy for the Messages sidebar room list.
+type RoomSidebarSortMode string
+
 // RoomSnapshotPayload defines model for RoomSnapshotPayload.
 type RoomSnapshotPayload struct {
 	Kind RoomSnapshotPayloadKind `json:"kind"`
@@ -15601,6 +15651,11 @@ type UnifiedDocumentVersionRef struct {
 // UpdateMobileRelayNodeRequest defines model for UpdateMobileRelayNodeRequest.
 type UpdateMobileRelayNodeRequest struct {
 	Enabled bool `json:"enabled"`
+}
+
+// UpdateRoomSidebarOrganizationRequest defines model for UpdateRoomSidebarOrganizationRequest.
+type UpdateRoomSidebarOrganizationRequest struct {
+	Organization RoomSidebarOrganization `json:"organization"`
 }
 
 // UpdateVoiceSettingsRequest defines model for UpdateVoiceSettingsRequest.
@@ -17833,6 +17888,9 @@ type RefreshPersonalWikiJSONRequestBody = PersonalWikiRefreshRequest
 
 // CreateRoomJSONRequestBody defines body for CreateRoom for application/json ContentType.
 type CreateRoomJSONRequestBody = HumanRoomCreateRequest
+
+// PutRoomSidebarOrganizationJSONRequestBody defines body for PutRoomSidebarOrganization for application/json ContentType.
+type PutRoomSidebarOrganizationJSONRequestBody = UpdateRoomSidebarOrganizationRequest
 
 // UpdateVoiceSettingsJSONRequestBody defines body for UpdateVoiceSettings for application/json ContentType.
 type UpdateVoiceSettingsJSONRequestBody = UpdateVoiceSettingsRequest

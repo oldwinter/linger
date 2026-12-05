@@ -12,7 +12,10 @@ const PREFERENCE_PREFIX =
   ACCOUNT_PREFERENCE_KEY_PREFIXES.roomSidebarOrganization;
 const ORGANIZATION_CHANGED = "room-sidebar-organization-changed";
 
+export const MAX_CUSTOM_SECTIONS = 50;
 export const MAX_CUSTOM_SECTION_NAME_LENGTH = 48;
+export const MAX_SIDEBAR_ORDER_ITEMS = 500;
+export const MAX_COLLAPSED_SECTIONS = 100;
 
 /** Ordering strategy for the Messages sidebar list. */
 export type RoomSidebarSortMode = "default" | "running-first" | "manual";
@@ -47,7 +50,10 @@ export function isRoomSidebarSortMode(
   return value === "default" || value === "running-first" || value === "manual";
 }
 
-function uniqueNonEmptyStrings(raw: unknown): string[] {
+function uniqueNonEmptyStrings(
+  raw: unknown,
+  maxItems = MAX_SIDEBAR_ORDER_ITEMS,
+): string[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const result: string[] = [];
@@ -55,10 +61,15 @@ function uniqueNonEmptyStrings(raw: unknown): string[] {
     if (typeof item !== "string") continue;
     const trimmed = item.trim();
     if (!trimmed || seen.has(trimmed)) continue;
+    if (result.length >= maxItems) break;
     seen.add(trimmed);
     result.push(trimmed);
   }
   return result;
+}
+
+function truncateCodePoints(value: string, maxLength: number): string {
+  return [...value].slice(0, maxLength).join("");
 }
 
 /**
@@ -100,8 +111,12 @@ export function normalizeSidebarOrganization(
       if (typeof entry.id !== "string" || typeof entry.name !== "string") {
         continue;
       }
+      if (customSections.length >= MAX_CUSTOM_SECTIONS) break;
       const id = entry.id.trim();
-      const name = entry.name.trim().slice(0, MAX_CUSTOM_SECTION_NAME_LENGTH);
+      const name = truncateCodePoints(
+        entry.name.trim(),
+        MAX_CUSTOM_SECTION_NAME_LENGTH,
+      );
       if (!id || !name || seenSectionIds.has(id)) continue;
       seenSectionIds.add(id);
 
@@ -121,13 +136,21 @@ export function normalizeSidebarOrganization(
     typeof record.collapsedSections === "object" &&
     !Array.isArray(record.collapsedSections)
   ) {
+    const collapsedKeys: string[] = [];
     for (const [sectionId, collapsed] of Object.entries(
       record.collapsedSections as Record<string, unknown>,
     )) {
       const trimmedId = sectionId.trim();
       if (trimmedId && collapsed === true) {
-        collapsedSections[trimmedId] = true;
+        collapsedKeys.push(trimmedId);
       }
+    }
+    const cappedKeys =
+      collapsedKeys.length > MAX_COLLAPSED_SECTIONS
+        ? [...collapsedKeys].sort().slice(0, MAX_COLLAPSED_SECTIONS)
+        : collapsedKeys;
+    for (const key of cappedKeys) {
+      collapsedSections[key] = true;
     }
   }
 
@@ -150,6 +173,45 @@ export function isDefaultSidebarOrganization(
     organization.customSections.length === 0 &&
     Object.keys(organization.collapsedSections).length === 0
   );
+}
+
+/** Structural equality check so identical server snapshots do not re-render or rewrite storage. */
+export function areSidebarOrganizationsEqual(
+  left: RoomSidebarOrganization,
+  right: RoomSidebarOrganization,
+): boolean {
+  if (left.sortMode !== right.sortMode) return false;
+  if (
+    left.pinnedOrder.length !== right.pinnedOrder.length ||
+    left.manualOrder.length !== right.manualOrder.length ||
+    left.customSections.length !== right.customSections.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < left.pinnedOrder.length; i += 1) {
+    if (left.pinnedOrder[i] !== right.pinnedOrder[i]) return false;
+  }
+  for (let i = 0; i < left.manualOrder.length; i += 1) {
+    if (left.manualOrder[i] !== right.manualOrder[i]) return false;
+  }
+  for (let i = 0; i < left.customSections.length; i += 1) {
+    const a = left.customSections[i]!;
+    const b = right.customSections[i]!;
+    if (a.id !== b.id || a.name !== b.name) return false;
+    if (a.roomIds.length !== b.roomIds.length) return false;
+    for (let j = 0; j < a.roomIds.length; j += 1) {
+      if (a.roomIds[j] !== b.roomIds[j]) return false;
+    }
+  }
+  const leftKeys = Object.keys(left.collapsedSections);
+  const rightKeys = Object.keys(right.collapsedSections);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (left.collapsedSections[key] !== right.collapsedSections[key]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
