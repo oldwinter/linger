@@ -549,8 +549,10 @@ Gateway and runs Agents. The daemon exits with the app.
   `UpdaterModule` announces an unpacked macOS bundle or Windows archive `ready`,
   `prepareUpdateTool` (resolving `resources/app/dist/installer` on Windows and
   `Contents/Resources/app/dist/installer` on macOS) best-effort pre-fetches
-  that bundle's pinned `localmodels` tool into the enrolled local
-  installation's tool cache, pre-stages the staged bundle's packed source
+  that bundle's pinned `localmodels` tool (explicitly with `origin: "bundled"`
+  so the incoming Shell's bundled archive stages cleanly without colliding with
+  or mutating the running Shell's `<home>/tools/localmodels/active.json`) into
+  the enrolled local installation's tool cache, pre-stages the staged bundle's packed source
   checkout, TeamHub binaries, and offline runtime directory or `.tar.zst`
   archive (when present) into the enrolled home's versioned source directory,
   and pre-stages its shared bundled Node.js binary (`runtime/bin/node.exe` to
@@ -695,14 +697,15 @@ Gateway and runs Agents. The daemon exits with the app.
   hidden window (`preloadAuthenticated`), and awaiting agents.
 - `src/main/updater.ts`: `UpdaterModule` defers startup leftover cleanup
   (both `.LingerX-old-*` / `.LingerX-update-*` and legacy `.Linger-old-*` /
-  `.Linger-update-*` beside the macOS app bundle or Windows `installDir`, and
-  previous downloads including update helper copies) while preserving an intact
-  verified macOS staged bundle newer than the running version (marked by
-  `.lingerx-staged.json` beside `LingerX.app`) so `check()` can reuse it across
-  plain restarts without re-downloading. Cleanup waits until 5 s after
-  `local-server.busy` clears (pausing while busy, with a 60 s fallback when no
-  busy event arrives), runs at most once via a memoized promise, and flushes or
-  coalesces onto any in-flight cleanup before downloading in `check()`. On installed Windows builds (`windows-setup` with
+  `.Linger-update-*` in `downloadDirectory` as well as legacy entries beside
+  the macOS app bundle or Windows `installDir`, plus stale downloads and update
+  helper copies, while preserving active downloads, any currently staged
+  update, and an intact verified macOS staged bundle newer than the running
+  version marked by `.lingerx-staged.json` so `check()` can reuse it across
+  plain restarts without re-downloading) until 5 s after `local-server.busy`
+  clears (pausing while busy, with a 60 s fallback when no busy event arrives),
+  runs it at most once via a memoized promise, and flushes or coalesces onto
+  any in-flight cleanup before downloading in `check()`. On installed Windows builds (`windows-setup` with
   `installDir`), when the signed manifest includes `win32-x64-archive`
   (`archivePackageFor`, pointing to `Linger-<ver>-windows-x64-portable.zip`
   while keeping `win32-x64` at `setup.exe` for older clients), it downloads and
@@ -727,7 +730,15 @@ Gateway and runs Agents. The daemon exits with the app.
   `installDir`, but exit with the main process within the swap helper's
   rename retry window. A failure logs `app.chdir_failed` and startup
   continues.
-  On packaged macOS builds (`app-bundle`), update and permission restarts use a
+  On packaged macOS builds (`app-bundle`), updates verify write access to the
+  bundle's parent directory before downloading, unpack `.Linger-update-<ver>`
+  and move replaced `.Linger-old-<timestamp>` bundles inside `downloadDirectory`
+  (`<userData>/updates`) when it shares a volume with the installed `.app`
+  bundle so `/Applications` stays clean (falling back to a same-directory
+  `.Linger-old-<timestamp>` backup when `Linger.app` itself is not user-writable,
+  falling back to staging and swapping beside the bundle on cross-volume mounts,
+  and restoring the replaced bundle if the second rename fails), and update and
+  permission restarts use a
   detached LaunchServices helper (`src/main/macos-relaunch.ts`) instead of
   `app.relaunch()`: after `host.stop("update")`, the helper waits for the
   outgoing PID to exit, runs `lsregister -f` on the `.app` bundle, and launches
@@ -1155,7 +1166,12 @@ Gateway and runs Agents. The daemon exits with the app.
   tray, or `Linger.exe --quit`) hides the window and closes any floating voice window right away
   (`WindowManager.prepareQuit()`, which also blocks `show()` while quitting),
   stops local models via `LocalServer.stopLocalModelsOnQuit(computerDaemon.stateDirectory(), { requestedAt })`
-  before `ModuleHost.stop("quit")` terminates `ComputerDaemon` (first stopping
+  before `ModuleHost.stop("quit")` terminates `ComputerDaemon` (forwarding the
+  effective V2 `appVersion` — falling back to Shell `VERSION` — as
+  `LINGER_APP_VERSION` across `#daemonEnv()`, `#inspectEnv()`, and quit so
+  `stopLocalmodelsWithDaemon` resolves each home's verified
+  `<home>/tools/localmodels/active.json` once under the same version/platform
+  gate with `retireStale: false`, first stopping
   any background local-model download and cancelling any active Setup install
   job so in-flight `localmodels prepare` releases `daemon-localmodels.lock`,
   then calling the live Daemon's owner-only `POST /localmodels/stop` under a

@@ -77,7 +77,7 @@ llamacpp:n_busy_slots_per_decode 1
 			},
 		},
 	})
-	library := &Library{tool: &fake.tool}
+	library := &Library{toolHandle: NewToolHandle(&fake.tool)}
 	snapshot, err := library.ScrapeEngineTelemetry(context.Background())
 	if err != nil {
 		t.Fatalf("scrape failed: %v", err)
@@ -137,7 +137,7 @@ func TestScrapeEngineTelemetryFailClosedAndFailOpen(t *testing.T) {
 				"metrics_url": "http://10.255.255.1:9/metrics",
 			}},
 		})
-		library := &Library{tool: &fake.tool}
+		library := &Library{toolHandle: NewToolHandle(&fake.tool)}
 		snapshot, err := library.ScrapeEngineTelemetry(context.Background())
 		if err != nil {
 			t.Fatal(err)
@@ -164,7 +164,7 @@ func TestScrapeEngineTelemetryFailClosedAndFailOpen(t *testing.T) {
 				"metrics_url": engine.URL + "/metrics",
 			}},
 		})
-		snapshot, err := (&Library{tool: &fake.tool}).ScrapeEngineTelemetry(context.Background())
+		snapshot, err := (&Library{toolHandle: NewToolHandle(&fake.tool)}).ScrapeEngineTelemetry(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -195,7 +195,7 @@ func TestScrapeEngineTelemetryFailClosedAndFailOpen(t *testing.T) {
 				},
 			},
 		})
-		snapshot, err := (&Library{tool: &fake.tool}).ScrapeEngineTelemetry(context.Background())
+		snapshot, err := (&Library{toolHandle: NewToolHandle(&fake.tool)}).ScrapeEngineTelemetry(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -243,7 +243,7 @@ func TestScrapeEngineTelemetryLibraryFallbackDerivesLlama(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(fake.state, runtimeIndexFilename), []byte(`{"schema":"localmodels.runtime-index/v99"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err := (&Library{tool: &fake.tool}).ScrapeEngineTelemetry(context.Background())
+	snapshot, err := (&Library{toolHandle: NewToolHandle(&fake.tool)}).ScrapeEngineTelemetry(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,7 +285,7 @@ func TestScrapeEngineTelemetryKeyFileSendsAuthWhenRequiredFlagIsFalse(t *testing
 			"metrics_requires_auth": false, "api_key_file": keyFile,
 		}},
 	})
-	_, err := (&Library{tool: &fake.tool}).ScrapeEngineTelemetry(context.Background())
+	_, err := (&Library{toolHandle: NewToolHandle(&fake.tool)}).ScrapeEngineTelemetry(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +314,7 @@ func TestScrapeEngineTelemetryHostMismatchAndInvalidSlots(t *testing.T) {
 				"base_url": engine.URL + "/v1", "slots_url": other.URL + "/slots", "metrics_url": engine.URL + "/metrics",
 			}},
 		})
-		snapshot, err := (&Library{tool: &fake.tool}).ScrapeEngineTelemetry(context.Background())
+		snapshot, err := (&Library{toolHandle: NewToolHandle(&fake.tool)}).ScrapeEngineTelemetry(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -340,7 +340,7 @@ func TestScrapeEngineTelemetryHostMismatchAndInvalidSlots(t *testing.T) {
 				"base_url": engine.URL + "/v1", "slots_url": engine.URL + "/slots", "metrics_url": engine.URL + "/metrics",
 			}},
 		})
-		snapshot, err := (&Library{tool: &fake.tool}).ScrapeEngineTelemetry(context.Background())
+		snapshot, err := (&Library{toolHandle: NewToolHandle(&fake.tool)}).ScrapeEngineTelemetry(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -363,7 +363,7 @@ func TestScrapeEngineTelemetryHostMismatchAndInvalidSlots(t *testing.T) {
 			"models": []any{},
 		})
 		writeDiskModelRecord(t, fake.state, "stale.json", makeDiskModelRecord(testModel, "loaded", testPiModel, stale.URL+"/v1", "Qwen3-4B-Q4_K_M", t.TempDir()))
-		snapshot, err := (&Library{tool: &fake.tool}).ScrapeEngineTelemetry(context.Background())
+		snapshot, err := (&Library{toolHandle: NewToolHandle(&fake.tool)}).ScrapeEngineTelemetry(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -481,7 +481,7 @@ func TestScrapeEngineTelemetryOMLXRuntimeIndexDerivesAdminEndpointsAndStripsSecr
 			},
 		},
 	})
-	library := &Library{tool: &fake.tool, hostTotalMemoryBytes: 24 << 30}
+	library := &Library{toolHandle: NewToolHandle(&fake.tool), hostTotalMemoryBytes: 24 << 30}
 	snapshot, err := library.ScrapeEngineTelemetry(context.Background())
 	if err != nil {
 		t.Fatalf("ScrapeEngineTelemetry: %v", err)
