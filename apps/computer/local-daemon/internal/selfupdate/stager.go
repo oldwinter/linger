@@ -48,6 +48,9 @@ type StageRequest struct {
 	Target    string
 	App       protocol.ReleaseFile
 	Deps      protocol.ReleaseFile
+	// InstallerSHA256 optionally pins the expected SHA-256 digest of the
+	// Windows PowerShell installer script when fetched separately.
+	InstallerSHA256 string
 }
 
 // Stager prepares a build while the daemon keeps serving work, then activates
@@ -62,6 +65,9 @@ type Stager interface {
 type Prepared struct {
 	request   StageRequest
 	installer []byte
+	// installerSHA256 pins the verified Windows PowerShell installer digest
+	// between Prepare and Activate to detect local tampering.
+	installerSHA256 string
 	// directory holds the archives and installer WindowsStager downloaded.
 	directory string
 }
@@ -92,7 +98,7 @@ func (s ScriptStager) client() *http.Client {
 	if s.HTTPClient != nil {
 		return s.HTTPClient
 	}
-	return &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
+	return &http.Client{Transport: &http.Transport{Proxy: nil}}
 }
 
 // Prepare downloads and verifies the app archive, then lets the installer
@@ -100,6 +106,9 @@ func (s ScriptStager) client() *http.Client {
 func (s ScriptStager) Prepare(ctx context.Context, request StageRequest) (*Prepared, error) {
 	ctx, cancel := context.WithTimeout(ctx, stageTimeout)
 	defer cancel()
+	if err := validateWebOrigin(request.WebOrigin); err != nil {
+		return nil, &StageError{Stage: "verify", Err: err}
+	}
 	// Only this user can write the 0700 directory, so bash runs and the
 	// installer reads the bytes that were verified.
 	directory, err := os.MkdirTemp("", "linger-computer-upgrade-")
@@ -148,6 +157,10 @@ func (s ScriptStager) downloadApp(ctx context.Context, request StageRequest, des
 // extractInstaller returns the installer template from a verified app
 // archive and ignores every other entry.
 func extractInstaller(archive string) ([]byte, error) {
+	return extractArchiveEntry(archive, installerEntry, maxInstallerLen)
+}
+
+func extractArchiveEntry(archive, targetEntry string, maxLen int64) ([]byte, error) {
 	file, err := os.Open(archive)
 	if err != nil {
 		return nil, err
@@ -157,22 +170,30 @@ func extractInstaller(archive string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = compressed.Close() }()
 	reader := tar.NewReader(compressed)
 	for {
 		header, err := reader.Next()
 		if errors.Is(err, io.EOF) {
-			return nil, errors.New("app archive has no " + installerEntry)
+			return nil, errors.New("app archive has no " + targetEntry)
 		}
 		if err != nil {
 			return nil, err
 		}
-		if strings.TrimPrefix(header.Name, "./") != installerEntry {
+		if strings.TrimPrefix(header.Name, "./") != targetEntry {
 			continue
 		}
-		if header.Typeflag != tar.TypeReg || header.Size > maxInstallerLen {
-			return nil, errors.New(installerEntry + " is not a regular file within the size limit")
+		if header.Typeflag != tar.TypeReg || header.Size < 0 || header.Size > maxLen {
+			return nil, errors.New(targetEntry + " is not a regular file within the size limit")
 		}
-		return io.ReadAll(reader)
+		data, err := io.ReadAll(io.LimitReader(reader, maxLen+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > maxLen {
+			return nil, errors.New(targetEntry + " exceeds size limit")
+		}
+		return data, nil
 	}
 }
 

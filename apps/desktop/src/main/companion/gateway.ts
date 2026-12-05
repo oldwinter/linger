@@ -82,30 +82,167 @@ const DEFAULT_STOP_TIMEOUT_MS = 2_000;
 
 const STRIPPED_UPSTREAM_HEADERS = new Set([
   "authorization",
+  "connection",
   "cookie",
+  "forwarded",
   "host",
+  "keep-alive",
   "origin",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
   "referer",
   "sec-fetch-dest",
   "sec-fetch-mode",
   "sec-fetch-site",
   "sec-fetch-user",
-  "x-forwarded-for",
-  "x-forwarded-host",
-  "x-forwarded-proto",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "x-real-ip",
 ]);
 
-const FORBIDDEN_V0_EXACT_OR_PREFIX = [
-  "/v0/local/identity",
-  "/v0/local/session",
-  "/v0/auth/login",
-  "/v0/auth/logout",
-  "/v0/account/password",
-  "/v0/local-computer-enrollments",
+const STRIPPED_UPSTREAM_HEADER_PREFIXES = [
+  "x-forwarded-",
+  "x-linger-",
+] as const;
+
+interface AllowedV0Route {
+  readonly method: string;
+  readonly segments: readonly string[];
+}
+
+// Strict method + path allowlist aligned with apps/teamhub/internal/mobilegateway/allowlist.go.
+// High-risk control-plane routes (account email/password, phone pairings/approvals,
+// mobile relay management, local computer enrollments, Agent MCP & external channel
+// configuration) are intentionally excluded.
+const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
+  ["GET", "/v0/me"],
+  ["GET", "/v0/session"],
+  ["POST", "/v0/session"],
+  ["GET", "/v0/events"],
+  ["GET", "/v0/tenants/:/rooms"],
+  ["GET", "/v0/tenants/:/another-me"],
+  ["GET", "/v0/tenants/:/agent-availability"],
+  ["GET", "/v0/tenants/:/agents"],
+  ["GET", "/v0/tenants/:/agents/:/avatar-image"],
+  ["GET", "/v0/rooms/:"],
+  ["GET", "/v0/rooms/:/events"],
+  ["GET", "/v0/rooms/:/members"],
+  ["GET", "/v0/rooms/:/messages"],
+  ["GET", "/v0/rooms/:/messages/:"],
+  ["POST", "/v0/rooms/:/messages"],
+  ["PUT", "/v0/rooms/:/read-state"],
+  ["POST", "/v0/rooms/:/message-attachment-uploads"],
+  ["DELETE", "/v0/rooms/:/message-attachment-uploads/:"],
+  ["GET", "/v0/rooms/:/run-statuses"],
+  ["GET", "/v0/rooms/:/runtime-presentation-runs"],
+  ["GET", "/v0/rooms/:/runs/:/runtime-presentation-events"],
+  ["POST", "/v0/rooms/:/runs/:/cancel"],
+  ["GET", "/v0/rooms/:/runs/:/activities"],
+  ["POST", "/v0/decisions/:"],
+  ["GET", "/v0/decisions/:/screenshot"],
+  ["POST", "/v0/rooms/:/voice-sessions"],
+  ["GET", "/v0/voice-sessions/:"],
+  ["POST", "/v0/voice-sessions/:/connection-credentials"],
+  ["POST", "/v0/voice-sessions/:/dictation-commit"],
+  ["POST", "/v0/voice-sessions/:/captures"],
+  ["POST", "/v0/voice-captures/:/stop"],
+  ["GET", "/v0/voice-captures/:"],
+  ["GET", "/v0/voice-sessions/:/events"],
+  ["GET", "/v0/voice-sessions/:/events/stream"],
+  ["GET", "/v0/voice-sessions/:/transcript-events"],
+  ["DELETE", "/v0/voice-sessions/:"],
+  ["GET", "/v0/tenants/:/memory"],
+  ["GET", "/v0/tenants/:/memory/:"],
+  ["GET", "/v0/documents/:"],
+  ["GET", "/v0/documents/:/downloads"],
+  ["GET", "/v0/document-versions/:"],
+  ["GET", "/v0/document-versions/:/content"],
+  ["GET", "/v0/document-assets/:/content"],
+  ["PUT", "/v0/document-comments/:/reactions/:"],
+  ["DELETE", "/v0/document-comments/:/reactions/:"],
+  ["GET", "/v0/tenants/:/personal-wiki/documents"],
+  ["GET", "/v0/library/documents"],
+  ["PUT", "/v0/me/phone/push-grant"],
+  ["DELETE", "/v0/me/phone/push-grant"],
+  ["PUT", "/v0/me/phone/push-preferences"],
+  ["POST", "/v0/rooms/:/presence"],
+  ["GET", "/v0/rooms/:/routines"],
+  ["GET", "/v0/external-apps"],
+  ["GET", "/v0/external-connections"],
+  ["GET", "/v0/external-connections/:/agent-grants"],
+  ["PUT", "/v0/external-connections/:/agent-grants/:"],
+  ["GET", "/v0/tenants/:/local-computers"],
+  ["POST", "/v0/tenants/:/agents"],
+  ["POST", "/v0/tenants/:/direct-rooms"],
+  ["PATCH", "/v0/routines/:"],
+  ["GET", "/v0/external-connections/:"],
+  ["POST", "/v0/external-connections"],
+  ["POST", "/v0/external-connections/:/reauthorizations"],
+  ["POST", "/v0/external-connections/:/status-checks"],
+  ["PUT", "/v0/external-apps/provider-key"],
+  ["GET", "/v0/web-search/backends"],
+  ["PUT", "/v0/web-search/backends/:/key"],
+  ["GET", "/v0/rooms/:/background-tasks"],
+  ["POST", "/v0/rooms/:/background-tasks/:/cancel"],
+  ["GET", "/v0/tasks/:/execution"],
+  ["GET", "/v0/tasks/:/conversation"],
+  ["GET", "/v0/tasks/:/runtime-presentation-runs"],
+  ["GET", "/v0/tenants/:/work-items"],
+  ["POST", "/v0/tenants/:/work-items"],
+  ["GET", "/v0/work-items/:"],
+  ["PATCH", "/v0/work-items/:"],
+  ["POST", "/v0/work-items/:/transitions"],
+  ["GET", "/v0/work-items/:/comments"],
+  ["POST", "/v0/work-items/:/comments"],
+  ["GET", "/v0/tenants/:/inbox/needs-you"],
+  ["POST", "/v0/tenants/:/inbox/needs-you/snooze"],
+  ["POST", "/v0/tenants/:/inbox/needs-you/unsnooze"],
+  ["GET", "/v0/tenants"],
+  ["GET", "/v0/tenants/:"],
+  ["GET", "/v0/tenants/:/room-activity"],
+  ["POST", "/v0/tenants/:/rooms"],
+  ["PATCH", "/v0/rooms/:"],
+  ["PUT", "/v0/rooms/:/pin"],
+  ["GET", "/v0/rooms/:/pins"],
+  ["PUT", "/v0/rooms/:/messages/:/pin"],
+  ["DELETE", "/v0/rooms/:/messages/:/pin"],
+  ["PUT", "/v0/rooms/:/messages/:/reactions/:"],
+  ["DELETE", "/v0/rooms/:/messages/:/reactions/:"],
+  ["POST", "/v0/rooms/:/messages/:/thread"],
+  ["POST", "/v0/rooms/:/routines"],
+  ["DELETE", "/v0/routines/:"],
+  ["POST", "/v0/routines/:/run"],
+  ["GET", "/v0/tenants/:/actors"],
+  ["GET", "/v0/tenants/:/skill-manifests"],
+  ["GET", "/v0/tenants/:/me/pocket-notes"],
+  ["PUT", "/v0/tenants/:/me/pocket-notes/today"],
+  ["DELETE", "/v0/tenants/:/me/pocket-notes/:"],
+  ["GET", "/v0/tenants/:/me/proactive-rules"],
+  ["GET", "/v0/tenants/:/account-profile"],
+  ["PATCH", "/v0/tenants/:/account-profile"],
+  ["GET", "/v0/tenants/:/personal-profile"],
+  ["GET", "/v0/tenants/:/personal-insights"],
+  ["GET", "/v0/tenants/:/personal-wiki"],
+  ["GET", "/v0/tenants/:/messages/search"],
+  ["GET", "/v0/library/documents/search"],
+  ["GET", "/v0/documents/:/mail"],
+  ["POST", "/v0/documents/:/mail"],
+  ["POST", "/v0/documents/:/mail/decline"],
+  ["GET", "/v0/tenants/:/local-computers/:/local-models"],
+  ["GET", "/v0/tenants/:/local-computers/:/model-source"],
+  ["GET", "/v0/tenants/:/local-computers/:/system-telemetry"],
+  ["GET", "/v0/tenants/:/local-computers/:/system-telemetry/stream"],
 ];
 
-const TENANT_ENROLLMENTS_PATTERN =
-  /^\/v0\/tenants\/[^/]+\/local-computer-enrollments(?:\/|$)/u;
+const ALLOWED_V0_ROUTES: readonly AllowedV0Route[] = ALLOWED_V0_ROUTE_SPECS.map(
+  ([method, pattern]) => ({
+    method,
+    segments: pattern.replace(/^\/+|\/+$/gu, "").split("/"),
+  }),
+);
 
 function writeJson(
   res: ServerResponse,
@@ -218,14 +355,61 @@ export function normalizeRequestPath(
   return { ok: true, pathname: collapsed, encodedPath, search };
 }
 
-export function isForbiddenV0Path(pathname: string): boolean {
-  const lower = pathname.split(/[?#]/u, 1)[0]!.toLowerCase();
-  for (const blocked of FORBIDDEN_V0_EXACT_OR_PREFIX) {
-    if (lower === blocked || lower.startsWith(`${blocked}/`)) {
-      return true;
+export function isAllowedV0Route(method: string, pathname: string): boolean {
+  if (
+    !pathname.startsWith("/v0/") ||
+    FORBIDDEN_RAW_PATH_ENCODINGS.test(pathname) ||
+    FORBIDDEN_DECODED_PATH_CHARS.test(pathname)
+  ) {
+    return false;
+  }
+  const normalizedMethod = method.trim().toUpperCase();
+  const trimmed = pathname.replace(/^\/+|\/+$/gu, "");
+  if (!trimmed) return false;
+  const segments = trimmed.split("/");
+  for (const segment of segments) {
+    if (
+      !segment ||
+      segment === "." ||
+      segment === ".." ||
+      segment.includes("..")
+    ) {
+      return false;
     }
   }
-  return TENANT_ENROLLMENTS_PATTERN.test(lower);
+  for (const route of ALLOWED_V0_ROUTES) {
+    if (route.method !== normalizedMethod) continue;
+    if (route.segments.length !== segments.length) continue;
+    let matched = true;
+    for (let i = 0; i < route.segments.length; i += 1) {
+      const part = route.segments[i]!;
+      if (part === ":") {
+        if (!segments[i]) {
+          matched = false;
+          break;
+        }
+        continue;
+      }
+      if (part !== segments[i]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
+export function isForbiddenV0Path(pathname: string, method?: string): boolean {
+  if (method !== undefined) {
+    return !isAllowedV0Route(method, pathname);
+  }
+  for (const candidateMethod of ["GET", "POST", "PUT", "PATCH", "DELETE"]) {
+    if (isAllowedV0Route(candidateMethod, pathname)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function parseBearerToken(req: IncomingMessage): string | undefined {
@@ -316,15 +500,52 @@ function readJsonBody(
   });
 }
 
-function buildUpstreamHeaders(
+function parseConnectionHeaderTokens(
+  header: string | string[] | undefined,
+): ReadonlySet<string> {
+  const tokens = new Set<string>();
+  if (header === undefined) return tokens;
+  const rawList = Array.isArray(header) ? header : [header];
+  for (const entry of rawList) {
+    for (const part of entry.split(",")) {
+      const token = part.trim().toLowerCase();
+      if (token) tokens.add(token);
+    }
+  }
+  return tokens;
+}
+
+function isStrippedUpstreamHeader(
+  lowerName: string,
+  connectionTokens: ReadonlySet<string>,
+): boolean {
+  if (
+    STRIPPED_UPSTREAM_HEADERS.has(lowerName) ||
+    connectionTokens.has(lowerName)
+  ) {
+    return true;
+  }
+  for (const prefix of STRIPPED_UPSTREAM_HEADER_PREFIXES) {
+    if (lowerName.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+export function buildUpstreamHeaders(
   req: IncomingMessage,
   targetHost: string,
   extra: Record<string, string | undefined>,
 ): OutgoingHttpHeaders {
+  const connectionTokens = parseConnectionHeaderTokens(req.headers.connection);
   const headers: OutgoingHttpHeaders = {};
   for (const [key, value] of Object.entries(req.headers)) {
     const lower = key.toLowerCase();
-    if (STRIPPED_UPSTREAM_HEADERS.has(lower) || value === undefined) continue;
+    if (
+      value === undefined ||
+      isStrippedUpstreamHeader(lower, connectionTokens)
+    ) {
+      continue;
+    }
     headers[lower] = value;
   }
   headers.host = targetHost;
@@ -1073,9 +1294,9 @@ export class CompanionGateway {
       return;
     }
 
-    // TeamHub reverse proxy: only /v0/* paths are exposed.
+    // TeamHub reverse proxy: only strictly allowlisted /v0/* mobile routes are exposed.
     if (pathname === "/v0" || pathname.startsWith("/v0/")) {
-      if (isForbiddenV0Path(pathname)) {
+      if (!isAllowedV0Route(method, pathname)) {
         writeError(
           res,
           403,
@@ -1184,7 +1405,6 @@ export class CompanionGateway {
 
     const upstreamHeaders = buildUpstreamHeaders(req, target.host, {
       cookie: `teamhub_session=${sessionCookie}`,
-      "x-forwarded-for": req.socket.remoteAddress ?? "",
     });
 
     let upstreamRes: IncomingMessage | undefined;
@@ -1442,7 +1662,8 @@ export class CompanionGateway {
     const requester = isHttps ? https.request : http.request;
 
     const upstreamHeaders = buildUpstreamHeaders(req, target.host, {
-      "x-forwarded-for": req.socket.remoteAddress ?? "",
+      connection: "Upgrade",
+      upgrade: "websocket",
     });
 
     const upstreamReq = requester({

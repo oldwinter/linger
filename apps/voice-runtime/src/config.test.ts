@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { sanitizeLiveKitProxyEnv } from "@linger/service-kit/node";
 
-import { calculateWorkerLoad, loadConfig } from "./config.js";
+import { calculateWorkerLoad, loadBridgeConfig, loadConfig } from "./config.js";
 
 const base = {
   TEAMHUB_BASE_URL: "http://127.0.0.1:8080",
@@ -167,5 +167,67 @@ describe("loadConfig", () => {
   it("reports proportional worker load", () => {
     expect(calculateWorkerLoad(8, 16)).toBe(0.5);
     expect(calculateWorkerLoad(16, 16)).toBe(1);
+  });
+
+  it("rejects default LiveKit development credentials on non-loopback endpoints", () => {
+    expect(() =>
+      loadConfig({
+        ...base,
+        LIVEKIT_URL: "wss://livekit.example.test",
+      }),
+    ).toThrow("LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+
+    expect(() =>
+      loadConfig({
+        ...base,
+        LIVEKIT_URL: "wss://livekit.example.test",
+        LIVEKIT_API_KEY: "custom-key",
+      }),
+    ).toThrow("LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+
+    expect(() =>
+      loadConfig({
+        ...base,
+        WEB_PUBLIC_ORIGIN: "https://team.example.test",
+      }),
+    ).toThrow("LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+
+    expect(() =>
+      loadBridgeConfig({
+        VOICE_BRIDGE_TOKEN: "bridge-token-1",
+        LIVEKIT_URL: "wss://livekit.example.test",
+      }),
+    ).toThrow("LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+
+    // Loopback origins still allow local development defaults.
+    for (const loopbackUrl of [
+      "ws://127.0.0.1:17880",
+      "ws://localhost:17880",
+      "ws://[::1]:17880",
+    ]) {
+      expect(
+        loadConfig({ ...base, LIVEKIT_URL: loopbackUrl }).livekitApiKey,
+      ).toBe("devkey");
+      expect(
+        loadBridgeConfig({
+          VOICE_BRIDGE_TOKEN: "bridge-token-1",
+          LIVEKIT_URL: loopbackUrl,
+        }).livekitApiKey,
+      ).toBe("devkey");
+    }
+
+    // Explicit non-default credentials succeed on non-loopback endpoints.
+    expect(
+      loadBridgeConfig({
+        VOICE_BRIDGE_TOKEN: "bridge-token-1",
+        LIVEKIT_URL: "wss://livekit.example.test",
+        LIVEKIT_API_KEY: "prod-key",
+        LIVEKIT_API_SECRET: "prod-secret-value-not-default",
+      }),
+    ).toMatchObject({
+      livekitUrl: "wss://livekit.example.test",
+      livekitApiKey: "prod-key",
+      livekitApiSecret: "prod-secret-value-not-default",
+    });
   });
 });

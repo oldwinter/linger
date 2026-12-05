@@ -6,6 +6,7 @@ package push
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +52,7 @@ const (
 	minFCMTokenBytes         = 8
 	maxFCMTokenBytes         = 4096
 	defaultHTTPTimeout       = 15 * time.Second
+	defaultMaxRateBuckets    = 16384
 )
 
 // Provider identifies which push delivery backend handles a sealed token.
@@ -235,6 +238,9 @@ type Options struct {
 	Logger *slog.Logger
 	// ClientAddress picks the rate-limit key of a request.
 	ClientAddress func(*http.Request) string
+	// MaxRateBuckets bounds distinct keys tracked per rate-limit table; zero
+	// defaults to 16384.
+	MaxRateBuckets int
 	// Now overrides the clock for tests.
 	Now func() time.Time
 }
@@ -244,9 +250,15 @@ type Service struct {
 	key      []byte
 	options  Options
 	backends map[Provider]backend
-	mu       sync.Mutex
-	counters map[string]*counter
-	grants   map[string]*counter
+	counters *rateTable
+	grants   *rateTable
+}
+
+type rateTable struct {
+	mu         sync.Mutex
+	maxBuckets int
+	entries    map[string]*counter
+	lastSweep  time.Time
 }
 
 type counter struct {
@@ -254,6 +266,17 @@ type counter struct {
 	minuteCount int
 	day         time.Time
 	dayCount    int
+	lastSeen    time.Time
+}
+
+func newRateTable(maxBuckets int) *rateTable {
+	if maxBuckets <= 0 {
+		maxBuckets = defaultMaxRateBuckets
+	}
+	return &rateTable{
+		maxBuckets: maxBuckets,
+		entries:    map[string]*counter{},
+	}
 }
 
 type sealedGrant struct {
@@ -333,8 +356,8 @@ func New(options Options) (*Service, error) {
 		key:      append([]byte(nil), options.SealKey...),
 		options:  options,
 		backends: backends,
-		counters: map[string]*counter{},
-		grants:   map[string]*counter{},
+		counters: newRateTable(options.MaxRateBuckets),
+		grants:   newRateTable(options.MaxRateBuckets),
 	}, nil
 }
 
@@ -583,22 +606,87 @@ func (s *Service) open(encoded string) (sealedGrant, error) {
 }
 
 // allow counts one event under key against a per-minute and, when perDay is
-// positive, a per-day limit. Memory stays proportional to keys seen today.
-func (s *Service) allow(counters map[string]*counter, key string, perMinute, perDay int) bool {
-	now := s.options.Now()
-	minute := now.Truncate(time.Minute)
-	day := now.Truncate(24 * time.Hour)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for k, c := range counters {
-		if c.day.Before(day) && c.minute.Before(minute) {
-			delete(counters, k)
+// positive, a per-day limit. Memory is strictly bounded by table.maxBuckets
+// with periodic expiration sweeps and oldest-first eviction under pressure.
+func (s *Service) allow(table *rateTable, key string, perMinute, perDay int) bool {
+	return table.allow(key, s.options.Now(), perMinute, perDay)
+}
+
+func (t *rateTable) sweepExpiredLocked(now, minute, day time.Time, hasDayLimit bool) {
+	for k, c := range t.entries {
+		if hasDayLimit {
+			if c.day.Before(day) && c.minute.Before(minute) {
+				delete(t.entries, k)
+			}
+		} else if c.minute.Before(minute) {
+			delete(t.entries, k)
 		}
 	}
-	c := counters[key]
+	t.lastSweep = now
+}
+
+func (t *rateTable) evictExcessLocked(minute time.Time, hasDayLimit bool) {
+	target := (t.maxBuckets * 3) / 4
+	if target >= t.maxBuckets {
+		target = t.maxBuckets - 1
+	}
+	if target < 0 {
+		target = 0
+	}
+	if hasDayLimit {
+		for k, c := range t.entries {
+			if len(t.entries) <= target {
+				return
+			}
+			if c.minute.Before(minute) && c.dayCount <= 1 {
+				delete(t.entries, k)
+			}
+		}
+	}
+	if len(t.entries) <= target {
+		return
+	}
+	type agedCounter struct {
+		key      string
+		lastSeen time.Time
+	}
+	aged := make([]agedCounter, 0, len(t.entries))
+	for k, c := range t.entries {
+		aged = append(aged, agedCounter{key: k, lastSeen: c.lastSeen})
+	}
+	slices.SortFunc(aged, func(a, b agedCounter) int {
+		return cmp.Compare(a.lastSeen.UnixNano(), b.lastSeen.UnixNano())
+	})
+	drop := len(t.entries) - target
+	for i := range drop {
+		delete(t.entries, aged[i].key)
+	}
+}
+
+func (t *rateTable) allow(key string, now time.Time, perMinute, perDay int) bool {
+	minute := now.Truncate(time.Minute)
+	day := now.Truncate(24 * time.Hour)
+	hasDayLimit := perDay > 0
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.lastSweep.IsZero() {
+		t.lastSweep = now
+	} else if now.Sub(t.lastSweep) >= time.Minute || now.Before(t.lastSweep) {
+		t.sweepExpiredLocked(now, minute, day, hasDayLimit)
+	}
+
+	c := t.entries[key]
 	if c == nil {
+		if len(t.entries) >= t.maxBuckets {
+			t.sweepExpiredLocked(now, minute, day, hasDayLimit)
+			if len(t.entries) >= t.maxBuckets {
+				t.evictExcessLocked(minute, hasDayLimit)
+			}
+		}
 		c = &counter{}
-		counters[key] = c
+		t.entries[key] = c
 	}
 	if !c.minute.Equal(minute) {
 		c.minute, c.minuteCount = minute, 0
@@ -606,12 +694,19 @@ func (s *Service) allow(counters map[string]*counter, key string, perMinute, per
 	if !c.day.Equal(day) {
 		c.day, c.dayCount = day, 0
 	}
-	if c.minuteCount >= perMinute || (perDay > 0 && c.dayCount >= perDay) {
+	c.lastSeen = now
+	if c.minuteCount >= perMinute || (hasDayLimit && c.dayCount >= perDay) {
 		return false
 	}
 	c.minuteCount++
 	c.dayCount++
 	return true
+}
+
+func (t *rateTable) len() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.entries)
 }
 
 // hardenHTTPClient returns a cloned HTTP client with strict timeouts,
