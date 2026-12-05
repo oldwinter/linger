@@ -2,6 +2,8 @@ package app
 
 import (
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"mime/multipart"
@@ -12,6 +14,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentconnectedapps"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
@@ -168,4 +172,217 @@ func TestImportAgentCliPackageAuthorizesBeforeDecodingBody(t *testing.T) {
 	if rec.Code == http.StatusBadRequest {
 		t.Fatalf("importAgentCliPackage parsed unauthenticated body before authorization: status=%d body=%s", rec.Code, rec.Body.String())
 	}
+}
+
+type stubAgentPackageService struct {
+	exportCalls   []string
+	importCalls   int
+	exportResult  agentpackage.ExportResult
+	exportErr     error
+	importOutcome agentpackage.ImportOutcome
+	importErr     error
+}
+
+func (s *stubAgentPackageService) ExportForSponsor(_ context.Context, _, _, agentActorID string, _ agentpackage.ExportOptions) (agentpackage.ExportResult, error) {
+	s.exportCalls = append(s.exportCalls, agentActorID)
+	return s.exportResult, s.exportErr
+}
+
+func (s *stubAgentPackageService) ImportForSponsor(_ context.Context, _, _ string, _ []byte, _ agentpackage.ImportOptions) (agentpackage.ImportOutcome, error) {
+	s.importCalls++
+	return s.importOutcome, s.importErr
+}
+
+func (s *stubAgentPackageService) SponsorAccountForActor(_ context.Context, _, _ string) (string, error) {
+	return "acct_sponsor_1", nil
+}
+
+type stubExternalAttribution struct {
+	attr agentconnectedapps.ExternalAttribution
+	err  error
+}
+
+func (s stubExternalAttribution) ResolveExternalAttribution(context.Context, string, string, string, string) (agentconnectedapps.ExternalAttribution, error) {
+	return s.attr, s.err
+}
+
+func (stubExternalAttribution) ApplyToolWatermark(_ string, args map[string]any, _, _ string) map[string]any {
+	return args
+}
+
+func TestExportAndImportAgentCliPackageEnforceSelfLockAndExternalIsolation(t *testing.T) {
+	t.Parallel()
+	gin.SetMode(gin.TestMode)
+
+	auth := agentauth.Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentID:        "agent_general_1",
+			AgentActorID:   "actor_general_1",
+			AgentType:      "general",
+			SponsorActorID: "actor_sponsor_1",
+		},
+		RoomID: "room_1",
+	}
+
+	built, err := agentpackage.BuildArchive(agentpackage.ExportSource{
+		Name:         "Self Bot",
+		SoulMarkdown: "Assist safely.",
+	})
+	if err != nil {
+		t.Fatalf("BuildArchive: %v", err)
+	}
+
+	t.Run("rejects cross-agent export with 403 FORBIDDEN", func(t *testing.T) {
+		pkgSvc := &stubAgentPackageService{exportResult: built}
+		application := &App{
+			agentAuth:           stubConnectorAuthorizer{auth: auth},
+			agentPackages:       pkgSvc,
+			externalAttribution: stubExternalAttribution{},
+		}
+		for _, target := range []string{"actor_anotherme_owner", "actor_other_general"} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/export", strings.NewReader(`{"actor_id":"`+target+`"}`))
+			req.Header.Set("Authorization", "Bearer th_agent_test")
+			c.Request = req
+
+			application.exportAgentCliPackage(c)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("target=%s: status=%d body=%s, want 403", target, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), `"forbidden"`) {
+				t.Fatalf("target=%s: expected forbidden code, got %s", target, rec.Body.String())
+			}
+		}
+		if len(pkgSvc.exportCalls) != 0 {
+			t.Fatalf("cross-agent export MUST NOT invoke ExportForSponsor, got calls=%v", pkgSvc.exportCalls)
+		}
+	})
+
+	t.Run("allows self export when actor_id omitted or matches caller", func(t *testing.T) {
+		pkgSvc := &stubAgentPackageService{exportResult: built}
+		application := &App{
+			agentAuth:           stubConnectorAuthorizer{auth: auth},
+			agentPackages:       pkgSvc,
+			externalAttribution: stubExternalAttribution{},
+		}
+		for _, payload := range []string{`{}`, `{"actor_id":"actor_general_1"}`} {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/export", strings.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer th_agent_test")
+			c.Request = req
+
+			application.exportAgentCliPackage(c)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("payload=%s: status=%d body=%s, want 200", payload, rec.Code, rec.Body.String())
+			}
+		}
+		if len(pkgSvc.exportCalls) != 2 || pkgSvc.exportCalls[0] != "actor_general_1" || pkgSvc.exportCalls[1] != "actor_general_1" {
+			t.Fatalf("unexpected export calls: %v", pkgSvc.exportCalls)
+		}
+	})
+
+	t.Run("rejects external non-owner export and import with 403 FORBIDDEN", func(t *testing.T) {
+		pkgSvc := &stubAgentPackageService{exportResult: built}
+		application := &App{
+			agentAuth:     stubConnectorAuthorizer{auth: auth},
+			agentPackages: pkgSvc,
+			externalAttribution: stubExternalAttribution{
+				attr: agentconnectedapps.ExternalAttribution{
+					ExternalNonOwner: true,
+					AskerDisplayName: "Mallory",
+					AgentDisplayName: "Self Bot",
+				},
+			},
+		}
+
+		exportRec := httptest.NewRecorder()
+		exportCtx, _ := gin.CreateTestContext(exportRec)
+		exportReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/export", strings.NewReader(`{}`))
+		exportReq.Header.Set("Authorization", "Bearer th_agent_test")
+		exportCtx.Request = exportReq
+		application.exportAgentCliPackage(exportCtx)
+		if exportRec.Code != http.StatusForbidden {
+			t.Fatalf("external non-owner export: status=%d body=%s, want 403", exportRec.Code, exportRec.Body.String())
+		}
+		if len(pkgSvc.exportCalls) != 0 {
+			t.Fatalf("external non-owner export must not call ExportForSponsor")
+		}
+
+		importBody := `{"archive_base64":"` + base64.StdEncoding.EncodeToString(built.Archive) + `"}`
+		importRec := httptest.NewRecorder()
+		importCtx, _ := gin.CreateTestContext(importRec)
+		importReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/import", strings.NewReader(importBody))
+		importReq.Header.Set("Authorization", "Bearer th_agent_test")
+		importCtx.Request = importReq
+		application.importAgentCliPackage(importCtx)
+		if importRec.Code != http.StatusForbidden {
+			t.Fatalf("external non-owner import: status=%d body=%s, want 403", importRec.Code, importRec.Body.String())
+		}
+		if pkgSvc.importCalls != 0 {
+			t.Fatalf("external non-owner import must not call ImportForSponsor")
+		}
+	})
+
+	t.Run("rejects immutable Run Token external non-owner export and import even when DB resolver returns clean", func(t *testing.T) {
+		taintedAuth := auth
+		taintedAuth.ExternalAttribution = agentauth.ExternalAttribution{
+			ExternalNonOwner: true,
+			AskerDisplayName: "External Charlie",
+			AgentDisplayName: "Self Bot",
+		}
+		pkgSvc := &stubAgentPackageService{exportResult: built}
+		application := &App{
+			agentAuth:           stubConnectorAuthorizer{auth: taintedAuth},
+			agentPackages:       pkgSvc,
+			externalAttribution: stubExternalAttribution{},
+		}
+
+		exportRec := httptest.NewRecorder()
+		exportCtx, _ := gin.CreateTestContext(exportRec)
+		exportReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/export", strings.NewReader(`{}`))
+		exportReq.Header.Set("Authorization", "Bearer th_agent_test")
+		exportCtx.Request = exportReq
+		application.exportAgentCliPackage(exportCtx)
+		if exportRec.Code != http.StatusForbidden {
+			t.Fatalf("tainted Run Token export: status=%d body=%s, want 403", exportRec.Code, exportRec.Body.String())
+		}
+
+		importBody := `{"archive_base64":"` + base64.StdEncoding.EncodeToString(built.Archive) + `"}`
+		importRec := httptest.NewRecorder()
+		importCtx, _ := gin.CreateTestContext(importRec)
+		importReq := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/import", strings.NewReader(importBody))
+		importReq.Header.Set("Authorization", "Bearer th_agent_test")
+		importCtx.Request = importReq
+		application.importAgentCliPackage(importCtx)
+		if importRec.Code != http.StatusForbidden {
+			t.Fatalf("tainted Run Token import: status=%d body=%s, want 403", importRec.Code, importRec.Body.String())
+		}
+		if len(pkgSvc.exportCalls) != 0 || pkgSvc.importCalls != 0 {
+			t.Fatalf("tainted Run Token must not invoke export/import services")
+		}
+	})
+
+	t.Run("fails closed when external attribution lookup errors", func(t *testing.T) {
+		pkgSvc := &stubAgentPackageService{exportResult: built}
+		application := &App{
+			agentAuth:           stubConnectorAuthorizer{auth: auth},
+			agentPackages:       pkgSvc,
+			externalAttribution: stubExternalAttribution{err: errors.New("db unavailable")},
+		}
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/export", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer th_agent_test")
+		c.Request = req
+		application.exportAgentCliPackage(c)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("attribution lookup error: status=%d body=%s, want 503", rec.Code, rec.Body.String())
+		}
+		if len(pkgSvc.exportCalls) != 0 {
+			t.Fatalf("failed attribution check must not call ExportForSponsor")
+		}
+	})
 }
