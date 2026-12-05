@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/oldwinter/linger/mobile/internal/api"
 	"github.com/oldwinter/linger/mobile/internal/discovery"
 	"github.com/oldwinter/linger/mobile/internal/testutil"
 )
@@ -98,6 +99,76 @@ func (g *Gateway) HasFetchedRooms() bool {
 // HasOpenedSSE reports whether the authenticated app subscribed to /v0/events.
 func (g *Gateway) HasOpenedSSE() bool {
 	return g.hasEndpoint("GET /v0/events")
+}
+
+// HasFetchedRoomMessages reports whether the app fetched GET /v0/rooms/<roomID>/messages.
+func (g *Gateway) HasFetchedRoomMessages(roomID string) bool {
+	if g == nil || g.server == nil {
+		return false
+	}
+	roomID = strings.TrimSpace(roomID)
+	if roomID == "" {
+		return false
+	}
+	return g.hasEndpoint("GET /v0/rooms/" + roomID + "/messages")
+}
+
+// RoomMessages returns a thread-safe snapshot of messages stored in roomID on the gateway.
+func (g *Gateway) RoomMessages(roomID string) []api.Message {
+	if g == nil || g.server == nil {
+		return nil
+	}
+	return g.server.SnapshotRoomMessages(strings.TrimSpace(roomID))
+}
+
+// HasPostedRoomMessage reports whether POST /v0/rooms/<roomID>/messages was
+// received AND a stored message in roomID contains wantSubstr.
+func (g *Gateway) HasPostedRoomMessage(roomID, wantSubstr string) bool {
+	if g == nil || g.server == nil {
+		return false
+	}
+	roomID = strings.TrimSpace(roomID)
+	wantSubstr = strings.TrimSpace(wantSubstr)
+	if roomID == "" || wantSubstr == "" {
+		return false
+	}
+	if !g.hasEndpoint("POST /v0/rooms/" + roomID + "/messages") {
+		return false
+	}
+	for _, msg := range g.server.SnapshotRoomMessages(roomID) {
+		if strings.Contains(msg.RawMessage, wantSubstr) {
+			return true
+		}
+		for _, seg := range msg.Segments {
+			if strings.Contains(seg.Content, wantSubstr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasSyncedSidebarOrg reports whether PUT /v0/tenants/<tenant>/sidebar-organization
+// was received and (when wantSortMode is non-empty) stored wantSortMode.
+func (g *Gateway) HasSyncedSidebarOrg(wantSortMode string) bool {
+	if g == nil || g.server == nil {
+		return false
+	}
+	foundPut := false
+	for _, ep := range g.RequestedEndpoints() {
+		if strings.HasPrefix(ep, "PUT /v0/tenants/") && strings.HasSuffix(ep, "/sidebar-organization") {
+			foundPut = true
+			break
+		}
+	}
+	if !foundPut {
+		return false
+	}
+	wantSortMode = strings.TrimSpace(wantSortMode)
+	if wantSortMode == "" {
+		return true
+	}
+	return g.server.SidebarOrganization("").Organization.SortMode == wantSortMode
 }
 
 func (g *Gateway) hasEndpoint(want string) bool {

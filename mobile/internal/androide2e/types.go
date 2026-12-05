@@ -18,6 +18,16 @@ const (
 	ComponentName = PackageID + "/" + ActivityName
 	// GatewayHostName is the display name shown during local E2E pairing.
 	GatewayHostName = "Android E2E Gateway"
+	// SeededRoomID is the primary FakeServer room verified by room_chat_e2e.
+	SeededRoomID = "room_general"
+	// SeededRoomName is the display name of SeededRoomID.
+	SeededRoomName = "Product Launch"
+	// SecondarySeededRoomName is a non-working seeded room used to assert Running First ordering.
+	SecondarySeededRoomName = "Release Ops"
+	// SeededRoomHistorySnippet is a known historical message seeded in SeededRoomID.
+	SeededRoomHistorySnippet = "Let us verify the build pipeline."
+	// RoomChatPingPrefix is the default prefix for the live message sent during room_chat_e2e.
+	RoomChatPingPrefix = "android-e2e-ping"
 )
 
 // RequiredPermissions lists the Android permissions declared in mobile/mygo.json
@@ -52,6 +62,7 @@ type Config struct {
 	SkipCamera        bool
 	SkipPairing       bool
 	SkipTabs          bool
+	SkipRoomChat      bool
 	KeepAppData       bool
 	DisableAnimations bool
 	AutomationSocket  string

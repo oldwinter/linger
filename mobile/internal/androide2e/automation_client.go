@@ -124,6 +124,60 @@ func AutomationNodesToUINodes(nodes []AutomationNode, pkg string) []UINode {
 	return out
 }
 
+// FindAutomationNode finds the highest-scoring on-screen AutomationNode matching
+// q so callers can invoke AutomationClient.Press(node.ID) without coordinate
+// conversion when UIAutomator returns empty trees.
+func FindAutomationNode(nodes []AutomationNode, pkg string, q NodeQuery) (AutomationNode, bool) {
+	bestScore := -1
+	var best AutomationNode
+	for _, n := range nodes {
+		converted := AutomationNodesToUINodes([]AutomationNode{n}, pkg)
+		if len(converted) == 0 {
+			continue
+		}
+		u := converted[0]
+		if !u.Bounds.IsValid() {
+			continue
+		}
+		if q.RequireClickable && !u.Clickable {
+			continue
+		}
+		if q.RequireEnabled && !u.Enabled {
+			continue
+		}
+		if q.MinTopY > 0 && u.Bounds.Top < q.MinTopY {
+			continue
+		}
+		if q.MaxBottomY > 0 && u.Bounds.Bottom > q.MaxBottomY {
+			continue
+		}
+		if matchesAnyClass(u.Class, q.ExcludeClasses) {
+			continue
+		}
+		if len(q.Classes) > 0 && !matchesAnyClass(u.Class, q.Classes) {
+			continue
+		}
+		if matchesAnyExcludedText(u, q.ExcludeTexts) {
+			continue
+		}
+		score := matchNodeScore(u, q)
+		if score < 0 {
+			continue
+		}
+		if q.PreferClickable && u.Clickable {
+			score += 20
+		}
+		if u.Enabled {
+			score += 5
+		}
+		if score > bestScore {
+			bestScore = score
+			best = n
+		}
+	}
+	return best, bestScore >= 0
+}
+
 // Call invokes a single automation RPC method.
 func (c *AutomationClient) Call(method string, params any, out any) error {
 	c.nextID++

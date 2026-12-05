@@ -5,6 +5,7 @@ import (
 	"image"
 	"net"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -513,6 +514,232 @@ func TestShellMoreTabFirstFrameAfterPairingHasVisibleNonBlankBody(t *testing.T) 
 				if connectColors < 8 {
 					t.Fatalf("expected non-blank Connect body on Frame 1 under ReduceMotion, got %d colors", connectColors)
 				}
+			}
+		})
+	}
+}
+
+func TestAndroidE2ERoomSortAndChatSendFlowAtCompactViewport(t *testing.T) {
+	t.Cleanup(func() { i18n.SetPreference(config.LanguageEN) })
+
+	for _, tc := range []struct {
+		name   string
+		lang   config.LanguagePreference
+		height int
+	}{
+		{name: "en_360x592", lang: config.LanguageEN, height: 592},
+		{name: "zh_360x520_tight", lang: config.LanguageZhHans, height: 520},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i18n.SetPreference(tc.lang)
+
+			srv, err := testutil.NewFakeServer(true)
+			if err != nil {
+				t.Fatalf("NewFakeServer: %v", err)
+			}
+			srv.SeedAllFixtures()
+			defer srv.Close()
+
+			u, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatalf("parse srv.URL: %v", err)
+			}
+			host, portStr, err := net.SplitHostPort(u.Host)
+			if err != nil {
+				t.Fatalf("split host port: %v", err)
+			}
+			pairURI := "lingerx://pair?v=1&host=" + host + "&port=" + portStr + "&tls=1&fp=" + srv.Fingerprint + "&code=" + srv.PairCode + "&name=Android+E2E+Gateway"
+
+			cfgStore := config.NewStore(config.NewMemoryPreferencesBackend(), config.NewMemorySecretsBackend())
+			_ = cfgStore.SetPreferences(config.AppPreferences{Theme: config.ThemeLight, Language: tc.lang})
+			store := state.NewAppStore(state.Options{
+				ConfigStore: cfgStore,
+				DataDir:     t.TempDir(),
+			})
+			defer store.Disconnect()
+
+			appShell := shell.New(store, func() bool { return false })
+			defer appShell.Close()
+
+			// Exact Android CI emulator content geometry: 360x720 with system bar (and tight 520px with update banner).
+			vp := testutil.MobileViewport{Name: tc.name, Width: 360, Height: tc.height}
+			tt := testutil.NewPhoneTester(appShell.View, vp)
+			tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+
+			// 1. Pair via deep link (scroll down on compact viewport just as Android E2E does).
+			tt.Frame()
+			store.SetPendingPairURI(pairURI)
+			tt.Frame()
+			pairLabel := i18n.T("connect.pair_link")
+			pairedClicked := false
+			for range 5 {
+				if err := tt.Click(pairLabel); err == nil {
+					pairedClicked = true
+					break
+				}
+				tt.Scroll(180, float32(tc.height)*0.65, 0, 200)
+				tt.Frame()
+			}
+			if !pairedClicked {
+				t.Fatalf("click %q failed: texts=%v", pairLabel, tt.Texts())
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				tt.Frame()
+				snap := store.Snapshot()
+				if snap.ActiveTab == state.TabRooms && snap.Phase == state.PhaseConnected && len(snap.Rooms) >= 3 {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			if snap := store.Snapshot(); snap.ActiveTab != state.TabRooms || len(snap.Rooms) < 3 {
+				t.Fatalf("expected paired Rooms list with 3 rooms, got tab=%v rooms=%d", snap.ActiveTab, len(snap.Rooms))
+			}
+
+			// 2. Sweep tabs -> More -> return to Rooms.
+			for _, tab := range []int{state.TabLive, state.TabWork, state.TabLibrary, state.TabMore, state.TabRooms} {
+				store.SetActiveTab(tab)
+				tt.Frame()
+			}
+
+			// 3. Toggle v0.3.3 Sort & Organize -> Running First.
+			orgLabel := i18n.Tf("rooms.org.button_a11y", map[string]any{"mode": i18n.T("rooms.org.sort_default")})
+			if err := tt.Click(orgLabel); err != nil {
+				t.Fatalf("click Organize button %q: %v", orgLabel, err)
+			}
+			for range 4 {
+				tt.Frame()
+				tt.Advance(250 * time.Millisecond)
+				tt.Frame()
+			}
+			if err := tt.Click(i18n.T("rooms.org.sort_running_first")); err != nil {
+				t.Fatalf("click Running First: %v (texts=%v)", err, tt.Texts())
+			}
+			for range 4 {
+				tt.Frame()
+				tt.Advance(250 * time.Millisecond)
+				tt.Frame()
+			}
+
+			// Verify active sort bar, Running section, and Product Launch promoted above Release Ops.
+			if !tt.HasText(i18n.T("rooms.org.restore_default")) {
+				t.Fatalf("expected Reset sort button visible, texts=%v", tt.Texts())
+			}
+			rowActLaunch := i18n.Tf("rooms.org.row_actions_a11y", map[string]any{"name": "Product Launch"})
+			rowActOps := i18n.Tf("rooms.org.row_actions_a11y", map[string]any{"name": "Release Ops"})
+			var launchBtn, opsBtn *ui.AccessInfo
+			for _, info := range tt.AccessAll() {
+				if info.Offscreen || info.Bounds.W <= 0 || info.Bounds.H <= 0 {
+					continue
+				}
+				if info.Role == ui.RoleButton && strings.Contains(info.Name, "Product Launch") && info.Name != rowActLaunch {
+					cp := info
+					launchBtn = &cp
+				}
+				if info.Role == ui.RoleButton && strings.Contains(info.Name, "Release Ops") && info.Name != rowActOps {
+					cp := info
+					opsBtn = &cp
+				}
+			}
+			if launchBtn == nil {
+				t.Fatalf("expected on-screen Product Launch row button in Running First mode, access=%+v", tt.AccessAll())
+			}
+			if opsBtn != nil && launchBtn.Bounds.Y >= opsBtn.Bounds.Y {
+				t.Fatalf("expected Product Launch above Release Ops: launch=%+v ops=%+v", launchBtn.Bounds, opsBtn.Bounds)
+			}
+
+			// Wait for debounced cloud sync PUT /v0/tenants/ten_1/sidebar-organization.
+			syncDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(syncDeadline) {
+				if srv.SidebarOrganization("ten_1").Organization.SortMode == "running-first" {
+					break
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			if got := srv.SidebarOrganization("ten_1").Organization.SortMode; got != "running-first" {
+				t.Fatalf("expected sidebar-organization cloud sync sort_mode=running-first, got %q (endpoints=%v)", got, srv.SnapshotRequestedEndpoints())
+			}
+
+			// 4. Tap into Product Launch and wait for historical messages.
+			tt.ClickAt(launchBtn.Bounds.X+launchBtn.Bounds.W/2, launchBtn.Bounds.Y+launchBtn.Bounds.H/2)
+			msgDeadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(msgDeadline) {
+				tt.Frame()
+				if tt.HasText("Let us verify the build pipeline.") {
+					break
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			if !tt.HasText("Let us verify the build pipeline.") {
+				t.Fatalf("expected historical message visible in Product Launch, texts=%v", tt.Texts())
+			}
+
+			// 5. Focus composer textfield, type marker message, and click Send.
+			var composer *ui.AccessInfo
+			for _, info := range tt.AccessAll() {
+				if info.Role == ui.RoleTextField && !info.Offscreen && info.Bounds.W > 0 && info.Bounds.H > 0 {
+					cp := info
+					composer = &cp
+				}
+			}
+			if composer == nil {
+				t.Fatalf("expected visible composer textfield on chat screen, access=%+v", tt.AccessAll())
+			}
+			const ping = "android-e2e-ping"
+			tt.ClickAt(composer.Bounds.X+composer.Bounds.W/2, composer.Bounds.Y+composer.Bounds.H/2)
+			tt.Type(ping)
+			tt.Frame()
+
+			var sendBtn *ui.AccessInfo
+			for _, info := range tt.AccessAll() {
+				if info.Role == ui.RoleButton && info.Name == i18n.T("chat.send") && !info.Disabled && !info.Offscreen && info.Bounds.W > 0 && info.Bounds.H > 0 {
+					cp := info
+					sendBtn = &cp
+					break
+				}
+			}
+			if sendBtn == nil {
+				t.Fatalf("expected enabled visible Send button after typing, access=%+v", tt.AccessAll())
+			}
+			tt.ClickAt(sendBtn.Bounds.X+sendBtn.Bounds.W/2, sendBtn.Bounds.Y+sendBtn.Bounds.H/2)
+
+			// 6. Verify BOTH backend FakeServer POST and visible non-textfield message echo on screen!
+			sendDeadline := time.Now().Add(5 * time.Second)
+			var foundEcho bool
+			for time.Now().Before(sendDeadline) {
+				tt.Frame()
+				for _, info := range tt.AccessAll() {
+					if info.Role != ui.RoleTextField && !info.Offscreen && info.Bounds.W > 0 && info.Bounds.H > 0 && strings.Contains(info.Name, ping) {
+						foundEcho = true
+						break
+					}
+				}
+				if foundEcho {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if !foundEcho {
+				t.Fatalf("expected %q visible in non-textfield message feed after send, access=%+v", ping, tt.AccessAll())
+			}
+			var backendMatched bool
+			for _, m := range srv.SnapshotRoomMessages("room_general") {
+				if strings.Contains(m.RawMessage, ping) {
+					backendMatched = true
+					break
+				}
+			}
+			if !backendMatched {
+				t.Fatalf("expected FakeServer MessagesByRoom[room_general] to contain %q", ping)
+			}
+
+			// 7. Tap Back in TopBar -> cleanly returns to /rooms list.
+			if err := tt.Click(i18n.T("nav.back")); err != nil {
+				t.Fatalf("click Back: %v", err)
+			}
+			tt.Frame()
+			if got := store.Routers[state.TabRooms].Path(); got != "/rooms" {
+				t.Fatalf("expected return to /rooms after Back, got %q", got)
 			}
 		})
 	}

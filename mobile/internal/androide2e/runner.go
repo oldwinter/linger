@@ -24,6 +24,7 @@ type Runner struct {
 	SettleDelay    time.Duration
 	StartGateway   func() (*Gateway, error)
 	DialAutomation func(addr string, timeout time.Duration) (*AutomationClient, error)
+	ChatPingText   string
 }
 
 // NewRunner creates a Runner with sensible defaults.
@@ -527,9 +528,12 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 
 	// Phase 5: End-to-end TLS 1.3 SPKI-pinned deep-link pairing via adb reverse.
 	// Keep the paired local gateway and adb reverse alive across Phase 6
-	// (tab_navigation) when pairing succeeds so SSE stays healthy instead of
-	// triggering a reconnect storm and OfflineBanner layout shift while sweeping tabs.
-	var cleanupGateway func()
+	// (tab_navigation) and Phase 7 (room_chat_e2e) when pairing succeeds so SSE
+	// stays healthy and live sidebar-organization / message POSTs hit the same gateway.
+	var (
+		activeGateway  *Gateway
+		cleanupGateway func()
+	)
 	defer func() {
 		if cleanupGateway != nil {
 			cleanupGateway()
@@ -633,6 +637,7 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 				}
 
 				keepAlive = true
+				activeGateway = gw
 				cleanupGateway = teardown
 
 				return StepResult{
@@ -762,13 +767,28 @@ func (r *Runner) Run(ctx context.Context) (Report, error) {
 		}
 	}
 
+	// Phase 7: End-to-end Rooms sort/organization toggle + Room Chat history & live message send/echo.
+	if coldLaunchOK {
+		switch {
+		case r.Cfg.SkipRoomChat:
+			rep.Steps = append(rep.Steps, StepResult{Name: "room_chat_e2e", Status: "skipped", Detail: "skipped by --skip-room-chat"})
+		case !pairingOK || activeGateway == nil:
+			rep.Steps = append(rep.Steps, StepResult{Name: "room_chat_e2e", Status: "skipped", Detail: "skipped (requires active paired gateway)"})
+		default:
+			addStep("room_chat_e2e", func() (StepResult, error) {
+				return r.runRoomChatStep(ctx, activeGateway, screenW, screenH, started)
+			})
+		}
+	}
+
 	// Tear down the paired mock gateway and adb reverse cleanly before logcat audit.
 	if cleanupGateway != nil {
 		cleanupGateway()
 		cleanupGateway = nil
+		activeGateway = nil
 	}
 
-	// Phase 7: Logcat audit (always runs to archive diagnostics and catch crashes/panics/ANRs).
+	// Phase 8: Logcat audit (always runs to archive diagnostics and catch crashes/panics/ANRs).
 	addStep("logcat_audit", func() (StepResult, error) {
 		if pids, err := r.ADB.PIDOf(ctx, r.Cfg.PackageID); err == nil {
 			recordPIDs(pids)
