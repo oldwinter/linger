@@ -2072,3 +2072,131 @@ func TestNewKitHTTPClientDialContextRejectsNonPublicIPs(t *testing.T) {
 	_ = conn.Close()
 	<-accepted
 }
+
+func TestKitUpdaterRollbackRefreshCancelsImmediatelyOnClose(t *testing.T) {
+	home := t.TempDir()
+	toolsRoot := filepath.Join(home, "tools", "localmodels")
+	stateDir := filepath.Join(home, "runtime", "localmodels", "state")
+	baseDir := filepath.Join(home, "runtime", "localmodels", "models")
+	for _, dir := range []string{toolsRoot, stateDir, baseDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	syncDir := t.TempDir()
+	rollbackMarker := filepath.Join(syncDir, "rollback-refresh-started")
+	rollbackNever := filepath.Join(syncDir, "rollback-refresh-never-created")
+
+	// Bundled kit blocks when Library.Refresh runs against the live stateDir
+	// during rollback so we can call updater.Close() mid-refresh.
+	bundledCommit := strings.Repeat("1", 40)
+	bundledArch := buildRunnableKitArchive(t, "0.1.0.dev111", bundledCommit, fakeKitPythonConfig{
+		LiveStateDir:         stateDir,
+		LiveStatusMarkerFile: rollbackMarker,
+		LiveStatusWaitFile:   rollbackNever,
+	})
+	bundledPath := filepath.Join(t.TempDir(), "bundled.tgz")
+	if err := os.WriteFile(bundledPath, bundledArch.archiveBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := CurrentKitTarget()
+	unpackedBundled, err := unpackAndVerifyKitArchive(bundledPath, toolsRoot, target, KitManifestTarget{
+		URL:            "https://releases.heylinger.com/cli/localmodels/0.1.0.dev111/" + target + ".tgz",
+		SHA256:         bundledArch.sha256,
+		Bytes:          bundledArch.bytes,
+		SourceCommit:   bundledCommit,
+		ManifestSHA256: bundledArch.manifestSHA256,
+	})
+	if err != nil {
+		t.Fatalf("stage bundled kit: %v", err)
+	}
+	bundledTool := &Tool{
+		Python:          unpackedBundled.Python,
+		ModuleDirectory: unpackedBundled.ModuleDirectory,
+		StateDirectory:  stateDir,
+		BaseDirectory:   baseDir,
+	}
+	handle := NewToolHandleWithOrigin(bundledTool, KitOriginBundled)
+	signer := newTestKitSigner(t, "test-rollback-close-key", 0x43)
+
+	// Candidate passes isolated smoke test, then fails live verification so
+	// commitActivationLocked rolls back to bundledTool and refreshes Library.
+	brokenArch := buildRunnableKitArchive(t, "0.1.0.dev130", strings.Repeat("a", 40), fakeKitPythonConfig{
+		LiveStateDir:   stateDir,
+		LiveStatusExit: 1,
+	})
+	rawBroken, sigBroken := signKitManifestForArchive(t, signer, KitChannelNext, 130, brokenArch, nil, nil)
+
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cli/localmodels/channels/next/manifest.json":
+			_, _ = w.Write(rawBroken)
+		case "/cli/localmodels/channels/next/manifest.json.sig":
+			_, _ = w.Write([]byte(sigBroken))
+		case "/cli/localmodels/" + brokenArch.version + "/" + target + ".tgz":
+			_, _ = w.Write(brokenArch.archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	lib := New(Options{
+		ToolHandle:   handle,
+		JobDirectory: t.TempDir(),
+		Publish:      func(wire.LocalModelsSnapshot) {},
+	})
+	defer lib.Close()
+
+	updater := NewKitUpdater(KitUpdaterOptions{
+		ToolHandle:         handle,
+		BundledTool:        bundledTool,
+		ToolsRoot:          toolsRoot,
+		StateDirectory:     stateDir,
+		BaseDirectory:      baseDir,
+		Library:            lib,
+		LingerVersion:      "0.2.5",
+		DaemonVersion:      "0.75.0",
+		PublicKeys:         signer.publicKeys(),
+		HTTPClient:         newRoutedTLSClient(ts),
+		DisableNpmFallback: true,
+		DisableAutoCheck:   true,
+		LiveVerifyTimeout:  defaultKitLiveVerifyTimeout, // 15s
+	})
+
+	applyDone := make(chan error, 1)
+	go func() {
+		_, applyErr := updater.Apply(context.Background(), KitApplyOptions{})
+		applyDone <- applyErr
+	}()
+
+	waitDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if _, statErr := os.Stat(rollbackMarker); statErr == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, statErr := os.Stat(rollbackMarker); statErr != nil {
+		updater.Close()
+		t.Fatalf("rollback Library.Refresh did not start: %v", statErr)
+	}
+
+	closeStart := time.Now()
+	updater.Close()
+	closeElapsed := time.Since(closeStart)
+
+	if closeElapsed >= 500*time.Millisecond {
+		t.Fatalf("expected updater.Close() during blocked rollback Refresh to return in < 500ms, took %v", closeElapsed)
+	}
+
+	select {
+	case applyErr := <-applyDone:
+		if applyErr == nil {
+			t.Fatalf("expected rolled-back Apply to return error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Apply goroutine did not exit after updater.Close()")
+	}
+}

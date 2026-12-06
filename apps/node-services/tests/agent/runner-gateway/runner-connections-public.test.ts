@@ -1502,4 +1502,119 @@ describe("RunnerGateway local Computer reconnect wait", () => {
     expect(afterResetPrefixes.prefixes).toEqual(beforeBashReport.prefixes);
     afterResetReconnect.disconnect();
   });
+
+  it("evicts expired and over-capacity per-runner metadata and clears caches on close()", async () => {
+    let nowMs = 1_700_000_000_000;
+    const gateway = createTestRunnerGateway({
+      heartbeatIntervalMs: 1_000,
+      now: () => nowMs,
+      localComputerReconnectWaitMs: 30_000,
+      runnerMetadataTtlMs: 60_000,
+      maxCachedRunnerMetadata: 2,
+    });
+
+    const connectWinRunner = async (runnerId: string) => {
+      const peer = new RecordingPeer();
+      const connection = await gateway.acceptConnection(
+        { ...authenticatedPrincipal(), runnerId },
+        {
+          ...hello(),
+          runner_id: runnerId,
+          platform: "win32",
+        },
+        peer,
+      );
+      return { connection, peer };
+    };
+
+    const reportGitBash = async (
+      connection: RunnerGatewayConnection,
+      runnerId: string,
+      enabled: boolean,
+    ) => {
+      await connection.receive({
+        type: "runner.runtime_diagnostics",
+        protocol_version: "2",
+        runner_id: runnerId,
+        sent_at: "2026-07-29T00:00:15.000Z",
+        revision: 1,
+        runtime_diagnostics: runtimeDiagnostics({ ready: ["pi"] }),
+        windows_git_bash: enabled,
+      });
+    };
+
+    // Advance past startup reconnect window so only #lastDisconnectedAtMs drives reconnect waits.
+    nowMs += 40_000;
+
+    // 1. Capacity eviction (LRU cap = 2) on #lastWindowsGitBash and #lastDisconnectedAtMs.
+    const r1 = await connectWinRunner("runner-1");
+    await reportGitBash(r1.connection, "runner-1", true);
+    r1.connection.disconnect();
+
+    nowMs += 1_000;
+    const r2 = await connectWinRunner("runner-2");
+    await reportGitBash(r2.connection, "runner-2", true);
+    r2.connection.disconnect();
+
+    nowMs += 1_000;
+    const r3 = await connectWinRunner("runner-3");
+    await reportGitBash(r3.connection, "runner-3", true);
+    r3.connection.disconnect();
+
+    // runner-1 was evicted from #lastDisconnectedAtMs (LRU cap 2), so reconnect wait returns immediately.
+    const abortR1 = new AbortController();
+    await expect(
+      gateway.awaitLocalComputerReconnect("runner-1", abortR1.signal),
+    ).resolves.toBeUndefined();
+
+    // runner-2 and runner-3 are still within reconnect window and retained in #lastDisconnectedAtMs.
+    const abortR2 = new AbortController();
+    const waitR2 = gateway.awaitLocalComputerReconnect(
+      "runner-2",
+      abortR2.signal,
+    );
+    abortR2.abort(new Error("still-waiting"));
+    await expect(waitR2).rejects.toThrow("still-waiting");
+
+    // runner-1 was evicted from #lastWindowsGitBash while runner-2 and runner-3 remain cached.
+    const r1Reconnected = await connectWinRunner("runner-1");
+    expect(gateway.localComputerHasWindowsGitBash("runner-1")).toBe(false);
+    r1Reconnected.connection.disconnect();
+
+    const r2Reconnected = await connectWinRunner("runner-2");
+    expect(gateway.localComputerHasWindowsGitBash("runner-2")).toBe(true);
+    r2Reconnected.connection.disconnect();
+
+    const r3Reconnected = await connectWinRunner("runner-3");
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(true);
+
+    // 2. Staying connected longer than TTL preserves windowsGitBash across a subsequent quick reconnect.
+    nowMs += 100_000; // > 60_000ms TTL while r3 is still connected
+    r3Reconnected.connection.disconnect();
+    nowMs += 5_000; // 5s after disconnect (< 60_000ms TTL)
+    const r3QuickReconnect = await connectWinRunner("runner-3");
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(true);
+    r3QuickReconnect.connection.disconnect();
+
+    // 3. TTL expiration (> 60_000ms after disconnect) evicts #lastWindowsGitBash.
+    nowMs += 60_001;
+    const r3ExpiredReconnect = await connectWinRunner("runner-3");
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(false);
+
+    // 4. close() disconnects active runners and clears all cached per-runner metadata.
+    await reportGitBash(r3ExpiredReconnect.connection, "runner-3", true);
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(true);
+    gateway.close();
+    expect(gateway.localComputerPlatform("runner-3")).toBeUndefined();
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(false);
+
+    gateway.openConnections();
+    const r3AfterClose = await connectWinRunner("runner-3");
+    expect(gateway.localComputerHasWindowsGitBash("runner-3")).toBe(false);
+    const welcomeAfterClose = r3AfterClose.peer.sent.find(
+      (frame) => frame.type === "runner.welcome",
+    );
+    expect(welcomeAfterClose?.connection_epoch).toBe(1);
+    r3AfterClose.connection.disconnect();
+  });
 });
