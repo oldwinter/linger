@@ -19,6 +19,7 @@ import { runMemoryTask } from "./tasks.js";
 import {
   CHUNK_SYNC_INTERVAL_MS,
   createMemoryChunkIndexFromEnvironment,
+  WIKI_EMBEDDING_BACKFILL_INTERVAL_MS,
 } from "./chunk-index.js";
 import { createSessionFactIndexFromEnvironment } from "./session-fact-index.js";
 import { closeMemoryDatabase, memoryDatabase } from "./database.js";
@@ -105,6 +106,13 @@ export async function startMemoryService({
         await chunkIndex.syncAll();
       },
     },
+    {
+      name: "wiki_embedding_backfill",
+      everyMs: WIKI_EMBEDDING_BACKFILL_INTERVAL_MS,
+      run: async () => {
+        await chunkIndex.backfillMissingEmbeddings({ originKinds: ["wiki"] });
+      },
+    },
   ];
   const scheduler: MemoryScheduler = new MemoryScheduler(
     config.schedule,
@@ -144,6 +152,7 @@ export async function startMemoryService({
     chunkSearch: chunkIndex,
     chunkFailures: chunkIndex,
     factFailures: sessionFacts,
+    localRetrieval: chunkIndex.localRetrieval,
     onPocketNoteChanged: async (change) => {
       // A rebuilding Human gets Tracking Items from its replayed Dailies.
       if (

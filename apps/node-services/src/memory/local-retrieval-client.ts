@@ -1,3 +1,4 @@
+import { truncateUtf16 } from "../text-truncate.js";
 import { memoryLogger } from "./run-telemetry.js";
 
 export const DEFAULT_LOCAL_EMBEDDING_MODEL = "Qwen3-Embedding-0.6B";
@@ -5,8 +6,19 @@ export const DEFAULT_LOCAL_RERANK_MODEL = "Qwen3-Reranker-0.6B";
 export const DEFAULT_LOCAL_EMBEDDING_DIMENSIONS = 1024;
 export const DEFAULT_LOCAL_EMBED_TIMEOUT_MS = 1_500;
 export const DEFAULT_LOCAL_RERANK_TIMEOUT_MS = 1_500;
-export const DEFAULT_LOCAL_EMBED_BATCH_SIZE = 32;
+/**
+ * Tuned for 24 GB Apple Silicon unified memory Macs running an active chat LLM
+ * alongside pinned 0.6B retrieval models (~1.3 GiB combined): capping batch size
+ * at 16 keeps peak transient Metal activation memory low and single-batch
+ * latency well within interactive budgets.
+ */
+export const DEFAULT_LOCAL_EMBED_BATCH_SIZE = 16;
+export const DEFAULT_LOCAL_EMBED_MAX_INPUT_CHARS = 2_000;
+export const DEFAULT_LOCAL_RERANK_MAX_DOC_CHARS = 1_200;
 export const DEFAULT_LOCAL_RERANK_CANDIDATE_LIMIT = 24;
+export const DEFAULT_WIKI_RERANK_CANDIDATE_LIMIT = 12;
+export const DEFAULT_WIKI_INTERACTIVE_TIMEOUT_MS = 1_200;
+export const DEFAULT_LOCAL_MAX_CONCURRENT_REQUESTS = 2;
 export const DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3;
 export const DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS = 30_000;
 export const MAX_LOCAL_RETRIEVAL_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -37,12 +49,44 @@ export interface LocalRetrievalConfig {
   embedTimeoutMs?: number;
   rerankTimeoutMs?: number;
   maxBatchSize?: number;
+  maxInputChars?: number;
+  maxRerankDocChars?: number;
   rerankCandidateLimit?: number;
+  maxConcurrentRequests?: number;
   circuitBreakerThreshold?: number;
   circuitBreakerCooldownMs?: number;
   allowRemoteHost?: boolean;
   fetch?: typeof globalThis.fetch;
   now?: () => number;
+}
+
+export interface LocalRetrievalCallOptions {
+  /** Overrides the client default request timeout for this call. */
+  timeoutMs?: number;
+  /** Optional caller abort signal; caller aborts never trip the breaker. */
+  signal?: AbortSignal;
+  /** Optional stricter batch size ceiling for this call. */
+  maxBatchSize?: number;
+  /**
+   * Background work (such as incremental Wiki embedding backfill) yields
+   * immediately when another local retrieval call is already in flight so it
+   * never contends with interactive search or chat inference on 24 GB Macs.
+   */
+  priority?: "interactive" | "background";
+}
+
+export interface LocalRetrievalStats {
+  enabled: boolean;
+  embeddingEnabled: boolean;
+  rerankEnabled: boolean;
+  circuitOpen: boolean;
+  consecutiveFailures: number;
+  inFlight: number;
+  maxBatchSize: number;
+  maxInputChars: number;
+  maxRerankDocChars: number;
+  embedTimeoutMs: number;
+  rerankTimeoutMs: number;
 }
 
 export interface RerankResultItem {
@@ -229,6 +273,9 @@ export class LocalRetrievalClient {
   readonly #embedTimeoutMs: number;
   readonly #rerankTimeoutMs: number;
   readonly #maxBatchSize: number;
+  readonly #maxInputChars: number;
+  readonly #maxRerankDocChars: number;
+  readonly #maxConcurrentRequests: number;
   readonly #breakerThreshold: number;
   readonly #breakerCooldownMs: number;
   readonly #fetch: typeof globalThis.fetch;
@@ -236,6 +283,7 @@ export class LocalRetrievalClient {
 
   #consecutiveFailures = 0;
   #circuitOpenUntil = 0;
+  #inFlight = 0;
 
   constructor(config: LocalRetrievalConfig) {
     this.baseUrl = normalizeLoopbackBaseUrl(
@@ -280,6 +328,22 @@ export class LocalRetrievalClient {
       1,
       Math.trunc(config.maxBatchSize ?? DEFAULT_LOCAL_EMBED_BATCH_SIZE),
     );
+    this.#maxInputChars = Math.max(
+      64,
+      Math.trunc(config.maxInputChars ?? DEFAULT_LOCAL_EMBED_MAX_INPUT_CHARS),
+    );
+    this.#maxRerankDocChars = Math.max(
+      64,
+      Math.trunc(
+        config.maxRerankDocChars ?? DEFAULT_LOCAL_RERANK_MAX_DOC_CHARS,
+      ),
+    );
+    this.#maxConcurrentRequests = Math.max(
+      1,
+      Math.trunc(
+        config.maxConcurrentRequests ?? DEFAULT_LOCAL_MAX_CONCURRENT_REQUESTS,
+      ),
+    );
     this.#breakerThreshold = Math.max(
       1,
       Math.trunc(
@@ -304,6 +368,26 @@ export class LocalRetrievalClient {
     return this.enabled && Boolean(this.rerankModel);
   }
 
+  get maxBatchSize(): number {
+    return this.#maxBatchSize;
+  }
+
+  getStats(): LocalRetrievalStats {
+    return {
+      enabled: this.enabled,
+      embeddingEnabled: this.embeddingEnabled,
+      rerankEnabled: this.rerankEnabled,
+      circuitOpen: this.isCircuitOpen(),
+      consecutiveFailures: this.#consecutiveFailures,
+      inFlight: this.#inFlight,
+      maxBatchSize: this.#maxBatchSize,
+      maxInputChars: this.#maxInputChars,
+      maxRerankDocChars: this.#maxRerankDocChars,
+      embedTimeoutMs: this.#embedTimeoutMs,
+      rerankTimeoutMs: this.#rerankTimeoutMs,
+    };
+  }
+
   isCircuitOpen(): boolean {
     if (this.#circuitOpenUntil === 0) return false;
     if (this.#now() < this.#circuitOpenUntil) return true;
@@ -319,16 +403,32 @@ export class LocalRetrievalClient {
   }
 
   /** Embeds a list of texts in bounded batches; returns null on fallback. */
-  async embedTexts(texts: readonly string[]): Promise<number[][] | null> {
+  async embedTexts(
+    texts: readonly string[],
+    options?: LocalRetrievalCallOptions,
+  ): Promise<number[][] | null> {
     if (texts.length === 0) return [];
-    if (!this.embeddingEnabled || !this.baseUrl || this.isCircuitOpen()) {
+    if (
+      !this.embeddingEnabled ||
+      !this.baseUrl ||
+      this.isCircuitOpen() ||
+      options?.signal?.aborted
+    ) {
       return null;
     }
 
+    const batchSize =
+      options?.maxBatchSize !== undefined && options.maxBatchSize >= 1
+        ? Math.min(this.#maxBatchSize, Math.trunc(options.maxBatchSize))
+        : this.#maxBatchSize;
+    const bounded = texts.map((text) =>
+      truncateUtf16(text, this.#maxInputChars),
+    );
     const results: number[][] = [];
-    for (let offset = 0; offset < texts.length; offset += this.#maxBatchSize) {
-      const batch = texts.slice(offset, offset + this.#maxBatchSize);
-      const vectors = await this.#embedBatch(batch);
+    for (let offset = 0; offset < bounded.length; offset += batchSize) {
+      if (options?.signal?.aborted || this.isCircuitOpen()) return null;
+      const batch = bounded.slice(offset, offset + batchSize);
+      const vectors = await this.#embedBatch(batch, options);
       if (!vectors) return null;
       results.push(...vectors);
     }
@@ -336,10 +436,13 @@ export class LocalRetrievalClient {
   }
 
   /** Embeds a single search query; returns null when unavailable or timed out. */
-  async embedQuery(query: string): Promise<number[] | null> {
+  async embedQuery(
+    query: string,
+    options?: LocalRetrievalCallOptions,
+  ): Promise<number[] | null> {
     const trimmed = query.trim();
     if (!trimmed) return null;
-    const vectors = await this.embedTexts([trimmed]);
+    const vectors = await this.embedTexts([trimmed], options);
     return vectors?.[0] ?? null;
   }
 
@@ -348,15 +451,17 @@ export class LocalRetrievalClient {
     query: string,
     documents: readonly string[],
     topN?: number,
+    options?: LocalRetrievalCallOptions,
   ): Promise<RerankResultItem[] | null> {
     if (documents.length === 0) return [];
-    const trimmedQuery = query.trim();
+    const trimmedQuery = truncateUtf16(query.trim(), this.#maxInputChars);
     if (
       !trimmedQuery ||
       !this.rerankEnabled ||
       !this.baseUrl ||
       !this.rerankModel ||
-      this.isCircuitOpen()
+      this.isCircuitOpen() ||
+      options?.signal?.aborted
     ) {
       return null;
     }
@@ -365,17 +470,25 @@ export class LocalRetrievalClient {
       topN !== undefined && topN > 0
         ? Math.min(Math.trunc(topN), documents.length)
         : documents.length;
+    const timeoutMs =
+      options?.timeoutMs !== undefined && options.timeoutMs >= 50
+        ? Math.min(this.#rerankTimeoutMs, Math.trunc(options.timeoutMs))
+        : this.#rerankTimeoutMs;
+    const boundedDocs = documents.map((doc) =>
+      truncateUtf16(doc, this.#maxRerankDocChars),
+    );
 
     const payload = await this.#postJson<RerankResponse>(
       `${this.baseUrl}/v1/rerank`,
       {
         model: this.rerankModel,
         query: trimmedQuery,
-        documents: [...documents],
+        documents: boundedDocs,
         top_n: effectiveTopN,
       },
-      this.#rerankTimeoutMs,
+      timeoutMs,
       "rerank",
+      options,
     );
     if (!payload) return null;
 
@@ -422,8 +535,15 @@ export class LocalRetrievalClient {
     return ranked.slice(0, effectiveTopN);
   }
 
-  async #embedBatch(batch: readonly string[]): Promise<number[][] | null> {
+  async #embedBatch(
+    batch: readonly string[],
+    options?: LocalRetrievalCallOptions,
+  ): Promise<number[][] | null> {
     if (!this.baseUrl) return null;
+    const timeoutMs =
+      options?.timeoutMs !== undefined && options.timeoutMs >= 50
+        ? Math.min(this.#embedTimeoutMs, Math.trunc(options.timeoutMs))
+        : this.#embedTimeoutMs;
     const payload = await this.#postJson<OpenAIEmbeddingResponse>(
       `${this.baseUrl}/v1/embeddings`,
       {
@@ -432,8 +552,9 @@ export class LocalRetrievalClient {
         encoding_format: "float",
         dimensions: this.embeddingDimensions,
       },
-      this.#embedTimeoutMs,
+      timeoutMs,
       "embeddings",
+      options,
     );
     if (!payload || !Array.isArray(payload.data)) {
       if (payload) this.#recordFailure("embeddings", "invalid_response_shape");
@@ -491,7 +612,17 @@ export class LocalRetrievalClient {
     body: Record<string, unknown>,
     timeoutMs: number,
     operation: "embeddings" | "rerank",
+    options?: LocalRetrievalCallOptions,
   ): Promise<T | null> {
+    if (options?.signal?.aborted) return null;
+    if (options?.priority === "background" && this.#inFlight > 0) {
+      // Yield to any active request without penalizing the circuit breaker.
+      return null;
+    }
+    if (this.#inFlight >= this.#maxConcurrentRequests) {
+      // Protect unified memory from concurrent embedding/rerank pileups.
+      return null;
+    }
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       [OMLX_CACHE_STORE_HEADER]: OMLX_CACHE_STORE_OFF,
@@ -499,13 +630,18 @@ export class LocalRetrievalClient {
     if (this.#apiKey) {
       headers.Authorization = `Bearer ${this.#apiKey}`;
     }
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = options?.signal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
+    this.#inFlight += 1;
     try {
       const response = await this.#fetch(url, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       });
       if (!response.ok) {
         this.#recordFailure(operation, `http_${response.status}`);
@@ -516,14 +652,20 @@ export class LocalRetrievalClient {
         MAX_LOCAL_RETRIEVAL_RESPONSE_BYTES,
       );
     } catch (error) {
+      if (options?.signal?.aborted && !timeoutSignal.aborted) {
+        return null;
+      }
       const reason =
         error instanceof ResponseTooLargeError
           ? "response_too_large"
-          : error instanceof Error && error.name === "TimeoutError"
+          : timeoutSignal.aborted ||
+              (error instanceof Error && error.name === "TimeoutError")
             ? "timeout"
             : "request_failed";
       this.#recordFailure(operation, reason);
       return null;
+    } finally {
+      this.#inFlight = Math.max(0, this.#inFlight - 1);
     }
   }
 

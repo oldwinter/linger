@@ -478,3 +478,113 @@ it("does not request the personal wiki graph before a Wiki generation is publish
   expect(await screen.findByText("No projects yet.")).toBeVisible();
   expect(getGraph).not.toHaveBeenCalled();
 });
+
+it("merges debounced server hybrid semantic hits, shows mode badge, and supports keyboard navigation", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const project = wikiDocument("project-atlas", "Atlas Launch.md", "wiki_page");
+  project.from[0]!.page_key = "projects/atlas-launch.md";
+  serveWikiDocuments(runtime).mockResolvedValue({
+    items: [project],
+    page: { has_more: false },
+  });
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/personal-wiki/search",
+    () => ({
+      items: [
+        {
+          collection: "decisions",
+          document_id: "doc-adr-001",
+          heading: "Memory Budget",
+          match_source: "semantic" as const,
+          page_key: "decisions/adr-001.md",
+          score: 0.93,
+          snippet: "Bounded batch sizing keeps 24 GB Mac inference responsive.",
+          title: "ADR-001 Local Cache",
+        },
+        {
+          collection: "projects",
+          document_id: "project-atlas",
+          match_source: "hybrid" as const,
+          page_key: "projects/atlas-launch.md",
+          score: 0.88,
+          snippet: "Atlas rollout milestones and guardrails.",
+          title: "Atlas Launch",
+        },
+      ],
+      latency_ms: 19,
+      mode: "hybrid" as const,
+      reranked: true,
+    }),
+  );
+  const router = renderWikiHome(runtime);
+
+  const search = await screen.findByRole("searchbox", {
+    name: translate(m.searchWikiPages),
+  });
+  fireEvent.change(search, { target: { value: "atlas" } });
+
+  // Local instant hit appears immediately on the first frame.
+  expect(screen.getByRole("link", { name: /Atlas Launch/ })).toBeVisible();
+
+  // After debounce settles, semantic custom-collection hit and hybrid badge appear.
+  const semanticLink = await screen.findByRole("link", {
+    name: /ADR-001 Local Cache/,
+  });
+  expect(semanticLink).toHaveAttribute(
+    "href",
+    "/t/tenant-northstar/documents/doc-adr-001",
+  );
+  expect(screen.getByText(translate(m.searchModeHybridReranked))).toBeVisible();
+  expect(screen.getByText(translate(m.semanticMatchBadge))).toBeVisible();
+
+  // Keyboard ArrowDown highlights results and Enter opens the selected page.
+  fireEvent.keyDown(search, { key: "ArrowDown" });
+  fireEvent.keyDown(search, { key: "ArrowDown" });
+  fireEvent.keyDown(search, { key: "Enter" });
+
+  await waitFor(() =>
+    expect(router.state.location.pathname).toBe(
+      "/t/tenant-northstar/documents/doc-adr-001",
+    ),
+  );
+});
+
+it("keeps instant local results and shows keyword fallback badge when backend degrades to lexical", async () => {
+  const runtime = createTestTeamHubRuntime();
+  const project = wikiDocument("project-atlas", "Atlas Launch.md", "wiki_page");
+  project.from[0]!.page_key = "projects/atlas-launch.md";
+  serveWikiDocuments(runtime).mockResolvedValue({
+    items: [project],
+    page: { has_more: false },
+  });
+  runtime.server.on(
+    "GET",
+    "/v0/tenants/{tenantId}/personal-wiki/search",
+    () => ({
+      items: [
+        {
+          collection: "projects",
+          document_id: "project-atlas",
+          match_source: "lexical" as const,
+          page_key: "projects/atlas-launch.md",
+          score: 0.72,
+          snippet: "Atlas launch checklist.",
+          title: "Atlas Launch",
+        },
+      ],
+      latency_ms: 6,
+      mode: "lexical" as const,
+      reranked: false,
+    }),
+  );
+  renderWikiHome(runtime);
+
+  const search = await screen.findByRole("searchbox", {
+    name: translate(m.searchWikiPages),
+  });
+  fireEvent.change(search, { target: { value: "atlas" } });
+
+  expect(await screen.findByText(translate(m.searchModeLexical))).toBeVisible();
+  expect(screen.getByRole("link", { name: /Atlas Launch/ })).toBeVisible();
+});

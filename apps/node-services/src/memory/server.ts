@@ -24,6 +24,13 @@ import {
   PersonalKnowledgeGraphNotFoundError,
 } from "./graph-visualization.js";
 import {
+  getRelatedPersonalWikiPages,
+  searchPersonalWiki,
+  type PersonalWikiRelatedRequest,
+  type PersonalWikiSearchRequest,
+} from "./wiki-semantic-search.js";
+import type { LocalRetrievalClient } from "./local-retrieval-client.js";
+import {
   knowledgeOutputBudget,
   PersonalKnowledgeEvidenceNotFoundError,
   queryPersonalKnowledge,
@@ -69,6 +76,9 @@ export interface MemoryServerOptions {
   ) => Promise<void>;
   onProfilePublished?: (change: ProfileMemorySyncRequest) => Promise<void>;
   graphVisualization?: typeof getPersonalKnowledgeGraphVisualization;
+  searchWiki?: typeof searchPersonalWiki;
+  relatedWikiPages?: typeof getRelatedPersonalWikiPages;
+  localRetrieval?: LocalRetrievalClient;
   query?: typeof queryPersonalKnowledge;
   evidenceRead?: typeof readPersonalKnowledgeEvidence;
   contextWindow?: typeof memoryContextWindow;
@@ -196,6 +206,22 @@ export function createMemoryApp(options: MemoryServerOptions): Hono {
       }
     },
   );
+  app.post("/internal/v1/wiki/search", async (context) => {
+    const input = parseWikiSearchRequest(await readJsonBody(context));
+    const result = await (options.searchWiki ?? searchPersonalWiki)(input, {
+      localRetrieval: options.localRetrieval,
+    });
+    return respondJson(context, 200, result);
+  });
+  app.post("/internal/v1/wiki/related", async (context) => {
+    const input = parseWikiRelatedRequest(await readJsonBody(context));
+    const result = await (
+      options.relatedWikiPages ?? getRelatedPersonalWikiPages
+    )(input, {
+      localRetrieval: options.localRetrieval,
+    });
+    return respondJson(context, 200, result);
+  });
   app.post("/internal/v1/published-wiki-graph-updates", async (context) => {
     try {
       if (!options.onWikiPublished) {
@@ -812,6 +838,78 @@ function parseGraphVisualizationRequest(
     throw new RequestValidationError("Request body is invalid");
   }
   return input as unknown as PersonalKnowledgeGraphVisualizationRequest;
+}
+
+function parseWikiSearchRequest(value: unknown): PersonalWikiSearchRequest {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  const input = value as Record<string, unknown>;
+  const allowedKeys = [
+    "owner_actor_id",
+    "tenant_id",
+    "query",
+    "collection",
+    "limit",
+  ];
+  if (
+    !Object.keys(input).every((key) => allowedKeys.includes(key)) ||
+    !isId(input.owner_actor_id) ||
+    !isId(input.tenant_id) ||
+    typeof input.query !== "string" ||
+    !input.query.trim() ||
+    input.query.length > 500 ||
+    (input.collection !== undefined &&
+      (typeof input.collection !== "string" ||
+        !/^[a-z0-9][a-z0-9_-]{0,63}$/u.test(input.collection))) ||
+    (input.limit !== undefined &&
+      (!Number.isInteger(input.limit) ||
+        (input.limit as number) < 1 ||
+        (input.limit as number) > 50))
+  ) {
+    throw new RequestValidationError("Request body is invalid");
+  }
+  return input as unknown as PersonalWikiSearchRequest;
+}
+
+function parseWikiRelatedRequest(value: unknown): PersonalWikiRelatedRequest {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  const input = value as Record<string, unknown>;
+  const allowedKeys = [
+    "owner_actor_id",
+    "tenant_id",
+    "document_id",
+    "page_key",
+    "exclude_page_keys",
+    "limit",
+  ];
+  if (
+    !Object.keys(input).every((key) => allowedKeys.includes(key)) ||
+    !isId(input.owner_actor_id) ||
+    !isId(input.tenant_id) ||
+    (input.document_id === undefined && input.page_key === undefined) ||
+    (input.document_id !== undefined && !isId(input.document_id)) ||
+    (input.page_key !== undefined &&
+      (typeof input.page_key !== "string" ||
+        !input.page_key.trim() ||
+        input.page_key.length > 512)) ||
+    (input.exclude_page_keys !== undefined &&
+      (!Array.isArray(input.exclude_page_keys) ||
+        input.exclude_page_keys.length > 200 ||
+        !input.exclude_page_keys.every(
+          (key) =>
+            typeof key === "string" && key.trim() !== "" && key.length <= 512,
+        ))) ||
+    (input.limit !== undefined &&
+      (!Number.isInteger(input.limit) ||
+        (input.limit as number) < 1 ||
+        (input.limit as number) > 20))
+  ) {
+    throw new RequestValidationError("Request body is invalid");
+  }
+  return input as unknown as PersonalWikiRelatedRequest;
 }
 
 function isId(value: unknown): value is string {

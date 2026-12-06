@@ -68,8 +68,38 @@ export type { ChunkSearchInput };
 const DEFAULT_RESULT_LIMIT = 10;
 /** The Memory scheduler runs a full sync this often, first at startup. */
 export const CHUNK_SYNC_INTERVAL_MS = 60 * 60 * 1_000;
+/** Incremental background Wiki embedding backfill interval (10 minutes). */
+export const WIKI_EMBEDDING_BACKFILL_INTERVAL_MS = 10 * 60 * 1_000;
+/**
+ * Bounded per-pass backfill caps for 24 GB Apple Silicon unified memory Macs:
+ * at most 64 chunks per periodic pass in micro-batches of 16 so background
+ * embedding never spikes Metal memory or stalls interactive chat/search.
+ */
+export const DEFAULT_WIKI_EMBEDDING_BACKFILL_BATCH_SIZE = 16;
+export const DEFAULT_WIKI_EMBEDDING_BACKFILL_MAX_CHUNKS = 64;
 const DEFAULT_SOURCE_CONCURRENCY = 4;
 export const INDEX_PROFILE = "raw-md-v5";
+
+export interface EmbeddingBackfillOptions {
+  originKinds?: readonly RawOriginKind[];
+  tenantId?: string;
+  ownerId?: string;
+  maxChunks?: number;
+  batchSize?: number;
+  signal?: AbortSignal;
+}
+
+export interface EmbeddingBackfillResult {
+  embedded: number;
+  scanned: number;
+  skipped: boolean;
+  reason?:
+    | "disabled"
+    | "circuit_open"
+    | "already_running"
+    | "aborted"
+    | "degraded";
+}
 
 export interface IndexedChunkMatch {
   chunkId: string;
@@ -156,6 +186,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   readonly #localDecision?: LocalDecisionClient;
   readonly #coordinator: ChunkSyncCoordinator;
   readonly #pendingAfterSync = new Set<Promise<unknown>>();
+  #backfillInFlight = false;
   #queue = Promise.resolve<ChunkIndexSyncResult>({
     indexed: 0,
     retired: 0,
@@ -163,6 +194,10 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
   });
   /** Scheduled full syncs skip an Another Me whose history rebuild is pending. */
   indexHold: (agentId: string) => boolean = () => false;
+
+  get localRetrieval(): LocalRetrievalClient | undefined {
+    return this.#localRetrieval;
+  }
 
   constructor(options: {
     dataRoot: string;
@@ -956,6 +991,170 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         source_id: source.documentId,
         error,
       });
+    }
+  }
+
+  /**
+   * Incrementally embeds active chunks (by default prioritizing published Wiki
+   * pages across all built-in and custom collections) that are missing dense
+   * vectors for the active local embedding model. Runs at background priority
+   * with bounded micro-batches so 24 GB Macs never stall interactive chat or
+   * search, and degrades silently whenever oMLX or pgvector is unavailable.
+   */
+  async backfillMissingEmbeddings(
+    options: EmbeddingBackfillOptions = {},
+  ): Promise<EmbeddingBackfillResult> {
+    const client = this.#localRetrieval;
+    if (!client?.embeddingEnabled) {
+      return { embedded: 0, scanned: 0, skipped: true, reason: "disabled" };
+    }
+    if (options.signal?.aborted) {
+      return { embedded: 0, scanned: 0, skipped: true, reason: "aborted" };
+    }
+    if (client.isCircuitOpen()) {
+      return { embedded: 0, scanned: 0, skipped: true, reason: "circuit_open" };
+    }
+    if (this.#backfillInFlight) {
+      return {
+        embedded: 0,
+        scanned: 0,
+        skipped: true,
+        reason: "already_running",
+      };
+    }
+
+    const maxChunks = Math.max(
+      1,
+      Math.min(
+        256,
+        Math.trunc(
+          options.maxChunks ?? DEFAULT_WIKI_EMBEDDING_BACKFILL_MAX_CHUNKS,
+        ),
+      ),
+    );
+    const batchSize = Math.max(
+      1,
+      Math.min(
+        client.maxBatchSize,
+        Math.trunc(
+          options.batchSize ?? DEFAULT_WIKI_EMBEDDING_BACKFILL_BATCH_SIZE,
+        ),
+      ),
+    );
+    const originKinds = options.originKinds?.length
+      ? [...options.originKinds]
+      : undefined;
+
+    this.#backfillInFlight = true;
+    let scanned = 0;
+    let embedded = 0;
+    try {
+      const missing = await this.#sql<
+        {
+          source_id: string;
+          chunk_id: string;
+          tenant_id: string;
+          owner_id: string;
+          agent_id: string;
+          content_sha256: string;
+          title: string;
+          heading_path: string[];
+          content: string;
+        }[]
+      >`
+        SELECT
+          chunk.source_id,
+          chunk.id AS chunk_id,
+          chunk.tenant_id,
+          chunk.owner_id,
+          chunk.agent_id,
+          chunk.content_sha256,
+          source.title,
+          chunk.heading_path,
+          chunk.content
+        FROM memory_index.chunks chunk
+        JOIN memory_index.sources source
+          ON source.id = chunk.source_id
+          AND source.active_sha256 = chunk.source_sha256
+        WHERE source.state = 'active'
+          AND (${originKinds === undefined} OR source.origin_kind = ANY(${originKinds ?? []}::text[]))
+          AND (${options.tenantId ?? null}::text IS NULL OR chunk.tenant_id = ${options.tenantId ?? null})
+          AND (${options.ownerId ?? null}::text IS NULL OR chunk.owner_id = ${options.ownerId ?? null})
+          AND NOT EXISTS (
+            SELECT 1
+            FROM memory_index.memory_chunk_embeddings emb
+            WHERE emb.source_id = chunk.source_id
+              AND emb.chunk_id = chunk.id
+              AND emb.model_id = ${client.embeddingModel}
+              AND emb.content_sha256 = chunk.content_sha256
+          )
+        ORDER BY source.updated_at DESC, chunk.source_id, chunk.chunk_no ASC
+        LIMIT ${maxChunks}
+      `;
+      scanned = missing.length;
+      if (scanned === 0) {
+        return { embedded: 0, scanned: 0, skipped: false };
+      }
+
+      for (let offset = 0; offset < missing.length; offset += batchSize) {
+        if (options.signal?.aborted) {
+          return { embedded, scanned, skipped: true, reason: "aborted" };
+        }
+        const batch = missing.slice(offset, offset + batchSize);
+        const texts = batch.map((row) => {
+          const heading = (row.heading_path ?? []).join(" > ").trim();
+          return heading
+            ? `${row.title}\n${heading}\n${row.content}`
+            : `${row.title}\n${row.content}`;
+        });
+        const vectors = await client.embedTexts(texts, {
+          maxBatchSize: batchSize,
+          priority: "background",
+          signal: options.signal,
+        });
+        if (!vectors || vectors.length !== batch.length) {
+          return { embedded, scanned, skipped: true, reason: "degraded" };
+        }
+        for (let i = 0; i < batch.length; i += 1) {
+          const row = batch[i]!;
+          const literal = formatHalfvecLiteral(vectors[i]!);
+          await this.#sql`
+            INSERT INTO memory_index.memory_chunk_embeddings(
+              source_id, chunk_id, tenant_id, owner_id, agent_id,
+              content_sha256, model_id, dimensions, embedding
+            ) VALUES(
+              ${row.source_id}, ${row.chunk_id}, ${row.tenant_id},
+              ${row.owner_id}, ${row.agent_id},
+              ${row.content_sha256}, ${client.embeddingModel},
+              ${client.embeddingDimensions}, ${literal}::halfvec(1024)
+            )
+            ON CONFLICT (source_id, chunk_id, model_id) DO UPDATE
+            SET content_sha256 = EXCLUDED.content_sha256,
+                dimensions = EXCLUDED.dimensions,
+                embedding = EXCLUDED.embedding,
+                updated_at = now()
+          `;
+          embedded += 1;
+        }
+      }
+      if (embedded > 0) {
+        memoryLogger().log("info", "memory.chunk_embeddings_backfilled", {
+          embedded,
+          scanned,
+          model_id: client.embeddingModel,
+          origin_kinds: originKinds ?? ["all"],
+        });
+      }
+      return { embedded, scanned, skipped: false };
+    } catch (error) {
+      memoryLogger().log("warn", "memory.chunk_embedding_backfill_degraded", {
+        embedded,
+        scanned,
+        error,
+      });
+      return { embedded, scanned, skipped: true, reason: "degraded" };
+    } finally {
+      this.#backfillInFlight = false;
     }
   }
 

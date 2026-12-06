@@ -2751,6 +2751,51 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-wiki/search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Search published Personal Wiki pages with hybrid semantic and lexical retrieval.
+     * @description Combines local vector similarity and reranking with PostgreSQL full-text search across all published Personal Wiki collections, degrading transparently to lexical search when local embeddings are offline.
+     */
+    get: operations["searchPersonalWiki"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/related": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        documentId: components["parameters"]["DocumentId"];
+      };
+      cookie?: never;
+    };
+    /**
+     * Find semantically related published Personal Wiki pages for a Wiki Document.
+     * @description Returns Top-K implicit related pages ranked by chunk embedding cosine similarity (with automatic PostgreSQL full-text fallback), excluding explicitly linked pages supplied by the caller.
+     */
+    get: operations["listRelatedPersonalWikiPages"];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/memory": {
     parameters: {
       query?: never;
@@ -11688,6 +11733,53 @@ export interface components {
     PersonalWikiRefresh: {
       outcome: components["schemas"]["PersonalWikiRefreshOutcome"];
     };
+    /**
+     * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
+     * @enum {string}
+     */
+    PersonalWikiSearchMode: "hybrid" | "lexical";
+    /**
+     * @description Which retrieval signal surfaced this Wiki page: hybrid (both lexical and semantic), semantic (vector similarity only), or lexical (keyword only).
+     * @enum {string}
+     */
+    PersonalWikiSearchMatchSource: "hybrid" | "semantic" | "lexical";
+    PersonalWikiSearchHit: {
+      page_key: string;
+      document_id?: components["schemas"]["Id"];
+      collection: string;
+      title: string;
+      snippet: string;
+      heading?: string;
+      score: number;
+      match_source: components["schemas"]["PersonalWikiSearchMatchSource"];
+    };
+    PersonalWikiSearchResponse: {
+      mode: components["schemas"]["PersonalWikiSearchMode"];
+      reranked: boolean;
+      latency_ms: number;
+      items: components["schemas"]["PersonalWikiSearchHit"][];
+    };
+    /**
+     * @description semantic when ranked by chunk embedding cosine similarity; lexical when degraded to PostgreSQL full-text similarity; unavailable when the target page is not yet indexed.
+     * @enum {string}
+     */
+    PersonalWikiRelatedMode: "semantic" | "lexical" | "unavailable";
+    /** @enum {string} */
+    PersonalWikiRelatedMatchMode: "semantic" | "lexical";
+    PersonalWikiRelatedPage: {
+      page_key: string;
+      document_id?: components["schemas"]["Id"];
+      collection: string;
+      title: string;
+      summary: string;
+      similarity: number;
+      match_mode: components["schemas"]["PersonalWikiRelatedMatchMode"];
+    };
+    PersonalWikiRelatedResponse: {
+      mode: components["schemas"]["PersonalWikiRelatedMode"];
+      source_page_key?: string;
+      items: components["schemas"]["PersonalWikiRelatedPage"][];
+    };
     /** @enum {string} */
     MemoryEntryKind: "daily" | "weekly" | "meeting";
     MeetingFiles: {
@@ -19707,6 +19799,73 @@ export interface operations {
           "text/html": string;
         };
       };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  searchPersonalWiki: {
+    parameters: {
+      query: {
+        /** @description Search query string, trimmed before matching. */
+        q: string;
+        /** @description Optional collection slug (built-in or custom) to narrow matches. */
+        collection?: string;
+        /** @description Maximum number of Wiki page hits to return (default 20). */
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Ranked Wiki page matches and the retrieval mode used. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiSearchResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listRelatedPersonalWikiPages: {
+    parameters: {
+      query?: {
+        /** @description Optional normalized Wiki page key hint for the target Document. */
+        page_key?: string;
+        /** @description Optional comma-separated Wiki page keys already linked explicitly. */
+        exclude?: string;
+        /** @description Maximum number of related pages to return (default 5). */
+        limit?: number;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        documentId: components["parameters"]["DocumentId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Top-K implicit related Wiki pages and the ranking mode used. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiRelatedResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];

@@ -3229,6 +3229,107 @@ paths:
           $ref: '../components/common.yaml#/components/responses/NotFound'
         '503':
           $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/personal-wiki/search:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      tags: [Personal Wiki]
+      operationId: searchPersonalWiki
+      summary: Search published Personal Wiki pages with hybrid semantic and lexical retrieval.
+      description: >-
+        Combines local vector similarity and reranking with PostgreSQL full-text
+        search across all published Personal Wiki collections, degrading
+        transparently to lexical search when local embeddings are offline.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: Search query string, trimmed before matching.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 500
+        - name: collection
+          in: query
+          required: false
+          description: Optional collection slug (built-in or custom) to narrow matches.
+          schema:
+            type: string
+            pattern: '^[a-z0-9][a-z0-9_-]{0,63}$'
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of Wiki page hits to return (default 20).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+      responses:
+        '200':
+          description: Ranked Wiki page matches and the retrieval mode used.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/personal-wiki.yaml#/components/schemas/PersonalWikiSearchResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
+  /v0/tenants/{tenantId}/personal-wiki/documents/{documentId}/related:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/DocumentId'
+    get:
+      tags: [Personal Wiki]
+      operationId: listRelatedPersonalWikiPages
+      summary: Find semantically related published Personal Wiki pages for a Wiki Document.
+      description: >-
+        Returns Top-K implicit related pages ranked by chunk embedding cosine
+        similarity (with automatic PostgreSQL full-text fallback), excluding
+        explicitly linked pages supplied by the caller.
+      parameters:
+        - name: page_key
+          in: query
+          required: false
+          description: Optional normalized Wiki page key hint for the target Document.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 512
+        - name: exclude
+          in: query
+          required: false
+          description: Optional comma-separated Wiki page keys already linked explicitly.
+          schema:
+            type: string
+            maxLength: 4000
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of related pages to return (default 5).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20
+      responses:
+        '200':
+          description: Top-K implicit related Wiki pages and the ranking mode used.
+          content:
+            application/json:
+              schema:
+                $ref: '../components/personal-wiki.yaml#/components/schemas/PersonalWikiRelatedResponse'
+        '400':
+          $ref: '../components/common.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../components/common.yaml#/components/responses/Unauthenticated'
+        '404':
+          $ref: '../components/common.yaml#/components/responses/NotFound'
+        '503':
+          $ref: '../components/common.yaml#/components/responses/ServiceUnavailable'
   /v0/tenants/{tenantId}/memory:
     parameters:
       - $ref: '#/components/parameters/TenantId'

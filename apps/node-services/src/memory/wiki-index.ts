@@ -162,7 +162,8 @@ export class WikiIndex {
     private readonly chunks: Pick<
       MemoryChunkIndex,
       "indexDatabaseSource" | "retireDatabaseSources"
-    >,
+    > &
+      Partial<Pick<MemoryChunkIndex, "backfillMissingEmbeddings">>,
     private readonly dataRoot: string,
     private readonly access: TeamHubWikiAccess,
     private readonly sql: postgres.Sql = memoryDatabase(),
@@ -259,6 +260,17 @@ export class WikiIndex {
             deleted,
           });
       }
+      // Incrementally fill any missing embeddings for unchanged published Wiki
+      // pages (for example after oMLX comes online), without blocking or
+      // failing publication indexing.
+      await this.chunks
+        .backfillMissingEmbeddings?.({
+          originKinds: ["wiki"],
+          tenantId,
+          ownerId,
+          signal,
+        })
+        .catch(() => undefined);
     });
   }
 

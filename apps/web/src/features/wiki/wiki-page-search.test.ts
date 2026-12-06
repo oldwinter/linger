@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  formatWikiCollectionSlug,
   matchWikiPage,
+  mergeWikiSearchResults,
   WIKI_SEARCH_BODY_LIMIT,
   wikiSearchText,
 } from "./wiki-page-search";
@@ -86,5 +88,84 @@ describe("Wiki page search", () => {
     expect(
       matchWikiPage({ body, description: "", title: "Page" }, "beyond"),
     ).toBeUndefined();
+  });
+
+  it("merges local instant matches with server hybrid semantic hits, deduplicates, filters hidden pages, and preserves custom collections", () => {
+    const merged = mergeWikiSearchResults({
+      isHidden: (key) => key === "topics/hidden-note",
+      labelForCollection: (collection) =>
+        collection === "projects"
+          ? "Projects"
+          : collection === "topics"
+            ? "Topics"
+            : formatWikiCollectionSlug(collection),
+      localItems: [
+        {
+          collection: "projects",
+          href: "/t/tenant/documents/doc-atlas",
+          key: "projects/atlas",
+          snippet: "Local description",
+          title: "Project Atlas",
+        },
+        {
+          collection: "topics",
+          href: "/t/tenant/documents/doc-hidden",
+          key: "topics/hidden-note",
+          snippet: "Hidden",
+          title: "Hidden Note",
+        },
+      ],
+      resolveServerHref: (hit) =>
+        hit.document_id ? `/t/tenant/documents/${hit.document_id}` : undefined,
+      serverHits: [
+        {
+          collection: "projects",
+          document_id: "doc-atlas",
+          heading: "Deployment > Rollout",
+          match_source: "hybrid",
+          page_key: "projects/atlas.md",
+          score: 0.94,
+          snippet: "Server semantic rollout snippet",
+          title: "Project Atlas",
+        },
+        {
+          collection: "decisions",
+          document_id: "doc-adr",
+          heading: "Cache Guardrails",
+          match_source: "semantic",
+          page_key: "decisions/adr-001.md",
+          score: 0.89,
+          snippet: "Semantic match across custom collection",
+          title: "ADR-001",
+        },
+        {
+          collection: "topics",
+          document_id: "doc-hidden",
+          match_source: "semantic",
+          page_key: "topics/hidden-note.md",
+          score: 0.8,
+          snippet: "Should stay hidden",
+          title: "Hidden Note",
+        },
+      ],
+    });
+
+    expect(merged.totalMatches).toBe(2);
+    expect(merged.groups.map((group) => group.label)).toEqual([
+      "Projects",
+      "Decisions",
+    ]);
+    expect(merged.flatItems[0]).toMatchObject({
+      key: "projects/atlas",
+      matchSource: "hybrid",
+      heading: "Deployment > Rollout",
+      snippet: "Server semantic rollout snippet",
+    });
+    expect(merged.flatItems[1]).toMatchObject({
+      key: "decisions/adr-001",
+      collection: "decisions",
+      matchSource: "semantic",
+      href: "/t/tenant/documents/doc-adr",
+    });
   });
 });
