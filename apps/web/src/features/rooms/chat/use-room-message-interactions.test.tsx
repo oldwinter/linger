@@ -1,19 +1,31 @@
 import { Profiler, type PropsWithChildren } from "react";
 import { act, renderHook } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { defineGlobalProperty } from "@/test/global-properties";
 import { createTeamHubTestSeed } from "@/test/teamhub-seed";
 
+import { readRoomComposerDraft, writeRoomComposerDraft } from "../room-drafts";
 import { useRoomMessageInteractions } from "./use-room-message-interactions";
 import type { MessageComposerHandle } from "./message-composer";
 
+const ACCOUNT_ID = "account-1";
+
 describe("Room Message interactions", () => {
+  beforeEach(() => {
+    defineGlobalProperty(window, "localStorage", {
+      configurable: true,
+      value: createTestStorage(),
+    });
+  });
+
   it("does not commit a render when clearing absent context", () => {
     const onRender = vi.fn();
 
     const { result } = renderHook(
       () =>
         useRoomMessageInteractions({
+          accountId: ACCOUNT_ID,
           mentionOptions: [],
           roomId: "room",
           tenantId: "tenant",
@@ -34,12 +46,13 @@ describe("Room Message interactions", () => {
     expect(result.current.selectedContextMessages).toEqual([]);
   });
 
-  it("ignores an old Room's completion after selecting context in another Room", () => {
+  it("ignores an old Room's completion after selecting context in another Room while clearing only the old Room's draft", () => {
     const message = fixtureAgentMessage();
 
     const { result, rerender } = renderHook(
       ({ roomId }) =>
         useRoomMessageInteractions({
+          accountId: ACCOUNT_ID,
           mentionOptions: [],
           roomId,
           tenantId: message.tenant_id,
@@ -52,7 +65,19 @@ describe("Room Message interactions", () => {
     const next = { ...message, id: "next", room_id: "another-room" };
     act(() => result.current.replyToMessage(next));
     act(() => clearOldContext([message.id]));
+
     expect(result.current.selectedContextMessages).toEqual([next]);
+    expect(
+      readRoomComposerDraft({
+        accountId: ACCOUNT_ID,
+        roomId: "another-room",
+        tenantId: message.tenant_id,
+      }).contextMessages?.map((item) => item.id),
+    ).toEqual([next.id]);
+
+    // Switching back to the first Room sees the completed send's quote cleared.
+    rerender({ roomId: message.room_id });
+    expect(result.current.selectedContextMessages).toEqual([]);
   });
 
   it("clears only the context committed by an earlier in-flight Message", () => {
@@ -61,6 +86,7 @@ describe("Room Message interactions", () => {
 
     const { result } = renderHook(() =>
       useRoomMessageInteractions({
+        accountId: ACCOUNT_ID,
         mentionOptions: [],
         roomId: first.room_id,
         tenantId: first.tenant_id,
@@ -78,6 +104,7 @@ describe("Room Message interactions", () => {
   it("stages a quoted reply without selecting reply context", () => {
     const { result } = renderHook(() =>
       useRoomMessageInteractions({
+        accountId: ACCOUNT_ID,
         mentionOptions: [],
         roomId: "room",
         tenantId: "tenant",
@@ -99,12 +126,13 @@ describe("Room Message interactions", () => {
     expect(result.current.selectedContextMessages).toEqual([]);
   });
 
-  it("clears selected context across a Room round trip", () => {
+  it("persists reply-to quoted context across a Room round trip even with empty body", () => {
     const message = fixtureAgentMessage();
 
     const { rerender, result } = renderHook(
       ({ roomId }) =>
         useRoomMessageInteractions({
+          accountId: ACCOUNT_ID,
           mentionOptions: [],
           roomId,
           tenantId: message.tenant_id,
@@ -113,13 +141,81 @@ describe("Room Message interactions", () => {
     );
 
     act(() => result.current.replyToMessage(message));
-    expect(result.current.selectedContextMessages).toEqual([message]);
+    expect(
+      result.current.selectedContextMessages.map((item) => item.id),
+    ).toEqual([message.id]);
 
     rerender({ roomId: "room-another" });
     expect(result.current.selectedContextMessages).toEqual([]);
 
     rerender({ roomId: message.room_id });
+    expect(result.current.selectedContextMessages).toHaveLength(1);
+    expect(result.current.selectedContextMessages[0]?.id).toBe(message.id);
+    expect(result.current.selectedContextMessages[0]?.raw_message).toBe(
+      message.raw_message,
+    );
+  });
+
+  it("preserves both typed draft text and reply-to context without clobbering across Room switches", () => {
+    const message = fixtureAgentMessage();
+    const roomAScope = {
+      accountId: ACCOUNT_ID,
+      roomId: message.room_id,
+      tenantId: message.tenant_id,
+    };
+
+    // Start with typed draft text before selecting Reply.
+    writeRoomComposerDraft(roomAScope, {
+      body: "Initial reply draft",
+      documentContexts: [],
+      documentReferences: [],
+      mentions: [],
+      skillReferences: [],
+    });
+
+    const { rerender, result } = renderHook(
+      ({ roomId }) =>
+        useRoomMessageInteractions({
+          accountId: ACCOUNT_ID,
+          mentionOptions: [],
+          roomId,
+          tenantId: message.tenant_id,
+        }),
+      { initialProps: { roomId: message.room_id } },
+    );
+
+    act(() => result.current.replyToMessage(message));
+    expect(readRoomComposerDraft(roomAScope).body).toBe("Initial reply draft");
+    expect(
+      readRoomComposerDraft(roomAScope).contextMessages?.map((item) => item.id),
+    ).toEqual([message.id]);
+
+    // Simulate composer editing text while preserving stored contextMessages.
+    const stored = readRoomComposerDraft(roomAScope);
+    writeRoomComposerDraft(roomAScope, {
+      ...stored,
+      body: "Initial reply draft + more",
+    });
+
+    rerender({ roomId: "room-b" });
     expect(result.current.selectedContextMessages).toEqual([]);
+
+    rerender({ roomId: message.room_id });
+    expect(readRoomComposerDraft(roomAScope).body).toBe(
+      "Initial reply draft + more",
+    );
+    expect(
+      result.current.selectedContextMessages.map((item) => item.id),
+    ).toEqual([message.id]);
+
+    // Removing the reply context keeps typed text intact across another round trip.
+    act(() => result.current.removeContext(message.id));
+    rerender({ roomId: "room-b" });
+    rerender({ roomId: message.room_id });
+    expect(result.current.selectedContextMessages).toEqual([]);
+    expect(readRoomComposerDraft(roomAScope).body).toBe(
+      "Initial reply draft + more",
+    );
   });
 });
 
@@ -130,4 +226,18 @@ function fixtureAgentMessage() {
     .find((candidate) => candidate.author.kind === "agent" && !candidate.card);
   if (!message) throw new Error("Agent Message fixture is unavailable");
   return message;
+}
+
+function createTestStorage(): Storage {
+  const values = new Map<string, string>();
+  return {
+    clear: () => values.clear(),
+    getItem: (key) => values.get(key) ?? null,
+    key: (index) => [...values.keys()][index] ?? null,
+    get length() {
+      return values.size;
+    },
+    removeItem: (key) => values.delete(key),
+    setItem: (key, value) => values.set(key, value),
+  };
 }

@@ -1,13 +1,18 @@
 import {
+  Alert02Icon,
   ArrowDown01Icon,
+  ArrowUp01Icon,
   Clock01Icon,
   SparklesIcon,
 } from "@hugeicons/core-free-icons";
+import { QueryClientContext } from "@tanstack/react-query";
 import {
   lazy,
   Suspense,
   type ReactNode,
+  useContext,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -15,6 +20,7 @@ import {
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { Icon } from "@/components/ui/icon";
+import { suppressFollowUpClick } from "@/components/ui/suppress-follow-up-click";
 import { useRoomRenderTiming } from "../room-render-timing";
 import { cn } from "@/lib/cn";
 import { type Translate } from "@/i18n/language";
@@ -50,6 +56,15 @@ import {
 } from "../runtime-status/runtime-failure-message";
 import type { AgentAvatarStatus } from "../members/agent-avatar-status-context";
 import { ActorAvatar } from "../members/actor-avatar";
+import type { TenantRunningTask } from "../use-room-activity";
+import {
+  BackgroundTasksPopover,
+  cancelRoomBackgroundTask,
+  runningFor,
+  sortBackgroundTasks,
+  type OpenActionCenterTab,
+} from "./background-tasks-indicator";
+import { CancelTaskButton } from "./cancel-task-button";
 import { ChatTimelineNotice } from "./chat-notice-bar";
 import { liveRunCapsuleMessages } from "./live-run-capsule.messages";
 import type { MessageComposition } from "./message-composer";
@@ -65,6 +80,14 @@ const LiveRunDetailsPanel = lazy(async () => ({
   default: (await import("./live-run-capsule")).LiveRunDetailsPanel,
 }));
 
+const TaskConversationDialog = lazy(() =>
+  import("../task-sidebar/adapters/task-conversation-dialog").then(
+    (module) => ({
+      default: module.TaskConversationDialog,
+    }),
+  ),
+);
+
 export interface AgentStreamingLiveRunControls {
   client: TeamHubClient;
   onSendSteer: (composition: MessageComposition) => Promise<void> | void;
@@ -73,10 +96,24 @@ export interface AgentStreamingLiveRunControls {
   tenantId: string;
 }
 
+export interface RoomExecutionBackgroundTaskControls {
+  client?: TeamHubClient;
+  /** Optional clock override for deterministic relative time rendering in tests. */
+  now?: number;
+  onCancelTask?: (task: TenantRunningTask) => Promise<void>;
+  onOpenActionCenter?: (tab: OpenActionCenterTab) => void;
+  onOpenTask?: (task: TenantRunningTask) => void;
+  roomId: string;
+  roomNamesById?: Readonly<Record<string, string>>;
+  tenantId: string;
+}
+
+const EMPTY_BACKGROUND_TASKS: readonly TenantRunningTask[] = [];
 const EMPTY_RUN_STATUSES: TeamHubRunStatus[] = [];
 const EMPTY_RUNTIME_EVENTS: Readonly<
   Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
 > = {};
+const RELATIVE_TIME_TICK_MS = 30_000;
 
 /**
  * Each Run's last view, kept while the Run stays listed. A Run is projected
@@ -676,6 +713,7 @@ export const EMPTY_AGENT_RUNTIME_UPDATED_AT: Readonly<Record<string, string>> =
 
 export function hasAgentStreamingStatusDockEntries({
   agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
+  backgroundTasks = EMPTY_BACKGROUND_TASKS,
   cache,
   runStatuses = EMPTY_RUN_STATUSES,
   runtimePresentationEventsByRunStatusId = EMPTY_RUNTIME_EVENTS,
@@ -684,6 +722,7 @@ export function hasAgentStreamingStatusDockEntries({
   waitingDecisionSince,
 }: {
   agentRuntimeUpdatedAtByActorId?: Readonly<Record<string, string>>;
+  backgroundTasks?: readonly TenantRunningTask[];
   cache?: RuntimeTimelineViewCache;
   runStatuses?: readonly TeamHubRunStatus[];
   runtimePresentationEventsByRunStatusId?: Readonly<
@@ -693,7 +732,7 @@ export function hasAgentStreamingStatusDockEntries({
   typingAgent?: AgentStreamingTypingAgent;
   waitingDecisionSince?: ReadonlyMap<string, string>;
 }): boolean {
-  if (typingAgent) return true;
+  if (typingAgent || backgroundTasks.length > 0) return true;
   return (
     dockRuntimeStatuses(
       runStatuses,
@@ -705,6 +744,8 @@ export function hasAgentStreamingStatusDockEntries({
     ).length > 0
   );
 }
+
+export const hasRoomExecutionDockEntries = hasAgentStreamingStatusDockEntries;
 
 export function AgentTerminalRunNotices({
   agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
@@ -832,20 +873,13 @@ export function TerminalRunNoticeRows({
   );
 }
 
-export function AgentStreamingStatusDock({
-  agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
-  cache,
-  cancelRoomRun,
-  liveRunControls,
-  runStatuses = EMPTY_RUN_STATUSES,
-  onViewActivity,
-  runtimePresentationEventsByRunStatusId = EMPTY_RUNTIME_EVENTS,
-  scopeKey = EMPTY_SCOPE_KEY,
-  typingAgent,
-  waitingDecisionSince,
-}: {
+export interface RoomExecutionDockProps {
   /** Timestamp when each Agent's runtime config changed; stale Failed/Stopped dock entries older than this are omitted. */
   agentRuntimeUpdatedAtByActorId?: Readonly<Record<string, string>>;
+  /** Deduplicated background Tasks associated with the current Room. */
+  backgroundTasks?: readonly TenantRunningTask[];
+  /** Controls for inspecting, canceling, and linking background Tasks to Action Center. */
+  backgroundTaskControls?: RoomExecutionBackgroundTaskControls;
   cache?: RuntimeTimelineViewCache;
   cancelRoomRun?: (
     runId: string,
@@ -877,11 +911,34 @@ export function AgentStreamingStatusDock({
    * when its newest one was posted.
    */
   waitingDecisionSince?: ReadonlyMap<string, string>;
-}) {
+}
+
+/**
+ * Single in-flow bottom execution dock above the composer combining foreground
+ * streaming Runs and deduplicated Room background Tasks across all 4 runtime
+ * states (foreground only, background only, combined, and waiting approval).
+ */
+export function RoomExecutionDock({
+  agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
+  backgroundTasks = EMPTY_BACKGROUND_TASKS,
+  backgroundTaskControls,
+  cache,
+  cancelRoomRun,
+  liveRunControls,
+  runStatuses = EMPTY_RUN_STATUSES,
+  onViewActivity,
+  runtimePresentationEventsByRunStatusId = EMPTY_RUNTIME_EVENTS,
+  scopeKey = EMPTY_SCOPE_KEY,
+  typingAgent,
+  waitingDecisionSince,
+}: RoomExecutionDockProps) {
   const t = useT();
+  const queryClient = useContext(QueryClientContext);
   const [fallbackRuntimeViewCache] = useState<RuntimeTimelineViewCache>(
     () => new Map(),
   );
+  // Keep an opened Task dialog mounted even after the Task finishes and leaves the dock.
+  const [openedTask, setOpenedTask] = useState<TenantRunningTask | null>(null);
   const activeRuntimeViewCache = cache ?? fallbackRuntimeViewCache;
   const runtimeStatuses = useMemo(
     () =>
@@ -930,7 +987,8 @@ export function AgentStreamingStatusDock({
       entry.runtimeStatus?.state !== "Needs attention",
   );
   useRoomRenderTiming("dock", {
-    result: workingEntries.length ? "working" : "stopped",
+    result:
+      workingEntries.length || backgroundTasks.length ? "working" : "stopped",
     runStatusIds: workingEntries.flatMap((entry) =>
       entry.runtimeStatus ? [entry.runtimeStatus.runStatus.id] : [],
     ),
@@ -939,40 +997,94 @@ export function AgentStreamingStatusDock({
     ),
   });
 
-  if (entries.length === 0) return null;
+  const handleOpenTask = backgroundTaskControls?.onOpenTask
+    ? backgroundTaskControls.onOpenTask
+    : backgroundTaskControls?.tenantId
+      ? (task: TenantRunningTask) => setOpenedTask(task)
+      : undefined;
+
+  const handleCancelTask = backgroundTaskControls?.onCancelTask
+    ? backgroundTaskControls.onCancelTask
+    : backgroundTaskControls?.client
+      ? (task: TenantRunningTask) =>
+          cancelRoomBackgroundTask({
+            client: backgroundTaskControls.client!,
+            queryClient,
+            roomId: backgroundTaskControls.roomId,
+            task,
+            tenantId: backgroundTaskControls.tenantId,
+          })
+      : undefined;
+
+  const taskDialog =
+    openedTask && backgroundTaskControls?.tenantId ? (
+      <Suspense fallback={null}>
+        <TaskConversationDialog
+          onClose={() => setOpenedTask(null)}
+          originRoomId={
+            openedTask.origin_room_id || backgroundTaskControls.roomId
+          }
+          taskId={openedTask.task_id}
+          tenantId={backgroundTaskControls.tenantId}
+          title={openedTask.title}
+        />
+      </Suspense>
+    ) : null;
+
+  if (entries.length === 0 && backgroundTasks.length === 0) {
+    return taskDialog;
+  }
 
   return (
-    <AgentStreamingStatusDockBody
-      cancelRoomRun={cancelRoomRun}
-      entries={entries}
-      liveRunControls={liveRunControls}
-      onViewActivity={onViewActivity}
-      runtimePresentationEventsByRunStatusId={
-        runtimePresentationEventsByRunStatusId
-      }
-      scopeKey={scopeKey}
-      t={t}
-      waitingDecisionSince={waitingDecisionSince}
-    />
+    <>
+      <RoomExecutionDockBody
+        backgroundTaskControls={backgroundTaskControls}
+        backgroundTasks={backgroundTasks}
+        cancelRoomRun={cancelRoomRun}
+        entries={entries}
+        liveRunControls={liveRunControls}
+        onCancelTask={handleCancelTask}
+        onOpenTask={handleOpenTask}
+        onViewActivity={onViewActivity}
+        runtimePresentationEventsByRunStatusId={
+          runtimePresentationEventsByRunStatusId
+        }
+        scopeKey={scopeKey}
+        t={t}
+        waitingDecisionSince={waitingDecisionSince}
+      />
+      {taskDialog}
+    </>
   );
 }
 
-function AgentStreamingStatusDockBody({
+/** Backwards-compatible alias for RoomExecutionDock. */
+export const AgentStreamingStatusDock = RoomExecutionDock;
+
+function RoomExecutionDockBody({
+  backgroundTaskControls,
+  backgroundTasks,
   cancelRoomRun,
   entries,
   liveRunControls,
+  onCancelTask,
+  onOpenTask,
   onViewActivity,
   runtimePresentationEventsByRunStatusId,
   scopeKey,
   t,
   waitingDecisionSince,
 }: {
+  backgroundTaskControls?: RoomExecutionBackgroundTaskControls;
+  backgroundTasks: readonly TenantRunningTask[];
   cancelRoomRun?: (
     runId: string,
     requestId: string,
   ) => Promise<TeamHubRoomRunCancelResult>;
   entries: readonly AgentStreamingDockEntry[];
   liveRunControls?: AgentStreamingLiveRunControls;
+  onCancelTask?: (task: TenantRunningTask) => Promise<void>;
+  onOpenTask?: (task: TenantRunningTask) => void;
   onViewActivity?: (
     runStatusId: string,
     agent: {
@@ -989,11 +1101,482 @@ function AgentStreamingStatusDockBody({
   t: Translate;
   waitingDecisionSince?: ReadonlyMap<string, string>;
 }) {
-  // Mounted only while entries exist, so dismissing the last entry resets
-  // hover/focus state automatically without leaving rotation paused.
   const [hovered, setHovered] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const [clockNow, setClockNow] = useState(Date.now);
+  const dockRef = useRef<HTMLDivElement>(null);
+  const tasksPopoverId = useId();
+
+  const hasForeground = entries.length > 0;
+  const hasBackground = backgroundTasks.length > 0;
+  const dockMode =
+    hasForeground && hasBackground
+      ? "combined"
+      : hasForeground
+        ? "foreground"
+        : "background";
+
+  const sortedBackgroundTasks = useMemo(
+    () => sortBackgroundTasks(backgroundTasks),
+    [backgroundTasks],
+  );
+  const waitingApprovalCount = useMemo(
+    () =>
+      sortedBackgroundTasks.filter(
+        (task) => task.status === "waiting_for_approval",
+      ).length,
+    [sortedBackgroundTasks],
+  );
+  const latestRunningTask = useMemo(() => {
+    if (sortedBackgroundTasks.length === 0) return undefined;
+    return sortedBackgroundTasks.reduce((latest, candidate) => {
+      const latestMs = Date.parse(latest.started_at);
+      const candidateMs = Date.parse(candidate.started_at);
+      if (!Number.isNaN(latestMs) && !Number.isNaN(candidateMs)) {
+        return candidateMs >= latestMs ? candidate : latest;
+      }
+      return candidate.started_at >= latest.started_at ? candidate : latest;
+    });
+  }, [sortedBackgroundTasks]);
+
+  const tasksPopoverVisible = tasksOpen && hasBackground;
+  const trackTime = backgroundTaskControls?.now === undefined && hasBackground;
+  useEffect(() => {
+    if (!trackTime) return;
+    const timer = window.setInterval(
+      () => setClockNow(Date.now()),
+      RELATIVE_TIME_TICK_MS,
+    );
+    return () => window.clearInterval(timer);
+  }, [trackTime]);
+  const currentNow = backgroundTaskControls?.now ?? clockNow;
+
+  useEffect(() => {
+    if (!tasksPopoverVisible && !detailsOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (!tasksPopoverVisible) return;
+      if (dockRef.current?.contains(event.target as Node)) return;
+      if ((event.button ?? 0) === 0) suppressFollowUpClick(event);
+      setTasksOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
+      event.preventDefault();
+      if (tasksPopoverVisible) setTasksOpen(false);
+      if (detailsOpen) setDetailsOpen(false);
+    };
+    if (tasksPopoverVisible) {
+      document.addEventListener("pointerdown", closeOutside);
+    }
+    document.addEventListener("keydown", closeOnEscape);
+    return () => {
+      if (tasksPopoverVisible) {
+        document.removeEventListener("pointerdown", closeOutside);
+      }
+      document.removeEventListener("keydown", closeOnEscape);
+    };
+  }, [detailsOpen, tasksPopoverVisible]);
+
+  const toggleTasksPopover = () => {
+    setTasksOpen((open) => {
+      const next = !open;
+      if (next) setDetailsOpen(false);
+      return next;
+    });
+  };
+  const toggleDetailsPanel = () => {
+    setDetailsOpen((open) => {
+      const next = !open;
+      if (next) setTasksOpen(false);
+      return next;
+    });
+  };
+
+  const backgroundChip = hasBackground ? (
+    <button
+      aria-controls={tasksPopoverVisible ? tasksPopoverId : undefined}
+      aria-expanded={tasksPopoverVisible}
+      aria-label={
+        waitingApprovalCount > 0
+          ? t(m.waitingApprovalCount, { count: waitingApprovalCount })
+          : t(m.backgroundTasksRunning, { count: sortedBackgroundTasks.length })
+      }
+      className={cn(
+        "inline-flex h-6 shrink-0 items-center gap-1 rounded-full px-2 text-2xs font-medium whitespace-nowrap tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+        waitingApprovalCount > 0
+          ? "border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface) text-(--app-status-warning-text) hover:brightness-95"
+          : "bg-muted text-foreground hover:bg-accent",
+      )}
+      data-testid="room-execution-bg-chip"
+      data-tone={waitingApprovalCount > 0 ? "warning" : "running"}
+      onClick={toggleTasksPopover}
+      type="button"
+    >
+      {waitingApprovalCount > 0 ? (
+        <>
+          <Icon className="shrink-0" icon={Alert02Icon} size={12} />
+          <span className="@max-[520px]:hidden">
+            {t(m.backgroundChipApproval, { count: waitingApprovalCount })}
+          </span>
+          <span className="hidden @max-[520px]:inline">
+            {waitingApprovalCount}
+          </span>
+        </>
+      ) : (
+        <>
+          <span
+            aria-hidden="true"
+            className="size-2.5 shrink-0 animate-spin rounded-full border-[1.5px] border-app-border-strong border-t-app-link motion-reduce:animate-none"
+          />
+          <span className="@max-[520px]:hidden">
+            {t(m.backgroundChipRunning, {
+              count: sortedBackgroundTasks.length,
+            })}
+          </span>
+          <span className="hidden @max-[520px]:inline">
+            {sortedBackgroundTasks.length}
+          </span>
+        </>
+      )}
+      <Icon
+        className={cn(
+          "shrink-0 transition-transform duration-150",
+          waitingApprovalCount === 0 && "text-app-muted",
+          tasksPopoverVisible && "rotate-180",
+        )}
+        icon={ArrowUp01Icon}
+        size={12}
+      />
+    </button>
+  ) : null;
+
+  return (
+    // Sits directly above the composer in document flow so it never paints a
+    // solid box over the latest Message or collides with JumpToLatestButton.
+    <div
+      className="@container relative room-notice-enter room-readable pb-1"
+      data-dock-mode={dockMode}
+      data-testid="agent-streaming-status-dock"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget))
+          setHovered(false);
+      }}
+      onFocus={() => setHovered(true)}
+      onPointerEnter={() => setHovered(true)}
+      onPointerLeave={() => setHovered(false)}
+      ref={dockRef}
+    >
+      {tasksPopoverVisible ? (
+        <BackgroundTasksPopover
+          id={tasksPopoverId}
+          now={currentNow}
+          onCancel={onCancelTask}
+          onClose={() => setTasksOpen(false)}
+          onOpen={onOpenTask}
+          onOpenActionCenter={backgroundTaskControls?.onOpenActionCenter}
+          roomId={backgroundTaskControls?.roomId}
+          roomNamesById={backgroundTaskControls?.roomNamesById}
+          tasks={sortedBackgroundTasks}
+        />
+      ) : null}
+      {hasForeground ? (
+        <ForegroundExecutionSection
+          backgroundChip={backgroundChip}
+          cancelRoomRun={cancelRoomRun}
+          detailsOpen={detailsOpen}
+          entries={entries}
+          hasBackground={hasBackground}
+          liveRunControls={liveRunControls}
+          onToggleDetails={toggleDetailsPanel}
+          onViewActivity={onViewActivity}
+          pauseRotation={hovered || tasksPopoverVisible}
+          runtimePresentationEventsByRunStatusId={
+            runtimePresentationEventsByRunStatusId
+          }
+          scopeKey={scopeKey}
+          t={t}
+          waitingDecisionSince={waitingDecisionSince}
+        />
+      ) : (
+        <BackgroundOnlyExecutionRow
+          currentNow={currentNow}
+          latestRunningTask={latestRunningTask}
+          onCancelTask={onCancelTask}
+          onOpenTask={onOpenTask}
+          onTogglePopover={toggleTasksPopover}
+          popoverId={tasksPopoverId}
+          popoverOpen={tasksPopoverVisible}
+          roomId={backgroundTaskControls?.roomId}
+          roomNamesById={backgroundTaskControls?.roomNamesById}
+          sortedTasks={sortedBackgroundTasks}
+          t={t}
+          waitingApprovalCount={waitingApprovalCount}
+        />
+      )}
+    </div>
+  );
+}
+
+function BackgroundOnlyExecutionRow({
+  currentNow,
+  latestRunningTask,
+  onCancelTask,
+  onOpenTask,
+  onTogglePopover,
+  popoverId,
+  popoverOpen,
+  roomId,
+  roomNamesById,
+  sortedTasks,
+  t,
+  waitingApprovalCount,
+}: {
+  currentNow: number;
+  latestRunningTask?: TenantRunningTask;
+  onCancelTask?: (task: TenantRunningTask) => Promise<void>;
+  onOpenTask?: (task: TenantRunningTask) => void;
+  onTogglePopover: () => void;
+  popoverId: string;
+  popoverOpen: boolean;
+  roomId?: string;
+  roomNamesById?: Readonly<Record<string, string>>;
+  sortedTasks: readonly TenantRunningTask[];
+  t: Translate;
+  waitingApprovalCount: number;
+}) {
+  const totalCount = sortedTasks.length;
+
+  // Highest-priority override: surface approval-blocked background tasks in amber.
+  if (waitingApprovalCount > 0) {
+    const label =
+      waitingApprovalCount === totalCount
+        ? t(m.waitingApprovalCount, { count: waitingApprovalCount })
+        : t(m.waitingApprovalWithTotal, {
+            total: totalCount,
+            waiting: waitingApprovalCount,
+          });
+    return (
+      <div
+        className="flex min-h-8 max-w-full items-center gap-1 rounded-lg border border-(--app-status-warning-border)/60 bg-(--app-status-warning-surface) px-2 text-(--app-status-warning-text)"
+        data-testid="room-execution-warning-row"
+      >
+        <button
+          className="flex min-h-7 min-w-0 flex-1 items-center gap-2 text-left text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={onTogglePopover}
+          type="button"
+        >
+          <Icon className="shrink-0" icon={Alert02Icon} size={14} />
+          <span className="min-w-0 truncate">{label}</span>
+        </button>
+        <button
+          aria-controls={popoverOpen ? popoverId : undefined}
+          aria-expanded={popoverOpen}
+          aria-label={t(
+            popoverOpen
+              ? m.collapseBackgroundTasksAria
+              : m.reviewBackgroundTasksAria,
+          )}
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium whitespace-nowrap transition-colors hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+          onClick={onTogglePopover}
+          type="button"
+        >
+          <span>
+            {t(
+              popoverOpen ? m.collapseBackgroundTasks : m.reviewBackgroundTasks,
+            )}
+          </span>
+          <Icon
+            className={cn(
+              "shrink-0 transition-transform duration-150",
+              popoverOpen && "rotate-180",
+            )}
+            icon={ArrowUp01Icon}
+            size={12}
+          />
+        </button>
+      </div>
+    );
+  }
+
+  if (totalCount === 1) {
+    const task = sortedTasks[0]!;
+    const isCrossRoom = Boolean(
+      roomId && task.origin_room_id && task.origin_room_id !== roomId,
+    );
+    const originRoomName = isCrossRoom
+      ? roomNamesById?.[task.origin_room_id]?.trim()
+      : undefined;
+    const elapsed = runningFor(task.started_at, currentNow, t);
+    return (
+      <div className="flex min-h-8 max-w-full items-center gap-1">
+        <button
+          aria-label={
+            onOpenTask
+              ? t(m.openTask, { title: task.title })
+              : t(m.backgroundTaskSingle, { title: task.title })
+          }
+          className="flex min-h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-1 text-left text-xs text-app-muted transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={() => (onOpenTask ? onOpenTask(task) : onTogglePopover())}
+          type="button"
+        >
+          <span
+            aria-hidden="true"
+            className="size-[11px] shrink-0 animate-spin rounded-full border-[1.5px] border-app-border-strong border-t-app-link motion-reduce:animate-none"
+          />
+          <span className="min-w-0 truncate text-app-ink">
+            {t(m.backgroundTaskSingle, { title: task.title })}
+          </span>
+          {isCrossRoom ? (
+            <span className="shrink-0 truncate text-app-muted">
+              ·{" "}
+              {originRoomName
+                ? t(m.fromRoom, { room: originRoomName })
+                : t(m.delegatedFromOtherRoom)}
+            </span>
+          ) : null}
+          <span className="shrink-0 text-app-subtle tabular-nums">
+            · {elapsed}
+          </span>
+        </button>
+        {onCancelTask ? (
+          <span className="shrink-0">
+            <CancelTaskButton
+              cancel={() => onCancelTask(task)}
+              title={task.title}
+            />
+          </span>
+        ) : null}
+        <button
+          aria-controls={popoverOpen ? popoverId : undefined}
+          aria-expanded={popoverOpen}
+          aria-label={t(
+            popoverOpen
+              ? m.collapseBackgroundTasksAria
+              : m.expandBackgroundTasksAria,
+          )}
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium whitespace-nowrap text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+          onClick={onTogglePopover}
+          type="button"
+        >
+          <span>
+            {t(
+              popoverOpen ? m.collapseBackgroundTasks : m.expandBackgroundTasks,
+            )}
+          </span>
+          <Icon
+            className={cn(
+              "shrink-0 transition-transform duration-150",
+              popoverOpen && "rotate-180",
+            )}
+            icon={ArrowUp01Icon}
+            size={12}
+          />
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-8 max-w-full items-center gap-1">
+      <button
+        className="flex min-h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-1 text-left text-xs text-app-muted transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={onTogglePopover}
+        type="button"
+      >
+        <span
+          aria-hidden="true"
+          className="size-[11px] shrink-0 animate-spin rounded-full border-[1.5px] border-app-border-strong border-t-app-link motion-reduce:animate-none"
+        />
+        <span className="min-w-0 truncate text-app-ink">
+          {latestRunningTask
+            ? t(m.backgroundTasksCountWithLatest, {
+                count: totalCount,
+                title: latestRunningTask.title,
+              })
+            : t(m.backgroundTasksRunning, { count: totalCount })}
+        </span>
+      </button>
+      <button
+        aria-controls={popoverOpen ? popoverId : undefined}
+        aria-expanded={popoverOpen}
+        aria-label={t(
+          popoverOpen
+            ? m.collapseBackgroundTasksAria
+            : m.expandBackgroundTasksAria,
+        )}
+        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-xs font-medium whitespace-nowrap text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+        onClick={onTogglePopover}
+        type="button"
+      >
+        <span>
+          {t(popoverOpen ? m.collapseBackgroundTasks : m.expandBackgroundTasks)}
+        </span>
+        <Icon
+          className={cn(
+            "shrink-0 transition-transform duration-150",
+            popoverOpen && "rotate-180",
+          )}
+          icon={ArrowUp01Icon}
+          size={12}
+        />
+      </button>
+    </div>
+  );
+}
+
+function ForegroundExecutionSection({
+  backgroundChip,
+  cancelRoomRun,
+  detailsOpen,
+  entries,
+  hasBackground,
+  liveRunControls,
+  onToggleDetails,
+  onViewActivity,
+  pauseRotation,
+  runtimePresentationEventsByRunStatusId,
+  scopeKey,
+  t,
+  waitingDecisionSince,
+}: {
+  backgroundChip: ReactNode;
+  cancelRoomRun?: (
+    runId: string,
+    requestId: string,
+  ) => Promise<TeamHubRoomRunCancelResult>;
+  detailsOpen: boolean;
+  entries: readonly AgentStreamingDockEntry[];
+  hasBackground: boolean;
+  liveRunControls?: AgentStreamingLiveRunControls;
+  onToggleDetails: () => void;
+  onViewActivity?: (
+    runStatusId: string,
+    agent: {
+      display_name: string;
+      id: string;
+      kind: "agent";
+    },
+    runId?: string,
+  ) => void;
+  pauseRotation: boolean;
+  runtimePresentationEventsByRunStatusId: Readonly<
+    Record<string, readonly TeamHubRuntimePresentationEventRecord[]>
+  >;
+  scopeKey: readonly string[];
+  t: Translate;
+  waitingDecisionSince?: ReadonlyMap<string, string>;
+}) {
+  // Mounted only while foreground entries exist, so dismissing the last entry
+  // resets menu/selection state automatically without leaving rotation paused.
+  const [menuOpen, setMenuOpen] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const menuWrapperRef = useRef<HTMLSpanElement>(null);
   const workingEntries = useMemo(
@@ -1049,7 +1632,7 @@ function AgentStreamingStatusDockBody({
   );
   const line = useAgentStatusLine(
     activeLineTargets,
-    hovered || menuOpen || detailsOpen || Boolean(selectedEntry),
+    menuOpen || detailsOpen || pauseRotation || Boolean(selectedEntry),
   );
 
   const failedCount = entries.filter(
@@ -1075,6 +1658,9 @@ function AgentStreamingStatusDockBody({
   ).length;
   const detailsVisible = Boolean(
     detailsOpen && liveRunControls && shownLiveRun,
+  );
+  const tuckActivityOnNarrow = Boolean(
+    hasBackground && liveRunControls && shownLiveRun,
   );
   const shownActivity = shownEntry?.runtimeStatus
     ? {
@@ -1127,20 +1713,8 @@ function AgentStreamingStatusDockBody({
     : [];
 
   return (
-    // Sits directly above the composer in document flow so it never paints a
-    // solid box over the latest Message.
-    <div
-      className="room-notice-enter room-readable pb-1"
-      data-testid="agent-streaming-status-dock"
-      onBlur={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget))
-          setHovered(false);
-      }}
-      onFocus={() => setHovered(true)}
-      onPointerEnter={() => setHovered(true)}
-      onPointerLeave={() => setHovered(false)}
-    >
-      <div className="flex min-h-7 max-w-full items-center gap-1">
+    <div>
+      <div className="flex min-h-8 max-w-full items-center gap-1">
         <button
           aria-label={openActivityLabel}
           className="flex min-h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-1 text-left text-xs text-app-muted transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:hover:bg-transparent"
@@ -1184,92 +1758,104 @@ function AgentStreamingStatusDockBody({
             )}
           />
         </button>
-        {hasMultipleWorking ? (
-          <span className="shrink-0" ref={menuWrapperRef}>
-            <ActionMenu
-              buttonClassName="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-muted px-2 text-2xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-              items={agentSelectorItems}
-              label={t(m.agentsWorking, { count: workingEntries.length })}
-              placement="top-start"
-              trigger={
-                <>
-                  <span>
-                    {t(m.agentsWorking, { count: workingEntries.length })}
-                  </span>
-                  <Icon icon={ArrowDown01Icon} size={14} />
-                </>
-              }
-            />
-          </span>
-        ) : null}
-        {liveRunControls && shownLiveRun ? (
-          <button
-            aria-expanded={detailsVisible}
-            aria-label={t(
-              detailsVisible
-                ? liveRunCapsuleMessages.collapseDetails
-                : liveRunCapsuleMessages.expandDetails,
-            )}
-            className={cn(
-              "inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
-              planSteps.length > 0
-                ? "rounded-full bg-muted px-2 text-2xs font-medium text-foreground tabular-nums hover:bg-accent"
-                : "w-6",
-            )}
-            onClick={() => setDetailsOpen((value) => !value)}
-            title={t(
-              detailsVisible
-                ? liveRunCapsuleMessages.collapseDetails
-                : liveRunCapsuleMessages.expandDetails,
-            )}
-            type="button"
-          >
-            {planSteps.length > 0 ? (
-              <span>
-                {t(liveRunCapsuleMessages.stepProgress, {
-                  completed: completedPlanSteps,
-                  total: planSteps.length,
-                })}
-              </span>
-            ) : null}
-            <Icon
-              className={cn(
-                "shrink-0 transition-transform duration-150",
-                detailsVisible && "rotate-180",
+        <div className="flex shrink-0 items-center gap-1">
+          {backgroundChip}
+          {hasMultipleWorking ? (
+            <span className="shrink-0" ref={menuWrapperRef}>
+              <ActionMenu
+                buttonClassName="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-muted px-2 text-2xs font-medium text-foreground transition-colors hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+                items={agentSelectorItems}
+                label={t(m.agentsWorking, { count: workingEntries.length })}
+                placement="top-start"
+                trigger={
+                  <>
+                    <span>
+                      {t(m.agentsWorking, { count: workingEntries.length })}
+                    </span>
+                    <Icon icon={ArrowDown01Icon} size={14} />
+                  </>
+                }
+              />
+            </span>
+          ) : null}
+          {liveRunControls && shownLiveRun ? (
+            <button
+              aria-expanded={detailsVisible}
+              aria-label={t(
+                detailsVisible
+                  ? liveRunCapsuleMessages.collapseDetails
+                  : liveRunCapsuleMessages.expandDetails,
               )}
-              icon={ArrowDown01Icon}
-              size={14}
+              className={cn(
+                "inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+                planSteps.length > 0
+                  ? "rounded-full bg-muted px-2 text-2xs font-medium text-foreground tabular-nums hover:bg-accent"
+                  : "w-6",
+              )}
+              onClick={onToggleDetails}
+              title={t(
+                detailsVisible
+                  ? liveRunCapsuleMessages.collapseDetails
+                  : liveRunCapsuleMessages.expandDetails,
+              )}
+              type="button"
+            >
+              {planSteps.length > 0 ? (
+                <span>
+                  {t(liveRunCapsuleMessages.stepProgress, {
+                    completed: completedPlanSteps,
+                    total: planSteps.length,
+                  })}
+                </span>
+              ) : null}
+              <Icon
+                className={cn(
+                  "shrink-0 transition-transform duration-150",
+                  detailsVisible && "rotate-180",
+                )}
+                icon={ArrowDown01Icon}
+                size={14}
+              />
+            </button>
+          ) : null}
+          {onViewActivity && shownActivity && shownEntry ? (
+            <button
+              className={cn(
+                "shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus",
+                tuckActivityOnNarrow && "@max-[520px]:hidden",
+              )}
+              onClick={openShownActivity}
+              title={t(m.openAgentActivity, {
+                name: shownEntry.agent.display_name,
+              })}
+              type="button"
+            >
+              {t(m.activity)}
+            </button>
+          ) : null}
+          {shownEntry ? (
+            <DockEntryStop
+              cancelRoomRun={cancelRoomRun}
+              entry={shownEntry}
+              scopeKey={scopeKey}
             />
-          </button>
-        ) : null}
-        {onViewActivity && shownActivity && shownEntry ? (
-          <button
-            className="shrink-0 rounded-md px-1.5 py-0.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
-            onClick={openShownActivity}
-            title={t(m.openAgentActivity, {
-              name: shownEntry.agent.display_name,
-            })}
-            type="button"
-          >
-            {t(m.activity)}
-          </button>
-        ) : null}
-        {shownEntry ? (
-          <DockEntryStop
-            cancelRoomRun={cancelRoomRun}
-            entry={shownEntry}
-            scopeKey={scopeKey}
-          />
-        ) : null}
+          ) : null}
+        </div>
       </div>
       {detailsVisible && liveRunControls && shownLiveRun ? (
         <Suspense fallback={null}>
           <LiveRunDetailsPanel
             client={liveRunControls.client}
             onSendSteer={liveRunControls.onSendSteer}
+            onViewActivity={
+              onViewActivity && shownActivity && shownEntry
+                ? openShownActivity
+                : undefined
+            }
             roomId={liveRunControls.roomId}
             roomKind={liveRunControls.roomKind}
             run={shownLiveRun}
+            showNarrowActivityAction={tuckActivityOnNarrow}
             streamedEvents={
               runtimePresentationEventsByRunStatusId[shownLiveRun.id]
             }

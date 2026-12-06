@@ -4,14 +4,7 @@ import { defineMessages } from "@/i18n/messages";
 export const directRoomWorkItemsMessages = defineMessages(
   "directRoomWorkItems",
   {
-    activeTasksRegion: "Active background tasks",
-    activeTasksCount: {
-      one: "{count} active background task",
-      other: "{count} active background tasks",
-    },
-    showAllTasks: "Show all ({count})",
     showMoreRecent: "Show more ({count})",
-    collapseTasks: "Collapse",
     fromRoom: "From {room}",
     externalAssignment: "Assigned from another Room",
     externalBadge: "Delegated",

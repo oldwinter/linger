@@ -5,26 +5,73 @@ import type {
   TeamHubMessage,
 } from "@/features/teamhub/teamhub-types";
 
+import {
+  readRoomComposerDraft,
+  writeRoomComposerDraft,
+  type RoomDraftScope,
+} from "../room-drafts";
 import type { MessageComposerHandle } from "./message-composer";
 import type { StagedQuoteReply } from "./quote-reply";
 
+function readPersistedContextMessages(
+  scope: RoomDraftScope | undefined,
+): TeamHubMessage[] {
+  return scope ? (readRoomComposerDraft(scope).contextMessages ?? []) : [];
+}
+
+function sameMessageList(
+  left: readonly TeamHubMessage[],
+  right: readonly TeamHubMessage[],
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (message, index) =>
+        message.id === right[index]?.id &&
+        message.raw_message === right[index]?.raw_message,
+    )
+  );
+}
+
 export function useRoomMessageInteractions(input: {
+  accountId?: string;
   currentActorId?: string;
   mentionOptions: TeamHubActorRef[];
   roomId: string;
   tenantId: string;
+  threadId?: string;
 }) {
   const composerRef = useRef<MessageComposerHandle>(null);
-  const scopeKey = `${input.tenantId}\u0000${input.roomId}`;
+  const scopeKey = `${input.accountId ?? ""}\u0000${input.tenantId}\u0000${input.roomId}\u0000${input.threadId ?? ""}`;
+  const draftScope = useMemo<RoomDraftScope | undefined>(
+    () =>
+      input.accountId
+        ? {
+            accountId: input.accountId,
+            roomId: input.roomId,
+            tenantId: input.tenantId,
+            ...(input.threadId ? { threadId: input.threadId } : {}),
+          }
+        : undefined,
+    [input.accountId, input.roomId, input.tenantId, input.threadId],
+  );
   const [contextSelection, setContextSelection] = useState<{
     messages: TeamHubMessage[];
     scopeKey: string;
-  }>({ messages: [], scopeKey });
+  }>(() => ({
+    messages: readPersistedContextMessages(draftScope),
+    scopeKey,
+  }));
   if (contextSelection.scopeKey !== scopeKey) {
-    setContextSelection({ messages: [], scopeKey });
+    setContextSelection({
+      messages: readPersistedContextMessages(draftScope),
+      scopeKey,
+    });
   }
   const selectedContextMessages =
-    contextSelection.scopeKey === scopeKey ? contextSelection.messages : [];
+    contextSelection.scopeKey === scopeKey
+      ? contextSelection.messages
+      : readPersistedContextMessages(draftScope);
 
   const actions = useMemo(() => {
     function updateContextSelection(
@@ -44,6 +91,20 @@ export function useRoomMessageInteractions(input: {
         }
         return { messages, scopeKey };
       });
+      // Always update only this action's own bound draftScope so a late send
+      // completion in Room A cleans Room A's persisted reply quote without ever
+      // touching Room B's draft.
+      if (draftScope) {
+        const stored = readRoomComposerDraft(draftScope);
+        const existing = stored.contextMessages ?? [];
+        const nextStored = update(existing);
+        if (!sameMessageList(nextStored, existing)) {
+          writeRoomComposerDraft(draftScope, {
+            ...stored,
+            contextMessages: nextStored,
+          });
+        }
+      }
     }
 
     function replyToMessage(message: TeamHubMessage) {
@@ -81,6 +142,6 @@ export function useRoomMessageInteractions(input: {
       stageQuoteReply: (reply: StagedQuoteReply) =>
         composerRef.current?.stageQuoteReply(reply),
     };
-  }, [scopeKey, input.currentActorId, input.mentionOptions]);
+  }, [draftScope, scopeKey, input.currentActorId, input.mentionOptions]);
   return { ...actions, selectedContextMessages };
 }

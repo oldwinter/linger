@@ -13,7 +13,6 @@ import { useT, useTranslation } from "@/i18n/use-translation";
 import { chatMessages } from "./chat.messages";
 import { composerMessages } from "./composer.messages";
 import { DirectRoomWorkItemInspector } from "./direct-room-work-item-inspector";
-import { DirectRoomWorkItemsBar } from "./direct-room-work-items-bar";
 import { DirectRoomWorkItemsEmptyState } from "./direct-room-work-items-empty-state";
 
 import { EarlierConversationBar } from "./earlier-conversation-bar";
@@ -236,11 +235,6 @@ export function RoomChatTimelineSection({
     linkedPresentedMessage,
     refetchLinkedMessage,
   ]);
-  const showDirectActiveBar = Boolean(
-    directAgentPeer &&
-    hasVisibleConversation &&
-    directRoomWorkItems.active.length > 0,
-  );
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {asOf !== undefined ? (
@@ -256,17 +250,10 @@ export function RoomChatTimelineSection({
           rewound
         />
       ) : null}
-      {showDirectActiveBar ? (
-        <DirectRoomWorkItemsBar
-          items={directRoomWorkItems.active}
-          onInspect={inspectWorkItem}
-        />
-      ) : null}
       <RoomTimelineViewport
         agentRuntimeUpdatedAtByActorId={dock.agentRuntimeUpdatedAtByActorId}
         agentWorking={conversation.streamingRunStatuses.some(isRunWorking)}
         awayFromLatest={asOf !== undefined || timeline.awayFromLatest}
-        bottomClearance={state.timelineBottomClearance}
         emptyState={
           showDirectEmptyWorkItems && directAgentPeer ? (
             <DirectRoomWorkItemsEmptyState

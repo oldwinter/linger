@@ -11,78 +11,379 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import type { TestRouteRequest } from "@/test/teamhub-test-server";
-import type { TeamHubRoomBackgroundTask } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubRunStatus,
+  TeamHubRuntimePresentationEventRecord,
+} from "@/features/teamhub/teamhub-types";
 import { translate } from "@/i18n/language";
+import type { TenantRunningTask } from "../use-room-activity";
+import { RoomExecutionDock } from "./agent-streaming-status-dock";
 import {
-  BackgroundTasksIndicator,
-  BackgroundTasksPill,
+  OPEN_ACTION_CENTER_EVENT,
   runningFor,
+  sortBackgroundTasks,
 } from "./background-tasks-indicator";
 
 const now = Date.parse("2026-10-28T14:31:00Z");
 
-const tasks: TeamHubRoomBackgroundTask[] = [
+function makeTask(
+  overrides: Partial<TenantRunningTask> & { task_id: string; title: string },
+): TenantRunningTask {
+  return {
+    assignee_agent_id: "actor-codex",
+    assignee_name: "Codex",
+    latest_summary: "Inspecting release checklist…",
+    origin_room_id: "room-1",
+    started_at: "2026-10-28T14:05:00Z",
+    status: "running",
+    work_item_id: `wi-${overrides.task_id}`,
+    ...overrides,
+  };
+}
+
+function makeActiveRun(
+  overrides: Partial<TeamHubRunStatus> = {},
+): TeamHubRunStatus {
+  return {
+    agent: { display_name: "Codex", id: "actor-codex", kind: "agent" },
+    created_at: "2026-10-28T14:30:00Z",
+    id: "run-status-1",
+    replied: false,
+    revision: 1,
+    room_id: "room-1",
+    run_id: "run-1",
+    status: "active",
+    updated_at: "2026-10-28T14:30:10Z",
+    ...overrides,
+  };
+}
+
+const planEvents: readonly TeamHubRuntimePresentationEventRecord[] = [
   {
-    id: "task-1",
-    title: "Summarize last week's competitor table",
-    requirement: "Find last week's competitor table and write the conclusions.",
-    created_at: "2026-10-28T14:05:00Z",
-  },
-  {
-    id: "task-2",
-    title: "Draft the launch email to Lena",
-    requirement: "Use the November 6 launch date from the recording.",
-    created_at: "2026-10-28T14:27:00Z",
+    event: {
+      steps: [
+        { content: "Inspect codebase", status: "completed" },
+        { content: "Implement unified dock", status: "in_progress" },
+      ],
+      type: "plan.updated",
+    },
+    event_ordinal: "1",
+    segment_id: "seg-1",
   },
 ];
 
-describe("BackgroundTasksPill", () => {
-  it("counts running Tasks and opens a short list of what each one does", () => {
-    render(<BackgroundTasksPill now={now} tasks={tasks} />);
-    const pill = screen.getByRole("button", {
-      name: "2 tasks running in the background",
-    });
-    expect(pill).toHaveAttribute("aria-expanded", "false");
-    expect(
-      screen.queryByRole("region", { name: "Background tasks" }),
-    ).toBeNull();
+const tasks: TenantRunningTask[] = [
+  makeTask({
+    latest_summary: "Comparing competitor pricing rows…",
+    started_at: "2026-10-28T14:05:00Z",
+    task_id: "task-1",
+    title: "Summarize last week's competitor table",
+  }),
+  makeTask({
+    latest_summary: "Drafting launch announcement for Lena…",
+    started_at: "2026-10-28T14:27:00Z",
+    task_id: "task-2",
+    title: "Draft the launch email to Lena",
+  }),
+];
 
-    fireEvent.click(pill);
-    const list = screen.getByRole("region", { name: "Background tasks" });
-    expect(pill).toHaveAttribute("aria-expanded", "true");
-    expect(
-      within(list).getByText("Summarize last week's competitor table"),
-    ).toBeVisible();
-    expect(
-      within(list).getByText(
-        "Use the November 6 launch date from the recording.",
-      ),
-    ).toBeVisible();
-    expect(within(list).getByText("26 min")).toBeVisible();
-    expect(within(list).getByText("4 min")).toBeVisible();
+function renderWithQuery(ui: React.ReactElement) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return render(
+    <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>,
+  );
+}
 
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(
-      screen.queryByRole("region", { name: "Background tasks" }),
-    ).toBeNull();
-    fireEvent.click(pill);
-    fireEvent.pointerDown(document.body);
-    expect(
-      screen.queryByRole("region", { name: "Background tasks" }),
-    ).toBeNull();
+describe("RoomExecutionDock", () => {
+  it("renders nothing when foreground is idle and there are no background tasks", () => {
+    const { container } = render(<RoomExecutionDock backgroundTasks={[]} />);
+    expect(container).toBeEmptyDOMElement();
   });
 
-  it("closes on an outside click without activating what is under the panel", () => {
-    render(<BackgroundTasksPill now={now} tasks={tasks} />);
-    const pill = screen.getByRole("button", {
-      name: "2 tasks running in the background",
-    });
-    fireEvent.click(pill);
-    expect(
-      screen.getByRole("region", { name: "Background tasks" }),
-    ).toBeVisible();
+  it("renders State A (foreground streaming only) without any background chip or floating offset", () => {
+    const runtime = createTestTeamHubRuntime();
+    const run = makeActiveRun();
+    const { container } = renderWithQuery(
+      <RoomExecutionDock
+        backgroundTasks={[]}
+        liveRunControls={{
+          client: runtime.client,
+          onSendSteer: vi.fn(),
+          roomId: "room-1",
+          roomKind: "room",
+          tenantId: "tenant-1",
+        }}
+        onViewActivity={vi.fn()}
+        runStatuses={[run]}
+        runtimePresentationEventsByRunStatusId={{ [run.id]: planEvents }}
+      />,
+    );
 
-    // A control that sits under the pointer when the person clicks blank space.
+    const dock = screen.getByTestId("agent-streaming-status-dock");
+    expect(dock).toHaveAttribute("data-dock-mode", "foreground");
+    expect(screen.queryByTestId("room-execution-bg-chip")).toBeNull();
+    expect(container.querySelector(".bottom-10")).toBeNull();
+    expect(container.querySelector(".bottom-2")).toBeNull();
+    expect(screen.getByRole("button", { name: "Activity" })).toBeVisible();
+  });
+
+  it("renders State B for a single cross-room running task with inline cancel, origin room, and task opening", async () => {
+    const crossRoomTask = makeTask({
+      origin_room_id: "room-war",
+      started_at: "2026-10-28T14:25:00Z",
+      task_id: "task-cross",
+      title: "Audit release checks",
+    });
+    const onOpenTask = vi.fn();
+    const onCancelTask = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <RoomExecutionDock
+        backgroundTaskControls={{
+          now,
+          onCancelTask,
+          onOpenTask,
+          roomId: "room-dm-codex",
+          roomNamesById: { "room-war": "Release War Room" },
+          tenantId: "tenant-1",
+        }}
+        backgroundTasks={[crossRoomTask]}
+      />,
+    );
+
+    const dock = screen.getByTestId("agent-streaming-status-dock");
+    expect(dock).toHaveAttribute("data-dock-mode", "background");
+    expect(dock).toHaveTextContent("Background task: Audit release checks");
+    expect(dock).toHaveTextContent("From Release War Room");
+    expect(dock).toHaveTextContent("6 min");
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open task Audit release checks" }),
+    );
+    expect(onOpenTask).toHaveBeenCalledWith(crossRoomTask);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Cancel Audit release checks" }),
+    );
+    await waitFor(() =>
+      expect(onCancelTask).toHaveBeenCalledWith(crossRoomTask),
+    );
+  });
+
+  it("renders State B for multiple running tasks with latest title and expands the upward popover", () => {
+    render(
+      <RoomExecutionDock
+        backgroundTaskControls={{
+          now,
+          onOpenTask: vi.fn(),
+          roomId: "room-1",
+          tenantId: "tenant-1",
+        }}
+        backgroundTasks={tasks}
+      />,
+    );
+
+    const dock = screen.getByTestId("agent-streaming-status-dock");
+    expect(dock).toHaveTextContent(
+      "2 background tasks running · Draft the launch email to Lena",
+    );
+
+    const expandButton = screen.getByRole("button", {
+      name: "Expand background tasks",
+    });
+    expect(expandButton).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(expandButton);
+
+    const popover = screen.getByRole("region", { name: "Background tasks" });
+    expect(popover).toBeVisible();
+    expect(within(popover).getByText("Background tasks (2)")).toBeVisible();
+    expect(
+      within(popover).getByText("Summarize last week's competitor table"),
+    ).toBeVisible();
+    expect(
+      within(popover).getByText("Drafting launch announcement for Lena…"),
+    ).toBeVisible();
+    expect(within(popover).getByText("26 min")).toBeVisible();
+    expect(within(popover).getByText("4 min")).toBeVisible();
+  });
+
+  it("renders State D waiting_for_approval amber override and pins waiting tasks at the top of the popover", () => {
+    const runningTask = makeTask({
+      started_at: "2026-10-28T14:00:00Z",
+      status: "running",
+      task_id: "task-run",
+      title: "Run nightly tests",
+    });
+    const waitingTask = makeTask({
+      latest_summary: "Waiting for deploy confirmation",
+      origin_room_id: "room-release",
+      started_at: "2026-10-28T14:20:00Z",
+      status: "waiting_for_approval",
+      task_id: "task-wait",
+      title: "Confirm production deploy",
+    });
+
+    render(
+      <RoomExecutionDock
+        backgroundTaskControls={{
+          now,
+          onOpenTask: vi.fn(),
+          roomId: "room-1",
+          roomNamesById: { "room-release": "Release Room" },
+          tenantId: "tenant-1",
+        }}
+        backgroundTasks={[runningTask, waitingTask]}
+      />,
+    );
+
+    const warningRow = screen.getByTestId("room-execution-warning-row");
+    expect(warningRow.className).toContain("bg-(--app-status-warning-surface)");
+    expect(warningRow.className).toContain("text-(--app-status-warning-text)");
+    expect(warningRow.className).not.toContain("dark:");
+    expect(warningRow).toHaveTextContent("1 waiting for approval · 2 tasks");
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Review background tasks waiting for approval",
+      }),
+    );
+
+    const popover = screen.getByTestId("background-tasks-popover");
+    const items = within(popover).getAllByRole("listitem");
+    expect(items[0]).toHaveTextContent("Confirm production deploy");
+    expect(items[0]).toHaveTextContent("Waiting for approval");
+    expect(items[0]).toHaveTextContent("From Release Room");
+    expect(items[1]).toHaveTextContent("Run nightly tests");
+  });
+
+  it("renders State C (foreground + background) with compact chip, narrow-container classes, and mutually exclusive expansion", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const run = makeActiveRun();
+    const waitingTask = makeTask({
+      status: "waiting_for_approval",
+      task_id: "task-wait-c",
+      title: "Approve migration",
+    });
+
+    renderWithQuery(
+      <RoomExecutionDock
+        backgroundTaskControls={{
+          now,
+          onOpenTask: vi.fn(),
+          roomId: "room-1",
+          tenantId: "tenant-1",
+        }}
+        backgroundTasks={[waitingTask, tasks[0]!]}
+        liveRunControls={{
+          client: runtime.client,
+          onSendSteer: vi.fn(),
+          roomId: "room-1",
+          roomKind: "room",
+          tenantId: "tenant-1",
+        }}
+        onViewActivity={vi.fn()}
+        runStatuses={[run]}
+        runtimePresentationEventsByRunStatusId={{ [run.id]: planEvents }}
+      />,
+    );
+
+    const dock = screen.getByTestId("agent-streaming-status-dock");
+    expect(dock).toHaveAttribute("data-dock-mode", "combined");
+    expect(dock).toHaveClass("@container");
+
+    const chip = screen.getByTestId("room-execution-bg-chip");
+    expect(chip).toHaveAttribute("data-tone", "warning");
+    expect(chip.className).toContain("bg-(--app-status-warning-surface)");
+    expect(chip.className).toContain("text-(--app-status-warning-text)");
+    expect(within(chip).getByText("1 approval")).toHaveClass(
+      "@max-[520px]:hidden",
+    );
+    expect(within(chip).getByText("1")).toHaveClass(
+      "hidden",
+      "@max-[520px]:inline",
+    );
+
+    const activityBtn = screen.getByRole("button", { name: "Activity" });
+    expect(activityBtn).toHaveClass("@max-[520px]:hidden");
+
+    // Open Background Tasks Popover first.
+    fireEvent.click(chip);
+    expect(screen.getByTestId("background-tasks-popover")).toBeVisible();
+    expect(screen.queryByTestId("live-run-details-panel")).toBeNull();
+
+    // Expanding LiveRunDetailsPanel closes Background Tasks Popover (mutually exclusive).
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand live run details" }),
+    );
+    expect(await screen.findByTestId("live-run-details-panel")).toBeVisible();
+    expect(screen.queryByTestId("background-tasks-popover")).toBeNull();
+
+    // Opening Background Tasks Popover closes LiveRunDetailsPanel.
+    fireEvent.click(chip);
+    expect(screen.getByTestId("background-tasks-popover")).toBeVisible();
+    expect(screen.queryByTestId("live-run-details-panel")).toBeNull();
+  });
+
+  it("guards Escape dismissal during IME composition and swallows outside clicks", () => {
+    render(
+      <RoomExecutionDock
+        backgroundTaskControls={{
+          now,
+          onOpenTask: vi.fn(),
+          roomId: "room-1",
+          tenantId: "tenant-1",
+        }}
+        backgroundTasks={tasks}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand background tasks" }),
+    );
+    expect(screen.getByTestId("background-tasks-popover")).toBeVisible();
+
+    // Escape while IME is composing must NOT close the popover.
+    const imeEscape = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      isComposing: true,
+      key: "Escape",
+    });
+    act(() => {
+      document.dispatchEvent(imeEscape);
+    });
+    expect(screen.getByTestId("background-tasks-popover")).toBeVisible();
+
+    // Legacy keyCode 229 IME guard must also NOT close the popover.
+    const legacyImeEscape = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Escape",
+    });
+    Object.defineProperty(legacyImeEscape, "keyCode", { value: 229 });
+    act(() => {
+      document.dispatchEvent(legacyImeEscape);
+    });
+    expect(screen.getByTestId("background-tasks-popover")).toBeVisible();
+
+    // Plain Escape closes the popover and prevents default.
+    const plainEscape = new KeyboardEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Escape",
+    });
+    act(() => {
+      document.dispatchEvent(plainEscape);
+    });
+    expect(plainEscape.defaultPrevented).toBe(true);
+    expect(screen.queryByTestId("background-tasks-popover")).toBeNull();
+
+    // Reopen and verify outside click swallows the follow-up click.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Expand background tasks" }),
+    );
     const under = document.createElement("button");
     const onUnder = vi.fn();
     under.addEventListener("click", onUnder);
@@ -90,21 +391,110 @@ describe("BackgroundTasksPill", () => {
     try {
       fireEvent.pointerDown(under, { button: 0, pointerId: 1 });
       fireEvent.click(under, { pointerId: 1 });
-      expect(
-        screen.queryByRole("region", { name: "Background tasks" }),
-      ).toBeNull();
-      // The dismissal swallows the paired click, so the control never fires.
+      expect(screen.queryByTestId("background-tasks-popover")).toBeNull();
       expect(onUnder).not.toHaveBeenCalled();
     } finally {
       under.remove();
     }
   });
 
-  it("says one task in the singular", () => {
-    render(<BackgroundTasksPill now={now} tasks={tasks.slice(0, 1)} />);
-    expect(
-      screen.getByRole("button", { name: "1 task running in the background" }),
-    ).toBeVisible();
+  it("dispatches linger:open-action-center with running or needs-you tab from popover header", () => {
+    const received: Array<{ tab?: string }> = [];
+    const listener = (event: Event) => {
+      received.push((event as CustomEvent<{ tab?: string }>).detail);
+    };
+    window.addEventListener(OPEN_ACTION_CENTER_EVENT, listener);
+    try {
+      const { rerender } = render(
+        <RoomExecutionDock
+          backgroundTaskControls={{
+            now,
+            roomId: "room-1",
+            tenantId: "tenant-1",
+          }}
+          backgroundTasks={tasks}
+        />,
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Expand background tasks" }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Open Action center" }),
+      );
+      expect(received).toEqual([{ tab: "running" }]);
+      expect(screen.queryByTestId("background-tasks-popover")).toBeNull();
+
+      rerender(
+        <RoomExecutionDock
+          backgroundTaskControls={{
+            now,
+            roomId: "room-1",
+            tenantId: "tenant-1",
+          }}
+          backgroundTasks={[
+            makeTask({
+              status: "waiting_for_approval",
+              task_id: "task-approve",
+              title: "Needs sign-off",
+            }),
+          ]}
+        />,
+      );
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Review background tasks waiting for approval",
+        }),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Open Action center" }),
+      );
+      expect(received).toEqual([{ tab: "running" }, { tab: "needs-you" }]);
+    } finally {
+      window.removeEventListener(OPEN_ACTION_CENTER_EVENT, listener);
+    }
+  });
+
+  it("cancels a cross-room task against its origin_room_id through TeamHub API", async () => {
+    const { client, server } = createTestTeamHubRuntime();
+    const cancel = vi.fn(({ params }: TestRouteRequest) => ({
+      status: "canceled",
+      task_id: params.taskId,
+    }));
+    server.on(
+      "POST",
+      "/v0/rooms/{roomId}/background-tasks/{taskId}/cancel",
+      cancel,
+    );
+    const crossTask = makeTask({
+      origin_room_id: "room-origin",
+      task_id: "task-cross-cancel",
+      title: "Cross-room audit",
+    });
+
+    renderWithQuery(
+      <RoomExecutionDock
+        backgroundTaskControls={{
+          client,
+          now,
+          roomId: "room-dm-codex",
+          roomNamesById: { "room-origin": "Ops Room" },
+          tenantId: "tenant-1",
+        }}
+        backgroundTasks={[crossTask]}
+      />,
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Cancel Cross-room audit" }),
+    );
+    await waitFor(() =>
+      expect(cancel).toHaveBeenCalledWith(
+        expect.objectContaining({
+          params: { roomId: "room-origin", taskId: "task-cross-cancel" },
+        }),
+      ),
+    );
   });
 
   it("refreshes relative timestamps on a 30s interval without recreating it on unrelated rerenders", () => {
@@ -114,29 +504,36 @@ describe("BackgroundTasksPill", () => {
     try {
       const start = Date.parse("2026-10-28T14:31:00Z");
       vi.setSystemTime(start);
-      const active: TeamHubRoomBackgroundTask[] = [
-        {
-          id: "task-live",
+      const active: TenantRunningTask[] = [
+        makeTask({
+          started_at: "2026-10-28T14:30:40Z",
+          task_id: "task-live",
           title: "Check release notes",
-          requirement: "Verify every section",
-          created_at: "2026-10-28T14:30:40Z",
-        },
+        }),
       ];
       const view = render(
-        <BackgroundTasksPill onOpen={vi.fn()} tasks={active} />,
+        <RoomExecutionDock
+          backgroundTaskControls={{
+            onOpenTask: vi.fn(),
+            roomId: "room-1",
+            tenantId: "tenant-1",
+          }}
+          backgroundTasks={active}
+        />,
       );
       expect(setIntervalSpy).toHaveBeenCalledTimes(1);
       expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 30_000);
-
-      fireEvent.click(
-        screen.getByRole("button", {
-          name: "1 task running in the background",
-        }),
-      );
-      expect(screen.getByText("just now")).toBeVisible();
+      expect(screen.getByText(/just now/)).toBeVisible();
 
       view.rerender(
-        <BackgroundTasksPill onOpen={vi.fn()} tasks={[...active]} />,
+        <RoomExecutionDock
+          backgroundTaskControls={{
+            onOpenTask: vi.fn(),
+            roomId: "room-1",
+            tenantId: "tenant-1",
+          }}
+          backgroundTasks={[...active]}
+        />,
       );
       expect(setIntervalSpy).toHaveBeenCalledTimes(1);
       expect(clearIntervalSpy).not.toHaveBeenCalled();
@@ -144,175 +541,66 @@ describe("BackgroundTasksPill", () => {
       act(() => {
         vi.advanceTimersByTime(60_000);
       });
-      expect(screen.getByText("1 min")).toBeVisible();
+      expect(screen.getByText(/1 min/)).toBeVisible();
 
-      view.rerender(<BackgroundTasksPill onOpen={vi.fn()} tasks={[]} />);
+      view.rerender(
+        <RoomExecutionDock
+          backgroundTaskControls={{
+            onOpenTask: vi.fn(),
+            roomId: "room-1",
+            tenantId: "tenant-1",
+          }}
+          backgroundTasks={[]}
+        />,
+      );
       expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
 
       view.unmount();
       expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
     } finally {
-      // Restore timer spies first so afterEach does not write fake timers back.
       vi.restoreAllMocks();
       vi.useRealTimers();
     }
   });
-
-  it("shifts upward above the status dock only when dockVisible is set", () => {
-    const { container, rerender } = render(
-      <BackgroundTasksPill now={now} tasks={tasks} />,
-    );
-    expect(container.firstElementChild).toHaveClass("bottom-2");
-    expect(container.firstElementChild).not.toHaveClass("bottom-10");
-
-    rerender(<BackgroundTasksPill dockVisible now={now} tasks={tasks} />);
-    expect(container.firstElementChild).toHaveClass("bottom-10");
-    expect(container.firstElementChild).not.toHaveClass("bottom-2");
-  });
 });
 
-describe("BackgroundTasksIndicator", () => {
-  function renderIndicator(
-    items: TeamHubRoomBackgroundTask[],
-    dockVisible?: boolean,
-  ) {
-    const { client, server } = createTestTeamHubRuntime();
-    let current = items;
-    const list = vi.fn(() => ({ items: current }));
-    const cancel = vi.fn(({ params }: TestRouteRequest) => {
-      current = current.filter((task) => task.id !== params.taskId);
-      return { task_id: params.taskId, status: "canceled" };
-    });
-    server.on("GET", "/v0/rooms/{roomId}/background-tasks", list);
-    server.on(
-      "POST",
-      "/v0/rooms/{roomId}/background-tasks/{taskId}/cancel",
-      cancel,
-    );
-    const view = render(
-      <QueryClientProvider
-        client={
-          new QueryClient({ defaultOptions: { queries: { retry: false } } })
-        }
-      >
-        <BackgroundTasksIndicator
-          client={client}
-          dockVisible={dockVisible}
-          roomId="room-1"
-          tenantId="tenant-1"
-        />
-      </QueryClientProvider>,
-    );
-    return { cancel, list, ...view };
-  }
-
-  it("shows nothing when no background Task runs", async () => {
-    const { container, list } = renderIndicator([]);
-    await waitFor(() =>
-      expect(list).toHaveBeenCalledWith(
-        expect.objectContaining({ params: { roomId: "room-1" } }),
-      ),
-    );
-    expect(container).toBeEmptyDOMElement();
-  });
-
-  it("floats the pill while Tasks run", async () => {
-    renderIndicator(tasks);
-    expect(
-      await screen.findByRole("button", {
-        name: "2 tasks running in the background",
+describe("sortBackgroundTasks and runningFor", () => {
+  it("pins waiting_for_approval tasks first and keeps oldest-started order within each group", () => {
+    const ordered = sortBackgroundTasks([
+      makeTask({
+        started_at: "2026-10-28T14:10:00Z",
+        status: "running",
+        task_id: "run-newer",
+        title: "Run newer",
       }),
-    ).toBeVisible();
-  });
-
-  it("cancels one Task and drops it from the list", async () => {
-    const { cancel } = renderIndicator(tasks);
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: "2 tasks running in the background",
+      makeTask({
+        started_at: "2026-10-28T14:20:00Z",
+        status: "waiting_for_approval",
+        task_id: "wait-newer",
+        title: "Wait newer",
       }),
-    );
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Cancel Draft the launch email to Lena",
+      makeTask({
+        started_at: "2026-10-28T14:01:00Z",
+        status: "running",
+        task_id: "run-older",
+        title: "Run older",
       }),
-    );
-    await waitFor(() =>
-      expect(cancel).toHaveBeenCalledWith(
-        expect.objectContaining({
-          params: { roomId: "room-1", taskId: "task-2" },
-        }),
-      ),
-    );
-    expect(
-      await screen.findByRole("button", {
-        name: "1 task running in the background",
+      makeTask({
+        started_at: "2026-10-28T14:05:00Z",
+        status: "waiting_for_approval",
+        task_id: "wait-older",
+        title: "Wait older",
       }),
-    ).toBeVisible();
+    ]);
+
+    expect(ordered.map((task) => task.task_id)).toEqual([
+      "wait-older",
+      "wait-newer",
+      "run-older",
+      "run-newer",
+    ]);
   });
 
-  it("prevents default when Escape closes the task list", async () => {
-    renderIndicator(tasks);
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: "2 tasks running in the background",
-      }),
-    );
-    expect(
-      screen.getByRole("region", { name: "Background tasks" }),
-    ).toBeVisible();
-
-    const escape = new KeyboardEvent("keydown", {
-      bubbles: true,
-      cancelable: true,
-      key: "Escape",
-    });
-    document.dispatchEvent(escape);
-    expect(escape.defaultPrevented).toBe(true);
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("region", { name: "Background tasks" }),
-      ).not.toBeInTheDocument(),
-    );
-  });
-
-  it("forwards dockVisible to offset the floating pill", async () => {
-    const { container } = renderIndicator(tasks, true);
-    await screen.findByRole("button", {
-      name: "2 tasks running in the background",
-    });
-    expect(container.querySelector(".bottom-10")).not.toBeNull();
-    expect(container.querySelector(".bottom-2")).toBeNull();
-  });
-
-  it("renders pre-fetched tasks without issuing a duplicate list query", async () => {
-    const { client, server } = createTestTeamHubRuntime();
-    const list = vi.fn(() => ({ items: [] }));
-    server.on("GET", "/v0/rooms/{roomId}/background-tasks", list);
-    const { container } = render(
-      <QueryClientProvider
-        client={
-          new QueryClient({ defaultOptions: { queries: { retry: false } } })
-        }
-      >
-        <BackgroundTasksIndicator
-          client={client}
-          dockVisible
-          roomId="room-1"
-          tasks={tasks}
-          tenantId="tenant-1"
-        />
-      </QueryClientProvider>,
-    );
-    expect(
-      screen.getByRole("button", { name: "2 tasks running in the background" }),
-    ).toBeVisible();
-    expect(container.querySelector(".bottom-10")).not.toBeNull();
-    expect(list).not.toHaveBeenCalled();
-  });
-});
-
-describe("runningFor", () => {
   it("uses the coarsest unit that fits", () => {
     expect(runningFor("2026-10-28T14:30:30Z", now, translate)).toBe("just now");
     expect(runningFor("2026-10-28T12:00:00Z", now, translate)).toBe("2 h");

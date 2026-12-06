@@ -3375,18 +3375,31 @@ describe("Room Message timeline cards", () => {
         t: translate,
       }),
     ).toBe(true);
+    expect(
+      hasAgentStreamingStatusDockEntries({
+        backgroundTasks: [
+          {
+            assignee_agent_id: "agent-1",
+            origin_room_id: "room-1",
+            started_at: "2026-08-14T00:00:00Z",
+            status: "running",
+            task_id: "task-1",
+            title: "Background job",
+            work_item_id: "task-1",
+          },
+        ],
+        t: translate,
+      }),
+    ).toBe(true);
   });
 
-  it("reserves extra bottom clearance when the background tasks pill floats above the dock", () => {
+  it("keeps standard pb-8 bottom padding on the timeline now that execution status sits in document flow", () => {
     const message = ordinaryAgentMessage();
-    const { container, rerender } = renderTimeline(message);
-    expect(container.querySelector(".room-readable")).toHaveClass("pb-8");
-
-    rerender(timelineElement(message, { bottomClearance: "pill" }));
-    expect(container.querySelector(".room-readable")).toHaveClass("pb-12");
-
-    rerender(timelineElement(message, { bottomClearance: "dock_with_pill" }));
-    expect(container.querySelector(".room-readable")).toHaveClass("pb-20");
+    const { container } = renderTimeline(message);
+    const lane = container.querySelector(".room-readable");
+    expect(lane).toHaveClass("pb-8");
+    expect(lane).not.toHaveClass("pb-12");
+    expect(lane).not.toHaveClass("pb-20");
   });
 
   it("marks a working Agent's avatar live and keeps its activity out of the timeline", () => {
@@ -3920,7 +3933,6 @@ describe("Agent reply arrival", () => {
 function renderTimeline(
   message: TeamHubMessage | TeamHubMessage[],
   interactions: {
-    bottomClearance?: ComponentProps<typeof MessageTimeline>["bottomClearance"];
     documentMetadata?: ComponentProps<
       typeof MessageTimeline
     >["documentMetadata"];

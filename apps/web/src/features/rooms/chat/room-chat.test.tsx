@@ -421,15 +421,22 @@ describe("Room Chat", () => {
     expect(opened.activityRunStatusId ?? opened.anchorMessageId).toBeTruthy();
   });
 
-  it("reserves timeline bottom clearance when both the status dock and background tasks pill are visible", async () => {
+  it("converges foreground streaming and background tasks into the single in-flow RoomExecutionDock without ghost clearance", async () => {
     const runtime = createTestTeamHubRuntime();
-    runtime.server.on("GET", "/v0/rooms/{roomId}/background-tasks", () => ({
-      items: [
+    runtime.server.on("GET", "/v0/tenants/{tenantId}/room-activity", () => ({
+      failed_room_ids: [],
+      running_room_ids: ["room-all"],
+      running_tasks: [
         {
-          id: "task-bg-1",
+          assignee_agent_id: "actor-codex",
+          assignee_name: "Codex",
+          latest_summary: "Collecting notes and summarizing…",
+          origin_room_id: "room-all",
+          started_at: "2026-10-28T14:05:00Z",
+          status: "running",
+          task_id: "task-bg-1",
           title: "Prepare quarterly brief",
-          requirement: "Collect notes and summarize.",
-          created_at: "2026-10-28T14:05:00Z",
+          work_item_id: "task-bg-1",
         },
       ],
     }));
@@ -438,15 +445,18 @@ describe("Room Chat", () => {
       await renderRoomChat(runtime, await loadedRoomChatQueryClient(runtime));
     });
 
-    await screen.findByTestId("agent-streaming-status-dock");
-    await screen.findByRole("button", {
-      name: "1 task running in the background",
-    });
-    expect(document.querySelector(".bottom-10")).not.toBeNull();
+    const dock = await screen.findByTestId("agent-streaming-status-dock");
+    const chip = await screen.findByTestId("room-execution-bg-chip");
+    expect(dock).toHaveAttribute("data-dock-mode", "combined");
+    expect(chip).toHaveTextContent("1 bg");
+    expect(document.querySelector(".bottom-10")).toBeNull();
+    expect(document.querySelector(".bottom-2")).toBeNull();
     const timelineLane = document.querySelector(
       ".room-timeline > .room-readable",
     );
-    expect(timelineLane).toHaveClass("pb-20");
+    expect(timelineLane).toHaveClass("pb-8");
+    expect(timelineLane).not.toHaveClass("pb-20");
+    expect(timelineLane).not.toHaveClass("pb-12");
   });
 
   it("shows the Run a sent message wakes until its pushed Run status ends", async () => {
@@ -1176,5 +1186,93 @@ describe("Room Chat replied Run", () => {
     expect(
       screen.queryByRole("option", { name: /^Jenny Bin/ }),
     ).not.toBeInTheDocument();
+  });
+
+  it("persists reply-to quoted message alongside composer draft across Room switches and clears cleanly on Escape or send", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = await loadedRoomChatQueryClient(runtime);
+    const router = await renderRoomChat(
+      runtime,
+      queryClient,
+      "/t/tenant-northstar/rooms/room-all/chat",
+    );
+
+    // 1. Reply to an existing message, then type text, switch away, and switch back.
+    const replyButtons = await screen.findAllByRole("button", {
+      name: "Reply to message",
+    });
+    fireEvent.click(replyButtons[0]!);
+    expect(screen.getByLabelText("Selected reply context")).toBeVisible();
+
+    const editor = screen.getByLabelText("Message Room");
+    fireEvent.change(editor, { target: { value: "Follow-up after switch" } });
+    expect(editor).toHaveValue("Follow-up after switch");
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-dm-codex/chat");
+    });
+    await screen.findByLabelText("Message Room");
+    expect(screen.queryByLabelText("Selected reply context")).toBeNull();
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-all/chat");
+    });
+    const restoredEditor = await screen.findByLabelText("Message Room");
+    expect(restoredEditor).toHaveValue("Follow-up after switch");
+    expect(screen.getByLabelText("Selected reply context")).toBeVisible();
+
+    // 2. Edit text further — must NOT clobber the persisted reply-to context.
+    fireEvent.change(restoredEditor, {
+      target: { value: "Follow-up after switch + edited" },
+    });
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-dm-codex/chat");
+    });
+    await screen.findByLabelText("Message Room");
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-all/chat");
+    });
+    const editorAfterEdit = await screen.findByLabelText("Message Room");
+    expect(editorAfterEdit).toHaveValue("Follow-up after switch + edited");
+    expect(screen.getByLabelText("Selected reply context")).toBeVisible();
+
+    // 3. Press Escape to clear reply context while keeping typed text across switch.
+    fireEvent.keyDown(editorAfterEdit, { key: "Escape" });
+    expect(screen.queryByLabelText("Selected reply context")).toBeNull();
+    expect(editorAfterEdit).toHaveValue("Follow-up after switch + edited");
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-dm-codex/chat");
+    });
+    await screen.findByLabelText("Message Room");
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-all/chat");
+    });
+    const editorAfterClear = await screen.findByLabelText("Message Room");
+    expect(editorAfterClear).toHaveValue("Follow-up after switch + edited");
+    expect(screen.queryByLabelText("Selected reply context")).toBeNull();
+
+    // 4. Reply again and send — switching away and back keeps both cleared.
+    const nextReplyButtons = screen.getAllByRole("button", {
+      name: "Reply to message",
+    });
+    fireEvent.click(nextReplyButtons[0]!);
+    expect(screen.getByLabelText("Selected reply context")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Selected reply context")).toBeNull(),
+    );
+    await waitFor(() => expect(editorAfterClear).toHaveValue(""));
+
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-dm-codex/chat");
+    });
+    await screen.findByLabelText("Message Room");
+    await act(async () => {
+      await router.navigate("/t/tenant-northstar/rooms/room-all/chat");
+    });
+    const editorAfterSend = await screen.findByLabelText("Message Room");
+    expect(editorAfterSend).toHaveValue("");
+    expect(screen.queryByLabelText("Selected reply context")).toBeNull();
   });
 });

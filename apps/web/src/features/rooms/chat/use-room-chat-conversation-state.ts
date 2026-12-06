@@ -12,11 +12,15 @@ import type {
 
 import { useT } from "@/i18n/use-translation";
 import { readRoomComposerDraft } from "../room-drafts";
-import { anotherMeQueryOptions, roomDocumentsQueryKey } from "../room-queries";
+import {
+  anotherMeQueryOptions,
+  roomDocumentsQueryKey,
+  tenantRoomsQueryOptions,
+} from "../room-queries";
+import { useRoomActivity, type TenantRunningTask } from "../use-room-activity";
 import { useDocumentCardMetadata } from "../files/use-document-card-metadata";
 import {
   hasAgentStreamingStatusDockEntries,
-  type MessageTimelineBottomClearance,
   type RuntimeTimelineViewCache,
 } from "./message-timeline";
 import type { MessageSkillOption } from "./message-composer-references";
@@ -34,7 +38,6 @@ import {
   type VoiceCaptureState,
 } from "../voice-control/voice-control-context";
 import { createDirectRoomMessagePresenter } from "./direct-room-message";
-import { useRoomBackgroundTasks } from "./use-room-background-tasks";
 import { useRoomWorkItems } from "./use-room-work-items";
 import { useRoomMentionOptions } from "./use-room-mention-options";
 import { useRoomReadAloud } from "./use-room-read-aloud";
@@ -51,6 +54,8 @@ import { useRoomReadBoundary } from "./use-room-read-boundary";
 import type { RoomChatData } from "./use-room-chat-data";
 
 const EMPTY_LIVE_REPLY_IDS: ReadonlySet<string> = new Set();
+const EMPTY_BACKGROUND_TASKS: readonly TenantRunningTask[] = [];
+const EMPTY_ROOM_NAMES_BY_ID: Readonly<Record<string, string>> = {};
 const EMPTY_ROOM_DOCUMENTS: TeamHubDocument[] = [];
 const EMPTY_TENANT_AGENTS: TeamHubTenantAgent[] = [];
 const EMPTY_SKILL_MANIFESTS: TeamHubSkillManifest[] = [];
@@ -144,6 +149,7 @@ export function useRoomChatConversationState({
       tenantId,
     );
   const interactions = useRoomMessageInteractions({
+    accountId: identity.account.id,
     currentActorId,
     mentionOptions,
     roomId,
@@ -203,10 +209,30 @@ export function useRoomChatConversationState({
     typingAgent: dockTypingAgent,
     waitingDecisionSince: dockWaitingDecisionSince,
   } = dock;
+  const roomActivity = useRoomActivity(tenantId, room.participation !== "left");
+  const backgroundTasks =
+    roomActivity.runningTasksByRoom.get(roomId) ?? EMPTY_BACKGROUND_TASKS;
+  const cachedRoomsQuery = useQuery({
+    ...tenantRoomsQueryOptions(client, tenantId),
+    enabled: false,
+  });
+  const cachedRoomItems = cachedRoomsQuery.data?.items;
+  const roomNamesById = useMemo(() => {
+    if (!cachedRoomItems?.length) return EMPTY_ROOM_NAMES_BY_ID;
+    return Object.fromEntries(
+      cachedRoomItems.map((candidate) => [
+        candidate.id,
+        candidate.kind === "direct"
+          ? (candidate.direct_peer?.display_name ?? candidate.name)
+          : candidate.name,
+      ]),
+    );
+  }, [cachedRoomItems]);
   const dockVisible = useMemo(
     () =>
       hasAgentStreamingStatusDockEntries({
         agentRuntimeUpdatedAtByActorId: dockAgentRuntimeUpdatedAtByActorId,
+        backgroundTasks,
         cache: dockRuntimeViewCache,
         runStatuses: dockRunStatuses,
         runtimePresentationEventsByRunStatusId:
@@ -216,6 +242,7 @@ export function useRoomChatConversationState({
         waitingDecisionSince: dockWaitingDecisionSince,
       }),
     [
+      backgroundTasks,
       dockAgentRuntimeUpdatedAtByActorId,
       dockRunStatuses,
       dockRuntimePresentationEventsByRunStatusId,
@@ -225,18 +252,17 @@ export function useRoomChatConversationState({
       t,
     ],
   );
-  const backgroundTasks = useRoomBackgroundTasks({
-    client,
-    enabled: room.participation !== "left",
-    roomId,
-    tenantId,
-  });
+  // Only poll direct Room Work Items while the empty state can render;
+  // non-empty chats read live background tasks from useRoomActivity instead.
   const directRoomWorkItems = useRoomWorkItems({
     client,
     enabled:
       room.kind === "direct" &&
       room.direct_peer?.kind === "agent" &&
-      room.participation !== "left",
+      room.participation !== "left" &&
+      !onboarding.messagesHeld &&
+      presentedMessages.length === 0 &&
+      conversation.pendingMessages.length === 0,
     includeAssigned: true,
     roomId,
     tenantId,
@@ -271,12 +297,6 @@ export function useRoomChatConversationState({
       ? voiceSession
       : undefined;
   const reserveDockSlot = Boolean(roomVoiceSession && !roomVoiceSession.live);
-  const timelineBottomClearance: MessageTimelineBottomClearance =
-    (dockVisible || reserveDockSlot) && backgroundTasks.length > 0
-      ? "dock_with_pill"
-      : backgroundTasks.length > 0
-        ? "pill"
-        : "default";
   const groupAnotherMeQuery = useQuery({
     ...anotherMeQueryOptions(client, tenantId),
     enabled: Boolean(activeRoomLiveSession && room.kind !== "direct"),
@@ -519,7 +539,7 @@ export function useRoomChatConversationState({
       delivery.outgoing.length +
       (voiceLiveDraft ? 1 : 0) +
       voiceLiveReplies.length,
-    progressVersion: `${agentStreaming.progressVersion}:${voiceLiveDraft?.statusLabel ?? ""}:${voiceLiveDraft?.text ?? ""}:${liveRepliesVersion}:${timelineBottomClearance}`,
+    progressVersion: `${agentStreaming.progressVersion}:${voiceLiveDraft?.statusLabel ?? ""}:${voiceLiveDraft?.text ?? ""}:${liveRepliesVersion}`,
     smoothAutoFollow: Boolean(roomVoiceSession),
   });
   const readBoundary = useRoomReadBoundary(tenantId, roomId);
@@ -560,11 +580,11 @@ export function useRoomChatConversationState({
     presentedMessages,
     readAloud,
     reserveDockSlot,
+    roomNamesById,
     settledLiveReplyMessageIds,
     skillOptions,
     readBoundary,
     timeline,
-    timelineBottomClearance,
     updateVoiceLiveDraft,
     voiceLiveDraft,
     voiceLiveReplies,

@@ -33,6 +33,7 @@ import {
   tenantActorsQueryKey,
   tenantAgentAvailabilityQueryKey,
   tenantAgentsQueryKey,
+  tenantRoomActivityQueryKey,
   tenantRoomsQueryKey,
 } from "../room-queries";
 import { patchLoadedMessageReactions } from "./message-reactions/use-message-reaction-toggle";
@@ -305,6 +306,7 @@ async function projectEvent(
           queryClient,
           tenantWorkItemsDashboardQueryPrefix(tenantId),
         ),
+        refreshActiveQuery(queryClient, tenantRoomActivityQueryKey(tenantId)),
         refreshActiveQuery(
           queryClient,
           roomBackgroundTasksQueryKey(tenantId, roomId),

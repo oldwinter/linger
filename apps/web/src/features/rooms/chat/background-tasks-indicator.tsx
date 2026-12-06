@@ -1,225 +1,245 @@
-import { suppressFollowUpClick } from "@/components/ui/suppress-follow-up-click";
-import { ArrowUp01Icon } from "@hugeicons/core-free-icons";
-import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
+import { ArrowUpRight01Icon } from "@hugeicons/core-free-icons";
+import type { QueryClient } from "@tanstack/react-query";
 
 import { Icon } from "@/components/ui/icon";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { commonMessages } from "@/i18n/common.messages";
 import type { Translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
-import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
-import type { TeamHubRoomBackgroundTask } from "@/features/teamhub/teamhub-types";
+
+import { tenantRoomActivityQueryKey } from "../room-queries";
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";
+import type { TenantRunningTask } from "../use-room-activity";
 import { CancelTaskButton } from "./cancel-task-button";
-import {
-  useCancelRoomBackgroundTask,
-  useRoomBackgroundTasks,
-} from "./use-room-background-tasks";
+import { roomBackgroundTasksQueryKey } from "./use-room-background-tasks";
+import { roomWorkItemsQueryKey } from "./use-room-work-items";
 
-const TaskConversationDialog = lazy(() =>
-  import("../task-sidebar/adapters/task-conversation-dialog").then((m) => ({
-    default: m.TaskConversationDialog,
-  })),
-);
+export const OPEN_ACTION_CENTER_EVENT = "linger:open-action-center";
 
-/**
- * One floating line above the composer while this Room's Meta has background
- * Tasks running. It opens a short list of what each one is doing, where
- * each can be opened or canceled, and disappears once every Task is done.
- */
-export function BackgroundTasksIndicator({
-  client,
-  dockVisible = false,
-  roomId,
-  tasks: providedTasks,
-  tenantId,
-}: {
-  client: TeamHubClient;
-  dockVisible?: boolean;
-  roomId: string;
-  tasks?: readonly TeamHubRoomBackgroundTask[];
-  tenantId: string;
-}) {
-  const fetchedTasks = useRoomBackgroundTasks({
-    client,
-    enabled: providedTasks === undefined,
-    roomId,
-    tenantId,
-  });
-  const tasks = providedTasks ?? fetchedTasks;
-  const cancel = useCancelRoomBackgroundTask({ client, roomId, tenantId });
-  // The opened Task stays open after it finishes and leaves the list.
-  const [opened, setOpened] = useState<TeamHubRoomBackgroundTask>();
-  return (
-    <>
-      {tasks.length ? (
-        // Floats over the bottom of the timeline instead of pushing the composer.
-        <div className="relative h-0" data-testid="background-tasks-indicator">
-          <BackgroundTasksPill
-            dockVisible={dockVisible}
-            onCancel={cancel}
-            onOpen={setOpened}
-            tasks={tasks}
-          />
-        </div>
-      ) : null}
-      {opened ? (
-        <Suspense fallback={null}>
-          <TaskConversationDialog
-            onClose={() => setOpened(undefined)}
-            originRoomId={roomId}
-            taskId={opened.id}
-            tenantId={tenantId}
-            title={opened.title}
-          />
-        </Suspense>
-      ) : null}
-    </>
+export type OpenActionCenterTab = "needs-you" | "running";
+
+/** Requests opening the global Action Center drawer on a specific tab. */
+export function dispatchOpenActionCenter(tab: OpenActionCenterTab) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent(OPEN_ACTION_CENTER_EVENT, {
+      detail: { tab },
+    }),
   );
 }
 
-const RELATIVE_TIME_TICK_MS = 30_000;
+/**
+ * Orders Room background tasks with `waiting_for_approval` pinned first, then
+ * oldest-started first within each priority group.
+ */
+export function sortBackgroundTasks(
+  tasks: readonly TenantRunningTask[],
+): TenantRunningTask[] {
+  return tasks
+    .map((task, index) => ({
+      index,
+      startedAt: Date.parse(task.started_at),
+      task,
+    }))
+    .sort((left, right) => {
+      const leftWaiting = left.task.status === "waiting_for_approval" ? 0 : 1;
+      const rightWaiting = right.task.status === "waiting_for_approval" ? 0 : 1;
+      if (leftWaiting !== rightWaiting) return leftWaiting - rightWaiting;
+      if (
+        !Number.isNaN(left.startedAt) &&
+        !Number.isNaN(right.startedAt) &&
+        left.startedAt !== right.startedAt
+      ) {
+        return left.startedAt - right.startedAt;
+      }
+      return left.index - right.index;
+    })
+    .map((entry) => entry.task);
+}
 
-export function BackgroundTasksPill({
-  dockVisible = false,
+/**
+ * Cancels a background Task against its origin Room and invalidates Room
+ * activity, Room Work Items, and Room background task caches.
+ */
+export async function cancelRoomBackgroundTask({
+  client,
+  queryClient,
+  roomId,
+  task,
+  tenantId,
+}: {
+  client: Pick<TeamHubClient, "api">;
+  queryClient: QueryClient | null | undefined;
+  roomId: string;
+  task: Pick<TenantRunningTask, "origin_room_id" | "task_id">;
+  tenantId: string;
+}) {
+  const originRoomId = task.origin_room_id || roomId;
+  await teamHubData(
+    client.api.POST("/v0/rooms/{roomId}/background-tasks/{taskId}/cancel", {
+      params: { path: { roomId: originRoomId, taskId: task.task_id } },
+    }),
+  );
+  if (!queryClient) return;
+  await Promise.all([
+    queryClient.invalidateQueries({
+      queryKey: tenantRoomActivityQueryKey(tenantId),
+    }),
+    queryClient.invalidateQueries({
+      queryKey: roomWorkItemsQueryKey(tenantId, roomId),
+    }),
+    ...(originRoomId !== roomId
+      ? [
+          queryClient.invalidateQueries({
+            queryKey: roomWorkItemsQueryKey(tenantId, originRoomId),
+          }),
+        ]
+      : []),
+    queryClient.invalidateQueries({
+      queryKey: roomBackgroundTasksQueryKey(tenantId, originRoomId),
+    }),
+  ]);
+}
+
+/**
+ * Upward-anchored popover rendered inside RoomExecutionDock listing every
+ * deduplicated background Task associated with the current Room.
+ */
+export function BackgroundTasksPopover({
+  id,
   now,
   onCancel,
+  onClose,
   onOpen,
+  onOpenActionCenter,
+  roomId,
+  roomNamesById,
   tasks,
 }: {
-  dockVisible?: boolean;
-  now?: number;
-  /** Stops one Task; it settles once the Task has left the list. */
-  onCancel?: (taskId: string) => Promise<void>;
-  /** Opens one Task's conversation. */
-  onOpen?: (task: TeamHubRoomBackgroundTask) => void;
-  tasks: readonly TeamHubRoomBackgroundTask[];
+  id: string;
+  now: number;
+  onCancel?: (task: TenantRunningTask) => Promise<void>;
+  onClose: () => void;
+  onOpen?: (task: TenantRunningTask) => void;
+  onOpenActionCenter?: (tab: OpenActionCenterTab) => void;
+  roomId?: string;
+  roomNamesById?: Readonly<Record<string, string>>;
+  tasks: readonly TenantRunningTask[];
 }) {
   const t = useT();
-  const [open, setOpen] = useState(false);
-  const [clockNow, setClockNow] = useState(Date.now);
-  const root = useRef<HTMLDivElement>(null);
-  const listId = useId();
-  const trackTime = now === undefined && tasks.length > 0;
-  useEffect(() => {
-    if (!trackTime) return;
-    const timer = window.setInterval(
-      () => setClockNow(Date.now()),
-      RELATIVE_TIME_TICK_MS,
-    );
-    return () => window.clearInterval(timer);
-  }, [trackTime]);
-  const currentNow = now ?? clockNow;
-  useEffect(() => {
-    if (!open) return;
-    const closeOutside = (event: PointerEvent) => {
-      if (root.current?.contains(event.target as Node)) return;
-      // The paired click would otherwise reach the control underneath.
-      if ((event.button ?? 0) === 0) suppressFollowUpClick(event);
-      setOpen(false);
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        event.keyCode === 229
-      ) {
-        return;
-      }
-      event.preventDefault();
-      setOpen(false);
-    };
-    document.addEventListener("pointerdown", closeOutside);
-    document.addEventListener("keydown", closeOnEscape);
-    return () => {
-      document.removeEventListener("pointerdown", closeOutside);
-      document.removeEventListener("keydown", closeOnEscape);
-    };
-  }, [open]);
-  const count = tasks.length;
+  const sortedTasks = sortBackgroundTasks(tasks);
+  const hasWaitingApproval = sortedTasks.some(
+    (task) => task.status === "waiting_for_approval",
+  );
+  const actionCenterTab: OpenActionCenterTab = hasWaitingApproval
+    ? "needs-you"
+    : "running";
+
   return (
-    <div
-      className={cn(
-        "absolute left-1/2 z-20 -translate-x-1/2",
-        dockVisible ? "bottom-10" : "bottom-2",
-      )}
-      ref={root}
+    <section
+      aria-label={t(m.backgroundTasks)}
+      className="absolute right-0 bottom-full z-30 mb-1.5 w-[min(420px,100%)] rounded-xl border border-border/70 bg-popover p-1.5 shadow-md"
+      data-testid="background-tasks-popover"
+      id={id}
     >
-      {open ? (
-        <section
-          aria-label={t(m.backgroundTasks)}
-          className="absolute bottom-full left-1/2 mb-1.5 w-[min(360px,calc(100vw-48px))] -translate-x-1/2 rounded-xl bg-popover p-1.5 shadow-md"
-          id={listId}
+      <div className="flex items-center justify-between gap-2 px-2 pt-1 pb-1.5">
+        <p className="text-[12px] leading-[18px] font-[470] text-app-muted">
+          {t(m.backgroundTasksWithCount, { count: sortedTasks.length })}
+        </p>
+        <button
+          aria-label={t(m.openActionCenter)}
+          className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[12px] leading-[18px] font-medium text-app-link transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
+          onClick={() => {
+            onClose();
+            if (onOpenActionCenter) {
+              onOpenActionCenter(actionCenterTab);
+            } else {
+              dispatchOpenActionCenter(actionCenterTab);
+            }
+          }}
+          type="button"
         >
-          <p className="px-2 pt-1 pb-1.5 text-[12px] leading-[18px] font-[470] text-app-muted">
-            {t(m.backgroundTasks)}
-          </p>
-          <ul className="flex flex-col">
-            {tasks.map((task) => (
-              <li
-                className="flex items-center gap-1.5 rounded-md hover:bg-muted"
-                key={task.id}
+          <span>{t(m.actionCenterLink)}</span>
+          <Icon icon={ArrowUpRight01Icon} size={12} />
+        </button>
+      </div>
+      <ul className="flex max-h-72 flex-col gap-0.5 overflow-y-auto">
+        {sortedTasks.map((task) => {
+          const isWaiting = task.status === "waiting_for_approval";
+          const isCrossRoom = Boolean(
+            roomId && task.origin_room_id && task.origin_room_id !== roomId,
+          );
+          const originRoomName = isCrossRoom
+            ? roomNamesById?.[task.origin_room_id]?.trim()
+            : undefined;
+          const subtitle =
+            task.latest_summary?.trim() ||
+            task.assignee_name?.trim() ||
+            (isWaiting ? t(m.taskStatusWaitingApproval) : t(m.taskRunning));
+
+          return (
+            <li
+              className="flex items-center gap-1.5 rounded-md hover:bg-muted"
+              key={task.task_id}
+            >
+              <button
+                aria-label={t(m.openTask, { title: task.title })}
+                className="flex min-w-0 flex-1 items-start gap-2.5 rounded-md py-1.5 pr-1 pl-2 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-app-focus disabled:cursor-default"
+                disabled={!onOpen}
+                onClick={() => {
+                  onClose();
+                  onOpen?.(task);
+                }}
+                type="button"
               >
-                <button
-                  aria-label={t(m.openTask, { title: task.title })}
-                  className="grid min-w-0 flex-1 grid-cols-[6px_minmax(0,1fr)_auto] items-baseline gap-x-2.5 rounded-md py-1.5 pr-1 pl-2 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-app-focus disabled:cursor-default"
-                  disabled={!onOpen}
-                  onClick={() => {
-                    setOpen(false);
-                    onOpen?.(task);
-                  }}
-                  type="button"
-                >
-                  <span
-                    aria-hidden="true"
-                    className="size-1.5 self-center rounded-full bg-app-link"
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "mt-1.5 size-2 shrink-0 rounded-full animate-pulse motion-reduce:animate-none",
+                    isWaiting ? "bg-app-warning" : "bg-app-link",
+                  )}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="truncate text-sm leading-5 font-medium text-app-ink">
+                      {task.title}
+                    </span>
+                    {isWaiting ? (
+                      <span className="inline-flex shrink-0 items-center rounded-full bg-(--app-status-warning-surface) px-1.5 py-0.5 text-[11px] leading-4 font-medium text-(--app-status-warning-text)">
+                        {t(m.taskStatusWaitingApproval)}
+                      </span>
+                    ) : null}
+                    {isCrossRoom ? (
+                      <span className="inline-flex shrink-0 items-center rounded-full bg-muted px-1.5 py-0.5 text-[11px] leading-4 text-app-muted">
+                        {originRoomName
+                          ? t(m.fromRoom, { room: originRoomName })
+                          : t(m.delegatedFromOtherRoom)}
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="mt-0.5 flex items-baseline justify-between gap-2 text-[12px] leading-[18px] text-app-muted">
+                    <span className="min-w-0 truncate">{subtitle}</span>
+                    <span className="shrink-0 tabular-nums">
+                      {runningFor(task.started_at, now, t)}
+                    </span>
+                  </span>
+                </span>
+              </button>
+              {onCancel ? (
+                <span className="shrink-0 pr-1">
+                  <CancelTaskButton
+                    cancel={() => onCancel(task)}
+                    title={task.title}
                   />
-                  <span className="truncate text-sm leading-5 text-app-ink">
-                    {task.title}
-                  </span>
-                  <span className="text-[12px] leading-[18px] text-app-muted tabular-nums">
-                    {runningFor(task.created_at, currentNow, t)}
-                  </span>
-                  <span className="col-span-2 col-start-2 truncate text-[12px] leading-[18px] text-app-muted">
-                    {task.requirement}
-                  </span>
-                </button>
-                {onCancel ? (
-                  <span className="shrink-0 pr-1">
-                    <CancelTaskButton
-                      cancel={() => onCancel(task.id)}
-                      title={task.title}
-                    />
-                  </span>
-                ) : null}
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
-      <button
-        aria-controls={open ? listId : undefined}
-        aria-expanded={open}
-        className="flex h-7 items-center gap-1.5 rounded-full bg-app-surface pr-2.5 pl-2 text-[12px] leading-[18px] font-[470] whitespace-nowrap text-app-ink shadow-sm transition-shadow hover:shadow-md focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary/40"
-        onClick={() => setOpen((current) => !current)}
-        type="button"
-      >
-        <span
-          aria-hidden="true"
-          className="size-[11px] animate-spin rounded-full border-[1.5px] border-app-border-strong border-t-app-link motion-reduce:animate-none"
-        />
-        {t(m.backgroundTasksRunning, { count })}
-        <span
-          className={cn(
-            "inline-flex text-app-muted transition-transform",
-            open && "rotate-180",
-          )}
-        >
-          <Icon icon={ArrowUp01Icon} size={12} />
-        </span>
-      </button>
-    </div>
+                </span>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
 

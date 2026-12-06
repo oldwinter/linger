@@ -96,15 +96,9 @@ type LinkedSourceMessage =
   | { kind: "loading" }
   | { kind: "ready"; message: TeamHubMessage };
 
-export type MessageTimelineBottomClearance =
-  | "default"
-  | "pill"
-  | "dock_with_pill";
-
 interface MessageTimelineProps {
   actorDisplayNames?: Readonly<Record<string, string>>;
   agentRuntimeUpdatedAtByActorId?: Readonly<Record<string, string>>;
-  bottomClearance?: MessageTimelineBottomClearance;
   canLoadOlder: boolean;
   currentActorId?: string;
   documentTitles?: Readonly<Record<string, string>>;
@@ -185,7 +179,6 @@ interface MessageTimelineProps {
 export function MessageTimeline({
   actorDisplayNames = EMPTY_LABELS,
   agentRuntimeUpdatedAtByActorId = EMPTY_AGENT_RUNTIME_UPDATED_AT,
-  bottomClearance = "default",
   canLoadOlder,
   currentActorId,
   documentTitles = EMPTY_LABELS,
@@ -300,12 +293,6 @@ export function MessageTimeline({
       }),
     [runStatuses, runtimePresentationEventsByRunStatusId, t],
   );
-  const bottomPaddingClass =
-    bottomClearance === "dock_with_pill"
-      ? "pb-20"
-      : bottomClearance === "pill"
-        ? "pb-12"
-        : "pb-8";
   const terminalRunNotices = useMemo(
     () =>
       timelineTerminalRunStatuses(
@@ -520,9 +507,7 @@ export function MessageTimeline({
       <div
         className={cn(
           "room-readable px-0",
-          hasTimelineContent || canLoadOlder
-            ? `pt-3 ${bottomPaddingClass}`
-            : "my-auto py-5",
+          hasTimelineContent || canLoadOlder ? "pt-3 pb-8" : "my-auto py-5",
         )}
       >
         {/* Earlier Messages load as the reader scrolls near the top. */}
@@ -713,7 +698,10 @@ export {
   AgentTerminalRunNotices,
   buildRuntimeTimelineViews,
   hasAgentStreamingStatusDockEntries,
+  hasRoomExecutionDockEntries,
+  RoomExecutionDock,
   type AgentStreamingTypingAgent,
+  type RoomExecutionBackgroundTaskControls,
   type RuntimeTimelineViewCache,
 } from "./agent-streaming-status-dock";
 

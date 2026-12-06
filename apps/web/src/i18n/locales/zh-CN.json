@@ -2595,11 +2595,6 @@
     "useThisComputer": "使用这台电脑"
   },
   "directRoomWorkItems": {
-    "activeTasksCount": {
-      "other": "{count} 个后台任务进行中"
-    },
-    "activeTasksRegion": "进行中的后台任务",
-    "collapseTasks": "收起",
     "emptyActiveHeading": "{name} 正在处理后台任务",
     "emptyRecentHeading": "{name} 的近期后台任务",
     "emptySubheading": "随时可以在这里发消息，或点击下方任务查看实时进展。",
@@ -2614,7 +2609,6 @@
     "sectionActive": "进行中的任务",
     "sectionOther": "其他任务",
     "sectionRecent": "近期已完成",
-    "showAllTasks": "展开全部（{count}）",
     "showMoreRecent": "加载更多（{count}）",
     "statusCanceled": "已取消",
     "statusCompleted": "已完成",
@@ -6347,6 +6341,7 @@
     "hostDefault": "{app} 默认"
   },
   "runtimeStatus": {
+    "actionCenterLink": "实时中心",
     "activity": "活动",
     "activityLog": "活动记录",
     "agentsWorking": {
@@ -6356,20 +6351,32 @@
     "backgroundCallback": "正在查看任务进展…",
     "backgroundCallbackWithTitle": "正在查看“{title}”…",
     "backgroundCheck": "正在检查后台任务进度…",
+    "backgroundChipApproval": "{count} 待批",
+    "backgroundChipRunning": "{count} 后台",
     "backgroundGeneric": "正在查看动态…",
     "backgroundProactive": "正在查看新动态…",
     "backgroundRoutine": "正在检查定时提醒…",
+    "backgroundTaskSingle": "后台任务：{title}",
     "backgroundTasks": "后台任务",
-    "backgroundTasksRunning": {
-      "other": "{count} 个任务正在后台运行"
+    "backgroundTasksCountWithLatest": {
+      "other": "{count} 个后台任务运行中 · {title}"
     },
+    "backgroundTasksRunning": {
+      "other": "{count} 个后台任务运行中"
+    },
+    "backgroundTasksWithCount": "后台任务（{count}）",
     "cancelTask": "取消 {title}",
     "cancelTaskAction": "取消任务",
     "cancelTaskNotConfirmed": "取消 {title} 未确认，点击重试",
     "canceling": "正在取消",
     "closeLinkedSourceMessage": "关闭链接的原消息",
+    "collapseBackgroundTasks": "收起",
+    "collapseBackgroundTasksAria": "收起后台任务",
+    "delegatedFromOtherRoom": "跨 Room 委派",
     "details": "详情",
     "elapsedMinutes": "{minutes} 分钟",
+    "expandBackgroundTasks": "展开",
+    "expandBackgroundTasksAria": "展开后台任务",
     "failureAuthenticationRequired": "它的 AI 应用需要重新登录。",
     "failureByokAuthenticationFailed": "它的 BYOK API 密钥被拒绝。请查看设置 › 模型。",
     "failureCleanupUnconfirmed": "无法确认它已停止。请检查它已经执行的操作，然后在运行它的电脑上重新启动 LingerX，再重试。",
@@ -6393,12 +6400,14 @@
     "failureTimeout": "耗时太久。试试拆成小步。",
     "failureUnclassified": "出了点问题，请重试。",
     "followUpUnconfirmed": "你的追问可能没送达",
+    "fromRoom": "来自 {room}",
     "inProgress": "进行中",
     "labeled": "{label}：{value}",
     "linkedSourceMessage": "链接的原消息",
     "loadingLocalModel": "正在加载本地模型…",
     "loadingSourceMessage": "正在加载原消息…",
     "nothingToResend": "没有需要重新发送的消息",
+    "openActionCenter": "打开实时中心",
     "openAgentActivity": "打开 {name} 的活动",
     "openAgentStatusActivity": "打开 Agent 状态的活动",
     "openAgentsWorkingActivity": "打开工作中 Agent 的活动",
@@ -6425,6 +6434,8 @@
     "resendFailed": "重新发送失败，请重试。",
     "resendFollowUp": "向 {name} 重新发送未确认的后续消息",
     "resent": "已重新发送",
+    "reviewBackgroundTasks": "处理",
+    "reviewBackgroundTasksAria": "处理等待批准的后台任务",
     "reviewingResults": "正在检查结果",
     "runCanceled": "运行已取消",
     "runFailed": "没能完成",
@@ -6475,6 +6486,7 @@
     "taskStatusNeedsApproval": "待批准",
     "taskStatusRunning": "运行中",
     "taskStatusStopped": "已停止",
+    "taskStatusWaitingApproval": "等待批准",
     "taskStopped": "已停止",
     "tasksChecked": "已查看任务",
     "tool": "工具",
@@ -6491,6 +6503,8 @@
     "toolReview": "检查",
     "toolSearch": "搜索",
     "unconfirmed": "未确认",
+    "waitingApprovalCount": "{count} 项等待批准",
+    "waitingApprovalWithTotal": "{waiting} 项待批准 · {total} 个后台任务",
     "waitingForDecision": "在等你处理它的请求",
     "workingThroughSteps": {
       "other": "正在完成 {count} 个步骤"
