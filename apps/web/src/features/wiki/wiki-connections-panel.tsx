@@ -19,6 +19,7 @@ import { mutualPage } from "./wiki-mutual-page";
 import { useWikiPageHrefs } from "./wiki-page-links";
 import { WikiReachNote } from "./wiki-reach-note";
 import { pageKeyForHref, wikiReach } from "./wiki-reach";
+import { WikiSemanticRelatedPanel } from "./wiki-semantic-related-panel";
 import { wikiMessages as m } from "./wiki.messages";
 
 /** Connections shown per direction before "Show all" reveals the rest. */
@@ -37,10 +38,12 @@ interface WikiConnection {
  */
 export function WikiConnectionsPanel({
   className,
+  documentId,
   pageKey,
   tenantId,
 }: {
   className?: string;
+  documentId?: string;
   pageKey: string;
   tenantId: string;
 }) {
@@ -55,34 +58,39 @@ export function WikiConnectionsPanel({
     return subscribeRecentWikiPages(refresh);
   }, [accountId, tenantId]);
   const node = nodes.get(pageKey);
-  const { linksTo, linkedFrom, partner, path } = useMemo(() => {
-    if (!node) {
+  const { explicitPageKeys, linksTo, linkedFrom, partner, path } =
+    useMemo(() => {
+      if (!node) {
+        return {
+          explicitPageKeys: [pageKey],
+          linksTo: EMPTY_CONNECTIONS,
+          linkedFrom: EMPTY_CONNECTIONS,
+          partner: undefined,
+          path: undefined,
+        };
+      }
+      const nextLinksTo = wikiConnections(node.links, nodes, hrefs);
+      const nextLinkedFrom = wikiConnections(node.backlinks, nodes, hrefs);
+      const nextPartner = mutualPage(pageKey, nodes);
+      const earlierKey = recent
+        .map((entry) => pageKeyForHref(hrefs, entry.path))
+        .find((key) => key && key !== pageKey);
+      const nextPath =
+        earlierKey && earlierKey !== pageKey
+          ? wikiReach(nodes, earlierKey, pageKey)
+          : undefined;
       return {
-        linksTo: EMPTY_CONNECTIONS,
-        linkedFrom: EMPTY_CONNECTIONS,
-        partner: undefined,
-        path: undefined,
+        explicitPageKeys: [pageKey, ...node.links, ...node.backlinks],
+        linksTo: nextLinksTo,
+        linkedFrom: nextLinkedFrom,
+        partner: nextPartner,
+        path: nextPath,
       };
-    }
-    const nextLinksTo = wikiConnections(node.links, nodes, hrefs);
-    const nextLinkedFrom = wikiConnections(node.backlinks, nodes, hrefs);
-    const nextPartner = mutualPage(pageKey, nodes);
-    const earlierKey = recent
-      .map((entry) => pageKeyForHref(hrefs, entry.path))
-      .find((key) => key && key !== pageKey);
-    const nextPath =
-      earlierKey && earlierKey !== pageKey
-        ? wikiReach(nodes, earlierKey, pageKey)
-        : undefined;
-    return {
-      linksTo: nextLinksTo,
-      linkedFrom: nextLinkedFrom,
-      partner: nextPartner,
-      path: nextPath,
-    };
-  }, [hrefs, node, nodes, pageKey, recent]);
-  if (!node) return null;
-  if (!linksTo.length && !linkedFrom.length && !partner && !path) return null;
+    }, [hrefs, node, nodes, pageKey, recent]);
+  const hasExplicit = Boolean(
+    linksTo.length || linkedFrom.length || partner || path,
+  );
+  if (!hasExplicit && !documentId) return null;
   const connections = linksTo.length > 0 || linkedFrom.length > 0;
   return (
     <div className={cn("mt-6", className)}>
@@ -113,6 +121,15 @@ export function WikiConnectionsPanel({
             <PointedBackPage href={hrefs.get(partner.id)} page={partner} />
           ) : null}
         </details>
+      ) : null}
+      {documentId ? (
+        <WikiSemanticRelatedPanel
+          className={!hasExplicit ? "mt-0" : undefined}
+          documentId={documentId}
+          excludePageKeys={explicitPageKeys}
+          pageKey={pageKey}
+          tenantId={tenantId}
+        />
       ) : null}
     </div>
   );

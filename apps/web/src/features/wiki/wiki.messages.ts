@@ -172,6 +172,12 @@ export const wikiMessages = defineMessages("wiki", {
   linksTo: "Links to",
   linkedFrom: "Linked from",
   pointedBackPage: "The page that points back",
+  semanticRelatedPages: "Related by meaning",
+  semanticRelatedBadge: "Semantic",
+  lexicalRelatedBadge: "Keyword",
+  semanticRelatedHint:
+    "Implicitly related pages discovered from content similarity",
+  similarityPercent: "{percent}% match",
   showFewer: "Show fewer",
   showAll: "Show all {count}",
 
@@ -194,6 +200,14 @@ export const wikiMessages = defineMessages("wiki", {
     other: "{count} collections",
   },
   searchMatchesAcross: "{matches} across {collections}",
+  searchModeHybrid: "Local semantic boost",
+  searchModeHybridReranked: "Local semantic + rerank",
+  searchModeLexical: "Keyword fallback",
+  searchModeLocal: "Instant filter",
+  searchingSemantics: "Searching semantics…",
+  semanticMatchBadge: "Semantic match",
+  hybridMatchBadge: "Hybrid match",
+  otherPages: "Other pages",
   readPagesWrittenSoFar: {
     one: "Read {count} page written so far",
     other: "Read {count} pages written so far",

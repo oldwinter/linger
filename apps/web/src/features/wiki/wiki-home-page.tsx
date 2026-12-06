@@ -6,6 +6,7 @@ import {
   ChartRelationshipIcon,
   Search01Icon,
   ShuffleIcon,
+  SparklesIcon,
 } from "@hugeicons/core-free-icons";
 import {
   lazy,
@@ -45,7 +46,16 @@ import {
   wikiPreviewPages,
   type WikiPreviewPage,
 } from "./wiki-preview-pages";
-import { matchWikiPage, wikiSearchText } from "./wiki-page-search";
+import {
+  formatWikiCollectionSlug,
+  matchWikiPage,
+  mergeWikiSearchResults,
+  normalizeWikiSearchKey,
+  wikiSearchText,
+  type WikiLocalSearchItem,
+} from "./wiki-page-search";
+import { useWikiHybridSearch } from "./use-wiki-hybrid-search";
+import { useWikiPageHrefs } from "./wiki-page-links";
 import { WikiProfileEditButton } from "./wiki-profile-edit-button";
 import { WikiRefreshButton } from "./wiki-refresh-button";
 import { usePersonalWikiRefresh, type WikiRefreshStatus } from "./wiki-refresh";
@@ -61,8 +71,10 @@ import {
   writeWikiSurpriseSeen,
 } from "./wiki-surprise";
 import {
+  isWikiCollection,
   useWikiDisplayState,
   wikiCollection,
+  wikiCollections,
   wikiPageKey,
   wikiPagePath,
   type WikiCollection,
@@ -330,12 +342,16 @@ function WikiOverview({
   const { preview, refreshing } = refresh;
   const navigate = useNavigate();
   const collections = useWikiCollectionPages(tenantId);
+  const display = useWikiDisplayState(tenantId);
+  const pageHrefs = useWikiPageHrefs(tenantId);
   const nodes = useWikiGraphNodes(tenantId, refresh.hasPublishedWiki);
   const reports = usePeriodReports(tenantId, "daily");
   const previews = useMemo(() => wikiPreviewPages(preview), [preview]);
   const featured = useWikiLiveFocus(previews);
   const anotherMe = useAnotherMeActorId(tenantId);
   const [query, setQuery] = useState("");
+  const [activeResultIndex, setActiveResultIndex] = useState(-1);
+  const searchResultsId = useId();
   const searchBodies = useRef(
     new Map<string, { source: string; text: string }>(),
   );
@@ -370,35 +386,90 @@ function WikiOverview({
     return text;
   };
   const needle = query.trim();
-  const searchGroups = needle
+  const hybridSearch = useWikiHybridSearch({
+    enabled: Boolean(needle) && !collections.error,
+    query: needle,
+    tenantId,
+  });
+  const localSearchItems: WikiLocalSearchItem[] = needle
     ? (
         [
-          { label: t(m.projects), entries: projects },
-          { label: t(m.topics), entries: topics },
-          { label: t(m.people), entries: people },
-          { label: t(m.companies), entries: companies },
+          { collection: "projects", entries: projects },
+          { collection: "topics", entries: topics },
+          { collection: "contacts", entries: people },
+          { collection: "clients", entries: companies },
         ] as const
+      ).flatMap((group) =>
+        group.entries.flatMap((entry) => {
+          const match = matchWikiPage(
+            {
+              body: bodyText(entry),
+              description: description(entry) ?? "",
+              title: entryName(entry),
+            },
+            needle,
+          );
+          if (!match) return [];
+          return [
+            {
+              collection: group.collection,
+              href: entry.published
+                ? documentPath(entry.published)
+                : wikiPreviewPath(tenantId, entry.preview.path),
+              key: entry.key,
+              snippet: match.snippet ?? subtitle(entry),
+              title: entryName(entry),
+            },
+          ];
+        }),
       )
-        .map((group) => ({
-          label: group.label,
-          matches: group.entries.flatMap((entry) => {
-            const match = matchWikiPage(
-              {
-                body: bodyText(entry),
-                description: description(entry) ?? "",
-                title: entryName(entry),
-              },
-              needle,
-            );
-            return match ? [{ entry, snippet: match.snippet }] : [];
-          }),
-        }))
-        .filter((group) => group.matches.length > 0)
     : [];
-  const totalMatches = searchGroups.reduce(
-    (sum, group) => sum + group.matches.length,
-    0,
+  const mergedSearch = needle
+    ? mergeWikiSearchResults({
+        isHidden: (normalizedKey) =>
+          display.decisions[normalizedKey] === "delete",
+        labelForCollection: (collection) =>
+          isWikiCollection(collection)
+            ? t(wikiCollections[collection].label)
+            : formatWikiCollectionSlug(collection) || t(m.otherPages),
+        localItems: localSearchItems,
+        resolveServerHref: (hit) => {
+          const key = normalizeWikiSearchKey(hit.page_key);
+          return (
+            pageHrefs.get(key) ??
+            (hit.document_id
+              ? wikiDocumentPath(tenantId, hit.document_id)
+              : undefined)
+          );
+        },
+        serverHits: hybridSearch.hits,
+      })
+    : { flatItems: [], groups: [], totalMatches: 0 };
+  const searchGroups = mergedSearch.groups;
+  const flatSearchItems = mergedSearch.flatItems;
+  const totalMatches = mergedSearch.totalMatches;
+  const resultIndexByKey = new Map(
+    flatSearchItems.map((item, index) => [item.key, index]),
   );
+  const clampedActiveIndex =
+    activeResultIndex >= 0 && activeResultIndex < flatSearchItems.length
+      ? activeResultIndex
+      : -1;
+
+  const searchModeBadge = hybridSearch.loading
+    ? { isHybrid: false, label: t(m.searchingSemantics) }
+    : hybridSearch.mode === "hybrid"
+      ? {
+          isHybrid: true,
+          label: t(
+            hybridSearch.reranked
+              ? m.searchModeHybridReranked
+              : m.searchModeHybrid,
+          ),
+        }
+      : hybridSearch.mode === "lexical"
+        ? { isHybrid: false, label: t(m.searchModeLexical) }
+        : { isHybrid: false, label: t(m.searchModeLocal) };
   const card = { documentPath, tenantId };
   const status = (empty: Message<string>) =>
     collections.pending ? (
@@ -437,14 +508,47 @@ function WikiOverview({
       <label className="mb-5 flex h-9 w-full items-center gap-2 rounded-lg border border-app-border bg-app-surface px-3 text-app-muted transition-colors hover:border-app-border-strong focus-within:border-app-ink focus-within:ring-2 focus-within:ring-app-focus/40">
         <Icon icon={Search01Icon} size={14} />
         <input
+          aria-activedescendant={
+            clampedActiveIndex >= 0
+              ? `${searchResultsId}-item-${clampedActiveIndex}`
+              : undefined
+          }
           aria-label={t(m.searchWikiPages)}
           className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
-          onChange={(event) => setQuery(event.target.value)}
+          onChange={(event) => {
+            setQuery(event.target.value);
+            setActiveResultIndex(-1);
+          }}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-            if (event.key !== "Escape" || !query) return;
-            event.preventDefault();
-            setQuery("");
+            if (event.key === "Escape" && query) {
+              event.preventDefault();
+              setQuery("");
+              setActiveResultIndex(-1);
+              return;
+            }
+            if (!needle || flatSearchItems.length === 0) return;
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              setActiveResultIndex((current) =>
+                current < flatSearchItems.length - 1 ? current + 1 : 0,
+              );
+              return;
+            }
+            if (event.key === "ArrowUp") {
+              event.preventDefault();
+              setActiveResultIndex((current) =>
+                current > 0 ? current - 1 : flatSearchItems.length - 1,
+              );
+              return;
+            }
+            if (event.key === "Enter" && clampedActiveIndex >= 0) {
+              const target = flatSearchItems[clampedActiveIndex];
+              if (target) {
+                event.preventDefault();
+                void navigate(target.href);
+              }
+            }
           }}
           placeholder={t(m.searchWikiPlaceholder)}
           role="searchbox"
@@ -455,7 +559,10 @@ function WikiOverview({
           <button
             aria-label={t(m.clearSearch)}
             className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-            onClick={() => setQuery("")}
+            onClick={() => {
+              setQuery("");
+              setActiveResultIndex(-1);
+            }}
             type="button"
           >
             <Icon icon={Cancel01Icon} size={12} />
@@ -472,8 +579,20 @@ function WikiOverview({
               <p className="text-sm text-app-muted">
                 {t(m.noPagesMatch, { query: needle })}
               </p>
+              <span
+                className="inline-flex items-center gap-1 rounded-full border border-app-border bg-muted/60 px-2.5 py-0.5 text-xs text-app-muted"
+                role="status"
+              >
+                {searchModeBadge.isHybrid ? (
+                  <Icon className="shrink-0" icon={SparklesIcon} size={12} />
+                ) : null}
+                <span>{searchModeBadge.label}</span>
+              </span>
               <Button
-                onClick={() => setQuery("")}
+                onClick={() => {
+                  setQuery("");
+                  setActiveResultIndex(-1);
+                }}
                 size="compact"
                 tone="secondary"
               >
@@ -482,16 +601,34 @@ function WikiOverview({
             </div>
           ) : (
             <>
-              <p className="text-sm text-app-muted" role="status">
-                {t(m.searchMatchesAcross, {
-                  matches: t(m.searchMatchCount, { count: totalMatches }),
-                  collections: t(m.searchCollectionCount, {
-                    count: searchGroups.length,
-                  }),
-                })}
-              </p>
+              <div
+                className="flex flex-wrap items-center justify-between gap-2 text-sm text-app-muted"
+                role="status"
+              >
+                <span>
+                  {t(m.searchMatchesAcross, {
+                    matches: t(m.searchMatchCount, { count: totalMatches }),
+                    collections: t(m.searchCollectionCount, {
+                      count: searchGroups.length,
+                    }),
+                  })}
+                </span>
+                <span
+                  className={
+                    searchModeBadge.isHybrid
+                      ? "inline-flex items-center gap-1 rounded-full border border-app-border bg-accent/60 px-2.5 py-0.5 text-xs font-medium text-app-ink"
+                      : "inline-flex items-center gap-1 rounded-full border border-app-border bg-muted/60 px-2.5 py-0.5 text-xs font-medium text-app-muted"
+                  }
+                  data-wiki-search-mode={hybridSearch.mode}
+                >
+                  {searchModeBadge.isHybrid ? (
+                    <Icon className="shrink-0" icon={SparklesIcon} size={12} />
+                  ) : null}
+                  <span>{searchModeBadge.label}</span>
+                </span>
+              </div>
               {searchGroups.map((group) => (
-                <section aria-label={group.label} key={group.label}>
+                <section aria-label={group.label} key={group.collection}>
                   <h2 className="landing-section-title mb-3">
                     {group.label}
                     <span className="ml-2 inline-flex rounded-full bg-muted px-2 py-0.5 align-middle text-xs font-medium text-muted-foreground tabular-nums">
@@ -499,22 +636,58 @@ function WikiOverview({
                     </span>
                   </h2>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    {group.matches.map(({ entry, snippet }) => (
-                      <WikiEntryLink
-                        className="wiki-entity-card"
-                        documentPath={documentPath}
-                        entry={entry}
-                        key={entry.key}
-                        tenantId={tenantId}
-                      >
-                        <span className="block text-sm font-medium text-foreground">
-                          {entryName(entry)}
-                        </span>
-                        <span className="mt-1 block text-sm text-muted-foreground">
-                          {snippet ?? subtitle(entry)}
-                        </span>
-                      </WikiEntryLink>
-                    ))}
+                    {group.matches.map((item) => {
+                      const flatIndex = resultIndexByKey.get(item.key) ?? -1;
+                      const isActive =
+                        flatIndex >= 0 && flatIndex === clampedActiveIndex;
+                      return (
+                        <Link
+                          className={
+                            isActive
+                              ? "wiki-entity-card ring-2 ring-app-focus bg-accent/60"
+                              : "wiki-entity-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                          }
+                          data-active-result={isActive ? "true" : undefined}
+                          id={
+                            flatIndex >= 0
+                              ? `${searchResultsId}-item-${flatIndex}`
+                              : undefined
+                          }
+                          key={item.key}
+                          onMouseEnter={() => {
+                            if (flatIndex >= 0) setActiveResultIndex(flatIndex);
+                          }}
+                          to={item.href}
+                        >
+                          <div className="flex min-w-0 items-center justify-between gap-2">
+                            <span className="min-w-0 truncate text-sm font-medium text-foreground">
+                              {item.title}
+                            </span>
+                            {item.matchSource === "semantic" ||
+                            item.matchSource === "hybrid" ? (
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                                <Icon icon={SparklesIcon} size={11} />
+                                {t(
+                                  item.matchSource === "semantic"
+                                    ? m.semanticMatchBadge
+                                    : m.hybridMatchBadge,
+                                )}
+                              </span>
+                            ) : null}
+                          </div>
+                          {item.heading ? (
+                            <span className="mt-0.5 block truncate text-xs text-app-muted">
+                              {item.heading}
+                            </span>
+                          ) : null}
+                          {item.snippet ? (
+                            <span className="mt-1 line-clamp-2 text-sm text-muted-foreground">
+                              {item.snippet}
+                            </span>
+                          ) : null}
+                        </Link>
+                      );
+                    })}
                   </div>
                 </section>
               ))}

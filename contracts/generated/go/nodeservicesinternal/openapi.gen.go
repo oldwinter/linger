@@ -2048,6 +2048,84 @@ func (e PersonalKnowledgeSessionFactFactType) Valid() bool {
 	}
 }
 
+// Defines values for PersonalWikiRelatedMatchMode.
+const (
+	PersonalWikiRelatedMatchModeLexical  PersonalWikiRelatedMatchMode = "lexical"
+	PersonalWikiRelatedMatchModeSemantic PersonalWikiRelatedMatchMode = "semantic"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiRelatedMatchMode enum.
+func (e PersonalWikiRelatedMatchMode) Valid() bool {
+	switch e {
+	case PersonalWikiRelatedMatchModeLexical:
+		return true
+	case PersonalWikiRelatedMatchModeSemantic:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiRelatedMode.
+const (
+	PersonalWikiRelatedModeLexical     PersonalWikiRelatedMode = "lexical"
+	PersonalWikiRelatedModeSemantic    PersonalWikiRelatedMode = "semantic"
+	PersonalWikiRelatedModeUnavailable PersonalWikiRelatedMode = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiRelatedMode enum.
+func (e PersonalWikiRelatedMode) Valid() bool {
+	switch e {
+	case PersonalWikiRelatedModeLexical:
+		return true
+	case PersonalWikiRelatedModeSemantic:
+		return true
+	case PersonalWikiRelatedModeUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiSearchMatchSource.
+const (
+	PersonalWikiSearchMatchSourceHybrid   PersonalWikiSearchMatchSource = "hybrid"
+	PersonalWikiSearchMatchSourceLexical  PersonalWikiSearchMatchSource = "lexical"
+	PersonalWikiSearchMatchSourceSemantic PersonalWikiSearchMatchSource = "semantic"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiSearchMatchSource enum.
+func (e PersonalWikiSearchMatchSource) Valid() bool {
+	switch e {
+	case PersonalWikiSearchMatchSourceHybrid:
+		return true
+	case PersonalWikiSearchMatchSourceLexical:
+		return true
+	case PersonalWikiSearchMatchSourceSemantic:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiSearchMode.
+const (
+	PersonalWikiSearchModeHybrid  PersonalWikiSearchMode = "hybrid"
+	PersonalWikiSearchModeLexical PersonalWikiSearchMode = "lexical"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiSearchMode enum.
+func (e PersonalWikiSearchMode) Valid() bool {
+	switch e {
+	case PersonalWikiSearchModeHybrid:
+		return true
+	case PersonalWikiSearchModeLexical:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ProactiveMandateStrength.
 const (
 	Create            ProactiveMandateStrength = "create"
@@ -4093,6 +4171,85 @@ type PersonalKnowledgeSessionFact struct {
 // PersonalKnowledgeSessionFactFactType defines model for PersonalKnowledgeSessionFact.FactType.
 type PersonalKnowledgeSessionFactFactType string
 
+// PersonalWikiRelatedMatchMode defines model for PersonalWikiRelatedMatchMode.
+type PersonalWikiRelatedMatchMode string
+
+// PersonalWikiRelatedMode semantic when ranked by chunk embedding cosine similarity; lexical when degraded to PostgreSQL full-text similarity; unavailable when the target page is not yet indexed.
+type PersonalWikiRelatedMode string
+
+// PersonalWikiRelatedPage defines model for PersonalWikiRelatedPage.
+type PersonalWikiRelatedPage struct {
+	Collection string `json:"collection"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId *Id                          `json:"document_id,omitempty"`
+	MatchMode  PersonalWikiRelatedMatchMode `json:"match_mode"`
+	PageKey    string                       `json:"page_key"`
+	Similarity float32                      `json:"similarity"`
+	Summary    string                       `json:"summary"`
+	Title      string                       `json:"title"`
+}
+
+// PersonalWikiRelatedRequest defines model for PersonalWikiRelatedRequest.
+type PersonalWikiRelatedRequest struct {
+	DocumentId      *AgentId  `json:"document_id,omitempty"`
+	ExcludePageKeys *[]string `json:"exclude_page_keys,omitempty"`
+	Limit           *int      `json:"limit,omitempty"`
+	OwnerActorId    AgentId   `json:"owner_actor_id"`
+	PageKey         *string   `json:"page_key,omitempty"`
+	TenantId        AgentId   `json:"tenant_id"`
+}
+
+// PersonalWikiRelatedResponse defines model for PersonalWikiRelatedResponse.
+type PersonalWikiRelatedResponse struct {
+	Items []PersonalWikiRelatedPage `json:"items"`
+
+	// Mode semantic when ranked by chunk embedding cosine similarity; lexical when degraded to PostgreSQL full-text similarity; unavailable when the target page is not yet indexed.
+	Mode          PersonalWikiRelatedMode `json:"mode"`
+	SourcePageKey *string                 `json:"source_page_key,omitempty"`
+}
+
+// PersonalWikiSearchHit defines model for PersonalWikiSearchHit.
+type PersonalWikiSearchHit struct {
+	Collection string `json:"collection"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId *Id     `json:"document_id,omitempty"`
+	Heading    *string `json:"heading,omitempty"`
+
+	// MatchSource Which retrieval signal surfaced this Wiki page: hybrid (both lexical and semantic), semantic (vector similarity only), or lexical (keyword only).
+	MatchSource PersonalWikiSearchMatchSource `json:"match_source"`
+	PageKey     string                        `json:"page_key"`
+	Score       float32                       `json:"score"`
+	Snippet     string                        `json:"snippet"`
+	Title       string                        `json:"title"`
+}
+
+// PersonalWikiSearchMatchSource Which retrieval signal surfaced this Wiki page: hybrid (both lexical and semantic), semantic (vector similarity only), or lexical (keyword only).
+type PersonalWikiSearchMatchSource string
+
+// PersonalWikiSearchMode hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
+type PersonalWikiSearchMode string
+
+// PersonalWikiSearchRequest defines model for PersonalWikiSearchRequest.
+type PersonalWikiSearchRequest struct {
+	Collection   *string `json:"collection,omitempty"`
+	Limit        *int    `json:"limit,omitempty"`
+	OwnerActorId AgentId `json:"owner_actor_id"`
+	Query        string  `json:"query"`
+	TenantId     AgentId `json:"tenant_id"`
+}
+
+// PersonalWikiSearchResponse defines model for PersonalWikiSearchResponse.
+type PersonalWikiSearchResponse struct {
+	Items     []PersonalWikiSearchHit `json:"items"`
+	LatencyMs int                     `json:"latency_ms"`
+
+	// Mode hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
+	Mode     PersonalWikiSearchMode `json:"mode"`
+	Reranked bool                   `json:"reranked"`
+}
+
 // PocketNoteTrackingRefreshRequest defines model for PocketNoteTrackingRefreshRequest.
 type PocketNoteTrackingRefreshRequest struct {
 	// Date The Pocket Note day in TeamHub's local time zone.
@@ -4910,6 +5067,12 @@ type TranscribeLocalAsrJSONRequestBody = LocalAsrTranscribeRequest
 
 // GenerateWikiRefreshCandidatesJSONRequestBody defines body for GenerateWikiRefreshCandidates for application/json ContentType.
 type GenerateWikiRefreshCandidatesJSONRequestBody = WikiRefreshCandidateGenerationRequest
+
+// GetRelatedPersonalWikiPagesJSONRequestBody defines body for GetRelatedPersonalWikiPages for application/json ContentType.
+type GetRelatedPersonalWikiPagesJSONRequestBody = PersonalWikiRelatedRequest
+
+// SearchPersonalWikiJSONRequestBody defines body for SearchPersonalWiki for application/json ContentType.
+type SearchPersonalWikiJSONRequestBody = PersonalWikiSearchRequest
 
 // ReadAgentDebugContextHistoryJSONRequestBody defines body for ReadAgentDebugContextHistory for application/json ContentType.
 type ReadAgentDebugContextHistoryJSONRequestBody = AgentDebugHistoryRequest
@@ -6503,6 +6666,16 @@ type ClientInterface interface {
 
 	GenerateWikiRefreshCandidates(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetRelatedPersonalWikiPagesWithBody request with any body
+	GetRelatedPersonalWikiPagesWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	GetRelatedPersonalWikiPages(ctx context.Context, body GetRelatedPersonalWikiPagesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// SearchPersonalWikiWithBody request with any body
+	SearchPersonalWikiWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	SearchPersonalWiki(ctx context.Context, body SearchPersonalWikiJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetLlmWikiReadiness request
 	GetLlmWikiReadiness(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -7443,6 +7616,54 @@ func (c *Client) GenerateWikiRefreshCandidatesWithBody(ctx context.Context, wiki
 
 func (c *Client) GenerateWikiRefreshCandidates(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGenerateWikiRefreshCandidatesRequest(c.Server, wikiRefreshId, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) GetRelatedPersonalWikiPagesWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetRelatedPersonalWikiPagesRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) GetRelatedPersonalWikiPages(ctx context.Context, body GetRelatedPersonalWikiPagesJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetRelatedPersonalWikiPagesRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) SearchPersonalWikiWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewSearchPersonalWikiRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) SearchPersonalWiki(ctx context.Context, body SearchPersonalWikiJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewSearchPersonalWikiRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -9825,6 +10046,86 @@ func NewGenerateWikiRefreshCandidatesRequestWithBody(server string, wikiRefreshI
 	return req, nil
 }
 
+// NewGetRelatedPersonalWikiPagesRequest calls the generic GetRelatedPersonalWikiPages builder with application/json body
+func NewGetRelatedPersonalWikiPagesRequest(server string, body GetRelatedPersonalWikiPagesJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewGetRelatedPersonalWikiPagesRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewGetRelatedPersonalWikiPagesRequestWithBody generates requests for GetRelatedPersonalWikiPages with any type of body
+func NewGetRelatedPersonalWikiPagesRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/internal/v1/wiki/related")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewSearchPersonalWikiRequest calls the generic SearchPersonalWiki builder with application/json body
+func NewSearchPersonalWikiRequest(server string, body SearchPersonalWikiJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewSearchPersonalWikiRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewSearchPersonalWikiRequestWithBody generates requests for SearchPersonalWiki with any type of body
+func NewSearchPersonalWikiRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/internal/v1/wiki/search")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
 // NewGetLlmWikiReadinessRequest generates requests for GetLlmWikiReadiness
 func NewGetLlmWikiReadinessRequest(server string) (*http.Request, error) {
 	var err error
@@ -11820,6 +12121,16 @@ type ClientWithResponsesInterface interface {
 
 	GenerateWikiRefreshCandidatesWithResponse(ctx context.Context, wikiRefreshId TeamHubId, body GenerateWikiRefreshCandidatesJSONRequestBody, reqEditors ...RequestEditorFn) (*GenerateWikiRefreshCandidatesResponse, error)
 
+	// GetRelatedPersonalWikiPagesWithBodyWithResponse request with any body
+	GetRelatedPersonalWikiPagesWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GetRelatedPersonalWikiPagesResponse, error)
+
+	GetRelatedPersonalWikiPagesWithResponse(ctx context.Context, body GetRelatedPersonalWikiPagesJSONRequestBody, reqEditors ...RequestEditorFn) (*GetRelatedPersonalWikiPagesResponse, error)
+
+	// SearchPersonalWikiWithBodyWithResponse request with any body
+	SearchPersonalWikiWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SearchPersonalWikiResponse, error)
+
+	SearchPersonalWikiWithResponse(ctx context.Context, body SearchPersonalWikiJSONRequestBody, reqEditors ...RequestEditorFn) (*SearchPersonalWikiResponse, error)
+
 	// GetLlmWikiReadinessWithResponse request
 	GetLlmWikiReadinessWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetLlmWikiReadinessResponse, error)
 
@@ -13209,6 +13520,72 @@ func (r GenerateWikiRefreshCandidatesResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r GenerateWikiRefreshCandidatesResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type GetRelatedPersonalWikiPagesResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *PersonalWikiRelatedResponse
+	JSON400      *MemoryError
+	JSON401      *MemoryError
+	JSON503      *MemoryError
+}
+
+// Status returns HTTPResponse.Status
+func (r GetRelatedPersonalWikiPagesResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetRelatedPersonalWikiPagesResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetRelatedPersonalWikiPagesResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+type SearchPersonalWikiResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON200      *PersonalWikiSearchResponse
+	JSON400      *MemoryError
+	JSON401      *MemoryError
+	JSON503      *MemoryError
+}
+
+// Status returns HTTPResponse.Status
+func (r SearchPersonalWikiResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r SearchPersonalWikiResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r SearchPersonalWikiResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -15013,6 +15390,40 @@ func (c *ClientWithResponses) GenerateWikiRefreshCandidatesWithResponse(ctx cont
 		return nil, err
 	}
 	return ParseGenerateWikiRefreshCandidatesResponse(rsp)
+}
+
+// GetRelatedPersonalWikiPagesWithBodyWithResponse request with arbitrary body returning *GetRelatedPersonalWikiPagesResponse
+func (c *ClientWithResponses) GetRelatedPersonalWikiPagesWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*GetRelatedPersonalWikiPagesResponse, error) {
+	rsp, err := c.GetRelatedPersonalWikiPagesWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetRelatedPersonalWikiPagesResponse(rsp)
+}
+
+func (c *ClientWithResponses) GetRelatedPersonalWikiPagesWithResponse(ctx context.Context, body GetRelatedPersonalWikiPagesJSONRequestBody, reqEditors ...RequestEditorFn) (*GetRelatedPersonalWikiPagesResponse, error) {
+	rsp, err := c.GetRelatedPersonalWikiPages(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetRelatedPersonalWikiPagesResponse(rsp)
+}
+
+// SearchPersonalWikiWithBodyWithResponse request with arbitrary body returning *SearchPersonalWikiResponse
+func (c *ClientWithResponses) SearchPersonalWikiWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SearchPersonalWikiResponse, error) {
+	rsp, err := c.SearchPersonalWikiWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSearchPersonalWikiResponse(rsp)
+}
+
+func (c *ClientWithResponses) SearchPersonalWikiWithResponse(ctx context.Context, body SearchPersonalWikiJSONRequestBody, reqEditors ...RequestEditorFn) (*SearchPersonalWikiResponse, error) {
+	rsp, err := c.SearchPersonalWiki(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSearchPersonalWikiResponse(rsp)
 }
 
 // GetLlmWikiReadinessWithResponse request returning *GetLlmWikiReadinessResponse
@@ -17042,6 +17453,100 @@ func ParseGenerateWikiRefreshCandidatesResponse(rsp *http.Response) (*GenerateWi
 
 	case rsp.StatusCode == 200:
 		// Content-type (application/x-ndjson) unsupported
+
+	}
+
+	return response, nil
+}
+
+// ParseGetRelatedPersonalWikiPagesResponse parses an HTTP response from a GetRelatedPersonalWikiPagesWithResponse call
+func ParseGetRelatedPersonalWikiPagesResponse(rsp *http.Response) (*GetRelatedPersonalWikiPagesResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetRelatedPersonalWikiPagesResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PersonalWikiRelatedResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseSearchPersonalWikiResponse parses an HTTP response from a SearchPersonalWikiWithResponse call
+func ParseSearchPersonalWikiResponse(rsp *http.Response) (*SearchPersonalWikiResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &SearchPersonalWikiResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PersonalWikiSearchResponse
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest MemoryError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
 
 	}
 

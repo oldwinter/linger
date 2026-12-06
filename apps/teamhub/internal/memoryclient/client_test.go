@@ -157,3 +157,60 @@ func TestClientNeverFollowsARedirectWithItsToken(t *testing.T) {
 		t.Fatalf("status=%d err=%v", status, err)
 	}
 }
+
+func TestClientSearchesPersonalWikiAndReadsRelatedPages(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer wiki-token" {
+			t.Errorf("unexpected authorization header: %q", r.Header.Get("Authorization"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/internal/v1/wiki/search":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body["tenant_id"] != "tenant_acme" || body["owner_actor_id"] != "actor_alice" || body["query"] != "memory budget" || body["collection"] != "decisions" {
+				t.Fatalf("unexpected search body: %+v", body)
+			}
+			_, _ = w.Write([]byte(`{"mode":"hybrid","reranked":true,"latency_ms":24,"items":[{"page_key":"decisions/adr-001.md","document_id":"doc_adr_1","collection":"decisions","title":"ADR-001","snippet":"24 GB Mac budget","score":0.93,"match_source":"semantic"}]}`))
+		case "/internal/v1/wiki/related":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body["document_id"] != "doc_atlas" || body["page_key"] != "projects/atlas" {
+				t.Fatalf("unexpected related body: %+v", body)
+			}
+			_, _ = w.Write([]byte(`{"mode":"semantic","source_page_key":"projects/atlas.md","items":[{"page_key":"topics/omlx.md","document_id":"doc_omlx","collection":"topics","title":"oMLX Tuning","summary":"Shared unified memory constraints","similarity":0.84,"match_mode":"semantic"}]}`))
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL, "wiki-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	collection := "decisions"
+	limit := 10
+	searchResp, err := client.SearchPersonalWiki(t.Context(), "tenant_acme", "actor_alice", "memory budget", &collection, &limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if searchResp.Mode != "hybrid" || !searchResp.Reranked || len(searchResp.Items) != 1 || searchResp.Items[0].PageKey != "decisions/adr-001.md" {
+		t.Fatalf("unexpected search response: %+v", searchResp)
+	}
+
+	docID := "doc_atlas"
+	pageKey := "projects/atlas"
+	relLimit := 5
+	relatedResp, err := client.GetRelatedPersonalWikiPages(t.Context(), "tenant_acme", "actor_alice", &docID, &pageKey, []string{"contacts/maya"}, &relLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if relatedResp.Mode != "semantic" || len(relatedResp.Items) != 1 || relatedResp.Items[0].PageKey != "topics/omlx.md" {
+		t.Fatalf("unexpected related response: %+v", relatedResp)
+	}
+}

@@ -21,6 +21,8 @@ import (
 const (
 	// Web reads answer within a page load.
 	proxyTimeout = 10 * time.Second
+	// Interactive Wiki search and related-page queries stay tightly bounded.
+	wikiSearchTimeout = 5 * time.Second
 	// Memory indexes the published Wiki before it answers.
 	updateTimeout = 15 * time.Minute
 	// Memory asks the model a few times before Tracking Items follow a Pocket Note.
@@ -40,6 +42,12 @@ type MemoryEntry = nodeservicesinternal.MemoryEntry
 
 // MemoryEntryPage is one page of Personal Memory entries.
 type MemoryEntryPage = nodeservicesinternal.MemoryEntryPage
+
+// PersonalWikiSearchResponse is the hybrid/lexical Wiki search answer from Memory.
+type PersonalWikiSearchResponse = nodeservicesinternal.PersonalWikiSearchResponse
+
+// PersonalWikiRelatedResponse is the Top-K related Wiki pages answer from Memory.
+type PersonalWikiRelatedResponse = nodeservicesinternal.PersonalWikiRelatedResponse
 
 type Client struct {
 	api *nodeservicesinternal.ClientWithResponses
@@ -224,6 +232,78 @@ func (c *Client) GetPersonalMemoryEntry(
 	default:
 		return MemoryEntry{}, fmt.Errorf("Memory entry returned HTTP %d", response.StatusCode())
 	}
+}
+
+// SearchPersonalWiki runs hybrid semantic + lexical search across the Human's
+// published Personal Wiki pages in Memory, degrading cleanly to lexical mode
+// when local embeddings are offline.
+func (c *Client) SearchPersonalWiki(
+	ctx context.Context,
+	tenantID string,
+	ownerActorID string,
+	query string,
+	collection *string,
+	limit *int,
+) (PersonalWikiSearchResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, wikiSearchTimeout)
+	defer cancel()
+	request := nodeservicesinternal.PersonalWikiSearchRequest{
+		TenantId:     tenantID,
+		OwnerActorId: ownerActorID,
+		Query:        query,
+		Collection:   collection,
+		Limit:        limit,
+	}
+	response, err := c.api.SearchPersonalWikiWithResponse(ctx, request)
+	if err != nil {
+		return PersonalWikiSearchResponse{}, fmt.Errorf("search personal Wiki: %w", err)
+	}
+	if response.StatusCode() != http.StatusOK {
+		return PersonalWikiSearchResponse{}, fmt.Errorf("Memory Wiki search returned HTTP %d", response.StatusCode())
+	}
+	if response.JSON200 == nil {
+		return PersonalWikiSearchResponse{}, errors.New("Memory Wiki search response was empty")
+	}
+	return *response.JSON200, nil
+}
+
+// GetRelatedPersonalWikiPages recommends Top-K implicit semantically (or
+// lexically) related published Wiki pages for one target page.
+func (c *Client) GetRelatedPersonalWikiPages(
+	ctx context.Context,
+	tenantID string,
+	ownerActorID string,
+	documentID *string,
+	pageKey *string,
+	excludePageKeys []string,
+	limit *int,
+) (PersonalWikiRelatedResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, wikiSearchTimeout)
+	defer cancel()
+	var excludes *[]string
+	if len(excludePageKeys) > 0 {
+		copied := append([]string(nil), excludePageKeys...)
+		excludes = &copied
+	}
+	request := nodeservicesinternal.PersonalWikiRelatedRequest{
+		TenantId:        tenantID,
+		OwnerActorId:    ownerActorID,
+		DocumentId:      documentID,
+		PageKey:         pageKey,
+		ExcludePageKeys: excludes,
+		Limit:           limit,
+	}
+	response, err := c.api.GetRelatedPersonalWikiPagesWithResponse(ctx, request)
+	if err != nil {
+		return PersonalWikiRelatedResponse{}, fmt.Errorf("list related personal Wiki pages: %w", err)
+	}
+	if response.StatusCode() != http.StatusOK {
+		return PersonalWikiRelatedResponse{}, fmt.Errorf("Memory Wiki related pages returned HTTP %d", response.StatusCode())
+	}
+	if response.JSON200 == nil {
+		return PersonalWikiRelatedResponse{}, errors.New("Memory Wiki related pages response was empty")
+	}
+	return *response.JSON200, nil
 }
 
 // Knowledge forwards one Agent knowledge request that TeamHub has already

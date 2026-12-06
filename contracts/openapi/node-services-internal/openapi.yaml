@@ -1144,6 +1144,60 @@ paths:
           $ref: "#/components/responses/MemoryError"
       security:
         - memoryBearer: []
+  /internal/v1/wiki/search:
+    post:
+      operationId: searchPersonalWiki
+      summary: Search published Personal Wiki pages with hybrid semantic and lexical retrieval.
+      x-deadline-ms: 5000
+      x-max-request-body-bytes: 16384
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PersonalWikiSearchRequest"
+      responses:
+        "200":
+          description: Ranked Wiki pages, snippets, scores, and retrieval mode.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/personal-wiki.yaml#/components/schemas/PersonalWikiSearchResponse
+        "400":
+          $ref: "#/components/responses/MemoryError"
+        "401":
+          $ref: "#/components/responses/MemoryError"
+        "503":
+          $ref: "#/components/responses/MemoryError"
+      security:
+        - memoryBearer: []
+  /internal/v1/wiki/related:
+    post:
+      operationId: getRelatedPersonalWikiPages
+      summary: Recommend Top-K semantically similar published Personal Wiki pages for a target page.
+      x-deadline-ms: 5000
+      x-max-request-body-bytes: 16384
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PersonalWikiRelatedRequest"
+      responses:
+        "200":
+          description: Top-K semantically or lexically related Wiki pages.
+          content:
+            application/json:
+              schema:
+                $ref: ../components/personal-wiki.yaml#/components/schemas/PersonalWikiRelatedResponse
+        "400":
+          $ref: "#/components/responses/MemoryError"
+        "401":
+          $ref: "#/components/responses/MemoryError"
+        "503":
+          $ref: "#/components/responses/MemoryError"
+      security:
+        - memoryBearer: []
   /internal/v1/published-wiki-graph-updates:
     post:
       operationId: updateGraphForPublishedWiki
@@ -2318,6 +2372,57 @@ components:
           $ref: "#/components/schemas/AgentId"
         tenant_id:
           $ref: "#/components/schemas/AgentId"
+    PersonalWikiSearchRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - owner_actor_id
+        - tenant_id
+        - query
+      properties:
+        owner_actor_id:
+          $ref: "#/components/schemas/AgentId"
+        tenant_id:
+          $ref: "#/components/schemas/AgentId"
+        query:
+          type: string
+          minLength: 1
+          maxLength: 500
+        collection:
+          type: string
+          pattern: ^[a-z0-9][a-z0-9_-]{0,63}$
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 50
+    PersonalWikiRelatedRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - owner_actor_id
+        - tenant_id
+      properties:
+        owner_actor_id:
+          $ref: "#/components/schemas/AgentId"
+        tenant_id:
+          $ref: "#/components/schemas/AgentId"
+        document_id:
+          $ref: "#/components/schemas/AgentId"
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        exclude_page_keys:
+          type: array
+          maxItems: 200
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 20
     PersonalKnowledgeQueryRequest:
       type: object
       additionalProperties: false

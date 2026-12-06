@@ -73,3 +73,129 @@ components:
           $ref: "./common.yaml#/components/schemas/Timestamp"
         updated_at:
           $ref: "./common.yaml#/components/schemas/Timestamp"
+    PersonalWikiSearchMode:
+      type: string
+      description: >-
+        hybrid when local semantic vector retrieval or reranking contributed to
+        the ranking; lexical when search fell back to PostgreSQL keyword matching.
+      enum: [hybrid, lexical]
+    PersonalWikiSearchMatchSource:
+      type: string
+      description: >-
+        Which retrieval signal surfaced this Wiki page: hybrid (both lexical and
+        semantic), semantic (vector similarity only), or lexical (keyword only).
+      enum: [hybrid, semantic, lexical]
+    PersonalWikiSearchHit:
+      type: object
+      additionalProperties: false
+      required:
+        - page_key
+        - collection
+        - title
+        - snippet
+        - score
+        - match_source
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+        title:
+          type: string
+          minLength: 1
+          maxLength: 512
+        snippet:
+          type: string
+          maxLength: 500
+        heading:
+          type: string
+          maxLength: 256
+        score:
+          type: number
+          minimum: 0
+          maximum: 1
+        match_source:
+          $ref: "#/components/schemas/PersonalWikiSearchMatchSource"
+    PersonalWikiSearchResponse:
+      type: object
+      additionalProperties: false
+      required: [mode, reranked, latency_ms, items]
+      properties:
+        mode:
+          $ref: "#/components/schemas/PersonalWikiSearchMode"
+        reranked:
+          type: boolean
+        latency_ms:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: "#/components/schemas/PersonalWikiSearchHit"
+    PersonalWikiRelatedMode:
+      type: string
+      description: >-
+        semantic when ranked by chunk embedding cosine similarity; lexical when
+        degraded to PostgreSQL full-text similarity; unavailable when the target
+        page is not yet indexed.
+      enum: [semantic, lexical, unavailable]
+    PersonalWikiRelatedMatchMode:
+      type: string
+      enum: [semantic, lexical]
+    PersonalWikiRelatedPage:
+      type: object
+      additionalProperties: false
+      required:
+        - page_key
+        - collection
+        - title
+        - summary
+        - similarity
+        - match_mode
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        document_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        collection:
+          type: string
+          minLength: 1
+          maxLength: 64
+        title:
+          type: string
+          minLength: 1
+          maxLength: 512
+        summary:
+          type: string
+          maxLength: 500
+        similarity:
+          type: number
+          minimum: 0
+          maximum: 1
+        match_mode:
+          $ref: "#/components/schemas/PersonalWikiRelatedMatchMode"
+    PersonalWikiRelatedResponse:
+      type: object
+      additionalProperties: false
+      required: [mode, items]
+      properties:
+        mode:
+          $ref: "#/components/schemas/PersonalWikiRelatedMode"
+        source_page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        items:
+          type: array
+          maxItems: 20
+          items:
+            $ref: "#/components/schemas/PersonalWikiRelatedPage"

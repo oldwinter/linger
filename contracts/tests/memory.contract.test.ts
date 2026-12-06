@@ -74,6 +74,8 @@ const memoryOperations = [
     "post",
     "getPersonalKnowledgeGraphVisualization",
   ],
+  ["/internal/v1/wiki/search", "post", "searchPersonalWiki"],
+  ["/internal/v1/wiki/related", "post", "getRelatedPersonalWikiPages"],
   [
     "/internal/v1/published-wiki-graph-updates",
     "post",

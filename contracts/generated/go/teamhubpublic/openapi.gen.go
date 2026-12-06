@@ -5279,6 +5279,84 @@ func (e PersonalWikiRefreshOutcome) Valid() bool {
 	}
 }
 
+// Defines values for PersonalWikiRelatedMatchMode.
+const (
+	PersonalWikiRelatedMatchModeLexical  PersonalWikiRelatedMatchMode = "lexical"
+	PersonalWikiRelatedMatchModeSemantic PersonalWikiRelatedMatchMode = "semantic"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiRelatedMatchMode enum.
+func (e PersonalWikiRelatedMatchMode) Valid() bool {
+	switch e {
+	case PersonalWikiRelatedMatchModeLexical:
+		return true
+	case PersonalWikiRelatedMatchModeSemantic:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiRelatedMode.
+const (
+	PersonalWikiRelatedModeLexical     PersonalWikiRelatedMode = "lexical"
+	PersonalWikiRelatedModeSemantic    PersonalWikiRelatedMode = "semantic"
+	PersonalWikiRelatedModeUnavailable PersonalWikiRelatedMode = "unavailable"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiRelatedMode enum.
+func (e PersonalWikiRelatedMode) Valid() bool {
+	switch e {
+	case PersonalWikiRelatedModeLexical:
+		return true
+	case PersonalWikiRelatedModeSemantic:
+		return true
+	case PersonalWikiRelatedModeUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiSearchMatchSource.
+const (
+	PersonalWikiSearchMatchSourceHybrid   PersonalWikiSearchMatchSource = "hybrid"
+	PersonalWikiSearchMatchSourceLexical  PersonalWikiSearchMatchSource = "lexical"
+	PersonalWikiSearchMatchSourceSemantic PersonalWikiSearchMatchSource = "semantic"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiSearchMatchSource enum.
+func (e PersonalWikiSearchMatchSource) Valid() bool {
+	switch e {
+	case PersonalWikiSearchMatchSourceHybrid:
+		return true
+	case PersonalWikiSearchMatchSourceLexical:
+		return true
+	case PersonalWikiSearchMatchSourceSemantic:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PersonalWikiSearchMode.
+const (
+	PersonalWikiSearchModeHybrid  PersonalWikiSearchMode = "hybrid"
+	PersonalWikiSearchModeLexical PersonalWikiSearchMode = "lexical"
+)
+
+// Valid indicates whether the value is a known member of the PersonalWikiSearchMode enum.
+func (e PersonalWikiSearchMode) Valid() bool {
+	switch e {
+	case PersonalWikiSearchModeHybrid:
+		return true
+	case PersonalWikiSearchModeLexical:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for PersonalWikiState.
 const (
 	PersonalWikiStateFailed     PersonalWikiState = "failed"
@@ -14235,6 +14313,66 @@ type PersonalWikiRefreshRequest struct {
 	Date *openapi_types.Date `json:"date,omitempty"`
 }
 
+// PersonalWikiRelatedMatchMode defines model for PersonalWikiRelatedMatchMode.
+type PersonalWikiRelatedMatchMode string
+
+// PersonalWikiRelatedMode semantic when ranked by chunk embedding cosine similarity; lexical when degraded to PostgreSQL full-text similarity; unavailable when the target page is not yet indexed.
+type PersonalWikiRelatedMode string
+
+// PersonalWikiRelatedPage defines model for PersonalWikiRelatedPage.
+type PersonalWikiRelatedPage struct {
+	Collection string `json:"collection"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId *Id                          `json:"document_id,omitempty"`
+	MatchMode  PersonalWikiRelatedMatchMode `json:"match_mode"`
+	PageKey    string                       `json:"page_key"`
+	Similarity float32                      `json:"similarity"`
+	Summary    string                       `json:"summary"`
+	Title      string                       `json:"title"`
+}
+
+// PersonalWikiRelatedResponse defines model for PersonalWikiRelatedResponse.
+type PersonalWikiRelatedResponse struct {
+	Items []PersonalWikiRelatedPage `json:"items"`
+
+	// Mode semantic when ranked by chunk embedding cosine similarity; lexical when degraded to PostgreSQL full-text similarity; unavailable when the target page is not yet indexed.
+	Mode          PersonalWikiRelatedMode `json:"mode"`
+	SourcePageKey *string                 `json:"source_page_key,omitempty"`
+}
+
+// PersonalWikiSearchHit defines model for PersonalWikiSearchHit.
+type PersonalWikiSearchHit struct {
+	Collection string `json:"collection"`
+
+	// DocumentId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	DocumentId *Id     `json:"document_id,omitempty"`
+	Heading    *string `json:"heading,omitempty"`
+
+	// MatchSource Which retrieval signal surfaced this Wiki page: hybrid (both lexical and semantic), semantic (vector similarity only), or lexical (keyword only).
+	MatchSource PersonalWikiSearchMatchSource `json:"match_source"`
+	PageKey     string                        `json:"page_key"`
+	Score       float32                       `json:"score"`
+	Snippet     string                        `json:"snippet"`
+	Title       string                        `json:"title"`
+}
+
+// PersonalWikiSearchMatchSource Which retrieval signal surfaced this Wiki page: hybrid (both lexical and semantic), semantic (vector similarity only), or lexical (keyword only).
+type PersonalWikiSearchMatchSource string
+
+// PersonalWikiSearchMode hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
+type PersonalWikiSearchMode string
+
+// PersonalWikiSearchResponse defines model for PersonalWikiSearchResponse.
+type PersonalWikiSearchResponse struct {
+	Items     []PersonalWikiSearchHit `json:"items"`
+	LatencyMs int                     `json:"latency_ms"`
+
+	// Mode hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
+	Mode     PersonalWikiSearchMode `json:"mode"`
+	Reranked bool                   `json:"reranked"`
+}
+
 // PersonalWikiState refreshing while a refresh runs or its follow-up is queued; failed when the latest refresh failed or conflicted.
 type PersonalWikiState string
 
@@ -18227,9 +18365,33 @@ type UploadPersonalWikiDocumentParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// ListRelatedPersonalWikiPagesParams defines parameters for ListRelatedPersonalWikiPages.
+type ListRelatedPersonalWikiPagesParams struct {
+	// PageKey Optional normalized Wiki page key hint for the target Document.
+	PageKey *string `form:"page_key,omitempty" json:"page_key,omitempty"`
+
+	// Exclude Optional comma-separated Wiki page keys already linked explicitly.
+	Exclude *string `form:"exclude,omitempty" json:"exclude,omitempty"`
+
+	// Limit Maximum number of related pages to return (default 5).
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
 // GetPersonalWikiPreviewParams defines parameters for GetPersonalWikiPreview.
 type GetPersonalWikiPreviewParams struct {
 	RefreshId string `form:"refresh_id" json:"refresh_id"`
+}
+
+// SearchPersonalWikiParams defines parameters for SearchPersonalWiki.
+type SearchPersonalWikiParams struct {
+	// Q Search query string, trimmed before matching.
+	Q string `form:"q" json:"q"`
+
+	// Collection Optional collection slug (built-in or custom) to narrow matches.
+	Collection *string `form:"collection,omitempty" json:"collection,omitempty"`
+
+	// Limit Maximum number of Wiki page hits to return (default 20).
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
 
 // ListRoomsParams defines parameters for ListRooms.

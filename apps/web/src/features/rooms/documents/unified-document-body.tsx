@@ -162,6 +162,7 @@ export function UnifiedDocumentBody({
           />
           <WikiConnectionsPanel
             className="room-document-layout room-document-layout--knowledge mx-auto"
+            documentId={document.id}
             pageKey={wikiPageKey(wikiPagePath(document))}
             tenantId={model.tenantId}
           />

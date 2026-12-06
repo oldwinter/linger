@@ -598,6 +598,40 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/internal/v1/wiki/search": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Search published Personal Wiki pages with hybrid semantic and lexical retrieval. */
+    post: operations["searchPersonalWiki"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/internal/v1/wiki/related": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Recommend Top-K semantically similar published Personal Wiki pages for a target page. */
+    post: operations["getRelatedPersonalWikiPages"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/internal/v1/published-wiki-graph-updates": {
     parameters: {
       query?: never;
@@ -1504,6 +1538,21 @@ export interface components {
     PersonalKnowledgeGraphVisualizationRequest: {
       owner_actor_id: components["schemas"]["AgentId"];
       tenant_id: components["schemas"]["AgentId"];
+    };
+    PersonalWikiSearchRequest: {
+      owner_actor_id: components["schemas"]["AgentId"];
+      tenant_id: components["schemas"]["AgentId"];
+      query: string;
+      collection?: string;
+      limit?: number;
+    };
+    PersonalWikiRelatedRequest: {
+      owner_actor_id: components["schemas"]["AgentId"];
+      tenant_id: components["schemas"]["AgentId"];
+      document_id?: components["schemas"]["AgentId"];
+      page_key?: string;
+      exclude_page_keys?: string[];
+      limit?: number;
     };
     PersonalKnowledgeQueryRequest: {
       agent_id: components["schemas"]["AgentId"];
@@ -3065,6 +3114,53 @@ export interface components {
       run_id: components["schemas"]["Id"];
       /** @enum {string} */
       status: "cancel_requested" | "canceled" | "already_terminal";
+    };
+    /**
+     * @description hybrid when local semantic vector retrieval or reranking contributed to the ranking; lexical when search fell back to PostgreSQL keyword matching.
+     * @enum {string}
+     */
+    PersonalWikiSearchMode: "hybrid" | "lexical";
+    /**
+     * @description Which retrieval signal surfaced this Wiki page: hybrid (both lexical and semantic), semantic (vector similarity only), or lexical (keyword only).
+     * @enum {string}
+     */
+    PersonalWikiSearchMatchSource: "hybrid" | "semantic" | "lexical";
+    PersonalWikiSearchHit: {
+      page_key: string;
+      document_id?: components["schemas"]["Id"];
+      collection: string;
+      title: string;
+      snippet: string;
+      heading?: string;
+      score: number;
+      match_source: components["schemas"]["PersonalWikiSearchMatchSource"];
+    };
+    PersonalWikiSearchResponse: {
+      mode: components["schemas"]["PersonalWikiSearchMode"];
+      reranked: boolean;
+      latency_ms: number;
+      items: components["schemas"]["PersonalWikiSearchHit"][];
+    };
+    /**
+     * @description semantic when ranked by chunk embedding cosine similarity; lexical when degraded to PostgreSQL full-text similarity; unavailable when the target page is not yet indexed.
+     * @enum {string}
+     */
+    PersonalWikiRelatedMode: "semantic" | "lexical" | "unavailable";
+    /** @enum {string} */
+    PersonalWikiRelatedMatchMode: "semantic" | "lexical";
+    PersonalWikiRelatedPage: {
+      page_key: string;
+      document_id?: components["schemas"]["Id"];
+      collection: string;
+      title: string;
+      summary: string;
+      similarity: number;
+      match_mode: components["schemas"]["PersonalWikiRelatedMatchMode"];
+    };
+    PersonalWikiRelatedResponse: {
+      mode: components["schemas"]["PersonalWikiRelatedMode"];
+      source_page_key?: string;
+      items: components["schemas"]["PersonalWikiRelatedPage"][];
     };
     /** @description Opaque, case-sensitive TeamHub identifier. */
     DocumentInternalId: string;
@@ -4702,6 +4798,60 @@ export interface operations {
       400: components["responses"]["MemoryError"];
       401: components["responses"]["MemoryError"];
       404: components["responses"]["MemoryError"];
+      503: components["responses"]["MemoryError"];
+    };
+  };
+  searchPersonalWiki: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PersonalWikiSearchRequest"];
+      };
+    };
+    responses: {
+      /** @description Ranked Wiki pages, snippets, scores, and retrieval mode. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiSearchResponse"];
+        };
+      };
+      400: components["responses"]["MemoryError"];
+      401: components["responses"]["MemoryError"];
+      503: components["responses"]["MemoryError"];
+    };
+  };
+  getRelatedPersonalWikiPages: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PersonalWikiRelatedRequest"];
+      };
+    };
+    responses: {
+      /** @description Top-K semantically or lexically related Wiki pages. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["PersonalWikiRelatedResponse"];
+        };
+      };
+      400: components["responses"]["MemoryError"];
+      401: components["responses"]["MemoryError"];
       503: components["responses"]["MemoryError"];
     };
   };
