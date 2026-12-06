@@ -1,6 +1,6 @@
 // Package components provides narrow-screen-safe (320px-430px), accessible
-// mobile UI primitives crafted in LingerX Mobile v2's Grok/Muse/Hark-inspired
-// spatial surface and high-contrast monochrome pill design language.
+// mobile UI primitives crafted in LingerX Mobile V3's Swiss Ceramic Light and
+// Obsidian Ceramic Dark design language with Architectural Cobalt accents.
 package components
 
 import (
@@ -43,15 +43,15 @@ func toneColors(t *ui.Theme, tone Tone) (bg, fg ui.Color) {
 	}
 }
 
-// ApplyCardElevation applies Muse-inspired spatial depth: soft diffuse shadow
-// on Paper Light and calm tonal lift with whisper top sheen on Obsidian Dark.
+// ApplyCardElevation applies Swiss Ceramic depth: crisp 1px cool hairline with
+// whisper ambient elevation in Light and anodized top sheen with crisp rim in Dark.
 func ApplyCardElevation(el ui.Element, t *ui.Theme) ui.Element {
 	ex := theme.Extra(t)
-	el.Border(0.5, ex.SubtleBorder)
+	el.Border(1, ex.SubtleBorder)
 	if t != nil && t.Dark {
 		el.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
 	} else {
-		el.Shadow(0, 2, 10, 0, ex.CardShadow)
+		el.Shadow(0, 3, 14, 0, ex.CardShadow)
 	}
 	return el
 }
@@ -67,10 +67,10 @@ func SectionEyebrow(c *ui.Context, title string, trailing func()) {
 	})
 }
 
-// GroupedCard wraps list rows inside one generous rounded surface without box-in-box nesting.
+// GroupedCard wraps list rows inside one sculpted Swiss Ceramic 16px surface without box-in-box nesting.
 func GroupedCard(c *ui.Context, body func()) ui.Element {
 	t := c.Theme()
-	card := ui.Column(c).FillWidth().Background(t.Surface).Radius(18).Clip()
+	card := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Clip()
 	ApplyCardElevation(card, t)
 	if body != nil {
 		card.Children(body)
@@ -161,7 +161,7 @@ func SectionCard(c *ui.Context, title, subtitle string, trailing func(), body fu
 		pad = 12
 		gap = 8
 	}
-	card := ui.Column(c).FillWidth().Background(t.Surface).Radius(18).Padding(pad, pad).Gap(gap)
+	card := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(pad, pad).Gap(gap)
 	ApplyCardElevation(card, t)
 	card.Children(func() {
 		if title != "" || trailing != nil {
@@ -247,27 +247,35 @@ func SegmentedControl(c *ui.Context, selected *int, labels ...string) bool {
 		padX = 6
 	}
 
-	ui.Row(c).FillWidth().Background(ex.MutedBg).Radius(999).Padding(3, 3).Gap(2).
-		Role(ui.RoleTabList).Children(func() {
+	trackBg := ex.MutedBg
+	if t.Dark {
+		trackBg = t.Surface
+	}
+	tray := ui.Row(c).FillWidth().Background(trackBg).Radius(14).Padding(3, 3).Gap(2).
+		Role(ui.RoleTabList)
+	if t.Dark {
+		tray.Border(1, ex.SubtleBorder)
+	}
+	tray.Children(func() {
 		for i, label := range labels {
 			on := i == *selected
 			bg := ui.Transparent
 			fg := t.TextMuted
 			if on {
 				bg = ex.ElevatedBg
-				fg = t.Text
+				fg = ex.BrandText
 			}
 			seg := ui.Row(c.Key(i)).Grow(1).Basis(0).MinHeight(theme.TouchTarget).Padding(2, 1).
 				AlignItems(ui.Center).Justify(ui.Center).
 				Role(ui.RoleTab).Label(label).Checked(on)
 			seg.Children(func() {
-				inner := ui.Row(c).FillWidth().Height(36).PaddingX(padX).Radius(999).Clip().
+				inner := ui.Row(c).FillWidth().Height(36).PaddingX(padX).Radius(11).Clip().
 					Background(bg).AlignItems(ui.Center).Justify(ui.Center)
 				if on {
 					if t.Dark {
-						inner.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
+						inner.Border(0.75, ex.SubtleBorder).InsetShadow(0, 1, 0, 0, ex.CardHighlight)
 					} else {
-						inner.Shadow(0, 1, 4, 0, ex.CardShadow)
+						inner.Shadow(0, 1, 5, 0, ex.CardShadow)
 					}
 				}
 				inner.Children(func() {
@@ -288,59 +296,59 @@ func SegmentedControl(c *ui.Context, selected *int, labels ...string) bool {
 	return changed
 }
 
-// FilterPillBar renders a borderless horizontal pill filter strip: quiet ghost inactive
-// labels and a high-contrast monochrome active pill, wrapped in >=44pt touch targets.
+// FilterPillBar renders a Swiss Ceramic horizontal underline tab strip: quiet muted
+// labels and a crisp Architectural Cobalt active label + underline indicator,
+// wrapped in >=44pt touch targets to eliminate visual pill-soup above lists.
 func FilterPillBar(c *ui.Context, selected *int, labels ...string) bool {
-	return filterPillBarStyled(c, selected, 6, 13, 13, labels...)
+	return filterPillBarStyled(c, selected, 8, 8, 13, labels...)
 }
 
-// CompactFilterPillBar renders a tighter horizontal pill filter strip tuned for
+// CompactFilterPillBar renders a tighter horizontal underline tab strip tuned for
 // 4-tab bars with live counts (such as Live > Approvals inbox) so all labels fit
-// cleanly within 390px viewports without clipping the trailing pill while preserving
-// >=44pt touch targets and horizontal scrolling on narrower screens.
+// cleanly within 390px viewports without clipping while preserving >=44pt touch targets.
 func CompactFilterPillBar(c *ui.Context, selected *int, labels ...string) bool {
-	return filterPillBarStyled(c, selected, 4, 9, 12.5, labels...)
+	return filterPillBarStyled(c, selected, 4, 6, 12.5, labels...)
 }
 
 func filterPillBarStyled(c *ui.Context, selected *int, gap, padX, fontSize float32, labels ...string) bool {
 	t := c.Theme()
 	ex := theme.Extra(t)
 	changed := false
-	ui.ScrollHorizontal(c).FillWidth().Shrink(0).Children(func() {
-		ui.Row(c).Gap(gap).Role(ui.RoleTabList).Children(func() {
-			for i, label := range labels {
-				on := i == *selected
-				bg := ui.Transparent
-				fg := t.TextMuted
-				if on {
-					bg = t.Accent
-					fg = t.AccentText
-				}
-				pill := ui.Row(c.Key(i)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
-					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
-					Role(ui.RoleTab).Label(label).Checked(on)
-				pill.Children(func() {
-					chip := ui.Row(c).Height(32).Padding(0, padX).Radius(999).
-						Background(bg).AlignItems(ui.Center).Justify(ui.Center)
-					if !on {
-						if pill.Pressed() {
-							chip.Background(ex.MutedBg)
-						}
+	ui.Column(c).FillWidth().Shrink(0).BorderWidth(0, 0, 1, 0).BorderColor(ex.Divider).Children(func() {
+		ui.ScrollHorizontal(c).FillWidth().Shrink(0).Children(func() {
+			ui.Row(c).Gap(gap).Role(ui.RoleTabList).Children(func() {
+				for i, label := range labels {
+					on := i == *selected
+					fg := t.TextMuted
+					if on {
+						fg = ex.BrandText
 					}
-					chip.Children(func() {
+					pill := ui.Column(c.Key(i)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+						Padding(0, padX).AlignItems(ui.Center).Justify(ui.SpaceBetween).Shrink(0).
+						Role(ui.RoleTab).Label(label).Checked(on)
+					if !on && pill.Pressed() {
+						pill.Background(ex.MutedBg.Alpha(0.65)).Radius(10)
+					}
+					pill.Children(func() {
+						ui.Box(c).Height(2).Shrink(0)
 						txt := ui.Text(c, label).FontSize(fontSize).TextColor(fg).NoWrap()
 						if on {
-							txt.FontWeight(600)
+							txt.FontWeight(700)
 						} else {
 							txt.FontWeight(500)
 						}
+						indCol := ui.Transparent
+						if on {
+							indCol = ex.Brand
+						}
+						ui.Box(c).FillWidth().MinWidth(24).Height(2.5).Radius(1.25).Background(indCol).Shrink(0)
 					})
-				})
-				if pill.Clicked() && !on {
-					*selected = i
-					changed = true
+					if pill.Clicked() && !on {
+						*selected = i
+						changed = true
+					}
 				}
-			}
+			})
 		})
 	})
 	return changed
@@ -414,12 +422,15 @@ func ConnectionHealthChip(c *ui.Context, hostName string, connected, tlsPinned, 
 		AlignItems(ui.Center).Justify(ui.End).Shrink(0).
 		Role(ui.RoleButton).Label(i18n.Tf("conn.badge.a11y", map[string]any{"label": label}))
 	chip.Children(func() {
-		bg := ex.MutedBg
+		bg := t.Surface
+		if t.Dark {
+			bg = ex.MutedBg
+		}
 		if chip.Pressed() {
 			bg = t.SurfacePressed
 		}
 		inner := ui.Row(c).Height(30).Padding(0, 11).Radius(999).Background(bg).
-			AlignItems(ui.Center).Gap(6.5)
+			Border(1, ex.SubtleBorder).AlignItems(ui.Center).Gap(6.5)
 		inner.Children(func() {
 			ui.Box(c).Size(6.5, 6.5).Radius(3.25).Background(dotCol).Shrink(0)
 			txtCol := t.TextMuted
@@ -467,7 +478,7 @@ func LoadingSkeleton(c *ui.Context, rows int) {
 	})
 }
 
-// PrimaryTouchButton renders a Grok/Hark-inspired high-contrast monochrome pill primary CTA.
+// PrimaryTouchButton renders a Swiss Ceramic Architectural Cobalt primary CTA button.
 func PrimaryTouchButton(c *ui.Context, label string, disabled bool) ui.Element {
 	t := c.Theme()
 	ex := theme.Extra(t)
@@ -475,12 +486,12 @@ func PrimaryTouchButton(c *ui.Context, label string, disabled bool) ui.Element {
 	if disabled {
 		bg = ex.MutedBg
 	}
-	btn := ui.Row(c).MinHeight(46).Padding(10, 18).Radius(23).Background(bg).
+	btn := ui.Row(c).MinHeight(46).Padding(10, 18).Radius(13).Background(bg).
 		AlignItems(ui.Center).Justify(ui.Center).Gap(7).
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
 	if !disabled {
 		if !t.Dark {
-			btn.Shadow(0, 2, 8, 0, theme.Elevation.RaisedSoft)
+			btn.Shadow(0, 3, 10, 0, ex.Brand.Alpha(0.22))
 		}
 		if btn.Pressed() {
 			btn.Background(t.AccentPressed).Scale(0.985, 0.985)
@@ -496,7 +507,7 @@ func PrimaryTouchButton(c *ui.Context, label string, disabled bool) ui.Element {
 	return btn
 }
 
-// CompactPrimaryButton renders a sleek monochrome pill primary action button.
+// CompactPrimaryButton renders a crisp Architectural Cobalt compact primary action button.
 func CompactPrimaryButton(c *ui.Context, label string, icon theme.IconFunc, disabled bool) ui.Element {
 	t := c.Theme()
 	ex := theme.Extra(t)
@@ -504,12 +515,12 @@ func CompactPrimaryButton(c *ui.Context, label string, icon theme.IconFunc, disa
 	if disabled {
 		bg = ex.MutedBg
 	}
-	btn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Padding(7, 15).Radius(22).Background(bg).
+	btn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Padding(7, 15).Radius(12).Background(bg).
 		AlignItems(ui.Center).Justify(ui.Center).Gap(5.5).Shrink(0).
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
 	if !disabled {
 		if !t.Dark {
-			btn.Shadow(0, 1, 5, 0, theme.Elevation.RaisedSoft)
+			btn.Shadow(0, 2, 7, 0, ex.Brand.Alpha(0.20))
 		}
 		if btn.Pressed() {
 			btn.Background(t.AccentPressed).Scale(0.98, 0.98)
@@ -528,7 +539,7 @@ func CompactPrimaryButton(c *ui.Context, label string, icon theme.IconFunc, disa
 	return btn
 }
 
-// SecondaryTouchButton renders a calm tonal pill secondary button with soft depth and no heavy frame.
+// SecondaryTouchButton renders a sculpted Quartz ceramic secondary button with 1px cool hairline.
 func SecondaryTouchButton(c *ui.Context, label string, disabled bool) ui.Element {
 	t := c.Theme()
 	ex := theme.Extra(t)
@@ -539,12 +550,13 @@ func SecondaryTouchButton(c *ui.Context, label string, disabled bool) ui.Element
 	if disabled {
 		bg = ex.MutedBg
 	}
-	btn := ui.Row(c).MinHeight(46).Padding(10, 18).Radius(23).Background(bg).
+	btn := ui.Row(c).MinHeight(46).Padding(10, 18).Radius(13).Background(bg).
+		Border(1, ex.SubtleBorder).
 		AlignItems(ui.Center).Justify(ui.Center).Gap(7).
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
 	if !disabled {
 		if t.Dark {
-			btn.Border(0.5, ex.SubtleBorder).InsetShadow(0, 1, 0, 0, ex.CardHighlight)
+			btn.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
 		}
 		if btn.Pressed() {
 			btn.Background(t.SurfacePressed).Scale(0.985, 0.985)
@@ -560,7 +572,7 @@ func SecondaryTouchButton(c *ui.Context, label string, disabled bool) ui.Element
 	return btn
 }
 
-// CompactSecondaryButton renders a calm tonal pill toolbar button.
+// CompactSecondaryButton renders a crisp Quartz ceramic toolbar button.
 func CompactSecondaryButton(c *ui.Context, label string, icon theme.IconFunc, disabled bool) ui.Element {
 	t := c.Theme()
 	ex := theme.Extra(t)
@@ -571,16 +583,12 @@ func CompactSecondaryButton(c *ui.Context, label string, icon theme.IconFunc, di
 	if disabled {
 		bg = ex.MutedBg
 	}
-	btn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Padding(7, 13).Radius(22).Background(bg).
+	btn := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Padding(7, 13).Radius(12).Background(bg).
+		Border(1, ex.SubtleBorder).
 		AlignItems(ui.Center).Justify(ui.Center).Gap(5.5).Shrink(0).
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
-	if !disabled {
-		if t.Dark {
-			btn.Border(0.5, ex.SubtleBorder)
-		}
-		if btn.Pressed() {
-			btn.Background(t.SurfacePressed).Scale(0.98, 0.98)
-		}
+	if !disabled && btn.Pressed() {
+		btn.Background(t.SurfacePressed).Scale(0.98, 0.98)
 	}
 	btn.Children(func() {
 		fg := t.Text
@@ -604,11 +612,11 @@ func DangerButtonColors(t *ui.Theme, disabled bool) (bg, fg, border ui.Color) {
 	return ex.DangerTint, t.Danger, t.Danger.Alpha(0.18)
 }
 
-// DangerTouchButton renders a restrained tonal pill destructive CTA with WCAG AA contrast.
+// DangerTouchButton renders a restrained Swiss Crimson ceramic destructive CTA with WCAG AA contrast.
 func DangerTouchButton(c *ui.Context, label string, disabled bool) ui.Element {
 	t := c.Theme()
-	bg, fg, _ := DangerButtonColors(t, disabled)
-	btn := ui.Row(c).MinHeight(46).Padding(10, 18).Radius(23).Background(bg).
+	bg, fg, border := DangerButtonColors(t, disabled)
+	btn := ui.Row(c).MinHeight(46).Padding(10, 18).Radius(13).Background(bg).Border(1, border).
 		AlignItems(ui.Center).Justify(ui.Center).
 		Role(ui.RoleButton).Label(label).Disabled(disabled)
 	if !disabled && btn.Pressed() {
@@ -677,10 +685,8 @@ func CompactIconButton(c *ui.Context, label string, icon theme.IconFunc, disable
 	}
 	btn.Children(func() {
 		inner := ui.Row(c).Size(34, 34).Radius(17).Background(bg).
+			Border(1, ex.SubtleBorder).
 			AlignItems(ui.Center).Justify(ui.Center)
-		if !disabled && t.Dark {
-			inner.Border(0.5, ex.SubtleBorder)
-		}
 		inner.Children(func() {
 			theme.IconBox(c, 16, fg, icon)
 		})

@@ -16,18 +16,13 @@ func iconStrokeWidth(r ui.Rect) float32 {
 	return w
 }
 
-// IconBrandMark draws the signature LingerX obsidian squircle, crisp curve, and luminous cobalt orb.
+// IconBrandMark draws the flat matte LingerX carbon squircle, ceramic curve, and precision dot.
 func IconBrandMark(p *ui.Painter, r ui.Rect, _ ui.Color) {
 	rad := r.W * 0.26
-	p.FillGradient(r, ui.LinearGradient{
-		From:  ui.Hex("#1E1D1C"),
-		To:    ui.Hex("#0E0E0D"),
-		Angle: 155,
-		Oklab: true,
-	}, rad)
-	p.Stroke(r, ui.RGBA(255, 253, 248, 0.14), rad, 1)
+	p.Fill(r, ui.Hex("#161618"), rad)
+	p.Stroke(r, ui.RGBA(255, 255, 255, 0.12), rad, 1)
 
-	// Sculpted warm-ivory L-curve matching mobile/resources/icon.png.
+	// Sculpted porcelain L-curve matching mobile/resources/icon.png.
 	var curve ui.Path
 	x0 := r.X + r.W*0.23
 	y0 := r.Y + r.H*0.23
@@ -45,18 +40,13 @@ func IconBrandMark(p *ui.Painter, r ui.Rect, _ ui.Color) {
 		LineTo(x0+cr, y1).
 		QuadTo(x0, y1, x0, y1-cr).
 		Close()
-	p.FillPath(&curve, ui.Hex("#F5F4F0"))
+	p.FillPath(&curve, ui.Hex("#F2F2F4"))
 
-	// Luminous cobalt orb.
+	// Flat brushed-ceramic precision dot (no glossy gradient).
 	orbD := r.W * 0.23
 	orbX := r.X + r.W*0.58 - orbD/2
 	orbY := r.Y + r.H*0.42 - orbD/2
-	p.FillGradient(ui.Rect{X: orbX, Y: orbY, W: orbD, H: orbD}, ui.LinearGradient{
-		From:  ui.Hex("#5B94FF"),
-		To:    ui.Hex("#2563EB"),
-		Angle: 145,
-		Oklab: true,
-	}, orbD/2)
+	p.Fill(ui.Rect{X: orbX, Y: orbY, W: orbD, H: orbD}, ui.Hex("#A1A1AA"), orbD/2)
 }
 
 // IconRooms draws an editorial rounded chat bubble icon for the Rooms tab.
@@ -100,7 +90,7 @@ func IconLive(p *ui.Painter, r ui.Rect, color ui.Color) {
 func IconLiveActive(p *ui.Painter, r ui.Rect, color ui.Color) {
 	IconLive(p, r, color)
 	dot := r.W * 0.18
-	p.Fill(ui.Rect{X: r.X + r.W*0.82 - dot/2, Y: r.Y + r.H*0.24 - dot/2, W: dot, H: dot}, ui.Hex("#3B82F6"), dot/2)
+	p.Fill(ui.Rect{X: r.X + r.W*0.82 - dot/2, Y: r.Y + r.H*0.24 - dot/2, W: dot, H: dot}, color, dot/2)
 }
 
 // IconWork draws a refined rounded checklist card icon for the Work tab.
@@ -153,18 +143,18 @@ func IconMore(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Stroke(ui.Rect{X: x0 + s + gap, Y: y0 + s + gap, W: s, H: s}, color, rad, sw)
 }
 
-// IconMoreActive draws a duotone four-squircle icon with a crisp cobalt accent for the active More tab.
+// IconMoreActive draws a duotone four-squircle icon for the active More tab.
 func IconMoreActive(p *ui.Painter, r ui.Rect, color ui.Color) {
 	s := r.W * 0.28
 	gap := r.W * 0.14
 	x0 := r.X + (r.W-2*s-gap)/2
 	y0 := r.Y + (r.H-2*s-gap)/2
 	rad := s * 0.36
-	p.Fill(ui.Rect{X: x0, Y: y0, W: s, H: s}, color.Alpha(0.18), rad)
-	p.Fill(ui.Rect{X: x0, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.18), rad)
-	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.18), rad)
+	p.Fill(ui.Rect{X: x0, Y: y0, W: s, H: s}, color.Alpha(0.22), rad)
+	p.Fill(ui.Rect{X: x0, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.22), rad)
+	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0 + s + gap, W: s, H: s}, color.Alpha(0.22), rad)
 	IconMore(p, r, color)
-	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0, W: s, H: s}, ui.Hex("#3B82F6"), rad)
+	p.Fill(ui.Rect{X: x0 + s + gap, Y: y0, W: s, H: s}, color, rad)
 }
 
 // IconIssueOpen draws Linear's crisp hollow todo status ring.
@@ -203,7 +193,15 @@ func IconIssueWaiting(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Fill(ui.Rect{X: cx + gap - barW/2, Y: cy - barH/2, W: barW, H: barH}, color, barW/2)
 }
 
-// IconIssueDone draws Linear's crisp filled emerald check circle.
+func contrastGlyphColor(bg ui.Color) ui.Color {
+	luma := 0.299*float64(bg.R) + 0.587*float64(bg.G) + 0.114*float64(bg.B)
+	if luma > 165 {
+		return ui.Hex("#0B0B0C")
+	}
+	return ui.Hex("#FFFFFF")
+}
+
+// IconIssueDone draws Linear's crisp filled check circle.
 func IconIssueDone(p *ui.Painter, r ui.Rect, color ui.Color) {
 	inset := r.W * 0.12
 	circle := ui.Rect{X: r.X + inset, Y: r.Y + inset, W: r.W - 2*inset, H: r.H - 2*inset}
@@ -214,7 +212,7 @@ func IconIssueDone(p *ui.Painter, r ui.Rect, color ui.Color) {
 	check.MoveTo(r.X+r.W*0.32, r.Y+r.H*0.52).
 		LineTo(r.X+r.W*0.45, r.Y+r.H*0.65).
 		LineTo(r.X+r.W*0.70, r.Y+r.H*0.37)
-	p.StrokePath(&check, sw, ui.Hex("#FFFFFF"))
+	p.StrokePath(&check, sw, contrastGlyphColor(color))
 }
 
 // IconIssueArchived draws Linear's muted canceled/archived slash ring.
@@ -233,9 +231,10 @@ func IconPriorityUrgent(p *ui.Painter, r ui.Rect, color ui.Color) {
 	p.Fill(box, color, r.W*0.22)
 	sw := iconStrokeWidth(r) * 1.15
 	cx := r.X + r.W/2
-	p.Line(cx, r.Y+r.H*0.30, cx, r.Y+r.H*0.54, sw, ui.Hex("#FFFFFF"))
+	glyphCol := contrastGlyphColor(color)
+	p.Line(cx, r.Y+r.H*0.30, cx, r.Y+r.H*0.54, sw, glyphCol)
 	dot := sw * 1.05
-	p.Fill(ui.Rect{X: cx - dot/2, Y: r.Y + r.H*0.65 - dot/2, W: dot, H: dot}, ui.Hex("#FFFFFF"), dot/2)
+	p.Fill(ui.Rect{X: cx - dot/2, Y: r.Y + r.H*0.65 - dot/2, W: dot, H: dot}, glyphCol, dot/2)
 }
 
 // IconPriorityBars draws Linear's iconic 3-bar signal strength priority glyph (level 1=low, 2=medium, 3=high).

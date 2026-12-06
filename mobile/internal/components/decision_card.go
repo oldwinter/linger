@@ -332,7 +332,7 @@ func DecisionCardView(
 		topPad = 10
 	}
 
-	outer := ui.Column(c.Key(card.DecisionID)).FillWidth().Background(t.Surface).Radius(18).Clip().
+	outer := ui.Column(c.Key(card.DecisionID)).FillWidth().Background(t.Surface).Radius(16).Clip().
 		Padding(topPad, 16, 16, 16).Gap(11).
 		Role(ui.RoleGroup).Label(i18n.Tf("decision.a11y_header", map[string]any{"kind": i18n.DecisionKindLabel(card.Kind), "title": card.Title}))
 	ApplyCardElevation(outer, t)
@@ -349,7 +349,7 @@ func DecisionCardView(
 				StatusDotPill(c, i18n.StatusLabel(card.Status), statusTone)
 			})
 			if showSourceRoomChip {
-				jump := ui.Row(c).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).
+				jump := ui.Row(c).MinHeight(theme.TouchTarget + 0.5).MinWidth(theme.TouchTarget).
 					AlignItems(ui.Center).Justify(ui.End).Shrink(0).
 					Role(ui.RoleButton).Label(i18n.Tf("decision.open_room", map[string]any{"name": roomName}))
 				jump.Children(func() {
@@ -479,13 +479,14 @@ func renderRuntimePermissionCard(
 		}
 		ui.Text(c, i18n.Tf("decision.target", map[string]any{"path": target})).FontSize(12).TextColor(t.TextMuted)
 	}
+	plate := theme.TerminalPlateColors(t)
 	if v.Input != "" {
-		ui.Column(c).FillWidth().Padding(11, 13).Radius(14).Background(ex.MutedBg).Children(func() {
-			ui.Text(c, v.Input).Font("monospace").FontSize(12).LineHeight(1.4).TextColor(t.Text)
+		ui.Column(c).FillWidth().Padding(11, 13).Radius(12).Background(plate.Bg).Border(1, plate.Border).Children(func() {
+			ui.Text(c, v.Input).Font("monospace").FontSize(12).LineHeight(1.42).TextColor(plate.Ink)
 		})
 	}
 	if v.Script != nil && (strings.TrimSpace(v.Script.Path) != "" || strings.TrimSpace(v.Script.Body) != "") {
-		ui.Column(c).FillWidth().Padding(11, 13).Radius(14).Background(ex.MutedBg).Gap(4).Children(func() {
+		ui.Column(c).FillWidth().Padding(11, 13).Radius(12).Background(plate.Bg).Border(1, plate.Border).Gap(4).Children(func() {
 			header := i18n.T("decision.script_label")
 			if p := strings.TrimSpace(v.Script.Path); p != "" {
 				header += ": " + p
@@ -493,15 +494,24 @@ func renderRuntimePermissionCard(
 			if v.Script.SHA256 != nil && strings.TrimSpace(*v.Script.SHA256) != "" {
 				header += " (" + truncateEllipsis(strings.TrimSpace(*v.Script.SHA256), 16) + ")"
 			}
-			ui.Text(c, header).FontSize(11.5).FontWeight(600).TextColor(ex.TextSubtle)
+			ui.Text(c, header).FontSize(11.5).FontWeight(600).TextColor(plate.Muted)
 			if body := strings.TrimSpace(v.Script.Body); body != "" {
-				ui.Text(c, body).Font("monospace").FontSize(12).LineHeight(1.4).TextColor(t.Text)
+				ui.Text(c, body).Font("monospace").FontSize(12).LineHeight(1.42).TextColor(plate.Ink)
 			}
 		})
 	}
 	if v.Patch != nil && strings.TrimSpace(*v.Patch) != "" {
-		ui.Column(c).FillWidth().Radius(14).Clip().Border(0.5, ex.SubtleBorder).MaxHeight(220).Children(func() {
-			editor.DiffView(c, st.diffForPatch(*v.Patch)).FillWidth()
+		diffTheme := *t
+		diffTheme.Dark = true
+		diffTheme.Background = plate.Bg
+		diffTheme.Surface = plate.Bg
+		diffTheme.Text = plate.Ink
+		diffTheme.TextMuted = plate.Muted
+		diffTheme.Border = plate.Border
+		ui.Column(c).FillWidth().Radius(12).Clip().Background(plate.Bg).Border(1, plate.Border).MaxHeight(220).Children(func() {
+			ui.Themed(c, &diffTheme).FillWidth().Children(func() {
+				editor.DiffView(c, st.diffForPatch(*v.Patch)).FillWidth()
+			})
 		})
 	}
 	if v.Screenshot != nil && v.Screenshot.URL != "" {

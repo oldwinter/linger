@@ -392,20 +392,12 @@ func (h *Hub) viewConnectionOverviewCard(c *ui.Context, snap state.Snapshot) {
 	tlsPinned := snap.ActiveHost != nil && snap.ActiveHost.TLS && snap.ActiveHost.TLSFingerprint != ""
 	plainHTTP := snap.ActiveHost != nil && !snap.ActiveHost.TLS
 	connected := snap.Phase == state.PhaseConnected
-	ex := theme.Extra(t)
 
-	// Unpaired flagship onboarding masthead: borderless editorial header with ambient radial glow directly on canvas.
+	// Unpaired flagship onboarding masthead: clean flat matte mark directly on canvas (no ambient glow).
 	if snap.ActiveHost == nil {
 		ui.Row(c).FillWidth().Padding(2, 4, 0, 4).Gap(11).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(48, 48).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
-				p.FillRadialGradient(r, ui.RadialGradient{
-					Stops: []ui.GradientStop{
-						{Color: ex.VoiceGlowInner, At: 0},
-						{Color: ex.VoiceGlowOuter, At: 1},
-					},
-					Oklab: true,
-				}, r.W/2)
-				markSize := float32(36)
+			ui.Box(c).Size(44, 44).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+				markSize := float32(38)
 				mx := r.X + (r.W-markSize)/2
 				my := r.Y + (r.H-markSize)/2
 				theme.IconBrandMark(p, ui.Rect{X: mx, Y: my, W: markSize, H: markSize}, t.Text)
@@ -617,38 +609,32 @@ func (h *Hub) viewPairDesktop(c *ui.Context, snap state.Snapshot, busy bool) {
 		})
 	}
 
-	// 1. Primary above-the-fold CTA: Scan Desktop QR Code.
-	qrCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(14, 16).Gap(10)
+	// 1. Primary above-the-fold CTA: V3 Swiss Ceramic QR Pairing Hero Card.
+	qrCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(16, 16).Gap(12)
 	components.ApplyCardElevation(qrCard, t)
 	qrCard.Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
 			if len(snap.Hosts) == 0 && snap.ActiveHost == nil {
-				ui.Box(c).Size(44, 44).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
-					p.FillRadialGradient(r, ui.RadialGradient{
-						Stops: []ui.GradientStop{
-							{Color: ex.VoiceGlowInner, At: 0},
-							{Color: ex.VoiceGlowOuter, At: 1},
-						},
-						Oklab: true,
-					}, r.W/2)
-					markSize := float32(34)
-					mx := r.X + (r.W-markSize)/2
-					my := r.Y + (r.H-markSize)/2
-					theme.IconBrandMark(p, ui.Rect{X: mx, Y: my, W: markSize, H: markSize}, t.Text)
+				ui.Row(c).Size(44, 44).Radius(13).Background(ex.BrandTint).
+					Border(1, ex.Brand.Alpha(0.20)).
+					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+					theme.IconBox(c, 22, ex.BrandText, theme.IconQR)
 				})
 			} else {
-				ui.Row(c).Size(36, 36).Radius(18).Background(ex.BrandTint).
+				ui.Row(c).Size(38, 38).Radius(12).Background(ex.BrandTint).
 					AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
-					theme.IconBox(c, 17, ex.BrandText, theme.IconQR)
+					theme.IconBox(c, 18, ex.BrandText, theme.IconQR)
 				})
 			}
 			ui.Column(c).Grow(1).Basis(0).Gap(2).Children(func() {
-				ui.Text(c, i18n.T("connect.qr_title")).FontSize(16).FontWeight(700).LetterSpacing(-0.25).TextColor(t.Text)
-				ui.Text(c, i18n.T("connect.qr_subtitle")).FontSize(12.5).LineHeight(1.35).TextColor(t.TextMuted)
+				ui.Text(c, i18n.T("connect.qr_title")).FontSize(16.5).FontWeight(700).LetterSpacing(-0.3).TextColor(t.Text)
+				ui.Text(c, i18n.T("connect.qr_subtitle")).FontSize(12.5).LineHeight(1.38).TextColor(t.TextMuted)
 			})
 		})
 		if len(snap.Hosts) == 0 && snap.ActiveHost == nil {
-			ui.Text(c, i18n.T("connect.zero_config_hint")).FontSize(12).LineHeight(1.38).TextColor(t.TextMuted)
+			ui.Column(c).FillWidth().Padding(10, 12).Radius(12).Background(ex.MutedBg).Children(func() {
+				ui.Text(c, i18n.T("connect.zero_config_hint")).FontSize(12).LineHeight(1.42).TextColor(t.TextMuted)
+			})
 		}
 		scanBtn := components.PrimaryTouchButton(c, i18n.T("connect.scan_qr"), busy)
 		scanBtn.FillWidth().MinHeight(48)
@@ -660,9 +646,9 @@ func (h *Hub) viewPairDesktop(c *ui.Context, snap state.Snapshot, busy bool) {
 	// 2. Nearby Computers (automatic LAN discovery, above the fold).
 	foundTone := components.ToneNeutral
 	if len(snap.Discovered) > 0 {
-		foundTone = components.ToneBrand
+		foundTone = components.ToneSuccess
 	}
-	nearbyCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(11, 14).Gap(6)
+	nearbyCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(12, 16).Gap(6)
 	components.ApplyCardElevation(nearbyCard, t)
 	nearbyCard.Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
@@ -722,7 +708,7 @@ func (h *Hub) viewPairDesktop(c *ui.Context, snap state.Snapshot, busy bool) {
 	h.mu.Lock()
 	advOpen := h.advancedOpen
 	h.mu.Unlock()
-	advCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(20).Padding(6, 14).Gap(6)
+	advCard := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(6, 16).Gap(6)
 	components.ApplyCardElevation(advCard, t)
 	advCard.Children(func() {
 		toggle := ui.Row(c).FillWidth().MinHeight(46).AlignItems(ui.Center).Justify(ui.SpaceBetween).Gap(10).

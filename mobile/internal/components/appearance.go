@@ -83,7 +83,7 @@ func AppearanceQuickCard(
 	curTheme := config.NormalizeThemePreference(string(prefs.Theme))
 	curLang := config.NormalizeLanguagePreference(string(prefs.Language))
 
-	card := ui.Column(c).FillWidth().Background(t.Surface).Radius(18).Padding(10, 14).Gap(4).
+	card := ui.Column(c).FillWidth().Background(t.Surface).Radius(16).Padding(8, 14).Gap(3).
 		Role(ui.RoleGroup).Label(i18n.T("appearance.title"))
 	ApplyCardElevation(card, t)
 	card.Children(func() {
@@ -157,17 +157,17 @@ func quickPill(c *ui.Context, key, label, a11yLabel string, active bool) bool {
 	fg := t.TextMuted
 	if active {
 		bg = ex.ElevatedBg
-		fg = t.Text
+		fg = ex.BrandText
 	}
 	pill := ui.Row(c.Key(key)).MinHeight(theme.TouchTarget).MinWidth(theme.TouchTarget).Shrink(0).
 		AlignItems(ui.Center).Justify(ui.Center).
 		Role(ui.RoleTab).Label(a11yLabel).Checked(active)
 	pill.Children(func() {
-		inner := ui.Row(c).Height(30).MinWidth(44).Padding(0, 10).Radius(999).
+		inner := ui.Row(c).Height(30).MinWidth(44).Padding(0, 10).Radius(10).
 			Background(bg).AlignItems(ui.Center).Justify(ui.Center)
 		if active {
 			if t.Dark {
-				inner.InsetShadow(0, 1, 0, 0, ex.CardHighlight)
+				inner.Border(0.75, ex.SubtleBorder).InsetShadow(0, 1, 0, 0, ex.CardHighlight)
 			} else {
 				inner.Shadow(0, 1, 3, 0, ex.CardShadow)
 			}
