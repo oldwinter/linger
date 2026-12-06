@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, existsSync, openSync } from "node:fs";
 import {
   chmod,
+  cp,
   lstat,
   mkdir,
   readdir,
@@ -157,12 +158,51 @@ function commandExists(command) {
   return result.status === 0;
 }
 
-function hasPgVectorControl(binDir) {
+function pgExtensionDirs(binDir) {
   const rootDir = path.dirname(binDir);
-  return (
-    existsSync(path.join(rootDir, "share/extension/vector.control")) ||
-    existsSync(path.join(rootDir, "share/postgresql/extension/vector.control"))
+  return [
+    path.join(rootDir, "share/extension"),
+    path.join(rootDir, "share/postgresql/extension"),
+  ];
+}
+
+function hasPgVectorControl(binDir) {
+  return pgExtensionDirs(binDir).some((dir) =>
+    existsSync(path.join(dir, "vector.control")),
   );
+}
+
+async function hasAppleDoubleExtensionControls(binDir) {
+  for (const dir of pgExtensionDirs(binDir)) {
+    if (!existsSync(dir)) {
+      continue;
+    }
+    const entries = await readdir(dir);
+    if (
+      entries.some((name) => name.startsWith("._") && name.endsWith(".control"))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function stageCleanPostgresRuntime(sourceBinDir, runDir) {
+  const sourceRoot = path.dirname(sourceBinDir);
+  const stagedRoot = path.join(runDir, "pg-runtime");
+  await mkdir(stagedRoot, { recursive: true, mode: 0o700 });
+  for (const subdir of ["bin", "lib", "share"]) {
+    const src = path.join(sourceRoot, subdir);
+    if (!existsSync(src)) {
+      continue;
+    }
+    await cp(src, path.join(stagedRoot, subdir), {
+      recursive: true,
+      verbatimSymlinks: true,
+      filter: (entryPath) => !path.basename(entryPath).startsWith("._"),
+    });
+  }
+  return path.join(stagedRoot, "bin");
 }
 
 function isPostgres17WithVector(binDir) {
@@ -217,12 +257,16 @@ async function discoverNativePostgresBin() {
   if (pathPostgres.status === 0 && pathPostgres.stdout.trim()) {
     candidates.push(path.dirname(pathPostgres.stdout.trim()));
   }
+  let appleDoubleFallback;
   for (const candidate of candidates) {
     if (isPostgres17WithVector(candidate)) {
-      return candidate;
+      if (!(await hasAppleDoubleExtensionControls(candidate))) {
+        return candidate;
+      }
+      appleDoubleFallback ??= candidate;
     }
   }
-  return undefined;
+  return appleDoubleFallback;
 }
 
 function resolveBrowserBackend(requested = "auto") {
@@ -732,7 +776,7 @@ async function cmdUp(flags) {
   }
 
   const liveProvider = Boolean(flags.liveProvider);
-  const pgBin = await discoverNativePostgresBin();
+  let pgBin = await discoverNativePostgresBin();
   const dbMode = pgBin ? "native" : dockerDaemonReachable() ? "docker" : null;
   if (!dbMode) {
     fail(
@@ -741,8 +785,16 @@ async function cmdUp(flags) {
     );
   }
 
-  const [pgPort, teamhubPort, nodeServicesPort, documentRuntimePort, webPort] =
-    await allocateDistinctPorts(5);
+  const [
+    pgPort,
+    teamhubPort,
+    nodeServicesPort,
+    documentRuntimePort,
+    webPort,
+    unusedLivekitPort,
+    unusedLocalAsrPort,
+    unusedLocalTtsPort,
+  ] = await allocateDistinctPorts(8);
   const browserSession = `linger-verify-${runId}`;
   const webUrl = `http://127.0.0.1:${webPort}`;
   const teamhubUrl = `http://127.0.0.1:${teamhubPort}`;
@@ -811,6 +863,11 @@ async function cmdUp(flags) {
   try {
     let databaseUrl;
     if (dbMode === "native") {
+      if (await hasAppleDoubleExtensionControls(pgBin)) {
+        pgBin = await stageCleanPostgresRuntime(pgBin, runDir);
+        state.paths.pgBin = pgBin;
+        await saveState(state);
+      }
       const pgPassword = randomBytes(16).toString("hex");
       const pwFile = path.join(runDir, "pg-password");
       await writePrivate(pwFile, `${pgPassword}\n`, 0o600);
@@ -959,7 +1016,10 @@ async function cmdUp(flags) {
       TEAMHUB_ARTIFACT_STORAGE_ROOT: path.join(runDir, "teamhub-artifacts"),
       TEAMHUB_VOICE_MEDIA: "off",
       TEAMHUB_PERMISSION_REVIEW: "false",
-      NODE_SERVICES_ROLES: "memory,llm-wiki,agent,document",
+      NODE_SERVICES_ROLES: "memory,llm-wiki,agent,document,voice",
+      LIVEKIT_URL: `ws://127.0.0.1:${unusedLivekitPort}`,
+      VOICE_LOCAL_ASR_URL: `http://127.0.0.1:${unusedLocalAsrPort}/v1/audio/transcriptions`,
+      VOICE_LOCAL_TTS_URL: `http://127.0.0.1:${unusedLocalTtsPort}/v1/audio/speech`,
       PORT: String(webPort),
       WEB_ALLOWED_DEV_HOSTS: "127.0.0.1,localhost",
     };
@@ -983,7 +1043,10 @@ async function cmdUp(flags) {
       `TEAMHUB_ARTIFACT_STORAGE_ROOT=${path.join(runDir, "teamhub-artifacts")}`,
       `TEAMHUB_VOICE_MEDIA=off`,
       `TEAMHUB_PERMISSION_REVIEW=false`,
-      `NODE_SERVICES_ROLES=memory,llm-wiki,agent,document`,
+      `NODE_SERVICES_ROLES=memory,llm-wiki,agent,document,voice`,
+      `LIVEKIT_URL=ws://127.0.0.1:${unusedLivekitPort}`,
+      `VOICE_LOCAL_ASR_URL=http://127.0.0.1:${unusedLocalAsrPort}/v1/audio/transcriptions`,
+      `VOICE_LOCAL_TTS_URL=http://127.0.0.1:${unusedLocalTtsPort}/v1/audio/speech`,
       `PORT=${webPort}`,
       `WEB_ALLOWED_DEV_HOSTS=127.0.0.1,localhost`,
     ];
@@ -1194,6 +1257,9 @@ async function cmdUp(flags) {
           "  echo 'codex-cli 0.170.2'",
           "  exit 0",
           "fi",
+          'if [ "${LINGER_POLICY_MODE:-}" = "read_only_sweep" ]; then',
+          `  exec "${process.execPath}" "${path.join(REPO_ROOT, "scripts/test-fixtures/codex-app-server-fixture.mjs")}" "$@" --empty-thread-history`,
+          "fi",
           `exec "${process.execPath}" "${path.join(REPO_ROOT, "scripts/test-fixtures/codex-app-server-fixture.mjs")}" "$@" --persist-threads --empty-thread-history`,
           "",
         ].join("\n"),
@@ -1276,6 +1342,28 @@ async function cmdUp(flags) {
       }
       state.another_me_actor_id = anotherMe.agent_actor_id;
       state.another_me_room_id = anotherMe.room_id;
+
+      const companionDeadline = Date.now() + 20_000;
+      let companionReady = false;
+      while (Date.now() < companionDeadline) {
+        const response = await fetch(
+          `${teamhubUrl}/v1/voice-companion/voices`,
+          {
+            headers: { cookie },
+            signal: AbortSignal.timeout(3_000),
+          },
+        ).catch(() => null);
+        if (response?.ok) {
+          companionReady = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+      if (!companionReady) {
+        throw new Error(
+          "Offline Voice Companion did not become ready within 20s",
+        );
+      }
     } finally {
       await logoutOwner(state, cookie);
     }
@@ -1426,6 +1514,18 @@ async function cmdDoctor(flags) {
         ready
           ? `agent_actor_id=${body.agent_actor_id} room_id=${body.room_id}`
           : `status=${anotherMeResponse.status} body=${JSON.stringify(body)}`,
+      );
+      const voiceCompanionResponse = await fetch(
+        `${state.teamhub_url}/v1/voice-companion/voices`,
+        {
+          headers: { cookie },
+          signal: AbortSignal.timeout(3_000),
+        },
+      );
+      record(
+        "auth.voice_companion",
+        voiceCompanionResponse.ok,
+        `status=${voiceCompanionResponse.status}`,
       );
     } finally {
       await logoutOwner(state, cookie);
@@ -1673,6 +1773,7 @@ async function cmdApi(flags, positional) {
   }
   const state = await loadState(runId);
   const { cookie } = await loginAsOwner(state);
+  let failureMessage = null;
   try {
     const response = await fetch(`${state.teamhub_url}${requestPath}`, {
       headers: { cookie, accept: "application/json" },
@@ -1680,11 +1781,15 @@ async function cmdApi(flags, positional) {
     });
     const text = await response.text();
     if (!response.ok) {
-      fail(`GET ${requestPath} returned ${response.status}: ${text}`);
+      failureMessage = `GET ${requestPath} returned ${response.status}: ${text}`;
+    } else {
+      process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
     }
-    process.stdout.write(text.endsWith("\n") ? text : `${text}\n`);
   } finally {
     await logoutOwner(state, cookie);
+  }
+  if (failureMessage) {
+    fail(failureMessage);
   }
 }
 
