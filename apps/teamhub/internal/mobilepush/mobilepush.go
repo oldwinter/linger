@@ -97,13 +97,17 @@ func (*TerminalBlockedWorker) Timeout(*river.Job[TerminalBlockedArgs]) time.Dura
 
 // Work delivers a blocked-terminal alert to every phone with an active push grant.
 func (tw *TerminalBlockedWorker) Work(ctx context.Context, job *river.Job[TerminalBlockedArgs]) error {
-	return tw.parent.NotifyBlockedTerminal(ctx, BlockedTerminalEvent{
+	var roundKey string
+	if job != nil && job.JobRow != nil && job.ID > 0 {
+		roundKey = fmt.Sprintf("tb:job:%d", job.ID)
+	}
+	return tw.parent.notifyBlockedTerminal(ctx, BlockedTerminalEvent{
 		TenantID:   job.Args.TenantID,
 		RoomID:     job.Args.RoomID,
 		TerminalID: job.Args.TerminalID,
 		EventID:    job.Args.EventID,
 		Turn:       job.Args.Turn,
-	})
+	}, roundKey)
 }
 
 // Handle tells the phone what to open; it names no content.
@@ -125,10 +129,17 @@ type sendRequest struct {
 // reads it in that time is not alerted and a turn's later messages replace
 // it. RunGrace bounds how long a reply waits for a still-working Agent.
 const (
-	ReplyDelay = 30 * time.Second
-	runRecheck = 30 * time.Second
-	RunGrace   = 10 * time.Minute
+	ReplyDelay           = 30 * time.Second
+	runRecheck           = 30 * time.Second
+	RunGrace             = 10 * time.Minute
+	maxRetryDedupEntries = 4096
+	retryDedupTTL        = 30 * time.Minute
 )
+
+type retryDedupEntry struct {
+	updatedAt time.Time
+	delivered map[string]struct{}
+}
 
 // Presence reports whether an Account looked at the Room on any device
 // within the last half minute.
@@ -150,6 +161,9 @@ type Worker struct {
 	throttleMu               sync.Mutex
 	liveActivityMinUpdateGap time.Duration
 	liveActivityThrottle     map[string]liveActivityThrottleEntry
+
+	retryDedupMu   sync.Mutex
+	retryDelivered map[string]retryDedupEntry
 }
 
 // NewWorker builds the worker. hostID names this computer to the phone;
@@ -180,6 +194,7 @@ func NewWorkerWithStore(queries Store, hostID string, client *http.Client, logge
 		now:                      time.Now,
 		liveActivityMinUpdateGap: DefaultLiveActivityMinUpdateGap,
 		liveActivityThrottle:     make(map[string]liveActivityThrottleEntry),
+		retryDelivered:           make(map[string]retryDedupEntry),
 	}
 }
 
@@ -210,23 +225,29 @@ func AddWorker(workers *river.Workers, queues map[string]river.QueueConfig, work
 func (w *Worker) Timeout(*river.Job[Args]) time.Duration { return 30 * time.Second }
 
 // Work sends the alert a Message qualifies for to every phone that wants it.
-// A phone whose Push Service refused its grant loses the grant; other
-// failures retry the job, and a phone that already got the alert may get it
-// again, which is harmless for a content-free alert that replaces its Room's
-// last one.
+// A phone whose Push Service refused its grant loses the grant; transient
+// failures retry only the unfinished phones while skipping targets already
+// delivered in an earlier attempt of the same round.
 func (w *Worker) Work(ctx context.Context, job *river.Job[Args]) error {
+	var jobRoundKey string
+	if job != nil && job.JobRow != nil && job.ID > 0 {
+		jobRoundKey = fmt.Sprintf("msg:job:%d", job.ID)
+	}
 	facts, err := w.queries.GetMobilePushMessage(ctx, job.Args.EventID)
 	if errors.Is(err, pgx.ErrNoRows) {
+		w.clearRetryDelivered(jobRoundKey)
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("read pushed message: %w", err)
 	}
+	now := w.currentTime()
 	if len(facts.DeciderActorIds) == 0 {
 		if !facts.FromAgent || facts.MessageKind != "conversation" || facts.Superseded {
+			w.clearRetryDelivered(jobRoundKey)
 			return nil
 		}
-		age := w.now().Sub(facts.OccurredAt.Time)
+		age := now.Sub(facts.OccurredAt.Time)
 		if age < ReplyDelay {
 			return river.JobSnooze(ReplyDelay - age)
 		}
@@ -240,10 +261,34 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[Args]) error {
 	if err != nil {
 		return fmt.Errorf("list push targets: %w", err)
 	}
+	roundKey := jobRoundKey
+	if roundKey == "" {
+		if facts.EventID != "" {
+			roundKey = fmt.Sprintf("msg:evt:%s", facts.EventID)
+		} else if job != nil && job.Args.EventID != "" {
+			roundKey = fmt.Sprintf("msg:evt:%s", job.Args.EventID)
+		}
+	}
+	priorDone := w.retryDeliveredSnapshot(roundKey, now)
+	var newlyDone map[string]struct{}
+	markDone := func(key string) {
+		if newlyDone == nil {
+			newlyDone = make(map[string]struct{})
+		}
+		newlyDone[key] = struct{}{}
+	}
+
 	var failed error
 	for _, target := range targets {
 		kind := Classify(facts, target)
 		if kind == "" || (!target.PushWhenActive && w.present(target.AccountID, facts.RoomID)) {
+			continue
+		}
+		targetKey := target.ID + ":" + kind
+		if _, alreadyDone := priorDone[targetKey]; alreadyDone {
+			if w.logger != nil {
+				w.logger.Debug("mobile.push_retry_deduped", "phone_id", target.ID, "kind", kind)
+			}
 			continue
 		}
 		request := sendRequest{Grant: target.PushGrant, Kind: kind, Handle: Handle{HostID: w.hostID, RoomID: facts.RoomID, EventID: facts.EventID}}
@@ -252,16 +297,26 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[Args]) error {
 		case err != nil:
 			failed = errors.Join(failed, err)
 		case status == http.StatusGone || status == http.StatusUnauthorized:
-			if err := w.queries.ClearPairedPhonePushGrant(ctx, store.ClearPairedPhonePushGrantParams{ID: target.ID, PushGrant: pgtype.Text{String: target.PushGrant, Valid: true}}); err != nil {
-				failed = errors.Join(failed, err)
+			if clearErr := w.queries.ClearPairedPhonePushGrant(ctx, store.ClearPairedPhonePushGrantParams{ID: target.ID, PushGrant: pgtype.Text{String: target.PushGrant, Valid: true}}); clearErr != nil {
+				failed = errors.Join(failed, clearErr)
+			} else {
+				markDone(targetKey)
 			}
 			w.logger.Info("mobile.push_grant_dropped", "phone_id", target.ID, "status", status)
 		case status == http.StatusTooManyRequests:
 			// The phone's quota is spent; the alert is dropped, not retried.
+			markDone(targetKey)
 			w.logger.Info("mobile.push_rate_limited", "phone_id", target.ID)
 		case status >= 300:
 			failed = errors.Join(failed, fmt.Errorf("push service answered %d", status))
+		default:
+			markDone(targetKey)
 		}
+	}
+	if failed == nil {
+		w.clearRetryDelivered(roundKey)
+	} else if merged := mergeRetryDelivered(priorDone, newlyDone); len(merged) > 0 {
+		w.recordRetryDelivered(roundKey, merged, now)
 	}
 	return failed
 }
@@ -271,7 +326,12 @@ func (w *Worker) Work(ctx context.Context, job *river.Job[Args]) error {
 // When an older Push Service rejects KindTerminalBlocked with HTTP 400, it
 // transparently falls back to KindDecision so the Human is still notified.
 func (w *Worker) NotifyBlockedTerminal(ctx context.Context, ev BlockedTerminalEvent) error {
+	return w.notifyBlockedTerminal(ctx, ev, "")
+}
+
+func (w *Worker) notifyBlockedTerminal(ctx context.Context, ev BlockedTerminalEvent, roundKey string) error {
 	if strings.TrimSpace(ev.TenantID) == "" {
+		w.clearRetryDelivered(roundKey)
 		return nil
 	}
 	targets, err := w.queries.ListPushTargetsForRoom(ctx, store.ListPushTargetsForRoomParams{
@@ -287,6 +347,18 @@ func (w *Worker) NotifyBlockedTerminal(ctx context.Context, ev BlockedTerminalEv
 		rawEvent = strings.TrimSpace(ev.TerminalID)
 	}
 	eventHandle := SanitizeHandleID(rawEvent, "terminal")
+	if roundKey == "" {
+		roundKey = fmt.Sprintf("tb:evt:%s:%s:%s:%s", ev.TenantID, roomHandle, eventHandle, strings.ToLower(strings.TrimSpace(ev.Turn)))
+	}
+	now := w.currentTime()
+	priorDone := w.retryDeliveredSnapshot(roundKey, now)
+	var newlyDone map[string]struct{}
+	markDone := func(key string) {
+		if newlyDone == nil {
+			newlyDone = make(map[string]struct{})
+		}
+		newlyDone[key] = struct{}{}
+	}
 
 	var failed error
 	for _, target := range targets {
@@ -295,6 +367,13 @@ func (w *Worker) NotifyBlockedTerminal(ctx context.Context, ev BlockedTerminalEv
 			continue
 		}
 		if ev.RoomID != "" && !target.PushWhenActive && w.present(target.AccountID, ev.RoomID) {
+			continue
+		}
+		targetKey := target.ID
+		if _, alreadyDone := priorDone[targetKey]; alreadyDone {
+			if w.logger != nil {
+				w.logger.Debug("mobile.push_retry_deduped", "phone_id", target.ID, "kind", kind)
+			}
 			continue
 		}
 		request := sendRequest{
@@ -321,15 +400,131 @@ func (w *Worker) NotifyBlockedTerminal(ctx context.Context, ev BlockedTerminalEv
 				PushGrant: pgtype.Text{String: target.PushGrant, Valid: true},
 			}); clearErr != nil {
 				failed = errors.Join(failed, clearErr)
+			} else {
+				markDone(targetKey)
 			}
 			w.logger.Info("mobile.push_grant_dropped", "phone_id", target.ID, "status", status)
 		case status == http.StatusTooManyRequests:
+			markDone(targetKey)
 			w.logger.Info("mobile.push_rate_limited", "phone_id", target.ID)
 		case status >= 300:
 			failed = errors.Join(failed, fmt.Errorf("push service answered %d", status))
+		default:
+			markDone(targetKey)
 		}
 	}
+	if failed == nil {
+		w.clearRetryDelivered(roundKey)
+	} else if merged := mergeRetryDelivered(priorDone, newlyDone); len(merged) > 0 {
+		w.recordRetryDelivered(roundKey, merged, now)
+	}
 	return failed
+}
+
+func (w *Worker) currentTime() time.Time {
+	if w != nil && w.now != nil {
+		return w.now()
+	}
+	return time.Now()
+}
+
+func (w *Worker) retryDeliveredSnapshot(roundKey string, now time.Time) map[string]struct{} {
+	if roundKey == "" {
+		return nil
+	}
+	w.retryDedupMu.Lock()
+	defer w.retryDedupMu.Unlock()
+	entry, ok := w.retryDelivered[roundKey]
+	if !ok {
+		return nil
+	}
+	if now.Sub(entry.updatedAt) > retryDedupTTL {
+		delete(w.retryDelivered, roundKey)
+		return nil
+	}
+	if len(entry.delivered) == 0 {
+		return nil
+	}
+	snap := make(map[string]struct{}, len(entry.delivered))
+	for k := range entry.delivered {
+		snap[k] = struct{}{}
+	}
+	return snap
+}
+
+func (w *Worker) recordRetryDelivered(roundKey string, done map[string]struct{}, now time.Time) {
+	if roundKey == "" || len(done) == 0 {
+		return
+	}
+	w.retryDedupMu.Lock()
+	defer w.retryDedupMu.Unlock()
+	if w.retryDelivered == nil {
+		w.retryDelivered = make(map[string]retryDedupEntry)
+	}
+	existing, exists := w.retryDelivered[roundKey]
+	if exists && now.Sub(existing.updatedAt) > retryDedupTTL {
+		delete(w.retryDelivered, roundKey)
+		exists = false
+	}
+	if !exists && len(w.retryDelivered) >= maxRetryDedupEntries {
+		for k, v := range w.retryDelivered {
+			if now.Sub(v.updatedAt) > retryDedupTTL {
+				delete(w.retryDelivered, k)
+			}
+		}
+		for len(w.retryDelivered) >= maxRetryDedupEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, v := range w.retryDelivered {
+				if first || v.updatedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.updatedAt
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(w.retryDelivered, oldestKey)
+		}
+	}
+	merged := make(map[string]struct{}, len(existing.delivered)+len(done))
+	if exists {
+		for k := range existing.delivered {
+			merged[k] = struct{}{}
+		}
+	}
+	for k := range done {
+		merged[k] = struct{}{}
+	}
+	w.retryDelivered[roundKey] = retryDedupEntry{
+		updatedAt: now,
+		delivered: merged,
+	}
+}
+
+func (w *Worker) clearRetryDelivered(roundKey string) {
+	if roundKey == "" {
+		return
+	}
+	w.retryDedupMu.Lock()
+	delete(w.retryDelivered, roundKey)
+	w.retryDedupMu.Unlock()
+}
+
+func mergeRetryDelivered(prior, newly map[string]struct{}) map[string]struct{} {
+	if len(prior) == 0 && len(newly) == 0 {
+		return nil
+	}
+	merged := make(map[string]struct{}, len(prior)+len(newly))
+	for k := range prior {
+		merged[k] = struct{}{}
+	}
+	for k := range newly {
+		merged[k] = struct{}{}
+	}
+	return merged
 }
 
 // ClassifyBlockedTerminal returns KindTerminalBlocked when target has an active

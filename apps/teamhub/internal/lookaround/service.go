@@ -58,10 +58,18 @@ const (
 	dueSweepBatchLimit         = 25
 )
 
+// HumanOpenSuggestion pairs an open Look Around suggestion with the display
+// name of the Agent that produced it.
+type HumanOpenSuggestion struct {
+	AgentDisplayName string
+	Suggestion       httpapi.AgentLookAroundSuggestion
+}
+
 // Service manages per-Agent Look Around sweep configurations, scheduler hooks,
 // and the Suggestions Queue.
 type Service struct {
 	pool                   *pgxpool.Pool
+	queryDB                store.DBTX
 	workItems              WorkItemTxCreator
 	mu                     sync.RWMutex
 	runner                 SweepRunner
@@ -138,6 +146,19 @@ func recordStatusContext(ctx context.Context) (context.Context, context.CancelFu
 
 func (s *Service) hasDB() bool {
 	return s != nil && (s.pool != nil || s.beginTx != nil)
+}
+
+func (s *Service) readDB() store.DBTX {
+	if s == nil {
+		return nil
+	}
+	if s.queryDB != nil {
+		return s.queryDB
+	}
+	if s.pool == nil {
+		return nil
+	}
+	return s.pool
 }
 
 func (s *Service) begin(ctx context.Context) (pgx.Tx, error) {
@@ -471,6 +492,63 @@ func (s *Service) ListSuggestions(
 		return httpapi.AgentLookAroundSuggestionListResponse{}, err
 	}
 	return s.listSuggestionsForAgentID(ctx, queries, tenantID, auth.ActorID, normalizedFilter)
+}
+
+// ListOpenSuggestionsForHuman returns open and due snoozed Look Around
+// suggestions across all active Agents readable by accountID in tenantID,
+// ordered globally by priority and recency without issuing write queries.
+func (s *Service) ListOpenSuggestionsForHuman(
+	ctx context.Context,
+	accountID, tenantID string,
+	limit int,
+) ([]HumanOpenSuggestion, error) {
+	if s == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(tenantID) == "" {
+		return []HumanOpenSuggestion{}, nil
+	}
+	db := s.readDB()
+	if db == nil {
+		return []HumanOpenSuggestion{}, nil
+	}
+	if limit <= 0 {
+		limit = 16
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	queries := store.New(db)
+	rows, err := queries.ListOpenAgentSuggestionsForHuman(ctx, store.ListOpenAgentSuggestionsForHumanParams{
+		TenantID:  tenantID,
+		AccountID: accountID,
+		Now:       pgtype.Timestamptz{Time: s.currentTime(), Valid: true},
+		MaxRows:   int32(limit),
+	})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]HumanOpenSuggestion, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, HumanOpenSuggestion{
+			AgentDisplayName: row.AgentDisplayName,
+			Suggestion: projectPublicSuggestion(store.AgentSuggestion{
+				ID:                 row.ID,
+				TenantID:           row.TenantID,
+				AgentActorID:       row.AgentActorID,
+				Title:              row.Title,
+				Summary:            row.Summary,
+				Rationale:          row.Rationale,
+				Category:           row.Category,
+				Priority:           row.Priority,
+				DedupeKey:          row.DedupeKey,
+				SourceUrl:          row.SourceUrl,
+				Status:             row.Status,
+				SnoozedUntil:       row.SnoozedUntil,
+				PromotedWorkItemID: row.PromotedWorkItemID,
+				CreatedAt:          row.CreatedAt,
+				UpdatedAt:          row.UpdatedAt,
+			}),
+		})
+	}
+	return items, nil
 }
 
 // PromoteSuggestion atomically creates a TeamHub WorkItem assigned to the Agent

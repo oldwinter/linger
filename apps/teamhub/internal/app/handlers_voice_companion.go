@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -16,7 +17,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
-	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentregistry"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/collaboration"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/idempotency"
 	idgen "github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
@@ -256,84 +256,182 @@ func (a *App) submitVoiceCompanionBargeIn(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
+type voiceCompanionBriefingFetchers struct {
+	listRooms       func(ctx context.Context, accountID, tenantID string) ([]httpapi.RoomListItem, error)
+	roomActivity    func(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error)
+	listWorkItems   func(ctx context.Context, accountID, tenantID string) ([]workitem.Item, error)
+	getNeedsYou     func(ctx context.Context, accountID, tenantID string) (needsyouinbox.Inbox, error)
+	listLookAround  func(ctx context.Context, accountID, tenantID string, limit int) ([]lookaround.HumanOpenSuggestion, error)
+	listPocketNotes func(ctx context.Context, tenantID, humanActorID string) ([]httpapi.PocketNote, error)
+	listTracking    func(ctx context.Context, tenantID, humanActorID string) ([]reminder.TrackingItem, error)
+}
+
+func defaultVoiceCompanionBriefingFetchers(a *App) voiceCompanionBriefingFetchers {
+	var fetchers voiceCompanionBriefingFetchers
+	if a == nil {
+		return fetchers
+	}
+	if a.collaboration != nil {
+		fetchers.listRooms = func(ctx context.Context, accountID, tenantID string) ([]httpapi.RoomListItem, error) {
+			page, err := a.collaboration.ListRooms(ctx, accountID, tenantID, collaboration.Page{Limit: 30})
+			if err != nil {
+				return nil, err
+			}
+			return page.Items, nil
+		}
+		fetchers.roomActivity = func(ctx context.Context, accountID, tenantID string) (httpapi.TenantRoomActivity, error) {
+			return a.collaboration.TenantRoomActivity(ctx, accountID, tenantID)
+		}
+	}
+	if a.workItems != nil {
+		fetchers.listWorkItems = func(ctx context.Context, accountID, tenantID string) ([]workitem.Item, error) {
+			page, err := a.workItems.ListForHuman(ctx, accountID, tenantID, workitem.ListFilter{Limit: 25})
+			if err != nil {
+				return nil, err
+			}
+			return page.Items, nil
+		}
+	}
+	if a.needsYouInbox != nil {
+		fetchers.getNeedsYou = func(ctx context.Context, accountID, tenantID string) (needsyouinbox.Inbox, error) {
+			return a.needsYouInbox.GetInbox(ctx, accountID, tenantID, false, 20)
+		}
+	}
+	if a.lookAround != nil {
+		fetchers.listLookAround = func(ctx context.Context, accountID, tenantID string, limit int) ([]lookaround.HumanOpenSuggestion, error) {
+			return a.lookAround.ListOpenSuggestionsForHuman(ctx, accountID, tenantID, limit)
+		}
+	}
+	if a.voice != nil {
+		fetchers.listPocketNotes = func(ctx context.Context, tenantID, humanActorID string) ([]httpapi.PocketNote, error) {
+			page, err := a.voice.ListPocketNotes(ctx, tenantID, humanActorID, pgtype.Date{}, 14)
+			if err != nil {
+				return nil, err
+			}
+			return page.Items, nil
+		}
+	}
+	if a.tracking != nil {
+		fetchers.listTracking = func(ctx context.Context, tenantID, humanActorID string) ([]reminder.TrackingItem, error) {
+			page, err := a.tracking.List(ctx, reminder.TrackingOwner{TenantID: tenantID, ActorID: humanActorID}, "", 20, false)
+			if err != nil {
+				return nil, err
+			}
+			return page.Items, nil
+		}
+	}
+	return fetchers
+}
+
 func defaultLoadVoiceCompanionBriefingSources(
 	ctx context.Context,
 	a *App,
 	accountID, tenantID, humanActorID string,
 ) voiceCompanionBriefingSources {
+	return loadVoiceCompanionBriefingSourcesWithFetchers(
+		ctx,
+		a,
+		accountID,
+		tenantID,
+		humanActorID,
+		defaultVoiceCompanionBriefingFetchers(a),
+	)
+}
+
+func loadVoiceCompanionBriefingSourcesWithFetchers(
+	ctx context.Context,
+	a *App,
+	accountID, tenantID, humanActorID string,
+	fetchers voiceCompanionBriefingFetchers,
+) voiceCompanionBriefingSources {
 	var sources voiceCompanionBriefingSources
-
-	if a.collaboration != nil {
-		if page, err := a.collaboration.ListRooms(ctx, accountID, tenantID, collaboration.Page{Limit: 30}); err == nil {
-			sources.Rooms = page.Items
-		} else if a.logger != nil {
-			a.logger.Warn("voice_companion.briefing_context_rooms_failed", "tenant_id", tenantID, "error", err)
-		}
-		if activity, err := a.collaboration.TenantRoomActivity(ctx, accountID, tenantID); err == nil {
-			sources.Activity = activity
-		} else if a.logger != nil {
-			a.logger.Warn("voice_companion.briefing_context_activity_failed", "tenant_id", tenantID, "error", err)
-		}
+	var wg sync.WaitGroup
+	spawn := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
 	}
 
-	if a.workItems != nil {
-		if page, err := a.workItems.ListForHuman(ctx, accountID, tenantID, workitem.ListFilter{Limit: 25}); err == nil {
-			sources.WorkItems = page.Items
-		} else if a.logger != nil {
-			a.logger.Warn("voice_companion.briefing_context_work_items_failed", "tenant_id", tenantID, "error", err)
-		}
+	if fetchers.listRooms != nil {
+		spawn(func() {
+			if items, err := fetchers.listRooms(ctx, accountID, tenantID); err == nil {
+				sources.Rooms = items
+			} else if a != nil && a.logger != nil {
+				a.logger.Warn("voice_companion.briefing_context_rooms_failed", "tenant_id", tenantID, "error", err)
+			}
+		})
 	}
 
-	if a.needsYouInbox != nil {
-		if inbox, err := a.needsYouInbox.GetInbox(ctx, accountID, tenantID, false, 20); err == nil {
-			sources.NeedsYou = inbox
-		} else if a.logger != nil {
-			a.logger.Warn("voice_companion.briefing_context_needs_you_failed", "tenant_id", tenantID, "error", err)
-		}
+	if fetchers.roomActivity != nil {
+		spawn(func() {
+			if activity, err := fetchers.roomActivity(ctx, accountID, tenantID); err == nil {
+				sources.Activity = activity
+			} else if a != nil && a.logger != nil {
+				a.logger.Warn("voice_companion.briefing_context_activity_failed", "tenant_id", tenantID, "error", err)
+			}
+		})
 	}
 
-	if a.agents != nil && a.lookAround != nil {
-		if agentPage, err := a.agents.ListTenantAgents(ctx, accountID, tenantID, agentregistry.DirectoryPage{Limit: 30}); err == nil {
-			for _, agent := range agentPage.Items {
-				if len(sources.LookAroundItems) >= voiceCompanionMaxHighlights*2 {
-					break
-				}
-				suggestions, listErr := a.lookAround.ListSuggestions(ctx, accountID, tenantID, agent.Actor.Id, "open")
-				if listErr != nil {
-					if !errors.Is(listErr, lookaround.ErrForbidden) && !errors.Is(listErr, lookaround.ErrNotFound) && a.logger != nil {
-						a.logger.Warn("voice_companion.briefing_context_look_around_failed", "tenant_id", tenantID, "agent_id", agent.Actor.Id, "error", listErr)
-					}
-					continue
-				}
-				agentName := nonEmptyOrDefault(strings.TrimSpace(agent.Actor.DisplayName), "Look Around")
-				for _, suggestion := range suggestions.Items {
-					sources.LookAroundItems = append(sources.LookAroundItems, voiceCompanionLookAroundHighlight{
-						AgentName:  agentName,
-						Suggestion: suggestion,
+	if fetchers.listWorkItems != nil {
+		spawn(func() {
+			if items, err := fetchers.listWorkItems(ctx, accountID, tenantID); err == nil {
+				sources.WorkItems = items
+			} else if a != nil && a.logger != nil {
+				a.logger.Warn("voice_companion.briefing_context_work_items_failed", "tenant_id", tenantID, "error", err)
+			}
+		})
+	}
+
+	if fetchers.getNeedsYou != nil {
+		spawn(func() {
+			if inbox, err := fetchers.getNeedsYou(ctx, accountID, tenantID); err == nil {
+				sources.NeedsYou = inbox
+			} else if a != nil && a.logger != nil {
+				a.logger.Warn("voice_companion.briefing_context_needs_you_failed", "tenant_id", tenantID, "error", err)
+			}
+		})
+	}
+
+	if fetchers.listLookAround != nil {
+		spawn(func() {
+			if items, err := fetchers.listLookAround(ctx, accountID, tenantID, voiceCompanionMaxHighlights*2); err == nil {
+				highlights := make([]voiceCompanionLookAroundHighlight, 0, len(items))
+				for _, item := range items {
+					highlights = append(highlights, voiceCompanionLookAroundHighlight{
+						AgentName:  nonEmptyOrDefault(strings.TrimSpace(item.AgentDisplayName), "Look Around"),
+						Suggestion: item.Suggestion,
 					})
 				}
+				sources.LookAroundItems = highlights
+			} else if a != nil && a.logger != nil {
+				a.logger.Warn("voice_companion.briefing_context_look_around_failed", "tenant_id", tenantID, "error", err)
 			}
-		} else if a.logger != nil {
-			a.logger.Warn("voice_companion.briefing_context_agents_failed", "tenant_id", tenantID, "error", err)
-		}
+		})
 	}
 
-	if a.voice != nil {
-		if notesPage, err := a.voice.ListPocketNotes(ctx, tenantID, humanActorID, pgtype.Date{}, 14); err == nil {
-			sources.PocketNotes = notesPage.Items
-		} else if a.logger != nil {
-			a.logger.Warn("voice_companion.briefing_context_pocket_notes_failed", "tenant_id", tenantID, "error", err)
-		}
+	if fetchers.listPocketNotes != nil {
+		spawn(func() {
+			if items, err := fetchers.listPocketNotes(ctx, tenantID, humanActorID); err == nil {
+				sources.PocketNotes = items
+			} else if a != nil && a.logger != nil {
+				a.logger.Warn("voice_companion.briefing_context_pocket_notes_failed", "tenant_id", tenantID, "error", err)
+			}
+		})
 	}
 
-	if a.tracking != nil {
-		if trackingPage, err := a.tracking.List(ctx, reminder.TrackingOwner{TenantID: tenantID, ActorID: humanActorID}, "", 20, false); err == nil {
-			sources.TrackingItems = trackingPage.Items
-		} else if a.logger != nil {
-			a.logger.Warn("voice_companion.briefing_context_tracking_failed", "tenant_id", tenantID, "error", err)
-		}
+	if fetchers.listTracking != nil {
+		spawn(func() {
+			if items, err := fetchers.listTracking(ctx, tenantID, humanActorID); err == nil {
+				sources.TrackingItems = items
+			} else if a != nil && a.logger != nil {
+				a.logger.Warn("voice_companion.briefing_context_tracking_failed", "tenant_id", tenantID, "error", err)
+			}
+		})
 	}
 
+	wg.Wait()
 	return sources
 }
 

@@ -3,22 +3,27 @@ package mobilepush
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 type fakePushStore struct {
-	mu      sync.Mutex
-	message store.GetMobilePushMessageRow
-	targets []store.ListPushTargetsForRoomRow
-	cleared []string
+	mu       sync.Mutex
+	message  store.GetMobilePushMessageRow
+	targets  []store.ListPushTargetsForRoomRow
+	cleared  []string
+	clearErr func(phoneID string) error
 }
 
 func (f *fakePushStore) GetMobilePushMessage(context.Context, string) (store.GetMobilePushMessageRow, error) {
@@ -30,6 +35,14 @@ func (f *fakePushStore) ListPushTargetsForRoom(context.Context, store.ListPushTa
 }
 
 func (f *fakePushStore) ClearPairedPhonePushGrant(_ context.Context, arg store.ClearPairedPhonePushGrantParams) error {
+	f.mu.Lock()
+	fn := f.clearErr
+	f.mu.Unlock()
+	if fn != nil {
+		if err := fn(arg.ID); err != nil {
+			return err
+		}
+	}
 	f.mu.Lock()
 	f.cleared = append(f.cleared, arg.ID)
 	f.mu.Unlock()
@@ -230,4 +243,365 @@ func TestBlockedTerminalFallsBackToDecisionOnLegacyPushService(t *testing.T) {
 	if len(kinds) != 2 || kinds[0] != KindTerminalBlocked || kinds[1] != KindDecision {
 		t.Fatalf("expected fallback [%s, %s], got %v", KindTerminalBlocked, KindDecision, kinds)
 	}
+}
+
+func TestWorkerPartialRetryDeduplicationAcrossMultiDeviceAndCascadingFailures(t *testing.T) {
+	t.Parallel()
+
+	t.Run("2-phone partial failure skips delivered phone on retry and purges on completion", func(t *testing.T) {
+		t.Parallel()
+
+		var mu sync.Mutex
+		sendsByGrant := map[string]int{}
+		statusByGrant := map[string]int{
+			"grant_1": http.StatusAccepted,
+			"grant_2": http.StatusInternalServerError,
+		}
+		pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req sendRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			sendsByGrant[req.Grant]++
+			status := statusByGrant[req.Grant]
+			mu.Unlock()
+			w.WriteHeader(status)
+		}))
+		defer pushSrv.Close()
+
+		st := &fakePushStore{
+			message: store.GetMobilePushMessageRow{
+				EventID:         "evt_dec_2phone",
+				TenantID:        "tenant_1",
+				RoomID:          "room_1",
+				DeciderActorIds: []string{"actor_human"},
+			},
+			targets: []store.ListPushTargetsForRoomRow{
+				{ID: "phone_1", AccountID: "acct_1", HumanActorID: "actor_human", PushGrant: "grant_1", PushServiceUrl: pushSrv.URL, PushDecisions: true},
+				{ID: "phone_2", AccountID: "acct_1", HumanActorID: "actor_human", PushGrant: "grant_2", PushServiceUrl: pushSrv.URL, PushDecisions: true},
+			},
+		}
+		w := NewWorkerWithStore(st, "0123456789abcdef0123456789abcdef", pushSrv.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+		job := &river.Job[Args]{
+			JobRow: &rivertype.JobRow{ID: 101},
+			Args:   Args{EventID: "evt_dec_2phone", TenantID: "tenant_1"},
+		}
+
+		// Attempt 1: phone_1 succeeds, phone_2 fails transiently -> job errors.
+		if err := w.Work(t.Context(), job); err == nil {
+			t.Fatal("expected attempt 1 to fail due to phone_2 500")
+		}
+		if sendsByGrant["grant_1"] != 1 || sendsByGrant["grant_2"] != 1 {
+			t.Fatalf("attempt 1 sends = %+v, want {grant_1:1, grant_2:1}", sendsByGrant)
+		}
+
+		// Attempt 2: phone_2 recovers -> phone_1 is skipped, phone_2 succeeds, round state purged.
+		mu.Lock()
+		statusByGrant["grant_2"] = http.StatusAccepted
+		mu.Unlock()
+		if err := w.Work(t.Context(), job); err != nil {
+			t.Fatalf("attempt 2 unexpected error: %v", err)
+		}
+		if sendsByGrant["grant_1"] != 1 || sendsByGrant["grant_2"] != 2 {
+			t.Fatalf("after attempt 2 sends = %+v, want {grant_1:1, grant_2:2}", sendsByGrant)
+		}
+		w.retryDedupMu.Lock()
+		remaining := len(w.retryDelivered)
+		w.retryDedupMu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("retryDelivered should be purged on completion, got %d entries", remaining)
+		}
+	})
+
+	t.Run("3-phone cascading failures preserve delivered set across 3 attempts", func(t *testing.T) {
+		t.Parallel()
+
+		var mu sync.Mutex
+		sendsByGrant := map[string]int{}
+		statusByGrant := map[string]int{
+			"grant_1": http.StatusAccepted,
+			"grant_2": http.StatusServiceUnavailable,
+			"grant_3": http.StatusServiceUnavailable,
+		}
+		pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req sendRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			sendsByGrant[req.Grant]++
+			status := statusByGrant[req.Grant]
+			mu.Unlock()
+			w.WriteHeader(status)
+		}))
+		defer pushSrv.Close()
+
+		st := &fakePushStore{
+			message: store.GetMobilePushMessageRow{
+				EventID:         "evt_dec_3phone",
+				TenantID:        "tenant_1",
+				RoomID:          "room_1",
+				DeciderActorIds: []string{"actor_human"},
+			},
+			targets: []store.ListPushTargetsForRoomRow{
+				{ID: "phone_1", AccountID: "acct_1", HumanActorID: "actor_human", PushGrant: "grant_1", PushServiceUrl: pushSrv.URL, PushDecisions: true},
+				{ID: "phone_2", AccountID: "acct_1", HumanActorID: "actor_human", PushGrant: "grant_2", PushServiceUrl: pushSrv.URL, PushDecisions: true},
+				{ID: "phone_3", AccountID: "acct_1", HumanActorID: "actor_human", PushGrant: "grant_3", PushServiceUrl: pushSrv.URL, PushDecisions: true},
+			},
+		}
+		w := NewWorkerWithStore(st, "0123456789abcdef0123456789abcdef", pushSrv.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+		job := &river.Job[Args]{
+			JobRow: &rivertype.JobRow{ID: 202},
+			Args:   Args{EventID: "evt_dec_3phone", TenantID: "tenant_1"},
+		}
+
+		// Attempt 1: phone_1 succeeds; phone_2 and phone_3 fail.
+		if err := w.Work(t.Context(), job); err == nil {
+			t.Fatal("expected attempt 1 failure")
+		}
+		// Attempt 2: phone_2 recovers (429 rate-limited is terminal too); phone_3 still fails.
+		mu.Lock()
+		statusByGrant["grant_2"] = http.StatusTooManyRequests
+		mu.Unlock()
+		if err := w.Work(t.Context(), job); err == nil {
+			t.Fatal("expected attempt 2 failure")
+		}
+		// Attempt 3: phone_3 recovers -> both phone_1 and phone_2 skipped.
+		mu.Lock()
+		statusByGrant["grant_3"] = http.StatusAccepted
+		mu.Unlock()
+		if err := w.Work(t.Context(), job); err != nil {
+			t.Fatalf("attempt 3 unexpected error: %v", err)
+		}
+		if sendsByGrant["grant_1"] != 1 || sendsByGrant["grant_2"] != 2 || sendsByGrant["grant_3"] != 3 {
+			t.Fatalf("cascading sends = %+v, want {grant_1:1, grant_2:2, grant_3:3}", sendsByGrant)
+		}
+		w.retryDedupMu.Lock()
+		remaining := len(w.retryDelivered)
+		w.retryDedupMu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("retryDelivered not purged after cascading completion: %d", remaining)
+		}
+	})
+
+	t.Run("410 Gone grant-clear DB failure retries that phone until clear succeeds", func(t *testing.T) {
+		t.Parallel()
+
+		var mu sync.Mutex
+		sendsByGrant := map[string]int{}
+		statusByGrant := map[string]int{
+			"grant_1": http.StatusAccepted,
+			"grant_2": http.StatusGone,
+			"grant_3": http.StatusBadGateway,
+		}
+		pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req sendRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			sendsByGrant[req.Grant]++
+			status := statusByGrant[req.Grant]
+			mu.Unlock()
+			w.WriteHeader(status)
+		}))
+		defer pushSrv.Close()
+
+		clearAttempts := 0
+		st := &fakePushStore{
+			message: store.GetMobilePushMessageRow{
+				EventID:         "evt_dec_410",
+				TenantID:        "tenant_1",
+				RoomID:          "room_1",
+				DeciderActorIds: []string{"actor_human"},
+			},
+			targets: []store.ListPushTargetsForRoomRow{
+				{ID: "phone_1", AccountID: "acct_1", HumanActorID: "actor_human", PushGrant: "grant_1", PushServiceUrl: pushSrv.URL, PushDecisions: true},
+				{ID: "phone_2", AccountID: "acct_1", HumanActorID: "actor_human", PushGrant: "grant_2", PushServiceUrl: pushSrv.URL, PushDecisions: true},
+				{ID: "phone_3", AccountID: "acct_1", HumanActorID: "actor_human", PushGrant: "grant_3", PushServiceUrl: pushSrv.URL, PushDecisions: true},
+			},
+			clearErr: func(phoneID string) error {
+				if phoneID == "phone_2" {
+					clearAttempts++
+					if clearAttempts == 1 {
+						return errors.New("db timeout clearing push grant")
+					}
+				}
+				return nil
+			},
+		}
+		w := NewWorkerWithStore(st, "0123456789abcdef0123456789abcdef", pushSrv.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+		job := &river.Job[Args]{
+			JobRow: &rivertype.JobRow{ID: 303},
+			Args:   Args{EventID: "evt_dec_410", TenantID: "tenant_1"},
+		}
+
+		// Attempt 1: phone_1 delivered, phone_2 got 410 but DB clear failed (must NOT mark done), phone_3 got 502.
+		if err := w.Work(t.Context(), job); err == nil {
+			t.Fatal("expected attempt 1 failure")
+		}
+		// Attempt 2: phone_1 skipped; phone_2 retried -> 410 DB clear succeeds (now marked done); phone_3 still 502.
+		if err := w.Work(t.Context(), job); err == nil {
+			t.Fatal("expected attempt 2 failure (phone_3 still 502)")
+		}
+		// Attempt 3: phone_1 AND phone_2 skipped; phone_3 recovers -> round completes cleanly.
+		mu.Lock()
+		statusByGrant["grant_3"] = http.StatusAccepted
+		mu.Unlock()
+		if err := w.Work(t.Context(), job); err != nil {
+			t.Fatalf("attempt 3 unexpected error: %v", err)
+		}
+		if sendsByGrant["grant_1"] != 1 || sendsByGrant["grant_2"] != 2 || sendsByGrant["grant_3"] != 3 {
+			t.Fatalf("410 clear retry sends = %+v, want {grant_1:1, grant_2:2, grant_3:3}", sendsByGrant)
+		}
+		if len(st.cleared) != 1 || st.cleared[0] != "phone_2" {
+			t.Fatalf("cleared grants = %v, want [phone_2]", st.cleared)
+		}
+	})
+}
+
+func TestTerminalBlockedPartialRetryDeduplication(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	sendsByGrant := map[string]int{}
+	statusByGrant := map[string]int{
+		"grant_1": http.StatusAccepted,
+		"grant_2": http.StatusServiceUnavailable,
+	}
+	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req sendRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		sendsByGrant[req.Grant]++
+		status := statusByGrant[req.Grant]
+		mu.Unlock()
+		w.WriteHeader(status)
+	}))
+	defer pushSrv.Close()
+
+	st := &fakePushStore{
+		targets: []store.ListPushTargetsForRoomRow{
+			{ID: "phone_1", AccountID: "acct_1", HumanActorID: "actor_human", PushGrant: "grant_1", PushServiceUrl: pushSrv.URL, PushDecisions: true},
+			{ID: "phone_2", AccountID: "acct_1", HumanActorID: "actor_human", PushGrant: "grant_2", PushServiceUrl: pushSrv.URL, PushDecisions: true},
+		},
+	}
+	w := NewWorkerWithStore(st, "0123456789abcdef0123456789abcdef", pushSrv.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	tw := &TerminalBlockedWorker{parent: w}
+
+	// 1. TerminalBlockedWorker.Work with River job ID > 0 deduplicates partial retry.
+	job := &river.Job[TerminalBlockedArgs]{
+		JobRow: &rivertype.JobRow{ID: 404},
+		Args: TerminalBlockedArgs{
+			TenantID:   "tenant_1",
+			TerminalID: "term_job",
+			Turn:       "blocked",
+		},
+	}
+	if err := tw.Work(t.Context(), job); err == nil {
+		t.Fatal("expected attempt 1 failure for phone_2")
+	}
+	mu.Lock()
+	statusByGrant["grant_2"] = http.StatusAccepted
+	mu.Unlock()
+	if err := tw.Work(t.Context(), job); err != nil {
+		t.Fatalf("attempt 2 unexpected error: %v", err)
+	}
+	if sendsByGrant["grant_1"] != 1 || sendsByGrant["grant_2"] != 2 {
+		t.Fatalf("TerminalBlockedWorker sends = %+v, want {grant_1:1, grant_2:2}", sendsByGrant)
+	}
+
+	// 2. Direct NotifyBlockedTerminal (fallback round key) deduplicates partial retry
+	//    and purges on success so a later legitimate trigger delivers to all phones again.
+	mu.Lock()
+	sendsByGrant = map[string]int{}
+	statusByGrant["grant_1"] = http.StatusAccepted
+	statusByGrant["grant_2"] = http.StatusBadGateway
+	mu.Unlock()
+
+	ev := BlockedTerminalEvent{
+		TenantID:   "tenant_1",
+		TerminalID: "term_direct",
+		Turn:       "blocked",
+	}
+	if err := w.NotifyBlockedTerminal(t.Context(), ev); err == nil {
+		t.Fatal("expected NotifyBlockedTerminal attempt 1 failure")
+	}
+	mu.Lock()
+	statusByGrant["grant_2"] = http.StatusAccepted
+	mu.Unlock()
+	if err := w.NotifyBlockedTerminal(t.Context(), ev); err != nil {
+		t.Fatalf("NotifyBlockedTerminal attempt 2 error: %v", err)
+	}
+	if sendsByGrant["grant_1"] != 1 || sendsByGrant["grant_2"] != 2 {
+		t.Fatalf("NotifyBlockedTerminal retry sends = %+v, want {grant_1:1, grant_2:2}", sendsByGrant)
+	}
+
+	// Subsequent legitimate trigger after completion must deliver to both phones again.
+	if err := w.NotifyBlockedTerminal(t.Context(), ev); err != nil {
+		t.Fatalf("NotifyBlockedTerminal repeat trigger error: %v", err)
+	}
+	if sendsByGrant["grant_1"] != 2 || sendsByGrant["grant_2"] != 3 {
+		t.Fatalf("NotifyBlockedTerminal repeat sends = %+v, want {grant_1:2, grant_2:3}", sendsByGrant)
+	}
+}
+
+func TestRetryDedupCacheBoundsTTLAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	// Zero-value Worker must never panic.
+	var zeroWorker Worker
+	base := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	if snap := zeroWorker.retryDeliveredSnapshot("missing", base); snap != nil {
+		t.Fatalf("expected nil snapshot on zero worker, got %+v", snap)
+	}
+	zeroWorker.clearRetryDelivered("missing")
+
+	// Hard cap <= maxRetryDedupEntries with oldest-entry eviction.
+	for i := range maxRetryDedupEntries + 128 {
+		zeroWorker.recordRetryDelivered(
+			fmt.Sprintf("msg:job:%d", i),
+			map[string]struct{}{"phone_1:decision": {}},
+			base.Add(time.Duration(i)*time.Millisecond),
+		)
+	}
+	zeroWorker.retryDedupMu.Lock()
+	size := len(zeroWorker.retryDelivered)
+	_, oldestStillPresent := zeroWorker.retryDelivered["msg:job:0"]
+	_, newestPresent := zeroWorker.retryDelivered[fmt.Sprintf("msg:job:%d", maxRetryDedupEntries+127)]
+	zeroWorker.retryDedupMu.Unlock()
+	if size > maxRetryDedupEntries {
+		t.Fatalf("retryDelivered size = %d exceeded hard cap %d", size, maxRetryDedupEntries)
+	}
+	if oldestStillPresent {
+		t.Fatal("expected oldest entry msg:job:0 to be evicted")
+	}
+	if !newestPresent {
+		t.Fatal("expected newest entry to remain present")
+	}
+
+	// TTL expiry (> retryDedupTTL) drops stale entries.
+	wTTL := &Worker{}
+	wTTL.recordRetryDelivered("msg:job:ttl", map[string]struct{}{"phone_1:message": {}}, base)
+	if snap := wTTL.retryDeliveredSnapshot("msg:job:ttl", base.Add(retryDedupTTL)); len(snap) != 1 {
+		t.Fatalf("entry at exact TTL should still be present, got %+v", snap)
+	}
+	if snap := wTTL.retryDeliveredSnapshot("msg:job:ttl", base.Add(retryDedupTTL+time.Second)); snap != nil {
+		t.Fatalf("entry past retryDedupTTL should expire, got %+v", snap)
+	}
+
+	// Concurrent -race stress test across record, snapshot, and clear.
+	wRace := &Worker{}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(workerIdx int) {
+			defer wg.Done()
+			for i := range 200 {
+				key := fmt.Sprintf("msg:job:%d", (workerIdx*13+i)%32)
+				now := base.Add(time.Duration(i) * time.Second)
+				wRace.recordRetryDelivered(key, map[string]struct{}{fmt.Sprintf("phone_%d", workerIdx): {}}, now)
+				_ = wRace.retryDeliveredSnapshot(key, now.Add(time.Minute))
+				if i%7 == 0 {
+					wRace.clearRetryDelivered(key)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

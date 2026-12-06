@@ -3,17 +3,21 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/needsyouinbox"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
@@ -431,4 +435,167 @@ func TestSubmitVoiceCompanionBargeInCommitsMessageAndOptionalAudio(t *testing.T)
 	if recMissing.Code != http.StatusNotFound {
 		t.Fatalf("missing target actor status=%d want 404", recMissing.Code)
 	}
+}
+
+func TestVoiceCompanionBriefingSourcesParallelFetchSingleBatchLookAroundAndDegradation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("executes all 7 source fetches concurrently with a single batch Look Around call", func(t *testing.T) {
+		t.Parallel()
+
+		const totalFetchers = 7
+		var started atomic.Int32
+		allStarted := make(chan struct{})
+		var closeOnce sync.Once
+		enterBarrier := func() {
+			if started.Add(1) == totalFetchers {
+				closeOnce.Do(func() { close(allStarted) })
+			}
+			select {
+			case <-allStarted:
+			case <-time.After(3 * time.Second):
+			}
+		}
+
+		var lookAroundCalls atomic.Int32
+		var lookAroundLimit atomic.Int32
+		now := time.Date(2026, 12, 6, 9, 0, 0, 0, time.UTC)
+
+		fetchers := voiceCompanionBriefingFetchers{
+			listRooms: func(context.Context, string, string) ([]httpapi.RoomListItem, error) {
+				enterBarrier()
+				return []httpapi.RoomListItem{{Id: "room_1", Name: "Ops"}}, nil
+			},
+			roomActivity: func(context.Context, string, string) (httpapi.TenantRoomActivity, error) {
+				enterBarrier()
+				return httpapi.TenantRoomActivity{RunningRoomIds: []string{"room_1"}}, nil
+			},
+			listWorkItems: func(context.Context, string, string) ([]workitem.Item, error) {
+				enterBarrier()
+				return []workitem.Item{{ID: "wi_1", Title: "Ship fix"}}, nil
+			},
+			getNeedsYou: func(context.Context, string, string) (needsyouinbox.Inbox, error) {
+				enterBarrier()
+				return needsyouinbox.Inbox{Decisions: []needsyouinbox.DecisionItem{{DecisionID: "dec_1"}}}, nil
+			},
+			listLookAround: func(_ context.Context, _, _ string, limit int) ([]lookaround.HumanOpenSuggestion, error) {
+				lookAroundCalls.Add(1)
+				lookAroundLimit.Store(int32(limit))
+				enterBarrier()
+				return []lookaround.HumanOpenSuggestion{
+					{
+						AgentDisplayName: "Infra Bot",
+						Suggestion: httpapi.AgentLookAroundSuggestion{
+							Id:        "sugg_1",
+							Title:     "Cache hit drop",
+							Priority:  httpapi.LookAroundSuggestionPriorityUrgent,
+							UpdatedAt: now,
+						},
+					},
+					{
+						AgentDisplayName: "   ",
+						Suggestion: httpapi.AgentLookAroundSuggestion{
+							Id:        "sugg_2",
+							Title:     "Fallback name check",
+							Priority:  httpapi.LookAroundSuggestionPriorityMedium,
+							UpdatedAt: now.Add(-time.Minute),
+						},
+					},
+				}, nil
+			},
+			listPocketNotes: func(context.Context, string, string) ([]httpapi.PocketNote, error) {
+				enterBarrier()
+				return []httpapi.PocketNote{{Date: "2026-12-06", Text: "Note"}}, nil
+			},
+			listTracking: func(context.Context, string, string) ([]reminder.TrackingItem, error) {
+				enterBarrier()
+				return []reminder.TrackingItem{{ID: "tr_1", Status: "open"}}, nil
+			},
+		}
+
+		a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		sources := loadVoiceCompanionBriefingSourcesWithFetchers(
+			t.Context(),
+			a,
+			"acc_alice",
+			"ten_1",
+			"actor_alice",
+			fetchers,
+		)
+
+		if got := started.Load(); got != totalFetchers {
+			t.Fatalf("concurrent fetchers started = %d, want %d", got, totalFetchers)
+		}
+		select {
+		case <-allStarted:
+		default:
+			t.Fatal("fetchers did not reach parallel barrier simultaneously")
+		}
+		if got := lookAroundCalls.Load(); got != 1 {
+			t.Fatalf("Look Around batch calls = %d, want 1", got)
+		}
+		if got := lookAroundLimit.Load(); got != voiceCompanionMaxHighlights*2 {
+			t.Fatalf("Look Around batch limit = %d, want %d", got, voiceCompanionMaxHighlights*2)
+		}
+		if len(sources.Rooms) != 1 || len(sources.Activity.RunningRoomIds) != 1 ||
+			len(sources.WorkItems) != 1 || len(sources.NeedsYou.Decisions) != 1 ||
+			len(sources.PocketNotes) != 1 || len(sources.TrackingItems) != 1 {
+			t.Fatalf("expected all 7 source fields populated, got %+v", sources)
+		}
+		if len(sources.LookAroundItems) != 2 ||
+			sources.LookAroundItems[0].AgentName != "Infra Bot" ||
+			sources.LookAroundItems[1].AgentName != "Look Around" {
+			t.Fatalf("unexpected LookAroundItems: %+v", sources.LookAroundItems)
+		}
+	})
+
+	t.Run("partial source failures degrade gracefully without racing", func(t *testing.T) {
+		t.Parallel()
+
+		fetchers := voiceCompanionBriefingFetchers{
+			listRooms: func(context.Context, string, string) ([]httpapi.RoomListItem, error) {
+				return nil, errors.New("rooms unavailable")
+			},
+			roomActivity: func(context.Context, string, string) (httpapi.TenantRoomActivity, error) {
+				return httpapi.TenantRoomActivity{}, errors.New("activity unavailable")
+			},
+			listWorkItems: func(context.Context, string, string) ([]workitem.Item, error) {
+				return []workitem.Item{{ID: "wi_ok"}}, nil
+			},
+			getNeedsYou: func(context.Context, string, string) (needsyouinbox.Inbox, error) {
+				return needsyouinbox.Inbox{}, errors.New("inbox unavailable")
+			},
+			listLookAround: func(context.Context, string, string, int) ([]lookaround.HumanOpenSuggestion, error) {
+				return nil, errors.New("look around unavailable")
+			},
+			listPocketNotes: func(context.Context, string, string) ([]httpapi.PocketNote, error) {
+				return []httpapi.PocketNote{{Date: "2026-12-06", Text: "Keep going"}}, nil
+			},
+			listTracking: func(context.Context, string, string) ([]reminder.TrackingItem, error) {
+				return nil, errors.New("tracking unavailable")
+			},
+		}
+
+		a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		sources := loadVoiceCompanionBriefingSourcesWithFetchers(
+			t.Context(),
+			a,
+			"acc_alice",
+			"ten_1",
+			"actor_alice",
+			fetchers,
+		)
+		if len(sources.WorkItems) != 1 || len(sources.PocketNotes) != 1 {
+			t.Fatalf("surviving sources should still populate on partial failures: %+v", sources)
+		}
+		if len(sources.Rooms) != 0 || len(sources.LookAroundItems) != 0 || len(sources.TrackingItems) != 0 {
+			t.Fatalf("failed sources should remain empty: %+v", sources)
+		}
+
+		// Calling defaultLoadVoiceCompanionBriefingSources with nil services is a clean no-op.
+		empty := defaultLoadVoiceCompanionBriefingSources(t.Context(), a, "acc_alice", "ten_1", "actor_alice")
+		if len(empty.Rooms) != 0 || len(empty.LookAroundItems) != 0 {
+			t.Fatalf("expected empty sources when services are nil, got %+v", empty)
+		}
+	})
 }

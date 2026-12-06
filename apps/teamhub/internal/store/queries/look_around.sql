@@ -225,6 +225,74 @@ ORDER BY
     id DESC
 LIMIT sqlc.arg(max_rows)::integer;
 
+-- name: ListOpenAgentSuggestionsForHuman :many
+-- Read-only batch query across all active Agents readable by the calling Human.
+-- Mirrors AuthorizeAgentLookAroundRead predicates verbatim and splits open vs.
+-- due snoozed rows via UNION ALL so PostgreSQL uses idx_agent_suggestions_agent_status
+-- and idx_agent_suggestions_snoozed_due without issuing UPDATE writes on GET.
+WITH authorized_agents AS (
+    SELECT registration.actor_id,
+           coalesce(agent.display_name, '')::text AS agent_display_name
+    FROM agent_registrations registration
+    JOIN actors agent
+      ON agent.id = registration.actor_id
+     AND agent.tenant_id = registration.tenant_id
+    JOIN actors caller
+      ON caller.tenant_id = registration.tenant_id
+    WHERE registration.tenant_id = sqlc.arg(tenant_id)::text
+      AND registration.status = 'active'
+      AND registration.agent_type IN ('general', 'anotherme')
+      AND caller.account_id = sqlc.arg(account_id)::text
+      AND caller.kind = 'human'
+      AND (
+          registration.created_by_actor_id = caller.id
+          OR registration.user_artifact_owner_actor_id = caller.id
+          OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+          OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
+      )
+),
+candidates AS (
+    SELECT s.id, s.tenant_id, s.agent_actor_id, a.agent_display_name,
+           s.title, s.summary, s.rationale, s.category, s.priority,
+           s.dedupe_key, s.source_url,
+           'open'::text AS status,
+           NULL::timestamptz AS snoozed_until,
+           s.promoted_work_item_id, s.created_at, s.updated_at
+    FROM agent_suggestions s
+    JOIN authorized_agents a ON a.actor_id = s.agent_actor_id
+    WHERE s.tenant_id = sqlc.arg(tenant_id)::text
+      AND s.status = 'open'
+    UNION ALL
+    SELECT s.id, s.tenant_id, s.agent_actor_id, a.agent_display_name,
+           s.title, s.summary, s.rationale, s.category, s.priority,
+           s.dedupe_key, s.source_url,
+           'open'::text AS status,
+           NULL::timestamptz AS snoozed_until,
+           s.promoted_work_item_id, s.created_at, s.updated_at
+    FROM agent_suggestions s
+    JOIN authorized_agents a ON a.actor_id = s.agent_actor_id
+    WHERE s.tenant_id = sqlc.arg(tenant_id)::text
+      AND s.status = 'snoozed'
+      AND s.snoozed_until IS NOT NULL
+      AND s.snoozed_until <= sqlc.arg(now)::timestamptz
+)
+SELECT id, tenant_id, agent_actor_id, agent_display_name,
+       title, summary, rationale, category, priority,
+       dedupe_key, source_url, status, snoozed_until,
+       promoted_work_item_id, created_at, updated_at
+FROM candidates
+ORDER BY
+    CASE priority
+        WHEN 'urgent' THEN 0
+        WHEN 'high' THEN 1
+        WHEN 'medium' THEN 2
+        ELSE 3
+    END,
+    updated_at DESC,
+    created_at DESC,
+    id DESC
+LIMIT sqlc.arg(max_rows)::integer;
+
 -- name: ListDismissedAgentSuggestionDedupeKeys :many
 -- Lightweight index-backed lookup for Look Around sweep prompt deduplication.
 SELECT dedupe_key

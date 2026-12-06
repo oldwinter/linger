@@ -3,6 +3,7 @@ package mobilepush
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
@@ -22,6 +24,8 @@ type fakeLiveActivityStore struct {
 	laTargets              []store.ListLiveActivityTargetsForAccountRow
 	evictedPushToStart     []store.EvictPairedPhonePushToStartGrantParams
 	evictedActiveActivity  []store.EvictPairedPhoneActiveActivityGrantParams
+	evictPushToStartErr    func(phoneID string) error
+	evictActiveActivityErr func(phoneID string) error
 	primaryPushGrantClears int
 }
 
@@ -31,12 +35,28 @@ func (f *fakeLiveActivityStore) ListLiveActivityTargetsForAccount(context.Contex
 
 func (f *fakeLiveActivityStore) EvictPairedPhonePushToStartGrant(_ context.Context, arg store.EvictPairedPhonePushToStartGrantParams) error {
 	f.mu.Lock()
+	fn := f.evictPushToStartErr
+	f.mu.Unlock()
+	if fn != nil {
+		if err := fn(arg.ID); err != nil {
+			return err
+		}
+	}
+	f.mu.Lock()
 	f.evictedPushToStart = append(f.evictedPushToStart, arg)
 	f.mu.Unlock()
 	return nil
 }
 
 func (f *fakeLiveActivityStore) EvictPairedPhoneActiveActivityGrant(_ context.Context, arg store.EvictPairedPhoneActiveActivityGrantParams) error {
+	f.mu.Lock()
+	fn := f.evictActiveActivityErr
+	f.mu.Unlock()
+	if fn != nil {
+		if err := fn(arg.ID); err != nil {
+			return err
+		}
+	}
 	f.mu.Lock()
 	f.evictedActiveActivity = append(f.evictedActiveActivity, arg)
 	f.mu.Unlock()
@@ -409,5 +429,206 @@ func TestLiveActivityThrottleEnforcesHardCap(t *testing.T) {
 	w.throttleMu.Unlock()
 	if size > maxThrottleEntries {
 		t.Fatalf("liveActivityThrottle size=%d exceeded hard cap %d", size, maxThrottleEntries)
+	}
+}
+
+func TestLiveActivityWorkerPartialRetryDeduplication(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	sendsByGrant := map[string]int{}
+	statusByGrant := map[string]int{}
+
+	pushSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req sendRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		sendsByGrant[req.Grant]++
+		status := statusByGrant[req.Grant]
+		if status == 0 {
+			status = http.StatusAccepted
+		}
+		mu.Unlock()
+		w.WriteHeader(status)
+	}))
+	defer pushSrv.Close()
+
+	st := &fakeLiveActivityStore{
+		laTargets: []store.ListLiveActivityTargetsForAccountRow{
+			{
+				ID:                  "phone_ios",
+				AccountID:           "acct_1",
+				Platform:            "ios",
+				PushServiceUrl:      pushSrv.URL,
+				PushToStartGrant:    "pts_ios",
+				ActiveActivityGrant: "upd_ios",
+				HandoffEnabled:      true,
+			},
+			{
+				ID:             "phone_android",
+				AccountID:      "acct_1",
+				Platform:       "android",
+				PushGrant:      "fcm_android",
+				PushServiceUrl: pushSrv.URL,
+				HandoffEnabled: true,
+			},
+		},
+	}
+
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	w := NewWorkerWithStore(st, "0123456789abcdef0123456789abcdef", pushSrv.Client(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+	w.SetDefaultPushServiceURL(pushSrv.URL)
+	w.now = func() time.Time { return now }
+	lw := &LiveActivityWorker{parent: w}
+
+	// 1. Start partial retry: iOS succeeds, Android fails 502 -> retry skips iOS and delivers to Android.
+	mu.Lock()
+	statusByGrant["pts_ios"] = http.StatusAccepted
+	statusByGrant["fcm_android"] = http.StatusBadGateway
+	mu.Unlock()
+	startJob := &river.Job[LiveActivityArgs]{
+		JobRow: &rivertype.JobRow{ID: 501},
+		Args: LiveActivityArgs{
+			AccountID: "acct_1",
+			Event:     LiveActivityEventStart,
+			EventID:   "handoff_start_1",
+			ContentState: LiveActivityContentState{
+				ActiveCount: 1,
+				State:       "working",
+			},
+		},
+	}
+	if err := lw.Work(t.Context(), startJob); err == nil {
+		t.Fatal("expected start attempt 1 failure for Android")
+	}
+	mu.Lock()
+	statusByGrant["fcm_android"] = http.StatusAccepted
+	mu.Unlock()
+	now = now.Add(5 * time.Second)
+	if err := lw.Work(t.Context(), startJob); err != nil {
+		t.Fatalf("start attempt 2 unexpected error: %v", err)
+	}
+	if sendsByGrant["pts_ios"] != 1 || sendsByGrant["fcm_android"] != 2 {
+		t.Fatalf("start retry sends = %+v, want {pts_ios:1, fcm_android:2}", sendsByGrant)
+	}
+
+	// 2. Urgent needs_you update partial retry AFTER >3s throttle gap:
+	//    iOS succeeds on attempt 1, Android fails 503. Attempt 2 runs 10s later (> DefaultLiveActivityMinUpdateGap);
+	//    iOS must STILL be skipped by retry dedup before throttle evaluation.
+	mu.Lock()
+	sendsByGrant = map[string]int{}
+	statusByGrant["upd_ios"] = http.StatusAccepted
+	statusByGrant["fcm_android"] = http.StatusServiceUnavailable
+	mu.Unlock()
+	updateJob := &river.Job[LiveActivityArgs]{
+		JobRow: &rivertype.JobRow{ID: 502},
+		Args: LiveActivityArgs{
+			AccountID: "acct_1",
+			Event:     LiveActivityEventUpdate,
+			EventID:   "handoff_urgent_1",
+			ContentState: LiveActivityContentState{
+				ActiveCount:   1,
+				NeedsYouCount: 1,
+				State:         "needs_you",
+				RiskTier:      "high",
+			},
+		},
+	}
+	if err := lw.Work(t.Context(), updateJob); err == nil {
+		t.Fatal("expected urgent update attempt 1 failure")
+	}
+	now = now.Add(DefaultLiveActivityMinUpdateGap + 10*time.Second)
+	mu.Lock()
+	statusByGrant["fcm_android"] = http.StatusAccepted
+	mu.Unlock()
+	if err := lw.Work(t.Context(), updateJob); err != nil {
+		t.Fatalf("urgent update attempt 2 unexpected error: %v", err)
+	}
+	if sendsByGrant["upd_ios"] != 1 || sendsByGrant["fcm_android"] != 2 {
+		t.Fatalf("urgent update retry (>3s gap) sends = %+v, want {upd_ios:1, fcm_android:2}", sendsByGrant)
+	}
+
+	// 3. End partial retry: iOS fails 503, Android succeeds -> retry skips Android and finishes iOS.
+	mu.Lock()
+	sendsByGrant = map[string]int{}
+	statusByGrant["upd_ios"] = http.StatusServiceUnavailable
+	statusByGrant["fcm_android"] = http.StatusAccepted
+	mu.Unlock()
+	endJob := &river.Job[LiveActivityArgs]{
+		JobRow: &rivertype.JobRow{ID: 503},
+		Args: LiveActivityArgs{
+			AccountID: "acct_1",
+			Event:     LiveActivityEventEnd,
+			EventID:   "handoff_end_1",
+		},
+	}
+	if err := lw.Work(t.Context(), endJob); err == nil {
+		t.Fatal("expected end attempt 1 failure for iOS")
+	}
+	now = now.Add(4 * time.Second)
+	mu.Lock()
+	statusByGrant["upd_ios"] = http.StatusAccepted
+	mu.Unlock()
+	if err := lw.Work(t.Context(), endJob); err != nil {
+		t.Fatalf("end attempt 2 unexpected error: %v", err)
+	}
+	if sendsByGrant["upd_ios"] != 2 || sendsByGrant["fcm_android"] != 1 {
+		t.Fatalf("end retry sends = %+v, want {upd_ios:2, fcm_android:1}", sendsByGrant)
+	}
+
+	// 4. Distinct job.ID for a subsequent lock->unlock->lock cycle delivers to all phones again.
+	mu.Lock()
+	sendsByGrant = map[string]int{}
+	statusByGrant["pts_ios"] = http.StatusAccepted
+	statusByGrant["fcm_android"] = http.StatusAccepted
+	mu.Unlock()
+	nextCycleJob := &river.Job[LiveActivityArgs]{
+		JobRow: &rivertype.JobRow{ID: 504},
+		Args:   startJob.Args,
+	}
+	if err := lw.Work(t.Context(), nextCycleJob); err != nil {
+		t.Fatalf("subsequent lock cycle start error: %v", err)
+	}
+	if sendsByGrant["pts_ios"] != 1 || sendsByGrant["fcm_android"] != 1 {
+		t.Fatalf("next lock cycle sends = %+v, want {pts_ios:1, fcm_android:1}", sendsByGrant)
+	}
+
+	// 5. 410 Gone eviction DB failure retries iOS while skipping already-handled Android (400/429 terminal).
+	mu.Lock()
+	sendsByGrant = map[string]int{}
+	statusByGrant["pts_ios"] = http.StatusGone
+	statusByGrant["fcm_android"] = http.StatusBadRequest
+	mu.Unlock()
+	evictCalls := 0
+	st.mu.Lock()
+	st.evictPushToStartErr = func(phoneID string) error {
+		if phoneID == "phone_ios" {
+			evictCalls++
+			if evictCalls == 1 {
+				return errors.New("transient eviction DB error")
+			}
+		}
+		return nil
+	}
+	st.mu.Unlock()
+
+	evictJob := &river.Job[LiveActivityArgs]{
+		JobRow: &rivertype.JobRow{ID: 505},
+		Args:   startJob.Args,
+	}
+	if err := lw.Work(t.Context(), evictJob); err == nil {
+		t.Fatal("expected attempt 1 failure when 410 eviction DB write fails")
+	}
+	if err := lw.Work(t.Context(), evictJob); err != nil {
+		t.Fatalf("expected attempt 2 to succeed once eviction succeeds: %v", err)
+	}
+	if sendsByGrant["pts_ios"] != 2 || sendsByGrant["fcm_android"] != 1 {
+		t.Fatalf("410 eviction retry sends = %+v, want {pts_ios:2, fcm_android:1}", sendsByGrant)
+	}
+	w.retryDedupMu.Lock()
+	remaining := len(w.retryDelivered)
+	w.retryDedupMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("retryDelivered should be empty after all Live Activity rounds finish, got %d", remaining)
 	}
 }
