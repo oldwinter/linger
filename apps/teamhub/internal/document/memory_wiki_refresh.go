@@ -2,7 +2,6 @@ package document
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 
@@ -102,7 +101,7 @@ func (s *Service) requestMemoryWikiRefreshInTransaction(
 		intent = stableCreateID("memory-wiki-meeting-", input.Date, input.CaptureID)
 	}
 	refreshInput.IdempotencyKey = wikiSourceRefreshIntentKey(intent, stateSHA256, currentRevisionID, failedRefreshID)
-	requestHash := sha256.Sum256([]byte(input.TenantID))
+	requestHash := wikiRefreshRequestHash(input.TenantID, input.CaptureID)
 	refresh, err := s.requestWikiRefreshInTransaction(ctx, tx, refreshInput, requestHash)
 	if err != nil {
 		return MemoryWikiRefreshResult{}, err

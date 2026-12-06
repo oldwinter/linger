@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -16,6 +17,9 @@ import (
 // with its first Version; a target that already exists fails the whole tree.
 // The message transaction owns replay.
 func (s *Service) CreateMessageTreeTx(ctx context.Context, tx pgx.Tx, input AgentTreePublicationInput, files []AgentTreeStableFile) (AgentTreePublicationResult, error) {
+	if s == nil || tx == nil {
+		return AgentTreePublicationResult{}, ErrInvalidInput
+	}
 	normalized, err := normalizeAgentTreeInput(input)
 	if err != nil {
 		return AgentTreePublicationResult{}, err
@@ -112,17 +116,23 @@ func treeFileFormat(relativePath string) string {
 	if len(format) <= 1 {
 		return "file"
 	}
-	switch format = format[1:]; format {
+	format = strings.ToLower(format[1:])
+	if len(format) > 32 || !utf8.ValidString(format) || containsASCIIControl(format) {
+		return "file"
+	}
+	switch format {
 	case "markdown":
 		return "md"
 	case "html":
 		return "htm"
+	case "blocknote":
+		return "file"
 	}
 	return format
 }
 
 func validPublicationText(value string, maximum int) bool {
-	return value != "" && len(value) <= maximum && utf8.ValidString(value)
+	return value != "" && len(value) <= maximum && utf8.ValidString(value) && !containsASCIIControl(value)
 }
 
 // lockPublicationRoom revalidates the Agent's credential and Room membership

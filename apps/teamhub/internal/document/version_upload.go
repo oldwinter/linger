@@ -36,14 +36,19 @@ func (s *Service) UploadVersion(
 	input.Filename = strings.TrimSpace(input.Filename)
 	input.RepresentationFormat = strings.TrimSpace(input.RepresentationFormat)
 	input.MediaType = strings.TrimSpace(input.MediaType)
-	if input.AccountID == "" || input.DocumentID == "" || input.ExpectedCurrentVersionID == "" ||
-		len(input.IdempotencyKey) < 8 || len(input.IdempotencyKey) > 128 || input.Content == nil ||
-		input.Filename == "" || len(input.Filename) > 255 || input.RepresentationFormat == "" ||
-		len(input.RepresentationFormat) > 120 || input.MediaType == "" || len(input.MediaType) > 255 {
+	if s == nil || s.pool == nil || input.AccountID == "" || input.DocumentID == "" ||
+		input.ExpectedCurrentVersionID == "" || len(input.IdempotencyKey) < 8 ||
+		len(input.IdempotencyKey) > 128 || input.Content == nil ||
+		!validDocumentMetadataField(input.Filename, 255) ||
+		!validDocumentMetadataField(input.RepresentationFormat, 120) ||
+		!validDocumentMetadataField(input.MediaType, 255) {
 		return UploadDocumentVersionResult{}, ErrInvalidInput
 	}
 	if s.objects == nil {
 		return UploadDocumentVersionResult{}, ErrObjectStoreUnavailable
+	}
+	if preflightErr := s.preflightVersionUpload(ctx, input); preflightErr != nil {
+		return UploadDocumentVersionResult{}, preflightErr
 	}
 	object, putErr := s.objects.Put(ctx, input.Content)
 	if putErr != nil {
@@ -145,10 +150,13 @@ func (s *Service) UploadVersion(
 	if versionErr != nil {
 		return UploadDocumentVersionResult{}, versionErr
 	}
-	keepObject = true
 	if commitErr := tx.Commit(ctx); commitErr != nil {
+		// Keep the object if commit outcome is ambiguous; delete it on
+		// retryable serialization/deadlock errors where rollback is guaranteed.
+		keepObject = !isRetryableDocumentTransactionError(commitErr)
 		return UploadDocumentVersionResult{}, commitErr
 	}
+	keepObject = true
 	return UploadDocumentVersionResult{Version: version}, nil
 }
 
@@ -172,6 +180,25 @@ func lookupUploadDocumentVersionReplayTx(
 	}
 	_, err = authorizeVersionUpload(ctx, tx, input)
 	return UploadDocumentVersionResult{Version: version, Replayed: true}, true, err
+}
+
+func (s *Service) preflightVersionUpload(ctx context.Context, input UploadDocumentVersionInput) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	value, err := get(ctx, tx, input.AccountID, input.DocumentID)
+	if err != nil {
+		return err
+	}
+	if value.Status != "active" || !value.Capabilities.Write {
+		return ErrNotFound
+	}
+	if value.Format == "blocknote" || value.Format != input.RepresentationFormat {
+		return ErrInvalidInput
+	}
+	return nil
 }
 
 func authorizeVersionUpload(ctx context.Context, tx pgx.Tx, input UploadDocumentVersionInput) (Document, error) {

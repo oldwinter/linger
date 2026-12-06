@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -97,7 +98,7 @@ func (s *Service) CreateAgentDocument(
 func validateAgentDocumentCreateInput(input CreateAgentDocumentInput) ([]byte, error) {
 	if input.Principal == nil || input.SourceInvocationID == "" || len(input.SourceInvocationID) > 255 ||
 		!ValidDocumentTitle(input.Title) ||
-		!utf8.ValidString(input.Markdown) || len(input.Markdown) > 1048576 {
+		!utf8.ValidString(input.Markdown) || strings.ContainsRune(input.Markdown, '\x00') || len(input.Markdown) > 1048576 {
 		return nil, ErrInvalidInput
 	}
 	contentDigest := sha256.Sum256([]byte(input.Markdown))

@@ -61,6 +61,11 @@ func validateNativeEditOperation(value json.RawMessage) error {
 			return ErrInvalidInput
 		}
 	}
+	for _, textField := range []*string{edit.Content, edit.Pattern, edit.Caption, edit.Name} {
+		if textField != nil && (!utf8.ValidString(*textField) || strings.ContainsRune(*textField, '\x00')) {
+			return ErrInvalidInput
+		}
+	}
 	switch edit.Command {
 	case "set_title":
 		if edit.Title == nil || !ValidDocumentTitle(*edit.Title) {

@@ -164,6 +164,10 @@ func (s *CommentService) CreateThread(ctx context.Context, input CreateThreadInp
 	if err != nil {
 		return Result{}, err
 	}
+	roomID, err := resolveMentionRoomID(ctx, tx, authority.TenantID, authority.DocumentID, authority.ActorID, input.CurrentContext)
+	if err != nil {
+		return Result{}, err
+	}
 	anchor, err := resolveCreateAnchor(ctx, queries, input)
 	if err != nil {
 		return Result{}, err
@@ -174,7 +178,7 @@ func (s *CommentService) CreateThread(ctx context.Context, input CreateThreadInp
 	}
 	err = recordCommentChange(ctx, tx, queries, commentChange{
 		Kind: "thread_created", TenantID: authority.TenantID,
-		RoomID:     mentionRoomID(input.CurrentContext, referenceActorIDs),
+		RoomID:     roomID,
 		DocumentID: authority.DocumentID, ThreadID: result.Thread.ID,
 		CommentID: result.Thread.Comments[0].ID, VersionNumber: result.Thread.Comments[0].VersionNumber,
 		AnchorID: result.Thread.Anchor.ID, ActorID: authority.ActorID, ActorKind: authority.ActorKind,
@@ -223,7 +227,7 @@ func resolveCreateAnchor(
 func validateCreateInput(input CreateThreadInput) (string, []string, error) {
 	hasSelection := input.Anchor != nil
 	hasVersion := input.DocumentVersionID != ""
-	if input.AccountID == "" || input.DocumentID == "" ||
+	if input.AccountID == "" || input.DocumentID == "" || !validCurrentContextInput(input.CurrentContext) ||
 		hasSelection == hasVersion || (hasSelection && !validAnchorInput(*input.Anchor)) ||
 		(hasVersion && input.DurableHead != nil) {
 		return "", nil, ErrCommentInvalidInput
@@ -232,9 +236,14 @@ func validateCreateInput(input CreateThreadInput) (string, []string, error) {
 }
 
 func validAnchorInput(anchor AnchorInput) bool {
-	return strings.TrimSpace(anchor.QuotedText) != "" && utf8.RuneCountInString(anchor.QuotedText) <= 10000 &&
+	return utf8.ValidString(anchor.QuotedText) && !strings.ContainsRune(anchor.QuotedText, '\x00') &&
+		strings.TrimSpace(anchor.QuotedText) != "" && utf8.RuneCountInString(anchor.QuotedText) <= 10000 &&
+		utf8.ValidString(anchor.BlockID) && !strings.ContainsRune(anchor.BlockID, '\x00') &&
 		strings.TrimSpace(anchor.BlockID) != "" && utf8.RuneCountInString(anchor.BlockID) <= 255 &&
-		utf8.RuneCountInString(anchor.ContextBefore) <= 2000 && utf8.RuneCountInString(anchor.ContextAfter) <= 2000
+		utf8.ValidString(anchor.ContextBefore) && !strings.ContainsRune(anchor.ContextBefore, '\x00') &&
+		utf8.RuneCountInString(anchor.ContextBefore) <= 2000 &&
+		utf8.ValidString(anchor.ContextAfter) && !strings.ContainsRune(anchor.ContextAfter, '\x00') &&
+		utf8.RuneCountInString(anchor.ContextAfter) <= 2000
 }
 
 func validateContent(segments []Segment) (string, []string, error) {
@@ -245,6 +254,9 @@ func validateContent(segments []Segment) (string, []string, error) {
 	bodyLength := 0
 	references := make(map[string]struct{})
 	for _, segment := range segments {
+		if !utf8.ValidString(segment.Content) {
+			return "", nil, ErrCommentInvalidInput
+		}
 		segmentLength := utf8.RuneCountInString(segment.Content)
 		if segmentLength == 0 || segmentLength > 50000 || strings.ContainsRune(segment.Content, '\x00') {
 			return "", nil, ErrCommentInvalidInput
@@ -255,7 +267,7 @@ func validateContent(segments []Segment) (string, []string, error) {
 				return "", nil, ErrCommentInvalidInput
 			}
 		case "reference":
-			if segment.ActorID == "" {
+			if segment.ActorID == "" || !utf8.ValidString(segment.ActorID) || strings.ContainsRune(segment.ActorID, '\x00') {
 				return "", nil, ErrCommentInvalidInput
 			}
 			references[segment.ActorID] = struct{}{}

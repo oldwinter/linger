@@ -15,7 +15,8 @@ var ErrInvalidArtifactPath = errors.New("artifact relative path is invalid")
 // Parse validates a logical path below a Room Artifact root.
 func Parse(value string) ([]string, error) {
 	if value == "" || len(value) > 1024 || !utf8.ValidString(value) || !norm.NFC.IsNormalString(value) ||
-		path.IsAbs(value) || path.Clean(value) != value || strings.ContainsAny(value, "\\\x00") {
+		path.IsAbs(value) || path.Clean(value) != value || strings.ContainsAny(value, "\\\x00") ||
+		containsASCIIControl(value) {
 		return nil, ErrInvalidArtifactPath
 	}
 	components := strings.Split(value, "/")

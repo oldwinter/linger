@@ -164,13 +164,15 @@ type SearchInput struct {
 }
 
 type Service struct {
-	pool                    *pgxpool.Pool
-	runtime                 Runtime
-	objects                 artifactstore.ObjectStore
-	assetOptions            AssetOptions
-	connectionTokenKey      []byte
-	latestProjectionMu      sync.Mutex
-	latestProjectionFlights map[string]*latestProjectionFlight
+	pool                        *pgxpool.Pool
+	runtime                     Runtime
+	objects                     artifactstore.ObjectStore
+	configMu                    sync.RWMutex
+	assetOptions                AssetOptions
+	connectionTokenKey          []byte
+	ephemeralConnectionTokenKey []byte
+	latestProjectionMu          sync.Mutex
+	latestProjectionFlights     map[string]*latestProjectionFlight
 }
 
 type cursorState struct {
@@ -501,6 +503,9 @@ func decodeCursor(encoded, kind, accountID, filter string) (*cursorState, error)
 	if encoded == "" {
 		return nil, nil
 	}
+	if len(encoded) > 4096 {
+		return nil, ErrInvalidInput
+	}
 	data, err := base64.RawURLEncoding.DecodeString(encoded)
 	if err != nil {
 		return nil, ErrInvalidInput
@@ -510,7 +515,8 @@ func decodeCursor(encoded, kind, accountID, filter string) (*cursorState, error)
 		cursor.PrincipalHash != principalHash(accountID) || cursor.Filter != filter {
 		return nil, ErrInvalidInput
 	}
-	if ((kind == "library" || kind == "search" || kind == "history") && (cursor.ID == "" || cursor.Updated.IsZero())) ||
+	if ((kind == "library" || kind == "room" || kind == "wiki" || kind == "search" || kind == "history") &&
+		(cursor.ID == "" || cursor.Updated.IsZero())) ||
 		(kind == "versions" && cursor.Version < 1) {
 		return nil, ErrInvalidInput
 	}

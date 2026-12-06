@@ -3,6 +3,7 @@ package document
 import (
 	"context"
 	"sort"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -362,13 +363,16 @@ func currentActorAccess(
 		SELECT item.id,item.tenant_id,item.created_by_actor_id,
 		       item.archived_at IS NULL AND item.state<>'resolved' AS open
 		FROM document_context_bindings binding
+		JOIN documents document ON document.id=binding.document_id
+		 AND document.tenant_id=binding.tenant_id AND document.status='active'
 		JOIN work_items item ON item.id=binding.work_item_id AND item.tenant_id=binding.tenant_id
 		WHERE binding.document_id=$1 AND binding.tenant_id=$2 AND binding.status='active'
 		 AND binding.binding_kind='task'
 	), sources AS (
 		SELECT true AS can_read,NOT wiki_page.value AS can_write
 		FROM documents document CROSS JOIN wiki_page
-		WHERE document.id=$1 AND document.tenant_id=$2 AND document.owner_actor_id=$3
+		WHERE document.id=$1 AND document.tenant_id=$2 AND document.status='active'
+		 AND document.owner_actor_id=$3
 		UNION ALL
 		SELECT true,NOT wiki_page.value
 		FROM documents document CROSS JOIN wiki_page
@@ -376,8 +380,10 @@ func currentActorAccess(
 		 AND registration.tenant_id=document.tenant_id AND registration.status='active'
 		WHERE document.id=$1 AND document.tenant_id=$2 AND document.status='active'
 		UNION ALL
-		SELECT true,binding.role IN ('editor','manager')
-		FROM document_context_bindings binding
+		SELECT true,binding.role IN ('editor','manager') AND NOT wiki_page.value
+		FROM document_context_bindings binding CROSS JOIN wiki_page
+		JOIN documents document ON document.id=binding.document_id
+		 AND document.tenant_id=binding.tenant_id AND document.status='active'
 		JOIN rooms room ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
 		JOIN active_room_members member ON member.room_id=binding.room_id
 		 AND member.tenant_id=binding.tenant_id AND member.actor_id=$3
@@ -389,8 +395,8 @@ func currentActorAccess(
 		JOIN actors human ON human.id=$3 AND human.tenant_id=document.tenant_id AND human.kind='human'
 		WHERE document.id=$1 AND document.tenant_id=$2 AND document.status='active'
 		UNION ALL
-		SELECT true,item.open
-		FROM task_items item
+		SELECT true,item.open AND NOT wiki_page.value
+		FROM task_items item CROSS JOIN wiki_page
 		JOIN actors agent ON agent.id=$3 AND agent.tenant_id=item.tenant_id AND agent.kind='agent'
 		WHERE item.created_by_actor_id=$3
 		 OR EXISTS (SELECT 1 FROM work_item_assignments assignment
@@ -442,6 +448,7 @@ func RecomputeRoomMemberAdmissionAccess(
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	rows.Close()
 	for _, documentID := range documentIDs {
 		if err := invalidateActorAccess(
 			ctx, tx, tenantID, documentID, actorID, initiatedByActorID,
@@ -564,7 +571,7 @@ func ValidDocumentTitle(title string) bool {
 // validCharacterLength reports whether text is one to max characters of valid
 // UTF-8, the unit a contract's maxLength states.
 func validCharacterLength(text string, limit int) bool {
-	if !utf8.ValidString(text) {
+	if !utf8.ValidString(text) || strings.ContainsRune(text, '\x00') {
 		return false
 	}
 	count := utf8.RuneCountInString(text)
