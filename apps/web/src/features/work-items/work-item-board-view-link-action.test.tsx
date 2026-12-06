@@ -36,6 +36,7 @@ function restoreClipboard() {
 describe("Copy the Work Items board's view link", () => {
   afterEach(() => {
     restoreClipboard();
+    globalThis.localStorage?.clear();
   });
   it("copies the filtered board's own link without refetching or moving", async () => {
     const writeText = stubClipboard(() => Promise.resolve());
@@ -63,6 +64,7 @@ describe("Copy the Work Items board's view link", () => {
       screen.getByRole("searchbox", { name: "Filter by title" }),
       { target: { value: "release plan" } },
     );
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
     fireEvent.click(screen.getByLabelText("Sort"));
     fireEvent.click(await screen.findByRole("option", { name: "Most urgent" }));
     await waitFor(() =>
@@ -76,7 +78,7 @@ describe("Copy the Work Items board's view link", () => {
     fireEvent.click(screen.getByRole("button", { name: "Export & share" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Copy view link" }));
 
-    const copied = `${window.location.origin}${BOARD_PATH}?q=release+plan&priority=high&sort=priority`;
+    const copied = `${window.location.origin}${BOARD_PATH}?q=release+plan&priority=high&sort=priority&view=list`;
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(copied));
     expect(screen.getByRole("status")).toHaveTextContent("Copied");
     expect(screen.getByTestId("location")).toHaveTextContent(
@@ -99,11 +101,19 @@ describe("Copy the Work Items board's view link", () => {
     expect(createWorkItemDashboardSort(params.get("sort"))).toBe("priority");
   });
 
-  it("copies the bare board link when nothing narrows the board", async () => {
+  it("copies explicit view and scope tab in the link so recipients land on the exact view", async () => {
     const writeText = stubClipboard(() => Promise.resolve());
     const runtime = await testRuntime();
     const human = runtime.seed.identity.actors[0]!;
-    seedWorkItems(runtime, [workItem(human, { title: "Fix login failure" })]);
+    seedWorkItems(runtime, [
+      workItem(human, { title: "Fix login failure" }),
+      workItem(human, {
+        id: "workitem-done",
+        resolution: "completed",
+        state: "resolved",
+        title: "Shipped fix",
+      }),
+    ]);
 
     renderPage(runtime);
     fireEvent.click(
@@ -113,10 +123,22 @@ describe("Copy the Work Items board's view link", () => {
 
     await waitFor(() =>
       expect(writeText).toHaveBeenCalledWith(
-        `${window.location.origin}${BOARD_PATH}`,
+        `${window.location.origin}${BOARD_PATH}?view=list`,
       ),
     );
     expect(screen.getByRole("status")).toHaveTextContent("Copied");
+
+    // Switching to Completed tab and Board view serializes both tab and view.
+    fireEvent.click(screen.getByRole("tab", { name: /^Completed/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Board" }));
+    fireEvent.click(screen.getByRole("button", { name: "Export & share" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy view link" }));
+
+    await waitFor(() =>
+      expect(writeText).toHaveBeenLastCalledWith(
+        `${window.location.origin}${BOARD_PATH}?view=board&tab=completed`,
+      ),
+    );
   });
 
   it("says the copy failed instead of claiming success", async () => {

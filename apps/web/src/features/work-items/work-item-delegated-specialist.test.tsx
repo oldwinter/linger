@@ -157,7 +157,10 @@ describe("delegatedSpecialistAgent and WorkItemSpecialistBadge", () => {
     const runtime = createTestTeamHubRuntime();
     runtime.seed.workItems = [delegated, selfTask];
 
-    renderDashboard(runtime, "/t/tenant-northstar/dashboard/wi-delegated-1");
+    renderDashboard(
+      runtime,
+      "/t/tenant-northstar/dashboard/wi-delegated-1?view=board",
+    );
 
     const delegatedCard = (
       await screen.findByRole("link", {

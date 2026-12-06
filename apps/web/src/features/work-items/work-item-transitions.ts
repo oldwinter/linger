@@ -35,12 +35,30 @@ export interface DrawerStatusOption {
   value: string;
 }
 
-/** Maps a Work Item's state and resolution to its Dashboard column. */
+/** Maps a Work Item's persisted state and resolution to its raw Dashboard column. */
 export function dashboardColumnFor(item: TeamHubWorkItem): DashboardColumnId {
   if (item.state === "open") return "todo";
   if (item.state === "in_progress") return "in-progress";
   if (item.state === "waiting") return "waiting";
   return item.resolution === "completed" ? "done" : "closed";
+}
+
+/**
+ * Maps a Work Item to its Dashboard display bucket. Tasks awaiting Human
+ * approval remain `in_progress` in storage while surfacing in `waiting` to
+ * match Action Center semantics without altering write transition rules.
+ */
+export function dashboardDisplayColumnFor(
+  item: TeamHubWorkItem,
+): DashboardColumnId {
+  if (
+    item.state === "waiting" ||
+    (item.state === "in_progress" &&
+      item.task_execution?.status === "waiting_for_approval")
+  ) {
+    return "waiting";
+  }
+  return dashboardColumnFor(item);
 }
 
 /**

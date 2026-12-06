@@ -1,4 +1,3 @@
-import { isShortcutKeyEvent } from "@/lib/keyboard-shortcut";
 import { useQuery } from "@tanstack/react-query";
 import {
   ArrowDown01Icon,
@@ -7,6 +6,7 @@ import {
   CheckListIcon,
   KanbanIcon,
   ListViewIcon,
+  PlusSignIcon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
 import { Icon } from "@/components/ui/icon";
@@ -17,11 +17,10 @@ import { useT, useTranslation } from "@/i18n/use-translation";
 import {
   useCallback,
   useEffect,
-  useEffectEvent,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type RefCallback,
@@ -62,7 +61,6 @@ import {
   WORK_ITEM_DASHBOARD_ASSIGNMENTS,
   WORK_ITEM_DASHBOARD_EXECUTION_STATUSES,
   WORK_ITEM_DASHBOARD_PRIORITIES,
-  WORK_ITEM_DASHBOARD_STATES,
   workItemDashboardFiltersSearch,
   type WorkItemDashboardAssignment,
   type WorkItemDashboardExecutionStatus,
@@ -77,23 +75,27 @@ import {
   type WorkItemPairNavigationState,
 } from "./work-item-pair";
 import {
-  nextWorkItemCardId,
-  workItemBoardMoveForKey,
+  useWorkItemKeyboardNav,
+  workItemElementById,
 } from "./work-item-board-keyboard";
 import { workItemBoardMarkdown } from "./work-item-board-markdown";
 import { WorkItemCardMenu } from "./work-item-card-menu";
 import { WorkItemSpecialistBadge } from "./work-item-delegated-specialist";
-import {
-  WorkItemCreateAction,
-  WorkItemCreateDialog,
-} from "./work-item-create-dialog";
+import { WorkItemCreateDialog } from "./work-item-create-dialog";
 import { workItemDuplicateDraft } from "./work-item-duplicate";
+import { WorkItemExecutionBadge } from "./work-item-execution-badge";
 import { updateFailureMessage } from "./work-item-failure";
 import {
   workItemPriorityBadgeClassName,
   workItemPriorityLabel,
 } from "./work-item-labels";
-import { WorkItemListView } from "./work-item-list-view";
+import {
+  groupWorkItemsForList,
+  LIST_STATUS_GROUP_ORDER,
+  WorkItemListView,
+  type WorkItemStatusCount,
+} from "./work-item-list-view";
+import { WorkItemMandateNote } from "./work-item-mandate-note";
 import { WorkItemPeek } from "./work-item-peek";
 import {
   tenantWorkItemTargetQueryOptions,
@@ -114,7 +116,7 @@ import {
   type WorkItemDashboardSort,
 } from "./work-item-sort";
 import {
-  dashboardColumnFor,
+  dashboardDisplayColumnFor,
   isManagedTaskRunning,
   isResolvableWorkItem,
   isStaleNonRunningManagedTask,
@@ -124,10 +126,13 @@ import {
 } from "./work-item-transitions";
 import { leadUnmetPromises } from "./work-item-unmet-promise";
 import {
+  parseExplicitWorkItemViewMode,
   parseWorkItemDashboardScope,
-  parseWorkItemViewMode,
+  readStoredWorkItemViewMode,
+  resolveWorkItemViewMode,
   workItemDashboardTabSearch,
   workItemDashboardViewSearch,
+  writeStoredWorkItemViewMode,
   type WorkItemDashboardScope,
   type WorkItemViewMode,
 } from "./work-item-view-mode";
@@ -148,6 +153,10 @@ const dashboardColumns: readonly DashboardColumn[] = [
   { id: "closed", label: m.columnClosed },
 ];
 
+const dashboardColumnById = new Map<DashboardColumnId, DashboardColumn>(
+  dashboardColumns.map((column) => [column.id, column] as const),
+);
+
 const stateFilterMessages: Record<WorkItemDashboardState, Message<string>> = {
   open: m.columnTodo,
   in_progress: m.columnInProgress,
@@ -156,6 +165,7 @@ const stateFilterMessages: Record<WorkItemDashboardState, Message<string>> = {
 };
 
 const COMPLETED_PAGE_SIZE = 25;
+const RECENT_COMPLETED_PREVIEW_LIMIT = 5;
 
 const ACTIVE_COLUMN_IDS = new Set<DashboardColumnId>([
   "todo",
@@ -202,6 +212,27 @@ const sortMessages: Record<WorkItemDashboardSort, Message<string>> = {
   updated: m.sortUpdated,
 };
 
+/**
+ * Picks the initial narrow-screen (`<768px`) board column, preferring populated
+ * Waiting / In progress columns over an empty Todo column.
+ */
+export function defaultMobileBoardColumn(
+  sections: readonly Pick<BoardSection, "column" | "totalCount">[],
+): DashboardColumnId {
+  for (const id of LIST_STATUS_GROUP_ORDER) {
+    const match = sections.find(
+      (section) => section.column.id === id && section.totalCount > 0,
+    );
+    if (match) return match.column.id;
+  }
+  const firstPopulated = sections.find((section) => section.totalCount > 0);
+  if (firstPopulated) return firstPopulated.column.id;
+  const inProgress = sections.find(
+    (section) => section.column.id === "in-progress",
+  );
+  return inProgress?.column.id ?? sections[0]?.column.id ?? "todo";
+}
+
 export function WorkItemsPage() {
   const { client } = useTeamHubRuntime();
   const location = useLocation();
@@ -240,14 +271,24 @@ export function WorkItemsPage() {
     return () => {
       const trigger = peekTrigger.current?.isConnected
         ? peekTrigger.current
-        : cardForWorkItem(peekWorkItem.id);
+        : workItemElementById(peekWorkItem.id);
       trigger?.focus();
     };
   }, [peekWorkItem]);
   const [searchParams, setSearchParams] = useSearchParams();
   const filters = createWorkItemDashboardFilters(searchParams);
   const sort = createWorkItemDashboardSort(searchParams.get("sort"));
-  const viewMode = parseWorkItemViewMode(searchParams.get("view"));
+  const explicitUrlView = parseExplicitWorkItemViewMode(
+    searchParams.get("view"),
+  );
+  const storedViewMode = readStoredWorkItemViewMode();
+  const viewMode = resolveWorkItemViewMode(
+    searchParams.get("view"),
+    storedViewMode,
+  );
+  const preserveExplicitView = Boolean(
+    explicitUrlView && explicitUrlView !== storedViewMode,
+  );
   const explicitScope = parseWorkItemDashboardScope(searchParams.get("tab"));
   const buildDashboardSearch = useCallback(
     (
@@ -255,6 +296,7 @@ export function WorkItemsPage() {
       nextSort: WorkItemDashboardSort,
       nextViewMode: WorkItemViewMode,
       nextScope: WorkItemDashboardScope | undefined,
+      explicitView = preserveExplicitView,
     ) =>
       workItemDashboardTabSearch(
         workItemDashboardViewSearch(
@@ -263,10 +305,11 @@ export function WorkItemsPage() {
             nextSort,
           ),
           nextViewMode,
+          { explicit: explicitView },
         ),
         nextScope,
       ),
-    [],
+    [preserveExplicitView],
   );
   const dashboardSearch = buildDashboardSearch(
     filters,
@@ -384,9 +427,11 @@ export function WorkItemsPage() {
   }
 
   function updateViewMode(next: WorkItemViewMode) {
-    setSearchParams(buildDashboardSearch(filters, sort, next, explicitScope), {
-      replace: true,
-    });
+    writeStoredWorkItemViewMode(next);
+    setSearchParams(
+      buildDashboardSearch(filters, sort, next, explicitScope, false),
+      { replace: true },
+    );
   }
 
   function updateScope(next: WorkItemDashboardScope) {
@@ -487,20 +532,52 @@ function WorkItemsLoadedView({
 }) {
   const t = useT();
   const [closedExpanded, setClosedExpanded] = useState(true);
+  const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [moreFiltersOpen, setMoreFiltersOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const [collapsedListGroups, setCollapsedListGroups] = useState<
+    ReadonlySet<DashboardColumnId>
+  >(() => new Set());
   const [completedVisibleLimit, setCompletedVisibleLimit] =
     useState(COMPLETED_PAGE_SIZE);
   const [batchConfirm, setBatchConfirm] = useState<BatchConfirmState | null>(
     null,
   );
+
+  useEffect(() => {
+    if (!moreFiltersOpen) return;
+    function handlePointerDown(event: PointerEvent) {
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      if (moreMenuRef.current?.contains(target)) return;
+      if (target.closest("[role='listbox']")) return;
+      setMoreFiltersOpen(false);
+    }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      if (document.querySelector("[role='listbox']")) return;
+      event.preventDefault();
+      setMoreFiltersOpen(false);
+    }
+    document.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [moreFiltersOpen]);
+
+  const secondaryMoreCount =
+    Number(filters.archived) +
+    Number(sort !== DEFAULT_WORK_ITEM_DASHBOARD_SORT);
   const activeSecondaryFilterCount =
     Number(Boolean(filters.room)) +
     Number(Boolean(filters.state)) +
     Number(Boolean(filters.priority)) +
     Number(filters.assignment !== "all") +
     Number(Boolean(filters.execution)) +
-    Number(filters.archived) +
-    Number(sort !== DEFAULT_WORK_ITEM_DASHBOARD_SORT);
+    secondaryMoreCount;
   const roomFilter = createWorkItemRoomFilterModel(rooms, items, t);
   const filteredItems = items.filter(
     (item) =>
@@ -550,10 +627,10 @@ function WorkItemsLoadedView({
   // Empty columns would look like missing data, so any active filter that
   // hides every card says why and offers one way back.
   const filtersHideBoard = hasActiveFilters && filteredItems.length === 0;
-  // The columns render these exact lists, so the copied Markdown matches them.
+  // The columns render these exact lists, so the copied Markdown and CSV match them.
   const fullBoardSections = visibleColumns.map((column) => {
     const columnItems = scopedItems.filter(
-      (item) => dashboardColumnFor(item) === column.id,
+      (item) => dashboardDisplayColumnFor(item) === column.id,
     );
     const orderedColumnItems =
       column.id === "todo" && sort === DEFAULT_WORK_ITEM_DASHBOARD_SORT
@@ -576,23 +653,94 @@ function WorkItemsLoadedView({
       };
     },
   );
-  const listVisibleItems =
-    effectiveScope === "completed"
-      ? scopedItems.slice(0, completedVisibleLimit)
-      : scopedItems;
-  const listRemainingCount =
-    effectiveScope === "completed"
+  // In List view, Active scope with 0 active items and existing completed items
+  // transitions directly into the Calm State banner + Completed ledger.
+  const isListCalmState =
+    viewMode === "list" &&
+    effectiveScope === "active" &&
+    activeItems.length === 0 &&
+    completedItems.length > 0 &&
+    !filtersHideBoard;
+  const listVisibleItems = useMemo(() => {
+    if (isListCalmState) {
+      return completedItems.slice(0, completedVisibleLimit);
+    }
+    if (effectiveScope === "completed") {
+      return scopedItems.slice(0, completedVisibleLimit);
+    }
+    // Build from fullBoardSections so Todo still leads with unmet promises.
+    const byColumn = new Map(
+      fullBoardSections.map(
+        ({ column, items: colItems }) => [column.id, colItems] as const,
+      ),
+    );
+    const ordered: TeamHubWorkItem[] = [];
+    for (const id of LIST_STATUS_GROUP_ORDER) {
+      const colItems = byColumn.get(id);
+      if (colItems?.length) ordered.push(...colItems);
+    }
+    return ordered;
+  }, [
+    completedItems,
+    completedVisibleLimit,
+    effectiveScope,
+    fullBoardSections,
+    isListCalmState,
+    scopedItems,
+  ]);
+  const listRemainingCount = isListCalmState
+    ? Math.max(0, completedItems.length - listVisibleItems.length)
+    : effectiveScope === "completed"
       ? Math.max(0, scopedItems.length - listVisibleItems.length)
       : 0;
-  // A collapsed column shows no cards on the board, so its Items leave the move
-  // order and selection there; List view displays every loaded Item in scope.
-  const shownItems = filtersHideBoard
-    ? []
-    : viewMode === "list"
-      ? listVisibleItems
-      : boardSections.flatMap(({ column, items: columnItems }) =>
-          column.id === "closed" && !closedExpanded ? [] : columnItems,
-        );
+  const listStatusCounts: WorkItemStatusCount[] = useMemo(() => {
+    const scopeIds = LIST_STATUS_GROUP_ORDER.filter((id) => {
+      if (effectiveScope === "active") return ACTIVE_COLUMN_IDS.has(id);
+      if (effectiveScope === "completed") return COMPLETED_COLUMN_IDS.has(id);
+      return true;
+    });
+    const counts = new Map<DashboardColumnId, number>();
+    for (const item of scopedItems) {
+      const colId = dashboardDisplayColumnFor(item);
+      counts.set(colId, (counts.get(colId) ?? 0) + 1);
+    }
+    return scopeIds.map((id) => ({
+      count: counts.get(id) ?? 0,
+      id,
+      label: t(dashboardColumnById.get(id)!.label),
+    }));
+  }, [effectiveScope, scopedItems, t]);
+  const recentCompletedItems =
+    effectiveScope === "active" &&
+    !hasActiveFilters &&
+    activeItems.length > 0 &&
+    completedItems.length > 0
+      ? completedItems.slice(0, RECENT_COMPLETED_PREVIEW_LIMIT)
+      : undefined;
+
+  // Visible items in exact DOM order across List and Board so selection and
+  // keyboard navigation automatically skip collapsed rails and hidden groups.
+  const shownItems = useMemo(() => {
+    if (filtersHideBoard) return [];
+    if (viewMode === "list") {
+      return groupWorkItemsForList(listVisibleItems).flatMap((group) =>
+        collapsedListGroups.has(group.id) ? [] : group.items,
+      );
+    }
+    return boardSections.flatMap(({ column, items: columnItems }) =>
+      column.id === "closed" && !closedExpanded ? [] : columnItems,
+    );
+  }, [
+    boardSections,
+    closedExpanded,
+    collapsedListGroups,
+    filtersHideBoard,
+    listVisibleItems,
+    viewMode,
+  ]);
+  const keyboardFocusId = useWorkItemKeyboardNav(shownItems, onPeek, {
+    enabled: !filtersHideBoard && shownItems.length > 0,
+  });
   const selection = useWorkItemSelection({
     initialSelectedIds,
     items: shownItems,
@@ -631,6 +779,22 @@ function WorkItemsLoadedView({
       void selection.archiveItems(targetItems);
     }
   };
+  const handleToggleListGroup = (groupId: DashboardColumnId) => {
+    setCollapsedListGroups((current) => {
+      const next = new Set(current);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+  };
+  const handleExpandListGroup = (groupId: DashboardColumnId) => {
+    setCollapsedListGroups((current) => {
+      if (!current.has(groupId)) return current;
+      const next = new Set(current);
+      next.delete(groupId);
+      return next;
+    });
+  };
   const scopeTabs: readonly {
     count: number;
     id: WorkItemDashboardScope;
@@ -644,21 +808,58 @@ function WorkItemsLoadedView({
     },
     { count: orderedItems.length, id: "all", label: t(vm.scopeAll) },
   ];
+  const detailDrawerOpen = Boolean(focusedWorkItem && !peekWorkItem);
 
   return (
     <main className="work-items-surface flex min-h-0 flex-1 flex-col overflow-hidden bg-app-surface">
       <header className="work-items-header shrink-0 px-5 py-3 sm:px-8">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h1 className="text-2xl text-foreground">{t(m.dashboard)}</h1>
-            <p className="mt-0.5 text-sm tabular-nums text-app-muted">
-              {filteredItems.length === items.length
-                ? t(m.itemCount, { count: items.length })
-                : t(m.filteredCount, {
-                    count: items.length,
-                    shown: filteredItems.length,
-                  })}
-            </p>
+        {/* Row 1: Title + count + scope segmented tabs on left; View toggle + Export + New issue on right. */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="flex items-baseline gap-2">
+              <h1 className="text-xl font-semibold tracking-tight text-foreground sm:text-2xl">
+                {t(m.dashboard)}
+              </h1>
+              <span className="text-xs tabular-nums text-app-muted sm:text-sm">
+                {filteredItems.length === items.length
+                  ? t(m.itemCount, { count: items.length })
+                  : t(m.filteredCount, {
+                      count: items.length,
+                      shown: filteredItems.length,
+                    })}
+              </span>
+            </div>
+            {showFilterBar ? (
+              <div
+                aria-label={t(vm.scopeTabs)}
+                className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
+                role="tablist"
+              >
+                {scopeTabs.map((tab) => {
+                  const selected = tab.id === effectiveScope;
+                  return (
+                    <button
+                      aria-selected={selected}
+                      className={cn(
+                        "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
+                        selected
+                          ? "bg-app-surface text-app-ink shadow-xs"
+                          : "text-app-muted hover:text-app-ink",
+                      )}
+                      key={tab.id}
+                      onClick={() => onUpdateScope(tab.id)}
+                      role="tab"
+                      type="button"
+                    >
+                      <span>{tab.label}</span>
+                      <span className="tabular-nums opacity-75">
+                        ({tab.count})
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <div
@@ -666,20 +867,6 @@ function WorkItemsLoadedView({
               className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
               role="group"
             >
-              <button
-                aria-pressed={viewMode === "board"}
-                className={cn(
-                  "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
-                  viewMode === "board"
-                    ? "bg-app-surface text-app-ink shadow-xs"
-                    : "text-app-muted hover:text-app-ink",
-                )}
-                onClick={() => onUpdateViewMode("board")}
-                type="button"
-              >
-                <Icon icon={KanbanIcon} size={14} />
-                <span>{t(vm.viewBoard)}</span>
-              </button>
               <button
                 aria-pressed={viewMode === "list"}
                 className={cn(
@@ -694,74 +881,46 @@ function WorkItemsLoadedView({
                 <Icon icon={ListViewIcon} size={14} />
                 <span>{t(vm.viewList)}</span>
               </button>
+              <button
+                aria-pressed={viewMode === "board"}
+                className={cn(
+                  "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
+                  viewMode === "board"
+                    ? "bg-app-surface text-app-ink shadow-xs"
+                    : "text-app-muted hover:text-app-ink",
+                )}
+                onClick={() => onUpdateViewMode("board")}
+                type="button"
+              >
+                <Icon icon={KanbanIcon} size={14} />
+                <span>{t(vm.viewBoard)}</span>
+              </button>
             </div>
             <WorkItemBoardExportMenu
               csv={boardCsv}
               csvDisabled={!filteredItems.length}
               filters={filters}
               markdown={boardMarkdown}
+              scope={effectiveScope}
               sort={sort}
               tenantId={tenantId}
               viewMode={viewMode}
             />
-            <WorkItemCreateAction rooms={rooms} tenantId={tenantId} />
+            <Button
+              onClick={() => setCreateDialogOpen(true)}
+              size="compact"
+              tone="primary"
+            >
+              {t(m.newIssue)}
+            </Button>
           </div>
         </div>
-        {showFilterBar ? (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-            <div
-              aria-label={t(vm.scopeTabs)}
-              className="inline-flex items-center rounded-lg border border-app-border bg-app-hover/60 p-0.5"
-              role="tablist"
-            >
-              {scopeTabs.map((tab) => {
-                const selected = tab.id === effectiveScope;
-                return (
-                  <button
-                    aria-selected={selected}
-                    className={cn(
-                      "inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus",
-                      selected
-                        ? "bg-app-surface text-app-ink shadow-xs"
-                        : "text-app-muted hover:text-app-ink",
-                    )}
-                    key={tab.id}
-                    onClick={() => onUpdateScope(tab.id)}
-                    role="tab"
-                    type="button"
-                  >
-                    <span>{tab.label}</span>
-                    <span className="tabular-nums opacity-75">
-                      ({tab.count})
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            {effectiveScope === "completed" &&
-            !filters.archived &&
-            completedItems.length > 0 ? (
-              <Button
-                data-voice-risk="never"
-                disabled={selection.pending || selection.undoing}
-                onClick={() =>
-                  setBatchConfirm({
-                    items: completedItems,
-                    kind: "archive",
-                  })
-                }
-                size="compact"
-                tone="secondary"
-              >
-                {t(vm.archiveCompleted, { count: completedItems.length })}
-              </Button>
-            ) : null}
-          </div>
-        ) : null}
+
+        {/* Row 2: Compact search + primary filter pills + More popover (Archived, Sort). */}
         {showFilterBar ? (
           <div
             aria-label={t(m.filters)}
-            className="mt-3 flex flex-wrap items-center gap-2"
+            className="mt-2.5 flex flex-wrap items-center gap-2"
             role="group"
           >
             <label className="select-pill min-h-9 min-w-0 flex-1 cursor-text pr-1.5 focus-within:ring-2 focus-within:ring-app-focus sm:w-52 sm:flex-none">
@@ -830,24 +989,6 @@ function WorkItemsLoadedView({
                 ))}
               </Select>
               <Select
-                aria-label={t(vm.statusLabel)}
-                onValueChange={(state) =>
-                  onUpdateFilters({
-                    ...filters,
-                    state: state as WorkItemDashboardState | "",
-                  })
-                }
-                value={filters.state}
-                variant="pill"
-              >
-                <SelectItem value="">{t(m.allStatuses)}</SelectItem>
-                {WORK_ITEM_DASHBOARD_STATES.map((state) => (
-                  <SelectItem key={state} value={state}>
-                    {t(stateFilterMessages[state])}
-                  </SelectItem>
-                ))}
-              </Select>
-              <Select
                 aria-label={t(m.priority)}
                 onValueChange={(priority) =>
                   onUpdateFilters({
@@ -902,17 +1043,92 @@ function WorkItemsLoadedView({
                   </SelectItem>
                 ))}
               </Select>
-              <button
-                aria-pressed={filters.archived}
-                className="select-pill"
-                data-voice-risk="never"
-                onClick={() =>
-                  onUpdateFilters({ ...filters, archived: !filters.archived })
-                }
-                type="button"
-              >
-                {t(m.archived)}
-              </button>
+              {filters.state ? (
+                <button
+                  aria-label={t(vm.clearStatusFilter)}
+                  className="select-pill border-app-focus/50 bg-app-selected/60 text-app-ink"
+                  onClick={() => onUpdateFilters({ ...filters, state: "" })}
+                  type="button"
+                >
+                  <span>
+                    {t(m.filterStateSummary, {
+                      label: t(stateFilterMessages[filters.state]),
+                    })}
+                  </span>
+                  <Icon icon={Cancel01Icon} size={12} />
+                </button>
+              ) : null}
+              <div className="relative inline-flex" ref={moreMenuRef}>
+                <button
+                  aria-expanded={moreFiltersOpen}
+                  aria-haspopup="dialog"
+                  className={cn(
+                    "select-pill",
+                    secondaryMoreCount > 0 &&
+                      "border-app-focus/50 bg-app-selected/60 text-app-ink",
+                  )}
+                  onClick={() => setMoreFiltersOpen((open) => !open)}
+                  type="button"
+                >
+                  <span>
+                    {secondaryMoreCount > 0
+                      ? t(vm.moreFiltersCount, { count: secondaryMoreCount })
+                      : t(vm.moreFilters)}
+                  </span>
+                  <Icon icon={ArrowDown01Icon} size={14} />
+                </button>
+                {moreFiltersOpen ? (
+                  <div
+                    aria-label={t(vm.moreFiltersPanel)}
+                    className="app-popover-card absolute left-0 top-full z-40 mt-1.5 w-60 space-y-3 p-3 sm:left-auto sm:right-0"
+                    role="dialog"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-app-muted">
+                        {t(m.archived)}
+                      </span>
+                      <button
+                        aria-pressed={filters.archived}
+                        className={cn(
+                          "select-pill",
+                          filters.archived &&
+                            "border-app-focus/50 bg-app-selected/60 text-app-ink",
+                        )}
+                        data-voice-risk="never"
+                        onClick={() =>
+                          onUpdateFilters({
+                            ...filters,
+                            archived: !filters.archived,
+                          })
+                        }
+                        type="button"
+                      >
+                        {t(m.archived)}
+                      </button>
+                    </div>
+                    <div className="space-y-1">
+                      <span className="block text-xs font-medium text-app-muted">
+                        {t(m.sort)}
+                      </span>
+                      <Select
+                        aria-label={t(m.sort)}
+                        className="w-full"
+                        onValueChange={(value) =>
+                          onUpdateSort(createWorkItemDashboardSort(value))
+                        }
+                        value={sort}
+                        variant="pill"
+                      >
+                        {WORK_ITEM_DASHBOARD_SORTS.map((option) => (
+                          <SelectItem key={option} value={option}>
+                            {t(sortMessages[option])}
+                          </SelectItem>
+                        ))}
+                      </Select>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
               {showClearFilters ? (
                 <button
                   className="select-pill"
@@ -924,20 +1140,6 @@ function WorkItemsLoadedView({
                   {t(m.clearFilters)}
                 </button>
               ) : null}
-              <Select
-                aria-label={t(m.sort)}
-                onValueChange={(value) =>
-                  onUpdateSort(createWorkItemDashboardSort(value))
-                }
-                value={sort}
-                variant="pill"
-              >
-                {WORK_ITEM_DASHBOARD_SORTS.map((option) => (
-                  <SelectItem key={option} value={option}>
-                    {t(sortMessages[option])}
-                  </SelectItem>
-                ))}
-              </Select>
               {!hasSelection && shownItems.length > 0 ? (
                 <button
                   className="select-pill"
@@ -948,6 +1150,26 @@ function WorkItemsLoadedView({
                 >
                   {t(m.selectAll)}
                 </button>
+              ) : null}
+              {effectiveScope === "completed" &&
+              !filters.archived &&
+              completedItems.length > 0 ? (
+                <div className="sm:ml-auto">
+                  <Button
+                    data-voice-risk="never"
+                    disabled={selection.pending || selection.undoing}
+                    onClick={() =>
+                      setBatchConfirm({
+                        items: completedItems,
+                        kind: "archive",
+                      })
+                    }
+                    size="compact"
+                    tone="secondary"
+                  >
+                    {t(vm.archiveCompleted, { count: completedItems.length })}
+                  </Button>
+                </div>
               ) : null}
             </div>
           </div>
@@ -1029,7 +1251,9 @@ function WorkItemsLoadedView({
             </section>
           ) : items.length > 0 &&
             scopedItems.length === 0 &&
-            !hasActiveFilters ? (
+            !isListCalmState &&
+            (!hasActiveFilters ||
+              (effectiveScope === "active" && completedItems.length > 0)) ? (
             <>
               <WorkItemSelectionBar
                 search={dashboardSearch}
@@ -1053,16 +1277,30 @@ function WorkItemsLoadedView({
                           count: completedItems.length,
                         })}
                   </p>
-                  {effectiveScope === "active" && completedItems.length > 0 ? (
-                    <Button
-                      className="mt-4"
-                      onClick={() => onUpdateScope("completed")}
-                      size="compact"
-                      tone="secondary"
-                    >
-                      {t(vm.viewCompletedTab, { count: completedItems.length })}
-                    </Button>
-                  ) : null}
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                    {effectiveScope === "active" &&
+                    completedItems.length > 0 ? (
+                      <Button
+                        onClick={() => onUpdateScope("completed")}
+                        size="compact"
+                        tone="secondary"
+                      >
+                        {t(vm.viewCompletedTab, {
+                          count: completedItems.length,
+                        })}
+                      </Button>
+                    ) : null}
+                    {effectiveScope === "active" ? (
+                      <Button
+                        onClick={() => setCreateDialogOpen(true)}
+                        size="compact"
+                        tone="ghost"
+                      >
+                        <Icon icon={PlusSignIcon} size={14} />
+                        <span>{t(m.newIssue)}</span>
+                      </Button>
+                    ) : null}
+                  </div>
                 </div>
               </section>
             </>
@@ -1076,10 +1314,29 @@ function WorkItemsLoadedView({
                   tenantId={tenantId}
                 />
                 <WorkItemListView
+                  archiveCompletedCount={
+                    isListCalmState && !filters.archived
+                      ? completedItems.length
+                      : 0
+                  }
+                  calmBanner={isListCalmState}
+                  collapsedGroups={collapsedListGroups}
+                  compactForDrawer={detailDrawerOpen}
                   focusedCardRef={focusedCardRef}
                   focusedWorkItemId={focusedWorkItemId}
-                  items={shownItems}
+                  items={listVisibleItems}
+                  keyboardFocusId={keyboardFocusId}
+                  onArchiveCompleted={
+                    isListCalmState && !filters.archived
+                      ? () =>
+                          setBatchConfirm({
+                            items: completedItems,
+                            kind: "archive",
+                          })
+                      : undefined
+                  }
                   onDuplicate={onDuplicate}
+                  onExpandGroup={handleExpandListGroup}
                   onLoadMore={
                     listRemainingCount > 0
                       ? () =>
@@ -1089,13 +1346,19 @@ function WorkItemsLoadedView({
                       : undefined
                   }
                   onPeek={onPeek}
+                  onQuickCreate={() => setCreateDialogOpen(true)}
                   onResolve={handleResolveOne}
+                  onToggleGroup={handleToggleListGroup}
+                  onViewAllCompleted={() => onUpdateScope("completed")}
                   originRoomLabel={roomFilter.originLabel}
+                  recentCompletedItems={recentCompletedItems}
                   remainingCount={listRemainingCount}
                   rooms={rooms}
                   search={dashboardSearch}
                   selection={selection}
+                  statusCounts={listStatusCounts}
                   tenantId={tenantId}
+                  totalCompletedCount={completedItems.length}
                 />
               </>
             ) : (
@@ -1104,6 +1367,7 @@ function WorkItemsLoadedView({
                 effectiveScope={effectiveScope}
                 focusedCardRef={focusedCardRef}
                 focusedWorkItemId={focusedWorkItemId}
+                keyboardFocusId={keyboardFocusId}
                 onDuplicate={onDuplicate}
                 onLoadMoreCompleted={() =>
                   setCompletedVisibleLimit(
@@ -1111,6 +1375,7 @@ function WorkItemsLoadedView({
                   )
                 }
                 onPeek={onPeek}
+                onQuickCreate={() => setCreateDialogOpen(true)}
                 onResolve={handleResolveOne}
                 onSetClosedExpanded={setClosedExpanded}
                 originRoomLabel={roomFilter.originLabel}
@@ -1134,13 +1399,19 @@ function WorkItemsLoadedView({
                   {t(m.emptyBoardHint)}
                 </p>
                 <div className="mt-4 flex justify-center">
-                  <WorkItemCreateAction rooms={rooms} tenantId={tenantId} />
+                  <Button
+                    onClick={() => setCreateDialogOpen(true)}
+                    size="compact"
+                    tone="primary"
+                  >
+                    {t(m.newIssue)}
+                  </Button>
                 </div>
               </div>
             </section>
           )}
         </div>
-        {focusedWorkItem && !peekWorkItem ? (
+        {detailDrawerOpen && focusedWorkItem ? (
           <WorkItemDetailDrawer
             currentActorId={currentActorId}
             item={focusedWorkItem}
@@ -1149,7 +1420,9 @@ function WorkItemsLoadedView({
             rooms={rooms}
             search={dashboardSearch}
             statusBadge={
-              <WorkItemStatus status={dashboardColumnFor(focusedWorkItem)} />
+              <WorkItemStatus
+                status={dashboardDisplayColumnFor(focusedWorkItem)}
+              />
             }
             tenantId={tenantId}
           />
@@ -1165,6 +1438,13 @@ function WorkItemsLoadedView({
           search={dashboardSearch}
           tenantId={tenantId}
           workItem={peekWorkItem}
+        />
+      ) : null}
+      {createDialogOpen ? (
+        <WorkItemCreateDialog
+          onClose={() => setCreateDialogOpen(false)}
+          rooms={rooms}
+          tenantId={tenantId}
         />
       ) : null}
       {duplicateItem ? (
@@ -1224,29 +1504,22 @@ function WorkItemsLoadedView({
   );
 }
 
-/** The rendered card for a Work Item, wherever its column currently is. */
-function cardForWorkItem(workItemId: string) {
-  for (const card of document.querySelectorAll<HTMLAnchorElement>(
-    "[data-work-item-id]",
-  )) {
-    if (card.dataset.workItemId === workItemId) return card;
-  }
-  return null;
-}
-
 /**
- * The board's columns plus the keyboard focus ring. The ring is board state
- * rather than DOM focus, so it survives re-renders, Escape can drop it without
- * moving the page, and typing elsewhere never inherits it.
+ * Adaptive Auto-Rail Kanban board: empty columns (and a collapsed Closed
+ * column) collapse into 48px vertical rails with click-to-pin, drag-over drop
+ * affordance, and a `+` quick-create trigger on Todo, while a single expanded
+ * active column switches to a multi-column responsive card grid.
  */
 function WorkItemBoard({
   closedExpanded,
   effectiveScope,
   focusedCardRef,
   focusedWorkItemId,
+  keyboardFocusId,
   onDuplicate,
   onLoadMoreCompleted,
   onPeek,
+  onQuickCreate,
   onResolve,
   onSetClosedExpanded,
   originRoomLabel,
@@ -1260,9 +1533,11 @@ function WorkItemBoard({
   effectiveScope: WorkItemDashboardScope;
   focusedCardRef: RefCallback<HTMLAnchorElement>;
   focusedWorkItemId?: string;
+  keyboardFocusId?: string;
   onDuplicate: (item: TeamHubWorkItem) => void;
   onLoadMoreCompleted: () => void;
   onPeek: (item: TeamHubWorkItem, card: HTMLAnchorElement) => void;
+  onQuickCreate: () => void;
   onResolve: (item: TeamHubWorkItem) => void;
   onSetClosedExpanded: (
     updater: boolean | ((expanded: boolean) => boolean),
@@ -1280,16 +1555,18 @@ function WorkItemBoard({
   const [dragOverColumn, setDragOverColumn] =
     useState<DashboardColumnId | null>(null);
   const [dragError, setDragError] = useState<string | null>(null);
+  const [pinnedExpandedColumns, setPinnedExpandedColumns] = useState<
+    ReadonlySet<DashboardColumnId>
+  >(() => new Set());
   const [selectedMobileColumn, setSelectedMobileColumn] =
     useState<DashboardColumn["id"]>();
   const columnTabRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [keyboardFocusId, setKeyboardFocusId] = useState<string>();
   const focusedItemColumn = focusedWorkItemId
     ? sections.find(({ items }) =>
         items.some((item) => item.id === focusedWorkItemId),
       )?.column.id
     : undefined;
-  const fallbackColumn = sections[0]?.column.id ?? "todo";
+  const fallbackColumn = defaultMobileBoardColumn(sections);
   const activeMobileColumn: DashboardColumn["id"] =
     selectedMobileColumn &&
     sections.some(({ column }) => column.id === selectedMobileColumn)
@@ -1303,6 +1580,41 @@ function WorkItemBoard({
   function canDropInColumn(columnId: DashboardColumnId) {
     if (!draggedItem) return true;
     return workItemTransitionForColumn(draggedItem, columnId) !== null;
+  }
+
+  function isColumnCollapsedRail(section: BoardSection): boolean {
+    const { column, totalCount } = section;
+    const activeDragHover =
+      dragOverColumn === column.id && canDropInColumn(column.id);
+    if (column.id === "closed" && !closedExpanded) {
+      return !activeDragHover;
+    }
+    return (
+      totalCount === 0 &&
+      !pinnedExpandedColumns.has(column.id) &&
+      !activeDragHover
+    );
+  }
+
+  function pinColumnExpanded(columnId: DashboardColumnId) {
+    if (columnId === "closed" && !closedExpanded) {
+      onSetClosedExpanded(true);
+    }
+    setPinnedExpandedColumns((current) => {
+      if (current.has(columnId)) return current;
+      const next = new Set(current);
+      next.add(columnId);
+      return next;
+    });
+  }
+
+  function unpinColumnExpanded(columnId: DashboardColumnId) {
+    setPinnedExpandedColumns((current) => {
+      if (!current.has(columnId)) return current;
+      const next = new Set(current);
+      next.delete(columnId);
+      return next;
+    });
   }
 
   function handleColumnDrop(
@@ -1341,74 +1653,14 @@ function WorkItemBoard({
       },
     );
   }
-  const orderedIdsKey = shownItems.map((item) => item.id).join("\n");
-  const orderedIds = useMemo(
-    () => (orderedIdsKey ? orderedIdsKey.split("\n") : []),
-    [orderedIdsKey],
-  );
-  // A filter that hides the marked card leaves no stale ring on another one.
-  useEffect(() => {
-    setKeyboardFocusId((current) =>
-      current !== undefined && !orderedIds.includes(current)
-        ? undefined
-        : current,
-    );
-  }, [orderedIds]);
-  // The nearest card position, so a move scrolls the column and never the page.
-  useLayoutEffect(() => {
-    if (keyboardFocusId === undefined) return;
-    cardForWorkItem(keyboardFocusId)?.scrollIntoView?.({
-      block: "nearest",
-      inline: "nearest",
-    });
-  }, [keyboardFocusId]);
-
-  const handleBoardKey = useEffectEvent((event: KeyboardEvent) => {
-    const move = workItemBoardMoveForKey(event.key);
-    if (move) {
-      event.preventDefault();
-      const nextId = nextWorkItemCardId(orderedIds, keyboardFocusId, move);
-      if (nextId !== undefined) setKeyboardFocusId(nextId);
-      return;
-    }
-    if (event.key === "Escape" && keyboardFocusId !== undefined) {
-      event.preventDefault();
-      setKeyboardFocusId(undefined);
-      return;
-    }
-    if (event.key !== "Enter" || keyboardFocusId === undefined) return;
-    // A link or button keeps its own Enter, so the ring never steals the key
-    // from the control the person actually focused.
-    if (
-      event.target instanceof Element &&
-      event.target.closest(
-        "a, button, summary, [role='button'], [role='menuitem']",
-      )
-    ) {
-      return;
-    }
-    const item = shownItems.find(
-      (candidate) => candidate.id === keyboardFocusId,
-    );
-    const card = cardForWorkItem(keyboardFocusId);
-    if (!item || !card) return;
-    // The marked card, not whichever card happens to hold DOM focus.
-    event.preventDefault();
-    onPeek(item, card);
-  });
-
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (!isShortcutKeyEvent(event)) return;
-      handleBoardKey(event);
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
 
   function selectMobileColumn(columnId: DashboardColumn["id"]) {
     setSelectedMobileColumn(columnId);
     if (columnId === "closed") onSetClosedExpanded(true);
+    const target = sections.find(({ column }) => column.id === columnId);
+    if (target && target.totalCount === 0) {
+      pinColumnExpanded(columnId);
+    }
   }
 
   function handleColumnTabKeyDown(
@@ -1448,12 +1700,16 @@ function WorkItemBoard({
     effectiveScope === "active" &&
     draggingItemId !== null &&
     (canDropInColumn("done") || canDropInColumn("closed"));
-  const boardGridClassName =
-    sections.length === 2
-      ? "grid h-full grid-cols-1 gap-3 md:min-w-[540px] md:grid-cols-2"
-      : sections.length === 3
-        ? "grid h-full grid-cols-1 gap-3 md:min-w-[760px] md:grid-cols-3"
-        : "grid h-full grid-cols-1 gap-3 md:min-w-[1180px] md:grid-cols-5";
+
+  const sectionRailStates = sections.map((section) =>
+    isColumnCollapsedRail(section),
+  );
+  const expandedColumnCount = sectionRailStates.filter(
+    (collapsed) => !collapsed,
+  ).length;
+  const gridTemplateColumns = sectionRailStates
+    .map((collapsed) => (collapsed ? "48px" : "minmax(300px, 1fr)"))
+    .join(" ");
 
   return (
     <>
@@ -1559,53 +1815,69 @@ function WorkItemBoard({
         })}
       </div>
       <div className="work-items-board workspace-scrollbar min-h-0 flex-1 overflow-x-auto overflow-y-hidden p-4 sm:p-5">
-        <div className={boardGridClassName}>
-          {sections.map(({ column, items, totalCount }) => (
-            <WorkItemColumn
-              canAcceptDrop={canDropInColumn(column.id)}
-              closedExpanded={closedExpanded}
-              column={column}
-              dragOver={dragOverColumn === column.id}
-              draggingItemId={draggingItemId}
-              focusedCardRef={focusedCardRef}
-              focusedWorkItemId={focusedWorkItemId}
-              isSelected={selection.isSelected}
-              items={items}
-              key={column.id}
-              keyboardFocusId={keyboardFocusId}
-              mobileActive={column.id === activeMobileColumn}
-              onCardDragEnd={() => {
-                setDraggingItemId(null);
-                setDragOverColumn(null);
-              }}
-              onCardDragStart={(itemId) => {
-                setDragError(null);
-                setDraggingItemId(itemId);
-              }}
-              onColumnDragLeave={() => {
-                setDragOverColumn((current) =>
-                  current === column.id ? null : current,
-                );
-              }}
-              onColumnDragOver={() => setDragOverColumn(column.id)}
-              onColumnDrop={(event) => handleColumnDrop(event, column.id)}
-              onDuplicate={onDuplicate}
-              onLoadMore={
-                totalCount > items.length ? onLoadMoreCompleted : undefined
-              }
-              onPeek={onPeek}
-              onResolve={onResolve}
-              onToggleClosed={() =>
-                onSetClosedExpanded((expanded) => !expanded)
-              }
-              onToggleSelected={selection.toggle}
-              originRoomLabel={originRoomLabel}
-              search={search}
-              selectionActive={hasSelection}
-              tenantId={tenantId}
-              totalCount={totalCount}
-            />
-          ))}
+        <div
+          className="work-items-board-grid"
+          style={{ "--board-cols": gridTemplateColumns } as CSSProperties}
+        >
+          {sections.map(({ column, items, totalCount }, index) => {
+            const collapsedRail = sectionRailStates[index] ?? false;
+            const isPinnedEmpty =
+              totalCount === 0 && pinnedExpandedColumns.has(column.id);
+            const isWideSingleColumn =
+              !collapsedRail && expandedColumnCount === 1;
+            return (
+              <WorkItemColumn
+                canAcceptDrop={canDropInColumn(column.id)}
+                closedExpanded={closedExpanded}
+                collapsedRail={collapsedRail}
+                column={column}
+                dragOver={dragOverColumn === column.id}
+                draggingItemId={draggingItemId}
+                focusedCardRef={focusedCardRef}
+                focusedWorkItemId={focusedWorkItemId}
+                isPinnedEmpty={isPinnedEmpty}
+                isSelected={selection.isSelected}
+                isWideSingleColumn={isWideSingleColumn}
+                items={items}
+                key={column.id}
+                keyboardFocusId={keyboardFocusId}
+                mobileActive={column.id === activeMobileColumn}
+                onCardDragEnd={() => {
+                  setDraggingItemId(null);
+                  setDragOverColumn(null);
+                }}
+                onCardDragStart={(itemId) => {
+                  setDragError(null);
+                  setDraggingItemId(itemId);
+                }}
+                onColumnDragLeave={() => {
+                  setDragOverColumn((current) =>
+                    current === column.id ? null : current,
+                  );
+                }}
+                onColumnDragOver={() => setDragOverColumn(column.id)}
+                onColumnDrop={(event) => handleColumnDrop(event, column.id)}
+                onDuplicate={onDuplicate}
+                onExpandRail={() => pinColumnExpanded(column.id)}
+                onLoadMore={
+                  totalCount > items.length ? onLoadMoreCompleted : undefined
+                }
+                onPeek={onPeek}
+                onQuickCreate={onQuickCreate}
+                onResolve={onResolve}
+                onToggleClosed={() =>
+                  onSetClosedExpanded((expanded) => !expanded)
+                }
+                onToggleSelected={selection.toggle}
+                onUnpinRail={() => unpinColumnExpanded(column.id)}
+                originRoomLabel={originRoomLabel}
+                search={search}
+                selectionActive={hasSelection}
+                tenantId={tenantId}
+                totalCount={totalCount}
+              />
+            );
+          })}
         </div>
       </div>
     </>
@@ -1860,12 +2132,15 @@ function WorkItemsError({
 function WorkItemColumn({
   canAcceptDrop,
   closedExpanded,
+  collapsedRail,
   column,
   dragOver,
   draggingItemId,
   focusedCardRef,
   focusedWorkItemId,
+  isPinnedEmpty,
   isSelected,
+  isWideSingleColumn,
   items,
   keyboardFocusId,
   mobileActive,
@@ -1875,11 +2150,14 @@ function WorkItemColumn({
   onColumnDragOver,
   onColumnDrop,
   onDuplicate,
+  onExpandRail,
   onLoadMore,
   onPeek,
+  onQuickCreate,
   onResolve,
   onToggleClosed,
   onToggleSelected,
+  onUnpinRail,
   originRoomLabel,
   search,
   selectionActive,
@@ -1888,12 +2166,15 @@ function WorkItemColumn({
 }: {
   canAcceptDrop: boolean;
   closedExpanded: boolean;
+  collapsedRail: boolean;
   column: DashboardColumn;
   dragOver: boolean;
   draggingItemId: string | null;
   focusedCardRef: RefCallback<HTMLAnchorElement>;
   focusedWorkItemId?: string;
+  isPinnedEmpty: boolean;
   isSelected: (workItemId: string) => boolean;
+  isWideSingleColumn: boolean;
   items: TeamHubWorkItem[];
   /** The card the board's keys marked, which scrolls and Enter opens. */
   keyboardFocusId?: string;
@@ -1905,11 +2186,14 @@ function WorkItemColumn({
   onColumnDragOver: () => void;
   onColumnDrop: (event: ReactDragEvent<HTMLElement>) => void;
   onDuplicate: (item: TeamHubWorkItem) => void;
+  onExpandRail: () => void;
   onLoadMore?: () => void;
   onPeek: (item: TeamHubWorkItem, card: HTMLAnchorElement) => void;
+  onQuickCreate: () => void;
   onResolve: (item: TeamHubWorkItem) => void;
   onToggleClosed: () => void;
   onToggleSelected: (workItemId: string) => void;
+  onUnpinRail: () => void;
   originRoomLabel: (item: TeamHubWorkItem) => string;
   search: string;
   /** Whether any card is selected, which keeps every checkbox in view. */
@@ -1921,30 +2205,93 @@ function WorkItemColumn({
   const locale = formatLocale(language);
   const isClosed = column.id === "closed";
   const remainingCount = Math.max(0, totalCount - items.length);
+  const isEligibleDropHint = draggingItemId !== null && canAcceptDrop;
+  const columnLabel = t(column.label);
+
+  const dragHandlers = {
+    onDragLeave: (event: ReactDragEvent<HTMLElement>) => {
+      if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+        onColumnDragLeave();
+      }
+    },
+    onDragOver: (event: ReactDragEvent<HTMLElement>) => {
+      if (!canAcceptDrop) return;
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      onColumnDragOver();
+    },
+    onDrop: onColumnDrop,
+  };
+
+  if (collapsedRail) {
+    const expandLabel =
+      isClosed && !closedExpanded
+        ? t(m.expandClosed)
+        : t(vm.expandColumnRail, { column: columnLabel, count: totalCount });
+    return (
+      <section
+        aria-label={columnLabel}
+        className={cn(
+          "work-item-column-rail min-h-0 min-w-0 flex-col items-center justify-between px-1 py-2.5",
+          mobileActive ? "flex" : "hidden md:flex",
+          isEligibleDropHint &&
+            !dragOver &&
+            "border border-dashed border-app-focus/60",
+          dragOver && canAcceptDrop && "bg-accent/35 ring-2 ring-app-focus",
+        )}
+        data-collapsed-rail="true"
+        data-drop-eligible={isEligibleDropHint ? "true" : undefined}
+        data-drop-target={dragOver && canAcceptDrop ? "true" : undefined}
+        {...dragHandlers}
+      >
+        <button
+          aria-expanded="false"
+          aria-label={expandLabel}
+          className="flex w-full flex-1 flex-col items-center gap-2 rounded-lg py-1 text-xs font-medium text-app-muted transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+          onClick={onExpandRail}
+          title={expandLabel}
+          type="button"
+        >
+          <span className="work-item-rail-dot" data-status={column.id} />
+          <span className="work-item-rail-label">{columnLabel}</span>
+          <span className="tabular-nums text-[11px] opacity-80">
+            {totalCount}
+          </span>
+        </button>
+        {column.id === "todo" ? (
+          <button
+            aria-label={t(vm.quickCreateTodo)}
+            className="mt-1 inline-flex size-7 shrink-0 items-center justify-center rounded-md border border-app-border bg-card text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+            onClick={onQuickCreate}
+            title={t(m.newIssue)}
+            type="button"
+          >
+            <Icon icon={PlusSignIcon} size={14} />
+          </button>
+        ) : null}
+      </section>
+    );
+  }
 
   return (
     <section
-      aria-label={t(column.label)}
+      aria-label={columnLabel}
       className={cn(
         "work-item-column min-h-0 min-w-0 flex-col rounded-xl transition-colors",
         mobileActive ? "flex" : "hidden md:flex",
+        column.id === "waiting" &&
+          totalCount > 0 &&
+          "border-t-2 border-t-(--app-status-warning-border)",
+        isEligibleDropHint &&
+          !dragOver &&
+          "border border-dashed border-app-focus/50",
         dragOver && canAcceptDrop && "bg-accent/30 ring-2 ring-app-focus",
       )}
+      data-drop-eligible={isEligibleDropHint ? "true" : undefined}
       data-drop-target={dragOver && canAcceptDrop ? "true" : undefined}
-      onDragLeave={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
-          onColumnDragLeave();
-        }
-      }}
-      onDragOver={(event) => {
-        if (!canAcceptDrop) return;
-        event.preventDefault();
-        if (event.dataTransfer) {
-          event.dataTransfer.dropEffect = "move";
-        }
-        onColumnDragOver();
-      }}
-      onDrop={onColumnDrop}
+      {...dragHandlers}
     >
       <header className="flex h-11 shrink-0 items-center justify-between px-2">
         <span className="flex min-w-0 items-center gap-1.5">
@@ -1971,13 +2318,48 @@ function WorkItemColumn({
               <Icon icon={ArrowRight01Icon} size={14} />
             )}
           </Button>
+        ) : isPinnedEmpty ? (
+          <Button
+            aria-expanded="true"
+            aria-label={t(vm.collapseColumn, { column: columnLabel })}
+            onClick={onUnpinRail}
+            size="compactIcon"
+            title={t(vm.collapseColumn, { column: columnLabel })}
+            tone="ghost"
+          >
+            <Icon icon={ArrowDown01Icon} size={14} />
+          </Button>
         ) : null}
       </header>
       {!isClosed || closedExpanded ? (
         <ul
-          className="workspace-scrollbar min-h-0 flex-1 space-y-2 overflow-y-auto px-1 pb-2"
+          className={cn(
+            "work-item-column-cards workspace-scrollbar min-h-0 flex-1 overflow-y-auto px-1 pb-2",
+            isWideSingleColumn ? "px-2" : "space-y-2",
+          )}
+          data-wide={isWideSingleColumn ? "true" : undefined}
           id={isClosed ? "work-item-column-closed-items" : undefined}
         >
+          {items.length === 0 ? (
+            <li className="col-span-full flex flex-col items-center justify-center rounded-lg border border-dashed border-app-border/80 px-3 py-6 text-center text-xs text-app-muted">
+              <span>
+                {dragOver && canAcceptDrop
+                  ? t(vm.dropToColumn, { column: columnLabel })
+                  : t(vm.emptyColumnHint, { column: columnLabel })}
+              </span>
+              {column.id === "todo" && !(dragOver && canAcceptDrop) ? (
+                <Button
+                  className="mt-2.5"
+                  onClick={onQuickCreate}
+                  size="compact"
+                  tone="secondary"
+                >
+                  <Icon icon={PlusSignIcon} size={14} />
+                  <span>{t(m.newIssue)}</span>
+                </Button>
+              ) : null}
+            </li>
+          ) : null}
           {items.map((item) => (
             <li className="group/card relative" key={item.id}>
               <Link
@@ -2083,14 +2465,27 @@ function WorkItemColumn({
                     </span>
                   ) : null}
                 </span>
+                {item.task_execution &&
+                item.task_execution.status !== "idle" ? (
+                  <span className="mt-2 block">
+                    <WorkItemExecutionBadge
+                      status={item.task_execution.status}
+                      t={t}
+                    />
+                  </span>
+                ) : null}
                 <WorkItemSpecialistBadge className="mt-2" item={item} />
-                {item.state === "waiting" && item.wait_reason ? (
+                {dashboardDisplayColumnFor(item) === "waiting" &&
+                item.wait_reason ? (
                   <span className="mt-2 line-clamp-2 text-[12px] leading-4 text-app-muted [overflow-wrap:anywhere]">
                     {item.wait_reason}
                   </span>
                 ) : null}
                 {item.mandate ? (
-                  <WorkItemMandateNote mandate={item.mandate} />
+                  <WorkItemMandateNote
+                    className="mt-2"
+                    mandate={item.mandate}
+                  />
                 ) : null}
                 <span className="mt-2 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 pt-2 text-[12px] leading-4 text-app-subtle">
                   <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
@@ -2148,7 +2543,7 @@ function WorkItemColumn({
             </li>
           ))}
           {remainingCount > 0 && onLoadMore ? (
-            <li className="pt-1 text-center">
+            <li className="col-span-full pt-1 text-center">
               <Button onClick={onLoadMore} size="compact" tone="secondary">
                 {t(vm.showMoreItems, { count: remainingCount })}
               </Button>
@@ -2157,28 +2552,6 @@ function WorkItemColumn({
         </ul>
       ) : null}
     </section>
-  );
-}
-
-/** Why Another Me created this Work Item: the Human's rule it acted under. */
-function WorkItemMandateNote({
-  mandate,
-}: {
-  mandate: NonNullable<TeamHubWorkItem["mandate"]>;
-}) {
-  const t = useT();
-  const message =
-    mandate.strength === "create_and_delegate"
-      ? mandate.revoked
-        ? m.mandateCreatedAndDelegatedRevoked
-        : m.mandateCreatedAndDelegated
-      : mandate.revoked
-        ? m.mandateCreatedRevoked
-        : m.mandateCreated;
-  return (
-    <span className="mt-2 block text-[12px] leading-4 text-app-subtle [overflow-wrap:anywhere]">
-      {t(message, { rule: mandate.rule_text })}
-    </span>
   );
 }
 

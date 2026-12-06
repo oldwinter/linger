@@ -195,7 +195,7 @@ describe("Copy the selected Work Item links", () => {
       }),
     ];
 
-    renderPage(runtime);
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
     fireEvent.click(await screen.findByRole("tab", { name: /^All/ }));
     fireEvent.click(
       await screen.findByRole("checkbox", {

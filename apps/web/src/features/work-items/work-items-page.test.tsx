@@ -52,6 +52,7 @@ vi.mock(
 
 beforeEach(() => {
   download.triggerArtifactDownload.mockReset();
+  globalThis.localStorage?.clear();
 });
 
 describe("Dashboard page", () => {
@@ -80,7 +81,7 @@ describe("Dashboard page", () => {
       }),
     ]);
 
-    renderPage(runtime);
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
 
     expect(
       await screen.findByRole("heading", { name: "Dashboard" }),
@@ -135,7 +136,7 @@ describe("Dashboard page", () => {
         updated_at: "2026-01-02T00:00:00.000Z",
       }),
     ]);
-    renderPage(runtime);
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
 
     const todo = await screen.findByRole("region", { name: "Todo" });
     await waitFor(() =>
@@ -592,6 +593,7 @@ describe("Dashboard page", () => {
 
     expect(screen.getByRole("button", { name: "New issue" })).toBeVisible();
     const filters = screen.getByRole("group", { name: "Work Item filters" });
+    fireEvent.click(within(filters).getByRole("button", { name: /^More/ }));
     expect(
       within(filters).getByRole("button", { name: "Archived" }),
     ).toBeVisible();
@@ -626,7 +628,7 @@ describe("Dashboard page", () => {
       }),
     ]);
 
-    renderPage(runtime);
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
 
     const card = await screen.findByRole("link", { name: /Ship release/ });
     expect(within(card).getByText("High")).toBeVisible();
@@ -852,6 +854,7 @@ describe("Dashboard page", () => {
     fireEvent.click(await screen.findByRole("option", { name: "All" }));
     await waitFor(() => expect(screen.getByText("Agent work")).toBeVisible());
 
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
     fireEvent.click(screen.getByRole("button", { name: "Archived" }));
 
     expect(await screen.findByText("Archived work")).toBeVisible();
@@ -938,14 +941,16 @@ describe("Dashboard page", () => {
     expect(
       within(empty).getByText(/Only Work Item titles are searched\./),
     ).toBeVisible();
-    expect(screen.queryByRole("region", { name: "Todo" })).toBeNull();
+    expect(screen.queryByRole("table", { name: "Work Items list" })).toBeNull();
 
     fireEvent.click(
       within(empty).getByRole("button", { name: "Clear filters" }),
     );
 
     expect(await screen.findByText("Plan the release")).toBeVisible();
-    expect(screen.getByRole("region", { name: "Todo" })).toBeVisible();
+    expect(
+      screen.getByRole("table", { name: "Work Items list" }),
+    ).toBeVisible();
     expect(
       screen.getByRole("searchbox", { name: "Filter by title" }),
     ).toHaveValue("");
@@ -1035,6 +1040,7 @@ describe("Dashboard page", () => {
       expect(screen.getByTestId("location")).toHaveTextContent("q=plan"),
     );
 
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
     fireEvent.click(screen.getByLabelText("Sort"));
     fireEvent.click(
       await screen.findByRole("option", { name: "Newest first" }),
@@ -1076,6 +1082,7 @@ describe("Dashboard page", () => {
       screen.getByRole("searchbox", { name: "Filter by title" }),
       { target: { value: "plan" } },
     );
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
     fireEvent.click(screen.getByRole("button", { name: "Archived" }));
 
     expect(screen.getByRole("button", { name: "Clear filters" })).toBeVisible();
@@ -1109,6 +1116,7 @@ describe("Dashboard page", () => {
       screen.getByRole("searchbox", { name: "Filter by title" }),
     ).toHaveValue("");
     expect(screen.getByLabelText("Priority")).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
     expect(screen.getByRole("button", { name: "Archived" })).toHaveAttribute(
       "aria-pressed",
       "false",
@@ -1157,6 +1165,7 @@ describe("Dashboard page", () => {
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent("q=release"),
     );
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
     fireEvent.click(screen.getByLabelText("Sort"));
     fireEvent.click(
       await screen.findByRole("option", { name: "Newest first" }),
@@ -1307,7 +1316,10 @@ describe("Dashboard page", () => {
       }),
     );
 
-    renderPage(runtime, "/t/tenant-northstar/dashboard/workitem-focus");
+    renderPage(
+      runtime,
+      "/t/tenant-northstar/dashboard/workitem-focus?view=board",
+    );
 
     const done = await screen.findByRole("region", { name: "Done" });
     expect(within(done).getByText("Current completed work")).toBeVisible();
@@ -1385,7 +1397,7 @@ describe("Dashboard page", () => {
       }),
     ]);
 
-    renderPage(runtime);
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
     fireEvent.click(await screen.findByRole("tab", { name: /^Completed/ }));
     await screen.findByText("Duplicate work");
 
@@ -1549,6 +1561,7 @@ describe("Dashboard page", () => {
     renderPage(runtime);
     await screen.findByText("Plan release");
 
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
     expect(screen.getByLabelText("Sort")).toHaveValue("updated");
     fireEvent.click(screen.getByLabelText("Sort"));
     fireEvent.click(await screen.findByRole("option", { name: "Most urgent" }));
@@ -1570,6 +1583,7 @@ describe("Dashboard page", () => {
     renderPage(runtime, "/t/tenant-northstar/dashboard", <BackProbe />);
     await screen.findByText("Plan release");
 
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
     fireEvent.click(screen.getByLabelText("Sort"));
     fireEvent.click(
       await screen.findByRole("option", { name: "Newest first" }),
@@ -1606,7 +1620,10 @@ describe("Dashboard page", () => {
         title: "High priority work",
       }),
     ]);
-    renderPage(runtime, "/t/tenant-northstar/dashboard?sort=priority");
+    renderPage(
+      runtime,
+      "/t/tenant-northstar/dashboard?sort=priority&view=board",
+    );
 
     const todo = await screen.findByRole("region", { name: "Todo" });
     await waitFor(() =>
@@ -1649,6 +1666,7 @@ describe("Dashboard page", () => {
       screen.getByRole("searchbox", { name: "Filter by title" }),
       { target: { value: "release" } },
     );
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
     fireEvent.click(screen.getByLabelText("Sort"));
     fireEvent.click(await screen.findByRole("option", { name: "Most urgent" }));
     await waitFor(() =>
@@ -1689,7 +1707,7 @@ describe("Dashboard page", () => {
     expect(download.triggerArtifactDownload).not.toHaveBeenCalled();
   });
 
-  it("uses a responsive 1-column mobile and 5-column desktop board with a mobile column switcher", async () => {
+  it("uses an adaptive auto-rail grid on desktop and a populated-first mobile column switcher", async () => {
     const runtime = await testRuntime();
     const human = runtime.seed.identity.actors[0]!;
     seedWorkItems(runtime, [
@@ -1710,21 +1728,23 @@ describe("Dashboard page", () => {
       }),
     ]);
 
-    renderPage(runtime);
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
 
     expect(await screen.findByText("Check board grid")).toBeVisible();
-    const activeGrid = document.querySelector(".work-items-board > div");
-    const activeGridClasses = activeGrid?.className.split(/\s+/) ?? [];
-    expect(activeGridClasses).toContain("grid-cols-1");
-    expect(activeGridClasses).toContain("md:grid-cols-3");
+    const activeGrid = document.querySelector<HTMLElement>(
+      ".work-items-board-grid",
+    );
+    expect(activeGrid).not.toBeNull();
+    expect(activeGrid?.style.getPropertyValue("--board-cols")).toBe(
+      "minmax(300px, 1fr) minmax(300px, 1fr) minmax(300px, 1fr)",
+    );
 
     fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
-    const grid = document.querySelector(".work-items-board > div");
-    const gridClasses = grid?.className.split(/\s+/) ?? [];
-    expect(gridClasses).toContain("grid-cols-1");
-    expect(gridClasses).toContain("md:grid-cols-5");
-    expect(gridClasses).toContain("md:min-w-[1180px]");
-    expect(gridClasses).not.toContain("min-w-[1180px]");
+    const grid = document.querySelector<HTMLElement>(".work-items-board-grid");
+    // Empty Done and Closed columns automatically collapse into 48px vertical rails.
+    expect(grid?.style.getPropertyValue("--board-cols")).toBe(
+      "minmax(300px, 1fr) minmax(300px, 1fr) minmax(300px, 1fr) 48px 48px",
+    );
 
     const columnTabs = screen.getByRole("tablist", { name: "Board columns" });
     const todoTab = within(columnTabs).getByRole("tab", {
@@ -1736,16 +1756,17 @@ describe("Dashboard page", () => {
     const waitingTab = within(columnTabs).getByRole("tab", {
       name: /Waiting.*\(1\)/u,
     });
-    expect(todoTab).toHaveAttribute("aria-selected", "true");
+    // Narrow screens prefer populated Waiting / In progress first.
+    expect(waitingTab).toHaveAttribute("aria-selected", "true");
+    expect(todoTab).toHaveAttribute("aria-selected", "false");
     expect(inProgressTab).toHaveAttribute("aria-selected", "false");
-    expect(waitingTab).toHaveAttribute("aria-selected", "false");
 
-    const todoColumn = screen.getByRole("region", { name: "Todo" });
+    const waitingColumn = screen.getByRole("region", { name: "Waiting" });
     const inProgressColumn = screen.getByRole("region", {
       name: "In progress",
     });
-    expect(todoColumn.className.split(/\s+/)).toContain("flex");
-    expect(todoColumn.className.split(/\s+/)).not.toContain("hidden");
+    expect(waitingColumn.className.split(/\s+/)).toContain("flex");
+    expect(waitingColumn.className.split(/\s+/)).not.toContain("hidden");
     expect(inProgressColumn.className.split(/\s+/)).toContain("hidden");
     expect(inProgressColumn.className.split(/\s+/)).toContain("md:flex");
     expect(inProgressColumn.className.split(/\s+/)).not.toContain("flex");
@@ -1754,7 +1775,7 @@ describe("Dashboard page", () => {
     expect(inProgressTab).toHaveAttribute("aria-selected", "true");
     expect(inProgressColumn.className.split(/\s+/)).toContain("flex");
     expect(inProgressColumn.className.split(/\s+/)).not.toContain("hidden");
-    expect(todoColumn.className.split(/\s+/)).toContain("hidden");
+    expect(waitingColumn.className.split(/\s+/)).toContain("hidden");
   });
 
   it("differentiates Urgent and High priority badges semantically and styles Read side by side as a compact button", async () => {
@@ -1778,7 +1799,7 @@ describe("Dashboard page", () => {
       }),
     ]);
 
-    renderPage(runtime);
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
 
     const urgentCard = await screen.findByRole("link", { name: /Outage fix/ });
     const urgentBadge = within(urgentCard).getByText("Urgent");
@@ -1897,7 +1918,10 @@ describe("Dashboard page", () => {
 
     renderPage(runtime);
     expect(await screen.findByText("Live running job")).toBeVisible();
-    expect(screen.queryByText("Completed job 28")).not.toBeInTheDocument();
+    // Active List view shows only the latest 5 in the Recently completed preview, not older items.
+    const recentPreview = screen.getByTestId("recently-completed-preview");
+    expect(within(recentPreview).getByText("Completed job 28")).toBeVisible();
+    expect(screen.queryByText("Completed job 1")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: /Completed.*\(28\)/ }));
     expect(await screen.findByText("Completed job 28")).toBeVisible();

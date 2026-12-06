@@ -79,10 +79,17 @@ describe("the Dashboard in the language on screen", () => {
       }),
     ];
 
-    renderPage(runtime, "/t/tenant-northstar/dashboard");
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
 
     expect(
       await screen.findByRole("heading", { name: words.dashboard }),
+    ).toBeVisible();
+    // Active tab label is disambiguated from the In progress column label in zh-CN.
+    expect(zhCN.workItemsView.scopeActive).not.toBe(words.columnInProgress);
+    expect(
+      screen.getByRole("tab", {
+        name: new RegExp(`^${zhCN.workItemsView.scopeActive}`),
+      }),
     ).toBeVisible();
     expect(
       screen.getByText(words.itemCount.other.replace("{count}", "2")),
