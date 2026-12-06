@@ -1206,15 +1206,20 @@ function RoutineSwitch({
     <button
       aria-checked={routine.enabled}
       aria-label={t(routine.enabled ? m.pauseRoutine : m.enableRoutine)}
-      className={`relative h-4 w-7 shrink-0 rounded-full shadow-sm transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${routine.enabled ? "bg-primary" : "bg-input"}`}
+      className="group relative -my-2 -mr-1.5 inline-flex h-10 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:h-9 md:min-w-11"
       disabled={toggle.isPending}
       onClick={() => toggle.mutate(!routine.enabled)}
       role="switch"
       type="button"
     >
       <span
-        className={`absolute left-0 top-0.5 size-3 rounded-full bg-card shadow-sm transition-transform duration-150 ${routine.enabled ? "translate-x-3.5" : "translate-x-0.5"}`}
-      />
+        aria-hidden="true"
+        className={`relative inline-flex h-4 w-7 items-center rounded-full shadow-sm transition-colors duration-150 group-focus-visible:ring-2 group-focus-visible:ring-ring group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-card motion-reduce:transition-none ${routine.enabled ? "bg-primary" : "bg-input"}`}
+      >
+        <span
+          className={`inline-block size-3 rounded-full bg-card shadow-sm transition-transform duration-150 motion-reduce:transition-none ${routine.enabled ? "translate-x-3.5" : "translate-x-0.5"}`}
+        />
+      </span>
     </button>
   );
 }

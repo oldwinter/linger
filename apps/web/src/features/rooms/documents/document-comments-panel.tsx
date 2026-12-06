@@ -129,9 +129,10 @@ export function DocumentCommentsPanel({
             ? {
                 ...thread,
                 comments: [
-                  ...thread.comments.filter(
-                    (candidate) => candidate.id !== comment.id,
-                  ),
+                  ...(Array.isArray(thread.comments)
+                    ? thread.comments
+                    : []
+                  ).filter((candidate) => candidate.id !== comment.id),
                   comment,
                 ],
                 updated_at: comment.updated_at,
@@ -340,9 +341,11 @@ function DocumentCommentThread({
 }) {
   const { language, t } = useTranslation();
   const [replying, setReplying] = useState(false);
-  const firstComment = thread.comments[0];
-  const firstBody =
-    firstComment?.segments.map((segment) => segment.content).join("") ?? "";
+  const comments = Array.isArray(thread.comments) ? thread.comments : [];
+  const firstComment = comments[0];
+  const firstBody = Array.isArray(firstComment?.segments)
+    ? firstComment.segments.map((segment) => segment.content).join("")
+    : "";
   // Version comments previously stored their selected excerpt as a quoted prefix.
   const reference = !firstComment?.deleted_at
     ? /^“([\s\S]+?)”\n\n([\s\S]*)$/.exec(firstBody)
@@ -359,7 +362,7 @@ function DocumentCommentThread({
         </div>
       ) : null}
       <div className="space-y-4">
-        {thread.comments.map((comment) => (
+        {comments.map((comment) => (
           <div className="flex gap-1" key={comment.id}>
             <ActorAvatar
               actorId={comment.author.id}
@@ -390,7 +393,10 @@ function DocumentCommentThread({
                     body={
                       comment === firstComment && reference
                         ? reference[2]!
-                        : comment.segments
+                        : (Array.isArray(comment.segments)
+                            ? comment.segments
+                            : []
+                          )
                             .map((segment) => segment.content)
                             .join("")
                     }

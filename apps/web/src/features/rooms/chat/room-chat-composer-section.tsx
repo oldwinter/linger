@@ -384,9 +384,12 @@ async function resolveRoomDocumentLink(
       if (
         bound.id !== document.id ||
         bound.tenant_id !== tenantId ||
-        !bound.from.some(
-          (source) =>
-            source.binding_kind === "room" && source.context_id === roomId,
+        !(
+          Array.isArray(bound.from) &&
+          bound.from.some(
+            (source) =>
+              source.binding_kind === "room" && source.context_id === roomId,
+          )
         )
       ) {
         throw new Error("Document binding was not established.");

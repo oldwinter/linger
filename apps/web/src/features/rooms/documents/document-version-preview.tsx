@@ -268,7 +268,10 @@ export function DocumentVersionPreview({
 }
 
 function isKnowledgeDocument(document: TeamHubDocument) {
-  return document.from.some((source) => source.binding_kind === "wiki_page");
+  return (
+    Array.isArray(document.from) &&
+    document.from.some((source) => source.binding_kind === "wiki_page")
+  );
 }
 
 async function loadDocumentPreview(

@@ -4,6 +4,7 @@ import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
 import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
+  documentSourceKindLabel,
   documentSourceLabel,
   documentSourceLabels,
 } from "./document-source-label";
@@ -51,5 +52,23 @@ describe("Document sources in the language on screen", () => {
     expect(
       documentSourceLabel({ binding_kind: "task" }, translate),
     ).toBeUndefined();
+  });
+
+  it("formats unnamed room and task sources with canonical glossary labels and guards null source lists", async () => {
+    await setLanguage("zh-CN");
+
+    expect(documentSourceKindLabel("room", translate)).toBe("Room");
+    expect(documentSourceKindLabel("task", translate)).toBe(
+      zhCN.documentSources.workItem,
+    );
+    expect(
+      documentSourceLabels(
+        [{ binding_kind: "room" }, { binding_kind: "room", label: "   " }],
+        translate,
+        (source) => documentSourceKindLabel(source.binding_kind, translate),
+      ),
+    ).toEqual(["Room", "Room"]);
+    expect(documentSourceLabels(null, translate, () => "")).toEqual([]);
+    expect(documentSourceLabels(undefined, translate, () => "")).toEqual([]);
   });
 });

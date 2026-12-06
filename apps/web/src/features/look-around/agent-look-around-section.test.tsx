@@ -350,8 +350,12 @@ describe("AgentLookAroundSection", () => {
     const toggle = await screen.findByRole("switch", {
       name: zhCN.agentLookAround.toggleLabel,
     });
-    expect(toggle.className).toContain("border-app-border-interactive");
-    expect(toggle.firstElementChild?.className).toContain("bg-foreground/75");
+    expect(toggle.className).toContain("h-10");
+    expect(toggle.className).toContain("min-w-11");
+    expect(toggle.className).toContain("md:h-9");
+    const track = toggle.firstElementChild;
+    expect(track?.className).toContain("border-app-border-interactive");
+    expect(track?.firstElementChild?.className).toContain("bg-foreground/75");
 
     const expectedTime = new Date(lastRunAt).toLocaleString(
       formatLocale("zh-CN"),
@@ -367,5 +371,185 @@ describe("AgentLookAroundSection", () => {
         zhCN.agentLookAround.lastRunAt.replace("{time}", expectedTime),
       ),
     ).toBeVisible();
+  });
+
+  it("handles null scope arrays, non-array items, and unknown enum values without crashing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/agents/{agentId}/look-around", () => ({
+        agent_actor_id: "actor-agent-codex",
+        enabled: true,
+        cadence_preset: "weekdays_4h",
+        interval_hours: 4,
+        active_hours_start: 9,
+        active_hours_end: 18,
+        timezone: "UTC",
+        max_duration_sec: 300,
+        scope_repos: null,
+        scope_channels: null,
+        last_status: "warming_up",
+        consecutive_failures: 0,
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        () => ({
+          items: [
+            {
+              id: "suggestion-unknown",
+              agent_actor_id: "actor-agent-codex",
+              title:
+                "SuperLongUnbreakableTokenCheck_https://example.com/a/b/c/d/e/f/g/h",
+              summary:
+                "UnbreakableSummary_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              rationale:
+                "UnbreakableRationale_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              category: "security_audit",
+              priority: "critical_new",
+              dedupe_key: "sec:1",
+              status: "archived_v2",
+              created_at: "2026-12-06T08:00:00Z",
+              updated_at: "2026-12-06T08:00:00Z",
+            },
+          ],
+          active_count: 1,
+          max_active_suggestions: 5,
+          featured_suggestions_limit: 3,
+        }),
+      );
+
+    renderSection(runtime);
+
+    expect(await screen.findByText("warming_up")).toBeVisible();
+    expect(screen.getByText("critical_new")).toBeVisible();
+    expect(screen.getByText("security_audit")).toBeVisible();
+    expect(screen.getByText("archived_v2")).toBeVisible();
+    expect(screen.getByLabelText("Watched repositories")).toHaveValue("");
+    expect(screen.getByLabelText("Watched channels")).toHaveValue("");
+
+    const title = screen.getByText(
+      "SuperLongUnbreakableTokenCheck_https://example.com/a/b/c/d/e/f/g/h",
+    );
+    expect(title.className).toContain("[overflow-wrap:anywhere]");
+    expect(
+      screen.getByText(
+        "UnbreakableSummary_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      ).className,
+    ).toContain("[overflow-wrap:anywhere]");
+    expect(
+      screen.getByText(
+        "UnbreakableRationale_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      ).className,
+    ).toContain("[overflow-wrap:anywhere]");
+  });
+
+  it("blocks saving with inline errors when required numeric schedule fields are cleared or out of range", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const patchSpy = vi.fn();
+    runtime.server.on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/agents/{agentId}/look-around",
+      (ctx) => {
+        patchSpy(ctx.body);
+        return ctx.body;
+      },
+    );
+
+    renderSection(runtime);
+
+    const maxDuration = await screen.findByLabelText("Max duration (sec)");
+    fireEvent.change(maxDuration, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+
+    expect(
+      await screen.findByText(
+        "Max duration must be a whole number between 60 and 1800 seconds.",
+      ),
+    ).toBeVisible();
+    expect(maxDuration).toHaveAttribute("aria-invalid", "true");
+    expect(screen.queryByText("Schedule saved.")).not.toBeInTheDocument();
+    expect(patchSpy).not.toHaveBeenCalled();
+
+    // Also validate custom interval when custom_hours preset is selected.
+    fireEvent.change(screen.getByLabelText("Cadence"), {
+      target: { value: "custom_hours" },
+    });
+    const interval = screen.getByLabelText("Interval (hours)");
+    fireEvent.change(interval, { target: { value: "999" } });
+    fireEvent.change(maxDuration, { target: { value: "300" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save schedule" }));
+
+    expect(
+      await screen.findByText(
+        "Interval must be a whole number between 1 and 168 hours.",
+      ),
+    ).toBeVisible();
+    expect(interval).toHaveAttribute("aria-invalid", "true");
+    expect(patchSpy).not.toHaveBeenCalled();
+  });
+
+  it("lets the user undo a dismissed suggestion and commits dismiss when switching filters", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const dismissSpy = vi.fn();
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        () => ({
+          items: [
+            {
+              id: "suggestion-undo",
+              agent_actor_id: "actor-agent-codex",
+              title: "Check stale release branch",
+              summary: "Inactive for 14 days",
+              rationale: "",
+              category: "stale_branch" as const,
+              priority: "low" as const,
+              dedupe_key: "branch:old",
+              status: "open" as const,
+              created_at: "2026-12-06T08:00:00Z",
+              updated_at: "2026-12-06T08:00:00Z",
+            },
+          ],
+          active_count: 1,
+          max_active_suggestions: 5,
+          featured_suggestions_limit: 3,
+        }),
+      )
+      .on(
+        "POST",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions/{suggestionId}/dismiss",
+        ({ params }) => {
+          dismissSpy(params.suggestionId);
+          return {
+            id: params.suggestionId!,
+            status: "dismissed" as const,
+          };
+        },
+      );
+
+    renderSection(runtime);
+
+    expect(await screen.findByText("Check stale release branch")).toBeVisible();
+    const openFilter = screen.getByRole("button", { name: "Open" });
+    expect(openFilter.className).toContain("min-h-9");
+    expect(openFilter.className).toContain("md:min-h-8");
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(
+      screen.queryByText("Check stale release branch"),
+    ).not.toBeInTheDocument();
+    expect(dismissSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(screen.getByText("Check stale release branch")).toBeVisible();
+    expect(dismissSpy).not.toHaveBeenCalled();
+
+    // Dismiss again and switch tabs to flush the pending dismiss.
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismissed" }));
+    await waitFor(() =>
+      expect(dismissSpy).toHaveBeenCalledWith("suggestion-undo"),
+    );
   });
 });

@@ -31,6 +31,7 @@ import type {
 import { commonMessages } from "@/i18n/common.messages";
 import { useT } from "@/i18n/use-translation";
 
+import { normalizeNeedsYouInbox } from "../action-center/normalize-needs-you-inbox";
 import { useRoomBackgroundTasks } from "../chat/use-room-background-tasks";
 import { ActorAvatar } from "../members/actor-avatar";
 import { useRoomRunStatusCollection } from "../runtime-status/use-room-run-statuses";
@@ -145,11 +146,13 @@ export function LiveTopologyView({
   });
   const needsYouQuery = useQuery({
     queryKey: ["teamhub", tenantId, "topology-needs-you"] as const,
-    queryFn: () =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/inbox/needs-you", {
-          params: { path: { tenantId } },
-        }),
+    queryFn: async () =>
+      normalizeNeedsYouInbox(
+        await teamHubData(
+          client.api.GET("/v0/tenants/{tenantId}/inbox/needs-you", {
+            params: { path: { tenantId } },
+          }),
+        ),
       ),
     enabled: !hidden && Boolean(tenantId),
     retry: false,

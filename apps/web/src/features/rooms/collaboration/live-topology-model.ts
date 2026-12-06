@@ -9,6 +9,7 @@ import type {
 import { type Translate, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 
+import { normalizeNeedsYouInbox } from "../action-center/normalize-needs-you-inbox";
 import { teamEdges, type Relationship } from "../task-sidebar/team-graph";
 import { liveTopologyMessages as m } from "./live-topology.messages";
 
@@ -215,24 +216,27 @@ export function buildLiveTopologyGraph({
   };
 
   if (needsYou) {
-    for (const decision of needsYou.decisions) {
+    const normalizedNeedsYou = normalizeNeedsYouInbox(needsYou);
+    for (const decision of normalizedNeedsYou.decisions) {
       if (decision.room_id !== roomId && decision.parent_room_id !== roomId) {
         continue;
       }
-      if (decision.card.status !== "pending") continue;
-      bumpNeedsYou(decision.card.requester.id);
-      bumpNeedsYou(decision.card.decision_owner.id);
+      if (decision.card?.status !== "pending") continue;
+      bumpNeedsYou(decision.card.requester?.id);
+      bumpNeedsYou(decision.card.decision_owner?.id);
     }
-    for (const entry of needsYou.waiting_work_items) {
+    for (const entry of normalizedNeedsYou.waiting_work_items) {
       const item = entry.work_item;
+      if (!item) continue;
       if (item.origin_room_id !== roomId && item.work_room_id !== roomId) {
         continue;
       }
-      for (const assignment of item.assignees) {
-        bumpNeedsYou(assignment.actor.id);
+      const assignees = Array.isArray(item.assignees) ? item.assignees : [];
+      for (const assignment of assignees) {
+        bumpNeedsYou(assignment?.actor?.id);
       }
     }
-    for (const terminal of needsYou.herdr_terminals) {
+    for (const terminal of normalizedNeedsYou.herdr_terminals) {
       if (terminal.room_id === roomId) {
         bumpNeedsYou(coordinatorId);
       }

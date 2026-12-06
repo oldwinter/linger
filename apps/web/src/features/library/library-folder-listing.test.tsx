@@ -80,4 +80,17 @@ describe("LibraryFolderListing controls", () => {
       expect(button).not.toHaveClass("min-h-7");
     }
   });
+
+  it("sizes file type and sort dropdown triggers at >=36px on mobile and >=32px on desktop", () => {
+    renderListing();
+    const fileType = screen.getByRole("combobox", {
+      name: translate(m.fileType),
+    });
+    const sort = screen.getByRole("combobox", {
+      name: translate(m.sortDocuments),
+    });
+    for (const trigger of [fileType, sort]) {
+      expect(trigger).toHaveClass("h-9!", "min-h-9!", "sm:h-8!", "sm:min-h-8!");
+    }
+  });
 });

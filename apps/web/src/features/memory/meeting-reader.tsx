@@ -30,6 +30,7 @@ import {
   anotherMeQueryOptions,
   teamHubIdentityQueryOptions,
 } from "@/features/rooms/room-queries";
+import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import { commonMessages } from "@/i18n/common.messages";
@@ -1064,17 +1065,13 @@ function MeetingVersionReader({
           setAttempt((value) => value + 1);
           return;
         }
-        setError(
-          failure instanceof Error
-            ? failure.message
-            : translate(m.fileUnavailable),
-        );
+        setError(formatMeetingArtifactError(failure, variant, "load"));
       });
     return () => {
       controller.abort();
       if (loadedPreview !== carriedPreviewRef.current) loadedPreview?.dispose();
     };
-  }, [client, documentId, versionId, attempt]);
+  }, [client, documentId, variant, versionId, attempt]);
   async function download() {
     const signal = transfer.current?.signal;
     if (!preview || !signal || signal.aborted) return;
@@ -1090,11 +1087,7 @@ function MeetingVersionReader({
       );
     } catch (failure) {
       if (!signal.aborted)
-        setError(
-          failure instanceof Error
-            ? failure.message
-            : translate(m.downloadFailed),
-        );
+        setError(formatMeetingArtifactError(failure, variant, "download"));
     } finally {
       if (!signal.aborted) setDownloading(false);
     }
@@ -1335,5 +1328,42 @@ function MeetingVersionReader({
         </div>
       )}
     </>
+  );
+}
+
+const RAW_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{1,}$/u;
+
+/** Maps raw backend codes (such as 404 / NOT_FOUND) to localized reader copy. */
+export function formatMeetingArtifactError(
+  failure: unknown,
+  variant: "document" | "player",
+  action: "load" | "download" = "load",
+): string {
+  if (failure instanceof TeamHubError) {
+    const code = failure.code.trim().toUpperCase();
+    if (
+      failure.status === 404 ||
+      code === "NOT_FOUND" ||
+      code === "RESOURCE_NOT_FOUND"
+    ) {
+      return translate(
+        variant === "player" ? m.recordingNotFound : m.fileNotFound,
+      );
+    }
+  }
+  if (failure instanceof Error) {
+    const trimmed = failure.message.trim();
+    if (trimmed === "NOT_FOUND" || trimmed === "RESOURCE_NOT_FOUND") {
+      return translate(
+        variant === "player" ? m.recordingNotFound : m.fileNotFound,
+      );
+    }
+    if (trimmed.length > 0 && !RAW_ERROR_CODE_PATTERN.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  if (action === "download") return translate(m.downloadFailed);
+  return translate(
+    variant === "player" ? m.recordingUnavailable : m.fileUnavailable,
   );
 }

@@ -323,15 +323,17 @@ export function InboxDecisionCardRow({
         </div>
       </div>
 
-      <DecisionCard
-        card={item.card}
-        currentActorId={currentActorId ?? item.card.decision_owner.id}
-        messageId={item.message_id}
-        onDecision={handleDecision}
-        roomId={item.room_id}
-        roomMemberDecisionAllowed={item.room_member_decision_allowed}
-        tenantId={tenantId}
-      />
+      {item.card ? (
+        <DecisionCard
+          card={item.card}
+          currentActorId={currentActorId ?? item.card.decision_owner?.id ?? ""}
+          messageId={item.message_id}
+          onDecision={handleDecision}
+          roomId={item.room_id}
+          roomMemberDecisionAllowed={item.room_member_decision_allowed}
+          tenantId={tenantId}
+        />
+      ) : null}
     </li>
   );
 }

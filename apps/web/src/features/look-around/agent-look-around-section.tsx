@@ -6,7 +6,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -114,16 +114,75 @@ export function agentLookAroundSuggestionsQueryKey(
   return ["agent-look-around-suggestions", tenantId, agentId, status] as const;
 }
 
+interface ConfigFieldErrors {
+  intervalHours?: string;
+  maxDurationSec?: string;
+  activeHoursStart?: string;
+  activeHoursEnd?: string;
+}
+
+const DISMISS_UNDO_SECONDS = 5;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasOwnMessage(
+  table: Record<string, Message<string>>,
+  key: string,
+): boolean {
+  return Object.prototype.hasOwnProperty.call(table, key);
+}
+
+function resolveEnumLabel(
+  table: Record<string, Message<string>>,
+  value: unknown,
+  t: (message: Message<string>) => string,
+  fallback: Message<string>,
+): string {
+  if (typeof value === "string" && value.trim().length > 0) {
+    return hasOwnMessage(table, value) ? t(table[value]!) : value;
+  }
+  return t(fallback);
+}
+
+function formatFiniteNumberInput(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? String(value)
+    : "";
+}
+
+function parseStrictIntegerInRange(
+  raw: string,
+  min: number,
+  max: number,
+): number | null {
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/u.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
+    return null;
+  }
+  return parsed;
+}
+
 function draftFromConfig(config: LookAroundConfig): ConfigDraft {
   return {
-    cadencePreset: config.cadence_preset,
-    intervalHours: String(config.interval_hours),
-    activeHoursStart: String(config.active_hours_start),
-    activeHoursEnd: String(config.active_hours_end),
-    timezone: config.timezone,
-    maxDurationSec: String(config.max_duration_sec),
-    scopeReposText: config.scope_repos.join(", "),
-    scopeChannelsText: config.scope_channels.join(", "),
+    cadencePreset:
+      typeof config.cadence_preset === "string" && config.cadence_preset
+        ? config.cadence_preset
+        : "weekdays_4h",
+    intervalHours: formatFiniteNumberInput(config.interval_hours),
+    activeHoursStart: formatFiniteNumberInput(config.active_hours_start),
+    activeHoursEnd: formatFiniteNumberInput(config.active_hours_end),
+    timezone: typeof config.timezone === "string" ? config.timezone : "UTC",
+    maxDurationSec: formatFiniteNumberInput(config.max_duration_sec),
+    scopeReposText: Array.isArray(config.scope_repos)
+      ? config.scope_repos.join(", ")
+      : "",
+    scopeChannelsText: Array.isArray(config.scope_channels)
+      ? config.scope_channels.join(", ")
+      : "",
   };
 }
 
@@ -194,8 +253,13 @@ export function AgentLookAroundSection({
   const [statusFilter, setStatusFilter] =
     useState<SuggestionStatusFilter>("open");
   const [draftOverride, setDraftOverride] = useState<ConfigDraft | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<ConfigFieldErrors>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [pendingDismiss, setPendingDismiss] = useState<{
+    item: LookAroundSuggestion;
+    secondsLeft: number;
+  } | null>(null);
   const [promotedNumbers, setPromotedNumbers] = useState<
     Record<string, number>
   >({});
@@ -258,6 +322,7 @@ export function AgentLookAroundSection({
     onSuccess: async (updated) => {
       queryClient.setQueryData(configKey, updated);
       setDraftOverride(null);
+      setFieldErrors({});
       setActionError(null);
       setNotice(t(m.savedNotice));
       await queryClient.invalidateQueries({ queryKey: configKey });
@@ -372,6 +437,43 @@ export function AgentLookAroundSection({
     },
   });
 
+  const commitDismiss = dismissMutation.mutate;
+
+  useEffect(() => {
+    if (!pendingDismiss) return;
+    const timer = window.setTimeout(() => {
+      if (pendingDismiss.secondsLeft > 1) {
+        setPendingDismiss((current) =>
+          current && current.item.id === pendingDismiss.item.id
+            ? { ...current, secondsLeft: current.secondsLeft - 1 }
+            : current,
+        );
+        return;
+      }
+      const targetId = pendingDismiss.item.id;
+      setPendingDismiss(null);
+      commitDismiss(targetId);
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [commitDismiss, pendingDismiss]);
+
+  function queueDismiss(item: LookAroundSuggestion) {
+    setActionError(null);
+    if (pendingDismiss && pendingDismiss.item.id !== item.id) {
+      commitDismiss(pendingDismiss.item.id);
+    }
+    setPendingDismiss({ item, secondsLeft: DISMISS_UNDO_SECONDS });
+  }
+
+  function handleFilterChange(nextFilter: SuggestionStatusFilter) {
+    if (pendingDismiss && nextFilter !== statusFilter) {
+      const targetId = pendingDismiss.item.id;
+      setPendingDismiss(null);
+      commitDismiss(targetId);
+    }
+    setStatusFilter(nextFilter);
+  }
+
   const config = configQuery.data;
   const draft: ConfigDraft | null = config
     ? (draftOverride ?? draftFromConfig(config))
@@ -380,6 +482,17 @@ export function AgentLookAroundSection({
   function patchDraft(patch: Partial<ConfigDraft>) {
     if (!draft) return;
     setDraftOverride({ ...draft, ...patch });
+    setFieldErrors((current) => {
+      if (Object.keys(current).length === 0) return current;
+      const next = { ...current };
+      if ("intervalHours" in patch || "cadencePreset" in patch) {
+        delete next.intervalHours;
+      }
+      if ("maxDurationSec" in patch) delete next.maxDurationSec;
+      if ("activeHoursStart" in patch) delete next.activeHoursStart;
+      if ("activeHoursEnd" in patch) delete next.activeHoursEnd;
+      return next;
+    });
     setNotice(null);
     setActionError(null);
   }
@@ -387,54 +500,111 @@ export function AgentLookAroundSection({
   function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!draft) return;
-    const intervalHours = Number.parseInt(draft.intervalHours, 10);
-    const activeHoursStart = Number.parseInt(draft.activeHoursStart, 10);
-    const activeHoursEnd = Number.parseInt(draft.activeHoursEnd, 10);
-    const maxDurationSec = Number.parseInt(draft.maxDurationSec, 10);
+    const nextErrors: ConfigFieldErrors = {};
+    const requiresInterval = draft.cadencePreset === "custom_hours";
+    const intervalHours = parseStrictIntegerInRange(
+      draft.intervalHours,
+      1,
+      168,
+    );
+    if (requiresInterval && intervalHours === null) {
+      nextErrors.intervalHours = t(m.intervalHoursRangeError);
+    }
+    const maxDurationSec = parseStrictIntegerInRange(
+      draft.maxDurationSec,
+      60,
+      1800,
+    );
+    if (maxDurationSec === null) {
+      nextErrors.maxDurationSec = t(m.maxDurationRangeError);
+    }
+    const activeHoursStart = parseStrictIntegerInRange(
+      draft.activeHoursStart,
+      0,
+      23,
+    );
+    if (activeHoursStart === null) {
+      nextErrors.activeHoursStart = t(m.windowStartRangeError);
+    }
+    const activeHoursEnd = parseStrictIntegerInRange(
+      draft.activeHoursEnd,
+      1,
+      24,
+    );
+    if (activeHoursEnd === null) {
+      nextErrors.activeHoursEnd = t(m.windowEndRangeError);
+    }
 
     if (
-      Number.isFinite(activeHoursStart) &&
-      Number.isFinite(activeHoursEnd) &&
-      activeHoursStart >= activeHoursEnd
+      Object.keys(nextErrors).length > 0 ||
+      maxDurationSec === null ||
+      activeHoursStart === null ||
+      activeHoursEnd === null
     ) {
+      setFieldErrors(nextErrors);
+      setNotice(null);
+      setActionError(null);
+      return;
+    }
+
+    if (activeHoursStart >= activeHoursEnd) {
+      setFieldErrors({});
       setNotice(null);
       setActionError(t(m.windowRangeError));
       return;
     }
 
+    setFieldErrors({});
     updateConfigMutation.mutate({
       cadence_preset: draft.cadencePreset,
-      ...(Number.isFinite(intervalHours)
-        ? { interval_hours: intervalHours }
-        : {}),
-      ...(Number.isFinite(activeHoursStart)
-        ? { active_hours_start: activeHoursStart }
-        : {}),
-      ...(Number.isFinite(activeHoursEnd)
-        ? { active_hours_end: activeHoursEnd }
-        : {}),
+      ...(intervalHours !== null ? { interval_hours: intervalHours } : {}),
+      active_hours_start: activeHoursStart,
+      active_hours_end: activeHoursEnd,
       timezone: draft.timezone.trim() || "UTC",
-      ...(Number.isFinite(maxDurationSec)
-        ? { max_duration_sec: maxDurationSec }
-        : {}),
+      max_duration_sec: maxDurationSec,
       scope_repos: splitCommaList(draft.scopeReposText),
       scope_channels: splitCommaList(draft.scopeChannelsText),
     });
   }
 
   const suggestionList = suggestionsQuery.data;
-  const items = suggestionList?.items ?? [];
+  const rawItems = Array.isArray(suggestionList?.items)
+    ? suggestionList.items.filter((entry): entry is LookAroundSuggestion =>
+        isRecord(entry),
+      )
+    : [];
+  const items = pendingDismiss
+    ? rawItems.filter((entry) => entry.id !== pendingDismiss.item.id)
+    : rawItems;
+  const rawActiveCount =
+    typeof suggestionList?.active_count === "number" &&
+    Number.isFinite(suggestionList.active_count)
+      ? suggestionList.active_count
+      : 0;
+  const activeCount = Math.max(
+    0,
+    rawActiveCount - (pendingDismiss?.item.status === "open" ? 1 : 0),
+  );
+  const maxActiveSuggestions =
+    typeof suggestionList?.max_active_suggestions === "number" &&
+    Number.isFinite(suggestionList.max_active_suggestions)
+      ? suggestionList.max_active_suggestions
+      : 0;
   const featuredLimit =
-    suggestionList?.featured_suggestions_limit ??
-    config?.featured_suggestions_limit ??
-    3;
+    typeof suggestionList?.featured_suggestions_limit === "number" &&
+    Number.isFinite(suggestionList.featured_suggestions_limit)
+      ? suggestionList.featured_suggestions_limit
+      : typeof config?.featured_suggestions_limit === "number" &&
+          Number.isFinite(config.featured_suggestions_limit)
+        ? config.featured_suggestions_limit
+        : 3;
 
   let openOrdinal = 0;
 
   return (
     <section
       aria-label={t(m.sectionTitle)}
-      className="flex flex-col gap-4 px-1.5"
+      className="flex min-w-0 flex-col gap-4 px-1.5"
     >
       <div className="flex flex-wrap items-start justify-between gap-2 px-1.5">
         <div className="min-w-0 flex-1">
@@ -498,12 +668,12 @@ export function AgentLookAroundSection({
             >
               <p className="font-medium">{t(m.autoDisabledBanner)}</p>
               {config.auto_disabled_reason ? (
-                <p className="mt-0.5 opacity-90">
+                <p className="mt-0.5 opacity-90 [overflow-wrap:anywhere]">
                   {config.auto_disabled_reason}
                 </p>
               ) : null}
             </div>
-          ) : config.consecutive_failures > 0 ? (
+          ) : (config.consecutive_failures ?? 0) > 0 ? (
             <div
               className="rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs text-[var(--app-status-warning-text)]"
               role="status"
@@ -521,13 +691,9 @@ export function AgentLookAroundSection({
                 title={t(m.enabledLabel)}
               />
               <button
-                aria-checked={config.enabled}
+                aria-checked={Boolean(config.enabled)}
                 aria-label={t(m.toggleLabel)}
-                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                  config.enabled
-                    ? "border-primary bg-primary"
-                    : "border-app-border-interactive bg-muted"
-                }`}
+                className="group relative inline-flex h-10 min-w-11 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:h-9 md:min-w-11"
                 disabled={updateConfigMutation.isPending}
                 onClick={() =>
                   updateConfigMutation.mutate({ enabled: !config.enabled })
@@ -536,12 +702,21 @@ export function AgentLookAroundSection({
                 type="button"
               >
                 <span
-                  className={`inline-block h-3.5 w-3.5 transform rounded-full shadow-xs transition-transform ${
+                  aria-hidden="true"
+                  className={`relative inline-flex h-5 w-9 items-center rounded-full border transition-colors duration-150 group-focus-visible:ring-2 group-focus-visible:ring-ring group-focus-visible:ring-offset-2 group-focus-visible:ring-offset-card motion-reduce:transition-none ${
                     config.enabled
-                      ? "translate-x-4 bg-primary-foreground"
-                      : "translate-x-0.5 bg-foreground/75"
+                      ? "border-primary bg-primary"
+                      : "border-app-border-interactive bg-muted group-hover:border-foreground/25"
                   }`}
-                />
+                >
+                  <span
+                    className={`inline-block size-3.5 transform rounded-full shadow-xs transition-transform duration-150 motion-reduce:transition-none ${
+                      config.enabled
+                        ? "translate-x-4 bg-primary-foreground"
+                        : "translate-x-0.5 bg-foreground/75"
+                    }`}
+                  />
+                </span>
               </button>
             </SettingsRow>
             <SettingsRow>
@@ -553,7 +728,12 @@ export function AgentLookAroundSection({
                   <span
                     className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${lastStatusToneClass(config.last_status)}`}
                   >
-                    {t(LAST_STATUS_LABELS[config.last_status])}
+                    {resolveEnumLabel(
+                      LAST_STATUS_LABELS,
+                      config.last_status,
+                      t,
+                      m.statusIdle,
+                    )}
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
@@ -583,7 +763,8 @@ export function AgentLookAroundSection({
           </SettingsGroup>
 
           <form
-            className="flex flex-col gap-3 rounded-xl border border-border/70 bg-background/60 p-3"
+            className="flex min-w-0 flex-col gap-3 rounded-xl border border-border/70 bg-background/60 p-3"
+            noValidate
             onSubmit={handleSave}
           >
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -629,15 +810,35 @@ export function AgentLookAroundSection({
                     {t(m.intervalHoursLabel)}
                   </span>
                   <input
-                    className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    aria-describedby={
+                      fieldErrors.intervalHours
+                        ? `${formId}-interval-error`
+                        : undefined
+                    }
+                    aria-invalid={fieldErrors.intervalHours ? true : undefined}
+                    className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                      fieldErrors.intervalHours
+                        ? "border-app-danger"
+                        : "border-border"
+                    }`}
                     max={168}
                     min={1}
                     onChange={(event) =>
                       patchDraft({ intervalHours: event.target.value })
                     }
+                    required
                     type="number"
                     value={draft.intervalHours}
                   />
+                  {fieldErrors.intervalHours ? (
+                    <span
+                      className="text-[11px] text-app-danger"
+                      id={`${formId}-interval-error`}
+                      role="alert"
+                    >
+                      {fieldErrors.intervalHours}
+                    </span>
+                  ) : null}
                 </label>
               ) : null}
 
@@ -646,15 +847,35 @@ export function AgentLookAroundSection({
                   {t(m.maxDurationLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-describedby={
+                    fieldErrors.maxDurationSec
+                      ? `${formId}-max-duration-error`
+                      : undefined
+                  }
+                  aria-invalid={fieldErrors.maxDurationSec ? true : undefined}
+                  className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    fieldErrors.maxDurationSec
+                      ? "border-app-danger"
+                      : "border-border"
+                  }`}
                   max={1800}
                   min={60}
                   onChange={(event) =>
                     patchDraft({ maxDurationSec: event.target.value })
                   }
+                  required
                   type="number"
                   value={draft.maxDurationSec}
                 />
+                {fieldErrors.maxDurationSec ? (
+                  <span
+                    className="text-[11px] text-app-danger"
+                    id={`${formId}-max-duration-error`}
+                    role="alert"
+                  >
+                    {fieldErrors.maxDurationSec}
+                  </span>
+                ) : null}
               </label>
 
               <label className="flex flex-col gap-1 text-xs">
@@ -662,15 +883,35 @@ export function AgentLookAroundSection({
                   {t(m.windowStartLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-describedby={
+                    fieldErrors.activeHoursStart
+                      ? `${formId}-window-start-error`
+                      : undefined
+                  }
+                  aria-invalid={fieldErrors.activeHoursStart ? true : undefined}
+                  className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    fieldErrors.activeHoursStart
+                      ? "border-app-danger"
+                      : "border-border"
+                  }`}
                   max={23}
                   min={0}
                   onChange={(event) =>
                     patchDraft({ activeHoursStart: event.target.value })
                   }
+                  required
                   type="number"
                   value={draft.activeHoursStart}
                 />
+                {fieldErrors.activeHoursStart ? (
+                  <span
+                    className="text-[11px] text-app-danger"
+                    id={`${formId}-window-start-error`}
+                    role="alert"
+                  >
+                    {fieldErrors.activeHoursStart}
+                  </span>
+                ) : null}
               </label>
 
               <label className="flex flex-col gap-1 text-xs">
@@ -678,15 +919,35 @@ export function AgentLookAroundSection({
                   {t(m.windowEndLabel)}
                 </span>
                 <input
-                  className="h-8 rounded-md border border-border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-describedby={
+                    fieldErrors.activeHoursEnd
+                      ? `${formId}-window-end-error`
+                      : undefined
+                  }
+                  aria-invalid={fieldErrors.activeHoursEnd ? true : undefined}
+                  className={`h-8 rounded-md border bg-background px-2 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    fieldErrors.activeHoursEnd
+                      ? "border-app-danger"
+                      : "border-border"
+                  }`}
                   max={24}
                   min={1}
                   onChange={(event) =>
                     patchDraft({ activeHoursEnd: event.target.value })
                   }
+                  required
                   type="number"
                   value={draft.activeHoursEnd}
                 />
+                {fieldErrors.activeHoursEnd ? (
+                  <span
+                    className="text-[11px] text-app-danger"
+                    id={`${formId}-window-end-error`}
+                    role="alert"
+                  >
+                    {fieldErrors.activeHoursEnd}
+                  </span>
+                ) : null}
               </label>
             </div>
 
@@ -751,7 +1012,7 @@ export function AgentLookAroundSection({
         </>
       )}
 
-      <div className="flex flex-col gap-2.5 pt-1">
+      <div className="flex min-w-0 flex-col gap-2.5 pt-1">
         <div className="flex flex-wrap items-center justify-between gap-2 px-1.5">
           <div className="flex items-center gap-2">
             <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
@@ -760,8 +1021,8 @@ export function AgentLookAroundSection({
             {suggestionList ? (
               <span className="rounded-full bg-sidebar-muted px-2 py-0.5 text-[11px] text-muted-foreground">
                 {t(m.suggestionsCapacity, {
-                  active: suggestionList.active_count,
-                  max: suggestionList.max_active_suggestions,
+                  active: activeCount,
+                  max: maxActiveSuggestions,
                 })}
               </span>
             ) : null}
@@ -775,12 +1036,12 @@ export function AgentLookAroundSection({
               <button
                 aria-pressed={statusFilter === key}
                 key={key}
-                className={`min-h-7 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                className={`min-h-9 rounded-full px-3 py-1.5 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-8 md:px-2.5 md:py-1 [@media(pointer:coarse)]:min-h-10 ${
                   statusFilter === key
                     ? "bg-foreground text-background"
                     : "bg-sidebar-muted/70 text-muted-foreground hover:text-foreground"
                 }`}
-                onClick={() => setStatusFilter(key)}
+                onClick={() => handleFilterChange(key)}
                 type="button"
               >
                 {t(label)}
@@ -788,6 +1049,28 @@ export function AgentLookAroundSection({
             ))}
           </div>
         </div>
+
+        {pendingDismiss ? (
+          <div
+            className="flex min-w-0 items-center justify-between gap-2 rounded-xl border border-border bg-popover px-3 py-2 text-xs text-foreground shadow-sm"
+            role="status"
+          >
+            <span className="min-w-0 flex-1 truncate">
+              {t(m.dismissedNotice, { title: pendingDismiss.item.title })}
+            </span>
+            <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+              {t(m.undoDismissSeconds, { seconds: pendingDismiss.secondsLeft })}
+            </span>
+            <Button
+              onClick={() => setPendingDismiss(null)}
+              size="compact"
+              tone="secondary"
+              type="button"
+            >
+              {t(m.undoDismiss)}
+            </Button>
+          </div>
+        ) : null}
 
         {suggestionsQuery.isLoading ? (
           <p className="px-2 py-3 text-xs text-muted-foreground" role="status">
@@ -816,7 +1099,7 @@ export function AgentLookAroundSection({
             {t(m.suggestionsEmpty)}
           </p>
         ) : (
-          <ul className="flex flex-col gap-2">
+          <ul className="flex min-w-0 flex-col gap-2">
             {items.map((item: LookAroundSuggestion) => {
               const isFeatured =
                 item.status === "open" && openOrdinal < featuredLimit;
@@ -834,18 +1117,28 @@ export function AgentLookAroundSection({
               return (
                 <li
                   key={item.id}
-                  className="flex flex-col gap-2 rounded-xl border border-border/70 bg-background/70 p-3"
+                  className="flex min-w-0 flex-col gap-2 overflow-hidden rounded-xl border border-border/70 bg-background/70 p-3"
                 >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span
                           className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${priorityToneClass(item.priority)}`}
                         >
-                          {t(PRIORITY_LABELS[item.priority])}
+                          {resolveEnumLabel(
+                            PRIORITY_LABELS,
+                            item.priority,
+                            t,
+                            m.priorityMedium,
+                          )}
                         </span>
                         <span className="rounded-full bg-sidebar-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                          {t(CATEGORY_LABELS[item.category])}
+                          {resolveEnumLabel(
+                            CATEGORY_LABELS,
+                            item.category,
+                            t,
+                            m.categoryGeneral,
+                          )}
                         </span>
                         {isFeatured ? (
                           <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
@@ -854,18 +1147,23 @@ export function AgentLookAroundSection({
                         ) : null}
                         {item.status !== "open" ? (
                           <span className="rounded-full bg-sidebar-muted px-2 py-0.5 text-[10px] text-muted-foreground">
-                            {t(SUGGESTION_STATUS_LABELS[item.status])}
+                            {resolveEnumLabel(
+                              SUGGESTION_STATUS_LABELS,
+                              item.status,
+                              t,
+                              m.suggestionStatusOpen,
+                            )}
                           </span>
                         ) : null}
                       </div>
-                      <p className="mt-1.5 text-sm font-medium text-foreground">
+                      <p className="mt-1.5 min-w-0 text-sm font-medium text-foreground [overflow-wrap:anywhere]">
                         {item.title}
                       </p>
-                      <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
+                      <p className="mt-0.5 min-w-0 text-xs leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">
                         {item.summary}
                       </p>
                       {item.rationale ? (
-                        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground/90">
+                        <p className="mt-1 min-w-0 text-[11px] leading-relaxed text-muted-foreground/90 [overflow-wrap:anywhere]">
                           {item.rationale}
                         </p>
                       ) : null}
@@ -935,7 +1233,7 @@ export function AgentLookAroundSection({
                         <Button
                           data-voice-close=""
                           disabled={busy}
-                          onClick={() => dismissMutation.mutate(item.id)}
+                          onClick={() => queueDismiss(item)}
                           size="compact"
                           tone="ghost"
                           type="button"

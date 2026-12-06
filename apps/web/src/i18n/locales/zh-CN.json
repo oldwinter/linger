@@ -502,6 +502,7 @@
     "categoryStaleBranch": "陈旧分支",
     "consecutiveFailuresWarning": "已连续失败 {count} 次（连续失败 10 次将自动暂停）。",
     "dismissButton": "忽略",
+    "dismissedNotice": "已忽略“{title}”。",
     "enabledHint": "按设定频率自动巡检关注的仓库和频道。",
     "enabledLabel": "定时巡检",
     "featuredBadge": "重点推荐",
@@ -512,10 +513,12 @@
     "filterPromoted": "已转工作项",
     "filterSnoozed": "已延后",
     "intervalHoursLabel": "间隔（小时）",
+    "intervalHoursRangeError": "巡检间隔须为 1–168 之间的整数（小时）。",
     "lastRunAt": "上次运行：{time}",
     "loadError": "无法加载主动巡检配置。",
     "loading": "正在加载主动巡检配置…",
     "maxDurationLabel": "单次限时（秒）",
+    "maxDurationRangeError": "单次限时须为 60–1800 之间的整数（秒）。",
     "nextRunAt": "下次运行：{time}",
     "openSource": "查看来源",
     "presetCustomHours": "自定义间隔",
@@ -564,9 +567,13 @@
     "suggestionsTitle": "建议队列",
     "timezoneLabel": "时区",
     "toggleLabel": "启用主动巡检",
+    "undoDismiss": "撤销",
+    "undoDismissSeconds": "{seconds} 秒",
     "windowEndLabel": "结束时段（小时）",
+    "windowEndRangeError": "结束时段须为 1–24 之间的整数。",
     "windowRangeError": "开始时段必须早于结束时段。",
-    "windowStartLabel": "开始时段（小时）"
+    "windowStartLabel": "开始时段（小时）",
+    "windowStartRangeError": "开始时段须为 0–23 之间的整数。"
   },
   "agentMcpServers": {
     "addServer": "添加 MCP 服务器",
@@ -2809,7 +2816,9 @@
     "unexpectedSaveAck": "服务器返回了异常的保存确认。请重新加载以继续编辑。"
   },
   "documentSources": {
-    "personalWiki": "个人 Wiki"
+    "personalWiki": "个人 Wiki",
+    "room": "Room",
+    "workItem": "工作项"
   },
   "externalChannels": {
     "accessRequestOpenExternal": "打开原始线程",
@@ -4648,6 +4657,7 @@
     "downloadSummary": "下载摘要",
     "downloadTranscript": "下载转写内容",
     "everyone": "所有人",
+    "fileNotFound": "文件不可用或已被移除。",
     "fileUnavailable": "文件不可用。",
     "hearTheOpenAndTheClose": "听开头和结尾",
     "hearThePaceTheySpoke": "听他们说话的节奏",
@@ -4725,7 +4735,9 @@
     "readingTheRecording": "正在读取录音。",
     "recording": "会议录音",
     "recordingCouldNotBeRead": "无法读取该录音。",
+    "recordingNotFound": "录音文件不可用或已被移除。",
     "recordingNow": "正在录",
+    "recordingUnavailable": "录音文件暂不可用。",
     "resumedAt": "已从 {position} / {duration} 继续播放",
     "retryMeeting": "重试加载会议",
     "roomQuietFor": "期间安静了 {duration}。",
@@ -4739,7 +4751,7 @@
     "seekRecording": "调整播放进度",
     "sendToRoom": "发送到 Room",
     "sentToRoom": "已发送到 {room}。",
-    "shapeOfToday": "今日轮廓",
+    "shapeOfToday": "日程轮廓",
     "speakerSpokeFor": "{speaker} 发言了 {duration}。",
     "speakersPart": "{speaker} 的部分",
     "speedUnavailable": "倍速不可用",
@@ -4886,7 +4898,7 @@
     "sending": "正在发送",
     "sentToRoom": "已发送到 {room}，该 Room 已收到这项决定。",
     "shapeOfThisDay": "当日轮廓",
-    "shapeOfToday": "今日轮廓",
+    "shapeOfToday": "日程轮廓",
     "skip": "跳过",
     "skipTodo": "跳过 {todo}",
     "skipped": "已跳过。",

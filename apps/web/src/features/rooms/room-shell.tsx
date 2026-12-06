@@ -63,7 +63,10 @@ import {
   type OpenActionCenterEventDetail,
 } from "./action-center/action-center-events";
 import type { ActionCenterTab } from "./action-center/action-center-summary";
-import { useNeedsYouInbox } from "./action-center/use-needs-you-inbox";
+import {
+  needsYouInboxCount,
+  useNeedsYouInbox,
+} from "./action-center/use-needs-you-inbox";
 import { pocketNotesQueryKey } from "./pocket-notes/pocket-note-queries";
 import { requestPocketNoteClose } from "./pocket-notes/pocket-note-hold";
 import { shouldAutoCollapseRoomList } from "./task-sidebar/panel-width";
@@ -319,7 +322,7 @@ function RoomShellReady({
           actionCenterTabRequest={actionCenterTabRequest}
           inert={gateBlocking}
           logout={logout}
-          needsYouCount={needsYouInbox.data.counts.needs_you}
+          needsYouCount={needsYouInboxCount(needsYouInbox.data)}
           onActionCenterOpenChange={setActionCenterOpen}
           onOpenActionCenter={openActionCenter}
           onConnectComputer={

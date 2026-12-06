@@ -156,8 +156,8 @@ function UnifiedDocumentPageView({
   }, [documentId, previewOutline, setHeadings, tocOpen]);
 
   const isWikiPage =
-    document?.from.some((source) => source.binding_kind === "wiki_page") ??
-    false;
+    Array.isArray(document?.from) &&
+    document.from.some((source) => source.binding_kind === "wiki_page");
   const knowledgeTitle =
     !isEditing && isWikiPage && document
       ? documentLogicalTitle(document)

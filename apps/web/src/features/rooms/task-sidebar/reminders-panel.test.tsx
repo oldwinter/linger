@@ -371,9 +371,12 @@ describe("RemindersPanel", () => {
     expect(within(recurring).getByText(/^Monday · /)).toBeVisible();
     expect(within(upcoming).queryByText("Inbox sweep")).toBeNull();
     const paused = screen.getByRole("region", { name: "Paused" });
-    expect(
-      within(paused).getByRole("switch", { name: "Enable routine" }),
-    ).not.toBeChecked();
+    const pausedSwitch = within(paused).getByRole("switch", {
+      name: "Enable routine",
+    });
+    expect(pausedSwitch).not.toBeChecked();
+    expect(pausedSwitch).toHaveClass("h-10", "min-w-11", "md:h-9");
+    expect(pausedSwitch).not.toHaveClass("h-4", "w-7");
     // Done one-shot Routines stay folded away until asked for.
     expect(screen.queryByText("Old check")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Done/ }));

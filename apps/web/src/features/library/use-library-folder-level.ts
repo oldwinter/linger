@@ -90,7 +90,13 @@ export function useLibraryFolderLevel({
   }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
   const sourcesById = new Map(
     (library.data?.pages ?? []).flatMap((page) =>
-      page.items.map((document) => [document.id, document.from] as const),
+      page.items.map(
+        (document) =>
+          [
+            document.id,
+            Array.isArray(document.from) ? document.from : [],
+          ] as const,
+      ),
     ),
   );
   const levelDocuments: LibraryRowDocument[] = openedFolder.documents.map(

@@ -27,7 +27,7 @@ export function visibleLibraryDocuments(
     .filter((document) => {
       if (!matchesDocumentFileType(document, fileType)) return false;
       if (terms.length === 0) return true;
-      const sources = (document.from ?? [])
+      const sources = (Array.isArray(document.from) ? document.from : [])
         .map((source) => source.label ?? source.binding_kind)
         .join(" ");
       return matchesSearchTerms(

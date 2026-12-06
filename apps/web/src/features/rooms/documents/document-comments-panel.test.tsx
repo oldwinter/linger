@@ -242,6 +242,26 @@ describe("Version Document Comments panel", () => {
     expect(onClose).toHaveBeenCalledOnce();
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("renders cleanly when a comment thread has null or missing comments", async () => {
+    const malformed = {
+      ...threadFixture("thread_null_comments", "Ignored"),
+      comments: null,
+    };
+    const server = new TeamHubTestServer().on(
+      "GET",
+      "/v0/documents/{documentId}/comment-threads",
+      () => ({
+        items: [malformed as never],
+        page: { has_more: false },
+      }),
+    );
+    renderGuardedPanel({ client: testClient(server), onClose: vi.fn() });
+
+    expect(
+      await screen.findByRole("article", { name: /Comment by/ }),
+    ).toBeVisible();
+  });
 });
 
 function GuardedPanelHost({

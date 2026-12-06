@@ -313,4 +313,103 @@ describe("AgentMemoryPanel", () => {
       ),
     ).toBeVisible();
   });
+
+  it.each([
+    ["missing items", {}],
+    ["null items", { items: null, has_more: false }],
+    ["non-array items", { items: "invalid", has_more: false }],
+  ])(
+    "falls back to empty history state when history payload has %s",
+    async (_label, historyPayload) => {
+      const runtime = createTestTeamHubRuntime();
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+        () => ({
+          agent_actor_id: "actor-codex",
+          revision: 1,
+          summary: "Summary",
+          memory: "# Facts",
+          updated_at: "2026-12-06T10:00:00Z",
+          journal_months: null as never,
+        }),
+      );
+      runtime.server.on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/memory/history",
+        () => historyPayload,
+      );
+
+      renderPanel(runtime);
+      await screen.findByLabelText("Memory Markdown");
+      fireEvent.click(screen.getByRole("tab", { name: "History (90d)" }));
+      expect(
+        await screen.findByText(
+          "No memory revisions recorded in the last 90 days.",
+        ),
+      ).toBeVisible();
+    },
+  );
+
+  it("renders revisions with unknown or missing source values without throwing", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      () => ({
+        agent_actor_id: "actor-codex",
+        revision: 3,
+        summary: "Summary",
+        memory: "# Facts",
+        updated_at: "2026-12-06T10:00:00Z",
+        journal_months: [],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory/history",
+      () => ({
+        items: [
+          null,
+          {
+            id: "rev_unknown",
+            revision: 3,
+            source: "scheduled_migration",
+            actor_id: "actor-system",
+            note: "Migrated entries",
+            before_summary: "Old",
+            after_summary: "New",
+            before_memory: "a",
+            after_memory: "b",
+            added_lines: 1,
+            removed_lines: 1,
+            created_at: "2026-12-06T10:00:00Z",
+          },
+          {
+            id: "rev_no_source",
+            revision: 2,
+            source: "",
+            actor_id: "actor-system",
+            note: "Missing source entry",
+            before_summary: "",
+            after_summary: "",
+            before_memory: "",
+            after_memory: "a",
+            added_lines: 1,
+            removed_lines: 0,
+            created_at: "2026-12-05T10:00:00Z",
+          },
+        ],
+        has_more: false,
+      }),
+    );
+
+    renderPanel(runtime);
+    await screen.findByLabelText("Memory Markdown");
+    fireEvent.click(screen.getByRole("tab", { name: "History (90d)" }));
+
+    expect(await screen.findByText("scheduled_migration")).toBeVisible();
+    expect(screen.getByText("Migrated entries")).toBeVisible();
+    expect(screen.getByText("Missing source entry")).toBeVisible();
+  });
 });

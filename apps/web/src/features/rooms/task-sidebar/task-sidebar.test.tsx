@@ -1307,7 +1307,7 @@ describe("TaskSidebar", () => {
     expect(
       documentButton.querySelector(".workspace-file-icon"),
     ).toHaveAttribute("data-kind", "code");
-    expect(screen.queryByText("Visible in room")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Visible in Room$/i)).not.toBeInTheDocument();
     expect(screen.getByText("Codex")).toBeVisible();
     expect(
       screen

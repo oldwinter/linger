@@ -222,7 +222,7 @@ export function LibraryFolderRow({
       </div>
       {actions ? (
         <ActionMenu
-          buttonClassName="workspace-file-action"
+          buttonClassName="workspace-file-action size-9! sm:size-8!"
           items={[
             {
               disabled: actions.busy,

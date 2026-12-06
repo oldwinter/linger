@@ -560,7 +560,7 @@ function UnifiedDocumentBreadcrumb({
     ancestors.unshift(folder);
     parentId = folder.parent_id;
   }
-  const context = document.from[0];
+  const context = Array.isArray(document.from) ? document.from[0] : undefined;
   const contextLabel =
     (context && documentSourceLabel(context, t)) ??
     documentContextLabel(context?.binding_kind, t);

@@ -3,7 +3,7 @@ import {
   QueryClientContext,
   useQuery,
 } from "@tanstack/react-query";
-import { useCallback, useContext, useState } from "react";
+import { useCallback, useContext, useMemo, useState } from "react";
 
 import { idempotencyHeader, teamHubData } from "@/features/teamhub/teamhub-api";
 import { createTeamHubIdempotencyKey } from "@/features/teamhub/teamhub-client";
@@ -14,18 +14,20 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 
 import { needsYouInboxQueryKey } from "./needs-you-query-key";
+import {
+  EMPTY_NEEDS_YOU_INBOX,
+  needsYouInboxCount,
+  normalizeNeedsYouInbox,
+} from "./normalize-needs-you-inbox";
 
-export { needsYouInboxQueryKey };
+export {
+  EMPTY_NEEDS_YOU_INBOX,
+  needsYouInboxCount,
+  needsYouInboxQueryKey,
+  normalizeNeedsYouInbox,
+};
 
 export type SnoozePresetId = "1h" | "later_today" | "tomorrow";
-
-export const EMPTY_NEEDS_YOU_INBOX: TeamHubNeedsYouInbox = {
-  counts: { needs_you: 0, snoozed: 0, waiting: 0 },
-  decisions: [],
-  generated_at: "",
-  herdr_terminals: [],
-  waiting_work_items: [],
-};
 
 const detachedQueryClient = new QueryClient({
   defaultOptions: { queries: { enabled: false, retry: false } },
@@ -103,15 +105,17 @@ export function useNeedsYouInbox(
   const query = useQuery(
     {
       enabled: Boolean(connected && enabled && tenantId),
-      queryFn: () => {
-        if (!runtime) return Promise.resolve(EMPTY_NEEDS_YOU_INBOX);
-        return teamHubData(
-          runtime.client.api.GET("/v0/tenants/{tenantId}/inbox/needs-you", {
-            params: {
-              path: { tenantId },
-              query: { include_snoozed: true, limit: 100 },
-            },
-          }),
+      queryFn: async () => {
+        if (!runtime) return EMPTY_NEEDS_YOU_INBOX;
+        return normalizeNeedsYouInbox(
+          await teamHubData(
+            runtime.client.api.GET("/v0/tenants/{tenantId}/inbox/needs-you", {
+              params: {
+                path: { tenantId },
+                query: { include_snoozed: true, limit: 100 },
+              },
+            }),
+          ),
         );
       },
       queryKey: needsYouInboxQueryKey(tenantId),
@@ -273,10 +277,14 @@ export function useNeedsYouInbox(
     [queryClient, runtime, tenantId, withPending],
   );
 
+  const normalizedData = useMemo(
+    () =>
+      connected ? normalizeNeedsYouInbox(query.data) : EMPTY_NEEDS_YOU_INBOX,
+    [connected, query.data],
+  );
+
   return {
-    data: connected
-      ? (query.data ?? EMPTY_NEEDS_YOU_INBOX)
-      : EMPTY_NEEDS_YOU_INBOX,
+    data: normalizedData,
     error: connected && query.error instanceof Error ? query.error : null,
     isAvailable: connected,
     isLoading: connected ? query.isLoading : false,

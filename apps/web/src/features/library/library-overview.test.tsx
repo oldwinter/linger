@@ -127,7 +127,7 @@ describe("Library Home", () => {
     expect(
       await within(recent).findByRole("link", { name: "product-v0-brief.md" }),
     ).toBeVisible();
-    expect(within(recent).getAllByText("Visible in room")[0]).toBeVisible();
+    expect(within(recent).getAllByText("Visible in Room")[0]).toBeVisible();
     expect(within(recent).getAllByText("Jenny Bin")[0]).toBeVisible();
     expect(recent.querySelector("time")).not.toBeNull();
     // Download lives in the card's actions menu, not as its own button.

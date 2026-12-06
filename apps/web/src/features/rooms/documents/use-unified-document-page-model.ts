@@ -45,8 +45,8 @@ export function useUnifiedDocumentPageModel(sidebar?: {
     tenantId,
   });
   const isWikiPage =
-    document?.from.some((source) => source.binding_kind === "wiki_page") ===
-    true;
+    Array.isArray(document?.from) &&
+    document.from.some((source) => source.binding_kind === "wiki_page");
   // A sent mail canvas is final: editing it no longer changes what went out.
   const [sentCanvasDocumentId, setSentCanvasDocumentId] = useState<string>();
   const canvasSent = sentCanvasDocumentId === documentId;
@@ -275,9 +275,9 @@ function useUnifiedDocumentData({
     queryKey: ["teamhub", tenantId, "shared-document-tree"],
     staleTime: 60_000,
   });
-  const roomId = document?.from.find(
-    (source) => source.binding_kind === "room",
-  )?.context_id;
+  const roomId = Array.isArray(document?.from)
+    ? document.from.find((source) => source.binding_kind === "room")?.context_id
+    : undefined;
   return {
     actor,
     canRetryLoad,

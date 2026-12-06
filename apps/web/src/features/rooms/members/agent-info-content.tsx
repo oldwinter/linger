@@ -160,7 +160,7 @@ export function AgentInfoContent({
               aria-controls={`${tabId}-${id}`}
               id={`${tabId}-tab-${id}`}
               onClick={() => setTab(id)}
-              className={`h-7 shrink-0 whitespace-nowrap rounded-full px-3 font-(family-name:--app-room-font) transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              className={`min-h-9 shrink-0 whitespace-nowrap rounded-full px-3 py-1.5 font-(family-name:--app-room-font) transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:min-h-8 md:py-1 [@media(pointer:coarse)]:min-h-10 ${
                 tab === id
                   ? "bg-sidebar-muted text-foreground"
                   : "text-muted-foreground hover:bg-sidebar-muted/50 hover:text-foreground"

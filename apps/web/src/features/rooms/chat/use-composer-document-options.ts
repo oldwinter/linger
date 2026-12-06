@@ -32,12 +32,11 @@ const WIKI_BINDING_KINDS: ReadonlySet<string> = new Set([
 ]);
 
 function isRoomShareable(document: TeamHubDocument) {
+  const from = Array.isArray(document.from) ? document.from : [];
   return (
     document.capabilities.manage ||
-    document.from.length === 0 ||
-    document.from.some(
-      (binding) => !WIKI_BINDING_KINDS.has(binding.binding_kind),
-    )
+    from.length === 0 ||
+    from.some((binding) => !WIKI_BINDING_KINDS.has(binding.binding_kind))
   );
 }
 const COMPOSER_DOCUMENT_SEARCH_DEBOUNCE_MS = 180;

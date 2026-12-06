@@ -94,8 +94,14 @@ describe("Agent Info", () => {
     ]);
     // Pills stay compact without stretching or clipping labels such as Connectors.
     for (const tab of tabs.getAllByRole("tab")) {
-      expect(tab).toHaveClass("rounded-full", "shrink-0", "whitespace-nowrap");
-      expect(tab).not.toHaveClass("truncate", "w-[92px]");
+      expect(tab).toHaveClass(
+        "rounded-full",
+        "shrink-0",
+        "whitespace-nowrap",
+        "min-h-9",
+        "md:min-h-8",
+      );
+      expect(tab).not.toHaveClass("h-7", "truncate", "w-[92px]");
     }
     expect(tabs.getAllByRole("tab")[0]).not.toHaveClass("flex-1");
   });
