@@ -1,10 +1,10 @@
 # Simplified Chinese (zh-CN) Glossary
 
-House-style terminology and non-mechanical phrasing decisions shared by Web and Desktop `zh-CN.json` catalogs (mechanical rules such as forbidding `您` and ASCII `...` are enforced in `catalog.test.ts`).
+House-style terminology and non-mechanical phrasing decisions shared by Web, Desktop, and Mobile catalogs (`apps/web/src/i18n/locales/zh-CN.json`, `apps/desktop/src/i18n/locales/zh-CN.json`, and `mobile/internal/i18n/locales/zh-Hans.json`); mechanical rules such as forbidding `您` and ASCII `...` are enforced in `catalog.test.ts`.
 
 ## Stay in English
 
-- Product & features: `Linger`, `TeamHub`, `Agent`, `Room`, `Runtime`, `Skill`, `Routine`, `Another Me`, `Wiki`
+- Product & features: `LingerX`, `TeamHub`, `Agent`, `Room`, `Runtime`, `Skill`, `Routine`, `Another Me`, `Wiki`
 - Tools & apps: `CLI`, `PowerShell`, `npm`, `Node.js`, `Claude Code`, `Codex`, `Pi`, `Antigravity`, `Lark`, `lark-cli`
 - Technical & provider terms: `API`, `URL`, `BYOK`, `PDF`, `Markdown`, `Base URL`, `tokens`, `Dense`, `MoE`, `Read All`, `Write All`, `Issue` (Linear)
 - `Local Computer` stays English only when naming the background program; use `本地电脑` for the machine itself.

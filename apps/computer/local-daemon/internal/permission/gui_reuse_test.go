@@ -30,6 +30,11 @@ func TestGUIReuseKeyNamesNavigationShapesOnly(t *testing.T) {
 		{"foreground scroll", "mcp__computer__scroll", `{"pid":719,"window_id":433,"direction":"down","delivery_mode":"foreground"}`, ""},
 		{"batch with a foreground scroll", "mcp__computer__run_actions", `{"actions":[{"tool":"scroll","pid":719,"window_id":433,"direction":"down"},{"tool":"scroll","pid":719,"window_id":433,"direction":"down","delivery_mode":"foreground"}]}`, ""},
 		{"background scroll", "mcp__computer__scroll", `{"pid":719,"window_id":433,"direction":"down","delivery_mode":"background"}`, "scroll@719/433"},
+		{"fractional pid rejected", "mcp__computer__scroll", `{"pid":719.5,"window_id":433,"direction":"down"}`, ""},
+		{"negative pid rejected", "mcp__computer__scroll", `{"pid":-719,"window_id":433,"direction":"down"}`, ""},
+		{"fractional window_id rejected", "mcp__computer__scroll", `{"pid":719,"window_id":433.5,"direction":"down"}`, ""},
+		{"negative window_id rejected", "mcp__computer__scroll", `{"pid":719,"window_id":-1,"direction":"down"}`, ""},
+		{"non-numeric window_id rejected", "mcp__computer__scroll", `{"pid":719,"window_id":"433","direction":"down"}`, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			key, ok := GUIReuseKey(test.tool, test.input)

@@ -36,7 +36,7 @@ When both `herdr` and `herdr-core` are installed on the same Computer:
 
 ## 3. Runner Gateway Protocol 2 Negotiation (`service_features`)
 
-Per [apps/computer/AGENTS.md](../apps/computer/AGENTS.md), a Local Computer Daemon can outlive its Agent Service release during desktop upgrades and rolling deploys, and the Daemon decodes gateway frames strictly. Any new Daemon-to-Agent or Agent-to-Daemon frame family within Runner Gateway protocol 2 MUST be gated by `runner.welcome`'s `service_features` list:
+Because a Local Computer Daemon can outlive its Agent Service release during desktop upgrades and rolling deploys, and the Daemon decodes gateway frames strictly (enforced by `apps/computer/local-daemon/internal/daemon/service_features_schema_test.go`), any new Daemon-to-Agent or Agent-to-Daemon frame family within Runner Gateway protocol 2 MUST be gated by `runner.welcome`'s `service_features` list:
 
 - **`herdr_core_v1`**:
   - Advertised by Agent Service once it supports `herdr-core` RPC dispatch, `runner.herdr_core_event` agent event forwarding (`agent_blocked`, `agent_finished`, `agent_error`), and `herdr-core` answer-card delivery (`answer_text`, `answer_keys`).

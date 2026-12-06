@@ -1,9 +1,9 @@
 # LingerX Self-Evolution Architecture & Operations Guide
 
 LingerX uses its own collaboration primitives — specialist Rooms coordinated by
-[`team.md`](team-md.md), background [Task delegation](task-delegation.md),
-[Proactive rules and mandates](proactive.md), and disciplined
-[Upstream Sync](upstream-sync.md) — to improve itself continuously while keeping
+`team.md`, background Task delegation, Proactive rules and mandates, and
+disciplined [Upstream Sync](upstream-sync.md) — to improve itself continuously
+while keeping
 human oversight bounded to **<= 5 minutes per day** plus a **weekly 5-pair UX
 calibration**.
 
@@ -87,7 +87,7 @@ Otherwise, `evolution/schema.mjs` computes a 0-100 weighted composite score:
   `holdout_pass_hat_3`, `negative_safety_rate`), Memory benchmark (`qa_accuracy`,
   `night_failed_subjects`), Local model (`decode_tok_per_s`, `tool_precision_rate`;
   see [Local Inference](local-inference.md)), E2E (`verify_pass_rate`,
-  `mobile_e2e_pass_rate`; see [Mobile](mobile.md)), and `tla_violations`.
+  `mobile_e2e_pass_rate`), and `tla_violations`.
 - **Entropy Tax (`0.20`)**: `upstream_conflict_files`, `fork_core_overlap_ratio`,
   `pr_24h_rework_rate`, `verified_p0_debt_days`, and `web_initial_js_brotli_bytes`.
 - **UX (`0.15`)**: Deterministic usability proxies across the 8 locked journeys

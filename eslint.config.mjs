@@ -40,6 +40,39 @@ const nodeServiceRoleBoundaryConfigs = nodeServiceRoles.map((role) => {
   };
 });
 
+const cjkIdeograph = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
+
+const lingerPlugin = {
+  rules: {
+    "english-only": {
+      meta: {
+        type: "problem",
+        docs: {
+          description:
+            "Forbid CJK ideographs in repository code and tests outside i18n locale catalogs.",
+        },
+        schema: [],
+      },
+      create(context) {
+        return {
+          Program(node) {
+            const text = context.sourceCode.getText();
+            const match = cjkIdeograph.exec(text);
+            if (!match) return;
+            const loc = context.sourceCode.getLocFromIndex(match.index);
+            context.report({
+              node,
+              loc,
+              message:
+                "Repository code and tests are English-only; import translations from locales/zh-CN.json or use \\uXXXX Unicode escapes.",
+            });
+          },
+        };
+      },
+    },
+  },
+};
+
 export default [
   {
     ignores: [
@@ -489,6 +522,17 @@ export default [
           ],
         },
       ],
+    },
+  },
+  {
+    files: ["**/*.{js,cjs,mjs,jsx,ts,tsx,mts,cts}"],
+    ignores: [
+      "apps/web/src/i18n/locales/**",
+      "apps/desktop/src/i18n/locales/**",
+    ],
+    plugins: { linger: lingerPlugin },
+    rules: {
+      "linger/english-only": "error",
     },
   },
 ];

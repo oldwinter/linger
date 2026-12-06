@@ -15,9 +15,6 @@ self-healing Canary loop.
 - **Per-role operating charters**: [references/role-prompts.md](references/role-prompts.md)
 - **Architecture & operator setup**: [docs/self-evolution.md](../../../docs/self-evolution.md)
 - **Platform & sync docs**: [docs/upstream-sync.md](../../../docs/upstream-sync.md),
-  [docs/proactive.md](../../../docs/proactive.md),
-  [docs/task-delegation.md](../../../docs/task-delegation.md),
-  [docs/team-md.md](../../../docs/team-md.md),
   [AGENTS.md](../../../AGENTS.md)
 
 ## 1. Five-Stage Closed Loop
