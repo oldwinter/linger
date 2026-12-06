@@ -102,6 +102,9 @@ export interface UpdaterOptions {
   // Stops modules and quits without relaunching: the setup program, already
   // running, replaces the files and starts the new version.
   readonly quit: () => Promise<void>;
+  // Gracefully stops running tasks before an immediate ("Stop Tasks & Update
+  // Now") install so active runs do not block applying a staged update.
+  readonly stopTasksBeforeUpdate?: () => Promise<void>;
   readonly openExternal: (url: string) => Promise<void>;
   // Tells the person once per version that an update is ready or available.
   readonly announce?: (state: AnnouncedUpdate) => void;
@@ -1210,6 +1213,7 @@ export class UpdaterModule implements Module {
   readonly #activePaths = new Set<string>();
   readonly #announced = new Set<string>();
   readonly #unsubscribe: (() => void)[] = [];
+  #waitOff: (() => void) | undefined;
 
   constructor(options: UpdaterOptions) {
     this.#options = options;
@@ -1282,7 +1286,25 @@ export class UpdaterModule implements Module {
     this.#prepareAbort?.abort();
     this.#prepareAbort = undefined;
     this.#checking = undefined;
+    this.#clearWaitListener();
     for (const off of this.#unsubscribe.splice(0)) off();
+  }
+
+  #clearWaitListener(): void {
+    const off = this.#waitOff;
+    if (!off) return;
+    this.#waitOff = undefined;
+    off();
+    const index = this.#unsubscribe.indexOf(off);
+    if (index >= 0) this.#unsubscribe.splice(index, 1);
+  }
+
+  // Cancels a deferred "waiting for tasks" update and returns to "ready" so
+  // the user can choose to update later or force-install immediately.
+  cancelWait(): void {
+    if (this.#stopped || this.#state.kind !== "waiting") return;
+    this.#clearWaitListener();
+    this.#setState({ kind: "ready", version: this.#state.version });
   }
 
   state(): UpdateState {
@@ -1328,8 +1350,9 @@ export class UpdaterModule implements Module {
   }
 
   // "Restart to Update" or "Download". With tasks running, the restart
-  // waits for them.
-  async install(): Promise<void> {
+  // waits for them unless `options.force` is set, in which case running tasks
+  // are stopped first and the update installs immediately.
+  async install(options?: { readonly force?: boolean }): Promise<void> {
     if (this.#stopped || !this.#ctx) return;
     const state = this.#state;
     if (state.kind === "available") {
@@ -1337,22 +1360,38 @@ export class UpdaterModule implements Module {
       return;
     }
     if (state.kind !== "ready" && state.kind !== "waiting") return;
+    const force = options?.force === true;
     const runtime = this.#ctx.get<ComputerDaemonModule>("ComputerDaemon");
-    if (runtime.running() > 0) {
+    if (runtime.running() > 0 && !force) {
       if (state.kind === "waiting") return;
       this.#setState({ kind: "waiting", version: state.version });
       const off = this.#ctx.bus.on("runtime.activity", (running) => {
         if (running !== 0) return;
-        off();
-        const index = this.#unsubscribe.indexOf(off);
-        if (index >= 0) this.#unsubscribe.splice(index, 1);
+        this.#clearWaitListener();
         void this.install();
       });
+      this.#waitOff = off;
       this.#unsubscribe.push(off);
       return;
     }
+    this.#clearWaitListener();
     this.#setState({ kind: "installing", version: state.version });
-    this.#ctx.log.info("update.installing", { version: state.version });
+    this.#ctx.log.info("update.installing", {
+      version: state.version,
+      ...(force ? { forced: true } : {}),
+    });
+    if (force && runtime.running() > 0 && this.#options.stopTasksBeforeUpdate) {
+      this.#ctx.log.info("update.stopping_tasks_for_force_install", {
+        version: state.version,
+        running: runtime.running(),
+      });
+      await this.#options.stopTasksBeforeUpdate().catch((error) => {
+        this.#ctx?.log.warn("update.stop_tasks_before_update_failed", {
+          error: String(error),
+        });
+      });
+      if (this.#stopped) return;
+    }
     try {
       if (this.#staged?.mode === "windows-archive") {
         await this.#runWindowsArchiveApply();

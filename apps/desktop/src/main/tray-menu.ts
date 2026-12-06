@@ -23,6 +23,8 @@ export type TrayAction =
   | "stop-computer-use-app"
   | "stop-all-computer-use"
   | "install-update"
+  | "install-update-now"
+  | "cancel-update-wait"
   | "check-update"
   | "show-logs"
   | "save-diagnostics"
@@ -235,6 +237,18 @@ const updateItems = (
           label: isServiceUpdate
             ? t(m.serviceWaiting)
             : t(m.waiting, { version: update.version }),
+        },
+        {
+          kind: "action",
+          action: "install-update-now",
+          label: isServiceUpdate
+            ? t(m.stopTasksAndUpdateServicesNow)
+            : t(m.stopTasksAndUpdateNow, { version: update.version }),
+        },
+        {
+          kind: "action",
+          action: "cancel-update-wait",
+          label: t(m.cancelUpdateWait),
         },
       ];
     case "installing":

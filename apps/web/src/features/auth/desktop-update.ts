@@ -24,6 +24,8 @@ interface DesktopUpdateApi {
   getInfo?(): Promise<{ readonly appVersion?: string }>;
   onState(callback: (state: DesktopUpdateState) => void): () => void;
   install(): Promise<void>;
+  installNow?(): Promise<void>;
+  cancelWait?(): Promise<void>;
   check(): Promise<void>;
 }
 
@@ -41,6 +43,10 @@ export interface DesktopUpdate {
   // Restart to Update, or open the download page when this installation
   // cannot apply the update itself.
   install(): void;
+  // Stop running tasks and apply a staged/waiting update immediately.
+  readonly installNow?: () => void;
+  // Cancel waiting for running tasks and return the update to ready.
+  readonly cancelWait?: () => void;
   check(): void;
 }
 
@@ -95,6 +101,12 @@ export function useDesktopUpdate(): DesktopUpdate | undefined {
     state,
     // A failure arrives as the next state, which the menu shows.
     install: () => void api?.install().catch(() => undefined),
+    ...(api?.installNow
+      ? { installNow: () => void api.installNow?.().catch(() => undefined) }
+      : {}),
+    ...(api?.cancelWait
+      ? { cancelWait: () => void api.cancelWait?.().catch(() => undefined) }
+      : {}),
     check: () => void api?.check().catch(() => undefined),
   };
 }

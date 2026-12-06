@@ -324,6 +324,10 @@ export interface LingerDesktopApi {
     // Restart to Update, or open the release page of an update this
     // installation cannot apply itself.
     install(): Promise<void>;
+    // Stop running tasks and apply a staged/waiting update immediately.
+    installNow?(): Promise<void>;
+    // Cancel a deferred "waiting for tasks" update and return to ready.
+    cancelWait?(): Promise<void>;
     // Try Again after a failure.
     check(): Promise<void>;
     // V2 modular incremental update controls.
@@ -599,6 +603,8 @@ export const IPC = {
   updateState: "update.state",
   updateStateEvent: "update.state.event",
   updateInstall: "update.install",
+  updateInstallNow: "update.install-now",
+  updateCancelWait: "update.cancel-wait",
   updateCheck: "update.check",
   updateInfo: "update.info",
   updateSetChannel: "update.set-channel",

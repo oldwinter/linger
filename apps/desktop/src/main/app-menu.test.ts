@@ -520,4 +520,43 @@ describe("AppMenuModule", () => {
 
     await host.stop("quit");
   });
+
+  it("exposes Stop Tasks & Update Now and Cancel Waiting while waiting for tasks", () => {
+    const installUpdateNow = vi.fn();
+    const cancelUpdateWait = vi.fn();
+    const template = buildMacAppMenuTemplate({
+      update: { kind: "waiting", version: "0.3.4" },
+      actions: {
+        checkForUpdates: vi.fn(),
+        installUpdate: vi.fn(),
+        installUpdateNow,
+        cancelUpdateWait,
+        newNote: vi.fn(),
+        mobileCompanion: vi.fn(),
+        showLogs: vi.fn(),
+        saveDiagnostics: vi.fn(),
+        quit: vi.fn(),
+      },
+      t: translator("en"),
+    });
+    const appSubmenu = submenuOf(template, 0);
+    const waitingItem = appSubmenu.find(
+      (item) => item.label === "Updating to 0.3.4 When Tasks Finish",
+    );
+    expect(waitingItem?.enabled).toBe(false);
+
+    const forceItem = appSubmenu.find(
+      (item) => item.label === "Stop Tasks & Update Now (0.3.4)",
+    );
+    expect(forceItem).toBeDefined();
+    forceItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(installUpdateNow).toHaveBeenCalledOnce();
+
+    const cancelItem = appSubmenu.find(
+      (item) => item.label === "Cancel Waiting",
+    );
+    expect(cancelItem).toBeDefined();
+    cancelItem?.click?.(undefined as never, undefined, undefined as never);
+    expect(cancelUpdateWait).toHaveBeenCalledOnce();
+  });
 });

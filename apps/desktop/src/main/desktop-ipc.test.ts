@@ -1278,6 +1278,8 @@ describe("DesktopIpcModule language.get, theme, and mobileCompanion", () => {
       IPC.settingsSet,
       IPC.diagnosticsSave,
       IPC.updateInstall,
+      IPC.updateInstallNow,
+      IPC.updateCancelWait,
       IPC.localAccountSignIn,
       IPC.driverUpdateStartInstall,
       IPC.languageSet,

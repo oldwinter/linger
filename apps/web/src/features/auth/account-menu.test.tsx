@@ -373,4 +373,41 @@ describe("AccountMenu unsaved document logout confirmation", () => {
       screen.getByRole("menuitem", { name: "Restart to Update" }),
     ).toBeInTheDocument();
   });
+
+  it("exposes Stop Tasks & Update Now and Cancel Waiting while waiting when supported by the desktop bridge", async () => {
+    const installNow = vi.fn(async () => {});
+    const cancelWait = vi.fn(async () => {});
+    const { update, push } = installDesktop({
+      kind: "waiting",
+      version: "0.3.4",
+    });
+    (update as Record<string, unknown>).installNow = installNow;
+    (update as Record<string, unknown>).cancelWait = cancelWait;
+
+    renderMenu();
+    const menu = await openMenu();
+    await vi.waitFor(() =>
+      expect(menu).toHaveTextContent("Updating to 0.3.4 when tasks finish"),
+    );
+
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "Stop Tasks & Update Now" }),
+    );
+    expect(installNow).toHaveBeenCalledOnce();
+
+    await openMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Cancel Waiting" }));
+    expect(cancelWait).toHaveBeenCalledOnce();
+
+    const reopened = await openMenu();
+    push({ kind: "waiting", version: "0.3.4", scope: "backend" });
+    expect(reopened).toHaveTextContent(
+      "Will update services when tasks finish",
+    );
+    expect(
+      screen.getByRole("menuitem", {
+        name: "Stop Tasks & Update Services Now",
+      }),
+    ).toBeInTheDocument();
+  });
 });

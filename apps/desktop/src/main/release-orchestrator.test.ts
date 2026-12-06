@@ -2401,4 +2401,70 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("cancels waiting back to ready and applies immediately when forced while busy", async () => {
+    const home = await makeTempDir("linger-orch-force-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    const config = new ConfigStore(path.join(home, "config.json"));
+    const bus = new EventBus();
+    const stopActiveOperations = vi.fn(async () => {});
+    const restartServices = vi.fn(async () => {});
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 2,
+      stopActiveOperations,
+      restartServices,
+      buildHealthProbes: () => [{ name: "teamhub", check: async () => true }],
+      completePauseMs: 0,
+      rollbackPauseMs: 0,
+      healthGateTimeoutMs: 60,
+      healthGateIntervalMs: 15,
+    });
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      { config, log: noopLog, bus },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(makeRelease("0.3.0"));
+      await store.beginPending({
+        appVersion: "0.3.0",
+        releaseFile: "releases/0.3.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+
+      await store.writeReleaseDescriptor(
+        makeRelease("0.3.1", { backend: "2" }),
+      );
+      await orch.onBundleStaged("0.3.1");
+      expect(orch.state().kind).toBe("ready");
+
+      expect(await orch.applyStaged()).toBe(false);
+      expect(orch.state().kind).toBe("waiting");
+
+      orch.cancelWait();
+      expect(orch.state().kind).toBe("ready");
+
+      expect(await orch.applyStaged()).toBe(false);
+      expect(orch.state().kind).toBe("waiting");
+
+      expect(await orch.applyStaged({ force: true })).toBe(true);
+      expect(stopActiveOperations).toHaveBeenCalledOnce();
+      expect(restartServices).toHaveBeenCalledOnce();
+      expect((await store.readCurrent())?.appVersion).toBe("0.3.1");
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });
