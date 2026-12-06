@@ -35,6 +35,14 @@ func (a *App) registerLookAround(cfg config.Config, deps Deps) {
 	a.lookAround = lookaround.New(a.pool, a.workItems, runner, a.logger)
 }
 
+func (a *App) addLookAroundJobs(features *featureSet) {
+	if a.lookAround == nil {
+		return
+	}
+	lookaround.AddJobWorkers(features.workers, features.queues, a.lookAround)
+	features.resume = append(features.resume, a.lookAround.ResumeInterruptedRuns)
+}
+
 func (a *App) getAgentLookAroundConfig(c *gin.Context) {
 	cfg, err := a.lookAround.GetConfig(c.Request.Context(), currentPrincipal(c).Session.AccountID, c.Param("tenantId"), c.Param("agentId"))
 	if a.writeLookAroundError(c, "get Agent Look Around config", err) {
