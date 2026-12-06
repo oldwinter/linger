@@ -100,15 +100,20 @@ func unpackAndVerifyKitArchive(archivePath, toolsRoot, target string, kit KitMan
 	if err := privatefs.EnsureDir(stagingRoot); err != nil {
 		return unpackedKitResult{}, fmt.Errorf("prepare kit staging dir: %w", err)
 	}
+	resolvedStagingRoot, err := filepath.EvalSymlinks(stagingRoot)
+	if err != nil {
+		return unpackedKitResult{}, fmt.Errorf("resolve kit staging dir: %w", err)
+	}
 
-	unpackDir := filepath.Join(stagingRoot, kit.SHA256+".unpack")
-	if err := removeSealedKitDir(unpackDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+	unpackName := kit.SHA256 + ".unpack"
+	unpackDir := filepath.Join(stagingRoot, unpackName)
+	if err := removeSealedKitDir(resolvedStagingRoot, unpackDir, unpackName); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return unpackedKitResult{}, fmt.Errorf("clear stale staging dir: %w", err)
 	}
 	if err := privatefs.EnsureDir(unpackDir); err != nil {
 		return unpackedKitResult{}, fmt.Errorf("create staging dir: %w", err)
 	}
-	defer func() { _ = removeSealedKitDir(unpackDir) }()
+	defer func() { _ = removeSealedKitDir(resolvedStagingRoot, unpackDir, unpackName) }()
 
 	streamedHashes, err := extractKitTarball(archivePath, unpackDir)
 	if err != nil {
@@ -162,14 +167,23 @@ func unpackAndVerifyKitArchive(archivePath, toolsRoot, target string, kit KitMan
 func quarantineInvalidKitDir(stagingRoot, dir, shaHex string) error {
 	var nonce [8]byte
 	_, _ = rand.Read(nonce[:])
-	quarantined := filepath.Join(stagingRoot, fmt.Sprintf("%s.invalid-%s", shaHex, hex.EncodeToString(nonce[:])))
+	quarantinedName := fmt.Sprintf("%s.invalid-%s", shaHex, hex.EncodeToString(nonce[:]))
+	quarantined := filepath.Join(stagingRoot, quarantinedName)
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(dir, 0o700) //nolint:gosec // G302: owner write/exec needed to rename and remove damaged kit root
 	}
 	if err := renameDirRetrying(dir, quarantined); err != nil {
-		return removeSealedKitDir(dir)
+		resolvedRoot, resolveErr := filepath.EvalSymlinks(filepath.Dir(dir))
+		if resolveErr != nil {
+			return resolveErr
+		}
+		return removeSealedKitDir(resolvedRoot, dir, shaHex)
 	}
-	return removeSealedKitDir(quarantined)
+	resolvedStaging, err := filepath.EvalSymlinks(stagingRoot)
+	if err != nil {
+		return err
+	}
+	return removeSealedKitDir(resolvedStaging, quarantined, quarantinedName)
 }
 
 func renameDirRetrying(src, dst string) error {
@@ -361,7 +375,11 @@ func ensureNoSymlinkDir(root, relSlash string) error {
 }
 
 func verifyKitDirectoryAssets(kitDir, target string, kit KitManifestTarget, precomputed map[string]unpackedFileHash) (kitToolManifest, error) {
-	toolJSONPath, err := verifyRelativeKitEntry(kitDir, "tool.json", false)
+	resolvedKit, err := filepath.EvalSymlinks(kitDir)
+	if err != nil {
+		return kitToolManifest{}, fmt.Errorf("resolve kit directory: %w", err)
+	}
+	toolJSONPath, err := verifyRelativeKitEntry(kitDir, resolvedKit, "tool.json", false)
 	if err != nil {
 		return kitToolManifest{}, fmt.Errorf("verify tool.json entry: %w", err)
 	}
@@ -388,7 +406,7 @@ func verifyKitDirectoryAssets(kitDir, target string, kit KitManifestTarget, prec
 		return kitToolManifest{}, errors.New("kit tool.json metadata mismatch")
 	}
 
-	if _, err := verifyRelativeKitEntry(kitDir, doc.ModuleDir, true); err != nil {
+	if _, err := verifyRelativeKitEntry(kitDir, resolvedKit, doc.ModuleDir, true); err != nil {
 		return kitToolManifest{}, fmt.Errorf("verify kit moduleDir: %w", err)
 	}
 
@@ -396,19 +414,19 @@ func verifyKitDirectoryAssets(kitDir, target string, kit KitManifestTarget, prec
 		if !isSafeKitRelativePath(rel) || !kitHex64Pattern.MatchString(expected) {
 			return kitToolManifest{}, fmt.Errorf("invalid tool.json asset entry %q", rel)
 		}
-		if err := verifyKitAssetChecksum(kitDir, rel, expected, precomputed); err != nil {
+		if err := verifyKitAssetChecksum(kitDir, resolvedKit, rel, expected, precomputed); err != nil {
 			return kitToolManifest{}, err
 		}
 	}
 
-	if err := verifyOptionalBootstrapSHA256(kitDir, kit.ManifestSHA256, precomputed); err != nil {
+	if err := verifyOptionalBootstrapSHA256(kitDir, resolvedKit, kit.ManifestSHA256, precomputed); err != nil {
 		return kitToolManifest{}, err
 	}
 	return doc, nil
 }
 
-func verifyKitAssetChecksum(kitDir, rel, expected string, precomputed map[string]unpackedFileHash) error {
-	assetPath, err := verifyRelativeKitEntry(kitDir, rel, false)
+func verifyKitAssetChecksum(kitDir, resolvedKit, rel, expected string, precomputed map[string]unpackedFileHash) error {
+	assetPath, err := verifyRelativeKitEntry(kitDir, resolvedKit, rel, false)
 	if err != nil {
 		return fmt.Errorf("verify kit asset %q: %w", rel, err)
 	}
@@ -434,7 +452,7 @@ func verifyKitAssetChecksum(kitDir, rel, expected string, precomputed map[string
 	return nil
 }
 
-func verifyOptionalBootstrapSHA256(kitDir, expectedManifestSHA string, precomputed map[string]unpackedFileHash) error {
+func verifyOptionalBootstrapSHA256(kitDir, resolvedKit, expectedManifestSHA string, precomputed map[string]unpackedFileHash) error {
 	bootstrapPath := filepath.Join(kitDir, "bootstrap.sha256")
 	info, err := os.Lstat(bootstrapPath)
 	if errors.Is(err, os.ErrNotExist) {
@@ -471,7 +489,7 @@ func verifyOptionalBootstrapSHA256(kitDir, expectedManifestSHA string, precomput
 		if rel == "tool.json" && expectedHex != expectedManifestSHA {
 			return errors.New("bootstrap.sha256 tool.json digest does not match manifestSha256")
 		}
-		if err := verifyKitAssetChecksum(kitDir, rel, expectedHex, precomputed); err != nil {
+		if err := verifyKitAssetChecksum(kitDir, resolvedKit, rel, expectedHex, precomputed); err != nil {
 			return fmt.Errorf("bootstrap.sha256: %w", err)
 		}
 		sawEntries++

@@ -110,7 +110,7 @@ func (r *omlxPrefixWarmupRunner) Warmup(ctx context.Context, target localmodels.
 		alterEgoPrefix = bundle.Prefixes.AlterEgo.Compact
 	}
 
-	guides := lingercontext.PiDaemonStaticGuides(r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI)
+	guides := lingercontext.PiDaemonStaticGuides(r.ServiceCommand, r.ToolGuide, r.HostEnvironmentGuide, true, true, r.TeamHubCLI, false)
 	if r.TempBase != "" {
 		if err := os.MkdirAll(r.TempBase, 0o700); err != nil {
 			return false, fmt.Errorf("create oMLX prefix warm-up temp root: %w", err)

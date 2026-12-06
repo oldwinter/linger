@@ -314,13 +314,13 @@ func TestShellCDNormalizesMSYSDrivePathAndBlocksLinkEscape(t *testing.T) {
 		drive := strings.ToLower(string(sub[0]))
 		cdTarget = "/" + drive + filepath.ToSlash(sub[2:])
 	}
-	cmd := "cd '" + cdTarget + "' && cat <<'EOF' > escape/evil.txt\nhi\nEOF\nteamhub message list"
+	cmd := "cd '" + cdTarget + "' && cat <<'EOF' > escape/evil.txt\nhi\nEOF\nteamhub message send --file escape/evil.txt"
 	if decision, _ := Shell(cmd, ws, ws, shellCommands); decision != ShellReview {
 		t.Fatalf("Shell(%q) = %d, want ShellReview", cmd, decision)
 	}
 
-	// Safe write inside the cd target remains allowed.
-	safe := "cd '" + cdTarget + "' && cat <<'EOF' > safe.txt\nhi\nEOF\nteamhub message list"
+	// Safe write inside the cd target remains allowed when consumed by TeamHub.
+	safe := "cd '" + cdTarget + "' && cat <<'EOF' > safe.txt\nhi\nEOF\nteamhub message send --file safe.txt"
 	if decision, _ := Shell(safe, ws, ws, shellCommands); decision != ShellAllow {
 		t.Fatalf("Shell(%q) = %d, want ShellAllow", safe, decision)
 	}
