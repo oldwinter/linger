@@ -2297,12 +2297,17 @@ async function runNativeSource(
             }
           : {};
         const nodeServicesSettings = JSON.stringify({ ...shared, ...proxied });
+        const localMediaGatewayFile = resolveTeamhubLocalMediaGatewayFile(
+          options.daemonStateDirectory,
+          env,
+        );
         // TeamHub also restarts for a new identity key; the digest keeps the
         // key itself out of the process record.
         const teamhubSettings = JSON.stringify({
           ...shared,
           ...proxied,
           identity: createHash("sha256").update(identityKey).digest("hex"),
+          ...(localMediaGatewayFile ? { localMediaGatewayFile } : {}),
         });
         const storedBefore = await loadInstance({ name: current.name, home });
         const switchingCheckout = Boolean(
@@ -2451,6 +2456,12 @@ async function runNativeSource(
                     TEAMHUB_LOCAL_IDENTITY_KEY: identityKey,
                     TEAMHUB_WRITE_FENCE_FILE: upgradeWriteFencePath(home),
                     ...(voice ? { TEAMHUB_VOICE_TOOLS_BIN: voice.bin } : {}),
+                    ...(localMediaGatewayFile
+                      ? {
+                          TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE:
+                            localMediaGatewayFile,
+                        }
+                      : {}),
                   }
                 : name === "node-services"
                   ? { ...env, ...proxyEnv }
@@ -3365,9 +3376,25 @@ export async function stopNativeReleaseServices(
   });
 }
 
+/**
+ * Resolves the daemon local-media gateway descriptor path injected into
+ * TeamHub (`TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE`) unless an explicit override is
+ * already present in `env`.
+ */
+export function resolveTeamhubLocalMediaGatewayFile(
+  daemonStateDirectory: string | undefined,
+  env?: NodeJS.ProcessEnv,
+): string | undefined {
+  if (env?.TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE?.trim()) return undefined;
+  const trimmed = daemonStateDirectory?.trim();
+  if (!trimmed) return undefined;
+  return path.join(path.resolve(trimmed), "local-media", "gateway.json");
+}
+
 export interface SwitchNativeReleaseOptions {
   readonly home: string;
   readonly appVersion: string;
+  readonly daemonStateDirectory?: string;
   /**
    * Application services to stop and restart on the target release. Defaults to
    * all switchable services (`teamhub`, `node-services`, `web`). PostgreSQL and
@@ -3583,6 +3610,10 @@ export async function switchNativeRelease(
       }
 
       if (teamhubCmd) {
+        const localMediaGatewayFile = resolveTeamhubLocalMediaGatewayFile(
+          options.daemonStateDirectory,
+          { ...baseEnv, ...teamhubCmd.env },
+        );
         log?.(`Starting teamhub (${release.modules.backend.artifactId}).`);
         await startNativeProcess({
           root: instance.root,
@@ -3597,6 +3628,9 @@ export async function switchNativeRelease(
             TEAMHUB_WRITE_FENCE_FILE: upgradeWriteFencePath(home),
             ...(identityKey ? { TEAMHUB_LOCAL_IDENTITY_KEY: identityKey } : {}),
             ...(voiceBin ? { TEAMHUB_VOICE_TOOLS_BIN: voiceBin } : {}),
+            ...(localMediaGatewayFile
+              ? { TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE: localMediaGatewayFile }
+              : {}),
           },
           redactions: identityKey ? [identityKey] : [],
           signal,
@@ -3604,6 +3638,7 @@ export async function switchNativeRelease(
             release: release.appVersion,
             artifactId: release.modules.backend.artifactId,
             proxy: proxyEnv.HTTPS_PROXY ?? "",
+            ...(localMediaGatewayFile ? { localMediaGatewayFile } : {}),
           }),
           restartOnConfigurationChange: true,
           restartOnExit: SERVICE_RESTART_POLICY,
@@ -3693,7 +3728,15 @@ export async function switchNativeRelease(
       const restoredBaseline = await restoreBaselineServicesLocked(
         instance,
         requireNative(instance),
-        { home, signal, log, releaseVersion: release.appVersion },
+        {
+          home,
+          ...(options.daemonStateDirectory
+            ? { daemonStateDirectory: options.daemonStateDirectory }
+            : {}),
+          signal,
+          log,
+          releaseVersion: release.appVersion,
+        },
         new Set(baselineFallbackServices),
       );
       restarted.push(...restoredBaseline);
@@ -3786,6 +3829,7 @@ export async function startNativeDatabaseOnly(
 
 export interface RestoreBaselineNativeReleaseOptions {
   readonly home: string;
+  readonly daemonStateDirectory?: string;
   readonly services?: readonly SwitchableReleaseService[];
   readonly signal?: AbortSignal;
   readonly log?: (message: string) => void;
@@ -3802,6 +3846,7 @@ async function restoreBaselineServicesLocked(
   source: NonNullable<Instance["source"]>,
   options: {
     readonly home: string;
+    readonly daemonStateDirectory?: string;
     readonly signal?: AbortSignal;
     readonly log?: (message: string) => void;
     readonly releaseVersion?: string;
@@ -3880,6 +3925,10 @@ async function restoreBaselineServicesLocked(
     }
 
     if (restoreTeamhub) {
+      const localMediaGatewayFile = resolveTeamhubLocalMediaGatewayFile(
+        options.daemonStateDirectory,
+        baselineEnv,
+      );
       const teamhubEnv: NodeJS.ProcessEnv = {
         ...baselineEnv,
         ...proxyEnv,
@@ -3887,6 +3936,9 @@ async function restoreBaselineServicesLocked(
         TEAMHUB_WRITE_FENCE_FILE: upgradeWriteFencePath(home),
         ...(identityKey ? { TEAMHUB_LOCAL_IDENTITY_KEY: identityKey } : {}),
         ...(voiceBin ? { TEAMHUB_VOICE_TOOLS_BIN: voiceBin } : {}),
+        ...(localMediaGatewayFile
+          ? { TEAMHUB_LOCAL_MEDIA_GATEWAY_FILE: localMediaGatewayFile }
+          : {}),
       };
       if (prebuiltTeamhub) {
         const teamhubCwd = existsSync(path.join(repo, "apps", "teamhub"))
