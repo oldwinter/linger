@@ -550,6 +550,7 @@ function startXtermAttachSession(
   } = options;
 
   let disposed = false;
+  let terminalClosed = false;
   let reconnectTimer: number | null = null;
   let resizeTimer: number | null = null;
   let resizeObserver: ResizeObserver | null = null;
@@ -573,7 +574,7 @@ function startXtermAttachSession(
   setErrorText(null);
 
   const openSocket = (resumed: boolean) => {
-    if (disposed) return;
+    if (disposed || terminalClosed) return;
     const cols = term?.cols ?? initialSizeRef.current.cols;
     const rows = term?.rows ?? initialSizeRef.current.rows;
     const url = client.buildAttachWsUrl({
@@ -590,8 +591,7 @@ function startXtermAttachSession(
     wsRef.current = ws;
 
     ws.addEventListener("open", () => {
-      if (disposed || wsRef.current !== ws) return;
-      attempt = 0;
+      if (disposed || terminalClosed || wsRef.current !== ws) return;
       setPhase("connected");
       setErrorText(null);
     });
@@ -632,6 +632,7 @@ function startXtermAttachSession(
       }
       onStatusRef.current?.(parsed);
       if (parsed.type === "attached") {
+        attempt = 0;
         setPhase("connected");
         if (typeof parsed.observe === "boolean") {
           observeRef.current = parsed.observe;
@@ -660,6 +661,11 @@ function startXtermAttachSession(
         setUploading(false);
         setErrorText(parsed.message);
       } else if (parsed.type === "closed") {
+        terminalClosed = true;
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
         setUploading(false);
         setPhase("closed");
       }
@@ -669,6 +675,10 @@ function startXtermAttachSession(
       if (disposed || wsRef.current !== ws) return;
       wsRef.current = null;
       setUploading(false);
+      if (terminalClosed) {
+        setPhase("closed");
+        return;
+      }
       if (attempt < MAX_RECONNECT_ATTEMPTS) {
         attempt += 1;
         setPhase("reconnecting");
@@ -682,7 +692,7 @@ function startXtermAttachSession(
     });
 
     ws.addEventListener("error", () => {
-      if (disposed || wsRef.current !== ws) return;
+      if (disposed || terminalClosed || wsRef.current !== ws) return;
       setUploading(false);
       setPhase("error");
     });

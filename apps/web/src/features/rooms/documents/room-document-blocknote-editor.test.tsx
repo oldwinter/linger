@@ -1,7 +1,9 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+import { documentHeadingsEqual } from "@/components/document-headings";
 
 import {
   createDocumentTestRuntime,
@@ -155,6 +157,112 @@ describe("RoomDocumentBlockNoteEditor", () => {
           true,
         );
       }
+    } finally {
+      view.unmount();
+      queryClient.clear();
+      await session.destroy();
+    }
+  });
+
+  it("skips redundant onHeadingsChange calls during non-heading edits and emits when headings change", async () => {
+    expect(
+      documentHeadingsEqual(
+        [{ id: "h1", level: 1, text: "Intro" }],
+        [{ id: "h1", level: 1, text: "Intro" }],
+      ),
+    ).toBe(true);
+    expect(
+      documentHeadingsEqual(
+        [{ id: "h1", level: 1, text: "Intro" }],
+        [{ id: "h1", level: 2, text: "Intro" }],
+      ),
+    ).toBe(false);
+
+    const runtime = createDocumentTestRuntime();
+    const doc = seedRoomDocument(runtime, "headings-stability");
+    const session = await openLocalDocumentSession({
+      documentId: doc.id,
+      schemaVersion: 1,
+      stateHashVersion: 1,
+      user: { actorId: "human-jenny", name: "Jenny", color: "#336699" },
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const editorRef: { current: RoomDocumentEditor | null } = { current: null };
+    const onHeadingsChange = vi.fn();
+
+    const view = render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <RoomDocumentBlockNoteEditor
+            canComment={false}
+            client={runtime.client}
+            currentActorId="human-jenny"
+            documentId={doc.id}
+            editable={true}
+            onHeadingsChange={onHeadingsChange}
+            session={session}
+            surfaceEditorRef={editorRef}
+            tenantId="tenant-northstar"
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    try {
+      await waitFor(() => {
+        expect(editorRef.current?.domElement).toBeTruthy();
+      });
+      const editor = editorRef.current!;
+
+      act(() => {
+        editor.replaceBlocks(editor.document, [
+          {
+            id: "heading-1",
+            type: "heading",
+            props: { level: 1 },
+            content: "Overview",
+          },
+          {
+            id: "body-1",
+            type: "paragraph",
+            content: "First draft",
+          },
+        ]);
+      });
+
+      await waitFor(() => {
+        expect(onHeadingsChange).toHaveBeenLastCalledWith([
+          { id: "heading-1", level: 1, text: "Overview" },
+        ]);
+      });
+      const callsAfterHeadingSeed = onHeadingsChange.mock.calls.length;
+
+      // Repeatedly editing paragraph text must not re-notify the page outline.
+      for (let index = 0; index < 5; index += 1) {
+        act(() => {
+          editor.updateBlock("body-1", {
+            content: `Edited paragraph ${index}`,
+          });
+        });
+      }
+      expect(onHeadingsChange).toHaveBeenCalledTimes(callsAfterHeadingSeed);
+
+      // Editing a heading immediately emits the updated outline.
+      act(() => {
+        editor.updateBlock("heading-1", {
+          content: "Overview (Updated)",
+        });
+      });
+      await waitFor(() => {
+        expect(onHeadingsChange).toHaveBeenCalledTimes(
+          callsAfterHeadingSeed + 1,
+        );
+      });
+      expect(onHeadingsChange).toHaveBeenLastCalledWith([
+        { id: "heading-1", level: 1, text: "Overview (Updated)" },
+      ]);
     } finally {
       view.unmount();
       queryClient.clear();

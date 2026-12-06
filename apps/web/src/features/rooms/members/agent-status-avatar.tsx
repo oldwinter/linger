@@ -1,4 +1,4 @@
-import { useContext } from "react";
+import { useCallback, useContext, useSyncExternalStore } from "react";
 import { ActionMenu } from "@/components/ui/action-menu";
 import { useT } from "@/i18n/use-translation";
 
@@ -9,6 +9,8 @@ import {
   AgentAvatarStatusContext,
   type AgentAvatarStatus,
 } from "./agent-avatar-status-context";
+
+const noopUnsubscribe = () => undefined;
 
 export function AgentStatusAvatar({
   actorId,
@@ -28,7 +30,18 @@ export function AgentStatusAvatar({
 }) {
   const t = useT();
   const context = useContext(AgentAvatarStatusContext);
-  const live = status ?? context.statuses.get(actorId);
+  const store = context.statusStore;
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      store ? store.subscribe(actorId, listener) : noopUnsubscribe,
+    [actorId, store],
+  );
+  const getSnapshot = useCallback(
+    () => (store ? store.getStatus(actorId) : undefined),
+    [actorId, store],
+  );
+  const storeStatus = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const live = status ?? storeStatus ?? context.statuses.get(actorId);
   const openProfile = onOpenProfile ?? context.onOpenProfile;
   const avatar = (
     <ActorAvatar

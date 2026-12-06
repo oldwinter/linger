@@ -25,6 +25,7 @@ const DirectAgentModelSwitch = lazy(async () => ({
 }));
 
 const EMPTY_DOCUMENT_OPTIONS: MessageDocumentOption[] = [];
+const EMPTY_BUSY_AGENT_IDS: string[] = [];
 
 /**
  * Whether a collaboration Room has at least one Agent a mention can wake.
@@ -113,6 +114,70 @@ export function RoomChatComposerSection({
     [members.items],
   );
   const peekSuppressed = dockVisible || backgroundTasks.length > 0;
+  const directAgentPeer =
+    room.kind === "direct" && room.direct_peer?.kind === "agent"
+      ? room.direct_peer
+      : undefined;
+  const busyAgentIdsList: string[] = [];
+  for (const runStatus of agentStreaming.runStatuses) {
+    if (isRunWorking(runStatus)) {
+      busyAgentIdsList.push(runStatus.agent.id);
+    }
+  }
+  const busyAgentIdsKey = busyAgentIdsList.join("\0");
+  const busyAgentIds = useMemo(
+    () =>
+      busyAgentIdsKey ? busyAgentIdsKey.split("\0") : EMPTY_BUSY_AGENT_IDS,
+    [busyAgentIdsKey],
+  );
+  const agentPeek = useMemo(
+    () => ({
+      busyAgentIds,
+      directAgent: directAgentPeer,
+      suppressed: peekSuppressed,
+    }),
+    [busyAgentIds, directAgentPeer, peekSuppressed],
+  );
+  const roomDocumentItems = roomDocuments.data?.items;
+  const roomDocumentIds = useMemo(
+    () => new Set(roomDocumentItems?.map((document) => document.id)),
+    [roomDocumentItems],
+  );
+  const boundDocumentOptions = useMemo(
+    () =>
+      documentOptions.length > 0
+        ? documentOptions.map((option) => ({
+            ...option,
+            requiresRoomBinding: !roomDocumentIds.has(option.documentId),
+          }))
+        : EMPTY_DOCUMENT_OPTIONS,
+    [documentOptions, roomDocumentIds],
+  );
+  const offersVoiceMaterials = roomOffersVoiceMaterials(room);
+  const voiceRoomName =
+    room.kind === "direct"
+      ? (room.direct_peer?.display_name ?? room.name)
+      : room.name;
+  const voiceModeTarget = useMemo(
+    () =>
+      offersVoiceMaterials
+        ? {
+            accountId: draftScope.accountId,
+            roomId,
+            roomName: voiceRoomName,
+            tenantId,
+            ...(directAgentPeer ? { recipient: directAgentPeer } : {}),
+          }
+        : undefined,
+    [
+      directAgentPeer,
+      draftScope.accountId,
+      offersVoiceMaterials,
+      roomId,
+      tenantId,
+      voiceRoomName,
+    ],
+  );
   // A Direct Room wakes its Agent without a mention, so only a collaboration
   // Room needs the "nobody will run" reminder. Another Me wakes on every
   // unmentioned message in a Room, and an Agent that is offline or missing
@@ -200,31 +265,13 @@ export function RoomChatComposerSection({
         statusDock
       )}
       <MessageComposer
-        agentPeek={{
-          busyAgentIds: agentStreaming.runStatuses.flatMap((runStatus) =>
-            isRunWorking(runStatus) ? [runStatus.agent.id] : [],
-          ),
-          directAgent:
-            room.kind === "direct" && room.direct_peer?.kind === "agent"
-              ? room.direct_peer
-              : undefined,
-          suppressed: peekSuppressed,
-        }}
+        agentPeek={agentPeek}
         agentOptionsReady={agentDirectory.isSuccess}
         attachmentDraftKey={`${draftScope.accountId}:${tenantId}:${roomId}`}
         attachmentEnabled
         // eslint-disable-next-line jsx-a11y/no-autofocus -- the field is focused on purpose because the user just opened this dialog or inline editor
         autoFocus={focusComposerOnEntry}
-        documentOptions={
-          documentOptions.length > 0
-            ? documentOptions.map((option) => ({
-                ...option,
-                requiresRoomBinding: !roomDocuments.data?.items.some(
-                  (document) => document.id === option.documentId,
-                ),
-              }))
-            : EMPTY_DOCUMENT_OPTIONS
-        }
+        documentOptions={boundDocumentOptions}
         documentOptionsReady={roomDocuments.isSuccess && !documentsPending}
         hasAgentMembers={hasAgentMembers}
         historyScope={draftScope}
@@ -275,22 +322,7 @@ export function RoomChatComposerSection({
         }
         // Every Room's main composer offers Voice Mode and sends turns as
         // ordinary Messages; only an Agent direct Room has a recipient.
-        voiceModeTarget={
-          roomOffersVoiceMaterials(room)
-            ? {
-                accountId: draftScope.accountId,
-                roomId,
-                roomName:
-                  room.kind === "direct"
-                    ? (room.direct_peer?.display_name ?? room.name)
-                    : room.name,
-                tenantId,
-                ...(room.kind === "direct" && room.direct_peer?.kind === "agent"
-                  ? { recipient: room.direct_peer }
-                  : {}),
-              }
-            : undefined
-        }
+        voiceModeTarget={voiceModeTarget}
         onStageAttachment={delivery.stageAttachment}
         placeholder={
           room.kind === "direct" && room.direct_peer

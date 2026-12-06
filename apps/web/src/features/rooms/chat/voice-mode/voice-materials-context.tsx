@@ -1,6 +1,8 @@
 import {
   createContext,
+  useCallback,
   useContext,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -71,32 +73,39 @@ function ScopedVoiceMaterialsProvider({
   remote = false,
   scope,
 }: VoiceMaterialsProviderProps) {
+  const { accountId, roomId, tenantId } = scope;
+  const stableScope = useMemo(
+    () => ({ accountId, roomId, tenantId }),
+    [accountId, roomId, tenantId],
+  );
   const [materials, setMaterials] = useState(
-    () => readRoomComposerDraft(scope).voiceMaterials ?? [],
+    () => readRoomComposerDraft(stableScope).voiceMaterials ?? [],
   );
   const materialsRef = useRef(materials);
   const [error, setError] = useState<string>();
   const [voiceModeEntered, setEntered] = useState(false);
   // Away from its Room, the session's direct sender also edits this draft.
-  const current = () =>
-    remote
-      ? (readRoomComposerDraft(scope).voiceMaterials ?? [])
-      : materialsRef.current;
-  const store = (next: VoiceDocumentSelection[]) => {
-    materialsRef.current = next;
-    setMaterials(next);
-    setError(undefined);
-    writeRoomComposerDraft(scope, {
-      ...readRoomComposerDraft(scope),
-      voiceMaterials: next,
-    });
-  };
-  const value: VoiceMaterials = {
-    roomId: scope.roomId,
-    acceptsDocuments: !remote,
-    materials,
-    error,
-    addSelection(input) {
+  const current = useCallback(
+    () =>
+      remote
+        ? (readRoomComposerDraft(stableScope).voiceMaterials ?? [])
+        : materialsRef.current,
+    [remote, stableScope],
+  );
+  const store = useCallback(
+    (next: VoiceDocumentSelection[]) => {
+      materialsRef.current = next;
+      setMaterials(next);
+      setError(undefined);
+      writeRoomComposerDraft(stableScope, {
+        ...readRoomComposerDraft(stableScope),
+        voiceMaterials: next,
+      });
+    },
+    [stableScope],
+  );
+  const addSelection = useCallback(
+    (input: Omit<VoiceDocumentSelection, "id">) => {
       if (!enabled) return false;
       if (remote && input.documentId) {
         setError(translate(m.onlyMessageText));
@@ -139,17 +148,46 @@ function ScopedVoiceMaterialsProvider({
       store([...existing, selection]);
       return true;
     },
-    remove(id) {
+    [current, enabled, remote, store],
+  );
+  const remove = useCallback(
+    (id: string) => {
       store(current().filter((item) => item.id !== id));
     },
-    // Collecting for a session in another Room means Voice Mode is on.
-    voiceModeEntered: remote || voiceModeEntered,
-    setVoiceModeEntered(entered) {
-      setEntered(entered);
-    },
-  };
+    [current, store],
+  );
+  const setVoiceModeEntered = useCallback((entered: boolean) => {
+    setEntered(entered);
+  }, []);
+  const value: VoiceMaterials | undefined = useMemo(
+    () =>
+      enabled
+        ? {
+            roomId,
+            acceptsDocuments: !remote,
+            materials,
+            error,
+            addSelection,
+            remove,
+            // Collecting for a session in another Room means Voice Mode is on.
+            voiceModeEntered: remote || voiceModeEntered,
+            setVoiceModeEntered,
+          }
+        : undefined,
+    [
+      addSelection,
+      enabled,
+      error,
+      materials,
+      remote,
+      remove,
+      roomId,
+      setVoiceModeEntered,
+      voiceModeEntered,
+    ],
+  );
   return (
-    <VoiceMaterialsContext.Provider value={enabled ? value : undefined}>
+    <VoiceMaterialsContext.Provider value={value}>
       {children}
     </VoiceMaterialsContext.Provider>
   );

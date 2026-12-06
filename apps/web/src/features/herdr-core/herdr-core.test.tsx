@@ -1079,6 +1079,91 @@ describe("LazyXtermView interactive PTY attach", () => {
     );
     expect(ws1.sent).toHaveLength(0);
   });
+
+  it("stops reconnecting once the server sends a terminal closed frame", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+
+    const client = createHerdrCoreClient({
+      computerId: "comp-1",
+      baseOrigin: "http://127.0.0.1:3000",
+    });
+
+    render(<LazyXtermView address="t1" client={client} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws1 = FakeWebSocket.instances[0]!;
+
+    act(() => {
+      ws1.emitOpen();
+      ws1.emitMessage(
+        JSON.stringify({
+          type: "attached",
+          observe: true,
+          cols: 80,
+          rows: 24,
+        }),
+      );
+    });
+
+    vi.useFakeTimers();
+    act(() => {
+      ws1.emitMessage(JSON.stringify({ type: "closed" }));
+      ws1.close();
+    });
+
+    expect(
+      screen.getByTestId("herdr-xterm-view").querySelector("[data-pty-phase]"),
+    ).toHaveAttribute("data-pty-phase", "closed");
+
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(
+      screen.getByTestId("herdr-xterm-view").querySelector("[data-pty-phase]"),
+    ).toHaveAttribute("data-pty-phase", "closed");
+  });
+
+  it("bounds reconnect attempts when sockets open and close before attaching", async () => {
+    defineGlobalProperty(globalThis, "WebSocket", {
+      configurable: true,
+      value: FakeWebSocket,
+    });
+
+    const client = createHerdrCoreClient({
+      computerId: "comp-1",
+      baseOrigin: "http://127.0.0.1:3000",
+    });
+
+    render(<LazyXtermView address="t1" client={client} />);
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+
+    vi.useFakeTimers();
+    for (let index = 0; index < 6; index += 1) {
+      const current = FakeWebSocket.instances.at(-1)!;
+      act(() => {
+        current.emitOpen();
+        current.close();
+      });
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+    }
+
+    // Initial connection + 5 bounded reconnect attempts, then stops in closed phase.
+    expect(FakeWebSocket.instances).toHaveLength(6);
+    expect(
+      screen.getByTestId("herdr-xterm-view").querySelector("[data-pty-phase]"),
+    ).toHaveAttribute("data-pty-phase", "closed");
+
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(6);
+  });
 });
 
 describe("HerdrCoreCockpitCard Magpie telemetry widget", () => {

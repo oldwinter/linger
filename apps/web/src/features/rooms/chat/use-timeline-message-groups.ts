@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 
 import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 
@@ -19,7 +19,10 @@ export function useTimelineMessageGroups(
       "",
     ),
   );
-  const candidateMessages = timelineMessages(messages);
+  const candidateMessages = useMemo(
+    () => timelineMessages(messages),
+    [messages],
+  );
   const lastMessage = candidateMessages.at(-1);
   // The current Actor's next rows start a group unless their own Message ends
   // the timeline; a Room notice ends any group.
