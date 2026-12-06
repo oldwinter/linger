@@ -110,6 +110,10 @@ func (s *Service) identifyExistingConnection(ctx context.Context, connection Con
 // CreateReauthorization opens a Connect Link for a new upstream account of an
 // expired or failed Connection. The attempt lives on the Connection: its
 // candidate upstream and link until the reauthorization job settles it.
+// External Connect Link creation runs before acquiring the row lock so no
+// database transaction or pool connection is held during provider I/O; any
+// link orphaned by a concurrent state change is enqueued for asynchronous
+// revocation.
 func (s *Service) CreateReauthorization(ctx context.Context, accountID, connectionID string, expectedRevision int64) (Connection, error) {
 	if expectedRevision < 1 {
 		return Connection{}, ErrInvalid
@@ -125,30 +129,94 @@ func (s *Service) CreateReauthorization(ctx context.Context, accountID, connecti
 	if !ok || app.Availability != AppAvailabilityAvailable || !app.SupportsReauthorization {
 		return Connection{}, ErrUnavailable
 	}
+	if connection.Revision != expectedRevision {
+		return Connection{}, ErrStaleRevision
+	}
+	if connection.Status != "expired" && connection.Status != "failed" {
+		return Connection{}, ErrConflict
+	}
+	canReuseCandidate := connection.ReauthorizationUpstreamID != "" &&
+		(connection.ReauthorizationConnectExpiresAt == nil || connection.ReauthorizationConnectExpiresAt.After(time.Now()))
+	if canReuseCandidate {
+		reused, err := s.tryReuseReauthorizationTx(ctx, accountID, connectionID, expectedRevision)
+		if err != nil {
+			return Connection{}, err
+		}
+		if reused {
+			return s.loadConnection(ctx, accountID, connectionID)
+		}
+	}
 	managedConfigID := ""
 	if !app.selfAuthorized {
 		if managedConfigID, err = s.ensureAuthConfig(ctx, connection.Provider); err != nil {
 			return Connection{}, err
 		}
 	}
+	link, err := s.createLink(ctx, accountID, connection.Provider, managedConfigID)
+	if err != nil {
+		return Connection{}, errors.Join(ErrUnavailable, err)
+	}
+	if err = s.commitReauthorizationLink(ctx, accountID, connectionID, connection.Provider, expectedRevision, link); err != nil {
+		s.enqueueOrphanUpstreamCleanup(ctx, accountID, connection.Provider, connectionID, link)
+		return Connection{}, err
+	}
+	return s.loadConnection(ctx, accountID, connectionID)
+}
+
+func (s *Service) tryReuseReauthorizationTx(ctx context.Context, accountID, connectionID string, expectedRevision int64) (bool, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return Connection{}, err
+		return false, err
+	}
+	defer tx.Rollback(ctx)
+	var status, candidate string
+	var revision int64
+	var candidateExpired bool
+	if err = tx.QueryRow(ctx, `SELECT status,revision,coalesce(reauthorization_upstream_id,''),coalesce(reauthorization_connect_expires_at<=now(),false) FROM external_connections WHERE id=$1 AND account_id=$2 FOR UPDATE`, connectionID, accountID).Scan(&status, &revision, &candidate, &candidateExpired); errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrNotFound
+	} else if err != nil {
+		return false, err
+	}
+	if revision != expectedRevision {
+		return false, ErrStaleRevision
+	}
+	if status != "expired" && status != "failed" {
+		return false, ErrConflict
+	}
+	if candidate == "" || candidateExpired {
+		return false, nil
+	}
+	if err = jobs.InsertOrWakeTx(ctx, tx, ReauthorizationArgs{ConnectionID: connectionID}, nil); err != nil {
+		return false, err
+	}
+	if err = s.commitAccountExternalConnectionsChange(ctx, tx, accountID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Service) commitReauthorizationLink(ctx context.Context, accountID, connectionID, expectedProvider string, expectedRevision int64, link composio.Link) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
 	}
 	defer tx.Rollback(ctx)
 	var provider, status, candidate string
 	var revision int64
 	var candidateExpired bool
 	if err = tx.QueryRow(ctx, `SELECT provider,status,revision,coalesce(reauthorization_upstream_id,''),coalesce(reauthorization_connect_expires_at<=now(),false) FROM external_connections WHERE id=$1 AND account_id=$2 FOR UPDATE`, connectionID, accountID).Scan(&provider, &status, &revision, &candidate, &candidateExpired); errors.Is(err, pgx.ErrNoRows) {
-		return Connection{}, ErrNotFound
+		return ErrNotFound
 	} else if err != nil {
-		return Connection{}, err
+		return err
+	}
+	if provider != expectedProvider {
+		return ErrConflict
 	}
 	if revision != expectedRevision {
-		return Connection{}, ErrStaleRevision
+		return ErrStaleRevision
 	}
 	if status != "expired" && status != "failed" {
-		return Connection{}, ErrConflict
+		return ErrConflict
 	}
 	// A reauthorization whose Connect Link expired is replaced; one still in
 	// progress is reused, and its job is queued again in case it was lost.
@@ -157,31 +225,30 @@ func (s *Service) CreateReauthorization(ctx context.Context, accountID, connecti
 	// the status.
 	if candidateExpired {
 		if _, err = s.endReauthorizationTx(ctx, tx, connectionID, candidate, "connect_link_expired", false); err != nil {
-			return Connection{}, err
+			return err
 		}
 		candidate = ""
 	}
 	if candidate != "" {
 		if err = jobs.InsertOrWakeTx(ctx, tx, ReauthorizationArgs{ConnectionID: connectionID}, nil); err != nil {
-			return Connection{}, err
+			return err
+		}
+		if err = s.recordAndEnqueueOrphanRevokeTx(ctx, tx, accountID, provider, connectionID, link); err != nil {
+			return err
 		}
 	} else {
-		link, err := s.createLinkInTx(ctx, tx, accountID, provider, managedConfigID)
-		if err != nil {
-			return Connection{}, errors.Join(ErrUnavailable, err)
+		if err = s.recordUpstreamTx(ctx, tx, accountID, provider, link); err != nil {
+			return mapDatabaseError(err)
 		}
 		if _, err = tx.Exec(ctx, `UPDATE external_connections SET reauthorization_upstream_id=$2,reauthorization_connect_url=$3,reauthorization_connect_expires_at=$4,reauthorization_error_code=NULL,updated_at=now() WHERE id=$1`, connectionID, link.ConnectedAccountID, link.RedirectURL, link.ExpiresAt); err != nil {
-			return Connection{}, mapDatabaseError(err)
+			return mapDatabaseError(err)
 		}
 		// The user is only now opening the Connect Link; a returning popup checks sooner.
 		if err = jobs.InsertTx(ctx, tx, ReauthorizationArgs{ConnectionID: connectionID}, &river.InsertOpts{ScheduledAt: time.Now().Add(connectingPoll)}); err != nil {
-			return Connection{}, err
+			return err
 		}
 	}
-	if err = s.commitAccountExternalConnectionsChange(ctx, tx, accountID); err != nil {
-		return Connection{}, err
-	}
-	return s.loadConnection(ctx, accountID, connectionID)
+	return s.commitAccountExternalConnectionsChange(ctx, tx, accountID)
 }
 
 // ReauthorizationArgs names the Connection whose reauthorization is in
@@ -334,6 +401,7 @@ func (s *Service) reconcileOneReauthorization(ctx context.Context, connectionID 
 			}
 		}
 		s.logger.Warn("external connection reauthorization failed", args...)
+		check.release()
 		// Only the candidate's upstream is revoked; the Connection keeps its own.
 		return s.commitAccountExternalConnectionsMutation(ctx, accountID, func(tx pgx.Tx) (bool, error) {
 			return s.endReauthorizationTx(ctx, tx, connectionID, candidateUpstream, code, false)
@@ -345,6 +413,7 @@ func (s *Service) reconcileOneReauthorization(ctx context.Context, connectionID 
 	if err != nil {
 		errorCode, _, failConnection := connectionIdentityFailurePolicy(provider, err)
 		if failConnection {
+			check.release()
 			if mutationErr := s.commitAccountExternalConnectionsMutation(ctx, accountID, func(tx pgx.Tx) (bool, error) {
 				return s.endReauthorizationTx(ctx, tx, connectionID, candidateUpstream, errorCode, false)
 			}); mutationErr != nil {
@@ -356,6 +425,7 @@ func (s *Service) reconcileOneReauthorization(ctx context.Context, connectionID 
 		check.failed("identity_refresh", err)
 		return err
 	}
+	check.release()
 	duplicateID, duplicateErr := s.duplicatePrincipalConnection(ctx, accountID, provider, principal, connectionID)
 	if duplicateErr != nil {
 		return duplicateErr

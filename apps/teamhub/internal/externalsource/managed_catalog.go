@@ -34,13 +34,22 @@ type managedCatalog struct {
 	keyFromEnvironment bool
 	keyBox             *secretbox.Box
 	// authConfigs caches each toolkit's auth config ID for the current key;
-	// authLocks serialize the find-or-create of one toolkit. A key change
-	// clears the cache and bumps authKeyGeneration, so a lookup that started
-	// with the previous key is not cached.
+	// authFlights deduplicate concurrent find-or-create calls per toolkit while
+	// respecting caller cancellation and holding no database connection. A key
+	// change clears the cache and bumps authKeyGeneration, so a lookup that
+	// started with the previous key is not cached.
 	authMu            sync.Mutex
 	authConfigs       map[string]string
-	authLocks         map[string]*sync.Mutex
+	authFlights       map[string]*authConfigFlight
 	authKeyGeneration int
+}
+
+type authConfigFlight struct {
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	id      string
+	err     error
 }
 
 // ConfigureManagedApps runs before workers start. Without it, or while the
@@ -53,7 +62,7 @@ func (s *Service) ConfigureManagedApps(ctx context.Context, client *composio.Cli
 	}
 	s.managed = &managedCatalog{
 		client: client, keyFromEnvironment: client.Configured(), keyBox: keyBox,
-		authConfigs: map[string]string{}, authLocks: map[string]*sync.Mutex{},
+		authConfigs: map[string]string{}, authFlights: map[string]*authConfigFlight{},
 	}
 	client.SetConnectionAuthority(s.resolveUpstreamBinding)
 	// TeamHub runs as a single instance, so the instance that saves a key
@@ -78,93 +87,97 @@ func (s *Service) resolveUpstreamBinding(ctx context.Context, upstreamID string)
 }
 
 // ensureAuthConfig returns the auth config every connection of appKey uses,
-// finding it in Composio by its stable name or creating it on first use. The
-// ID is cached only in this process; replicas serialize the lookup through an
-// advisory lock, so they create it once. A create whose result is unknown is not
-// cached: the next call finds it by name, or creates it again, which at worst
-// leaves an unused duplicate in Composio.
+// finding it in Composio by its stable name or creating it on first use.
+// Concurrent lookups for the same toolkit share one in-flight call without
+// holding a database connection, and each waiter honors ctx.Done(). A create
+// whose result is unknown is not cached: the next call finds it by name, or
+// creates it again, which at worst leaves an unused duplicate in Composio.
 func (s *Service) ensureAuthConfig(ctx context.Context, appKey string) (string, error) {
 	toolkit := toolkitForApp(appKey)
 	scheme, managed := appAuth(appKey)
 	catalog := s.managed
 	catalog.authMu.Lock()
-	id, lock := catalog.authConfigs[toolkit], catalog.authLocks[toolkit]
-	if lock == nil {
-		lock = &sync.Mutex{}
-		catalog.authLocks[toolkit] = lock
-	}
-	catalog.authMu.Unlock()
-	if id != "" {
+	if id := catalog.authConfigs[toolkit]; id != "" {
+		catalog.authMu.Unlock()
 		return id, nil
 	}
-	lock.Lock()
-	defer lock.Unlock()
-	catalog.authMu.Lock()
-	id, generation := catalog.authConfigs[toolkit], catalog.authKeyGeneration
-	catalog.authMu.Unlock()
-	if id != "" {
-		return id, nil
+	if err := ctx.Err(); err != nil {
+		catalog.authMu.Unlock()
+		return "", err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	var remote composio.AuthConfig
-	// Another TeamHub replica may find or create the same auth config, so the
-	// lookup is serialized across processes and the second one finds it.
-	err := s.withManagedLock(ctx, "auth:"+toolkit, func() error {
-		name := catalog.client.AuthConfigName(toolkit, scheme)
-		var found bool
-		var err error
-		if remote, found, err = catalog.client.FindAuthConfig(ctx, toolkit, name, scheme, managed); err != nil || found {
-			return err
-		}
-		if remote, err = catalog.client.CreateAuthConfig(ctx, toolkit, name, scheme, managed); err != nil {
-			// Composio refused the creation outright, so the app is unavailable.
-			if code, ok := composio.ErrorStatus(err); ok && code >= 400 && code < 500 && code != 408 && code != 409 && code != 429 {
-				return errors.Join(ErrUnavailable, err)
+	if catalog.authConfigs == nil {
+		catalog.authConfigs = map[string]string{}
+	}
+	if catalog.authFlights == nil {
+		catalog.authFlights = map[string]*authConfigFlight{}
+	}
+	flight := catalog.authFlights[toolkit]
+	if flight == nil {
+		sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		generation := catalog.authKeyGeneration
+		client := catalog.client
+		flight = &authConfigFlight{done: make(chan struct{}), cancel: cancel}
+		catalog.authFlights[toolkit] = flight
+		go func() {
+			defer cancel()
+			id, err := lookupOrCreateAuthConfig(sharedCtx, client, toolkit, scheme, managed)
+			catalog.authMu.Lock()
+			if err == nil {
+				if generation != catalog.authKeyGeneration {
+					id, err = "", errors.Join(ErrUnavailable, errors.New("the Composio API key changed during the lookup"))
+				} else {
+					catalog.authConfigs[toolkit] = id
+				}
 			}
+			flight.id, flight.err = id, err
+			if catalog.authFlights[toolkit] == flight {
+				delete(catalog.authFlights, toolkit)
+			}
+			close(flight.done)
+			catalog.authMu.Unlock()
+		}()
+	}
+	flight.waiters++
+	catalog.authMu.Unlock()
+
+	defer func() {
+		catalog.authMu.Lock()
+		flight.waiters--
+		if flight.waiters == 0 {
+			if catalog.authFlights[toolkit] == flight {
+				delete(catalog.authFlights, toolkit)
+			}
+			flight.cancel()
 		}
-		return err
-	})
+		catalog.authMu.Unlock()
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-flight.done:
+		return flight.id, flight.err
+	}
+}
+
+func lookupOrCreateAuthConfig(ctx context.Context, client *composio.Client, toolkit, scheme string, managed bool) (string, error) {
+	name := client.AuthConfigName(toolkit, scheme)
+	remote, found, err := client.FindAuthConfig(ctx, toolkit, name, scheme, managed)
 	if err != nil {
 		return "", err
 	}
-	catalog.authMu.Lock()
-	defer catalog.authMu.Unlock()
-	if generation != catalog.authKeyGeneration {
-		return "", errors.Join(ErrUnavailable, errors.New("the Composio API key changed during the lookup"))
+	if found {
+		return remote.ID, nil
 	}
-	catalog.authConfigs[toolkit] = remote.ID
-	return remote.ID, nil
-}
-
-// withManagedLock runs run under a PostgreSQL advisory lock named key, held on
-// one pooled connection for the duration of run.
-func (s *Service) withManagedLock(ctx context.Context, key string, run func() error) error {
-	if s.pool == nil {
-		return run()
-	}
-	conn, err := s.pool.Acquire(ctx)
+	remote, err = client.CreateAuthConfig(ctx, toolkit, name, scheme, managed)
 	if err != nil {
-		return err
-	}
-	key = "managed-app:" + key
-	if _, err = conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1,0))`, key); err != nil {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = conn.Hijack().Close(closeCtx)
-		return err
-	}
-	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		var unlocked bool
-		if err := conn.QueryRow(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1,0))`, key).Scan(&unlocked); err != nil || !unlocked {
-			_ = conn.Hijack().Close(unlockCtx)
-			return
+		// Composio refused the creation outright, so the app is unavailable.
+		if code, ok := composio.ErrorStatus(err); ok && code >= 400 && code < 500 && code != 408 && code != 409 && code != 429 {
+			return "", errors.Join(ErrUnavailable, err)
 		}
-		conn.Release()
-	}()
-	return run()
+		return "", err
+	}
+	return remote.ID, nil
 }
 
 // setManagedKey switches the client to key. Auth config IDs found with the
@@ -173,17 +186,18 @@ func (s *Service) setManagedKey(key string) {
 	s.managed.client.SetAPIKey(key)
 	s.managed.authMu.Lock()
 	s.managed.authConfigs = map[string]string{}
+	s.managed.authFlights = map[string]*authConfigFlight{}
 	s.managed.authKeyGeneration++
 	s.managed.authMu.Unlock()
 }
 
-func (s *Service) createManagedLinkInTx(ctx context.Context, tx pgx.Tx, accountID, toolkit, configID string) (composio.Link, error) {
-	link, err := s.managed.client.CreateConnectionLink(ctx, configID, accountID)
-	if err != nil {
-		return composio.Link{}, err
-	}
-	_, err = tx.Exec(ctx, `INSERT INTO external_connection_upstreams(upstream_id,account_id,user_id,toolkit_slug,auth_config_id) VALUES($1,$2,$3,$4,$5)`, link.ConnectedAccountID, accountID, s.managed.client.UserIDForAccount(accountID), toolkit, configID)
-	return link, err
+func (s *Service) createManagedLink(ctx context.Context, accountID, configID string) (composio.Link, error) {
+	return s.managed.client.CreateConnectionLink(ctx, configID, accountID)
+}
+
+func (s *Service) recordManagedUpstreamTx(ctx context.Context, tx pgx.Tx, accountID, toolkit string, link composio.Link) error {
+	_, err := tx.Exec(ctx, `INSERT INTO external_connection_upstreams(upstream_id,account_id,user_id,toolkit_slug,auth_config_id) VALUES($1,$2,$3,$4,$5)`, link.ConnectedAccountID, accountID, s.managed.client.UserIDForAccount(accountID), toolkit, link.AuthConfigID)
+	return err
 }
 
 // toolkitForApp maps a curated app key to its Composio toolkit slug.

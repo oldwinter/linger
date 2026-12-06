@@ -1,12 +1,15 @@
 package externalsource
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 )
@@ -132,5 +135,128 @@ func TestAuthConfigFoundBeforeAKeyChangeIsNotCached(t *testing.T) {
 	fake.onCreate = nil
 	if id, err := service.ensureAuthConfig(t.Context(), "gmail"); err != nil || id != "ac_gmail" || fake.finds.Load() != 2 {
 		t.Fatalf("the next lookup must look again: id=%q err=%v finds=%d", id, err, fake.finds.Load())
+	}
+}
+
+func TestAuthConfigWaiterHonorsContextCancellationAndCancelsOrphanFlight(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	canceled := make(chan struct{}, 2)
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v3.1/auth_configs" && r.Method == http.MethodGet {
+			hits.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []any{map[string]any{
+						"id": "ac_gmail", "name": r.URL.Query().Get("search"), "auth_scheme": "OAUTH2",
+						"is_composio_managed": true, "status": "ENABLED", "toolkit": map[string]any{"slug": "gmail"},
+					}},
+					"next_cursor": "",
+				})
+			case <-r.Context().Done():
+				select {
+				case canceled <- struct{}{}:
+				default:
+				}
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(server.Close)
+	client, err := composio.New(composio.Config{APIKey: "test-key", EnvironmentKey: "test", BaseURL: server.URL, HTTPClient: server.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := New(nil, nil)
+	if err := service.ConfigureManagedApps(t.Context(), client, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Waiter 1 starts the flight; waiter 2 joins and cancels early without
+	// blocking on an uncancellable mutex or aborting waiter 1.
+	firstDone := make(chan error, 1)
+	var firstID string
+	go func() {
+		id, err := service.ensureAuthConfig(t.Context(), "gmail")
+		firstID = id
+		firstDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first lookup did not start")
+	}
+
+	waiterCtx, cancelWaiter := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancelWaiter()
+	if _, err := service.ensureAuthConfig(waiterCtx, "gmail"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("canceled waiter err=%v want DeadlineExceeded", err)
+	}
+
+	close(release)
+	if err := <-firstDone; err != nil || firstID != "ac_gmail" {
+		t.Fatalf("first waiter id=%q err=%v want ac_gmail", firstID, err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("shared flight issued %d requests want 1", hits.Load())
+	}
+
+	// Canceling the sole waiter must abort the upstream HTTP request as well.
+	release = make(chan struct{})
+	service.setManagedKey("second-key")
+	soleCtx, cancelSole := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancelSole()
+	if _, err := service.ensureAuthConfig(soleCtx, "gmail"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("sole canceled waiter err=%v want DeadlineExceeded", err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("abandoned auth config flight did not cancel upstream HTTP request")
+	}
+}
+
+func TestBeginConnectionCheckUsesInProcessLockWithoutPool(t *testing.T) {
+	service := &Service{}
+	connA := Connection{ID: "conn_a", Provider: "gmail", UpstreamConnectionID: "up_a"}
+	connB := Connection{ID: "conn_b", Provider: "gmail", UpstreamConnectionID: "up_b"}
+
+	_, checkA, err := service.beginConnectionCheck(t.Context(), connA, 1)
+	if err != nil {
+		t.Fatalf("begin checkA: %v", err)
+	}
+	// Distinct upstream proceeds concurrently with nil pool.
+	_, checkB, err := service.beginConnectionCheck(t.Context(), connB, 1)
+	if err != nil {
+		t.Fatalf("begin checkB: %v", err)
+	}
+	// Duplicate upstream defers immediately without touching a pool.
+	var deferred *connectionCheckDeferred
+	if _, _, err := service.beginConnectionCheck(t.Context(), connA, 1); !errors.As(err, &deferred) {
+		t.Fatalf("duplicate checkA err=%v want connectionCheckDeferred", err)
+	}
+	// Release is idempotent and lets the next check proceed.
+	checkA.release()
+	checkA.release()
+	_, checkA2, err := service.beginConnectionCheck(t.Context(), connA, 2)
+	if err != nil {
+		t.Fatalf("re-acquire checkA after release: %v", err)
+	}
+	var resErr error
+	checkA2.finish(&resErr)
+	checkB.finish(&resErr)
+
+	service.connectionChecksMu.Lock()
+	remaining := len(service.connectionChecks)
+	service.connectionChecksMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("connectionChecks leaked %d entries", remaining)
 	}
 }
