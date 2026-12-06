@@ -301,4 +301,39 @@ describe("WikiReportStream", () => {
       screen.queryByRole("region", { name: "Daily report heatmap" }),
     ).toBeNull();
   });
+
+  it("clears the report search with Escape and the inline clear button", () => {
+    render(
+      <WikiReportStream
+        granularity="day"
+        moments={new Map()}
+        onGranularityChange={vi.fn()}
+        onSelectReport={vi.fn()}
+        pages={[]}
+        tenantId="tenant-northstar"
+      />,
+      {
+        wrapper: createWrapper([
+          makeEntry("2026-12-02", "daily", "Alpha milestone shipped."),
+          makeEntry("2026-11-10", "daily", "Beta review notes."),
+        ]),
+      },
+    );
+
+    const search = screen.getByRole("searchbox", {
+      name: "Search daily reports",
+    });
+    fireEvent.change(search, { target: { value: "beta" } });
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(search).toHaveValue("");
+    expect(
+      screen.getByRole("region", { name: "Daily report heatmap" }),
+    ).toBeVisible();
+
+    fireEvent.change(search, { target: { value: "alpha" } });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Clear daily report search" }),
+    );
+    expect(search).toHaveValue("");
+  });
 });

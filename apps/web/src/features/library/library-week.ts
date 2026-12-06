@@ -1,4 +1,7 @@
 import { formatMeetingDay } from "@/features/memory/meetings-calendar";
+import { type Translate, formatLocale, translate } from "@/i18n/language";
+
+import { librarySubpagesMessages as m } from "./library-subpages.messages";
 
 export interface LibraryWeekFile {
   date: string;
@@ -23,7 +26,11 @@ export function weekDates(today: string) {
   });
 }
 
-export function describeLibraryWeek(files: readonly LibraryWeekFile[]) {
+export function describeLibraryWeek(
+  files: readonly LibraryWeekFile[],
+  t: Translate = translate,
+  locale: string = formatLocale(),
+) {
   const byDay = new Map<string, LibraryWeekFile[]>();
   for (const file of files) {
     const day = byDay.get(file.date) ?? [];
@@ -37,12 +44,12 @@ export function describeLibraryWeek(files: readonly LibraryWeekFile[]) {
       files: [...items].sort((left, right) =>
         left.title.localeCompare(right.title),
       ),
-      label: formatMeetingDay(date),
+      label: formatMeetingDay(date, locale),
     }));
   if (files.length === 0) {
     return {
       days,
-      summary: "The library was quiet this week.",
+      summary: t(m.weekQuiet),
     };
   }
   const fullest = [...days].sort(
@@ -52,7 +59,13 @@ export function describeLibraryWeek(files: readonly LibraryWeekFile[]) {
   )[0]!;
   const summary =
     files.length === 1
-      ? `1 file changed, on ${formatMeetingDay(files[0]!.date)}.`
-      : `${files.length} files changed. ${fullest.label} held the most, with ${fullest.files.length}.`;
+      ? t(m.weekOneFileChanged, {
+          day: formatMeetingDay(files[0]!.date, locale),
+        })
+      : t(m.weekFilesChanged, {
+          count: files.length,
+          day: fullest.label,
+          most: fullest.files.length,
+        });
   return { days, summary };
 }

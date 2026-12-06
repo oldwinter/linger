@@ -14,10 +14,10 @@ interface DailyReportParts {
   next: string;
 }
 
-export function formatReportDay(day: string): string {
+export function formatReportDay(day: string, locale = formatLocale()): string {
   const parsed = Date.parse(`${day}T00:00:00Z`);
   return Number.isFinite(parsed)
-    ? new Intl.DateTimeFormat(formatLocale(), {
+    ? new Intl.DateTimeFormat(locale, {
         weekday: "short",
         month: "short",
         day: "numeric",

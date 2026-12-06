@@ -4,6 +4,7 @@ import {
   Delete02Icon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { StatusPill } from "@/components/ui/status-pill";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -91,6 +92,7 @@ function shiftDate(date: string, days: number) {
  */
 export function MeetingsPanel({ tenantId }: { tenantId: string }) {
   const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const meetings = useMeetings(tenantId);
   const voice = useOptionalVoiceControl();
   const liveLine = liveMeetingLine({
@@ -137,8 +139,8 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
     return {
       date,
       count: byDate.get(date)?.length ?? 0,
-      weekday: formatMeetingWeekday(date),
-      label: formatMeetingMonthDay(date),
+      weekday: formatMeetingWeekday(date, locale),
+      label: formatMeetingMonthDay(date, locale),
     };
   });
   const selected = chosen ?? (byDate.has(today) ? today : (latest ?? today));
@@ -152,7 +154,7 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
       items: needle
         ? items.filter((item) =>
             // "meeting" finds every entry whatever the language on screen.
-            `meeting ${meetingName(item)} ${formatMeetingWhen(date, item.time, t)} ${item.recordingFilename} ${item.title ?? ""} ${item.customTitle ?? ""} ${item.summary ?? ""} ${date} ${item.time} ${formatMeetingDay(date)}`
+            `meeting ${meetingName(item)} ${formatMeetingWhen(date, item.time, t, locale)} ${item.recordingFilename} ${item.title ?? ""} ${item.customTitle ?? ""} ${item.summary ?? ""} ${date} ${item.time} ${formatMeetingDay(date, locale)}`
               .toLowerCase()
               .includes(needle),
           )
@@ -167,7 +169,7 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
     return (
       meeting.title ??
       t(m.meetingNamed, {
-        when: formatMeetingWhen(meeting.date, meeting.time, t),
+        when: formatMeetingWhen(meeting.date, meeting.time, t, locale),
       })
     );
   }
@@ -189,7 +191,7 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
     setTip({
       text: t(m.dayCountTip, {
         count: day.count,
-        date: formatMeetingDay(day.date),
+        date: formatMeetingDay(day.date, locale),
       }),
       x: box.left + box.width / 2,
       y: box.top,
@@ -246,24 +248,26 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
             </button>
           ))}
         </div>
-        <Link
-          className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          to={dayShapePath(tenantId, today)}
-        >
-          {t(m.shapeOfToday)}
-        </Link>
-        <Link
-          className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          to={weekMemoryPath(tenantId)}
-        >
-          {t(m.weekInMemory)}
-        </Link>
-        <Link
-          className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          to={upNextPath(tenantId)}
-        >
-          {t(m.upNext)}
-        </Link>
+        <nav className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+          <Link
+            className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            to={dayShapePath(tenantId, today)}
+          >
+            {t(m.shapeOfToday)}
+          </Link>
+          <Link
+            className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            to={weekMemoryPath(tenantId)}
+          >
+            {t(m.weekInMemory)}
+          </Link>
+          <Link
+            className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            to={upNextPath(tenantId)}
+          >
+            {t(m.upNext)}
+          </Link>
+        </nav>
       </div>
       <div>
         {meetings.isPending ? (
@@ -272,28 +276,32 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
             {t(m.loading)}
           </p>
         ) : meetings.isError ? (
-          <p role="alert" className="text-sm text-app-danger">
-            {t(m.couldNotLoad)}{" "}
-            <button type="button" onClick={() => void meetings.refetch()}>
+          <div className="flex flex-col items-start gap-2" role="alert">
+            <p className="text-sm text-app-danger">{t(m.couldNotLoad)}</p>
+            <Button
+              onClick={() => void meetings.refetch()}
+              size="compact"
+              tone="secondary"
+            >
               {t(commonMessages.retry)}
-            </button>
-          </p>
+            </Button>
+          </div>
         ) : (
           <div className="flex w-full flex-col gap-4">
             {range === "today" ? null : (
               <section
                 aria-label={t(m.calendar)}
-                className="rounded-xl border border-border bg-card p-4 md:p-5"
+                className="rounded-xl border border-border bg-card p-3 sm:p-4 md:p-5"
               >
                 {recentOnly ? (
                   // The past seven days as the same gray squares, one per day,
                   // large enough to carry their weekday, date, and count.
-                  <div className="mx-auto grid max-w-2xl grid-cols-7 gap-2 text-[12px] text-app-muted sm:gap-3">
+                  <div className="mx-auto grid max-w-2xl grid-cols-7 gap-1 text-[9.5px] tracking-tight text-app-muted sm:gap-3 sm:text-[12px] sm:tracking-normal">
                     {recentDays.map((day) => {
                       const level = meetingLevel(day.count);
                       return (
                         <div
-                          className="flex min-w-0 flex-col items-center gap-1.5"
+                          className="flex min-w-0 flex-col items-center gap-1 sm:gap-1.5"
                           key={day.date}
                         >
                           <button
@@ -302,7 +310,7 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                               date: day.date,
                             })}
                             aria-pressed={day.date === selected}
-                            className={`meeting-calendar-cell flex aspect-square w-full items-center justify-center rounded-lg text-[15px] font-semibold tabular-nums transition-colors hover:outline hover:outline-1 hover:outline-app-ink/40 ${levelClass[level]} ${level >= 3 ? "text-app-surface" : "text-app-ink"} ${day.date === today ? "meeting-today" : ""} ${day.date === selected ? "ring-2 ring-app-ink ring-offset-2 ring-offset-app-surface" : ""}`}
+                            className={`meeting-calendar-cell flex aspect-square w-full items-center justify-center rounded-lg text-[14px] font-semibold tabular-nums transition-colors hover:outline hover:outline-1 hover:outline-app-ink/40 sm:text-[15px] ${levelClass[level]} ${level >= 3 ? "text-app-surface" : "text-app-ink"} ${day.date === today ? "meeting-today" : ""} ${day.date === selected ? "ring-2 ring-app-ink ring-offset-2 ring-offset-app-surface" : ""}`}
                             onClick={() => {
                               setChosen(day.date);
                               setCollapsed((current) => {
@@ -319,11 +327,13 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                           >
                             {day.count || ""}
                           </button>
-                          <span className="text-center leading-4">
-                            <span className="block font-medium text-app-ink">
+                          <span className="w-full text-center leading-3.5 sm:leading-4">
+                            <span className="block truncate font-medium text-app-ink">
                               {day.date === today ? t(m.today) : day.weekday}
                             </span>
-                            {day.label}
+                            <span className="block whitespace-nowrap tabular-nums">
+                              {day.label}
+                            </span>
                           </span>
                         </div>
                       );
@@ -401,7 +411,18 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                   <span
                     aria-hidden="true"
                     className="meeting-tip"
-                    style={{ left: tip.x, top: tip.y }}
+                    style={{
+                      left: Math.max(
+                        84,
+                        Math.min(
+                          typeof window === "undefined"
+                            ? tip.x
+                            : window.innerWidth - 84,
+                          tip.x,
+                        ),
+                      ),
+                      top: tip.y,
+                    }}
                   >
                     {tip.text}
                   </span>
@@ -454,14 +475,14 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
               </div>
               {chosen && !byDate.has(chosen) && !needle ? (
                 <p className="px-4 py-2.5 text-sm text-app-muted md:px-5">
-                  {t(m.noneOnDay, { day: formatMeetingDay(chosen) })}
+                  {t(m.noneOnDay, { day: formatMeetingDay(chosen, locale) })}
                 </p>
               ) : null}
               {liveLine && !needle ? <LiveMeetingNow line={liveLine} /> : null}
               {days.length ? (
                 <div>
                   {days.map((day) => {
-                    const together = meetingsRanTogether(day.items);
+                    const together = meetingsRanTogether(day.items, t, locale);
                     return (
                       <section
                         aria-label={t(m.meetingsOn, { date: day.date })}
@@ -488,9 +509,9 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                           >
                             {day.date === today
                               ? t(m.dayToday, {
-                                  day: formatMeetingDay(day.date),
+                                  day: formatMeetingDay(day.date, locale),
                                 })
-                              : formatMeetingDay(day.date)}
+                              : formatMeetingDay(day.date, locale)}
                             <Icon
                               icon={ArrowDown01Icon}
                               size={14}
@@ -502,8 +523,8 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                         </h3>
                         <ul className="pb-2" hidden={collapsed.has(day.date)}>
                           {together ? (
-                            <li className="px-4 py-2 text-sm text-foreground md:px-5">
-                              {meetingsRanTogetherText(together)}
+                            <li className="mb-1.5 rounded-lg border border-border/70 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                              {meetingsRanTogetherText(together, t)}
                             </li>
                           ) : null}
                           {day.items.map((meeting) => {
@@ -517,21 +538,23 @@ export function MeetingsPanel({ tenantId }: { tenantId: string }) {
                               .join(" · ");
                             return (
                               <li
-                                className="group flex items-center gap-3 transition-colors duration-300 hover:bg-muted/70"
+                                className="group flex min-w-0 items-center gap-3 transition-colors duration-300 hover:bg-muted/70"
                                 key={meeting.id}
                               >
                                 <Link
-                                  className="flex min-w-0 flex-1 items-baseline gap-2 py-2 text-sm text-app-ink"
+                                  className="flex min-w-0 flex-1 flex-col gap-0.5 py-2 text-sm text-app-ink sm:flex-row sm:items-baseline sm:gap-2"
                                   title={
                                     meeting.title
-                                      ? `${meeting.title} · ${formatMeetingWhen(meeting.date, meeting.time, t)}`
+                                      ? `${meeting.title} · ${formatMeetingWhen(meeting.date, meeting.time, t, locale)}`
                                       : undefined
                                   }
                                   to={to}
                                 >
-                                  <span className="shrink-0">{name}</span>
+                                  <span className="min-w-0 truncate sm:max-w-[55%] sm:shrink-0">
+                                    {name}
+                                  </span>
                                   {detail ? (
-                                    <span className="min-w-0 truncate text-app-muted">
+                                    <span className="min-w-0 truncate text-xs text-app-muted sm:flex-1 sm:text-sm">
                                       {detail}
                                     </span>
                                   ) : null}

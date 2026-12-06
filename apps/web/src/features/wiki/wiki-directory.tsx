@@ -12,6 +12,7 @@ import {
   UserGroupIcon,
   UserIcon,
 } from "@hugeicons/core-free-icons";
+import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { showToast } from "@/components/ui/toast-store";
 import { isShortcutKeyEvent } from "@/lib/keyboard-shortcut";
@@ -241,7 +242,7 @@ export function WikiDirectory({
           {collection ? (
             <button
               aria-label={t(m.backToWiki)}
-              className="flex size-8 max-sm:size-11 shrink-0 items-center justify-center rounded-md text-app-muted hover:bg-app-hover focus-visible:ring-2 focus-visible:ring-app-focus"
+              className="flex size-8 max-sm:size-11 shrink-0 items-center justify-center rounded-md text-app-muted hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
               onClick={() => {
                 setAnimateNavigation(true);
                 setLocked(null);
@@ -395,11 +396,18 @@ export function WikiDirectory({
                 {t(m.loadingDocuments)}
               </p>
             ) : documents.error ? (
-              <div role="alert" className="px-2 py-2 text-sm text-app-danger">
-                {documents.error.message}
-                <button onClick={() => void documents.refetch()} type="button">
+              <div
+                role="alert"
+                className="flex flex-col items-start gap-2 px-2 py-2 text-sm text-app-danger"
+              >
+                <p>{documents.error.message}</p>
+                <Button
+                  onClick={() => void documents.refetch()}
+                  size="compact"
+                  tone="secondary"
+                >
                   {t(m.retryWiki)}
-                </button>
+                </Button>
               </div>
             ) : pages.length === 0 &&
               newPages.length === 0 &&

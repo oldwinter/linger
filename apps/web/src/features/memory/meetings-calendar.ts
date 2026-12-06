@@ -178,9 +178,10 @@ export function formatMeetingWhen(
   date: string,
   time: string,
   t: Translate = translate,
+  locale: string = formatLocale(),
 ) {
   return t(m.whenFormat, {
-    day: formatMeetingMonthDay(date),
+    day: formatMeetingMonthDay(date, locale),
     time: time.slice(0, 5),
   });
 }

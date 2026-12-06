@@ -344,16 +344,23 @@ export function WikiGraphDailyPanel({
       {copyNotice || sentReport || sendRefused ? (
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-4 py-1.5 text-xs">
           {copyNotice === "copied" ? (
-            <span role="status">{t(commonMessages.copied)}</span>
+            <span className="text-app-muted" role="status">
+              {t(commonMessages.copied)}
+            </span>
           ) : null}
           {copyNotice === "failed" ? (
-            <span role="alert">{t(m.copyFailedSelectReport)}</span>
+            <span className="text-app-danger" role="alert">
+              {t(m.copyFailedSelectReport)}
+            </span>
           ) : null}
           {sentReport ? (
-            <span role="status" className="inline-flex items-center gap-1">
+            <span
+              className="inline-flex items-center gap-1 text-app-muted"
+              role="status"
+            >
               {t(m.sentToRoom, { room: sentReport.roomName })}
               <Link
-                className="underline underline-offset-2"
+                className="text-foreground underline underline-offset-2"
                 to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(sentReport.roomId)}/chat?message=${encodeURIComponent(sentReport.messageId)}`}
               >
                 {t(m.openMessage)}
@@ -361,7 +368,7 @@ export function WikiGraphDailyPanel({
             </span>
           ) : null}
           {sendRefused ? (
-            <span role="alert">
+            <span className="text-app-danger" role="alert">
               {send.error?.message || t(m.reportCouldNotBeSent)}
             </span>
           ) : null}

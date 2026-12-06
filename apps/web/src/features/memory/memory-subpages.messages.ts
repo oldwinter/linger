@@ -75,6 +75,14 @@ export const memorySubpagesMessages = defineMessages("memorySubpages", {
   dayShapeSubtitle:
     "Open stretches and the meetings that sit in them. The hours run from 08:00 through 19:00, and widen when a meeting falls outside.",
   loadingDay: "Loading the day.",
+  openHours: { one: "{count} hour", other: "{count} hours" },
+  openMinutes: { one: "{count} min", other: "{count} min" },
+  openStretch: "{duration} open",
+  dayIsOpen: "The day is open.",
+  oneMeetingDay: "One meeting, at {time}. The rest of the day is open.",
+  meetingsSitClose: "{count} meetings. They sit close together.",
+  meetingsLongestOpen:
+    "{count} meetings. The longest open stretch is {duration}, from {from} to {to}.",
 
   // Week memory page.
   whatChangedThisWeek: "What changed this week",
@@ -84,6 +92,27 @@ export const memorySubpagesMessages = defineMessages("memorySubpages", {
   loadingWeek: "Loading the week.",
   weekLoadFailed: "The week could not be loaded.",
   daysWithMemory: "Days with memory",
+  weekStillOpen: "This week is still open. No meetings, dailies, or notes yet.",
+  weekNoMeetings: "No meetings.",
+  weekMetOnce: "You met once, on {day}.",
+  weekMetTimes: "You met {count} times.",
+  weekFullestDay: {
+    one: "{day} was the fullest, with {count} meeting.",
+    other: "{day} was the fullest, with {count} meetings.",
+  },
+  weekNoDaily: "No daily was written.",
+  weekDailyDays: {
+    one: "A daily was written on {count} day.",
+    other: "A daily was written on {count} days.",
+  },
+  weekNoNotes: "No notes were kept.",
+  weekNoteDays: {
+    one: "You kept a note on {count} day.",
+    other: "You kept a note on {count} days.",
+  },
+  weekDayMeetingCount: { one: "{count} meeting", other: "{count} meetings" },
+  weekDayDaily: "a daily",
+  weekDayNote: "a note",
 
   // Up next page.
   upNextTitle: "Up next",
@@ -91,6 +120,16 @@ export const memorySubpagesMessages = defineMessages("memorySubpages", {
   checkingClock: "Checking the clock.",
   clockLoadFailed: "The clock could not be read.",
   openThisMeeting: "Open this meeting",
+  startsNow: "It starts now.",
+  startsInDuration: "It starts in {duration}.",
+  countdownHours: { one: "{count} hour", other: "{count} hours" },
+  countdownMinutes: { one: "{count} minute", other: "{count} minutes" },
+  clockClear: "The clock is clear.",
+  noMeetingComingUp: "No meeting is coming up.",
+  startedAWhileAgo: "It started a little while ago.",
+  meetingUnderway: "{label} is underway.",
+  meetingClose: "{label} is close.",
+  meetingNext: "{label} is next.",
 
   // Carry a decision page.
   carryTitle: "Carry a decision",

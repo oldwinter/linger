@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { dayShape, openStretchPhrase, shiftDay } from "./day-shape";
 
 describe("dayShape", () => {
@@ -37,5 +39,29 @@ describe("dayShape", () => {
   it("shifts a calendar day without changing the month math", () => {
     expect(shiftDay("2026-10-01", -1)).toBe("2026-09-30");
     expect(shiftDay("2026-09-30", 1)).toBe("2026-10-01");
+  });
+
+  it("localizes day shape summaries and open stretches in Chinese", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    const words = zhCN.memorySubpages;
+    expect(dayShape([]).summary).toBe(words.dayIsOpen);
+    const stretch90 = `${words.openHours.other.replace("{count}", "1")} ${words.openMinutes.other.replace("{count}", "30")}`;
+    expect(openStretchPhrase(90)).toBe(
+      words.openStretch.replace("{duration}", stretch90),
+    );
+    const stretchLong = `${words.openHours.other.replace("{count}", "8")} ${words.openMinutes.other.replace("{count}", "36")}`;
+    expect(
+      dayShape([
+        { id: "morning", time: "09:05:00" },
+        { id: "afternoon", time: "17:41:02" },
+      ]).summary,
+    ).toBe(
+      words.meetingsLongestOpen
+        .replace("{count}", "2")
+        .replace("{duration}", stretchLong)
+        .replace("{from}", "09:05")
+        .replace("{to}", "17:41"),
+    );
   });
 });

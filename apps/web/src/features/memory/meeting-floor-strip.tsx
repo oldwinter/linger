@@ -1,4 +1,7 @@
+import { useT } from "@/i18n/use-translation";
+
 import { floorSentence, type MeetingFloor } from "./meeting-floor";
+import { meetingsMessages as m } from "./meetings.messages";
 
 const fills = [
   "var(--app-ink)",
@@ -9,7 +12,8 @@ const fills = [
 
 /** The meeting as one strip: each voice, and the quiet between them. */
 export function MeetingFloorStrip({ floor }: { floor: MeetingFloor }) {
-  const sentence = floorSentence(floor);
+  const t = useT();
+  const sentence = floorSentence(floor, t);
   const speakers = floor.shares.map((share) => share.speaker);
   return (
     <figure className="mb-4">
@@ -29,7 +33,7 @@ export function MeetingFloorStrip({ floor }: { floor: MeetingFloor }) {
                     : fills[(speakerIndex + fills.length) % fills.length],
                 width: `${((segment.end - segment.start) / floor.span) * 100}%`,
               }}
-              title={segment.kind === "quiet" ? "Quiet" : segment.speaker}
+              title={segment.kind === "quiet" ? t(m.quiet) : segment.speaker}
             />
           );
         })}

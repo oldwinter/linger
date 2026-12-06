@@ -25,6 +25,38 @@ export const wikiMessages = defineMessages("wiki", {
   topics: "Topics",
   people: "People",
   companies: "Companies",
+  companyCount: {
+    one: "{count} company",
+    other: "{count} companies",
+  },
+  personCount: {
+    one: "{count} person",
+    other: "{count} people",
+  },
+  projectCount: {
+    one: "{count} project",
+    other: "{count} projects",
+  },
+  topicCount: {
+    one: "{count} topic",
+    other: "{count} topics",
+  },
+  filteredCompanyCount: {
+    one: "{shown} of {count} company",
+    other: "{shown} of {count} companies",
+  },
+  filteredPersonCount: {
+    one: "{shown} of {count} person",
+    other: "{shown} of {count} people",
+  },
+  filteredProjectCount: {
+    one: "{shown} of {count} project",
+    other: "{shown} of {count} projects",
+  },
+  filteredTopicCount: {
+    one: "{shown} of {count} topic",
+    other: "{shown} of {count} topics",
+  },
   loadingTimeline: "Loading timeline…",
   collectionUnavailable: "Wiki collection unavailable.",
   searchProjects: "Search projects",
@@ -133,6 +165,7 @@ export const wikiMessages = defineMessages("wiki", {
   generating: "Generating",
 
   // Links between Wiki pages.
+  connections: "Connections",
   linkNotWikiPage: "This link does not point to an available Wiki page.",
   linkCouldNotOpen:
     "This linked Wiki page could not be opened. It may be unavailable or you may no longer have access. Please try again.",

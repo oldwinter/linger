@@ -1,8 +1,10 @@
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import { type Translate, formatLocale, translate } from "@/i18n/language";
 
 import { meetingPath } from "./meeting-routes";
 import { meetingStartMs, meetingWhen } from "./meeting-time";
 import { formatMeetingWhen } from "./meetings-calendar";
+import { memorySubpagesMessages as m } from "./memory-subpages.messages";
 
 export { meetingStartMs };
 
@@ -27,6 +29,8 @@ export function upNextPath(tenantId: string) {
 export function chooseUpNext(
   entries: readonly TeamHubMemoryEntry[],
   now: Date,
+  t: Translate = translate,
+  locale: string = formatLocale(),
 ): UpNextMeeting | undefined {
   const nowMs = now.getTime();
   const timed = entries.flatMap((entry) => {
@@ -36,7 +40,9 @@ export function chooseUpNext(
     return [
       {
         id: entry.id,
-        label: `Meeting · ${formatMeetingWhen(when.date, when.time)}`,
+        label: t(m.meetingHeading, {
+          when: formatMeetingWhen(when.date, when.time, t, locale),
+        }),
         startMs,
       },
     ];
@@ -72,41 +78,49 @@ export function countdownClock(ms: number) {
     : `${pad(minutes)}:${pad(seconds)}`;
 }
 
-export function countdownPhrase(ms: number) {
-  if (ms <= 60_000) return "It starts now.";
+export function countdownPhrase(ms: number, t: Translate = translate) {
+  if (ms <= 60_000) return t(m.startsNow);
   const minutes = Math.ceil(ms / 60_000);
   if (minutes < 60) {
-    return `It starts in ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`;
+    return t(m.startsInDuration, {
+      duration: t(m.countdownMinutes, { count: minutes }),
+    });
   }
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
-  const hourLabel = `${hours} ${hours === 1 ? "hour" : "hours"}`;
-  if (rest === 0) return `It starts in ${hourLabel}.`;
-  return `It starts in ${hourLabel} ${rest} ${rest === 1 ? "minute" : "minutes"}.`;
+  const hourLabel = t(m.countdownHours, { count: hours });
+  if (rest === 0) return t(m.startsInDuration, { duration: hourLabel });
+  return t(m.startsInDuration, {
+    duration: `${hourLabel} ${t(m.countdownMinutes, { count: rest })}`,
+  });
 }
 
-export function describeUpNext(meeting: UpNextMeeting | undefined, now: Date) {
+export function describeUpNext(
+  meeting: UpNextMeeting | undefined,
+  now: Date,
+  t: Translate = translate,
+) {
   if (!meeting) {
     return {
       clock: undefined,
-      detail: "No meeting is coming up.",
-      headline: "The clock is clear.",
+      detail: t(m.noMeetingComingUp),
+      headline: t(m.clockClear),
     };
   }
   if (meeting.phase === "underway") {
     return {
       clock: undefined,
-      detail: "It started a little while ago.",
-      headline: `${meeting.label} is underway.`,
+      detail: t(m.startedAWhileAgo),
+      headline: t(m.meetingUnderway, { label: meeting.label }),
     };
   }
   const ms = meeting.startMs - now.getTime();
   return {
     clock: countdownClock(ms),
-    detail: countdownPhrase(ms),
+    detail: countdownPhrase(ms, t),
     headline:
       meeting.phase === "soon"
-        ? `${meeting.label} is close.`
-        : `${meeting.label} is next.`,
+        ? t(m.meetingClose, { label: meeting.label })
+        : t(m.meetingNext, { label: meeting.label }),
   };
 }

@@ -44,7 +44,7 @@ export function MemoryTimelineTabs({
   return (
     <nav
       aria-label={t(m.timelineViews)}
-      className="inline-flex w-fit items-center gap-1 rounded-xl border border-border bg-muted/60 p-1"
+      className="inline-flex w-fit max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-border bg-muted/60 p-1"
     >
       {items.map((item) => {
         const current = item.id === active;
@@ -52,7 +52,7 @@ export function MemoryTimelineTabs({
           <Link
             aria-current={current ? "page" : undefined}
             className={cn(
-              "inline-flex h-7 items-center rounded-lg px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "inline-flex h-7 shrink-0 items-center rounded-lg px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               current
                 ? "bg-card text-foreground shadow-xs"
                 : "text-muted-foreground hover:bg-app-hover hover:text-foreground",

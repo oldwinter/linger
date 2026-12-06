@@ -1,3 +1,7 @@
+import { type Translate, translate } from "@/i18n/language";
+
+import { memorySubpagesMessages as m } from "./memory-subpages.messages";
+
 /** The clock starts at 08:00 and runs through 19:00 unless a meeting sits outside it. */
 const dayStart = 8 * 60;
 const dayEnd = 19 * 60;
@@ -48,7 +52,10 @@ export function isCalendarDay(value: string) {
  * the open minutes are the gaps around it, so the picture is the day's shape
  * rather than another list of titles.
  */
-export function dayShape(meetings: readonly DayShapeMeeting[]): DayShape {
+export function dayShape(
+  meetings: readonly DayShapeMeeting[],
+  t: Translate = translate,
+): DayShape {
   const points = meetings
     .flatMap((meeting) => {
       const minutes = minutesOf(meeting.time);
@@ -89,34 +96,44 @@ export function dayShape(meetings: readonly DayShapeMeeting[]): DayShape {
     cursor = meeting.minutes;
   }
   if (cursor < end) segments.push(openSegment(cursor, end, "after"));
-  return { segments, summary: shapeSummary(points, segments) };
+  return { segments, summary: shapeSummary(points, segments, t) };
 }
 
-export function openStretchPhrase(minutes: number) {
+function openDurationWords(minutes: number, t: Translate) {
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
-  const hourPart = hours === 0 ? "" : hours === 1 ? "1 hour" : `${hours} hours`;
-  const minutePart = rest === 0 ? "" : rest === 1 ? "1 min" : `${rest} min`;
-  return `${[hourPart, minutePart].filter(Boolean).join(" ")} open`;
+  const hourPart = hours === 0 ? "" : t(m.openHours, { count: hours });
+  const minutePart = rest === 0 ? "" : t(m.openMinutes, { count: rest });
+  return [hourPart, minutePart].filter(Boolean).join(" ");
+}
+
+export function openStretchPhrase(minutes: number, t: Translate = translate) {
+  return t(m.openStretch, { duration: openDurationWords(minutes, t) });
 }
 
 function shapeSummary(
   points: readonly { minutes: number }[],
   segments: readonly DaySegment[],
+  t: Translate,
 ) {
-  if (points.length === 0) return "The day is open.";
+  if (points.length === 0) return t(m.dayIsOpen);
   if (points.length === 1) {
-    return `One meeting, at ${clock(points[0]!.minutes)}. The rest of the day is open.`;
+    return t(m.oneMeetingDay, { time: clock(points[0]!.minutes) });
   }
   const longest = segments
     .filter((segment) => segment.place === "between")
     .reduce<
       DaySegment | undefined
     >((best, segment) => (!best || segment.minutes > best.minutes ? segment : best), undefined);
-  const count = `${points.length} meetings`;
-  if (!longest || longest.minutes < 60)
-    return `${count}. They sit close together.`;
-  return `${count}. The longest open stretch is ${openStretchPhrase(longest.minutes).replace(/ open$/u, "")}, from ${longest.from} to ${longest.to}.`;
+  if (!longest || longest.minutes < 60) {
+    return t(m.meetingsSitClose, { count: points.length });
+  }
+  return t(m.meetingsLongestOpen, {
+    count: points.length,
+    duration: openDurationWords(longest.minutes, t),
+    from: longest.from,
+    to: longest.to,
+  });
 }
 
 function openSegment(

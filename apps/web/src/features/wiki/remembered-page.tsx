@@ -27,7 +27,7 @@ export function RememberedPage() {
     ? previousRememberedRevision(profile.data)
     : undefined;
   const changes = current
-    ? memoryChanges(current.profile, previous?.profile)
+    ? memoryChanges(current.profile, previous?.profile, t)
     : [];
   const sections = groupChanges(changes);
 
@@ -68,46 +68,49 @@ export function RememberedPage() {
                 : t(m.nothingChanged)
               : t(m.firstProfile)}
           </p>
-          {sections.map(([section, items]) => (
-            <section aria-labelledby={sectionId(section)} key={section}>
-              <h2
-                className="text-sm font-medium text-foreground"
-                id={sectionId(section)}
-              >
-                {section}
-              </h2>
-              <ul className="mt-3 flex flex-col gap-3">
-                {items.map((change) => (
-                  <li
-                    className="rounded-2xl border border-border bg-card px-4 py-3 shadow-xs"
-                    key={`${change.kind}-${change.label}`}
-                  >
-                    <p className="text-sm font-medium text-foreground">
-                      {change.kind === "added"
-                        ? t(m.addedLabel, { label: change.label })
-                        : change.kind === "removed"
-                          ? t(m.removedLabel, { label: change.label })
-                          : change.label}
-                    </p>
-                    {change.after ? (
-                      <p className="mt-2 whitespace-pre-wrap text-sm text-foreground">
-                        {change.before
-                          ? t(m.nowValue, { value: change.after })
-                          : change.after}
+          {sections.map(([section, items], index) => {
+            const headingId = sectionId(section, index);
+            return (
+              <section aria-labelledby={headingId} key={section}>
+                <h2
+                  className="text-sm font-medium text-foreground"
+                  id={headingId}
+                >
+                  {section}
+                </h2>
+                <ul className="mt-3 flex flex-col gap-3">
+                  {items.map((change) => (
+                    <li
+                      className="rounded-2xl border border-border bg-card px-4 py-3 shadow-xs"
+                      key={`${change.kind}-${change.label}`}
+                    >
+                      <p className="text-sm font-medium text-foreground">
+                        {change.kind === "added"
+                          ? t(m.addedLabel, { label: change.label })
+                          : change.kind === "removed"
+                            ? t(m.removedLabel, { label: change.label })
+                            : change.label}
                       </p>
-                    ) : null}
-                    {change.before ? (
-                      <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">
-                        {change.after
-                          ? t(m.beforeValue, { value: change.before })
-                          : change.before}
-                      </p>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ))}
+                      {change.after ? (
+                        <p className="mt-2 whitespace-pre-wrap text-sm text-foreground">
+                          {change.before
+                            ? t(m.nowValue, { value: change.after })
+                            : change.after}
+                        </p>
+                      ) : null}
+                      {change.before ? (
+                        <p className="mt-1 whitespace-pre-wrap text-sm text-muted-foreground">
+                          {change.after
+                            ? t(m.beforeValue, { value: change.before })
+                            : change.before}
+                        </p>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            );
+          })}
         </>
       )}
     </LibrarySubpageShell>
@@ -124,6 +127,10 @@ function groupChanges(changes: readonly MemoryChange[]) {
   return groups;
 }
 
-function sectionId(section: string) {
-  return `remembered-${section.toLowerCase().replace(/[^a-z0-9]+/gu, "-")}`;
+function sectionId(section: string, index: number) {
+  const slug = section
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+  return slug ? `remembered-${slug}` : `remembered-section-${index}`;
 }

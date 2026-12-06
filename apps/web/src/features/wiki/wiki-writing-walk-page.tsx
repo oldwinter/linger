@@ -6,6 +6,7 @@ import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useT } from "@/i18n/use-translation";
 
+import { wikiCollections } from "./wiki-display-state";
 import { usePersonalWikiRefresh } from "./wiki-refresh";
 import { wikiPreviewPath } from "./wiki-routes";
 import { wikiSubpagesMessages as m } from "./wiki-subpages.messages";
@@ -73,9 +74,9 @@ export function WikiWritingWalk() {
           aria-label={current.name}
           className="flex flex-col gap-4 rounded-2xl border border-border bg-card p-5 shadow-xs"
         >
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm text-muted-foreground tabular-nums">
             {t(m.pageOfCollection, {
-              collection: current.collectionLabel,
+              collection: t(wikiCollections[current.collection].label),
               current: step + 1,
               total: pages.length,
             })}

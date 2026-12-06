@@ -1,6 +1,7 @@
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import { wikiMessages as m } from "@/features/wiki/wiki.messages";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 import { dayKey } from "@/lib/date-format";
 
 import { formatReportDay, plain } from "../wiki/wiki-daily-card";
@@ -28,26 +29,28 @@ export function WikiFlashbackCard({
   reports: readonly TeamHubMemoryEntry[] | undefined;
   onOpen: (day: string) => void;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const flashback = flashbackReport(reports, dayKey(new Date()));
   if (!flashback) return null;
   const { day, entry, label } = flashback;
+  const formattedDay = formatReportDay(day, locale);
   const visibleLabel =
     label === "One month ago" ? t(m.oneMonthAgo) : t(m.oneYearAgo);
   const ariaLabel =
     label === "One month ago"
-      ? t(m.openDailyFromOneMonthAgo, { day: formatReportDay(day) })
-      : t(m.openDailyFromOneYearAgo, { day: formatReportDay(day) });
+      ? t(m.openDailyFromOneMonthAgo, { day: formattedDay })
+      : t(m.openDailyFromOneYearAgo, { day: formattedDay });
   return (
-    <div className="flex shrink-0 px-4 pt-3">
+    <div className="mb-5 flex shrink-0">
       <button
         aria-label={ariaLabel}
-        className="flex max-w-full flex-col items-start gap-1 rounded-lg border border-app-border bg-app-surface px-3 py-2 text-left hover:bg-app-sidebar focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+        className="flex max-w-full flex-col items-start gap-1 rounded-lg border border-app-border bg-app-surface px-3 py-2 text-left transition-colors hover:border-app-border-strong hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
         onClick={() => onOpen(day)}
         type="button"
       >
-        <span className="text-xs text-app-muted">
-          {visibleLabel} · <time dateTime={day}>{formatReportDay(day)}</time>
+        <span className="text-xs text-app-muted tabular-nums">
+          {visibleLabel} · <time dateTime={day}>{formattedDay}</time>
         </span>
         {previewLines(entry).map((line) => (
           <span

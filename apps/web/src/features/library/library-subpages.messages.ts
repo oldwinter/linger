@@ -13,4 +13,7 @@ export const librarySubpagesMessages = defineMessages("librarySubpages", {
   loadingLibrary: "Loading the library.",
   loadFailed: "The library could not be loaded.",
   moreChanges: "There are more changes than this list holds.",
+  weekQuiet: "The library was quiet this week.",
+  weekOneFileChanged: "1 file changed, on {day}.",
+  weekFilesChanged: "{count} files changed. {day} held the most, with {most}.",
 });

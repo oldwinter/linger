@@ -25,6 +25,8 @@ export const wikiSubpagesMessages = defineMessages("wikiSubpages", {
   removedLabel: "Removed {label}",
   nowValue: "Now: {value}",
   beforeValue: "Before: {value}",
+  profileFieldName: "Name",
+  profileFieldOverview: "Overview",
 
   // Introduction page.
   introTitle: "How Another Me would introduce you",

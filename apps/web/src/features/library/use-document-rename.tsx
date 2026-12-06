@@ -92,7 +92,7 @@ export function useDocumentRename(tenantId: string) {
 
   const dialog = document ? (
     <ModalDialog
-      closeOnBackdrop
+      closeOnBackdrop={!pending}
       onClose={() => {
         if (!pending) setDocument(null);
       }}
@@ -142,6 +142,11 @@ export function useDocumentRename(tenantId: string) {
                 0,
                 extension > 0 ? extension : event.target.value.length,
               );
+            }}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                event.stopPropagation();
+              }
             }}
             value={name}
           />

@@ -471,7 +471,9 @@ function LibraryBulkBar({
       role="group"
     >
       {count > 0 ? (
-        <span className="text-app-body">{t(m.selectedCount, { count })}</span>
+        <span className="text-app-body tabular-nums">
+          {t(m.selectedCount, { count })}
+        </span>
       ) : null}
       <Button
         disabled={pending || !canMove}
