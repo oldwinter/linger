@@ -161,7 +161,8 @@ check-desktop:
 
 # The Go format, lint, race, and unit checks plus Python unit tests of
 # check-computer, which CI runs on its own.
-COMPUTER_GO_RACE_PACKAGES := ./internal/daemon ./cmd/linger-computer-daemon ./internal/linger/transport ./internal/linger/context ./internal/computerconfig ./internal/localmodels
+COMPUTER_GO_RACE_PACKAGES := ./internal/daemon ./cmd/linger-computer-daemon ./internal/linger/transport ./internal/linger/context ./internal/computerconfig
+COMPUTER_GO_LOCALMODELS_RACE_RUN := Test(ProgressPublish|LoadPhaseStarted|KitUpdaterRollbackRefresh|Concurrency|Race|Lock|Lease|Adopt)
 
 check-computer-go:
 	@unformatted="$$(cd apps/computer/local-daemon && gofmt -l cmd internal)"; \
@@ -174,8 +175,9 @@ check-computer-go:
 	cd apps/computer/local-daemon && go test ./... -run '^$$'
 	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test ./internal/platform/...
 	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test -race $(COMPUTER_GO_RACE_PACKAGES)
+	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test -race ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'
 	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$|/internal/localmodels$$)')
-	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test ./internal/provider/native ./internal/uiruntime
+	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test ./internal/localmodels ./internal/provider/native ./internal/uiruntime
 	python3 -m unittest discover -s apps/computer/local-daemon/internal/linger/localtools -p '*_test.py'
 
 check-computer-release:

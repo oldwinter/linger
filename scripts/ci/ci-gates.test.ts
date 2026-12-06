@@ -73,6 +73,9 @@ describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS
     expect(targetSection).toContain(
       "go test -race $(COMPUTER_GO_RACE_PACKAGES)",
     );
+    expect(targetSection).toContain(
+      "go test -race ./internal/localmodels -run '$(COMPUTER_GO_LOCALMODELS_RACE_RUN)'",
+    );
     for (const pkg of [
       "./internal/daemon",
       "./cmd/linger-computer-daemon",
