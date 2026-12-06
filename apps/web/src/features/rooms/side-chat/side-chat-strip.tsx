@@ -243,7 +243,7 @@ export function SideChatStrip({
             className={cn(
               "size-1.5 shrink-0 rounded-full",
               mainChatRunning
-                ? "animate-pulse bg-emerald-500"
+                ? "motion-safe:animate-pulse bg-emerald-500"
                 : "bg-muted-foreground/40",
             )}
           />
@@ -301,6 +301,7 @@ export function SideChatStrip({
               aria-expanded={archivedOpen}
               className="inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs text-app-muted transition-colors duration-150 hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-testid="side-chat-archived-toggle"
+              data-voice-risk="never"
               onClick={() => setArchivedOpen((open) => !open)}
               type="button"
             >
@@ -463,6 +464,7 @@ export function SideChatStrip({
                 <Button
                   className="!h-7 !rounded-lg !px-2 text-xs"
                   data-testid="side-chat-archive-button"
+                  data-voice-risk="never"
                   disabled={updateMutation.isPending}
                   onClick={() =>
                     updateMutation.mutate({
@@ -515,7 +517,7 @@ export function SideChatStrip({
             <label className="flex flex-col gap-1.5 text-xs font-medium text-foreground">
               <span>{t(sideChatMessages.recapSummaryLabel)}</span>
               <textarea
-                className="min-h-24 w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+                className="min-h-24 w-full resize-y rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-app-placeholder focus:outline-none focus:ring-2 focus:ring-ring"
                 data-testid="side-chat-recap-textarea"
                 maxLength={10000}
                 onChange={(event) => setRecapSummary(event.target.value)}
@@ -571,6 +573,7 @@ function SideChatTabPill({
       )}
       data-run-state={running ? "running" : "idle"}
       data-testid={`side-chat-tab-${item.id}`}
+      data-voice-risk={archived ? "never" : undefined}
       onClick={onSelect}
       title={item.title}
       type="button"
@@ -583,7 +586,9 @@ function SideChatTabPill({
         }
         className={cn(
           "size-1.5 shrink-0 rounded-full",
-          running ? "animate-pulse bg-emerald-500" : "bg-muted-foreground/40",
+          running
+            ? "motion-safe:animate-pulse bg-emerald-500"
+            : "bg-muted-foreground/40",
         )}
       />
       <span className="max-w-44 truncate">{item.title}</span>
