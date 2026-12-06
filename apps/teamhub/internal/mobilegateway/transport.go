@@ -24,8 +24,14 @@ import (
 	"golang.org/x/crypto/curve25519"
 )
 
-// relayMaxMessage matches the Relay's per-message limit.
-const relayMaxMessage = 70000
+const (
+	// relayMaxMessage matches the Relay's per-message limit.
+	relayMaxMessage = 70000
+	// relaySilenceTimeout matches the Relay's 60-second silence timeout
+	// (pings every 20s per docs/mobile.md) so a half-open control or spare
+	// socket times out and releases its slot instead of hanging indefinitely.
+	relaySilenceTimeout = 60 * time.Second
+)
 
 // wsWire adapts a gorilla WebSocket to wire.
 type wsWire struct {
@@ -59,6 +65,82 @@ func (w *wsWire) Read(ctx context.Context) ([]byte, error) {
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, context.Cause(ctx)
+			}
+			return nil, err
+		}
+		if kind == websocket.BinaryMessage {
+			return message, nil
+		}
+	}
+}
+
+// readWithIdleTimeout reads the next binary message while enforcing an idle
+// read deadline renewed by WebSocket pings from the peer (used for idle Relay
+// spare sockets). If neither a binary message nor a ping arrives within idle,
+// it returns context.DeadlineExceeded so a half-open socket cannot hang.
+func (w *wsWire) readWithIdleTimeout(ctx context.Context, idle time.Duration) ([]byte, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
+	var (
+		deadlineMu sync.Mutex
+		canceled   bool
+	)
+	refreshDeadline := func() {
+		deadlineMu.Lock()
+		defer deadlineMu.Unlock()
+		if canceled {
+			return
+		}
+		if idle > 0 {
+			_ = w.conn.SetReadDeadline(deadline(idle))
+		} else {
+			_ = w.conn.SetReadDeadline(time.Time{})
+		}
+	}
+	refreshDeadline()
+
+	pongTimeout := 5 * time.Second
+	if idle > 0 && idle < pongTimeout {
+		pongTimeout = idle
+	}
+	w.conn.SetPingHandler(func(data string) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		refreshDeadline()
+		err := w.conn.WriteControl(websocket.PongMessage, []byte(data), deadline(pongTimeout))
+		if errors.Is(err, websocket.ErrCloseSent) {
+			return nil
+		}
+		return err
+	})
+	defer w.conn.SetPingHandler(nil)
+
+	afterDone := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(afterDone)
+		deadlineMu.Lock()
+		canceled = true
+		_ = w.conn.SetReadDeadline(time.Now())
+		deadlineMu.Unlock()
+	})
+	defer func() {
+		if !stop() {
+			<-afterDone
+		}
+		_ = w.conn.SetReadDeadline(time.Time{})
+	}()
+
+	for {
+		kind, message, err := w.conn.ReadMessage()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
+			var netErr net.Error
+			if idle > 0 && errors.As(err, &netErr) && netErr.Timeout() {
+				return nil, context.DeadlineExceeded
 			}
 			return nil, err
 		}
@@ -431,7 +513,7 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 		}()
 		return true
 	}
-	alive := func() { _ = conn.SetReadDeadline(deadline(60 * time.Second)) }
+	alive := func() { _ = conn.SetReadDeadline(deadline(relaySilenceTimeout)) }
 	alive()
 	conn.SetPingHandler(func(data string) error {
 		alive()
@@ -502,18 +584,30 @@ func (g *Gateway) dialRelayData(ctx context.Context, link *relayLink, connID, ti
 	g.serve(ctx, wire, "relay")
 }
 
-// holdRelaySpare dials a data socket before any phone needs it and waits,
-// without a deadline, for the Relay to splice a phone onto it; the handshake
-// clock starts with the phone's first message. The Relay pings it while idle.
+// holdRelaySpare dials a data socket before any phone needs it and waits for
+// the Relay to splice a phone onto it; the handshake clock starts with the
+// phone's first message. The Relay pings it while idle, and a silent half-open
+// socket times out to release its held flag and data slot.
 func (g *Gateway) holdRelaySpare(ctx context.Context, link *relayLink, connID, ticket string, held *atomic.Bool) {
+	released := false
+	releaseHeld := func() {
+		if !released {
+			released = true
+			held.Store(false)
+		}
+	}
+	defer releaseHeld()
+
 	wire := g.dialRelaySocket(ctx, link, connID, ticket)
 	if wire == nil {
-		held.Store(false)
 		return
 	}
-	first, err := wire.Read(ctx)
-	held.Store(false)
+	first, err := wire.readWithIdleTimeout(ctx, g.relaySpareIdleTimeout())
+	releaseHeld()
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil && g.logger != nil {
+			g.logger.Warn("mobile.relay_spare_idle_timeout", "relay", link.url)
+		}
 		wire.Close(websocket.CloseGoingAway, "")
 		return
 	}

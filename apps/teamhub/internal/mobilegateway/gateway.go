@@ -110,6 +110,9 @@ type Gateway struct {
 	logger           *slog.Logger
 
 	pairing *rateLimiter
+	// spareIdleTimeout overrides relaySilenceTimeout on idle Relay spare
+	// sockets in tests.
+	spareIdleTimeout time.Duration
 
 	mu       sync.Mutex
 	sessions map[*session]struct{}
@@ -327,6 +330,13 @@ func (g *Gateway) setLANPort(port int) {
 	g.mu.Lock()
 	g.lanURLs, g.lanPort = nil, port
 	g.mu.Unlock()
+}
+
+func (g *Gateway) relaySpareIdleTimeout() time.Duration {
+	if g.spareIdleTimeout > 0 {
+		return g.spareIdleTimeout
+	}
+	return relaySilenceTimeout
 }
 
 func deadline(d time.Duration) time.Time { return time.Now().Add(d) }
