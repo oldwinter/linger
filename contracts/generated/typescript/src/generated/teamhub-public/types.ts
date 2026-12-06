@@ -6227,7 +6227,7 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
-  "/v1/voice-companion/voices/roles/{role}": {
+  "/v1/voice-companion/voices/assignments/{role}": {
     parameters: {
       query?: never;
       header?: never;
@@ -6379,7 +6379,7 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
-  "/v1/voice-companion/meeting-coach/quiet-mode": {
+  "/v1/voice-companion/meeting-coach/mode": {
     parameters: {
       query?: never;
       header?: never;
@@ -6387,9 +6387,9 @@ export interface paths {
       cookie?: never;
     };
     get?: never;
+    put?: never;
     /** Toggle live meeting coach quiet mode. */
-    put: operations["setVoiceCompanionMeetingCoachQuietMode"];
-    post?: never;
+    post: operations["setVoiceCompanionMeetingCoachQuietMode"];
     delete?: never;
     options?: never;
     head?: never;
@@ -6406,9 +6406,9 @@ export interface paths {
       cookie?: never;
     };
     get?: never;
+    put?: never;
     /** Pin or unpin one live meeting coach cue card into meeting notes. */
-    put: operations["pinVoiceCompanionMeetingCoachCard"];
-    post?: never;
+    post: operations["pinVoiceCompanionMeetingCoachCard"];
     delete?: never;
     options?: never;
     head?: never;

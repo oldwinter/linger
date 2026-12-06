@@ -33,6 +33,18 @@ func TestMobileAllowlistNamesPublicOperations(t *testing.T) {
 		"/v0/me/desktop/handoff-state",
 		"/v0/voice-provider-keys",
 		"/v1/voice-companion/dj/",
+		"/v1/voice-companion/meeting-coach/",
+		"/v1/voice-companion/voices",
+		"/v0/local-arena/",
+		"/v0/lora-forge/",
+		"/v0/local-benchmarks/",
+		"/compute-mesh",
+		"/privacy-router/glossary",
+		"/privacy-router/sessions/",
+		"/privacy-router/routing/",
+		"/privacy-router/savings/",
+		"/export-package",
+		"/import-package",
 		"/collaboration-credentials",
 		"/local-computer-enrollments",
 	}
@@ -48,7 +60,7 @@ func TestMobileAllowlistNamesPublicOperations(t *testing.T) {
 			}
 		}
 	}
-	requiredTop3Routes := []string{
+	requiredMobileRoutes := []string{
 		"GET /v1/voice-companion/briefings/latest",
 		"POST /v1/voice-companion/briefings/generate",
 		"POST /v1/voice-companion/briefings/:/playback",
@@ -57,19 +69,40 @@ func TestMobileAllowlistNamesPublicOperations(t *testing.T) {
 		"GET /v0/tenants/:/voice-companion/briefing-context",
 		"POST /v0/tenants/:/voice-companion/barge-in",
 		"GET /v0/tenants/:/studio/snapshot",
+		"GET /v0/tenants/:/studio/timelapse",
 		"PUT /v0/me/phone/live-activity-grant",
 		"DELETE /v0/me/phone/live-activity-grant",
 		"POST /v0/tenants/:/quick-ask",
+		"GET /v0/tenants/:/local-computers/:/privacy-router",
+		"PATCH /v0/tenants/:/local-computers/:/privacy-router/policy",
+		"POST /v0/tenants/:/local-computers/:/privacy-router/decisions/:",
 	}
-	for _, required := range requiredTop3Routes {
+	for _, required := range requiredMobileRoutes {
 		if !allowlisted[required] {
-			t.Errorf("required Top 3 mobile route %s is missing from mobilegateway.Routes()", required)
+			t.Errorf("required mobile route %s is missing from mobilegateway.Routes()", required)
 		}
 	}
 	excludedDesktopOrWebRoutes := []string{
 		"POST /v0/me/desktop/handoff-state",
+		"POST /v0/tenants/:/agents/:/export-package",
+		"POST /v0/tenants/:/agents/import-package",
+		"PUT /v0/tenants/:/local-computers/:/privacy-router/glossary",
+		"DELETE /v0/tenants/:/local-computers/:/privacy-router/sessions/:/vault",
+		"PATCH /v0/tenants/:/local-computers/:/privacy-router/routing/:",
+		"PUT /v0/tenants/:/local-computers/:/privacy-router/savings/reference-model",
+		"POST /v0/local-arena/debates",
+		"POST /v0/local-arena/battles",
+		"GET /v0/local-arena/scoreboard",
+		"GET /v0/local-arena/self-refine/proposals",
+		"GET /v0/lora-forge/overview",
+		"GET /v0/local-benchmarks/leaderboard",
+		"GET /v0/local-computers/:/compute-mesh",
 		"POST /v1/voice-companion/dj/speak",
-		"GET /v0/tenants/:/studio/timelapse",
+		"GET /v1/voice-companion/voices",
+		"PUT /v1/voice-companion/voices/assignments/:",
+		"GET /v1/voice-companion/meeting-coach/state",
+		"POST /v1/voice-companion/meeting-coach/mode",
+		"POST /v1/voice-companion/meeting-coach/cards/:/pin",
 	}
 	for _, excluded := range excludedDesktopOrWebRoutes {
 		if allowlisted[excluded] {

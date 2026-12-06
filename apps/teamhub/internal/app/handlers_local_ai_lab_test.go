@@ -385,6 +385,30 @@ func TestLocalAiLabProxiesForwardToNodeServices(t *testing.T) {
 			body:         map[string]any{"event_kind": "done", "summary": "Build finished"},
 			handler:      application.proxyVoiceCompanionRoute,
 		},
+		{
+			name:         "voice-companion voice role assignment",
+			method:       http.MethodPut,
+			publicPath:   "/v1/voice-companion/voices/assignments/podcast_host",
+			expectedPath: "/v1/voice-companion/voices/assignments/podcast_host",
+			body:         map[string]any{"profileId": "vp_1"},
+			handler:      application.proxyVoiceCompanionRoute,
+		},
+		{
+			name:         "voice-companion meeting coach quiet mode",
+			method:       http.MethodPost,
+			publicPath:   "/v1/voice-companion/meeting-coach/mode",
+			expectedPath: "/v1/voice-companion/meeting-coach/mode",
+			body:         map[string]any{"quietMode": true},
+			handler:      application.proxyVoiceCompanionRoute,
+		},
+		{
+			name:         "voice-companion meeting coach card pin",
+			method:       http.MethodPost,
+			publicPath:   "/v1/voice-companion/meeting-coach/cards/card_1/pin",
+			expectedPath: "/v1/voice-companion/meeting-coach/cards/card_1/pin",
+			body:         map[string]any{"pinned": true},
+			handler:      application.proxyVoiceCompanionRoute,
+		},
 	}
 
 	for _, tc := range cases {

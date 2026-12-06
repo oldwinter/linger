@@ -20,7 +20,7 @@ import { z } from "zod";
 import { compileRule } from "./rule-compiler.js";
 import {
   assertLoopbackUrl,
-  DEFAULT_SENTINEL_CONFIG,
+  createDefaultSentinelConfig,
   EMPTY_SENTINEL_STATS,
   sentinelConfigSchema,
   sentinelRuleInputSchema,
@@ -158,6 +158,7 @@ interface PersistedSentinelState {
 export interface SentinelStoreOptions {
   readonly filePath: string;
   readonly now?: () => number;
+  readonly env?: NodeJS.ProcessEnv;
   /**
    * When true, skips synchronous disk loading in the constructor so the caller
    * can hydrate asynchronously via `loadAsync()` (falling back to lazy sync
@@ -174,11 +175,7 @@ export interface SentinelStoreOptions {
 export class SentinelStore {
   readonly #filePath: string;
   readonly #now: () => number;
-  #config: SentinelConfig = {
-    ...DEFAULT_SENTINEL_CONFIG,
-    sources: { ...DEFAULT_SENTINEL_CONFIG.sources },
-    quietHours: { ...DEFAULT_SENTINEL_CONFIG.quietHours },
-  };
+  #config: SentinelConfig;
   #paused = false;
   #pausedUntilMs: number | null = null;
   #ruleInputs: SentinelRuleInput[] = [];
@@ -192,6 +189,7 @@ export class SentinelStore {
   constructor(options: SentinelStoreOptions) {
     this.#filePath = options.filePath;
     this.#now = options.now ?? (() => Date.now());
+    this.#config = createDefaultSentinelConfig(options.env);
     if (!options.deferLoad) {
       this.#loadSync();
     }

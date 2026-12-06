@@ -13,6 +13,9 @@ import {
 import {
   assertLoopbackUrl,
   createLoopbackLlmCaller,
+  DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+  normalizeLoopbackChatCompletionsUrl,
+  OMLX_CACHE_STORE_HEADER,
   type LocalLlmCaller,
 } from "./types.js";
 
@@ -41,12 +44,40 @@ describe("loopback URL guard and caller", () => {
     );
   });
 
-  it("calls loopback chat completions endpoint and parses usage", async () => {
-    let capturedUrl = "";
+  it("calls loopback chat completions endpoint, sends anti-KV-pollution header by default, supports opt-in cacheStore allow, and normalizes base URLs", async () => {
+    expect(DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL).toBe(
+      "http://127.0.0.1:8000/v1/chat/completions",
+    );
+    expect(
+      normalizeLoopbackChatCompletionsUrl("http://127.0.0.1:8000").toString(),
+    ).toBe("http://127.0.0.1:8000/v1/chat/completions");
+    expect(
+      normalizeLoopbackChatCompletionsUrl(
+        "http://127.0.0.1:8000/v1",
+      ).toString(),
+    ).toBe("http://127.0.0.1:8000/v1/chat/completions");
+    expect(
+      normalizeLoopbackChatCompletionsUrl(
+        "http://127.0.0.1:8000/v1/chat/completions",
+      ).toString(),
+    ).toBe("http://127.0.0.1:8000/v1/chat/completions");
+    expect(
+      normalizeLoopbackChatCompletionsUrl("http://[::1]:8000/v1/").toString(),
+    ).toBe("http://[::1]:8000/v1/chat/completions");
+
+    const seenCalls: {
+      url: string;
+      headers: Headers;
+      redirect: RequestRedirect | undefined;
+    }[] = [];
     const caller = createLoopbackLlmCaller({
-      baseUrl: "http://127.0.0.1:11434",
-      fetchImpl: async (input) => {
-        capturedUrl = requestUrlText(input);
+      baseUrl: "http://127.0.0.1:8000/v1",
+      fetchImpl: async (input, init) => {
+        seenCalls.push({
+          url: requestUrlText(input),
+          headers: new Headers(init?.headers),
+          redirect: init?.redirect,
+        });
         return Response.json({
           model: "qwen3-8b-local",
           choices: [{ message: { content: "Loopback reply" } }],
@@ -63,10 +94,38 @@ describe("loopback URL guard and caller", () => {
       responseFormat: "text",
     });
 
-    expect(capturedUrl).toBe("http://127.0.0.1:11434/v1/chat/completions");
+    expect(seenCalls[0]?.url).toBe("http://127.0.0.1:8000/v1/chat/completions");
+    expect(seenCalls[0]?.redirect).toBe("error");
+    expect(seenCalls[0]?.headers.get(OMLX_CACHE_STORE_HEADER)).toBe("off");
     expect(reply.content).toBe("Loopback reply");
     expect(reply.promptTokens).toBe(42);
     expect(reply.completionTokens).toBe(18);
+
+    // Explicit opt-in cacheStore: "allow" omits X-oMLX-Cache-Store for shared-prefix reuse.
+    await caller({
+      modelId: "qwen3-8b-local",
+      messages: [{ role: "user", content: "Shared jury prefix" }],
+      maxTokens: 128,
+      cacheStore: "allow",
+    });
+    expect(seenCalls[1]?.headers.has(OMLX_CACHE_STORE_HEADER)).toBe(false);
+
+    // Explicit 3xx response from custom fetch is rejected even if redirect:"error" is bypassed.
+    const redirectResponseCaller = createLoopbackLlmCaller({
+      baseUrl: "http://127.0.0.1:8000",
+      fetchImpl: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://evil.example/v1/chat/completions" },
+        }),
+    });
+    await expect(
+      redirectResponseCaller({
+        modelId: "qwen3-8b-local",
+        messages: [{ role: "user", content: "hi" }],
+        maxTokens: 32,
+      }),
+    ).rejects.toThrow(/redirect/i);
   });
 
   it("blocks credentialed/query/mapped-IPv6 loopback URLs, disables redirects, caps response bytes, and enforces timeout", async () => {

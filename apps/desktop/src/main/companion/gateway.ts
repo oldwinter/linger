@@ -338,9 +338,14 @@ export const ALLOWED_V0_ROUTE_SPECS: readonly (readonly [string, string])[] = [
   ["GET", "/v0/tenants/:/voice-companion/briefing-context"],
   ["POST", "/v0/tenants/:/voice-companion/barge-in"],
   ["GET", "/v0/tenants/:/studio/snapshot"],
+  ["GET", "/v0/tenants/:/studio/timelapse"],
   ["PUT", "/v0/me/phone/live-activity-grant"],
   ["DELETE", "/v0/me/phone/live-activity-grant"],
   ["POST", "/v0/tenants/:/quick-ask"],
+  // Privacy Airlock mobile overview, policy toggle, and pending gate decisions.
+  ["GET", "/v0/tenants/:/local-computers/:/privacy-router"],
+  ["PATCH", "/v0/tenants/:/local-computers/:/privacy-router/policy"],
+  ["POST", "/v0/tenants/:/local-computers/:/privacy-router/decisions/:"],
 ];
 
 const ALLOWED_V0_ROUTES: readonly AllowedV0Route[] = ALLOWED_V0_ROUTE_SPECS.map(

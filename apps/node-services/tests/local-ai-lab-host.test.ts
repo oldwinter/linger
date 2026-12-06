@@ -7,7 +7,10 @@ import { createJsonLogger, serviceCredential } from "@linger/service-kit/node";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { startHttpHost } from "../src/http-host.js";
-import { mountLocalAiLabRoutes } from "../src/local-ai-lab-host.js";
+import {
+  mountLocalAiLabRoutes,
+  resolveLocalAiLabLlmUrl,
+} from "../src/local-ai-lab-host.js";
 import {
   createNodeProcessRunner,
   type LocalProcessRunner,
@@ -242,6 +245,55 @@ describe("mountLocalAiLabRoutes", () => {
     }
   });
 
+  it("resolves unified local oMLX URL precedence and rejects non-loopback overrides", () => {
+    expect(resolveLocalAiLabLlmUrl({ environment: {} })).toBe(
+      "http://127.0.0.1:8000/v1/chat/completions",
+    );
+    expect(
+      resolveLocalAiLabLlmUrl({
+        environment: { OMLX_BASE_URL: "http://127.0.0.1:8001" },
+      }),
+    ).toBe("http://127.0.0.1:8001/v1/chat/completions");
+    expect(
+      resolveLocalAiLabLlmUrl({
+        environment: {
+          OMLX_BASE_URL: "http://127.0.0.1:8001",
+          LINGER_LOCAL_INFERENCE_URL: "http://localhost:8002/v1",
+        },
+      }),
+    ).toBe("http://localhost:8002/v1/chat/completions");
+    expect(
+      resolveLocalAiLabLlmUrl({
+        environment: {
+          OMLX_BASE_URL: "http://127.0.0.1:8001",
+          LINGER_LOCAL_INFERENCE_URL: "http://localhost:8002/v1",
+          LOCAL_AI_LAB_LLM_URL: "http://[::1]:8003/v1/chat/completions",
+        },
+      }),
+    ).toBe("http://[::1]:8003/v1/chat/completions");
+    expect(
+      resolveLocalAiLabLlmUrl({
+        loopbackLlmUrl: "http://127.0.0.1:8004/v1/",
+        environment: {
+          LOCAL_AI_LAB_LLM_URL: "http://127.0.0.1:8003/v1",
+        },
+      }),
+    ).toBe("http://127.0.0.1:8004/v1/chat/completions");
+
+    expect(() =>
+      resolveLocalAiLabLlmUrl({
+        environment: {
+          LINGER_LOCAL_INFERENCE_URL: "https://api.openai.com/v1",
+        },
+      }),
+    ).toThrow(/non-loopback/i);
+    expect(() =>
+      resolveLocalAiLabLlmUrl({
+        environment: { OMLX_BASE_URL: "http://192.168.1.10:8000" },
+      }),
+    ).toThrow(/non-loopback/i);
+  });
+
   it("aborts in-flight local-arena requests during stop() so http.close() does not hang", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "local-ai-lab-arena-"));
     tempDirs.push(dir);
@@ -255,7 +307,11 @@ describe("mountLocalAiLabRoutes", () => {
       markUpstreamClosed = resolve;
     });
 
+    let seenUpstreamUrl = "";
+    let seenCacheStoreHeader: string | string[] | undefined;
     const mockLlm = http.createServer((req, _res) => {
+      seenUpstreamUrl = req.url ?? "";
+      seenCacheStoreHeader = req.headers["x-omlx-cache-store"];
       markUpstreamHit();
       req.on("close", () => {
         markUpstreamClosed();
@@ -312,6 +368,8 @@ describe("mountLocalAiLabRoutes", () => {
       ).catch(() => undefined);
 
       await upstreamHit;
+      expect(seenUpstreamUrl).toBe("/v1/chat/completions");
+      expect(seenCacheStoreHeader).toBe("off");
       const stopStartedAt = performance.now();
       await handle.stop();
       await httpHost.close();
