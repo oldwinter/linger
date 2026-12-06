@@ -9,6 +9,65 @@ const appRoot = fileURLToPath(new URL(".", import.meta.url));
 const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
 const defaultAllowedDevHosts = ["127.0.0.1"];
 
+const roomChatEntrySuffix = "/src/features/rooms/chat/room-chat.tsx";
+const isolatedHeavyAppModulePattern =
+  /[\\/]src[\\/](?:components[\\/](?:read-only-blocknote-document|knowledge-reading-extension)|features[\\/](?:herdr-core|system-monitor|rooms[\\/](?:documents[\\/](?!document-(?:route|editor)-preload|document-clipboard-link)|chat[\\/](?:message-mail-canvas|inline-mermaid-block|voice-mode[\\/](?:voice-mode-transport|live[\\/]voice-live-transport))|files[\\/](?:office-preview-|pdf-preview-|data-preview-|artifact-content-renderer\.)|pocket-notes[\\/]pocket-note-(?:editor|panel)|runtime-status[\\/]runtime-(?:activity-path-view|tool-presentation)|task-sidebar[\\/](?:room-task-sidebar|task-sidebar|adapters[\\/])|voice-control[\\/](?:voice-listener-connection|voice-media-connection|recording-questions|voice-focus-surface)|mermaid-|agent-creation-progress|room-work-page)|wiki[\\/]wiki-(?:home|preview|profile)-page|wiki[\\/]wiki-working-card|memory[\\/](?:meeting-page|meetings-panel|wiki-graph-daily-panel)))|\.css$/;
+
+interface ModuleGraphContext {
+  getModuleInfo(
+    moduleId: string,
+  ): { readonly importers: readonly string[] } | null;
+}
+
+function normalizeModuleId(id: string): string {
+  return id.split("\\").join("/");
+}
+
+/**
+ * Memoized static-importer reachability test against the room-chat route entry.
+ * Walking only `info.importers` (never `dynamicImporters`) guarantees that only
+ * modules genuinely required to render room-chat are grouped into its chunks.
+ */
+function createRoomChatReachabilityChecker() {
+  const cache = new Map<string, boolean>();
+  const visiting = new Set<string>();
+
+  const isInRoomChatClosure = (
+    moduleId: string,
+    ctx: ModuleGraphContext,
+  ): boolean => {
+    const cached = cache.get(moduleId);
+    if (cached !== undefined) return cached;
+    if (normalizeModuleId(moduleId).endsWith(roomChatEntrySuffix)) {
+      cache.set(moduleId, true);
+      return true;
+    }
+    if (visiting.has(moduleId)) return false;
+    visiting.add(moduleId);
+    const info = ctx.getModuleInfo(moduleId);
+    let reached = false;
+    if (info) {
+      for (const importer of info.importers) {
+        if (isInRoomChatClosure(importer, ctx)) {
+          reached = true;
+          break;
+        }
+      }
+    }
+    visiting.delete(moduleId);
+    cache.set(moduleId, reached);
+    return reached;
+  };
+
+  return {
+    isInRoomChatClosure,
+    reset() {
+      cache.clear();
+      visiting.clear();
+    },
+  };
+}
+
 export function resolveAllowedDevHosts(configuredHosts?: string) {
   const configured = configuredHosts
     ? configuredHosts
@@ -66,6 +125,7 @@ export default defineConfig(({ command, mode }) => {
   const environment = loadEnv(mode, repositoryRoot, "");
   const configuredPort = Number(process.env.PORT ?? environment.PORT ?? 3000);
   const teamhubUrl = environment.TEAMHUB_BASE_URL || "http://127.0.0.1:8080";
+  const roomChatReachability = createRoomChatReachabilityChecker();
 
   return {
     build: {
@@ -75,21 +135,190 @@ export default defineConfig(({ command, mode }) => {
       rolldownOptions: {
         output: {
           // Coalesce static initial-entry modules into a cacheable vendor chunk
-          // plus the entry chunk instead of emitting 20+ tiny shared micro-chunks
-          // that fragment Brotli compression and initial module preloads. The
-          // built-in `$initial` tag guarantees lazy-only modules stay deferred.
+          // plus the entry chunk, and consolidate non-initial shared code into
+          // bounded feature/vendor chunks so HTTP/1.1 clients do not stall on
+          // hundreds of < 5 kB micro-chunks. The `$initial` tag on the top
+          // groups guarantees lazy-only modules stay deferred.
           codeSplitting: {
+            minSize: 16_000,
             groups: [
               {
+                minSize: 0,
                 name: "vendor",
-                priority: 20,
+                priority: 100,
                 tags: ["$initial"],
                 test: /[\\/]node_modules[\\/]/,
               },
               {
+                minSize: 0,
                 name: "app-runtime",
-                priority: 10,
+                priority: 90,
                 tags: ["$initial"],
+              },
+              // Keep heavy lazy-only third-party ecosystems strictly isolated so
+              // lightweight routes like room-chat never download editor,
+              // terminal, WebRTC, PDF, emoji, motion, or Office bundles.
+              {
+                name: "mantine-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/]@mantine[\\/]/,
+              },
+              {
+                name: "blocknote-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/](@blocknote|@tiptap|prosemirror-|@hocuspocus|yjs|y-indexeddb|y-protocols|lib0)/,
+              },
+              {
+                name: "terminal-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/]@xterm[\\/]/,
+              },
+              {
+                name: "livekit-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/]livekit-client[\\/]/,
+              },
+              {
+                name: "pdf-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/]pdfjs-dist[\\/]/,
+              },
+              {
+                name: "emoji-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/](@emoji-mart|emojibase-data)[\\/]/,
+              },
+              {
+                name: "motion-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/](motion|motion-dom|motion-utils)[\\/]/,
+              },
+              {
+                name: "office-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/](@open-file-viewer|xlsx|@e965[\\/]xlsx|papaparse|jszip)[\\/]/,
+              },
+              {
+                name: "lucide-vendor",
+                priority: 80,
+                test: /[\\/]node_modules[\\/]lucide-react[\\/]/,
+              },
+              {
+                name: "markdown-vendor",
+                priority: 75,
+                test: /[\\/]node_modules[\\/](react-markdown|remark-|rehype-|micromark|mdast-|hast-|unist-|vfile|property-information|comma-separated-tokens|space-separated-tokens|html-url-attributes|devlop|decode-named-character-reference|character-entities|ccount|escape-string-regexp|markdown-table|longest-streak|trim-lines|estree-|zwitch|stringify-entities|bail|is-plain-obj|trough)/,
+              },
+              // Consolidate lazy HugeIcons into one cacheable chunk (eliminates
+              // 100+ tiny < 2 kB per-icon micro-chunks across all routes).
+              {
+                includeDependenciesRecursively: false,
+                minSize: 0,
+                name: "icons",
+                priority: 74,
+                test: /[\\/]node_modules[\\/]@hugeicons[\\/]/,
+              },
+              // Exact static-closure groups for room-chat: consolidates all 160+
+              // shared micro-chunks imported by room-chat into a handful of
+              // cacheable chunks without absorbing any non-chat page code.
+              {
+                includeDependenciesRecursively: false,
+                minSize: 0,
+                name: (moduleId, ctx) =>
+                  /\.messages\.ts$/.test(moduleId) &&
+                  roomChatReachability.isInRoomChatClosure(moduleId, ctx)
+                    ? "room-chat-messages"
+                    : null,
+                priority: 73,
+              },
+              {
+                minSize: 0,
+                name: (moduleId, ctx) =>
+                  /[\\/]node_modules[\\/]/.test(moduleId) &&
+                  roomChatReachability.isInRoomChatClosure(moduleId, ctx)
+                    ? "room-chat-vendor"
+                    : null,
+                priority: 72,
+              },
+              {
+                minSize: 0,
+                name: (moduleId, ctx) =>
+                  /[\\/]src[\\/](components[\\/]ui|lib|i18n|features[\\/]teamhub)[\\/]/.test(
+                    moduleId,
+                  ) && roomChatReachability.isInRoomChatClosure(moduleId, ctx)
+                    ? "room-chat-ui"
+                    : null,
+                priority: 71,
+              },
+              {
+                minSize: 0,
+                name: (moduleId, ctx) => {
+                  const normalized = normalizeModuleId(moduleId);
+                  if (normalized.endsWith(roomChatEntrySuffix)) return null;
+                  if (
+                    normalized.includes("/src/features/rooms/chat/") ||
+                    !roomChatReachability.isInRoomChatClosure(moduleId, ctx)
+                  ) {
+                    return null;
+                  }
+                  return normalized.includes("/src/features/rooms/")
+                    ? "room-chat-rooms"
+                    : "room-chat-deps";
+                },
+                priority: 70,
+              },
+              {
+                minSize: 0,
+                name: (moduleId, ctx) => {
+                  const normalized = normalizeModuleId(moduleId);
+                  if (normalized.endsWith(roomChatEntrySuffix)) return null;
+                  if (
+                    !roomChatReachability.isInRoomChatClosure(moduleId, ctx)
+                  ) {
+                    return null;
+                  }
+                  return "room-chat-core";
+                },
+                priority: 69,
+              },
+              // Consolidate remaining non-chat shared dictionaries, vendor
+              // utilities, UI primitives, and per-feature shared modules.
+              {
+                entriesAware: true,
+                entriesAwareMergeThreshold: 24_000,
+                includeDependenciesRecursively: false,
+                minShareCount: 2,
+                name: "messages",
+                priority: 60,
+                test: /\.messages\.ts$/,
+              },
+              {
+                minShareCount: 2,
+                name: "shared-vendor",
+                priority: 55,
+                test: /[\\/]node_modules[\\/]/,
+              },
+              {
+                entriesAware: true,
+                entriesAwareMergeThreshold: 24_000,
+                minShareCount: 2,
+                name: "shared-ui",
+                priority: 50,
+                test: /[\\/]src[\\/](components[\\/]ui|lib|i18n|features[\\/]teamhub)[\\/]/,
+              },
+              {
+                entriesAware: true,
+                entriesAwareMergeThreshold: 24_000,
+                minShareCount: 2,
+                minSize: 20_000,
+                name: (moduleId) => {
+                  if (isolatedHeavyAppModulePattern.test(moduleId)) return null;
+                  const match = /[\\/]src[\\/]features[\\/]([^\\/]+)[\\/]/.exec(
+                    moduleId,
+                  );
+                  if (!match) return null;
+                  return `feature-${match[1]}-shared`;
+                },
+                priority: 40,
               },
             ],
           },
@@ -111,6 +340,12 @@ export default defineConfig(({ command, mode }) => {
     },
     plugins: [
       react(),
+      {
+        buildStart() {
+          roomChatReachability.reset();
+        },
+        name: "reset-code-splitting-cache",
+      },
       developmentHealthPlugin(teamhubUrl),
       panelUrlPreviewPlugin(),
     ],
@@ -151,7 +386,7 @@ export default defineConfig(({ command, mode }) => {
                   : Object.values(options.input ?? {});
               officeFormat =
                 inputs.length === 1
-                  ? /^(.+)\/src\/features\/rooms\/files\/office-preview-frame-(docx?|pptx?|xlsx?)\.ts$/.exec(
+                  ? /^(.+)\/src\/features\/rooms\/files\/office-preview-frame-(docx?|pptx?|sheet)\.ts$/.exec(
                       inputs[0] ?? "",
                     )?.[2]
                   : undefined;
@@ -170,7 +405,7 @@ export default defineConfig(({ command, mode }) => {
               const parsers: Record<string, string[]> = {
                 "@aiden0z/pptx-renderer": ["pptx"],
                 mammoth: ["docx"],
-                xlsx: ["xls", "xlsx", "ppt"], // Legacy PPT uses its CFB reader.
+                xlsx: ["sheet", "ppt"], // Legacy PPT uses its CFB reader.
                 "emf-converter": ["ppt"],
                 "pdfjs-dist": [], // officePlugin() has no PDF conversion callback.
               };
@@ -209,8 +444,8 @@ export default defineConfig(({ command, mode }) => {
 });
 
 // Vite bundles every `?worker` import at once, each in its own Rolldown build.
-// The six Office preview frames each inline the viewer and its parsers, so
-// together they took about 3 GB more than the app itself. One at a time keeps
+// The five Office preview frames each inline the viewer and its parsers, so
+// together they took about 2.5 GB more than the app itself. One at a time keeps
 // the peak near a single build's.
 let workerBuilds: Promise<void> = Promise.resolve();
 

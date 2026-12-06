@@ -1,0 +1,169 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen } from "@testing-library/react";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import type {
+  TeamHubActorRef,
+  TeamHubMessage,
+  TeamHubMessageCard,
+} from "@/features/teamhub/teamhub-types";
+
+import { MessageRow } from "./message-row";
+
+const agentAuthor: TeamHubActorRef = {
+  display_name: "Nova",
+  id: "actor-nova",
+  kind: "agent",
+  tenant_id: "tenant-a",
+};
+
+const humanViewer = {
+  display_name: "Alice",
+  id: "actor-alice",
+  kind: "human" as const,
+};
+
+function permissionCard(
+  status: TeamHubMessageCard["status"],
+): TeamHubMessageCard {
+  return {
+    card_type: "personal_notice",
+    decided_by: status === "pending" ? undefined : humanViewer,
+    decision_id: "decision-perm-1",
+    decision_owner: humanViewer,
+    intent: "decision_requested",
+    kind: "runtime_permission",
+    requester: {
+      display_name: agentAuthor.display_name,
+      id: agentAuthor.id,
+      kind: "agent",
+    },
+    status,
+    title: "Run production deploy",
+    version: 1,
+  };
+}
+
+function cardMessage(status: TeamHubMessageCard["status"]): TeamHubMessage {
+  return {
+    attachments: [],
+    author: agentAuthor,
+    card: permissionCard(status),
+    created_at: "2026-12-06T12:00:00Z",
+    id: "msg-card-1",
+    message_kind: "conversation",
+    raw_message: "",
+    room_id: "room-a",
+    segments: [],
+    tenant_id: "tenant-a",
+  };
+}
+
+function renderCardRow(
+  status: TeamHubMessageCard["status"],
+  queryClient = new QueryClient(),
+) {
+  const element = (nextStatus: TeamHubMessageCard["status"]) => (
+    <MemoryRouter>
+      <QueryClientProvider client={queryClient}>
+        <MessageRow
+          actorDisplayNames={{
+            [agentAuthor.id]: agentAuthor.display_name,
+            [humanViewer.id]: humanViewer.display_name,
+          }}
+          currentActorId={humanViewer.id}
+          documentMetadata={{}}
+          documentTitles={{}}
+          message={cardMessage(nextStatus)}
+          onCardDecision={() => undefined}
+          onOpenArtifact={() => undefined}
+          onOpenMessageFile={() => undefined}
+          onOpenProfile={() => undefined}
+          tenantId="tenant-a"
+          workspaceAgentIds={new Set([agentAuthor.id])}
+        />
+      </QueryClientProvider>
+    </MemoryRouter>
+  );
+
+  const view = render(element(status));
+  return {
+    ...view,
+    rerenderStatus: (nextStatus: TeamHubMessageCard["status"]) =>
+      view.rerender(element(nextStatus)),
+  };
+}
+
+describe("MessageRow settled card CSS transition", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("renders an already-settled card immediately as a visible notice", () => {
+    const { container } = renderCardRow("approved");
+
+    const notice = screen.getByRole("note");
+    expect(notice).toBeVisible();
+    expect(notice).toHaveTextContent(/Run production deploy/);
+    expect(container.querySelector(".opacity-100")).not.toBeNull();
+  });
+
+  it("eases out an unsettled card before fading in the settled notice", () => {
+    vi.useFakeTimers();
+    const { container, rerenderStatus } = renderCardRow("pending");
+
+    expect(
+      container.querySelector('article[data-message-id="msg-card-1"]'),
+    ).not.toBeNull();
+    expect(screen.queryByRole("note")).toBeNull();
+
+    rerenderStatus("approved");
+
+    // Exiting card phase keeps the previous card briefly while easing shut.
+    const exitingWrapper = container.querySelector('[aria-hidden="true"]');
+    expect(exitingWrapper).not.toBeNull();
+    expect(exitingWrapper).toHaveClass("opacity-0", "scale-[0.98]");
+    expect(screen.queryByRole("note")).toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(180);
+    });
+
+    expect(container.querySelector('[aria-hidden="true"]')).toBeNull();
+    expect(
+      container.querySelector('article[data-message-id="msg-card-1"]'),
+    ).toBeNull();
+    expect(screen.getByRole("note")).toHaveTextContent(/Run production deploy/);
+  });
+
+  it("skips the exit delay immediately when prefers-reduced-motion is enabled", () => {
+    vi.spyOn(window, "matchMedia").mockImplementation(
+      (query: string): MediaQueryList => ({
+        addEventListener: () => undefined,
+        addListener: () => undefined,
+        dispatchEvent: () => false,
+        matches: query === "(prefers-reduced-motion: reduce)",
+        media: query,
+        onchange: null,
+        removeEventListener: () => undefined,
+        removeListener: () => undefined,
+      }),
+    );
+
+    const { container, rerenderStatus } = renderCardRow("pending");
+    expect(
+      container.querySelector('article[data-message-id="msg-card-1"]'),
+    ).not.toBeNull();
+    expect(screen.queryByRole("note")).toBeNull();
+
+    rerenderStatus("approved");
+
+    expect(container.querySelector('[aria-hidden="true"]')).toBeNull();
+    expect(container.querySelector(".opacity-100")).not.toBeNull();
+    const notice = screen.getByRole("note");
+    expect(notice).toBeVisible();
+    expect(notice).toHaveTextContent(/Run production deploy/);
+  });
+});

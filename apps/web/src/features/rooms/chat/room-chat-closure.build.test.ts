@@ -12,7 +12,7 @@ vi.mock("vite", async (importOriginal) => ({
 }));
 
 describe("room-chat static import closure", () => {
-  it("excludes @mantine/core from the room-chat static closure", async () => {
+  it("excludes heavy lazy-only libraries and modules from the room-chat static closure", async () => {
     const root = fileURLToPath(new URL("../../../..", import.meta.url));
     const roomChatEntry = fileURLToPath(
       new URL("./room-chat.tsx", import.meta.url),
@@ -28,6 +28,7 @@ describe("room-chat static import closure", () => {
         write: false,
         minify: false,
         rolldownOptions: {
+          ...config.build?.rolldownOptions,
           input: roomChatEntry,
         },
       },
@@ -65,9 +66,20 @@ describe("room-chat static import closure", () => {
       }
     }
 
-    const forbidden = staticModuleIds.filter((id) =>
-      id.includes("/node_modules/@mantine/core/"),
-    );
+    expect(visited.size).toBeLessThanOrEqual(20);
+
+    const forbiddenPatterns = [
+      "/node_modules/@mantine/core/",
+      "/node_modules/motion/",
+      "/node_modules/motion-dom/",
+      "/node_modules/mermaid/",
+      "/src/features/rooms/chat/message-mail-canvas.tsx",
+      "/src/features/rooms/documents/use-unified-document-page-model.ts",
+    ];
+    const forbidden = staticModuleIds.filter((id) => {
+      const normalized = id.split("\\").join("/");
+      return forbiddenPatterns.some((pattern) => normalized.includes(pattern));
+    });
     expect(forbidden).toEqual([]);
   });
 });
