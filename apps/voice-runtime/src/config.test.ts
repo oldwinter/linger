@@ -259,9 +259,34 @@ describe("loadConfig", () => {
       }),
     ).toMatchObject({
       ttsEndpointUrl: "http://127.0.0.1:19000/v1/audio/speech",
-      llmEndpointUrl: "http://localhost:11434",
+      llmEndpointUrl: "http://localhost:11434/v1/chat/completions",
       llmModel: "qwen2.5:7b",
     });
+
+    // Unified local oMLX discovery precedence: VOICE_LOCAL_LLM_URL > LINGER_LOCAL_INFERENCE_URL > OMLX_BASE_URL.
+    expect(
+      loadCompanionConfig({
+        ...companionBase,
+        OMLX_BASE_URL: "http://127.0.0.1:8000",
+      }).llmEndpointUrl,
+    ).toBe("http://127.0.0.1:8000/v1/chat/completions");
+
+    expect(
+      loadCompanionConfig({
+        ...companionBase,
+        OMLX_BASE_URL: "http://127.0.0.1:8000",
+        LINGER_LOCAL_INFERENCE_URL: "http://127.0.0.1:8001/v1",
+      }).llmEndpointUrl,
+    ).toBe("http://127.0.0.1:8001/v1/chat/completions");
+
+    expect(
+      loadCompanionConfig({
+        ...companionBase,
+        OMLX_BASE_URL: "http://127.0.0.1:8000",
+        LINGER_LOCAL_INFERENCE_URL: "http://127.0.0.1:8001/v1",
+        VOICE_LOCAL_LLM_URL: "http://[::1]:8002/v1/chat/completions",
+      }).llmEndpointUrl,
+    ).toBe("http://[::1]:8002/v1/chat/completions");
 
     expect(() =>
       loadCompanionConfig({
@@ -274,6 +299,20 @@ describe("loadConfig", () => {
       loadCompanionConfig({
         ...companionBase,
         VOICE_LOCAL_LLM_URL: "https://llm.remote.example",
+      }),
+    ).toThrow(/loopback/iu);
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        LINGER_LOCAL_INFERENCE_URL: "https://llm.remote.example/v1",
+      }),
+    ).toThrow(/loopback/iu);
+
+    expect(() =>
+      loadCompanionConfig({
+        ...companionBase,
+        OMLX_BASE_URL: "http://192.168.1.10:8000",
       }),
     ).toThrow(/loopback/iu);
 

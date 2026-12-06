@@ -37,10 +37,14 @@ export {
 export { SentinelStore, type SentinelStoreOptions } from "./sentinel-store.js";
 export {
   assertLoopbackUrl,
+  createDefaultSentinelConfig,
+  DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
   DEFAULT_SENTINEL_CONFIG,
   EMPTY_SENTINEL_STATS,
   LoopbackEndpointError,
+  normalizeLoopbackChatCompletionsUrl,
   quietHoursSchema,
+  resolveDefaultLocalModelUrl,
   sentinelConfigSchema,
   sentinelRuleInputSchema,
   sentinelSourceSchema,

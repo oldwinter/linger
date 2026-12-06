@@ -21,7 +21,7 @@ import { z } from "zod";
 
 import {
   assertLoopbackOnlyUrl,
-  DEFAULT_SCREEN_RECALL_CONFIG,
+  createDefaultScreenRecallConfig,
   EMPTY_RECALL_STATS,
   LocalOnlySecurityError,
   screenRecallConfigSchema,
@@ -122,6 +122,7 @@ function scoreRecord(
 export interface RecallStoreOptions {
   readonly dataDir: string;
   readonly now?: () => number;
+  readonly env?: NodeJS.ProcessEnv;
   /**
    * When true, skips synchronous disk loading in the constructor so the caller
    * can hydrate metadata and NDJSON records asynchronously via `loadMetaAsync()`
@@ -257,15 +258,7 @@ export class RecallStore {
   readonly #recordsFile: string;
   readonly #now: () => number;
 
-  #config: ScreenRecallConfig = {
-    ...DEFAULT_SCREEN_RECALL_CONFIG,
-    exclusions: {
-      blockedApps: [...DEFAULT_SCREEN_RECALL_CONFIG.exclusions.blockedApps],
-      blockedTitlePatterns: [
-        ...DEFAULT_SCREEN_RECALL_CONFIG.exclusions.blockedTitlePatterns,
-      ],
-    },
-  };
+  #config: ScreenRecallConfig;
   #paused = false;
   #pausedUntilMs: number | null = null;
   #stats: RecallStats = { ...EMPTY_RECALL_STATS };
@@ -284,6 +277,7 @@ export class RecallStore {
     this.#metaFile = path.join(options.dataDir, "meta.json");
     this.#recordsFile = path.join(options.dataDir, "records.ndjson");
     this.#now = options.now ?? (() => Date.now());
+    this.#config = createDefaultScreenRecallConfig(options.env);
     if (!options.deferLoad) {
       this.#loadMetaSync();
       this.#loadRecordsSync();

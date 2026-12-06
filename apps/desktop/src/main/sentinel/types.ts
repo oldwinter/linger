@@ -322,6 +322,56 @@ export function assertLoopbackUrl(rawUrl: string): URL {
   return parsed;
 }
 
+export const DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL =
+  "http://127.0.0.1:8000/v1/chat/completions";
+
+/**
+ * Validates a loopback-only local inference URL and normalizes base URLs
+ * (`http://127.0.0.1:8000` or `http://127.0.0.1:8000/v1`) to
+ * `/v1/chat/completions` while keeping URLs already ending in
+ * `/chat/completions` unchanged.
+ */
+export function normalizeLoopbackChatCompletionsUrl(rawUrl: string): string {
+  const parsed = assertLoopbackUrl(rawUrl);
+  if (parsed.search || parsed.hash) {
+    throw new LoopbackEndpointError(
+      redactErrorUrl(rawUrl),
+      "query parameters and fragments not allowed",
+    );
+  }
+  const trimmedPath = parsed.pathname.replace(/\/+$/u, "");
+  const normalizedPath = trimmedPath.endsWith("/chat/completions")
+    ? trimmedPath
+    : trimmedPath.endsWith("/v1")
+      ? `${trimmedPath}/chat/completions`
+      : `${trimmedPath}/v1/chat/completions`;
+  return `${parsed.origin}${normalizedPath}`;
+}
+
+/**
+ * Resolves the default loopback Sentinel classifier URL from
+ * `LINGER_LOCAL_INFERENCE_URL` -> `OMLX_BASE_URL` (ignoring non-loopback or
+ * invalid values) -> unified oMLX default
+ * `http://127.0.0.1:8000/v1/chat/completions`.
+ */
+export function resolveDefaultLocalModelUrl(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const candidates = [
+    env.LINGER_LOCAL_INFERENCE_URL?.trim(),
+    env.OMLX_BASE_URL?.trim(),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      return normalizeLoopbackChatCompletionsUrl(candidate);
+    } catch {
+      // Ignore non-loopback or malformed env overrides and fall back safely.
+    }
+  }
+  return DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
+}
+
 export const sentinelSourceSchema = z.enum([
   "clipboard",
   "downloads",
@@ -385,7 +435,7 @@ export const DEFAULT_SENTINEL_CONFIG: SentinelConfig = {
     terminal: false,
     browser: false,
   },
-  localModelUrl: "http://127.0.0.1:11434/v1/chat/completions",
+  localModelUrl: DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
   localModelId: "qwen2.5:1.5b",
   modelTimeoutMs: 6_000,
   confidenceThreshold: 0.65,
@@ -399,6 +449,17 @@ export const DEFAULT_SENTINEL_CONFIG: SentinelConfig = {
   },
   maxLedgerEntries: 200,
 };
+
+export function createDefaultSentinelConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): SentinelConfig {
+  return {
+    ...DEFAULT_SENTINEL_CONFIG,
+    localModelUrl: resolveDefaultLocalModelUrl(env),
+    sources: { ...DEFAULT_SENTINEL_CONFIG.sources },
+    quietHours: { ...DEFAULT_SENTINEL_CONFIG.quietHours },
+  };
+}
 
 export const EMPTY_SENTINEL_STATS: SentinelStats = {
   eventsSeen: 0,

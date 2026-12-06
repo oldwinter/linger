@@ -351,7 +351,7 @@ describe("BriefingPodcastProducer", () => {
     expect(synthCalls).toHaveBeenCalledTimes(1);
   });
 
-  it("rejects non-loopback LLM endpoints", () => {
+  it("rejects non-loopback LLM endpoints, normalizes /v1 URLs, sets redirect:error, and sends X-oMLX-Cache-Store: off", async () => {
     expect(
       () =>
         new HttpLoopbackLlmClient({
@@ -361,6 +361,36 @@ describe("BriefingPodcastProducer", () => {
     ).toThrowError(
       expect.objectContaining({ code: "privacy_non_loopback_endpoint" }),
     );
+
+    let seenUrl = "";
+    let seenHeaders: Headers | undefined;
+    let seenRedirect: RequestRedirect | undefined;
+    const client = new HttpLoopbackLlmClient({
+      endpointUrl: "http://127.0.0.1:8000/v1",
+      model: "qwen3-8b",
+      fetchImpl: async (input, init) => {
+        seenUrl =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        seenHeaders = new Headers(init?.headers);
+        seenRedirect = init?.redirect;
+        return Response.json({
+          choices: [{ message: { content: '{"title":"Brief","chapters":[]}' } }],
+        });
+      },
+    });
+
+    const content = await client.completeJson({
+      systemPrompt: "sys",
+      userPrompt: "usr",
+    });
+    expect(content).toBe('{"title":"Brief","chapters":[]}');
+    expect(seenUrl).toBe("http://127.0.0.1:8000/v1/chat/completions");
+    expect(seenRedirect).toBe("error");
+    expect(seenHeaders?.get("X-oMLX-Cache-Store")).toBe("off");
   });
 
   it("sanitizes cliche-only LLM titles, chapter titles, fences untrusted prompt data, and validates WAV pause bounds", async () => {

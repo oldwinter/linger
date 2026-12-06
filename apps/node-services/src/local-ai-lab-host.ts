@@ -19,6 +19,8 @@ import {
   createLocalArenaApp,
   createLoopbackLlmCaller,
   CyberDebateOrchestrator,
+  DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+  normalizeLoopbackChatCompletionsUrl,
   SelfRefineRunner,
 } from "./local-arena/index.js";
 import {
@@ -37,8 +39,26 @@ export const LOCAL_ARENA_PREFIX = "/internal/v1/local-arena";
 export const LORA_FORGE_PREFIX = "/internal/v1/lora-forge";
 export const HYBRID_ROUTER_PREFIX = "/internal/v1/hybrid-router";
 
-const DEFAULT_LOOPBACK_LLM_URL = "http://127.0.0.1:8080/v1/chat/completions";
 const DEFAULT_STOP_TIMEOUT_MS = 10_000;
+
+/**
+ * Resolves the loopback-only local oMLX chat-completions endpoint using the
+ * unified precedence: explicit option -> `LOCAL_AI_LAB_LLM_URL` ->
+ * `LINGER_LOCAL_INFERENCE_URL` -> `OMLX_BASE_URL` -> default oMLX `:8000`.
+ */
+export function resolveLocalAiLabLlmUrl(options: {
+  readonly loopbackLlmUrl?: string;
+  readonly environment?: NodeJS.ProcessEnv;
+}): string {
+  const env = options.environment ?? process.env;
+  const rawUrl =
+    options.loopbackLlmUrl?.trim() ||
+    env.LOCAL_AI_LAB_LLM_URL?.trim() ||
+    env.LINGER_LOCAL_INFERENCE_URL?.trim() ||
+    env.OMLX_BASE_URL?.trim() ||
+    DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL;
+  return normalizeLoopbackChatCompletionsUrl(rawUrl).toString();
+}
 
 export interface MountLocalAiLabOptions {
   readonly http: HttpHost;
@@ -88,7 +108,10 @@ export async function mountLocalAiLabRoutes(
   const routerDir = path.join(rootDir, "hybrid-router");
 
   const llmCaller = createLoopbackLlmCaller({
-    baseUrl: options.loopbackLlmUrl ?? DEFAULT_LOOPBACK_LLM_URL,
+    baseUrl: resolveLocalAiLabLlmUrl({
+      loopbackLlmUrl: options.loopbackLlmUrl,
+      environment: env,
+    }),
   });
 
   const debateOrchestrator = new CyberDebateOrchestrator({

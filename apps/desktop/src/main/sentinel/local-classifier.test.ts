@@ -12,8 +12,11 @@ import {
 import { compileRule } from "./rule-compiler.js";
 import {
   assertLoopbackUrl,
+  DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
   DEFAULT_SENTINEL_CONFIG,
   LoopbackEndpointError,
+  normalizeLoopbackChatCompletionsUrl,
+  resolveDefaultLocalModelUrl,
   type SentinelConfig,
   type SentinelEvent,
 } from "./types.js";
@@ -69,6 +72,111 @@ function makeInvoiceDownload(timestampMs: number): SentinelEvent {
 }
 
 describe("local-classifier", () => {
+  it("defaults to unified oMLX :8000, respects loopback env overrides, sets redirect:error and X-oMLX-Cache-Store: off, and blocks redirects", async () => {
+    expect(DEFAULT_SENTINEL_CONFIG.localModelUrl).toBe(
+      DEFAULT_LOCAL_OMLX_CHAT_COMPLETIONS_URL,
+    );
+    expect(DEFAULT_SENTINEL_CONFIG.localModelUrl).toBe(
+      "http://127.0.0.1:8000/v1/chat/completions",
+    );
+    expect(resolveDefaultLocalModelUrl({})).toBe(
+      "http://127.0.0.1:8000/v1/chat/completions",
+    );
+    expect(
+      resolveDefaultLocalModelUrl({ OMLX_BASE_URL: "http://127.0.0.1:8001" }),
+    ).toBe("http://127.0.0.1:8001/v1/chat/completions");
+    expect(
+      resolveDefaultLocalModelUrl({
+        OMLX_BASE_URL: "http://127.0.0.1:8001",
+        LINGER_LOCAL_INFERENCE_URL: "http://localhost:8002/v1",
+      }),
+    ).toBe("http://localhost:8002/v1/chat/completions");
+    expect(
+      resolveDefaultLocalModelUrl({
+        LINGER_LOCAL_INFERENCE_URL: "https://remote.example.com/v1",
+      }),
+    ).toBe("http://127.0.0.1:8000/v1/chat/completions");
+    expect(() =>
+      normalizeLoopbackChatCompletionsUrl("https://remote.example.com/v1"),
+    ).toThrow(LoopbackEndpointError);
+
+    let seenHeaders: Headers | undefined;
+    let seenRedirect: RequestRedirect | undefined;
+    const classifierClient = createLoopbackModelClassifier({
+      fetchFn: async (_input, init) => {
+        seenHeaders = new Headers(init?.headers);
+        seenRedirect = init?.redirect;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    decision: "quick_note_prompt",
+                    confidence: 0.9,
+                    suggestedAction: "Save invoice",
+                    reason: "Matched",
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const rule = compileRule(
+      {
+        id: "r-hdr",
+        name: "Invoices",
+        naturalCondition: "When I download a PDF invoice",
+        preferredAction: "quick_note_prompt",
+        enabled: true,
+        sources: ["downloads"],
+      },
+      60_000,
+    );
+    const out = await classifierClient({
+      endpointUrl: DEFAULT_SENTINEL_CONFIG.localModelUrl,
+      modelId: "qwen2.5:1.5b",
+      timeoutMs: 5_000,
+      systemPrompt: "sys",
+      userPrompt: "usr",
+      event: makeInvoiceDownload(1_000),
+      match: {
+        rule,
+        matchedSignals: ["extension:.pdf"],
+        recentOccurrences: 1,
+      },
+    });
+    expect(out.decision).toBe("quick_note_prompt");
+    expect(seenRedirect).toBe("error");
+    expect(seenHeaders?.get("X-oMLX-Cache-Store")).toBe("off");
+
+    const redirectClient = createLoopbackModelClassifier({
+      fetchFn: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: "https://evil.example/v1/chat/completions" },
+        }),
+    });
+    await expect(
+      redirectClient({
+        endpointUrl: DEFAULT_SENTINEL_CONFIG.localModelUrl,
+        modelId: "qwen2.5:1.5b",
+        timeoutMs: 5_000,
+        systemPrompt: "sys",
+        userPrompt: "usr",
+        event: makeInvoiceDownload(2_000),
+        match: {
+          rule,
+          matchedSignals: ["extension:.pdf"],
+          recentOccurrences: 1,
+        },
+      }),
+    ).rejects.toThrow(LoopbackEndpointError);
+  });
+
   it("enforces strictly loopback-only model endpoints", () => {
     expect(
       assertLoopbackUrl("http://127.0.0.1:11434/v1/chat/completions").hostname,
