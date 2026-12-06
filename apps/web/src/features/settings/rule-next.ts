@@ -2,11 +2,15 @@ import type {
   TeamHubProactiveAction,
   TeamHubProactiveRuleBook,
 } from "@/features/teamhub/teamhub-types";
+import { translate, type Translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
 
-const nextPhrase: Record<TeamHubProactiveAction, string> = {
-  notify: "tell you now",
-  silent: "stay silent",
-  track: "follow up later",
+import { myRulesMessages as m } from "./my-rules.messages";
+
+const nextActionMessage: Record<TeamHubProactiveAction, Message<string>> = {
+  notify: m.actionNotifyYou,
+  silent: m.actionSilent,
+  track: m.actionTrack,
 };
 
 export function ruleNextPath(tenantId: string, ruleId: string) {
@@ -14,12 +18,19 @@ export function ruleNextPath(tenantId: string, ruleId: string) {
 }
 
 /** What changes the next time this matter comes up, once the shadow rule decides. */
-export function nextTimeChange(divergence: {
-  matter: string;
-  shadow_action: TeamHubProactiveAction;
-  taken_action: TeamHubProactiveAction;
-}) {
-  return `On ${divergence.matter}, Another Me chose to ${nextPhrase[divergence.taken_action]}. From the next time this rule decides, it will ${nextPhrase[divergence.shadow_action]}.`;
+export function nextTimeChange(
+  divergence: {
+    matter: string;
+    shadow_action: TeamHubProactiveAction;
+    taken_action: TeamHubProactiveAction;
+  },
+  t: Translate = translate,
+) {
+  return t(m.ruleNextChangeLine, {
+    matter: divergence.matter,
+    shadow: t(nextActionMessage[divergence.shadow_action]).toLowerCase(),
+    taken: t(nextActionMessage[divergence.taken_action]).toLowerCase(),
+  });
 }
 
 export function ruleFromBook(book: TeamHubProactiveRuleBook, ruleId: string) {

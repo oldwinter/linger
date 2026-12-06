@@ -341,4 +341,40 @@ describe("AgentPackagePanel", () => {
 
     queryClient.clear();
   });
+
+  it("guards IME composition on name override Escape and clears on normal Escape", () => {
+    const runtime = createTestTeamHubRuntime();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const parentKeyDown = vi.fn();
+    window.addEventListener("keydown", parentKeyDown);
+
+    try {
+      render(
+        <QueryClientProvider client={queryClient}>
+          <TeamHubRuntimeProvider runtime={runtime}>
+            <AgentPackagePanel
+              mode="import"
+              onBack={vi.fn()}
+              tenantId="tenant-northstar"
+            />
+          </TeamHubRuntimeProvider>
+        </QueryClientProvider>,
+      );
+
+      const input = screen.getByRole("textbox");
+      fireEvent.change(input, { target: { value: "Custom Auditor" } });
+      fireEvent.keyDown(input, { isComposing: true, key: "Escape" });
+      expect(input).toHaveValue("Custom Auditor");
+
+      parentKeyDown.mockClear();
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(input).toHaveValue("");
+      expect(parentKeyDown).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", parentKeyDown);
+      queryClient.clear();
+    }
+  });
 });

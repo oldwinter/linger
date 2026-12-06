@@ -430,22 +430,26 @@ export function matchRank(query: string, name: string) {
 function messageRoomLabel(
   room: TeamHubMessageSearchHit["room"],
   roomNames: Map<string, string>,
+  t: Translate = translate,
 ) {
   if (room.kind === "thread") {
     const parentName = room.parent_room_id
       ? roomNames.get(room.parent_room_id)
       : undefined;
-    return translate(m.threadIn, { name: parentName ?? room.name });
+    return t(m.threadIn, { name: parentName ?? room.name });
   }
   if (room.kind === "direct") return room.name;
   return `#${room.name}`;
 }
 
-function documentLocationLabel(document: TeamHubDocument) {
-  if (document.from.length === 0) return translate(m.library);
+function documentLocationLabel(
+  document: TeamHubDocument,
+  t: Translate = translate,
+) {
+  if (document.from.length === 0) return t(m.library);
   return documentSourceLabels(
     document.from,
-    translate,
+    t,
     (binding) => `${binding.binding_kind}:${binding.context_id}`,
   ).join(", ");
 }
@@ -482,6 +486,7 @@ export function voiceResultName(target: SearchTarget) {
 export function resultTarget(
   result: TargetResult,
   { directRoomIdByPeer, roomNames, tenantId }: TargetContext,
+  t: Translate = translate,
 ): SearchTarget {
   switch (result.kind) {
     case "message": {
@@ -500,7 +505,7 @@ export function resultTarget(
                 message.id,
               )
             : `${roomChatPath(tenantId, room.id)}?message=${encodeURIComponent(message.id)}`,
-        roomLabel: messageRoomLabel(room, roomNames),
+        roomLabel: messageRoomLabel(room, roomNames, t),
         text: markdownPlainText(message.raw_message).slice(
           0,
           MESSAGE_PREVIEW_LENGTH,
@@ -516,7 +521,7 @@ export function resultTarget(
         ),
         id: document.id,
         kind: "document",
-        location: documentLocationLabel(document),
+        location: documentLocationLabel(document, t),
         ownerName: document.owner.display_name,
         path: documentDetailPath({ documentId: document.id, tenantId }),
         updatedAt: document.updated_at,

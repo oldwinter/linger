@@ -1,5 +1,8 @@
 import { chooseUpNext, meetingOpenPath } from "@/features/memory/up-next";
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import { translate, type Translate } from "@/i18n/language";
+
+import { workItemsMessages as m } from "./work-items.messages";
 
 /** A meeting still counts as underway for this long after it starts. */
 const underwayMinutes = 90;
@@ -33,8 +36,15 @@ export function workOpenedDuringMeeting(
   };
 }
 
-export function workOpenedDuringMeetingText(meeting: WorkOpenedDuringMeeting) {
-  if (meeting.minutesIn === 0) return `Opened as ${meeting.label} began.`;
-  const unit = meeting.minutesIn === 1 ? "minute" : "minutes";
-  return `Opened ${meeting.minutesIn} ${unit} into ${meeting.label}.`;
+export function workOpenedDuringMeetingText(
+  meeting: WorkOpenedDuringMeeting,
+  t: Translate = translate,
+) {
+  if (meeting.minutesIn === 0) {
+    return t(m.openedDuringMeetingStart, { label: meeting.label });
+  }
+  return t(m.openedDuringMeetingMinutes, {
+    count: meeting.minutesIn,
+    label: meeting.label,
+  });
 }

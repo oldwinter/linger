@@ -135,7 +135,10 @@ export function ChangeDisplayNameDialog({
         </fieldset>
 
         {alertText ? (
-          <p className="mt-4 text-sm text-app-danger" role="alert">
+          <p
+            className="mt-4 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+            role="alert"
+          >
             {alertText}
           </p>
         ) : null}

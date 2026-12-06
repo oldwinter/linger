@@ -142,7 +142,10 @@ export function WorkItemAssigneesSection({
         />
       </div>
       {assignmentError ? (
-        <p className="text-xs text-app-danger" role="alert">
+        <p
+          className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {updateFailureMessage(assignmentError)}
         </p>
       ) : null}
@@ -182,7 +185,7 @@ export function WorkItemTimelineSection({
         <p className="text-xs text-app-muted">{t(m.loadingTimeline)}</p>
       ) : null}
       {timeline.isError ? (
-        <p className="text-xs text-app-danger" role="alert">
+        <p className="text-xs text-(--app-status-danger-text)" role="alert">
           {t(m.timelineCouldNotBeLoaded)}
         </p>
       ) : null}
@@ -201,7 +204,7 @@ export function WorkItemTimelineSection({
             >
               {formatWorkItemDate(timelineEntryTime(entry), locale)}
             </time>
-            <span className="text-app-body">
+            <span className="min-w-0 text-app-body [overflow-wrap:anywhere]">
               {timelineEntryLabel(entry, t)}
             </span>
           </li>

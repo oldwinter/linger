@@ -53,20 +53,22 @@ export function DirectConnectionSection() {
         aria-label={t(m.directTitle)}
         className="divide-y divide-border rounded-2xl border border-border bg-background"
       >
-        <li className="flex items-center gap-3 px-6 py-4">
+        <li className="flex items-center gap-3 px-4 py-3.5 sm:px-6 sm:py-4">
           <div className="min-w-0 flex-1">
             <p className="text-sm text-foreground">{t(m.directLanTitle)}</p>
-            <p className="flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground">
+            <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm text-muted-foreground">
               <StatusDot
                 tone={lanAddresses.length > 0 ? "success" : "neutral"}
               />
-              {lanAddresses.length > 0
-                ? t(m.directReady)
-                : t(m.directUnavailable)}
+              <span className="shrink-0">
+                {lanAddresses.length > 0
+                  ? t(m.directReady)
+                  : t(m.directUnavailable)}
+              </span>
               {lanAddresses.length > 0 ? (
                 <>
                   <span aria-hidden>·</span>
-                  <span className="truncate font-mono text-xs">
+                  <span className="min-w-0 font-mono text-xs tabular-nums [overflow-wrap:anywhere]">
                     {lanAddresses.join(", ")}
                   </span>
                 </>
@@ -75,24 +77,26 @@ export function DirectConnectionSection() {
           </div>
         </li>
 
-        <li className="flex flex-col gap-3 px-6 py-4">
-          <div className="flex items-center gap-3">
+        <li className="flex flex-col gap-3 px-4 py-3.5 sm:px-6 sm:py-4">
+          <div className="flex flex-wrap items-start justify-between gap-3 sm:flex-nowrap sm:items-center">
             <div className="min-w-0 flex-1">
-              <p className="flex items-center gap-2 text-sm text-foreground">
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-sm text-foreground">
                 <span>{t(m.tailscaleTitle)}</span>
                 <span className="shrink-0 text-xs text-muted-foreground">
                   {t(m.tailscaleBadge)}
                 </span>
               </p>
-              <p className="flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground">
+              <p className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm text-muted-foreground">
                 <StatusDot tone={tailscaleReady ? "success" : "neutral"} />
-                {tailscaleReady
-                  ? t(m.tailscaleDetected)
-                  : t(m.tailscaleNotDetected)}
+                <span className="shrink-0">
+                  {tailscaleReady
+                    ? t(m.tailscaleDetected)
+                    : t(m.tailscaleNotDetected)}
+                </span>
                 {tailscaleReady ? (
                   <>
                     <span aria-hidden>·</span>
-                    <span className="truncate font-mono text-xs">
+                    <span className="min-w-0 font-mono text-xs tabular-nums [overflow-wrap:anywhere]">
                       {tailscaleAddresses.join(", ")}
                     </span>
                   </>

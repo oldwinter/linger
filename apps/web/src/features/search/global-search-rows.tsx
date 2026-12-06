@@ -66,15 +66,17 @@ export function EmptyState({
       <span className="mb-2 grid size-10 place-items-center rounded-xl bg-(--app-field-surface) text-muted-foreground shadow-outline">
         <Icon icon={Search01Icon} size={20} />
       </span>
-      <p className="text-sm font-medium text-foreground">{title}</p>
+      <p className="max-w-full text-sm font-medium text-foreground [overflow-wrap:anywhere]">
+        {title}
+      </p>
       <p
-        className={`text-sm ${tone === "danger" ? "text-app-danger" : "text-muted-foreground"}`}
+        className={`max-w-full text-sm [overflow-wrap:anywhere] ${tone === "danger" ? "text-(--app-status-danger-text)" : "text-muted-foreground"}`}
       >
         {detail}
       </p>
       {action ? (
         <button
-          className="mt-3 h-8 rounded-full border border-border px-3 text-xs font-medium text-foreground transition-colors duration-150 hover:border-foreground/15 hover:bg-accent"
+          className="mt-3 h-8 rounded-full border border-border px-3 text-xs font-medium text-foreground transition-colors duration-150 hover:border-foreground/15 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           onClick={action.onSelect}
           type="button"
         >
@@ -122,7 +124,7 @@ export function ScopeCard({
   return (
     <button
       aria-selected={active}
-      className={`global-search-enter group/scope grid h-14 grid-cols-[36px_minmax(0,1fr)_auto] items-center gap-3 rounded-lg border px-2.5 text-left transition-colors duration-150 ${
+      className={`global-search-enter group/scope grid h-14 grid-cols-[36px_minmax(0,1fr)_auto] items-center gap-3 rounded-lg border px-2.5 text-left transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus ${
         highlighted
           ? "border-app-border-strong bg-app-hover"
           : "border-app-border hover:border-app-border-strong hover:bg-app-hover"
@@ -192,7 +194,7 @@ export function ResultRow({
       >
         <button
           aria-selected={active}
-          className="relative z-[1] grid h-10 min-w-0 flex-1 grid-cols-[32px_minmax(0,1fr)] items-center gap-3 rounded-sm px-3 text-left"
+          className="relative z-[1] grid h-10 min-w-0 flex-1 grid-cols-[32px_minmax(0,1fr)] items-center gap-3 rounded-sm px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-row
           id={`global-search-result-${index}`}
           onClick={onOpen}
@@ -211,7 +213,7 @@ export function ResultRow({
         <button
           aria-keyshortcuts="Delete"
           aria-label={t(m.removeRecentSearch, { query: result.text })}
-          className="relative z-[1] mr-2 grid size-8 shrink-0 place-items-center rounded-md text-app-subtle opacity-60 transition-[opacity,color,background-color] duration-150 hover:bg-app-hover hover:text-app-ink hover:opacity-100 focus-visible:opacity-100"
+          className="relative z-[1] mr-2 grid size-8 shrink-0 place-items-center rounded-md text-app-subtle opacity-60 transition-[opacity,color,background-color] duration-150 hover:bg-app-hover hover:text-app-ink hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
           data-voice-risk="never"
           onClick={() => onRemoveRecent(result.text)}
           type="button"
@@ -222,7 +224,7 @@ export function ResultRow({
     );
   }
   if (result.kind === "scope") return null;
-  const target = resultTarget(result, context);
+  const target = resultTarget(result, context, t);
   const meta =
     target.kind === "message"
       ? relativeTimeLabel(target.createdAt, t)
@@ -232,7 +234,7 @@ export function ResultRow({
   return (
     <button
       aria-selected={active}
-      className="global-search-enter relative z-[1] grid h-[52px] w-full grid-cols-[32px_minmax(0,1fr)_auto] items-center gap-3 rounded-sm px-3 text-left"
+      className="global-search-enter relative z-[1] grid h-[52px] w-full grid-cols-[32px_minmax(0,1fr)_auto] items-center gap-3 rounded-sm px-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
       data-row
       id={`global-search-result-${index}`}
       onClick={onOpen}
@@ -252,7 +254,7 @@ export function ResultRow({
       />
       <span className="grid min-w-10 justify-items-end">
         <span
-          className={`col-start-1 row-start-1 text-xs tabular-nums text-app-subtle transition-opacity duration-[var(--app-micro-duration)] ${
+          className={`col-start-1 row-start-1 whitespace-nowrap text-xs tabular-nums text-app-subtle transition-opacity duration-[var(--app-micro-duration)] ${
             highlighted ? "opacity-0" : "opacity-100"
           }`}
         >
@@ -291,8 +293,14 @@ function TargetRowContent({
     <>
       <TargetTile target={target} />
       <span className="flex min-w-0 flex-col gap-0.5">
-        <span className="flex min-w-0 items-center gap-2 text-sm font-medium leading-5 text-app-ink">
-          <span className="truncate">
+        <span className="flex min-w-0 items-center gap-2 overflow-hidden text-sm font-medium leading-5 text-app-ink">
+          <span
+            className={
+              target.kind === "message"
+                ? "min-w-0 max-w-[55%] shrink-0 truncate"
+                : "min-w-0 truncate"
+            }
+          >
             {target.kind === "message" ? (
               target.author.name
             ) : (
@@ -300,7 +308,7 @@ function TargetRowContent({
             )}
           </span>
           {target.kind === "message" ? (
-            <span className="shrink-0 truncate text-xs text-muted-foreground">
+            <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
               {t(m.inRoom, { room: target.roomLabel })}
             </span>
           ) : null}

@@ -521,7 +521,10 @@ export function WorkItemDetailDrawer({
             </p>
           ) : null}
           {archiveError ? (
-            <p className="text-xs text-app-danger" role="alert">
+            <p
+              className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+              role="alert"
+            >
               {updateFailureMessage(archiveError)}
             </p>
           ) : null}
@@ -571,7 +574,7 @@ export function WorkItemDetailDrawer({
             {item.snoozed_until ? (
               <>
                 <dt className="text-muted-foreground">{t(m.snoozedUntil)}</dt>
-                <dd className="text-foreground">
+                <dd className="tabular-nums text-foreground">
                   <time dateTime={item.snoozed_until}>
                     {formatWorkItemDate(item.snoozed_until, locale)}
                   </time>
@@ -928,13 +931,21 @@ function WorkItemDrawerEditForm({
           onChange={(event) =>
             dispatch({ title: event.target.value, type: "setTitle" })
           }
+          onKeyDown={(event) => {
+            if (
+              event.key === "Enter" &&
+              (event.nativeEvent.isComposing || event.keyCode === 229)
+            ) {
+              event.preventDefault();
+            }
+          }}
           placeholder={t(m.titlePlaceholder)}
           ref={titleInputRef}
           value={title}
         />
       </label>
       {titleTooLong ? (
-        <p className="text-xs text-app-danger" role="alert">
+        <p className="text-xs text-(--app-status-danger-text)" role="alert">
           {t(m.titleTooLong, { limit: WORK_ITEM_TITLE_LIMIT })}
         </p>
       ) : null}
@@ -1174,19 +1185,22 @@ function WorkItemDrawerEditForm({
           </p>
         )}
         {externalLinkMissingLabel ? (
-          <p className="text-xs text-app-danger" role="alert">
+          <p className="text-xs text-(--app-status-danger-text)" role="alert">
             {t(vm.externalLinkLabelRequired)}
           </p>
         ) : null}
         {externalLinkInvalidUrl ? (
-          <p className="text-xs text-app-danger" role="alert">
+          <p className="text-xs text-(--app-status-danger-text)" role="alert">
             {t(vm.externalLinkUrlInvalid)}
           </p>
         ) : null}
       </div>
 
       {saveError ? (
-        <p className="text-xs text-app-danger" role="alert">
+        <p
+          className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {saveError}
         </p>
       ) : null}
@@ -1245,7 +1259,10 @@ function WorkItemCommentsList({
           {t(m.loadingComments)}
         </p>
       ) : commentsQuery.isError ? (
-        <div className="space-y-2 text-xs text-app-danger" role="alert">
+        <div
+          className="space-y-2 text-xs text-(--app-status-danger-text)"
+          role="alert"
+        >
           <p>{commentsQuery.error.message || t(m.commentsLoadFailed)}</p>
           <Button
             onClick={() => void commentsQuery.refetch()}
@@ -1350,7 +1367,7 @@ function WorkItemCommentForm({
 
   return (
     <form
-      className="shrink-0 space-y-2 bg-app-surface px-5 py-3"
+      className="shrink-0 space-y-2 border-t border-app-border bg-app-surface px-5 py-3"
       onSubmit={submitComment}
     >
       <textarea
@@ -1367,7 +1384,10 @@ function WorkItemCommentForm({
         value={draft}
       />
       {addComment.isError ? (
-        <p className="text-xs text-app-danger" role="alert">
+        <p
+          className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {addComment.error.message || t(m.commentPostFailed)}
         </p>
       ) : null}

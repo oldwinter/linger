@@ -20,6 +20,8 @@ import {
   clearDesktopNotificationPauses,
   setDesktopNotificationPause,
 } from "@/features/rooms/desktop-notification-pause";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { DesktopNotificationsSettings } from "./desktop-notifications-settings";
 
@@ -36,6 +38,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  resetLanguageForTest();
 });
 
 describe("Desktop notifications setting", () => {
@@ -207,5 +210,31 @@ describe("Desktop notifications pause", () => {
     expect(
       localStorage.getItem("desktop-notification-pause.v1:account-a"),
     ).toBeNull();
+  });
+
+  it("formats the paused-until time using the active zh-CN locale", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 10, 15, 9, 30));
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    await setLanguage("zh-CN");
+    stubNotification("granted");
+    const target = new Date(2026, 10, 15, 10, 30);
+    setDesktopNotificationPause("account-a", target);
+
+    render(<DesktopNotificationsSettings accountId="account-a" />);
+
+    const formatted = new Intl.DateTimeFormat("zh-CN", {
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+      month: "short",
+    }).format(target);
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent(
+      `${zhCN.accountSettings.pausedUntil} ${formatted}${zhCN.accountSettings.pausedUntilEnd}`,
+    );
+    expect(within(status).getByText(formatted)).toHaveClass("tabular-nums");
   });
 });

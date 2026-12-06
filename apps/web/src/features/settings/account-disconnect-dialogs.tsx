@@ -71,7 +71,10 @@ export function DisconnectAccountDialog({
       }
     >
       {disconnect.error ? (
-        <p className="px-5 py-4 text-sm text-app-danger" role="alert">
+        <p
+          className="px-5 py-4 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {disconnect.error.message}
         </p>
       ) : null}

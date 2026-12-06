@@ -238,13 +238,24 @@ export function WorkItemCreateDialog({
             }`}
             disabled={createIssue.isPending}
             onChange={(event) => setTitle(event.target.value)}
+            onKeyDown={(event) => {
+              if (
+                event.key === "Enter" &&
+                (event.nativeEvent.isComposing || event.keyCode === 229)
+              ) {
+                event.preventDefault();
+              }
+            }}
             placeholder={t(m.titlePlaceholder)}
             ref={titleInputRef}
             value={title}
           />
         </label>
         {titleTooLong ? (
-          <span className="mt-1 block text-sm text-app-danger" role="alert">
+          <span
+            className="mt-1 block text-sm text-(--app-status-danger-text)"
+            role="alert"
+          >
             {t(m.titleTooLong, { limit: WORK_ITEM_TITLE_LIMIT })}
           </span>
         ) : null}
@@ -300,7 +311,10 @@ export function WorkItemCreateDialog({
         </label>
 
         {failureMessage ? (
-          <p className="mt-3 text-sm text-app-danger" role="alert">
+          <p
+            className="mt-3 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+            role="alert"
+          >
             {failureMessage}
           </p>
         ) : null}

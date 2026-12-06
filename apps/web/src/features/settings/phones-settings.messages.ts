@@ -115,6 +115,7 @@ export const phonesMessages = defineMessages("phones", {
   companionQrLabel: "Mobile pairing QR code",
   companionExpiresIn: "Expires in {min}:{sec}",
   companionPairingCompleting: "Completing pairing…",
+  companionDefaultDeviceName: "Mobile",
   companionPairingSucceeded: "Paired with {name}.",
   companionPairingExpired:
     "Pairing code expired — click Open Pairing to generate a new code.",

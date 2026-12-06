@@ -1,5 +1,12 @@
 import { useMutation } from "@tanstack/react-query";
-import { type FormEvent, useEffect, useId, useRef, useState } from "react";
+import {
+  type FormEvent,
+  type KeyboardEvent,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+} from "react";
 
 import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
@@ -65,6 +72,15 @@ export function ChangePasswordDialog({
     }
   }
 
+  function guardImeEnter(event: KeyboardEvent<HTMLInputElement>) {
+    if (
+      event.key === "Enter" &&
+      (event.nativeEvent.isComposing || event.keyCode === 229)
+    ) {
+      event.preventDefault();
+    }
+  }
+
   return (
     <ModalDialog
       onClose={requestClose}
@@ -101,6 +117,7 @@ export function ChangePasswordDialog({
               resetFailure();
               setCurrentPassword(event.target.value);
             }}
+            onKeyDown={guardImeEnter}
             type="password"
             value={currentPassword}
           />
@@ -111,6 +128,7 @@ export function ChangePasswordDialog({
               resetFailure();
               setNewPassword(event.target.value);
             }}
+            onKeyDown={guardImeEnter}
             type="password"
             value={newPassword}
           />
@@ -127,6 +145,7 @@ export function ChangePasswordDialog({
               resetFailure();
               setConfirmation(event.target.value);
             }}
+            onKeyDown={guardImeEnter}
             type="password"
             value={confirmation}
           />
@@ -134,7 +153,7 @@ export function ChangePasswordDialog({
 
         {mismatch ? (
           <p
-            className="mt-4 text-sm text-app-danger"
+            className="mt-4 text-sm text-(--app-status-danger-text)"
             id={mismatchId}
             role="alert"
           >
@@ -142,7 +161,10 @@ export function ChangePasswordDialog({
           </p>
         ) : null}
         {mutation.error ? (
-          <p className="mt-4 text-sm text-app-danger" role="alert">
+          <p
+            className="mt-4 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+            role="alert"
+          >
             {mutation.error.message}
           </p>
         ) : null}

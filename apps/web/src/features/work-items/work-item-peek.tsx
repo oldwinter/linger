@@ -391,7 +391,10 @@ export function WorkItemPeek({
           </p>
         ) : null}
         {archiveError ? (
-          <p className="text-xs text-app-danger" role="alert">
+          <p
+            className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+            role="alert"
+          >
             {updateFailureMessage(archiveError)}
           </p>
         ) : null}
@@ -406,7 +409,7 @@ export function WorkItemPeek({
           />
         ) : (
           <div className="flex items-start gap-3">
-            <p className="min-w-0 flex-1 whitespace-pre-wrap text-sm leading-6 text-app-body">
+            <p className="min-w-0 flex-1 whitespace-pre-wrap text-sm leading-6 text-app-body [overflow-wrap:anywhere]">
               {item.description || t(m.noDescription)}
             </p>
             <Button
@@ -450,7 +453,7 @@ export function WorkItemPeek({
             <p className="text-xs text-app-muted">{t(m.loadingComments)}</p>
           ) : null}
           {comments.isError ? (
-            <p className="text-xs text-app-danger" role="alert">
+            <p className="text-xs text-(--app-status-danger-text)" role="alert">
               {t(m.commentsCouldNotBeLoaded)}
             </p>
           ) : null}
@@ -481,12 +484,15 @@ export function WorkItemPeek({
         <WorkItemTimelineSection tenantId={tenantId} workItemId={workItem.id} />
 
         {target.isError ? (
-          <p className="text-xs text-app-danger" role="alert">
+          <p className="text-xs text-(--app-status-danger-text)" role="alert">
             {t(m.workItemDetailsLoadFailed)}
           </p>
         ) : null}
         {transition.error ? (
-          <p className="text-xs text-app-danger" role="alert">
+          <p
+            className="text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+            role="alert"
+          >
             {updateFailureMessage(transition.error)}
           </p>
         ) : null}
@@ -555,12 +561,14 @@ function CommentEntry({ comment }: { comment: TeamHubWorkItemComment }) {
           name={comment.author.display_name}
           size="micro"
         />
-        <span className="font-medium text-app-ink">
+        <span className="min-w-0 truncate font-medium text-app-ink">
           {comment.author.display_name}
         </span>
-        <span>{formatWorkItemDate(comment.created_at, locale)}</span>
+        <span className="shrink-0 tabular-nums">
+          {formatWorkItemDate(comment.created_at, locale)}
+        </span>
       </div>
-      <p className="mt-1 whitespace-pre-wrap text-sm leading-5 text-app-body">
+      <p className="mt-1 whitespace-pre-wrap text-sm leading-5 text-app-body [overflow-wrap:anywhere]">
         {comment.body}
       </p>
     </li>
@@ -645,7 +653,13 @@ function WorkItemEditForm({
   function handleFieldKeyDown(
     event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
   ) {
-    if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      if (event.key === "Enter" && event.currentTarget.tagName === "INPUT") {
+        event.preventDefault();
+      }
+      return;
+    }
+    if (event.key !== "Escape") return;
     event.preventDefault();
     event.stopPropagation();
     onCancel();
@@ -671,7 +685,10 @@ function WorkItemEditForm({
         />
       </label>
       {titleTooLong ? (
-        <span className="block text-sm text-app-danger" role="alert">
+        <span
+          className="block text-sm text-(--app-status-danger-text)"
+          role="alert"
+        >
           {t(m.titleTooLong, { limit: WORK_ITEM_TITLE_LIMIT })}
         </span>
       ) : null}
@@ -710,7 +727,10 @@ function WorkItemEditForm({
       </label>
 
       {update.error ? (
-        <p className="text-sm text-app-danger" role="alert">
+        <p
+          className="text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {updateFailureMessage(update.error)}
         </p>
       ) : null}

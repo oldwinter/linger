@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { workItemPairContrast, workItemPairPath } from "./work-item-pair";
 
@@ -10,6 +13,10 @@ const login = {
 };
 
 describe("work item pair", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
+
   it("builds a dashboard path for the two cards", () => {
     expect(workItemPairPath("tenant one", "left", "right")).toBe(
       "/t/tenant%20one/dashboard/side-by-side?left=left&right=right",
@@ -30,5 +37,22 @@ describe("work item pair", () => {
     expect(
       workItemPairContrast(login, { ...login, title: "Fix login again" }),
     ).toBe("Same state, same priority, and the same kind of room.");
+  });
+
+  it("localizes side-by-side contrast copy in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    expect(
+      workItemPairContrast(login, { ...login, title: "Fix login again" }),
+    ).toBe(zhCN.workItems.pairSameFacts);
+    const diff = workItemPairContrast(login, {
+      priority: "low",
+      room: false,
+      state: "open",
+      title: "Write the note",
+    });
+    expect(diff).toContain(zhCN.workItems.pairStateInProgress);
+    expect(diff).toContain(zhCN.workItems.pairPriorityLow);
+    expect(diff).not.toContain("is in progress");
+    expect(diff).not.toContain("has a room doing the work");
   });
 });

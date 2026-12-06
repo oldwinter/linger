@@ -151,7 +151,10 @@ export function BrowserPreferencesSettings() {
         </p>
       ) : null}
       {result === "failed" ? (
-        <p className="mt-3 text-xs text-app-danger" role="alert">
+        <p
+          className="mt-3 text-xs text-(--app-status-danger-text)"
+          role="alert"
+        >
           {t(m.preferencesClearFailed)}
         </p>
       ) : null}

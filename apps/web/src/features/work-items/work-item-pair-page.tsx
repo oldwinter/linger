@@ -62,6 +62,7 @@ export function WorkItemPairPage() {
           state: right.data.state,
           title: right.data.title,
         },
+        t,
       )
     : undefined;
 
@@ -74,7 +75,9 @@ export function WorkItemPairPage() {
             {t(m.sideBySideDescription)}
           </p>
           {contrast ? (
-            <p className="mt-3 text-sm text-foreground">{contrast}</p>
+            <p className="mt-3 text-sm text-foreground [overflow-wrap:anywhere]">
+              {contrast}
+            </p>
           ) : null}
         </header>
         {leftId.length === 0 || rightId.length === 0 || leftId === rightId ? (
@@ -104,7 +107,7 @@ export function WorkItemPairPage() {
           </div>
         )}
         <Link
-          className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="self-start rounded-sm text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           state={
             restoreSelectedIds
               ? ({
@@ -165,7 +168,7 @@ function WorkItemColumn({
   if (error && !(error instanceof TeamHubError && error.status === 404)) {
     return (
       <div className="space-y-3" role="alert">
-        <p className="text-sm text-app-danger">
+        <p className="text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]">
           {error.message || t(m.workItemLoadFailed)}
         </p>
         <Button
@@ -187,22 +190,27 @@ function WorkItemColumn({
     );
   }
   const story = (timeline.data?.items ?? []).flatMap((entry) =>
-    entry.type === "activity" ? [workItemActivityText(entry.activity)] : [],
+    entry.type === "activity" ? [workItemActivityText(entry.activity, t)] : [],
   );
   return (
     <article
       aria-label={item.title}
-      className="flex flex-col gap-3 rounded-2xl border border-border px-4 py-4"
+      className="flex min-w-0 flex-col gap-3 rounded-2xl border border-border px-4 py-4"
     >
-      <h2 className="text-lg text-foreground">{item.title}</h2>
-      <p className="whitespace-pre-wrap text-sm text-foreground">
+      <h2 className="text-lg text-foreground [overflow-wrap:anywhere]">
+        {item.title}
+      </h2>
+      <p className="whitespace-pre-wrap text-sm text-foreground [overflow-wrap:anywhere]">
         {item.description.trim() ? item.description : t(m.noDescriptionYet)}
       </p>
       {story.length > 0 ? (
-        <ol aria-label={`${item.title} story`} className="flex flex-col gap-2">
+        <ol
+          aria-label={t(m.pairItemStoryLabel, { title: item.title })}
+          className="flex flex-col gap-2"
+        >
           {story.map((line, index) => (
             <li
-              className="text-sm text-muted-foreground"
+              className="text-sm text-muted-foreground [overflow-wrap:anywhere]"
               key={`${index}-${line}`}
             >
               {line}
