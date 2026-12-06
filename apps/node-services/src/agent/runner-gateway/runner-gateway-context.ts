@@ -10,6 +10,7 @@ import type {
   DebugInspected,
   DebugHistoryInspectionRequest,
   DebugHistoryInspectionResult,
+  LocalModelsKitUpdateStatus,
   LocalModelsSnapshot,
   LocalSpeechSnapshot,
   LocalTtsSnapshot,
@@ -57,6 +58,7 @@ import { operationMCPPrepareIdentity } from "./runner-operations.js";
 import type { RunnerComputerTools } from "./runner-computer-tools.js";
 import type { RunnerHerdrCore } from "./runner-herdr-core.js";
 import type { RunnerLocalModels } from "./runner-local-models.js";
+import type { RunnerLocalModelsKit } from "./runner-local-models-kit.js";
 import type { RunnerLocalSpeech } from "./runner-local-speech.js";
 import type { RunnerLocalTts } from "./runner-local-tts.js";
 import type { ModelQueue } from "./model-queue.js";
@@ -318,6 +320,10 @@ export interface ConnectedRunner {
   localModelsRevision: number;
   /** The latest runner.local_models snapshot reported on this connection. */
   localModelsSnapshot?: LocalModelsSnapshot;
+  /** The last runner.local_models_kit revision; 0 until the connection sends one. */
+  localModelsKitRevision: number;
+  /** The latest runner.local_models_kit status reported on this connection. */
+  localModelsKitStatus?: LocalModelsKitUpdateStatus;
   /** The last runner.local_speech revision; 0 until the connection sends one. */
   localSpeechRevision: number;
   /** The latest runner.local_speech snapshot reported on this connection. */
@@ -449,6 +455,7 @@ export interface RunnerGatewayControllers {
   readonly computerTools: () => RunnerComputerTools;
   readonly herdrCore: () => RunnerHerdrCore;
   readonly localModels: () => RunnerLocalModels;
+  readonly localModelsKit: () => RunnerLocalModelsKit;
   readonly localSpeech: () => RunnerLocalSpeech;
   readonly localTts: () => RunnerLocalTts;
   readonly subscriptionPool: () => RunnerSubscriptionPool;

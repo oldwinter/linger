@@ -67,6 +67,7 @@ import {
 } from "./runner-gateway-principal.js";
 import { isLocalSkillOutcome } from "./runner-local-capabilities.js";
 import { isLocalModelsOutcome } from "./runner-local-models.js";
+import { isLocalModelsKitOutcome } from "./runner-local-models-kit.js";
 import {
   isLocalAsrTranscribeOutcome,
   isLocalSpeechActionOutcome,
@@ -135,6 +136,7 @@ export class RunnerConnections {
       | "computerTools"
       | "herdrCore"
       | "localModels"
+      | "localModelsKit"
       | "localSpeech"
       | "localTts"
       | "subscriptionPool"
@@ -512,6 +514,7 @@ export class RunnerConnections {
       runtimeDiagnosticsRevision: 0,
       windowsGitBash,
       localModelsRevision: 0,
+      localModelsKitRevision: 0,
       localSpeechRevision: 0,
       localTtsRevision: 0,
       subscriptionPoolRevision: 0,
@@ -652,6 +655,7 @@ export class RunnerConnections {
               "local_models_forward_compat",
               "local_speech_forward_compat",
               "windows_git_bash",
+              "local_models_kit_update",
             ],
           }
         : {}),
@@ -982,6 +986,14 @@ export class RunnerConnections {
     }
     if (isLocalModelsOutcome(envelope)) {
       this.owners.localModels().receiveOutcome(connection, envelope);
+      return;
+    }
+    if (envelope.type === "runner.local_models_kit") {
+      this.owners.localModelsKit().receiveStatus(connection, envelope);
+      return;
+    }
+    if (isLocalModelsKitOutcome(envelope)) {
+      this.owners.localModelsKit().receiveOutcome(connection, envelope);
       return;
     }
     if (envelope.type === "runner.local_speech") {
@@ -1390,6 +1402,7 @@ export class RunnerConnections {
   #cleanupConnectionWaiters(connection: ConnectedRunner): void {
     this.owners.capabilities().rejectConnectionWaiters(connection);
     this.owners.localModels().disconnected(connection);
+    this.owners.localModelsKit().disconnected(connection);
     this.owners.localSpeech().disconnected(connection);
     this.owners.localTts().disconnected(connection);
     this.owners.subscriptionPool().disconnected(connection);

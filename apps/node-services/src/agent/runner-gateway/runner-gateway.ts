@@ -87,6 +87,11 @@ import {
   type LocalModelActionCommand,
 } from "./runner-local-models.js";
 import {
+  RunnerLocalModelsKit,
+  type LocalModelsKitActionAck,
+  type LocalModelsKitActionCommand,
+} from "./runner-local-models-kit.js";
+import {
   RunnerLocalSpeech,
   type LocalAsrTranscribeCommand,
   type LocalAsrTranscribeResult,
@@ -201,6 +206,7 @@ export class RunnerGateway
   readonly #computerTools: RunnerComputerTools;
   readonly #herdrCore: RunnerHerdrCore;
   readonly #localModels: RunnerLocalModels;
+  readonly #localModelsKit: RunnerLocalModelsKit;
   readonly #localSpeech: RunnerLocalSpeech;
   readonly #localTts: RunnerLocalTts;
   readonly #lookAround: RunnerLookAround;
@@ -223,6 +229,7 @@ export class RunnerGateway
       computerTools: () => this.#computerTools,
       herdrCore: () => this.#herdrCore,
       localModels: () => this.#localModels,
+      localModelsKit: () => this.#localModelsKit,
       localSpeech: () => this.#localSpeech,
       localTts: () => this.#localTts,
       subscriptionPool: () => this.#subscriptionPool,
@@ -280,6 +287,7 @@ export class RunnerGateway
     this.#computerTools = new RunnerComputerTools(context, owners);
     this.#herdrCore = new RunnerHerdrCore(context, owners);
     this.#localModels = new RunnerLocalModels(context, owners);
+    this.#localModelsKit = new RunnerLocalModelsKit(context, owners);
     this.#localSpeech = new RunnerLocalSpeech(context, owners);
     this.#localTts = new RunnerLocalTts(context, owners);
     this.#lookAround = new RunnerLookAround({
@@ -543,6 +551,12 @@ export class RunnerGateway
     command: LocalModelActionCommand,
   ): Promise<LocalModelActionAck> {
     return this.#localModels.act(command);
+  }
+
+  async actOnLocalModelsKit(
+    command: LocalModelsKitActionCommand,
+  ): Promise<LocalModelsKitActionAck> {
+    return this.#localModelsKit.act(command);
   }
 
   async ensureLocalModelLoaded(

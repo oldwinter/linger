@@ -20,6 +20,7 @@ import {
   type TeamHubRuntimeStateClient,
 } from "../executor/teamhub-runtime-state-client.js";
 import { RunnerDaemonIdentityInUseError } from "./runner-operation.js";
+import type { LocalModelsKitStatusReport } from "./runner-local-models-kit.js";
 
 export interface LocalComputerOwner {
   readonly ownerActorId: string;
@@ -99,6 +100,11 @@ export interface LocalComputerRegistry {
     computerId: string,
     snapshot: LocalModelsSnapshot,
   ): Promise<void>;
+  /** Replaces the Computer's stored localmodels kit update status. */
+  recordLocalModelsKit?(
+    computerId: string,
+    report: LocalModelsKitStatusReport,
+  ): Promise<void>;
   /** Replaces the Computer's stored local speech catalog with its latest snapshot. */
   recordLocalSpeech?(
     computerId: string,
@@ -127,6 +133,7 @@ type TeamHubLocalComputerClient = Pick<
       TeamHubRuntimeStateClient,
       | "reportHerdrEvent"
       | "reportHerdrCoreEvent"
+      | "recordLocalModelsKit"
       | "recordLocalSpeech"
       | "recordLocalTts"
     >
@@ -251,6 +258,13 @@ const buildTeamHubLocalComputerRegistry = (
     await client.recordLocalModels({
       computer_id: computerId,
       snapshot: structuredClone(snapshot),
+    });
+  },
+  async recordLocalModelsKit(computerId, report) {
+    await client.recordLocalModelsKit?.({
+      computer_id: computerId,
+      observed_at: report.observedAt,
+      status: structuredClone(report.status),
     });
   },
   async recordLocalSpeech(computerId, snapshot) {

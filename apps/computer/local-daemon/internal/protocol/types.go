@@ -126,6 +126,7 @@ const (
 	CommandCapabilityBrowserConnect       = wire.TypeExecute + ":" + wire.KindBrowserConnect
 	CommandCapabilityComputerPermission   = wire.TypeExecute + ":" + wire.KindComputerPermission
 	CommandCapabilityLocalModels          = wire.TypeExecute + ":" + wire.KindLocalModels
+	CommandCapabilityLocalModelsKit       = wire.TypeExecute + ":" + wire.KindLocalModelsKit
 	CommandCapabilityLocalSpeechAction    = wire.TypeExecute + ":" + wire.KindLocalSpeechAction
 	CommandCapabilityLocalAsrTranscribe   = wire.TypeExecute + ":" + wire.KindLocalAsrTranscribe
 	CommandCapabilityLocalTtsAction       = wire.TypeExecute + ":" + wire.KindLocalTtsAction
@@ -159,6 +160,7 @@ const (
 	EventHerdrAgent                              = wire.TypeRunnerHerdrEvent
 	EventHerdrCore                               = wire.TypeRunnerHerdrCoreEvent
 	EventLocalModels                             = wire.TypeRunnerLocalModels
+	EventLocalModelsKit                          = wire.TypeRunnerLocalModelsKit
 	EventLocalSpeech                             = wire.TypeRunnerLocalSpeech
 	EventLocalTts                                = wire.TypeRunnerLocalTts
 	EventSubscriptionPool                        = wire.TypeRunnerSubscriptionPool
@@ -176,6 +178,8 @@ const (
 	EventCapabilityComputerPermissionFailed      = wire.TypeExecuted + ":" + wire.KindComputerPermission + ":" + wire.OutcomeFailed
 	EventCapabilityLocalModelsAccepted           = wire.TypeExecuted + ":" + wire.KindLocalModels + ":" + wire.OutcomeAccepted
 	EventCapabilityLocalModelsRefused            = wire.TypeExecuted + ":" + wire.KindLocalModels + ":" + wire.OutcomeRefused
+	EventCapabilityLocalModelsKitAccepted        = wire.TypeExecuted + ":" + wire.KindLocalModelsKit + ":" + wire.OutcomeAccepted
+	EventCapabilityLocalModelsKitRefused         = wire.TypeExecuted + ":" + wire.KindLocalModelsKit + ":" + wire.OutcomeRefused
 	EventCapabilityLocalSpeechActionAccepted     = wire.TypeExecuted + ":" + wire.KindLocalSpeechAction + ":" + wire.OutcomeAccepted
 	EventCapabilityLocalSpeechActionRefused      = wire.TypeExecuted + ":" + wire.KindLocalSpeechAction + ":" + wire.OutcomeRefused
 	EventCapabilityLocalAsrTranscribeSucceeded   = wire.TypeExecuted + ":" + wire.KindLocalAsrTranscribe + ":" + wire.OutcomeSucceeded

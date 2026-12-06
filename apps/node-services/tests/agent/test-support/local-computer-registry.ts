@@ -8,6 +8,7 @@ import type {
 } from "@linger/wire-contracts/runner-gateway/types";
 
 import type { LocalRuntimeType } from "../../../src/agent/runner-gateway/local-computer-management.js";
+import type { LocalModelsKitStatusReport } from "../../../src/agent/runner-gateway/runner-local-models-kit.js";
 import {
   runtimeRegistrationId,
   type LocalComputerOwner,
@@ -54,6 +55,8 @@ export interface TestLocalComputerRegistry extends LocalComputerRegistry {
   list(owner: LocalComputerOwner): readonly TestRecordedLocalComputer[];
   /** Every model library snapshot recorded for the Computer, oldest first. */
   localModels(computerId: string): readonly LocalModelsSnapshot[];
+  /** Every localmodels kit update status report recorded for the Computer, oldest first. */
+  localModelsKit(computerId: string): readonly LocalModelsKitStatusReport[];
   /** Every local speech snapshot recorded for the Computer, oldest first. */
   localSpeech(computerId: string): readonly LocalSpeechSnapshot[];
   /** Every local TTS snapshot recorded for the Computer, oldest first. */
@@ -80,6 +83,7 @@ export function createTestLocalComputerRegistry(
     { computerId: string; placement: RunnerPlacement }
   >();
   const localModels = new Map<string, LocalModelsSnapshot[]>();
+  const localModelsKit = new Map<string, LocalModelsKitStatusReport[]>();
   const localSpeech = new Map<string, LocalSpeechSnapshot[]>();
   const localTts = new Map<string, LocalTtsSnapshot[]>();
   const owns = (
@@ -181,6 +185,14 @@ export function createTestLocalComputerRegistry(
     },
     localModels(computerId) {
       return localModels.get(computerId) ?? [];
+    },
+    async recordLocalModelsKit(computerId, report) {
+      const recorded = localModelsKit.get(computerId) ?? [];
+      recorded.push(structuredClone(report));
+      localModelsKit.set(computerId, recorded);
+    },
+    localModelsKit(computerId) {
+      return localModelsKit.get(computerId) ?? [];
     },
     async recordLocalSpeech(computerId, snapshot) {
       const recorded = localSpeech.get(computerId) ?? [];
