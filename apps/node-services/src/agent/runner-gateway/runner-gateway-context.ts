@@ -250,6 +250,10 @@ export interface RunnerGatewayOptions {
   readonly debugInspectionTimeoutMs?: number;
   readonly computerDaemonIdentityVerifier: ComputerDaemonIdentityVerifier;
   readonly localComputerReconnectWaitMs?: number;
+  /** How long disconnected per-runner cross-reconnect metadata is retained in memory (default 24h). */
+  readonly runnerMetadataTtlMs?: number;
+  /** Maximum per-runner cross-reconnect metadata entries retained in memory (default 10,000). */
+  readonly maxCachedRunnerMetadata?: number;
   /** Issues the CLI credentials pushed to Computers. Required for Local Runs. */
   readonly agentCliCredentialIssuer?: AgentCliCredentialIssuer;
   /**
@@ -412,6 +416,7 @@ export interface DeploymentPromptFeatures {
 
 export interface RunnerGatewayContext {
   readonly options: RunnerGatewayOptions;
+  readonly now: () => number;
   readonly heartbeatIntervalMs: number;
   readonly createId: () => string;
   readonly heartbeatTimeoutMs: number;
@@ -421,6 +426,8 @@ export interface RunnerGatewayContext {
   readonly agentRunnerReadyTimeoutMs: number;
   readonly debugInspectionTimeoutMs: number;
   readonly localComputerReconnectWaitMs: number;
+  readonly runnerMetadataTtlMs: number;
+  readonly maxCachedRunnerMetadata: number;
   readonly runtimeModels: LocalRuntimeModelCatalog;
   readonly agentCliCredentialIssuer: AgentCliCredentialIssuer | undefined;
   readonly computerRegistry: LocalComputerRegistry | undefined;
@@ -453,9 +460,12 @@ const DEFAULT_OPERATION_CANCEL_TIMEOUT_MS = 15_000;
 const DEFAULT_AGENT_RUNNER_READY_TIMEOUT_MS = 10_000;
 const DEFAULT_DEBUG_INSPECTION_TIMEOUT_MS = 15_000;
 const DEFAULT_LOCAL_COMPUTER_RECONNECT_WAIT_MS = 30_000;
+const DEFAULT_RUNNER_METADATA_TTL_MS = 24 * 60 * 60 * 1_000;
+const DEFAULT_MAX_CACHED_RUNNER_METADATA = 10_000;
 export function createRunnerGatewayContext(
   options: RunnerGatewayOptions,
 ): RunnerGatewayContext {
+  const now = options.now ?? Date.now;
   const heartbeatIntervalMs =
     options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
   const createId = options.createId ?? randomUUID;
@@ -474,6 +484,10 @@ export function createRunnerGatewayContext(
   const localComputerReconnectWaitMs =
     options.localComputerReconnectWaitMs ??
     DEFAULT_LOCAL_COMPUTER_RECONNECT_WAIT_MS;
+  const runnerMetadataTtlMs =
+    options.runnerMetadataTtlMs ?? DEFAULT_RUNNER_METADATA_TTL_MS;
+  const maxCachedRunnerMetadata =
+    options.maxCachedRunnerMetadata ?? DEFAULT_MAX_CACHED_RUNNER_METADATA;
   const runtimeModels = validateRuntimeModelCatalog(
     options.runtimeModels ?? DEFAULT_LOCAL_RUNTIME_MODELS,
   );
@@ -481,6 +495,7 @@ export function createRunnerGatewayContext(
   const agentCliCredentialIssuer = options.agentCliCredentialIssuer;
   return {
     options,
+    now,
     heartbeatIntervalMs,
     createId,
     heartbeatTimeoutMs,
@@ -490,6 +505,8 @@ export function createRunnerGatewayContext(
     agentRunnerReadyTimeoutMs,
     debugInspectionTimeoutMs,
     localComputerReconnectWaitMs,
+    runnerMetadataTtlMs,
+    maxCachedRunnerMetadata,
     runtimeModels,
     agentCliCredentialIssuer,
     computerRegistry,
@@ -522,7 +539,11 @@ export function validateRunnerGatewayContext(
     !Number.isSafeInteger(context.debugInspectionTimeoutMs) ||
     context.debugInspectionTimeoutMs <= 0 ||
     !Number.isSafeInteger(context.localComputerReconnectWaitMs) ||
-    context.localComputerReconnectWaitMs < 0
+    context.localComputerReconnectWaitMs < 0 ||
+    !Number.isSafeInteger(context.runnerMetadataTtlMs) ||
+    context.runnerMetadataTtlMs < 0 ||
+    !Number.isSafeInteger(context.maxCachedRunnerMetadata) ||
+    context.maxCachedRunnerMetadata < 1
   ) {
     throw new TypeError(
       "Runner Gateway deadlines must be positive safe integers",

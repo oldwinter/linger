@@ -99,6 +99,7 @@ export async function startAgentService(
   const unmountInstall = host.http.mount(
     createComputerInstallRoute(computerInstallation),
   );
+  let runnerGateway: RunnerGateway | undefined;
   try {
     const localComputerRegistry = config.runnerGateway
       ? createTeamHubLocalComputerRegistry(runtimeStateClient)
@@ -112,7 +113,7 @@ export async function startAgentService(
         : undefined;
     const localContextRuntime = config.runnerGateway?.localContextRuntime;
     const modelCallLogger = createAgentLogger({ component: "model-call" });
-    const runnerGateway =
+    runnerGateway =
       runnerGatewayConfiguration && localComputerRegistry
         ? new RunnerGateway({
             openConnectionsLater: true,
@@ -217,11 +218,13 @@ export async function startAgentService(
         try {
           await application.close();
         } finally {
+          runnerGateway?.close();
           unmountInstall();
         }
       },
     };
   } catch (error) {
+    runnerGateway?.close();
     unmountInstall();
     throw error;
   }

@@ -1297,7 +1297,7 @@ func (u *KitUpdater) commitActivationLocked(
 			}
 		}
 		if u.library != nil && !u.library.isStoppingOrClosed() && u.ctx.Err() == nil {
-			restoreCtx, restoreCancel := context.WithTimeout(context.Background(), u.liveVerifyTimeout)
+			restoreCtx, restoreCancel := context.WithTimeout(u.ctx, u.liveVerifyTimeout)
 			_ = u.library.Refresh(restoreCtx)
 			restoreCancel()
 		}

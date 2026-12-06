@@ -395,6 +395,11 @@ export class RunnerGateway
     this.#connections.openConnections();
   }
 
+  /** Disconnects active Computers and clears retained per-runner metadata caches. */
+  close(): void {
+    this.#connections.close();
+  }
+
   async acceptConnection(
     principal: RunnerGatewayPrincipal,
     value: RunnerHello,

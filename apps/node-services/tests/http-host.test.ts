@@ -144,6 +144,38 @@ describe("startHttpHost", () => {
     expect(host.url).toBe(`http://127.0.0.1:${host.port}`);
     expect((await fetch(`${host.url}/healthz`)).status).toBe(200);
   });
+
+  it("forces active hanging HTTP connections closed after the bounded drain timeout", async () => {
+    const host = await startHttpHost({
+      host: "127.0.0.1",
+      port: 0,
+      closeTimeoutMs: 120,
+    });
+    hosts.push(host);
+
+    let markEntered!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      markEntered = resolve;
+    });
+    host.mount({
+      prefixes: ["/hanging"],
+      fetch: () =>
+        new Promise<Response>(() => {
+          markEntered();
+        }),
+    });
+    host.finishStartup();
+
+    const hangingRequest = fetch(`${host.url}/hanging`).catch(() => undefined);
+    await entered;
+
+    const startedAt = performance.now();
+    await host.close();
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(2_000);
+    await hangingRequest;
+  });
 });
 
 describe("readBodyWithLimit", () => {

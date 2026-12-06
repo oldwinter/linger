@@ -48,15 +48,17 @@ export interface HttpHost {
    * that no role mounted answer 404 instead of 503.
    */
   finishStartup(): void;
-  close(): Promise<void>;
+  close(options?: { readonly timeoutMs?: number }): Promise<void>;
 }
 
 const PROBES = new Set(["/healthz", "/startupz", "/readyz"]);
+const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
 
 /** Listens on host:port and resolves once the TCP address is bound. */
 export async function startHttpHost(options: {
   host: string;
   port: number;
+  closeTimeoutMs?: number;
 }): Promise<HttpHost> {
   const routes: { prefix: string; route: HttpRoute }[] = [];
   let starting = true;
@@ -167,6 +169,12 @@ export async function startHttpHost(options: {
   // A wildcard listener is reached through loopback from this machine.
   const urlHost =
     host === "0.0.0.0" ? "127.0.0.1" : host === "::" ? "::1" : host;
+  let closing: Promise<void> | undefined;
+  server.on("request", (_request, response) => {
+    response.once("finish", () => {
+      if (closing) server.closeIdleConnections?.();
+    });
+  });
   return {
     server,
     host,
@@ -202,14 +210,42 @@ export async function startHttpHost(options: {
     finishStartup() {
       starting = false;
     },
-    close: () =>
-      new Promise<void>((resolve, reject) => {
+    close: (closeOptions) => {
+      if (closing) return closing;
+      closing = new Promise<void>((resolve, reject) => {
         if (!server.listening) {
           resolve();
           return;
         }
-        server.close((error) => (error ? reject(error) : resolve()));
-      }),
+        const drainTimeoutMs = Math.max(
+          0,
+          Math.trunc(
+            closeOptions?.timeoutMs ??
+              options.closeTimeoutMs ??
+              DEFAULT_CLOSE_TIMEOUT_MS,
+          ),
+        );
+        let settled = false;
+        let forceTimer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (error?: Error): void => {
+          if (settled) return;
+          settled = true;
+          if (forceTimer) {
+            clearTimeout(forceTimer);
+            forceTimer = undefined;
+          }
+          if (error) reject(error);
+          else resolve();
+        };
+        server.close((error) => finish(error));
+        server.closeIdleConnections?.();
+        forceTimer = setTimeout(() => {
+          if (settled) return;
+          server.closeAllConnections?.();
+        }, drainTimeoutMs);
+      });
+      return closing;
+    },
   };
 }
 

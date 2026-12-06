@@ -37,6 +37,7 @@ export interface LoraForgeRouteServices {
   readonly sandbox: BaseVsLoraSandbox;
   readonly forgeRootDir: string;
   readonly loadPersonalSources?: () => Promise<PersonalDatasetSources>;
+  readonly shutdownSignal?: AbortSignal;
 }
 
 function jsonError(
@@ -256,6 +257,13 @@ export function createLoraForgeApp(
   });
 
   app.post(`${prefix}/jobs`, async (context) => {
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local LoRA Forge is shutting down",
+      );
+    }
     const parsed = await parseJsonBody(context.req.raw);
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
@@ -431,10 +439,30 @@ export function createLoraForgeApp(
       progressPercent: 0,
       loss: 0,
     };
-    const signal = AbortSignal.any([
-      context.req.raw.signal,
-      jobController.signal,
-    ]);
+    const onShutdownAbort = (): void => {
+      if (!jobController.signal.aborted) {
+        jobController.abort(
+          services.shutdownSignal?.reason ??
+            new Error("Local LoRA Forge is shutting down"),
+        );
+      }
+    };
+    if (services.shutdownSignal) {
+      if (services.shutdownSignal.aborted) {
+        onShutdownAbort();
+      } else {
+        services.shutdownSignal.addEventListener("abort", onShutdownAbort, {
+          once: true,
+        });
+      }
+    }
+    const signal = services.shutdownSignal
+      ? AbortSignal.any([
+          context.req.raw.signal,
+          jobController.signal,
+          services.shutdownSignal,
+        ])
+      : AbortSignal.any([context.req.raw.signal, jobController.signal]);
     try {
       const result = await services.trainer.runTrainingJob(config, {
         signal,
@@ -488,6 +516,7 @@ export function createLoraForgeApp(
       };
       return jsonError(400, "training_job_failed", safeMsg);
     } finally {
+      services.shutdownSignal?.removeEventListener("abort", onShutdownAbort);
       if (activeJobController === jobController) {
         activeJobController = null;
       }
@@ -602,6 +631,13 @@ export function createLoraForgeApp(
   });
 
   app.post(`${prefix}/sandbox/run`, async (context) => {
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local LoRA Forge is shutting down",
+      );
+    }
     const parsed = await parseJsonBody(context.req.raw);
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
@@ -644,7 +680,9 @@ export function createLoraForgeApp(
         ...(typeof body.maxTokens === "number"
           ? { maxTokens: body.maxTokens }
           : {}),
-        signal: context.req.raw.signal,
+        signal: services.shutdownSignal
+          ? AbortSignal.any([context.req.raw.signal, services.shutdownSignal])
+          : context.req.raw.signal,
       });
       return context.json(run, 200);
     } catch (error) {

@@ -591,4 +591,75 @@ describe("lora-forge security hardening: option injection, env isolation, subpro
     parseTrainingProgressLine(hugeAdversarial, "unsloth_peft", 10);
     expect(performance.now() - start).toBeLessThan(100);
   });
+
+  it("stops active training jobs and SIGKILLs SIGTERM-ignoring process groups on trainer.stop()", async () => {
+    const rootDir = await makeTempDir();
+    const pidFile = path.join(rootDir, "job.pid");
+    const realRunner = createNodeProcessRunner({
+      killGraceMs: 150,
+      maxDurationMs: 60_000,
+      baseEnv: { PATH: process.env.PATH },
+    });
+    const script = `
+      const fs = require("node:fs");
+      process.on("SIGTERM", () => {});
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      setInterval(() => {}, 1000);
+    `;
+    const trainer = new LoraTrainer({
+      idleGateMonitor: new IdleGateMonitor({
+        telemetryProvider: () => healthyTelemetry(),
+        pollIntervalMs: 500,
+        logger: silentLogger(),
+      }),
+      adapterRegistry: new LoraAdapterRegistry({
+        registryPath: path.join(rootDir, "registry.json"),
+        allowedRootDir: rootDir,
+        logger: silentLogger(),
+      }),
+      processRunner: {
+        run(spec, callbacks, signal) {
+          return realRunner.run(
+            {
+              ...spec,
+              executable: process.execPath,
+              args: ["-e", script],
+            },
+            callbacks,
+            signal,
+          );
+        },
+      },
+      logger: silentLogger(),
+    });
+
+    const jobPromise = trainer.runTrainingJob(makeJobConfig(rootDir));
+    let pid = 0;
+    const waitDeadline = Date.now() + 5_000;
+    while (Date.now() < waitDeadline) {
+      try {
+        pid = Number.parseInt(await fs.readFile(pidFile, "utf8"), 10);
+        if (pid > 0) break;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+    expect(pid).toBeGreaterThan(0);
+
+    const stopStart = performance.now();
+    await trainer.stop(3_000);
+    expect(performance.now() - stopStart).toBeLessThan(3_000);
+
+    const result = await jobPromise;
+    expect(result.status).toBe("cancelled");
+    expect(trainer.getActiveJobCount()).toBe(0);
+
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    expect(alive).toBe(false);
+  });
 });

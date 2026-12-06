@@ -32,6 +32,7 @@ export interface LocalArenaRouteServices {
   readonly debateOrchestrator: CyberDebateOrchestrator;
   readonly blindBattle: BlindBattleManager;
   readonly selfRefine: SelfRefineRunner;
+  readonly shutdownSignal?: AbortSignal;
   readonly loadSelfRefineDocuments?: () => Promise<
     readonly SelfRefineDocument[]
   >;
@@ -167,12 +168,23 @@ export function createLocalArenaApp(
 ): Hono {
   const prefix = basePrefix.replace(/\/+$/u, "");
   const app = new Hono();
+  const requestSignal = (request: Request): AbortSignal =>
+    services.shutdownSignal
+      ? AbortSignal.any([request.signal, services.shutdownSignal])
+      : request.signal;
 
   app.get(`${prefix}/personas`, (context) => {
     return context.json({ presets: listBuiltInPersonaPresets() });
   });
 
   app.post(`${prefix}/debates`, async (context) => {
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local Arena is shutting down",
+      );
+    }
     const parsed = await parseJsonBody(context.req.raw);
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
@@ -224,7 +236,7 @@ export function createLocalArenaApp(
         maxConcurrency,
         maxTokensPerTurn,
         maxTotalTokens,
-        signal: context.req.raw.signal,
+        signal: requestSignal(context.req.raw),
       });
       return context.json(result, 200);
     } catch (error) {
@@ -233,6 +245,13 @@ export function createLocalArenaApp(
   });
 
   app.post(`${prefix}/battles`, async (context) => {
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local Arena is shutting down",
+      );
+    }
     const parsed = await parseJsonBody(context.req.raw);
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
@@ -283,7 +302,7 @@ export function createLocalArenaApp(
         category: rawCategory as BattleCategory,
         modelIds: [rawModels[0], rawModels[1]],
         maxTokens,
-        signal: context.req.raw.signal,
+        signal: requestSignal(context.req.raw),
       });
       return context.json(battle, 201);
     } catch (error) {
@@ -401,6 +420,13 @@ export function createLocalArenaApp(
   });
 
   app.post(`${prefix}/self-refine/run`, async (context) => {
+    if (services.shutdownSignal?.aborted) {
+      return jsonError(
+        503,
+        "service_shutting_down",
+        "Local Arena is shutting down",
+      );
+    }
     const parsed = await parseJsonBody(context.req.raw);
     if (!parsed.ok) return parsed.response;
     const body = parsed.data;
@@ -414,7 +440,7 @@ export function createLocalArenaApp(
       const summary = await services.selfRefine.runReviewPass({
         documents,
         modelId: body.modelId,
-        signal: context.req.raw.signal,
+        signal: requestSignal(context.req.raw),
       });
       return context.json(summary, 200);
     } catch (error) {

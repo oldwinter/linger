@@ -701,11 +701,14 @@ export function createNodeProcessRunner(
           spec.env,
           options.baseEnv ?? process.env,
         );
+        const useProcessGroup = process.platform !== "win32";
         const child = spawn(spec.executable, [...spec.args], {
           cwd: spec.cwd,
           env: childEnv,
           shell: false,
           stdio: ["ignore", "pipe", "pipe"],
+          detached: useProcessGroup,
+          windowsHide: true,
         });
 
         let settled = false;
@@ -725,25 +728,38 @@ export function createNodeProcessRunner(
           }
         };
 
-        const terminateChild = (): void => {
-          if (terminating || settled) return;
-          terminating = true;
+        const sendSignal = (sig: NodeJS.Signals): void => {
+          if (
+            useProcessGroup &&
+            typeof child.pid === "number" &&
+            child.pid > 0
+          ) {
+            try {
+              process.kill(-child.pid, sig);
+              return;
+            } catch {
+              // Fall back to signaling the direct child if group lookup fails.
+            }
+          }
           try {
-            child.kill("SIGTERM");
+            child.kill(sig);
           } catch {
             // Child may already have exited.
           }
+        };
+
+        const terminateChild = (): void => {
+          if (terminating || settled) return;
+          terminating = true;
+          sendSignal("SIGTERM");
+          // Keep killTimer ref'd while termination is active so Node cannot
+          // exit before SIGKILL escalation runs and leave an orphan GPU job.
           killTimer = setTimeout(() => {
             if (settled) return;
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // Ignore if already gone.
-            }
+            sendSignal("SIGKILL");
             child.stdout.destroy();
             child.stderr.destroy();
           }, killGraceMs);
-          killTimer.unref?.();
         };
 
         const durationTimer = setTimeout(() => {
@@ -842,6 +858,12 @@ export class LoraTrainer {
   readonly #createId: () => string;
   readonly #maxConcurrentJobs: number;
   #activeJobs = 0;
+  #stopping = false;
+  readonly #activeRuns = new Set<{
+    readonly controller: AbortController;
+    readonly done: Promise<void>;
+    readonly markShutdown: () => void;
+  }>();
 
   constructor(options: LoraTrainerOptions) {
     this.#idleGateMonitor = options.idleGateMonitor;
@@ -868,6 +890,37 @@ export class LoraTrainer {
     return this.#activeJobs;
   }
 
+  /**
+   * Aborts all active training jobs and waits up to `timeoutMs` for their
+   * child processes to terminate (or be SIGKILL'd).
+   */
+  async stop(timeoutMs = DEFAULT_KILL_GRACE_MS + 5_000): Promise<void> {
+    this.#stopping = true;
+    const runs = [...this.#activeRuns];
+    for (const run of runs) {
+      run.markShutdown();
+      if (!run.controller.signal.aborted) {
+        run.controller.abort(new Error("Local LoRA trainer is shutting down"));
+      }
+    }
+    if (runs.length === 0) return;
+    const drain = Promise.allSettled(runs.map((run) => run.done)).then(
+      () => undefined,
+    );
+    const boundedMs = Math.max(0, Math.trunc(timeoutMs));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        drain,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, boundedMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async runTrainingJob(
     config: LoraTrainingJobConfig,
     options?: {
@@ -882,6 +935,24 @@ export class LoraTrainer {
       throw new LoraTrainerBusyError();
     }
     this.#activeJobs += 1;
+    const runController = new AbortController();
+    let shutdownCancelled = false;
+    let resolveRunDone!: () => void;
+    const runDone = new Promise<void>((resolve) => {
+      resolveRunDone = resolve;
+    });
+    const activeRun = {
+      controller: runController,
+      done: runDone,
+      markShutdown: () => {
+        shutdownCancelled = true;
+      },
+    };
+    this.#activeRuns.add(activeRun);
+    if (this.#stopping) {
+      shutdownCancelled = true;
+      runController.abort(new Error("Local LoRA trainer is shutting down"));
+    }
 
     try {
       const jobId =
@@ -931,9 +1002,6 @@ export class LoraTrainer {
         };
       }
 
-      await fs.mkdir(commandSpec.cwd, { recursive: true, mode: 0o700 });
-
-      const runController = new AbortController();
       let tripGate: IdleGateEvaluation | undefined;
       let userCancelled = false;
 
@@ -953,6 +1021,21 @@ export class LoraTrainer {
           });
         }
       }
+
+      if (shutdownCancelled || userCancelled || runController.signal.aborted) {
+        options?.signal?.removeEventListener("abort", onExternalAbort);
+        return {
+          jobId,
+          status: "cancelled",
+          backend: config.backend,
+          commandSpec,
+          preflightGate,
+          startedAt,
+          finishedAt: this.#now().toISOString(),
+        };
+      }
+
+      await fs.mkdir(commandSpec.cwd, { recursive: true, mode: 0o700 });
 
       const stopWatching = this.#idleGateMonitor.watch(
         runController,
@@ -1011,7 +1094,7 @@ export class LoraTrainer {
           };
         }
 
-        if (userCancelled || options?.signal?.aborted) {
+        if (userCancelled || shutdownCancelled || options?.signal?.aborted) {
           return {
             jobId,
             status: "cancelled",
@@ -1080,7 +1163,7 @@ export class LoraTrainer {
           jobId,
           status: tripGate
             ? "paused_by_idle_gate"
-            : userCancelled
+            : userCancelled || shutdownCancelled
               ? "cancelled"
               : "failed",
           backend: config.backend,
@@ -1097,7 +1180,9 @@ export class LoraTrainer {
         options?.signal?.removeEventListener("abort", onExternalAbort);
       }
     } finally {
+      this.#activeRuns.delete(activeRun);
       this.#activeJobs = Math.max(0, this.#activeJobs - 1);
+      resolveRunDone();
     }
   }
 }
