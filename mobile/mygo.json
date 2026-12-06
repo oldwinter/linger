@@ -20,7 +20,7 @@
     "minSdk": 26,
     "adaptiveIcon": {
       "foreground": "./resources/icon-foreground.png",
-      "background": "#08090A"
+      "background": "#102A54"
     },
     "permissions": [
       "android.permission.INTERNET",
