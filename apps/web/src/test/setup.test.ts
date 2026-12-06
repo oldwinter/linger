@@ -1,11 +1,34 @@
 // @vitest-environment jsdom
-import { expect, it } from "vitest";
+import { render, screen } from "@testing-library/react";
+import { createElement } from "react";
+import { describe, expect, it, vi } from "vitest";
+
+import { assertRealTimerGlobalsForTest } from "./setup";
+
+const SETUP_WRAPPED = Symbol.for("linger.test.setupWrapped");
+
+function waitForAnimationFrame(
+  request: typeof requestAnimationFrame = window.requestAnimationFrame,
+  timeoutMs = 1_000,
+): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new Error(`requestAnimationFrame did not fire within ${timeoutMs}ms`),
+      );
+    }, timeoutMs);
+    request((timestamp) => {
+      clearTimeout(timer);
+      resolve(timestamp);
+    });
+  });
+}
 
 it("stamps animation frames with the performance.now() clock", async () => {
-  const lag = (request: typeof requestAnimationFrame) =>
-    new Promise<number>((resolve) =>
-      request((timestamp) => resolve(performance.now() - timestamp)),
-    );
+  const lag = async (request: typeof requestAnimationFrame) => {
+    const timestamp = await waitForAnimationFrame(request);
+    return performance.now() - timestamp;
+  };
 
   for (const request of [requestAnimationFrame, window.requestAnimationFrame]) {
     const elapsed = await lag(request);
@@ -16,9 +39,208 @@ it("stamps animation frames with the performance.now() clock", async () => {
   }
 });
 
+it("wraps both requestAnimationFrame and cancelAnimationFrame once per worker", () => {
+  expect(SETUP_WRAPPED in window.requestAnimationFrame).toBe(true);
+  expect(SETUP_WRAPPED in window.cancelAnimationFrame).toBe(true);
+  expect(window.requestAnimationFrame).toBe(globalThis.requestAnimationFrame);
+  expect(window.cancelAnimationFrame).toBe(globalThis.cancelAnimationFrame);
+});
+
 it("skips animations through the same config object motion/react reads", async () => {
   const { MotionGlobalConfig } = await import("motion/react");
   const { MotionGlobalConfig: setupConfig } = await import("motion-utils");
   expect(setupConfig).toBe(MotionGlobalConfig);
   expect(MotionGlobalConfig.skipAnimations).toBe(true);
+});
+
+describe("cross-test requestAnimationFrame isolation after fake timers", () => {
+  const undrainedPartialFakeCallback = vi.fn();
+  const undrainedCachedRafCallback = vi.fn();
+  const undrainedRealRafCallback = vi.fn();
+
+  it("cancels an undrained rAF scheduled while setInterval was faked", () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    window.requestAnimationFrame(undrainedPartialFakeCallback);
+    // Switching back to real timers without draining leaves jsdom's internal
+    // ongoing-callback counter >= 1 backed by a dead fake interval unless
+    // setup.ts cancels the tracked handle during afterEach.
+    vi.useRealTimers();
+  });
+
+  it("still fires real requestAnimationFrame after an earlier partial fake-timer test left an undrained frame", async () => {
+    const timestamp = await waitForAnimationFrame(window.requestAnimationFrame);
+    expect(performance.now() - timestamp).toBeGreaterThanOrEqual(0);
+    expect(performance.now() - timestamp).toBeLessThan(50);
+    expect(undrainedPartialFakeCallback).not.toHaveBeenCalled();
+  });
+
+  it("cancels an undrained rAF scheduled through a cached reference under full fake timers", () => {
+    const cachedRaf = window.requestAnimationFrame;
+    vi.useFakeTimers();
+    cachedRaf(undrainedCachedRafCallback);
+    vi.useRealTimers();
+  });
+
+  it("still fires real requestAnimationFrame after a cached-reference fake-timer frame was left undrained", async () => {
+    const timestamp = await waitForAnimationFrame(
+      globalThis.requestAnimationFrame,
+    );
+    expect(performance.now() - timestamp).toBeGreaterThanOrEqual(0);
+    expect(performance.now() - timestamp).toBeLessThan(50);
+    expect(undrainedCachedRafCallback).not.toHaveBeenCalled();
+  });
+
+  it("cancels an undrained real-timer requestAnimationFrame before the next test starts", () => {
+    window.requestAnimationFrame(undrainedRealRafCallback);
+  });
+
+  it("does not invoke the previous test's undrained real-timer requestAnimationFrame callback", async () => {
+    await waitForAnimationFrame(window.requestAnimationFrame);
+    expect(undrainedRealRafCallback).not.toHaveBeenCalled();
+  });
+});
+
+describe("TIMER_GLOBALS guard for requestAnimationFrame and cancelAnimationFrame", () => {
+  it("fails and restores real requestAnimationFrame when a spy created under fake timers is restored after useRealTimers", async () => {
+    const realRaf = window.requestAnimationFrame;
+    vi.useFakeTimers({
+      toFake: [
+        "setInterval",
+        "clearInterval",
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+        "performance",
+      ],
+    });
+    vi.spyOn(window, "requestAnimationFrame");
+    vi.useRealTimers();
+
+    expect(() => assertRealTimerGlobalsForTest()).toThrow(
+      /left fake requestAnimationFrame on the global object/u,
+    );
+    expect(window.requestAnimationFrame).toBe(realRaf);
+    expect(SETUP_WRAPPED in window.requestAnimationFrame).toBe(true);
+    await waitForAnimationFrame(window.requestAnimationFrame);
+  });
+
+  it("fails and restores real requestAnimationFrame and cancelAnimationFrame when directly overwritten or stubbed after fake timers", async () => {
+    const realRaf = window.requestAnimationFrame;
+    const realCancel = window.cancelAnimationFrame;
+
+    window.requestAnimationFrame = () => 1;
+    window.cancelAnimationFrame = () => undefined;
+    expect(() => assertRealTimerGlobalsForTest()).toThrow(
+      /left fake requestAnimationFrame, cancelAnimationFrame on the global object/u,
+    );
+    expect(window.requestAnimationFrame).toBe(realRaf);
+    expect(window.cancelAnimationFrame).toBe(realCancel);
+
+    vi.useFakeTimers({
+      toFake: ["requestAnimationFrame", "cancelAnimationFrame"],
+    });
+    vi.stubGlobal("requestAnimationFrame", () => 1);
+    vi.stubGlobal("cancelAnimationFrame", () => undefined);
+    vi.useRealTimers();
+    expect(() => assertRealTimerGlobalsForTest()).toThrow(
+      /left fake requestAnimationFrame, cancelAnimationFrame on the global object/u,
+    );
+    expect(window.requestAnimationFrame).toBe(realRaf);
+    expect(window.cancelAnimationFrame).toBe(realCancel);
+    await waitForAnimationFrame(window.requestAnimationFrame);
+  });
+});
+
+describe("Motion frame loop continuity across tests", () => {
+  it("mounts and unmounts AnimatePresence under real timers without stalling the next test", async () => {
+    const { AnimatePresence, motion } = await import("motion/react");
+    render(
+      createElement(
+        AnimatePresence,
+        { initial: false, mode: "wait" },
+        createElement(
+          motion.div,
+          { animate: { opacity: 1 }, exit: { opacity: 0 }, key: "card" },
+          "Card",
+        ),
+      ),
+    );
+  });
+
+  it("keeps AnimatePresence mode=wait working after an earlier real-timer motion test", async () => {
+    const { AnimatePresence, motion } = await import("motion/react");
+    const view = (settled: boolean) =>
+      createElement(
+        AnimatePresence,
+        { initial: false, mode: "wait" },
+        settled
+          ? createElement(
+              motion.div,
+              {
+                animate: { opacity: 1 },
+                initial: { opacity: 0 },
+                key: "notice",
+              },
+              "Notice",
+            )
+          : createElement(
+              motion.div,
+              { exit: { opacity: 0 }, key: "card" },
+              "Card",
+            ),
+      );
+    const { rerender } = render(view(false));
+    expect(screen.getByText("Card")).toBeInTheDocument();
+    rerender(view(true));
+    expect(
+      await screen.findByText("Notice", {}, { timeout: 1_000 }),
+    ).toBeInTheDocument();
+  });
+
+  it("mounts AnimatePresence under fake timers and restores real timers early without stalling later tests", async () => {
+    const { AnimatePresence, motion } = await import("motion/react");
+    vi.useFakeTimers();
+    render(
+      createElement(
+        AnimatePresence,
+        { initial: false, mode: "wait" },
+        createElement(
+          motion.div,
+          { animate: { opacity: 1 }, exit: { opacity: 0 }, key: "card" },
+          "Card",
+        ),
+      ),
+    );
+    vi.useRealTimers();
+  });
+
+  it("keeps both requestAnimationFrame and AnimatePresence working after a fake-timer motion test", async () => {
+    await waitForAnimationFrame(window.requestAnimationFrame);
+    const { AnimatePresence, motion } = await import("motion/react");
+    const view = (settled: boolean) =>
+      createElement(
+        AnimatePresence,
+        { initial: false, mode: "wait" },
+        settled
+          ? createElement(
+              motion.div,
+              {
+                animate: { opacity: 1 },
+                initial: { opacity: 0 },
+                key: "notice",
+              },
+              "Notice",
+            )
+          : createElement(
+              motion.div,
+              { exit: { opacity: 0 }, key: "card" },
+              "Card",
+            ),
+      );
+    const { rerender } = render(view(false));
+    expect(screen.getByText("Card")).toBeInTheDocument();
+    rerender(view(true));
+    expect(
+      await screen.findByText("Notice", {}, { timeout: 1_000 }),
+    ).toBeInTheDocument();
+  });
 });
