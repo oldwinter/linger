@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import { JumpPage } from "@/features/jump/jump-page";
@@ -32,7 +32,16 @@ function meeting(id: string, path: string): TeamHubMemoryEntry {
   };
 }
 
-function renderJump() {
+function renderJump(options?: {
+  readonly initialEntries?: string[];
+  readonly historyIdx?: number | null;
+}) {
+  if (options?.historyIdx !== undefined) {
+    window.history.replaceState(
+      options.historyIdx === null ? null : { idx: options.historyIdx },
+      "",
+    );
+  }
   const runtime = createTestTeamHubRuntime();
   runtime.server.on("GET", "/v0/tenants/{tenantId}/memory", ({ query }) => ({
     items:
@@ -43,6 +52,7 @@ function renderJump() {
   const router = createMemoryRouter(
     [
       { element: <JumpPage />, path: "/t/:tenantId/jump" },
+      { element: <p>Workspace rooms</p>, path: "/t/:tenantId/rooms" },
       {
         element: <p>Opened the room</p>,
         path: "/t/:tenantId/rooms/:roomId/chat",
@@ -52,7 +62,9 @@ function renderJump() {
         path: "/t/:tenantId/library/meetings",
       },
     ],
-    { initialEntries: ["/t/tenant-northstar/jump"] },
+    {
+      initialEntries: options?.initialEntries ?? ["/t/tenant-northstar/jump"],
+    },
   );
   render(
     <QueryClientProvider client={new QueryClient()}>
@@ -65,6 +77,9 @@ function renderJump() {
 }
 
 describe("JumpPage", () => {
+  afterEach(() => {
+    window.history.replaceState(null, "");
+  });
   it("opens Another Me, then a meeting, from the same field", async () => {
     const router = renderJump();
     const list = await screen.findByRole("listbox", { name: "Places" });
@@ -180,5 +195,49 @@ describe("JumpPage", () => {
     await router.navigate("/t/tenant-northstar/jump");
     fireEvent.click(await screen.findByRole("button", { name: "Back" }));
     expect(await screen.findByText("Previous page")).toBeVisible();
+  });
+
+  it("ignores Enter and Escape while an IME composition is active", async () => {
+    const router = renderJump();
+    const field = await screen.findByRole("combobox", {
+      name: "Where do you want to go?",
+    });
+    await screen.findByRole("listbox", { name: "Places" });
+
+    fireEvent.change(field, { target: { value: "another" } });
+    fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(field, {
+      key: "Enter",
+      isComposing: false,
+      keyCode: 229,
+    });
+    fireEvent.keyDown(field, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(field, {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 229,
+    });
+
+    expect(router.state.location.pathname).toBe("/t/tenant-northstar/jump");
+    expect(screen.queryByText("Opened the room")).toBeNull();
+    expect(screen.queryByText("Workspace rooms")).toBeNull();
+  });
+
+  it("falls back to tenant rooms on Escape or Back when opened directly without in-app history", async () => {
+    const router = renderJump({ historyIdx: 0 });
+    const field = await screen.findByRole("combobox", {
+      name: "Where do you want to go?",
+    });
+
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(await screen.findByText("Workspace rooms")).toBeVisible();
+    expect(router.state.location.pathname).toBe("/t/tenant-northstar/rooms");
+
+    const secondRouter = renderJump({ historyIdx: 0 });
+    const backButtons = await screen.findAllByRole("button", { name: "Back" });
+    fireEvent.click(backButtons.at(-1)!);
+    expect(secondRouter.state.location.pathname).toBe(
+      "/t/tenant-northstar/rooms",
+    );
   });
 });

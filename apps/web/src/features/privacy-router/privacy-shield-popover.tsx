@@ -383,6 +383,9 @@ export function PrivacyAirlockControls({
               label={t(m.glossaryTermLabel)}
               onChange={(event) => setNewTerm(event.target.value)}
               onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                  return;
+                }
                 if (event.key === "Enter") {
                   event.preventDefault();
                   handleAddGlossaryTerm();
@@ -494,6 +497,7 @@ export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
     if (!open) return;
 
     function handleKeyDown(event: KeyboardEvent) {
+      if (event.isComposing || event.keyCode === 229) return;
       if (document.querySelector("dialog[open]")) return;
       if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();

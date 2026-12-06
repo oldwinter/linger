@@ -317,6 +317,7 @@ export function MessageReactionPicker({
   }
 
   function handleDialogKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key !== "Escape") return;
     event.preventDefault();
     event.stopPropagation();
@@ -324,6 +325,7 @@ export function MessageReactionPicker({
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     const moves: Record<string, number> = {
       ArrowRight: 1,
       ArrowLeft: -1,

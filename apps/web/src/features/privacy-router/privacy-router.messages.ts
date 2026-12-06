@@ -92,8 +92,13 @@ export const privacyRouterStrings = defineMessages("privacyRouter", {
   thresholdsHeading: "Escalation thresholds",
   thresholdsToggle: "Thresholds",
   latencyBudgetLabel: "Latency budget (ms)",
+  latencyBudgetError: "Enter a whole number of at least 500 ms.",
   minConfidenceLabel: "Min confidence (%)",
+  minConfidenceError: "Enter a number between 0 and 100.",
   maxToolErrorsLabel: "Max consecutive tool errors",
+  maxToolErrorsError: "Enter a whole number of at least 1.",
+  thresholdsValidationSummary:
+    "Fix the highlighted escalation threshold values before saving.",
   saveThresholdsAction: "Save thresholds",
 
   // Workload Names & Descriptions

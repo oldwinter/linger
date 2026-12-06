@@ -18,8 +18,10 @@ import { Button } from "@/components/ui/button";
 import { fieldControlClassName } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import { StatusPill } from "@/components/ui/status-pill";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, type Language } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -41,6 +43,7 @@ import {
 import type {
   CaptureReason,
   DeleteLastHourResult,
+  RecallRecord,
   RecallSearchQuery,
   ScreenRecallSnapshot,
 } from "./types";
@@ -111,7 +114,10 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
   const [newAppName, setNewAppName] = useState("");
   const [newPattern, setNewPattern] = useState("");
   const [mutationError, setMutationError] = useState<string | null>(null);
-  const [deletingRecordId, setDeletingRecordId] = useState<string | null>(null);
+  const [confirmDeleteLastHour, setConfirmDeleteLastHour] = useState(false);
+  const [pendingDeleteRecord, setPendingDeleteRecord] =
+    useState<RecallRecord | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
   const [deletedBanner, setDeletedBanner] =
     useState<DeleteLastHourResult | null>(null);
 
@@ -198,11 +204,34 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
     });
   }
 
-  function handleDeleteLastHour() {
+  function handleConfirmDeleteLastHour() {
+    setConfirmError(null);
     setMutationError(null);
     deleteLastHour.mutate(undefined, {
-      onError: reportMutationError,
-      onSuccess: (result) => setDeletedBanner(result),
+      onError: (error) => {
+        setConfirmError(errorMessage(error) || t(m.actionFailed));
+      },
+      onSuccess: (result) => {
+        setDeletedBanner(result);
+        setConfirmDeleteLastHour(false);
+      },
+    });
+  }
+
+  function handleConfirmDeleteRecord() {
+    if (!pendingDeleteRecord) return;
+    const recordId = pendingDeleteRecord.id;
+    setConfirmError(null);
+    setMutationError(null);
+    deleteRecord.mutate(recordId, {
+      onError: (error) => {
+        setConfirmError(errorMessage(error) || t(m.actionFailed));
+      },
+      onSuccess: () => {
+        setPendingDeleteRecord((current) =>
+          current?.id === recordId ? null : current,
+        );
+      },
     });
   }
 
@@ -320,7 +349,10 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
             <Button
               data-voice-risk="never"
               loading={deleteLastHour.isPending}
-              onClick={handleDeleteLastHour}
+              onClick={() => {
+                setConfirmError(null);
+                setConfirmDeleteLastHour(true);
+              }}
               size="compact"
               tone="danger"
             >
@@ -515,18 +547,13 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
                       aria-label={`${t(m.recallDeleteItem)} ${record.window_title}`}
                       data-voice-risk="never"
                       disabled={deleteRecord.isPending}
-                      loading={deletingRecordId === record.id}
+                      loading={
+                        deleteRecord.isPending &&
+                        pendingDeleteRecord?.id === record.id
+                      }
                       onClick={() => {
-                        setMutationError(null);
-                        setDeletingRecordId(record.id);
-                        deleteRecord.mutate(record.id, {
-                          onError: reportMutationError,
-                          onSettled: () => {
-                            setDeletingRecordId((current) =>
-                              current === record.id ? null : current,
-                            );
-                          },
-                        });
+                        setConfirmError(null);
+                        setPendingDeleteRecord(record);
                       }}
                       size="compactIcon"
                       tone="ghost"
@@ -750,6 +777,96 @@ export function ScreenRecallPanel({ api, snapshot }: ScreenRecallPanelProps) {
           )}
         </div>
       </section>
+
+      {confirmDeleteLastHour ? (
+        <ModalDialog
+          closeOnBackdrop={!deleteLastHour.isPending}
+          description={t(m.recallDeleteLastHourConfirmDescription)}
+          footer={
+            <>
+              <Button
+                disabled={deleteLastHour.isPending}
+                onClick={() => {
+                  setConfirmDeleteLastHour(false);
+                  setConfirmError(null);
+                }}
+                tone="secondary"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+              <Button
+                data-voice-risk="never"
+                loading={deleteLastHour.isPending}
+                onClick={handleConfirmDeleteLastHour}
+                tone="danger"
+              >
+                {t(m.recallDeleteLastHourConfirmAction)}
+              </Button>
+            </>
+          }
+          onClose={() => {
+            if (!deleteLastHour.isPending) {
+              setConfirmDeleteLastHour(false);
+              setConfirmError(null);
+            }
+          }}
+          size="sm"
+          title={t(m.recallDeleteLastHourConfirmTitle)}
+        >
+          {confirmError ? (
+            <div className="px-5 py-3">
+              <FormFeedback tone="danger">{confirmError}</FormFeedback>
+            </div>
+          ) : null}
+        </ModalDialog>
+      ) : null}
+
+      {pendingDeleteRecord ? (
+        <ModalDialog
+          closeOnBackdrop={!deleteRecord.isPending}
+          description={t(m.recallDeleteItemConfirmDescription, {
+            target: pendingDeleteRecord.window_title.trim()
+              ? `${pendingDeleteRecord.app_name} — ${pendingDeleteRecord.window_title}`
+              : pendingDeleteRecord.app_name,
+          })}
+          footer={
+            <>
+              <Button
+                disabled={deleteRecord.isPending}
+                onClick={() => {
+                  setPendingDeleteRecord(null);
+                  setConfirmError(null);
+                }}
+                tone="secondary"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+              <Button
+                data-voice-risk="never"
+                loading={deleteRecord.isPending}
+                onClick={handleConfirmDeleteRecord}
+                tone="danger"
+              >
+                {t(m.recallDeleteItemConfirmAction)}
+              </Button>
+            </>
+          }
+          onClose={() => {
+            if (!deleteRecord.isPending) {
+              setPendingDeleteRecord(null);
+              setConfirmError(null);
+            }
+          }}
+          size="sm"
+          title={t(m.recallDeleteItemConfirmTitle)}
+        >
+          {confirmError ? (
+            <div className="px-5 py-3">
+              <FormFeedback tone="danger">{confirmError}</FormFeedback>
+            </div>
+          ) : null}
+        </ModalDialog>
+      ) : null}
     </div>
   );
 }

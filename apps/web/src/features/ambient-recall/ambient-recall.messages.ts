@@ -74,6 +74,10 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   actionWakeAnotherMe: "Wake Another Me",
   ruleAddButton: "Compile & Add Rule",
   ruleRemove: "Remove",
+  ruleRemoveConfirmTitle: "Delete sentinel rule?",
+  ruleRemoveConfirmDescription:
+    "This permanently deletes the rule “{name}”, including its natural-language condition and compiled local matchers. This action cannot be undone.",
+  ruleRemoveConfirmAction: "Delete rule",
   ruleToggleLabel: "Toggle rule {name}",
   ruleCooldownLabel: "Cooldown {minutes}m",
   ruleFrequencyBadge: "{count}x / {minutes}m",
@@ -107,6 +111,10 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   recallPause30m: "Pause 30m",
   recallResume: "Resume",
   recallDeleteLastHour: "Delete Last Hour",
+  recallDeleteLastHourConfirmTitle: "Delete last hour of screen recall?",
+  recallDeleteLastHourConfirmDescription:
+    "This permanently removes all indexed visual memories and local raw frames captured in the last hour. This action cannot be undone.",
+  recallDeleteLastHourConfirmAction: "Delete last hour",
   recallDeletedFeedback:
     "Deleted {records} recall records and {files} local raw frames from the last hour.",
   recallRetentionLabel: "Raw-frame retention TTL",
@@ -141,6 +149,10 @@ export const ambientRecallStrings = defineMessages("ambientRecall", {
   recallRawPurged: "Raw frame purged",
   recallRawRetained: "Local frame retained",
   recallDeleteItem: "Delete memory",
+  recallDeleteItemConfirmTitle: "Delete this visual memory?",
+  recallDeleteItemConfirmDescription:
+    "This permanently removes the visual memory for {target} along with any retained local raw frame. This action cannot be undone.",
+  recallDeleteItemConfirmAction: "Delete memory",
   recallResultCount: {
     one: "{count} moment",
     other: "{count} moments",
