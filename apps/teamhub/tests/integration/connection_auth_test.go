@@ -448,7 +448,7 @@ func TestConnectionAuthorizationSkipsDeletedRoomPostgreSQL(t *testing.T) {
 			done <- err
 		}()
 		deadline := time.Now().Add(10 * time.Second)
-		for countRows(t, env, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND ((classid::bigint<<32)|objid::bigint)=hashtextextended($1, 0)`, lockKey) == 0 {
+		for countRows(t, env, `SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND ((classid::bigint<<32)|objid::bigint)=hashtextextended($1, 0)`, lockKey) == 0 {
 			if time.Now().After(deadline) {
 				t.Fatal("scan did not wait for the Room membership lock")
 			}

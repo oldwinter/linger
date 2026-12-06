@@ -2085,7 +2085,7 @@ function WorkItemColumn({
                 </span>
                 <WorkItemSpecialistBadge className="mt-2" item={item} />
                 {item.state === "waiting" && item.wait_reason ? (
-                  <span className="mt-2 line-clamp-2 block text-[12px] leading-4 text-app-muted [overflow-wrap:anywhere]">
+                  <span className="mt-2 line-clamp-2 text-[12px] leading-4 text-app-muted [overflow-wrap:anywhere]">
                     {item.wait_reason}
                   </span>
                 ) : null}

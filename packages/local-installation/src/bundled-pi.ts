@@ -7,7 +7,6 @@ import {
   readFile,
   readlink,
   realpath,
-  rename,
   rm,
   stat,
   symlink,
@@ -15,6 +14,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { renameRetrying } from "./fs-retry.js";
 import { privateDirectory } from "./private-files.js";
 
 export interface BundledPi {
@@ -325,7 +325,7 @@ export async function ensureStableBundledPi(
     const tempLink = path.join(binDir, `.pi.${randomUUID()}.tmp`);
     try {
       await symlink(target, tempLink);
-      await rename(tempLink, linkPath);
+      await renameRetrying(tempLink, linkPath);
     } finally {
       await rm(tempLink, { force: true }).catch(() => undefined);
     }

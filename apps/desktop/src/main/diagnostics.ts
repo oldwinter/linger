@@ -58,7 +58,7 @@ export interface DiagnosticsFile {
 // Files that hold credentials or keys never go into the bundle, whatever
 // folder they are found in. Matched on the base name, case-insensitively,
 // since Windows paths are.
-const EXCLUDED_NAMES = new Set([
+export const EXCLUDED_NAMES: ReadonlySet<string> = new Set([
   "api-key",
   "byok.json",
   "gateway.json",

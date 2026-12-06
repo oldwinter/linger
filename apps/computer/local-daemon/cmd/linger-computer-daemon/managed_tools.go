@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
 
 // The bundled Node adapter owns bootstrap launchers and calls the existing
@@ -27,6 +29,7 @@ func prepareManagedToolsEnvironment(ctx context.Context, environment map[string]
 	for key, value := range environment {
 		command.Env = append(command.Env, key+"="+value)
 	}
+	process.Prepare(command)
 	output, err := command.Output()
 	if err != nil {
 		return "", errors.New("managed CLI bootstrap failed; check fixed release-id, source and bundled Node")

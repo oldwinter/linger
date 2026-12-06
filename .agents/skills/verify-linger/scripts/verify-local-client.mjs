@@ -45,6 +45,7 @@ const FORBIDDEN_DIAGNOSTIC_NAMES = new Set([
   "api-key",
   "byok.json",
   "gateway.json",
+  "daemon-identity.json",
   "caller.key",
   "control.key",
   "credential.json",
@@ -55,6 +56,17 @@ const FORBIDDEN_DIAGNOSTIC_NAMES = new Set([
   ".credentials.json",
   "cookies",
   "cookies-journal",
+  "devices.json",
+  "device-sessions.json",
+  "tls-key.pem",
+  "id_rsa",
+  "id_ed25519",
+  "id_ecdsa",
+  "id_dsa",
+  ".netrc",
+  ".npmrc",
+  ".pypirc",
+  ".git-credentials",
 ]);
 
 // --- Exported security & privacy audit helpers ----------------------------
@@ -123,7 +135,9 @@ export function isForbiddenDiagnosticEntry(entryName) {
     name.startsWith(".env") ||
     name.endsWith(".env") ||
     name.endsWith(".input.json") ||
-    /\.(key|pem|p12|sqlite|sqlite-wal|sqlite-shm|db|dump)$/.test(name) ||
+    /\.(key|pem|p12|pfx|jks|kdbx|sqlite|sqlite-wal|sqlite-shm|db|dump)$/.test(
+      name,
+    ) ||
     name.includes("credential") ||
     name.includes("secret")
   );

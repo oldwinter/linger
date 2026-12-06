@@ -38,5 +38,34 @@
     "relay_public_hex": "38ab664bd86f77d7e66bdd9ae0792913a94fd8b33a1260027e4b46c1f4884c67",
     "nonce_hex": "666666666666666666666666666666666666666666666666",
     "proof_hex": "e0763fb54cf23bc27ddc80710940373e87e1fc7924c56b7acb7fdc2b4f63c510"
+  },
+  "protocol_constants": {
+    "max_message_bytes": 70000,
+    "max_control_bytes": 4096,
+    "max_noise_message_bytes": 65535,
+    "relay_proof_label": "linger-relay-host/1",
+    "relay_close_codes": {
+      "host_offline": 4404,
+      "host_silent": 4408,
+      "too_large": 4413,
+      "rate_limited": 4429
+    },
+    "session_close_codes": {
+      "normal": 1000,
+      "protocol": 4400,
+      "refused": 4403,
+      "idle": 4408
+    },
+    "frame_types": {
+      "request": 1,
+      "data": 2,
+      "end": 3,
+      "response": 4,
+      "reset": 5,
+      "socket": 6,
+      "text": 7,
+      "control": 8,
+      "window": 9
+    }
   }
 }

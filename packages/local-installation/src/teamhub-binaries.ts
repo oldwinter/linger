@@ -1,17 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
-import {
-  chmod,
-  mkdir,
-  readFile,
-  rename,
-  rm,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { renameRetrying } from "./fs-retry.js";
 import {
   readSettledStamps,
   settledStampMatches,
@@ -308,7 +301,11 @@ export async function installTeamhubBinaries(
       `${TEAMHUB_BINARY_MANIFEST}.${randomUUID()}.tmp`,
     );
     await writeFile(temporary, JSON.stringify(manifest, null, 2));
-    await rename(temporary, path.join(destination, TEAMHUB_BINARY_MANIFEST));
+    await renameRetrying(
+      temporary,
+      path.join(destination, TEAMHUB_BINARY_MANIFEST),
+      { signal: expected.signal },
+    );
     await writeSettledStamps(
       teamhubBinaryStampsFile(destination),
       manifestDigest(manifest),

@@ -199,4 +199,26 @@ describe("cdp-policy", () => {
     expect(manifest.permissions).toContain("nativeMessaging");
     expect(manifest.permissions).toContain("debugger");
   });
+
+  it("locks manifest permissions to the minimal 6-permission allowlist with no host permissions", () => {
+    const manifestPath = path.join(
+      fileURLToPath(new URL("../", import.meta.url)),
+      "static/manifest.json",
+    );
+    const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      permissions: string[];
+      host_permissions?: string[];
+      optional_host_permissions?: string[];
+    };
+    expect([...manifest.permissions].sort()).toEqual([
+      "alarms",
+      "debugger",
+      "nativeMessaging",
+      "storage",
+      "tabGroups",
+      "tabs",
+    ]);
+    expect(manifest.host_permissions).toBeUndefined();
+    expect(manifest.optional_host_permissions).toBeUndefined();
+  });
 });

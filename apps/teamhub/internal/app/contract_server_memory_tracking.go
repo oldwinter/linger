@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
@@ -13,7 +14,7 @@ import (
 func (a *App) memoryTrackingOwner(c *gin.Context, actorID string) (reminder.TrackingOwner, bool) {
 	owner, err := a.tracking.HumanOwner(c.Request.Context(), actorID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		c.JSON(404, gin.H{"error": "tracking_owner_not_found"})
+		a.writeError(c, http.StatusNotFound, "tracking_owner_not_found", "tracking owner was not found")
 		return owner, false
 	}
 	if err != nil {
@@ -27,11 +28,11 @@ func (a *App) memoryTrackingError(c *gin.Context, err error) bool {
 		return false
 	}
 	if errors.Is(err, reminder.ErrTrackingInvalid) {
-		c.JSON(400, gin.H{"error": "invalid_tracking_command"})
+		a.writeError(c, http.StatusBadRequest, "invalid_tracking_command", "tracking command is invalid")
 		return true
 	}
 	if errors.Is(err, reminder.ErrTrackingConflict) {
-		c.JSON(409, gin.H{"error": "tracking_item_conflict"})
+		a.writeError(c, http.StatusConflict, "tracking_item_conflict", "tracking item version conflict")
 		return true
 	}
 	a.internalError(c, "tracking items", err)

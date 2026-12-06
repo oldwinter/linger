@@ -52,7 +52,7 @@ import { writeMemoryLog } from "./run-telemetry.js";
 
 class RequestValidationError extends TypeError {}
 
-export async function startMemoryServer(options: {
+export interface MemoryServerOptions {
   /** The process listener shared with the other roles. */
   http?: HttpHost;
   /** Without `http`, the server starts its own listener here. */
@@ -81,7 +81,9 @@ export async function startMemoryServer(options: {
   rebuildSessionDates?: (subject: RebuildSubject) => Promise<string[]>;
   /** Drops the subject's indexed Wiki and reports when a rebuild starts. */
   clearRebuildIndexes?: (subject: RebuildSubject) => Promise<void>;
-}): Promise<{ close(): Promise<void>; url: string }> {
+}
+
+export function createMemoryApp(options: MemoryServerOptions): Hono {
   const app = new Hono();
   app.notFound((context) => context.body(null, 404));
   app.onError((error, context) => {
@@ -104,8 +106,9 @@ export async function startMemoryServer(options: {
     }
     await next();
   };
+  app.use("/internal/v1/*", requireAuth);
 
-  app.get("/internal/v1/memory/entries", requireAuth, async (context) => {
+  app.get("/internal/v1/memory/entries", async (context) => {
     try {
       const input = parseMemoryEntryListRequest(
         new URL(context.req.url).searchParams,
@@ -138,7 +141,6 @@ export async function startMemoryServer(options: {
       }
       await next();
     },
-    requireAuth,
     async (context) => {
       try {
         const input = parseMemoryEntryDetailRequest(
@@ -168,7 +170,6 @@ export async function startMemoryServer(options: {
   );
   app.post(
     "/internal/v1/personal-knowledge-graph-visualization",
-    requireAuth,
     async (context) => {
       const input = parseGraphVisualizationRequest(await readJsonBody(context));
       try {
@@ -195,170 +196,147 @@ export async function startMemoryServer(options: {
       }
     },
   );
-  app.post(
-    "/internal/v1/published-wiki-graph-updates",
-    requireAuth,
-    async (context) => {
-      try {
-        if (!options.onWikiPublished) {
-          throw new Error("Published Wiki consumer is not configured");
-        }
-        const publication = parsePublishedWikiGraphUpdate(
-          await readJsonBody(context),
-        );
-        await options.onWikiPublished(publication);
-      } catch (error) {
-        if (error instanceof RequestValidationError) {
-          throw error;
-        }
-        return respondError(
-          context,
-          503,
-          "wiki_index_unavailable",
-          "Wiki index unavailable",
-        );
+  app.post("/internal/v1/published-wiki-graph-updates", async (context) => {
+    try {
+      if (!options.onWikiPublished) {
+        throw new Error("Published Wiki consumer is not configured");
       }
-      return context.body(null, 204);
-    },
-  );
-  app.post(
-    "/internal/v1/pocket-note-tracking-refreshes",
-    requireAuth,
-    async (context) => {
-      const change = parsePocketNoteTrackingRefresh(
+      const publication = parsePublishedWikiGraphUpdate(
         await readJsonBody(context),
       );
-      try {
-        if (!options.onPocketNoteChanged)
-          throw new Error("Pocket Note tracking is not configured");
-        await options.onPocketNoteChanged(change);
-      } catch (error) {
-        writeMemoryLog("memory_pocket_note_tracking_failed", {
-          tenant_id: change.tenant_id,
-          owner_actor_id: change.owner_actor_id,
-          date: change.date,
-          error,
-        });
-        return respondError(
-          context,
-          503,
-          "tracking_unavailable",
-          "Tracking Items could not follow the Pocket Note",
-        );
+      await options.onWikiPublished(publication);
+    } catch (error) {
+      if (error instanceof RequestValidationError) {
+        throw error;
       }
-      return context.body(null, 204);
-    },
-  );
-  app.post(
-    "/internal/v1/profile-memory-syncs",
-    requireAuth,
-    async (context) => {
-      const change = parseProfileMemorySync(await readJsonBody(context));
-      try {
-        if (!options.onProfilePublished)
-          throw new Error("Profile memory sync is not configured");
-        await options.onProfilePublished(change);
-      } catch (error) {
-        writeMemoryLog("memory_user_memory_profile_failed", {
-          tenant_id: change.tenant_id,
-          owner_actor_id: change.owner_actor_id,
-          error,
-        });
-        return respondError(
-          context,
-          503,
-          "user_memory_unavailable",
-          "memory.md could not take in the Profile",
-        );
-      }
-      return context.body(null, 204);
-    },
-  );
-  app.get("/internal/v1/health/failures", requireAuth, async (context) =>
+      return respondError(
+        context,
+        503,
+        "wiki_index_unavailable",
+        "Wiki index unavailable",
+      );
+    }
+    return context.body(null, 204);
+  });
+  app.post("/internal/v1/pocket-note-tracking-refreshes", async (context) => {
+    const change = parsePocketNoteTrackingRefresh(await readJsonBody(context));
+    try {
+      if (!options.onPocketNoteChanged)
+        throw new Error("Pocket Note tracking is not configured");
+      await options.onPocketNoteChanged(change);
+    } catch (error) {
+      writeMemoryLog("memory_pocket_note_tracking_failed", {
+        tenant_id: change.tenant_id,
+        owner_actor_id: change.owner_actor_id,
+        date: change.date,
+        error,
+      });
+      return respondError(
+        context,
+        503,
+        "tracking_unavailable",
+        "Tracking Items could not follow the Pocket Note",
+      );
+    }
+    return context.body(null, 204);
+  });
+  app.post("/internal/v1/profile-memory-syncs", async (context) => {
+    const change = parseProfileMemorySync(await readJsonBody(context));
+    try {
+      if (!options.onProfilePublished)
+        throw new Error("Profile memory sync is not configured");
+      await options.onProfilePublished(change);
+    } catch (error) {
+      writeMemoryLog("memory_user_memory_profile_failed", {
+        tenant_id: change.tenant_id,
+        owner_actor_id: change.owner_actor_id,
+        error,
+      });
+      return respondError(
+        context,
+        503,
+        "user_memory_unavailable",
+        "memory.md could not take in the Profile",
+      );
+    }
+    return context.body(null, 204);
+  });
+  app.get("/internal/v1/health/failures", async (context) =>
     respondJson(context, 200, await failureSummary(options)),
   );
-  app.post(
-    "/internal/v1/health/failures:retry",
-    requireAuth,
-    async (context) => {
-      const input = parseFailureRetryRequest(await readJsonBody(context));
-      const result: Record<string, unknown> = {};
-      if (input.scheduler) {
-        const keys = await options.scheduler.retryFailed(
-          input.scheduler.task_keys,
-        );
-        result.scheduler = { revived: keys.length, task_keys: keys };
-      }
-      return respondJson(context, 200, result);
-    },
-  );
-  app.on(
-    ["GET", "POST"],
-    "/internal/v1/rebuild",
-    requireAuth,
-    async (context) => {
-      const post = context.req.method === "POST";
-      const input = parseRebuildRequest(
-        post
-          ? await readJsonBody(context)
-          : Object.fromEntries(new URL(context.req.url).searchParams),
-        post,
+  app.post("/internal/v1/health/failures:retry", async (context) => {
+    const input = parseFailureRetryRequest(await readJsonBody(context));
+    const result: Record<string, unknown> = {};
+    if (input.scheduler) {
+      const keys = await options.scheduler.retryFailed(
+        input.scheduler.task_keys,
       );
-      // Only a subject the calendar itself would process can be rebuilt. A
-      // Human has at most one Another Me, so at most one subject matches.
-      const subject = (
-        await (options.rebuildSubjects ?? loadAnotherMeSubjects)()
-      ).find((subject) =>
-        input.memory_subject_key
-          ? subject.memorySubjectKey === input.memory_subject_key
-          : subject.representedHumanActorId === input.owner_actor_id,
+      result.scheduler = { revived: keys.length, task_keys: keys };
+    }
+    return respondJson(context, 200, result);
+  });
+  app.on(["GET", "POST"], "/internal/v1/rebuild", async (context) => {
+    const post = context.req.method === "POST";
+    const input = parseRebuildRequest(
+      post
+        ? await readJsonBody(context)
+        : Object.fromEntries(new URL(context.req.url).searchParams),
+      post,
+    );
+    // Only a subject the calendar itself would process can be rebuilt. A
+    // Human has at most one Another Me, so at most one subject matches.
+    const subject = (
+      await (options.rebuildSubjects ?? loadAnotherMeSubjects)()
+    ).find((subject) =>
+      input.memory_subject_key
+        ? subject.memorySubjectKey === input.memory_subject_key
+        : subject.representedHumanActorId === input.owner_actor_id,
+    );
+    if (!subject) {
+      return respondError(
+        context,
+        404,
+        "subject_not_found",
+        "No Another Me subject matched",
       );
-      if (!subject) {
-        return respondError(
-          context,
-          404,
-          "subject_not_found",
-          "No Another Me subject matched",
-        );
-      }
-      const key = subject.memorySubjectKey;
-      if (!post) {
-        return respondJson(context, 200, options.scheduler.rebuildStatus(key));
-      }
-      try {
-        const result = await options.scheduler.enqueueRebuild(
-          {
-            memorySubjectKey: key,
-            sessionDates: await (
-              options.rebuildSessionDates ?? discoverRebuildSessionDates
-            )(subject),
-            from: input.from,
-            restart: input.restart,
-          },
-          async () => {
-            const archive = await archiveMemorySubjectState(
-              options.dataRoot,
-              key,
-            );
-            await options.clearRebuildIndexes?.(subject);
-            writeMemoryLog("memory_rebuild_state_archived", {
-              memory_subject_key: key,
-              archive: path.basename(archive),
-            });
-          },
-        );
-        return respondJson(context, 202, {
-          memory_subject_key: key,
-          count: result.task_keys.length,
-          queued_count: result.queued.length,
-          ...result,
-        });
-      } catch (error) {
-        if (!(error instanceof MemoryRebuildUnavailableError)) throw error;
-        return respondError(context, 409, "rebuild_unavailable", error.message);
-      }
-    },
-  );
+    }
+    const key = subject.memorySubjectKey;
+    if (!post) {
+      return respondJson(context, 200, options.scheduler.rebuildStatus(key));
+    }
+    try {
+      const result = await options.scheduler.enqueueRebuild(
+        {
+          memorySubjectKey: key,
+          sessionDates: await (
+            options.rebuildSessionDates ?? discoverRebuildSessionDates
+          )(subject),
+          from: input.from,
+          restart: input.restart,
+        },
+        async () => {
+          const archive = await archiveMemorySubjectState(
+            options.dataRoot,
+            key,
+          );
+          await options.clearRebuildIndexes?.(subject);
+          writeMemoryLog("memory_rebuild_state_archived", {
+            memory_subject_key: key,
+            archive: path.basename(archive),
+          });
+        },
+      );
+      return respondJson(context, 202, {
+        memory_subject_key: key,
+        count: result.task_keys.length,
+        queued_count: result.queued.length,
+        ...result,
+      });
+    } catch (error) {
+      if (!(error instanceof MemoryRebuildUnavailableError)) throw error;
+      return respondError(context, 409, "rebuild_unavailable", error.message);
+    }
+  });
   // Results are sized for the model the owner's calls run on, which the
   // owner's Computer reports; an unknown model or an offline Computer keeps
   // the default size, since a search needs no model.
@@ -372,7 +350,7 @@ export async function startMemoryServer(options: {
         ownerActorId: input.user_artifact_owner_actor_id,
       }).catch(() => undefined),
     );
-  app.post("/internal/v1/query", requireAuth, async (context) => {
+  app.post("/internal/v1/query", async (context) => {
     const input = parseQueryRequest(await readJsonBody(context));
     return respondJson(
       context,
@@ -383,32 +361,35 @@ export async function startMemoryServer(options: {
       }),
     );
   });
-  app.post(
-    "/internal/v1/personal-knowledge/evidence",
-    requireAuth,
-    async (context) => {
-      const input = parseEvidenceReadRequest(await readJsonBody(context));
-      try {
-        const result = await (
-          options.evidenceRead ?? readPersonalKnowledgeEvidence
-        )(options.dataRoot, input, {
-          rawSourceProvider: options.chunkSearch,
-          outputBudgetChars: await outputBudgetChars(input),
-        });
-        return respondJson(context, 200, result);
-      } catch (error) {
-        if (error instanceof PersonalKnowledgeEvidenceNotFoundError) {
-          return respondError(
-            context,
-            404,
-            "source_not_found",
-            "Personal knowledge evidence was not found",
-          );
-        }
-        throw error;
+  app.post("/internal/v1/personal-knowledge/evidence", async (context) => {
+    const input = parseEvidenceReadRequest(await readJsonBody(context));
+    try {
+      const result = await (
+        options.evidenceRead ?? readPersonalKnowledgeEvidence
+      )(options.dataRoot, input, {
+        rawSourceProvider: options.chunkSearch,
+        outputBudgetChars: await outputBudgetChars(input),
+      });
+      return respondJson(context, 200, result);
+    } catch (error) {
+      if (error instanceof PersonalKnowledgeEvidenceNotFoundError) {
+        return respondError(
+          context,
+          404,
+          "source_not_found",
+          "Personal knowledge evidence was not found",
+        );
       }
-    },
-  );
+      throw error;
+    }
+  });
+  return app;
+}
+
+export async function startMemoryServer(
+  options: MemoryServerOptions,
+): Promise<{ close(): Promise<void>; url: string }> {
+  const app = createMemoryApp(options);
   const ownedHost = options.http
     ? undefined
     : await startHttpHost({

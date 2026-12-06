@@ -199,4 +199,121 @@ recipe=$(make -s -n -C "$script_dir/.." check-builtin-skill-immutability BASE=fi
 grep -F -- 'BUILTIN_SKILL_BASE_REF="${BUILTIN_SKILL_BASE_REF:-fixture-base}"' <<<"$recipe" >/dev/null ||
 	fail "make does not pass BASE to the check: $recipe"
 
+# (m) Retiring a built-in skill_id from catalog.yaml requires a new SQL migration
+# under apps/teamhub/migrations/*.sql referencing that skill_id.
+reset_repo
+mkdir -p "$repo/skills/builtin/demo/1.1.0" "$repo/apps/teamhub/migrations"
+printf -- '---\nname: demo\ndescription: Demo.\n---\n# Demo 1.1.0\n' >"$repo/skills/builtin/demo/1.1.0/SKILL.md"
+printf 'SELECT 1;\n' >"$repo/apps/teamhub/migrations/00900_existing.sql"
+cat >"$repo/skills/builtin/catalog.yaml" <<'EOF'
+schema_version: 1
+skills:
+  - skill_id: simplexai_demo
+    manifests:
+      - package_path: builtin/demo/1.1.0
+      - package_path: builtin/demo/1.0.0
+  - skill_id: simplexai_old
+    manifests:
+      - package_path: builtin/old/1.0.0
+EOF
+git_in_repo add -A
+git_in_repo commit -q -m "base with skill_ids"
+skill_base=$(git -C "$repo" rev-parse HEAD)
+check_env=("BUILTIN_SKILL_BASE_REF=$skill_base")
+
+reset_skill_repo() {
+	git_in_repo reset -q --hard "$skill_base"
+	git_in_repo clean -fdq
+}
+
+assert_retirement_fails() {
+	local name=$1
+	local offending=$2
+	local output
+	if output=$(run_check 2>&1); then
+		fail "$name: expected failure"
+	fi
+	grep -F -- "$offending" <<<"$output" >/dev/null || fail "$name: output does not name $offending: $output"
+	grep -F -- 'retiring a built-in Skill requires adding a new SQL migration under apps/teamhub/migrations/*.sql referencing its skill_id' \
+		<<<"$output" >/dev/null || fail "$name: output omits the retirement migration rule: $output"
+}
+
+# Retiring a skill_id without any new migration fails.
+reset_skill_repo
+git_in_repo rm -rq "skills/builtin/old/1.0.0"
+cat >"$repo/skills/builtin/catalog.yaml" <<'EOF'
+schema_version: 1
+skills:
+  - skill_id: simplexai_demo
+    manifests:
+      - package_path: builtin/demo/1.1.0
+      - package_path: builtin/demo/1.0.0
+EOF
+commit_scenario
+assert_retirement_fails "retired skill_id without migration" "simplexai_old"
+
+# Adding an unrelated migration (or comment-only / prefix-only match) still fails.
+reset_skill_repo
+git_in_repo rm -rq "skills/builtin/old/1.0.0"
+cat >"$repo/skills/builtin/catalog.yaml" <<'EOF'
+schema_version: 1
+skills:
+  - skill_id: simplexai_demo
+    manifests:
+      - package_path: builtin/demo/1.1.0
+      - package_path: builtin/demo/1.0.0
+EOF
+cat >"$repo/apps/teamhub/migrations/00901_unrelated.sql" <<'EOF'
+-- simplexai_old in a comment does not count
+DELETE FROM skills WHERE skill_id = 'simplexai_old_extra';
+EOF
+commit_scenario
+assert_retirement_fails "retired skill_id with non-matching migration" "simplexai_old"
+
+# Editing an existing migration instead of adding a new migration still fails.
+reset_skill_repo
+git_in_repo rm -rq "skills/builtin/old/1.0.0"
+cat >"$repo/skills/builtin/catalog.yaml" <<'EOF'
+schema_version: 1
+skills:
+  - skill_id: simplexai_demo
+    manifests:
+      - package_path: builtin/demo/1.1.0
+      - package_path: builtin/demo/1.0.0
+EOF
+printf "DELETE FROM skills WHERE skill_id = 'simplexai_old';\n" >>"$repo/apps/teamhub/migrations/00900_existing.sql"
+commit_scenario
+assert_retirement_fails "retired skill_id with edited existing migration" "simplexai_old"
+
+# Adding a new SQL migration under apps/teamhub/migrations/*.sql referencing the skill_id passes.
+reset_skill_repo
+git_in_repo rm -rq "skills/builtin/old/1.0.0"
+cat >"$repo/skills/builtin/catalog.yaml" <<'EOF'
+schema_version: 1
+skills:
+  - skill_id: simplexai_demo
+    manifests:
+      - package_path: builtin/demo/1.1.0
+      - package_path: builtin/demo/1.0.0
+EOF
+printf "DELETE FROM skills WHERE skill_id = 'simplexai_old';\n" >"$repo/apps/teamhub/migrations/00901_retire_old_skill.sql"
+commit_scenario
+assert_passes "retired skill_id with new referencing migration"
+
+# Retiring one old version of a retained skill_id needs no migration.
+reset_skill_repo
+git_in_repo rm -rq "skills/builtin/demo/1.0.0"
+cat >"$repo/skills/builtin/catalog.yaml" <<'EOF'
+schema_version: 1
+skills:
+  - skill_id: simplexai_demo
+    manifests:
+      - package_path: builtin/demo/1.1.0
+  - skill_id: simplexai_old
+    manifests:
+      - package_path: builtin/old/1.0.0
+EOF
+commit_scenario
+assert_passes "retired version of retained skill_id needs no migration"
+
 printf '%s\n' 'PASS: built-in Skill immutability script tests'

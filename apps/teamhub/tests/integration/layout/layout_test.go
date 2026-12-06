@@ -203,6 +203,38 @@ var layoutRuleCases = []layoutRuleCase{
 		decls: "func TestXLockOrderConcurrent(t *testing.T) {\n\tallowParallelIntegrationTest(t)\n\t_ = `select count(*) from pg_stat_activity where datname=current_database() and pid<>pg_backend_pid()`\n}\n",
 	},
 	{
+		name:  "parallel test with pg_backend_pid scoped introspection passes",
+		decls: "func TestPidScoped(t *testing.T) {\n\tallowParallelIntegrationTest(t)\n\t_ = `select pg_blocking_pids(pg_backend_pid())`\n}\n",
+	},
+	{
+		name:  "parallel test with concatenated database-scoped query passes",
+		decls: "func TestConcatScoped(t *testing.T) {\n\tallowParallelIntegrationTest(t)\n\t_ = `select count(*) from pg_locks ` + `where database=(select oid from pg_database where datname=current_database())`\n}\n",
+	},
+	{
+		name:  "parallel test with unscoped pg_locks fails",
+		decls: "func TestUnscopedLocks(t *testing.T) {\n\tallowParallelIntegrationTest(t)\n\t_ = `SELECT count(*) FROM pg_locks WHERE locktype='advisory'`\n}\n",
+		want:  "TestUnscopedLocks uses unscoped pg_locks; scope it with current_database() or pg_backend_pid()",
+	},
+	{
+		name:  "parallel test with unscoped pg_stat_activity fails",
+		decls: "func TestUnscopedActivity(t *testing.T) {\n\tallowParallelIntegrationTest(t)\n\t_ = `SELECT pid FROM pg_stat_activity WHERE wait_event_type='Lock'`\n}\n",
+		want:  "TestUnscopedActivity uses unscoped pg_stat_activity; scope it with current_database() or pg_backend_pid()",
+	},
+	{
+		name:  "parallel test with unscoped pg_blocking_pids fails",
+		decls: "func TestUnscopedBlocking(t *testing.T) {\n\tallowParallelIntegrationTest(t)\n\t_ = `SELECT pg_blocking_pids($1)`\n}\n",
+		want:  "TestUnscopedBlocking uses unscoped pg_blocking_pids; scope it with current_database() or pg_backend_pid()",
+	},
+	{
+		name:  "parallel test with unscoped pg_terminate_backend fails",
+		decls: "func TestUnscopedTerminate(t *testing.T) {\n\tallowParallelIntegrationTest(t)\n\t_ = `SELECT pg_terminate_backend($1)`\n}\n",
+		want:  "TestUnscopedTerminate uses unscoped pg_terminate_backend; scope it with current_database() or pg_backend_pid()",
+	},
+	{
+		name:  "serial test with unscoped pg_stat_activity passes",
+		decls: "func TestSerialIntrospection(t *testing.T) {\n\tserialIntegrationTest(t, serialProcessEnv)\n\t_ = `SELECT pid FROM pg_stat_activity`\n}\n",
+	},
+	{
 		name: "serial test may mutate process state",
 		decls: `func TestSerialEnv(t *testing.T) {
 	serialIntegrationTest(t, serialProcessEnv)

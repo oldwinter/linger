@@ -129,6 +129,25 @@ describe("message catalogs", () => {
         .map(([id]) => id);
       expect(wrong).toEqual([]);
     });
+
+    if (language === "zh-CN") {
+      it("follows mechanical zh-CN register and punctuation rules", () => {
+        const violations: string[] = [];
+        for (const [id, text] of translated) {
+          for (const form of forms(text)) {
+            if (form.includes("\u60a8")) {
+              violations.push(`${id}: avoid formal second-person pronoun`);
+            }
+            if (form.includes("...")) {
+              violations.push(
+                `${id}: use Unicode ellipsis (\\u2026) instead of ASCII '...'`,
+              );
+            }
+          }
+        }
+        expect(violations).toEqual([]);
+      });
+    }
   });
 
   it("uses canonical LingerX branding and Another Me spelling across English and zh-CN catalogs", () => {

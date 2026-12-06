@@ -5,7 +5,7 @@ import { TeamHubVoiceRuntimeClient } from "@linger/wire-contracts/teamhub-intern
 
 import { CaptureRecorder } from "./capture-recorder.js";
 import { loadConfig } from "./config.js";
-import { voiceSessionFromRoom } from "./livekit-worker.js";
+import { voiceSessionFromRoom } from "./voice-session.js";
 
 // Matches the ASR worker: a Room whose publisher stays away this long is done.
 const publisherAbsentShutdownMs = 60_000;
