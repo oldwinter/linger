@@ -1,6 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { createQuitGuard, type QuitGuardOptions } from "./quit-guard.js";
+import {
+  DEFAULT_QUIT_SHUTDOWN_BUDGETS,
+  DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  createQuitDeadlineBudget,
+  createQuitGuard,
+  totalQuitShutdownBudgetMs,
+  type QuitGuardOptions,
+  type QuitShutdownStage,
+} from "./quit-guard.js";
 
 const flush = (): Promise<void> =>
   new Promise((resolve) => setImmediate(resolve));
@@ -91,7 +99,10 @@ describe("createQuitGuard", () => {
     expect(f.confirmBusyQuit).toHaveBeenCalledOnce();
     expect(f.requestAppQuit).toHaveBeenCalledOnce();
     expect(f.prepareQuit).toHaveBeenCalledOnce();
-    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith("quit");
+    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith(
+      "quit",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
     expect(f.relaunchIfNeeded).toHaveBeenCalledOnce();
     expect(f.exitApp).toHaveBeenCalledOnce();
   });
@@ -106,7 +117,10 @@ describe("createQuitGuard", () => {
     expect(event.preventDefault).toHaveBeenCalledOnce();
     expect(f.confirmBusyQuit).not.toHaveBeenCalled();
     expect(f.prepareQuit).toHaveBeenCalledOnce();
-    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith("quit");
+    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith(
+      "quit",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
     expect(f.exitApp).toHaveBeenCalledOnce();
   });
 
@@ -132,7 +146,10 @@ describe("createQuitGuard", () => {
 
     resolveConfirm(true);
     await flush();
-    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith("quit");
+    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith(
+      "quit",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
     expect(f.exitApp).toHaveBeenCalledOnce();
   });
 
@@ -145,7 +162,10 @@ describe("createQuitGuard", () => {
     expect(f.confirmBusyQuit).toHaveBeenCalledOnce();
     expect(f.requestAppQuit).toHaveBeenCalledOnce();
     expect(f.prepareQuit).toHaveBeenCalledOnce();
-    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith("quit");
+    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith(
+      "quit",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
     expect(f.exitApp).toHaveBeenCalledOnce();
   });
 
@@ -159,7 +179,10 @@ describe("createQuitGuard", () => {
     expect(event.preventDefault).toHaveBeenCalledOnce();
     expect(f.confirmBusyQuit).not.toHaveBeenCalled();
     expect(f.prepareQuit).toHaveBeenCalledOnce();
-    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith("update");
+    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith(
+      "update",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
     expect(f.relaunchIfNeeded).toHaveBeenCalledOnce();
     expect(f.exitApp).toHaveBeenCalledOnce();
   });
@@ -213,7 +236,10 @@ describe("createQuitGuard", () => {
     f.guard.handleBeforeQuit(second);
     await flush();
     expect(f.confirmBusyQuit).toHaveBeenCalledTimes(2);
-    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith("quit");
+    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith(
+      "quit",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
     expect(f.exitApp).toHaveBeenCalledOnce();
   });
 
@@ -285,13 +311,19 @@ describe("createQuitGuard", () => {
     idle.guard.handleBeforeQuit({ preventDefault: vi.fn() });
     await flush();
     expect(idle.stopTasksBeforeQuit).not.toHaveBeenCalled();
-    expect(idle.stopHost).toHaveBeenCalledExactlyOnceWith("quit");
+    expect(idle.stopHost).toHaveBeenCalledExactlyOnceWith(
+      "quit",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
 
     const auto = setup({ busy: true, automatic: true });
     auto.guard.handleBeforeQuit({ preventDefault: vi.fn() });
     await flush();
     expect(auto.stopTasksBeforeQuit).not.toHaveBeenCalled();
-    expect(auto.stopHost).toHaveBeenCalledExactlyOnceWith("update");
+    expect(auto.stopHost).toHaveBeenCalledExactlyOnceWith(
+      "update",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
   });
 
   it("still stops the host and exits if stopTasksBeforeQuit rejects", async () => {
@@ -307,7 +339,10 @@ describe("createQuitGuard", () => {
     await flush();
 
     expect(f.stopTasksBeforeQuit).toHaveBeenCalledOnce();
-    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith("quit");
+    expect(f.stopHost).toHaveBeenCalledExactlyOnceWith(
+      "quit",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
     expect(f.relaunchIfNeeded).toHaveBeenCalledOnce();
     expect(f.exitApp).toHaveBeenCalledOnce();
   });
@@ -391,7 +426,261 @@ describe("createQuitGuard", () => {
     guard.handleBeforeQuit({ preventDefault: vi.fn() });
     await flush();
 
-    expect(stopHost).toHaveBeenCalledExactlyOnceWith("quit");
+    expect(stopHost).toHaveBeenCalledExactlyOnceWith(
+      "quit",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
+    expect(exitApp).toHaveBeenCalledOnce();
+  });
+
+  it("binds DEFAULT_SHUTDOWN_TIMEOUT_MS explicitly to the sum of stage budgets and reserves >= 15s for local services", () => {
+    expect(DEFAULT_SHUTDOWN_TIMEOUT_MS).toBe(
+      totalQuitShutdownBudgetMs(DEFAULT_QUIT_SHUTDOWN_BUDGETS),
+    );
+    expect(
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.localServicesMs,
+    ).toBeGreaterThanOrEqual(15_000);
+    expect(DEFAULT_QUIT_SHUTDOWN_BUDGETS.preHostMs).toBeLessThanOrEqual(8_000);
+
+    let now = 1_000;
+    const budget = createQuitDeadlineBudget({ now: () => now });
+    expect(budget.totalTimeoutMs).toBe(DEFAULT_SHUTDOWN_TIMEOUT_MS);
+    expect(
+      budget.allocate(
+        DEFAULT_QUIT_SHUTDOWN_BUDGETS.preHostMs,
+        DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs +
+          DEFAULT_QUIT_SHUTDOWN_BUDGETS.localServicesMs +
+          DEFAULT_QUIT_SHUTDOWN_BUDGETS.relaunchMs +
+          DEFAULT_QUIT_SHUTDOWN_BUDGETS.safetyMarginMs,
+      ),
+    ).toBe(DEFAULT_QUIT_SHUTDOWN_BUDGETS.preHostMs);
+    now +=
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.preHostMs +
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs;
+    expect(
+      budget.allocate(
+        DEFAULT_QUIT_SHUTDOWN_BUDGETS.localServicesMs,
+        DEFAULT_QUIT_SHUTDOWN_BUDGETS.relaunchMs +
+          DEFAULT_QUIT_SHUTDOWN_BUDGETS.safetyMarginMs,
+      ),
+    ).toBe(DEFAULT_QUIT_SHUTDOWN_BUDGETS.localServicesMs);
+  });
+
+  it("caps slow prepareShutdown (12s) + slow stopLocalModels (15s) in parallel on busy quit, stops local models before Daemon termination, and guarantees stopLocalServices completes", async () => {
+    vi.useFakeTimers();
+    try {
+      const timeline: Array<{ event: string; at: number }> = [];
+      const errors: Array<{ stage: QuitShutdownStage; error: unknown }> = [];
+      const startedAt = Date.now();
+      const record = (event: string): void => {
+        timeline.push({ event, at: Date.now() - startedAt });
+      };
+
+      let daemonTerminated = false;
+      let daemonArmedStopTasks = false;
+      let stopLocalModelsSawLiveDaemon = false;
+      let localServicesFinished = false;
+      let localServicesBudgetSeen: number | undefined;
+      const exitApp = vi.fn(() => record("exit_app"));
+
+      const guard = createQuitGuard({
+        isBusy: () => true,
+        isAutomaticQuit: () => false,
+        confirmBusyQuit: async () => true,
+        prepareQuit: () => "quit",
+        stopTasksBeforeQuit: async () => {
+          record("stop_tasks:start");
+          // Busy quit arms the live Daemon without terminating it yet.
+          daemonArmedStopTasks = true;
+          await new Promise<void>((resolve) => setTimeout(resolve, 2_500));
+          record("stop_tasks:end");
+        },
+        prepareShutdown: async () => {
+          record("prepare_shutdown:start");
+          await new Promise<void>((resolve) => setTimeout(resolve, 12_000));
+          record("prepare_shutdown:end");
+        },
+        stopLocalModels: async () => {
+          record("stop_local_models:start");
+          stopLocalModelsSawLiveDaemon = !daemonTerminated;
+          await new Promise<void>((resolve) => setTimeout(resolve, 15_000));
+          record("stop_local_models:end");
+        },
+        stopHost: async (reason, budgetMs) => {
+          record(`stop_host:start:${reason}:${String(budgetMs)}`);
+          await new Promise<void>((resolve) => setTimeout(resolve, 4_000));
+          daemonTerminated = true;
+          record("daemon:terminated");
+        },
+        stopLocalServices: async (budgetMs) => {
+          localServicesBudgetSeen = budgetMs;
+          record(`stop_local_services:start:${String(budgetMs)}`);
+          await new Promise<void>((resolve) => setTimeout(resolve, 18_000));
+          localServicesFinished = true;
+          record("stop_local_services:end");
+        },
+        requestAppQuit: () => {
+          guard.handleBeforeQuit({ preventDefault: vi.fn() });
+        },
+        relaunchIfNeeded: vi.fn(),
+        exitApp,
+        onShutdownError: (stage, error) => {
+          errors.push({ stage, error });
+        },
+      });
+
+      await guard.requestQuit();
+
+      // At t = 0, all three pre-host steps kicked off concurrently while the
+      // Daemon was armed for stop-tasks and STILL alive for stopLocalModels.
+      expect(daemonArmedStopTasks).toBe(true);
+      expect(stopLocalModelsSawLiveDaemon).toBe(true);
+      expect(daemonTerminated).toBe(false);
+      expect(timeline.map((e) => e.event)).toEqual([
+        "stop_tasks:start",
+        "prepare_shutdown:start",
+        "stop_local_models:start",
+      ]);
+
+      // Advance through the 8 s pre-host cap: stop_tasks finished at 2.5 s;
+      // 12 s prepareShutdown and 15 s stopLocalModels are both cut off at 8 s
+      // so stopHost begins at t = 8 s (well before 12 s + 15 s = 27 s).
+      await vi.advanceTimersByTimeAsync(
+        DEFAULT_QUIT_SHUTDOWN_BUDGETS.preHostMs,
+      );
+      expect(
+        timeline.some(
+          (e) =>
+            e.event.startsWith("stop_host:start:quit:") &&
+            e.at === DEFAULT_QUIT_SHUTDOWN_BUDGETS.preHostMs,
+        ),
+      ).toBe(true);
+      expect(daemonTerminated).toBe(false);
+
+      // Advance 4 s for host.stop() to terminate the Daemon.
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(daemonTerminated).toBe(true);
+      expect(localServicesBudgetSeen).toBe(
+        DEFAULT_QUIT_SHUTDOWN_BUDGETS.localServicesMs,
+      );
+      expect(localServicesFinished).toBe(false);
+      expect(exitApp).not.toHaveBeenCalled();
+
+      // Advance 18 s for stopLocalServices to finish completely (total t = 30 s,
+      // well inside DEFAULT_SHUTDOWN_TIMEOUT_MS = 41 s).
+      await vi.advanceTimersByTimeAsync(18_000);
+      expect(localServicesFinished).toBe(true);
+      expect(exitApp).toHaveBeenCalledOnce();
+
+      // No global watchdog timeout fired; only the slow pre-host stages timed out.
+      expect(errors.map((e) => e.stage).sort()).toEqual([
+        "prepare_shutdown",
+        "stop_local_models",
+      ]);
+
+      // Ordering invariant: stopLocalModels started strictly before Daemon termination,
+      // and stopLocalServices ran strictly after Daemon termination.
+      const modelIdx = timeline.findIndex(
+        (e) => e.event === "stop_local_models:start",
+      );
+      const daemonIdx = timeline.findIndex(
+        (e) => e.event === "daemon:terminated",
+      );
+      const servicesIdx = timeline.findIndex((e) =>
+        e.event.startsWith("stop_local_services:start:"),
+      );
+      expect(modelIdx).toBeGreaterThanOrEqual(0);
+      expect(daemonIdx).toBeGreaterThan(modelIdx);
+      expect(servicesIdx).toBeGreaterThan(daemonIdx);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still runs stopLocalServices with its full reserved budget when stopHost hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      const stages: QuitShutdownStage[] = [];
+      let localServicesCompleted = false;
+      let localServicesBudget: number | undefined;
+      const exitApp = vi.fn();
+
+      const guard = createQuitGuard({
+        isBusy: () => false,
+        isAutomaticQuit: () => false,
+        confirmBusyQuit: async () => true,
+        prepareQuit: () => "quit",
+        prepareShutdown: () => new Promise<void>(() => {}),
+        stopLocalModels: () => new Promise<void>(() => {}),
+        stopHost: () => new Promise<void>(() => {}),
+        stopLocalServices: async (budgetMs) => {
+          localServicesBudget = budgetMs;
+          await new Promise<void>((resolve) => setTimeout(resolve, 19_000));
+          localServicesCompleted = true;
+        },
+        requestAppQuit: vi.fn(),
+        relaunchIfNeeded: vi.fn(),
+        exitApp,
+        onShutdownError: (stage) => {
+          stages.push(stage);
+        },
+      });
+
+      guard.handleBeforeQuit({ preventDefault: vi.fn() });
+
+      // Pre-host caps at 8 s, host stop caps at 8 s (t = 16 s total).
+      await vi.advanceTimersByTimeAsync(
+        DEFAULT_QUIT_SHUTDOWN_BUDGETS.preHostMs +
+          DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+      );
+      expect(localServicesBudget).toBe(
+        DEFAULT_QUIT_SHUTDOWN_BUDGETS.localServicesMs,
+      );
+      expect(localServicesCompleted).toBe(false);
+      expect(exitApp).not.toHaveBeenCalled();
+
+      // Local services completes in 19 s (t = 35 s < 41 s watchdog).
+      await vi.advanceTimersByTimeAsync(19_000);
+      expect(localServicesCompleted).toBe(true);
+      expect(exitApp).toHaveBeenCalledOnce();
+      expect(stages).not.toContain("timeout");
+      expect(stages).toContain("stop_host");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("skips stopLocalModels and stopLocalServices on update exits while still running prepareShutdown and stopHost", async () => {
+    const prepareShutdown = vi.fn(async () => {});
+    const stopLocalModels = vi.fn(async () => {});
+    const stopHost = vi.fn(async () => {});
+    const stopLocalServices = vi.fn(async () => {});
+    const exitApp = vi.fn();
+
+    const guard = createQuitGuard({
+      isBusy: () => true,
+      isAutomaticQuit: () => true,
+      confirmBusyQuit: vi.fn(async () => false),
+      prepareQuit: () => "update",
+      prepareShutdown,
+      stopLocalModels,
+      stopHost,
+      stopLocalServices,
+      requestAppQuit: vi.fn(),
+      relaunchIfNeeded: vi.fn(),
+      exitApp,
+    });
+
+    guard.handleBeforeQuit({ preventDefault: vi.fn() });
+    await flush();
+
+    expect(prepareShutdown).toHaveBeenCalledOnce();
+    expect(stopLocalModels).not.toHaveBeenCalled();
+    expect(stopHost).toHaveBeenCalledExactlyOnceWith(
+      "update",
+      DEFAULT_QUIT_SHUTDOWN_BUDGETS.hostStopMs,
+    );
+    expect(stopLocalServices).not.toHaveBeenCalled();
     expect(exitApp).toHaveBeenCalledOnce();
   });
 });

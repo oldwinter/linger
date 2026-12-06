@@ -1,5 +1,7 @@
+import { EventEmitter } from "node:events";
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -10,12 +12,17 @@ import * as fs from "node:fs";
 import * as childProcess from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CredentialStore } from "./computer-credential.js";
 import {
   ComputerDaemonModule,
+  DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+  EXIT_DRAIN_MS,
+  KILL_FALLBACK_MS,
+  STOP_GRACE_MS,
   TOKEN_ENV,
   connectionState,
   daemonConfig,
@@ -814,6 +821,80 @@ describe("ComputerDaemonModule", () => {
     await daemon.stop();
     expect(daemon.state()).toBe("stopped");
   });
+
+  it("arms stop-tasks shutdown reason without closing stdin so local models can stop via live daemon before stop()", async () => {
+    const { daemon, ctx, children } = setup();
+    await daemon.start(ctx);
+    const child = children[0]!;
+    child.status("connected", 1);
+
+    daemon.prepareStopTasksOnQuit();
+    expect(child.written).toContainEqual({
+      type: "shutdown",
+      reason: DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+    });
+    expect(child.written).toContainEqual({ type: "computer_use.stop_all" });
+    // Daemon remains alive until host.stop() terminates it.
+    expect(child.stopped).toBe(false);
+    expect(child.killed).toBe(false);
+    expect(daemon.state()).toBe("ready");
+
+    await daemon.stop();
+    expect(child.stopped).toBe(true);
+    expect(daemon.state()).toBe("stopped");
+  });
+
+  it("recovers from a hung daemon whose onExit never fires after SIGKILL via the hard kill fallback timeout and keeps #restart() unblocked", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const { daemon, ctx, bus, children } = setup();
+      await daemon.start(ctx);
+      const hungChild = children[0]!;
+      hungChild.status("connected", 0);
+      // Simulate a wedged child whose stdin EOF and SIGKILL never emit onExit.
+      hungChild.stop = () => {
+        hungChild.stopped = true;
+      };
+      hungChild.kill = () => {
+        hungChild.killed = true;
+      };
+
+      // Trigger #restart() via grants.changed (idle -> immediate restart).
+      bus.emit("grants.changed");
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(hungChild.stopped).toBe(true);
+      expect(hungChild.killed).toBe(false);
+
+      // After STOP_GRACE_MS (4 s), SIGKILL is sent.
+      await vi.advanceTimersByTimeAsync(STOP_GRACE_MS);
+      expect(hungChild.killed).toBe(true);
+      expect(children).toHaveLength(1);
+
+      // After KILL_FALLBACK_MS (2 s), #terminate() unblocks even without onExit,
+      // logs computer_daemon.kill_timeout, and #restart() launches a new daemon.
+      await vi.advanceTimersByTimeAsync(KILL_FALLBACK_MS);
+      expect(ctx.log.warn).toHaveBeenCalledWith(
+        "computer_daemon.kill_timeout",
+        {
+          grace_ms: STOP_GRACE_MS,
+          kill_fallback_ms: KILL_FALLBACK_MS,
+        },
+      );
+      expect(children).toHaveLength(2);
+      children[1]!.status("connected", 0);
+      expect(daemon.state()).toBe("ready");
+      expect(daemon.connection()).toBe("online");
+
+      // A subsequent restart still runs cleanly (#restarting is not deadlocked).
+      bus.emit("computer.renamed");
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(children).toHaveLength(3);
+
+      await daemon.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 const PERMISSIONS: SystemPermission[] = [
@@ -1142,6 +1223,249 @@ describe.skipIf(process.platform === "win32")("spawnDaemon", () => {
         expect(info.mode & 0o777).toBe(0o600);
       }
       expect(readFileSync(log, "utf8")).toContain("seq=39");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("completes #terminate() within STOP_GRACE_MS + KILL_FALLBACK_MS and recovers #restart() even when a detached grandchild holds stdout open", async () => {
+    const directory = mkdtempSync(
+      path.join(os.tmpdir(), "spawn-daemon-grandchild-"),
+    );
+    const grandchildPidFile = path.join(directory, "grandchild.pid");
+    const launchCountFile = path.join(directory, "launches.log");
+    const cleanupPids: number[] = [];
+    let daemon: ComputerDaemonModule | undefined;
+    try {
+      // First launch forks a detached grandchild (separate session/process
+      // group) that inherits stdout/stderr and keeps them open, and ignores
+      // stdin EOF so #terminate() must SIGKILL the daemon while stdout stays
+      // open in the grandchild. Second launch behaves normally and reports
+      // connected so we verify #restart() recovers completely.
+      const executable = path.join(directory, "daemon.mjs");
+      writeFileSync(
+        executable,
+        [
+          `#!${process.execPath}`,
+          'import { spawn } from "node:child_process";',
+          'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
+          `const countFile = ${JSON.stringify(launchCountFile)};`,
+          `const pidFile = ${JSON.stringify(grandchildPidFile)};`,
+          'appendFileSync(countFile, "launch\\n");',
+          'const launchNum = readFileSync(countFile, "utf8").trim().split("\\n").length;',
+          "if (launchNum === 1) {",
+          "  const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {",
+          "    detached: true,",
+          '    stdio: ["ignore", 1, 2],',
+          "  });",
+          "  grandchild.unref();",
+          '  writeFileSync(pidFile, String(grandchild.pid ?? ""));',
+          '  console.log(JSON.stringify({ type: "status", gateway_state: "connected", active_operations: 0 }));',
+          "  // Ignore stdin EOF so #terminate() escalates to kill() after grace.",
+          "  process.stdin.resume();",
+          "  setInterval(() => {}, 1000);",
+          "} else {",
+          '  console.log(JSON.stringify({ type: "status", gateway_state: "connected", active_operations: 0 }));',
+          '  process.stdin.on("end", () => process.exit(0));',
+          "  process.stdin.resume();",
+          "}",
+          "",
+        ].join("\n"),
+      );
+      chmodSync(executable, 0o755);
+
+      const config = new ConfigStore(path.join(directory, "config.json"));
+      config.update({
+        computerId: "computer-1",
+        tenantId: "tenant-1",
+        displayName: "Grandchild Test",
+        workspaceGrants: [],
+      });
+      const credentials = new CredentialStore(
+        path.join(directory, "credential.json"),
+      );
+      credentials.write({
+        computerId: "computer-1",
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: TOKEN,
+      });
+      const bus = new EventBus();
+      const ctx: ModuleContext = {
+        config,
+        bus,
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        get: () => {
+          throw new Error("unused");
+        },
+      };
+      const logFile = path.join(directory, "logs", "computer-daemon.log");
+      // Use a short stopGraceMs so the real-process test runs quickly while
+      // still exercising the full grace -> SIGKILL -> exit + EXIT_DRAIN_MS
+      // pipe teardown -> #restart() recovery pipeline.
+      const testStopGraceMs = 300;
+      const testExitDrainMs = 250;
+      const testKillFallbackMs = KILL_FALLBACK_MS;
+      daemon = new ComputerDaemonModule({
+        spawn: spawnDaemon(executable, logFile, {
+          exitDrainMs: testExitDrainMs,
+        }),
+        credentials,
+        directory: path.join(directory, "computer"),
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        stopGraceMs: testStopGraceMs,
+        killFallbackMs: testKillFallbackMs,
+      });
+
+      await daemon.start(ctx);
+      await vi.waitFor(
+        () => {
+          expect(daemon!.connection()).toBe("online");
+          expect(existsSync(grandchildPidFile)).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+      const grandchildPid = Number(
+        readFileSync(grandchildPidFile, "utf8").trim(),
+      );
+      expect(grandchildPid).toBeGreaterThan(0);
+      cleanupPids.push(grandchildPid);
+
+      // Trigger #restart(); without the "exit" + drain timer fallback,
+      // "close" never fires because the detached grandchild still holds
+      // stdout/stderr open, permanently deadlocking #terminate()/#restart().
+      const restartStartedAt = Date.now();
+      bus.emit("grants.changed");
+      await vi.waitFor(
+        () => {
+          const count = readFileSync(launchCountFile, "utf8")
+            .trim()
+            .split("\n").length;
+          expect(count).toBe(2);
+          expect(daemon!.connection()).toBe("online");
+        },
+        { timeout: testStopGraceMs + testKillFallbackMs + 2_000 },
+      );
+      const elapsedMs = Date.now() - restartStartedAt;
+      expect(elapsedMs).toBeLessThan(testStopGraceMs + testKillFallbackMs);
+      expect(EXIT_DRAIN_MS).toBe(1_000);
+    } finally {
+      await daemon?.stop();
+      for (const pid of cleanupPids) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 10_000);
+});
+
+describe("spawnDaemon Windows tree termination", () => {
+  class MockNodeChild extends EventEmitter {
+    readonly stdin = new PassThrough();
+    readonly stdout = new PassThrough();
+    readonly stderr = new PassThrough();
+    exitCode: number | null = null;
+    signalCode: NodeJS.Signals | null = null;
+    readonly kill = vi.fn(() => true);
+    readonly unref = vi.fn();
+    constructor(readonly pid: number | undefined) {
+      super();
+    }
+  }
+
+  it("spawns non-detached on win32, kills the process tree via taskkill /T /F, and falls back to child.kill on error or non-zero exit", () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "spawn-daemon-win-"));
+    try {
+      const log = path.join(directory, "computer-daemon.log");
+
+      // Case 1: taskkill succeeds (exit 0) -> no fallback child.kill().
+      {
+        const daemonChild = new MockNodeChild(4242);
+        const killerChild = new MockNodeChild(9001);
+        const spawnMock = vi
+          .fn()
+          .mockReturnValueOnce(daemonChild)
+          .mockReturnValueOnce(killerChild);
+
+        const handle = spawnDaemon("C:\\Linger\\daemon.exe", log, {
+          platform: "win32",
+          spawnProcess: spawnMock as unknown as typeof childProcess.spawn,
+        })("C:\\Linger\\config.json", { SystemRoot: "D:\\Win" });
+
+        expect(spawnMock).toHaveBeenNthCalledWith(
+          1,
+          "C:\\Linger\\daemon.exe",
+          ["--config", "C:\\Linger\\config.json"],
+          expect.objectContaining({ detached: false, windowsHide: true }),
+        );
+
+        handle.kill();
+        expect(spawnMock).toHaveBeenNthCalledWith(
+          2,
+          "D:\\Win\\System32\\taskkill.exe",
+          ["/PID", "4242", "/T", "/F"],
+          { stdio: "ignore", windowsHide: true, shell: false },
+        );
+        expect(killerChild.unref).toHaveBeenCalledOnce();
+        killerChild.emit("close", 0, null);
+        expect(daemonChild.kill).not.toHaveBeenCalled();
+
+        daemonChild.exitCode = 0;
+        daemonChild.emit("close", 0, null);
+      }
+
+      // Case 2: taskkill emits spawn error -> falls back to direct child.kill("SIGKILL").
+      {
+        const daemonChild = new MockNodeChild(4243);
+        const killerChild = new MockNodeChild(9002);
+        const spawnMock = vi
+          .fn()
+          .mockReturnValueOnce(daemonChild)
+          .mockReturnValueOnce(killerChild);
+
+        const handle = spawnDaemon("C:\\Linger\\daemon.exe", log, {
+          platform: "win32",
+          spawnProcess: spawnMock as unknown as typeof childProcess.spawn,
+        })("C:\\Linger\\config.json", {});
+
+        handle.kill();
+        killerChild.emit("error", new Error("spawn taskkill ENOENT"));
+        expect(daemonChild.kill).toHaveBeenCalledExactlyOnceWith("SIGKILL");
+
+        daemonChild.exitCode = 1;
+        daemonChild.emit("close", 1, null);
+      }
+
+      // Case 3: taskkill exits non-zero -> falls back to direct child.kill("SIGKILL").
+      {
+        const daemonChild = new MockNodeChild(4244);
+        const killerChild = new MockNodeChild(9003);
+        const spawnMock = vi
+          .fn()
+          .mockReturnValueOnce(daemonChild)
+          .mockReturnValueOnce(killerChild);
+
+        const handle = spawnDaemon("C:\\Linger\\daemon.exe", log, {
+          platform: "win32",
+          spawnProcess: spawnMock as unknown as typeof childProcess.spawn,
+        })("C:\\Linger\\config.json", { WINDIR: "E:\\Windows" });
+
+        handle.kill();
+        expect(spawnMock).toHaveBeenNthCalledWith(
+          2,
+          "E:\\Windows\\System32\\taskkill.exe",
+          ["/PID", "4244", "/T", "/F"],
+          { stdio: "ignore", windowsHide: true, shell: false },
+        );
+        killerChild.emit("close", 128, null);
+        expect(daemonChild.kill).toHaveBeenCalledExactlyOnceWith("SIGKILL");
+
+        daemonChild.exitCode = 1;
+        daemonChild.emit("close", 1, null);
+      }
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

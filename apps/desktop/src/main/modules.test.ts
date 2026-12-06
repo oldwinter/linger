@@ -546,4 +546,70 @@ describe("module host", () => {
     expect(events).toContain("stop:Healthy");
     expect(events).not.toContain("stop:Broken");
   });
+
+  it("bounds combined in-flight start wait and multi-layer stuck stops within options.timeoutMs while invoking stop on every started module", async () => {
+    vi.useFakeTimers();
+    try {
+      const stopped: string[] = [];
+      let inFlightEntered!: () => void;
+      const inFlightEnteredPromise = new Promise<void>((resolve) => {
+        inFlightEntered = resolve;
+      });
+      const host = testHost([
+        {
+          ...stubModule("Base"),
+          stop: () => {
+            stopped.push("Base");
+            return new Promise(() => {});
+          },
+        },
+        {
+          ...stubModule("Middle", ["Base"]),
+          stop: () => {
+            stopped.push("Middle");
+            return new Promise(() => {});
+          },
+        },
+        {
+          ...stubModule("Top", ["Middle"]),
+          stop: () => {
+            stopped.push("Top");
+            return new Promise(() => {});
+          },
+        },
+        {
+          ...stubModule("HungStart", ["Top"]),
+          start: () => {
+            inFlightEntered();
+            return new Promise(() => {});
+          },
+          stop: async () => {
+            stopped.push("HungStart");
+          },
+        },
+      ]);
+
+      const starting = host.start();
+      void starting;
+      await inFlightEnteredPromise;
+
+      const startedStopAt = Date.now();
+      let done = false;
+      const stopping = host.stop("quit", { timeoutMs: 6_000 }).then(() => {
+        done = true;
+      });
+
+      // Without total timeout budgeting, in-flight start (5s) + 3 stuck layers
+      // (3 * 5s) would take 20s. With timeoutMs: 6_000, the entire stop pass
+      // settles at 6_000 ms and still invokes stop() on Top, Middle, and Base.
+      await vi.advanceTimersByTimeAsync(6_000);
+      await stopping;
+
+      expect(done).toBe(true);
+      expect(Date.now() - startedStopAt).toBe(6_000);
+      expect(stopped).toEqual(["Top", "Middle", "Base"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

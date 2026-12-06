@@ -154,7 +154,7 @@ export type OrchestratorState =
     };
 
 const ALL_MODULES: readonly BundleModuleId[] = ["web", "backend"];
-const DEFAULT_SHUTDOWN_WAIT_MS = 15_000;
+const DEFAULT_SHUTDOWN_WAIT_MS = 8_000;
 
 /**
  * Computes the minimal set of changed modules between two 2+1 release descriptors
@@ -372,15 +372,20 @@ export class ReleaseOrchestratorModule implements Module {
       this.#prepareShutdownPromise = Promise.resolve();
       return this.#prepareShutdownPromise;
     }
+    const clampedWaitMs = Number.isFinite(waitMs) ? Math.max(0, waitMs) : 0;
     this.#ctx?.log.info("release_orchestrator.shutdown_waiting", {
-      waitMs,
+      waitMs: clampedWaitMs,
       activeCount: active.length,
     });
+    if (clampedWaitMs === 0) {
+      this.#prepareShutdownPromise = Promise.resolve();
+      return this.#prepareShutdownPromise;
+    }
     let timer: NodeJS.Timeout | undefined;
     const wait = Promise.race([
       Promise.allSettled(active).then(() => undefined),
       new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, waitMs);
+        timer = setTimeout(resolve, clampedWaitMs);
         timer.unref?.();
       }),
     ]).finally(() => {

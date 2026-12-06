@@ -260,12 +260,16 @@ export class ModuleHost {
 
   // Reverse stop-dependency layers: peers in a layer stop concurrently, and a
   // module that does not stop in time is abandoned so quit and update are never
-  // blocked by one stuck module.
-  stop(reason: StopReason): Promise<void> {
+  // blocked by one stuck module. When `options.timeoutMs` is supplied, the
+  // entire stop pass (in-flight starts + all stop layers) shares that deadline.
+  stop(
+    reason: StopReason,
+    options?: { readonly timeoutMs?: number },
+  ): Promise<void> {
     this.#stopping = true;
     this.#abortController.abort();
     this.#stopReason ??= reason;
-    this.#stopPromise ??= this.#stop(this.#stopReason);
+    this.#stopPromise ??= this.#stop(this.#stopReason, options?.timeoutMs);
     return this.#stopPromise;
   }
 
@@ -339,38 +343,97 @@ export class ModuleHost {
     });
   }
 
-  async #stop(reason: StopReason): Promise<void> {
+  async #stop(reason: StopReason, totalTimeoutMs?: number): Promise<void> {
+    const hasTotalBudget =
+      totalTimeoutMs !== undefined && Number.isFinite(totalTimeoutMs);
+    const clampedTotalMs = hasTotalBudget ? Math.max(0, totalTimeoutMs) : 0;
+    const deadlineAt = hasTotalBudget ? Date.now() + clampedTotalMs : undefined;
+    const remainingMs = (): number =>
+      deadlineAt !== undefined
+        ? Math.max(0, deadlineAt - Date.now())
+        : STOP_TIMEOUT_MS;
+
     if (this.#inFlightStarts.size > 0) {
-      let timer: NodeJS.Timeout | undefined;
-      const timeout = new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, STOP_TIMEOUT_MS);
-        timer.unref?.();
-      });
-      try {
-        await Promise.race([
-          Promise.allSettled([...this.#inFlightStarts]),
-          timeout,
-        ]);
-      } finally {
-        clearTimeout(timer);
+      // Reserve at least two-thirds of a caller-supplied stop budget for
+      // tearing down already-started modules so hung startup I/O cannot starve
+      // WindowManager or ComputerDaemon teardown.
+      const inFlightWaitMs = hasTotalBudget
+        ? Math.min(
+            STOP_TIMEOUT_MS,
+            Math.floor(clampedTotalMs / 3),
+            remainingMs(),
+          )
+        : STOP_TIMEOUT_MS;
+      if (inFlightWaitMs > 0) {
+        let timer: NodeJS.Timeout | undefined;
+        const timeout = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, inFlightWaitMs);
+          timer.unref?.();
+        });
+        try {
+          await Promise.race([
+            Promise.allSettled([...this.#inFlightStarts]),
+            timeout,
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
       }
     }
     this.#stopPassStarted = true;
     for (const layer of this.#stopLayers) {
       const active = layer.filter((m) => this.#started.has(m));
       if (active.length === 0) continue;
-      await Promise.all(active.map((m) => this.#stopModule(m, reason)));
+      const layerTimeoutMs = Math.min(STOP_TIMEOUT_MS, remainingMs());
+      await Promise.all(
+        active.map((m) => this.#stopModule(m, reason, layerTimeoutMs)),
+      );
     }
   }
 
-  async #stopModule(m: Module, reason: StopReason): Promise<void> {
+  async #stopModule(
+    m: Module,
+    reason: StopReason,
+    timeoutMs = STOP_TIMEOUT_MS,
+  ): Promise<void> {
+    const clampedMs = Math.max(0, timeoutMs);
+    let run: Promise<void>;
+    try {
+      run = Promise.resolve(m.stop(reason));
+    } catch (error) {
+      this.#log.warn("module.stop_failed", {
+        module: m.name,
+        error: String(error),
+      });
+      this.#started.delete(m);
+      return;
+    }
+    if (clampedMs === 0) {
+      // Budget already exhausted: m.stop() was invoked synchronously above so
+      // synchronous teardown ran; settle without extending past the deadline.
+      run.catch((error) => {
+        this.#log.warn("module.stop_failed", {
+          module: m.name,
+          error: String(error),
+        });
+      });
+      const outcome = await Promise.race([
+        run.then(() => "done" as const),
+        Promise.resolve().then(() => "timeout" as const),
+      ]);
+      if (outcome === "timeout") {
+        this.#log.warn("module.stop_timeout", { module: m.name });
+      }
+      this.#started.delete(m);
+      return;
+    }
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<"timeout">((resolve) => {
-      timer = setTimeout(() => resolve("timeout"), STOP_TIMEOUT_MS);
+      timer = setTimeout(() => resolve("timeout"), clampedMs);
       timer.unref?.();
     });
     try {
-      const outcome = await Promise.race([m.stop(reason), timeout]);
+      const outcome = await Promise.race([run, timeout]);
       if (outcome === "timeout")
         this.#log.warn("module.stop_timeout", { module: m.name });
     } catch (error) {

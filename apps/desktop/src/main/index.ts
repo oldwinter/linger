@@ -1068,48 +1068,59 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       windows.prepareQuit();
       return stopReason;
     },
-    stopTasksBeforeQuit: async () => {
+    stopTasksBeforeQuit: async (budgetMs) => {
+      // Arm the structured stop-tasks shutdown reason and cancel Computer Use
+      // overlays on the live Daemon WITHOUT terminating it yet so
+      // `stopLocalModels` still reuses the live Daemon before `host.stop()`.
+      daemon.prepareStopTasksOnQuit();
       const current = config.get();
-      await Promise.allSettled([
-        stopActiveRoomRunsBeforeQuit({
-          serverUrl: current.serverUrl,
-          tenantId: current.tenantId,
-          sessionCookie: webSessionCookie,
-          log,
-        }),
-        daemon.stopTasksAndTerminate(),
-      ]);
+      await stopActiveRoomRunsBeforeQuit({
+        serverUrl: current.serverUrl,
+        tenantId: current.tenantId,
+        sessionCookie: webSessionCookie,
+        log,
+        ...(budgetMs !== undefined
+          ? { timeoutMs: Math.min(2_500, budgetMs) }
+          : {}),
+      });
     },
-    // Setup and the uninstaller pass `--quit --keep-services` so their own
-    // `--stop` or warm `/update` does not race local service teardown; explicit
-    // `--quit` returns stopReason `"quit"` and tears down local models/services.
-    stopHost: async (reason) => {
-      await releaseOrchestrator.prepareShutdown().catch((error) => {
+    prepareShutdown: async (budgetMs) => {
+      await releaseOrchestrator.prepareShutdown(budgetMs).catch((error) => {
         log.warn("release_orchestrator.prepare_shutdown_failed", {
           error: String(error),
         });
       });
-      // Stop local models through the live Go Computer Daemon before
-      // ModuleHost.stop("quit") terminates the Daemon, falling back to
-      // stateless `linger-computer-daemon localmodels stop` when unreachable.
-      if (reason === "quit") {
-        const requestedAt = lifecycle.quitStartedAt();
-        await localServer.stopLocalModelsOnQuit(
-          daemon.stateDirectory(),
-          requestedAt !== undefined ? { requestedAt } : undefined,
-        );
-      }
-      await host.stop(reason);
-      // Run the bounded local-service teardown (`--stop --skip-localmodels`)
-      // after ModuleHost.stop() so ComputerDaemon and WindowManager are
-      // already stopped and the 20 s wait is not cut off by ModuleHost's 5 s
-      // per-module timeout.
-      if (reason === "quit") {
-        const requestedAt = lifecycle.quitStartedAt();
-        await localServer.stopLocalServicesOnQuit(
-          requestedAt !== undefined ? { requestedAt } : undefined,
-        );
-      }
+    },
+    // Stop local models through the live Go Computer Daemon in parallel with
+    // `prepareShutdown` and `stopTasksBeforeQuit` before `ModuleHost.stop()`
+    // terminates the Daemon, falling back to stateless CLI or `--stop` if
+    // unreachable or the pre-host budget expires.
+    stopLocalModels: async (budgetMs) => {
+      const requestedAt = lifecycle.quitStartedAt();
+      await localServer.stopLocalModelsOnQuit(daemon.stateDirectory(), {
+        ...(requestedAt !== undefined ? { requestedAt } : {}),
+        timeoutMs: budgetMs,
+      });
+    },
+    // Setup and the uninstaller pass `--quit --keep-services` so their own
+    // `--stop` or warm `/update` does not race local service teardown; explicit
+    // `--quit` returns stopReason `"quit"` and tears down local models/services.
+    stopHost: async (reason, budgetMs) => {
+      await host.stop(
+        reason,
+        budgetMs !== undefined ? { timeoutMs: budgetMs } : undefined,
+      );
+    },
+    // Run the bounded local-service teardown (`--stop [--skip-localmodels]`)
+    // after ModuleHost.stop() with its dedicated reserved QuitGuard budget so
+    // ComputerDaemon and WindowManager are already stopped and local services
+    // are never left orphaned.
+    stopLocalServices: async (budgetMs) => {
+      const requestedAt = lifecycle.quitStartedAt();
+      await localServer.stopLocalServicesOnQuit({
+        ...(requestedAt !== undefined ? { requestedAt } : {}),
+        timeoutMs: budgetMs,
+      });
     },
     requestAppQuit: () => app.quit(),
     relaunchIfNeeded: async () => {
