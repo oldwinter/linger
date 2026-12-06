@@ -2,6 +2,7 @@ import { describe, expect, it, onTestFinished } from "vitest";
 
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   featuredMemory,
@@ -123,7 +124,11 @@ describe("on this day", () => {
     onTestFinished(() => resetLanguageForTest());
     const weekRecall = featuredMemory([daily("2026-02-22")], "2026-03-01");
     const yearRecall = featuredMemory([daily("2022-03-01")], "2026-03-01");
-    expect(memoryRecallLabel(weekRecall!)).toBe("一周前");
-    expect(memoryRecallLabel(yearRecall!)).toBe("4 年前");
+    expect(memoryRecallLabel(weekRecall!)).toBe(
+      zhCN.wikiTimeline.recallWeekAgo,
+    );
+    expect(memoryRecallLabel(yearRecall!)).toBe(
+      zhCN.wikiTimeline.recallYearsAgo.other.replace("{count}", "4"),
+    );
   });
 });

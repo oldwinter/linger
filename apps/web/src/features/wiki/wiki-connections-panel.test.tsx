@@ -11,6 +11,7 @@ import {
   type TestTeamHubRuntime,
 } from "@/test/teamhub-test-runtime";
 import { resetLanguageForTest, setLanguage, translate } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { WikiConnectionsPanel } from "./wiki-connections-panel";
 import { wikiMessages as m } from "./wiki.messages";
@@ -278,6 +279,6 @@ it("localizes the Connections summary label in Chinese", async () => {
   ]);
   renderPanel(runtime, "projects/alpha");
 
-  expect(await screen.findByText("关联页面")).toBeVisible();
+  expect(await screen.findByText(zhCN.wiki.connections)).toBeVisible();
   expect(screen.queryByText("Connections")).toBeNull();
 });

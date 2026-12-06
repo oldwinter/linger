@@ -1,6 +1,7 @@
 import { describe, expect, it, onTestFinished } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { describeLibraryWeek, weekDates } from "./library-week";
 
 describe("library week", () => {
@@ -56,7 +57,8 @@ describe("library week", () => {
   it("localizes weekly change summaries in Chinese", async () => {
     await setLanguage("zh-CN");
     onTestFinished(() => resetLanguageForTest());
-    expect(describeLibraryWeek([]).summary).toBe("本周资料库没有变更。");
+    const words = zhCN.librarySubpages;
+    expect(describeLibraryWeek([]).summary).toBe(words.weekQuiet);
     const picture = describeLibraryWeek([
       {
         date: "2026-11-12",
@@ -71,8 +73,12 @@ describe("library week", () => {
         title: "Launch brief.md",
       },
     ]);
-    expect(picture.summary).toContain("本周共变更 2 个文件");
-    expect(picture.summary).toContain("（2 个）");
+    expect(picture.summary).toBe(
+      words.weekFilesChanged
+        .replace("{count}", "2")
+        .replace("{day}", picture.days[0]!.label)
+        .replace("{most}", "2"),
+    );
     expect(picture.summary).not.toMatch(/files changed|held the most/i);
   });
 });

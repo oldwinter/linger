@@ -1,6 +1,7 @@
 import { describe, expect, it, onTestFinished } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { dayShape, openStretchPhrase, shiftDay } from "./day-shape";
 
 describe("dayShape", () => {
@@ -43,13 +44,24 @@ describe("dayShape", () => {
   it("localizes day shape summaries and open stretches in Chinese", async () => {
     await setLanguage("zh-CN");
     onTestFinished(() => resetLanguageForTest());
-    expect(dayShape([]).summary).toBe("今天全天都有空。");
-    expect(openStretchPhrase(90)).toBe("空闲 1 小时 30 分钟");
+    const words = zhCN.memorySubpages;
+    expect(dayShape([]).summary).toBe(words.dayIsOpen);
+    const stretch90 = `${words.openHours.other.replace("{count}", "1")} ${words.openMinutes.other.replace("{count}", "30")}`;
+    expect(openStretchPhrase(90)).toBe(
+      words.openStretch.replace("{duration}", stretch90),
+    );
+    const stretchLong = `${words.openHours.other.replace("{count}", "8")} ${words.openMinutes.other.replace("{count}", "36")}`;
     expect(
       dayShape([
         { id: "morning", time: "09:05:00" },
         { id: "afternoon", time: "17:41:02" },
       ]).summary,
-    ).toBe("共 2 场会议，最长连续空闲时段为 8 小时 36 分钟（09:05–17:41）。");
+    ).toBe(
+      words.meetingsLongestOpen
+        .replace("{count}", "2")
+        .replace("{duration}", stretchLong)
+        .replace("{from}", "09:05")
+        .replace("{to}", "17:41"),
+    );
   });
 });

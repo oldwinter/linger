@@ -1,6 +1,7 @@
 import { describe, expect, it, onTestFinished } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { floorSentence, meetingFloor } from "./meeting-floor";
 
 const markdown = [
@@ -39,9 +40,20 @@ describe("meetingFloor", () => {
   it("localizes floor summaries in Chinese", async () => {
     await setLanguage("zh-CN");
     onTestFinished(() => resetLanguageForTest());
+    const words = zhCN.meetings;
+    const minutes = (count: number) =>
+      words.minutesCount.other.replace("{count}", String(count));
     const floor = meetingFloor(markdown);
     expect(floorSentence(floor!)).toBe(
-      "Speaker 1 发言了 12 分钟。 Speaker 2 发言了 2 分钟。 期间安静了 8 分钟。",
+      [
+        words.speakerSpokeFor
+          .replace("{speaker}", "Speaker 1")
+          .replace("{duration}", minutes(12)),
+        words.speakerSpokeFor
+          .replace("{speaker}", "Speaker 2")
+          .replace("{duration}", minutes(2)),
+        words.roomQuietFor.replace("{duration}", minutes(8)),
+      ].join(" "),
     );
   });
 });

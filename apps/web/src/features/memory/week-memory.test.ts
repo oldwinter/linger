@@ -1,6 +1,7 @@
 import { describe, expect, it, onTestFinished } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { describeWeek, weekDays } from "./week-memory";
 
 describe("week memory", () => {
@@ -31,6 +32,7 @@ describe("week memory", () => {
   it("localizes weekly summaries and day entries in Chinese", async () => {
     await setLanguage("zh-CN");
     onTestFinished(() => resetLanguageForTest());
+    const words = zhCN.memorySubpages;
     const days = weekDays("2026-11-14").map((date) => ({
       daily: date === "2026-11-12",
       date,
@@ -38,12 +40,19 @@ describe("week memory", () => {
       note: date === "2026-11-10",
     }));
     const described = describeWeek(days);
-    expect(described.summary).toContain("本周共开了 2 场会议。");
-    expect(described.summary).toContain("共有 1 天生成了日报。");
-    expect(described.summary).toContain("共有 1 天记了随手记。");
+    expect(described.summary).toContain(
+      words.weekMetTimes.replace("{count}", "2"),
+    );
+    expect(described.summary).toContain(
+      words.weekDailyDays.other.replace("{count}", "1"),
+    );
+    expect(described.summary).toContain(
+      words.weekNoteDays.other.replace("{count}", "1"),
+    );
     expect(described.summary).not.toMatch(/meetings|daily|notes/i);
+    const expectedLinePart = `${words.weekDayMeetingCount.other.replace("{count}", "2")} · ${words.weekDayDaily}`;
     expect(
-      described.lines.some((line) => line.includes("2 场会议 · 日报")),
+      described.lines.some((line) => line.includes(expectedLinePart)),
     ).toBe(true);
   });
 });

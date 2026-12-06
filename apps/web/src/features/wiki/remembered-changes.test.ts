@@ -1,6 +1,7 @@
 import { describe, expect, it, onTestFinished } from "vitest";
 
 import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { seedProfile } from "@/test/teamhub-seed";
 
 import {
@@ -51,18 +52,18 @@ describe("memoryChanges", () => {
     onTestFinished(() => resetLanguageForTest());
     const current = structuredClone(seedProfile);
     current.name = "Jenny Lin";
-    current.communication_style.overview = "简洁直接，优先书面沟通。";
+    current.communication_style.overview = "Short written-first updates.";
     const changes = memoryChanges(current, seedProfile);
     expect(changes).toEqual([
       expect.objectContaining({
         kind: "changed",
-        label: "姓名",
-        section: "姓名",
+        label: zhCN.wikiSubpages.profileFieldName,
+        section: zhCN.wikiSubpages.profileFieldName,
       }),
       expect.objectContaining({
         kind: "changed",
-        label: "概览",
-        section: "沟通风格",
+        label: zhCN.wikiSubpages.profileFieldOverview,
+        section: zhCN.wiki.communicationStyle,
       }),
     ]);
   });
