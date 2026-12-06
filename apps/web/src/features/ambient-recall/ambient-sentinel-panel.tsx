@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { Field } from "@/components/ui/field";
 import { FormFeedback } from "@/components/ui/form-feedback";
 import { Icon, type IconSvgElement } from "@/components/ui/icon";
+import { ModalDialog } from "@/components/ui/modal-dialog";
 import { Select, SelectItem } from "@/components/ui/select";
 import {
   SettingsGroup,
@@ -26,6 +27,7 @@ import {
   SettingsRowText,
 } from "@/components/ui/settings-group";
 import { StatusPill } from "@/components/ui/status-pill";
+import { commonMessages } from "@/i18n/common.messages";
 import { formatLocale, type Language } from "@/i18n/language";
 import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -162,6 +164,11 @@ export function AmbientSentinelPanel({
     useState<SentinelDecisionAction>("quick_note_prompt");
   const [formError, setFormError] = useState<string | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
+  const [pendingRemoveRule, setPendingRemoveRule] =
+    useState<CompiledRule | null>(null);
+  const [confirmRemoveError, setConfirmRemoveError] = useState<string | null>(
+    null,
+  );
   const [triggerActionError, setTriggerActionError] = useState<string | null>(
     null,
   );
@@ -531,10 +538,8 @@ export function AmbientSentinelPanel({
                         data-voice-risk="never"
                         disabled={removeRule.isPending}
                         onClick={() => {
-                          setMutationError(null);
-                          removeRule.mutate(rule.id, {
-                            onError: reportMutationError,
-                          });
+                          setConfirmRemoveError(null);
+                          setPendingRemoveRule(rule);
                         }}
                         size="compactIcon"
                         tone="ghost"
@@ -780,6 +785,67 @@ export function AmbientSentinelPanel({
           </ul>
         )}
       </section>
+
+      {pendingRemoveRule ? (
+        <ModalDialog
+          closeOnBackdrop={!removeRule.isPending}
+          description={t(m.ruleRemoveConfirmDescription, {
+            name: pendingRemoveRule.name,
+          })}
+          footer={
+            <>
+              <Button
+                disabled={removeRule.isPending}
+                onClick={() => {
+                  setPendingRemoveRule(null);
+                  setConfirmRemoveError(null);
+                }}
+                tone="secondary"
+              >
+                {t(commonMessages.cancel)}
+              </Button>
+              <Button
+                data-voice-risk="never"
+                loading={removeRule.isPending}
+                onClick={() => {
+                  const ruleId = pendingRemoveRule.id;
+                  setConfirmRemoveError(null);
+                  setMutationError(null);
+                  removeRule.mutate(ruleId, {
+                    onError: (error) => {
+                      setConfirmRemoveError(
+                        errorMessage(error) || t(m.actionFailed),
+                      );
+                    },
+                    onSuccess: () => {
+                      setPendingRemoveRule((current) =>
+                        current?.id === ruleId ? null : current,
+                      );
+                    },
+                  });
+                }}
+                tone="danger"
+              >
+                {t(m.ruleRemoveConfirmAction)}
+              </Button>
+            </>
+          }
+          onClose={() => {
+            if (!removeRule.isPending) {
+              setPendingRemoveRule(null);
+              setConfirmRemoveError(null);
+            }
+          }}
+          size="sm"
+          title={t(m.ruleRemoveConfirmTitle)}
+        >
+          {confirmRemoveError ? (
+            <div className="px-5 py-3">
+              <FormFeedback tone="danger">{confirmRemoveError}</FormFeedback>
+            </div>
+          ) : null}
+        </ModalDialog>
+      ) : null}
     </div>
   );
 }

@@ -299,4 +299,50 @@ describe("PrivacyShieldPopover", () => {
     );
     expect(screen.queryByRole("dialog")).toBeNull();
   });
+
+  it("ignores Enter and Escape during IME composition in the custom glossary input", () => {
+    const onUpdateGlossary = vi.fn();
+
+    render(
+      <PrivacyShieldPopover
+        glossary={sampleGlossary()}
+        onPolicyModeChange={vi.fn()}
+        onPurgeSession={vi.fn()}
+        onUpdateGlossary={onUpdateGlossary}
+        pendingDecisions={[]}
+        policy={samplePolicy()}
+        sessionAudit={sampleAudit()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Privacy Shield/i }));
+    const input = screen.getByLabelText("Protected term");
+    fireEvent.change(input, { target: { value: "tianshuxiangmu" } });
+
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, {
+      key: "Enter",
+      isComposing: false,
+      keyCode: 229,
+    });
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(input, {
+      key: "Escape",
+      isComposing: false,
+      keyCode: 229,
+    });
+
+    expect(onUpdateGlossary).not.toHaveBeenCalled();
+    expect(input).toHaveValue("tianshuxiangmu");
+    expect(
+      screen.getByRole("dialog", { name: "Session Privacy Shield" }),
+    ).toBeInTheDocument();
+
+    // Non-composing Enter commits the term cleanly.
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onUpdateGlossary).toHaveBeenCalledWith([
+      { term: "Project Nightingale", category: "COMPANY", whole_word: true },
+      { term: "tianshuxiangmu", category: "COMPANY", whole_word: true },
+    ]);
+  });
 });
