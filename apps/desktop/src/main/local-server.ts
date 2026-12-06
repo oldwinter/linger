@@ -589,7 +589,7 @@ export interface LocalServerOptions {
   readonly quitStopWaitMs?: number;
   // How long an explicit quit waits for the Go Computer Daemon to stop local
   // models and Speech/TTS sidecars before terminating the Daemon;
-  // QUIT_LOCAL_MODELS_TIMEOUT_MS (15 s) by default.
+  // QUIT_LOCAL_MODELS_TIMEOUT_MS (8 s) by default.
   readonly quitLocalModelsTimeoutMs?: number;
   // Stops local models during explicit quit; `stopLocalmodelsWithDaemon` by
   // default.
@@ -653,7 +653,7 @@ export function sanitizeChildEnv(
 }
 // Bounded timeout budget for stopping local models via Go Computer Daemon
 // before terminating the Daemon on Desktop quit.
-const QUIT_LOCAL_MODELS_TIMEOUT_MS = 15_000;
+const QUIT_LOCAL_MODELS_TIMEOUT_MS = 8_000;
 // Bounded waits while Desktop quit cancels in-flight setup/background
 // `localmodels prepare` processes before invoking `localmodels stop`.
 const QUIT_BACKGROUND_STOP_WAIT_MS = 3_000;
@@ -1075,23 +1075,33 @@ export class LocalServerModule implements Module {
 
   // Runs BEFORE `ModuleHost.stop("quit")` terminates `ComputerDaemon` so local
   // LLM/Speech/TTS models stop through the live Daemon's owner-only control
-  // endpoint (`POST /localmodels/stop`) under a 15 s budget, falling back
-  // automatically to stateless `linger-computer-daemon localmodels stop` when
-  // the Daemon is not running or owns another home.
+  // endpoint (`POST /localmodels/stop`) under one shared deadline budget,
+  // falling back automatically to stateless `linger-computer-daemon
+  // localmodels stop` when unreachable or to `--stop` when the budget expires.
   async stopLocalModelsOnQuit(
     daemonStateDirectory?: string,
-    options?: { requestedAt?: number },
+    options?: { readonly requestedAt?: number; readonly timeoutMs?: number },
   ): Promise<void> {
     if (this.#running !== undefined) this.#hadRunningInstallAtStop = true;
     this.#failedQuitLocalModelsHomes.clear();
+    const startedAt = Date.now();
+    const totalBudgetMs =
+      options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
+        ? Math.max(0, Math.round(options.timeoutMs))
+        : (this.#options.quitLocalModelsTimeoutMs ??
+          QUIT_LOCAL_MODELS_TIMEOUT_MS);
+    const deadlineAt = startedAt + totalBudgetMs;
+    const remainingMs = (): number => Math.max(0, deadlineAt - Date.now());
     // Stop any background local-model download and cancel any active Setup
     // install job before invoking `stopModels` so in-flight `localmodels
     // prepare` processes exit and release `daemon-localmodels.lock`.
     this.#installAbort?.abort();
+    const bgWaitMs = Math.min(QUIT_BACKGROUND_STOP_WAIT_MS, remainingMs());
+    const cancelWaitMs = Math.min(QUIT_CANCEL_ACTIVE_TIMEOUT_MS, remainingMs());
     await Promise.all([
-      this.#background.stopAndWait(QUIT_BACKGROUND_STOP_WAIT_MS),
+      this.#background.stopAndWait(bgWaitMs),
       this.#installer
-        ?.cancelActive(AbortSignal.timeout(QUIT_CANCEL_ACTIVE_TIMEOUT_MS))
+        ?.cancelActive(AbortSignal.timeout(cancelWaitMs))
         .catch(() => undefined),
     ]);
     const effectiveDaemonStateDir =
@@ -1125,6 +1135,13 @@ export class LocalServerModule implements Module {
         return;
       }
     }
+    // Fail-safe by default: mark every target home as pending/failed up front
+    // and clear each home only once `stopModels` confirms success, so even an
+    // outer QuitGuard timeout causes `stopLocalServicesOnQuit()` to omit
+    // `--skip-localmodels` and finish model cleanup.
+    for (const targetHome of homes) {
+      this.#failedQuitLocalModelsHomes.add(targetHome);
+    }
     const [daemonExecutable, daemonEnv, bundledToolSource] = await Promise.all([
       this.#resolveDaemonExecutable().catch(() => undefined),
       this.#daemonEnv().catch(async () => {
@@ -1143,47 +1160,87 @@ export class LocalServerModule implements Module {
     ]);
     const stopModels =
       this.#options.stopLocalModels ?? stopLocalmodelsWithDaemon;
-    const timeoutMs =
-      this.#options.quitLocalModelsTimeoutMs ?? QUIT_LOCAL_MODELS_TIMEOUT_MS;
-    const startedAt = Date.now();
+    const modelsRemainingMs = remainingMs();
     this.#ctx?.log.info("local_server.quit_local_models_stopping", {
       homes,
       has_daemon_state: Boolean(effectiveDaemonStateDir),
+      budget_ms: totalBudgetMs,
     });
-    for (const targetHome of homes) {
-      try {
-        const summary = await stopModels(targetHome, {
-          signal: AbortSignal.timeout(timeoutMs + 5_000),
-          daemonExecutable,
-          ...(effectiveDaemonStateDir
-            ? { daemonStateDirectory: effectiveDaemonStateDir }
-            : {}),
-          ...(bundledToolSource ? { toolSource: bundledToolSource } : {}),
-          timeoutMs,
-          env: daemonEnv,
-          platform: this.#options.platform,
-          ...(this.#options.arch ? { arch: this.#options.arch } : {}),
-          log: (message) => {
-            this.#ctx?.log.info("local_server.quit_local_models_log", {
-              home: targetHome,
-              message,
-            });
-          },
-        });
-        if (summary && !summary.ok) {
-          this.#failedQuitLocalModelsHomes.add(targetHome);
-          this.#ctx?.log.warn("local_server.quit_local_models_stop_failed", {
-            home: targetHome,
-            error:
-              summary.errors.join("; ") || "localmodels stop returned ok=false",
-          });
-        }
-      } catch (error) {
-        this.#failedQuitLocalModelsHomes.add(targetHome);
+    if (modelsRemainingMs <= 0) {
+      for (const targetHome of homes) {
         this.#ctx?.log.warn("local_server.quit_local_models_stop_failed", {
           home: targetHome,
-          error: error instanceof Error ? error.message : String(error),
+          error: `Local models stop budget exhausted (${totalBudgetMs}ms)`,
         });
+      }
+    } else {
+      const stopController = new AbortController();
+      let budgetTimer: NodeJS.Timeout | undefined;
+      const budgetExceeded = new Promise<never>((_resolve, reject) => {
+        budgetTimer = setTimeout(() => {
+          const timeoutError = new Error(
+            `Local models stop timed out after ${totalBudgetMs}ms`,
+          );
+          stopController.abort(timeoutError);
+          reject(timeoutError);
+        }, modelsRemainingMs);
+        budgetTimer.unref?.();
+      });
+      budgetExceeded.catch(() => undefined);
+      try {
+        await Promise.all(
+          homes.map(async (targetHome) => {
+            try {
+              const summary = await Promise.race([
+                stopModels(targetHome, {
+                  signal: stopController.signal,
+                  daemonExecutable,
+                  ...(effectiveDaemonStateDir
+                    ? { daemonStateDirectory: effectiveDaemonStateDir }
+                    : {}),
+                  ...(bundledToolSource
+                    ? { toolSource: bundledToolSource }
+                    : {}),
+                  timeoutMs: totalBudgetMs,
+                  deadlineAt,
+                  env: daemonEnv,
+                  platform: this.#options.platform,
+                  ...(this.#options.arch ? { arch: this.#options.arch } : {}),
+                  log: (message) => {
+                    this.#ctx?.log.info("local_server.quit_local_models_log", {
+                      home: targetHome,
+                      message,
+                    });
+                  },
+                }),
+                budgetExceeded,
+              ]);
+              if (summary && !summary.ok) {
+                this.#ctx?.log.warn(
+                  "local_server.quit_local_models_stop_failed",
+                  {
+                    home: targetHome,
+                    error:
+                      summary.errors.join("; ") ||
+                      "localmodels stop returned ok=false",
+                  },
+                );
+              } else {
+                this.#failedQuitLocalModelsHomes.delete(targetHome);
+              }
+            } catch (error) {
+              this.#ctx?.log.warn(
+                "local_server.quit_local_models_stop_failed",
+                {
+                  home: targetHome,
+                  error: error instanceof Error ? error.message : String(error),
+                },
+              );
+            }
+          }),
+        );
+      } finally {
+        if (budgetTimer !== undefined) clearTimeout(budgetTimer);
       }
     }
     this.#ctx?.log.info("local_server.quit_local_models_stopped", {
@@ -1199,10 +1256,24 @@ export class LocalServerModule implements Module {
   // WindowManager are already stopped and the bounded shutdown wait is not
   // capped by ModuleHost's 5 s per-module timeout.
   async stopLocalServicesOnQuit(options?: {
-    requestedAt?: number;
+    readonly requestedAt?: number;
+    readonly timeoutMs?: number;
   }): Promise<void> {
-    await this.#waitForInFlightResume();
-    await this.#stopLocalServices(options?.requestedAt);
+    const startedAt = Date.now();
+    const totalWaitMs =
+      options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs)
+        ? Math.max(0, Math.round(options.timeoutMs))
+        : undefined;
+    const resumeWaitMs =
+      totalWaitMs !== undefined
+        ? Math.min(RESUME_ABORT_WAIT_MS, Math.floor(totalWaitMs / 4))
+        : RESUME_ABORT_WAIT_MS;
+    await this.#waitForInFlightResume(resumeWaitMs);
+    const serviceWaitMs =
+      totalWaitMs !== undefined
+        ? Math.max(0, totalWaitMs - (Date.now() - startedAt))
+        : undefined;
+    await this.#stopLocalServices(options?.requestedAt, serviceWaitMs);
   }
 
   async #collectQuitHomes(): Promise<{
@@ -1286,7 +1357,10 @@ export class LocalServerModule implements Module {
   // setup/uninstaller `--quit --keep-services` pass `reason = "update"` and
   // skip this so they never kill warm `/update` services or race setup's own
   // `--stop`.
-  async #stopLocalServices(requestedAt?: number): Promise<void> {
+  async #stopLocalServices(
+    requestedAt?: number,
+    waitMsOverride?: number,
+  ): Promise<void> {
     const { hasLocalState, extraHomes, allHomes, logHome } =
       await this.#collectQuitHomes();
     const skipLocalModels = !allHomes.some((home) =>
@@ -1352,7 +1426,10 @@ export class LocalServerModule implements Module {
       });
       return;
     }
-    const waitMs = this.#options.quitStopWaitMs ?? QUIT_STOP_WAIT_MS;
+    const waitMs =
+      waitMsOverride !== undefined
+        ? waitMsOverride
+        : (this.#options.quitStopWaitMs ?? QUIT_STOP_WAIT_MS);
     const startedAt = Date.now();
     let child: ReturnType<typeof spawn>;
     try {

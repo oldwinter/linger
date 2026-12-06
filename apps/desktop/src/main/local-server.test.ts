@@ -40,7 +40,16 @@ import {
 import { writeStopCompletion } from "@linger/local-installation/stop-completion";
 
 import { CredentialStore } from "./computer-credential.js";
+import {
+  ComputerDaemonModule,
+  DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+  type DaemonChild,
+} from "./computer-daemon.js";
 import { EnrollmentModule } from "./enrollment.js";
+import {
+  DEFAULT_QUIT_SHUTDOWN_BUDGETS,
+  createQuitGuard,
+} from "./quit-guard.js";
 import {
   FAST_POLL_MS,
   FAST_POLL_WINDOW_MS,
@@ -5871,6 +5880,225 @@ describe("LocalServerModule after a restart", () => {
       expect(
         readFileSync(path.join(f.home, "installer", "quit-stop.log"), "utf8"),
       ).toBe('{"failed":[]}\n');
+    } finally {
+      restoreClock();
+    }
+  });
+
+  it("stops local models across multiple homes in parallel under one shared timeout budget and falls back to omitting --skip-localmodels when the budget expires", async () => {
+    const restoreClock = fakeClock();
+    try {
+      const stopped = (home: string) => path.join(home, "stop-services.json");
+      const startedHomes: string[] = [];
+      const signals: AbortSignal[] = [];
+      const slowStopModels = vi.fn(
+        async (targetHome: string, opts: { readonly signal: AbortSignal }) => {
+          startedHomes.push(path.resolve(targetHome));
+          signals.push(opts.signal);
+          // Simulate a slow 15 s local-model unload that exceeds the 8 s cap.
+          await new Promise<void>((resolve) => setTimeout(resolve, 15_000));
+          return undefined;
+        },
+      );
+      const f = fixture(
+        (home) => ({
+          ...withCheckout(home),
+          daemonDirectory: "/tmp/linger-daemon",
+          daemonExecutable: "/bin/linger-computer-daemon",
+          stopLocalModels: slowStopModels,
+          signIn: async () => {
+            throw new Error("sign-in interrupted");
+          },
+        }),
+        {},
+        checkout,
+      );
+      const customHome = path.join(f.root, "custom-parallel-models-home");
+      await f.host.start();
+      await f.module.chooseLocation(customHome);
+      const chosenHome = path.resolve(f.module.status().location.path);
+      await f.module.begin().catch(() => undefined);
+
+      const startedAt = Date.now();
+      let resolvedElapsedMs: number | undefined;
+      const stopModelsPromise = f.module
+        .stopLocalModelsOnQuit("/tmp/linger-daemon/state", { timeoutMs: 8_000 })
+        .then(() => {
+          resolvedElapsedMs = Date.now() - startedAt;
+        });
+
+      // Wait for async home discovery + env resolution before advancing timers.
+      await vi.waitFor(() => expect(startedHomes).toHaveLength(2));
+      // Both homes started in parallel at t = 0 rather than serially.
+      expect(startedHomes.sort()).toEqual(
+        [path.resolve(f.home), chosenHome].sort(),
+      );
+
+      // Advance exactly 8 s (not 2 * 20 s = 40 s): shared budget cuts off both.
+      await vi.advanceTimersByTimeAsync(8_000);
+      await stopModelsPromise;
+      expect(resolvedElapsedMs).toBe(8_000);
+      expect(signals.every((signal) => signal.aborted)).toBe(true);
+
+      await f.host.stop("quit");
+      // Because local-model unload timed out, `--skip-localmodels` is omitted
+      // so the `--stop` helper still cleans up local models and services.
+      await f.module.stopLocalServicesOnQuit({ timeoutMs: 20_000 });
+      expect(JSON.parse(readFileSync(stopped(f.home), "utf8"))).toEqual({
+        args: [
+          "--home",
+          f.home,
+          "--extra-home",
+          chosenHome,
+          "--stop",
+          "--instance",
+          LOCAL_INSTANCE,
+        ],
+        runAsNode: "1",
+      });
+    } finally {
+      restoreClock();
+    }
+  });
+
+  it("coordinates busy quit with slow prepareShutdown (12s) + slow stopLocalModels (15s) so stopLocalModels runs before Daemon termination and stopLocalServices always completes", async () => {
+    const restoreClock = fakeClock();
+    try {
+      const stopped = (home: string) => path.join(home, "stop-services.json");
+      const order: string[] = [];
+      let daemonChildStopped = false;
+      const writtenToDaemon: unknown[] = [];
+      const daemonExits: Array<(code: number | null, reason?: string) => void> =
+        [];
+      const fakeDaemonChild: DaemonChild = {
+        onExit: (listener) => {
+          daemonExits.push(listener);
+        },
+        onLine: () => {},
+        write: (line) => {
+          writtenToDaemon.push(JSON.parse(line));
+        },
+        stop: () => {
+          daemonChildStopped = true;
+          order.push("daemon:terminated");
+          for (const listener of daemonExits.splice(0)) listener(0);
+        },
+        kill: () => {
+          daemonChildStopped = true;
+          for (const listener of daemonExits.splice(0)) listener(null);
+        },
+      };
+
+      const daemonDir = path.join(tempDirectory(), "computer");
+      const credentials = new CredentialStore(
+        path.join(daemonDir, "credential.json"),
+      );
+      credentials.write({
+        computerId: enrolled.computerId,
+        gatewayUrl: "wss://linger.example/v1/runner-gateway",
+        token: "sr1.test-credential-0123456789abcdefghij",
+      });
+      const daemon = new ComputerDaemonModule({
+        spawn: () => fakeDaemonChild,
+        credentials,
+        directory: daemonDir,
+        env: {},
+      });
+
+      let stopModelsSawLiveDaemon = false;
+      const slowStopModels = vi.fn(async () => {
+        stopModelsSawLiveDaemon = !daemonChildStopped;
+        order.push("stopLocalModelsOnQuit:start");
+        await new Promise<void>((resolve) => setTimeout(resolve, 15_000));
+        return undefined;
+      });
+
+      const f = fixture(
+        {
+          daemonDirectory: daemonDir,
+          daemonExecutable: "/bin/linger-computer-daemon",
+          stopLocalModels: slowStopModels,
+        },
+        { ...enrolled, tenantId: "tenant-1" },
+        record,
+      );
+      await f.host.start();
+      await waitForInstaller(() =>
+        expect(f.module.status().phase).toBe("ready"),
+      );
+      await daemon.start(f.host.ctx);
+
+      const exitApp = vi.fn(() => order.push("exitApp"));
+      const guard = createQuitGuard({
+        isBusy: () => true,
+        isAutomaticQuit: () => false,
+        confirmBusyQuit: async () => true,
+        prepareQuit: () => "quit",
+        stopTasksBeforeQuit: async () => {
+          order.push("stopTasksBeforeQuit");
+          daemon.prepareStopTasksOnQuit();
+        },
+        prepareShutdown: async (budgetMs) => {
+          order.push("prepareShutdown:start");
+          await new Promise<void>((resolve) =>
+            setTimeout(resolve, Math.min(12_000, budgetMs + 4_000)),
+          );
+        },
+        stopLocalModels: async (budgetMs) => {
+          await f.module.stopLocalModelsOnQuit(daemon.stateDirectory(), {
+            timeoutMs: budgetMs,
+          });
+        },
+        stopHost: async (reason, budgetMs) => {
+          order.push(`stopHost:start:${reason}`);
+          await daemon.stop();
+          await f.host.stop(
+            reason,
+            budgetMs !== undefined ? { timeoutMs: budgetMs } : undefined,
+          );
+        },
+        stopLocalServices: async (budgetMs) => {
+          order.push(`stopLocalServices:start:${String(budgetMs)}`);
+          await f.module.stopLocalServicesOnQuit({ timeoutMs: budgetMs });
+          order.push("stopLocalServices:end");
+        },
+        requestAppQuit: () => {
+          guard.handleBeforeQuit({ preventDefault: vi.fn() });
+        },
+        relaunchIfNeeded: vi.fn(),
+        exitApp,
+      });
+
+      await guard.requestQuit();
+
+      // Wait until stopLocalModelsOnQuit reaches slowStopModels while Daemon is
+      // still alive and armed with desktop_quit_stop_tasks.
+      await vi.waitFor(() => expect(slowStopModels).toHaveBeenCalledOnce());
+      expect(stopModelsSawLiveDaemon).toBe(true);
+      expect(daemonChildStopped).toBe(false);
+      expect(writtenToDaemon).toContainEqual({
+        type: "shutdown",
+        reason: DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+      });
+
+      // Advance past the 8 s pre-host cap so stopHost terminates the Daemon
+      // and stopLocalServicesOnQuit spawns and completes `--stop`.
+      await vi.advanceTimersByTimeAsync(
+        DEFAULT_QUIT_SHUTDOWN_BUDGETS.preHostMs,
+      );
+      await vi.waitFor(() => expect(exitApp).toHaveBeenCalledOnce());
+
+      expect(daemonChildStopped).toBe(true);
+      expect(order.indexOf("stopLocalModelsOnQuit:start")).toBeLessThan(
+        order.indexOf("daemon:terminated"),
+      );
+      expect(order.indexOf("daemon:terminated")).toBeLessThan(
+        order.indexOf("stopLocalServices:end"),
+      );
+      expect(JSON.parse(readFileSync(stopped(f.home), "utf8"))).toEqual({
+        args: ["--home", f.home, "--stop", "--instance", LOCAL_INSTANCE],
+        runAsNode: "1",
+      });
     } finally {
       restoreClock();
     }

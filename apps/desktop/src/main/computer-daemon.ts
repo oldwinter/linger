@@ -10,6 +10,7 @@ import {
   localmodelsToolFromEnvironment,
   type LocalmodelsComputerTool,
 } from "@linger/local-installation/localmodels-computer";
+import { windowsTreeTermination } from "@linger/local-installation/process";
 import { mergeCaseInsensitiveEnv } from "@linger/local-installation/service-proxy";
 
 import type { RuntimeState } from "../shared/api.js";
@@ -94,6 +95,10 @@ export interface ComputerDaemonOptions {
   // into standard HTTP_PROXY / HTTPS_PROXY / NO_PROXY when the environment has
   // no explicit HTTPS_PROXY.
   readonly resolveProxy?: (url: string) => Promise<string>;
+  // Overrides the graceful shutdown wait before SIGKILL (STOP_GRACE_MS by default).
+  readonly stopGraceMs?: number;
+  // Overrides the hard fallback wait after SIGKILL (KILL_FALLBACK_MS by default).
+  readonly killFallbackMs?: number;
 }
 
 function parseComputerUseApps(raw: unknown): ComputerUseApp[] {
@@ -173,7 +178,13 @@ const HEALTHY_AFTER_MS = 60_000;
 export const FAILED_AFTER_EXITS = 3;
 // After stdin closes the daemon cancels its tasks and exits; this bounds it
 // below the module stop timeout.
-const STOP_GRACE_MS = 4_000;
+export const STOP_GRACE_MS = 4_000;
+// Hard fallback bound after SIGKILL / taskkill so a stuck process or inherited
+// stdio descriptor can never deadlock #terminate() or #restart().
+export const KILL_FALLBACK_MS = 2_000;
+// Maximum time to drain daemon stdio into the log after child "exit" before
+// destroying pipes kept open by grandchildren and firing onExit.
+export const EXIT_DRAIN_MS = 1_000;
 
 export const restartDelay = (failures: number): number =>
   Math.min(BACKOFF_START_MS * 2 ** Math.max(0, failures - 1), BACKOFF_MAX_MS);
@@ -296,6 +307,7 @@ export class ComputerDaemonModule implements Module {
   #startedAt = 0;
   #retry: NodeJS.Timeout | undefined;
   #stopping = false;
+  #pendingShutdownReason: string | undefined;
   #restartPending = false;
   #cancelIdleRestart?: () => void;
   #restarting: Promise<void> = Promise.resolve();
@@ -457,11 +469,35 @@ export class ComputerDaemonModule implements Module {
     );
   }
 
+  // Notifies the live Daemon to record the structured stop-tasks shutdown
+  // reason and stop active Computer Use tasks WITHOUT closing stdin yet, so
+  // local model unloading can still delegate through the live Daemon before
+  // `stop()` terminates the Daemon process.
+  prepareStopTasksOnQuit(): void {
+    this.#stopping = true;
+    this.#pendingShutdownReason = DAEMON_STOP_TASKS_SHUTDOWN_REASON;
+    clearTimeout(this.#retry);
+    if (this.#cancelIdleRestart) {
+      this.#cancelIdleRestart();
+      this.#cancelIdleRestart = undefined;
+      this.#restartPending = false;
+    }
+    const child = this.#child;
+    if (!child) return;
+    this.#send(child, {
+      type: "shutdown",
+      reason: DAEMON_STOP_TASKS_SHUTDOWN_REASON,
+    });
+    this.#send(child, { type: "computer_use.stop_all" });
+  }
+
   async stop(): Promise<void> {
     this.#stopping = true;
     for (const off of this.#unsubscribe.splice(0)) off();
     clearTimeout(this.#retry);
-    await this.#terminate();
+    const reason = this.#pendingShutdownReason;
+    this.#pendingShutdownReason = undefined;
+    await this.#terminate(reason);
     this.#setState("stopped");
   }
 
@@ -471,6 +507,7 @@ export class ComputerDaemonModule implements Module {
     this.#stopping = true;
     for (const off of this.#unsubscribe.splice(0)) off();
     clearTimeout(this.#retry);
+    this.#pendingShutdownReason = undefined;
     await this.#terminate(DAEMON_STOP_TASKS_SHUTDOWN_REASON);
     this.#setState("stopped");
   }
@@ -795,29 +832,70 @@ export class ComputerDaemonModule implements Module {
 
   async #terminate(shutdownReason?: string): Promise<void> {
     this.#launchGeneration += 1;
+    const stopGraceMs = this.#options.stopGraceMs ?? STOP_GRACE_MS;
+    const killFallbackMs = this.#options.killFallbackMs ?? KILL_FALLBACK_MS;
     const closingDriver = this.#closeDriver();
+    const waitDriver = async (): Promise<void> => {
+      if (!closingDriver) return;
+      let driverTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          closingDriver,
+          new Promise<void>((resolve) => {
+            driverTimer = setTimeout(resolve, killFallbackMs);
+            driverTimer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (driverTimer !== undefined) clearTimeout(driverTimer);
+      }
+    };
     const child = this.#child;
-    if (!child) return closingDriver;
+    if (!child) return waitDriver();
     this.#child = undefined;
     this.#setRunning(0);
     this.#setModelInvokes(0);
     this.#setComputerUseApps([]);
     this.#setConnection("disconnected");
     await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      let graceTimer: NodeJS.Timeout | undefined;
+      let killFallbackTimer: NodeJS.Timeout | undefined;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        if (graceTimer !== undefined) {
+          clearTimeout(graceTimer);
+          graceTimer = undefined;
+        }
+        if (killFallbackTimer !== undefined) {
+          clearTimeout(killFallbackTimer);
+          killFallbackTimer = undefined;
+        }
+        resolve();
+      };
+      graceTimer = setTimeout(() => {
+        graceTimer = undefined;
         this.#ctx?.log.warn("computer_daemon.kill");
         child.kill();
-      }, STOP_GRACE_MS);
-      child.onExit(() => {
-        clearTimeout(timer);
-        resolve();
-      });
+        killFallbackTimer = setTimeout(() => {
+          killFallbackTimer = undefined;
+          this.#ctx?.log.warn("computer_daemon.kill_timeout", {
+            grace_ms: stopGraceMs,
+            kill_fallback_ms: killFallbackMs,
+          });
+          finish();
+        }, killFallbackMs);
+        killFallbackTimer.unref?.();
+      }, stopGraceMs);
+      graceTimer.unref?.();
+      child.onExit(finish);
       if (shutdownReason) {
         this.#send(child, { type: "shutdown", reason: shutdownReason });
       }
       child.stop();
     });
-    await closingDriver;
+    await waitDriver();
   }
 
   #writeConfig(
@@ -900,20 +978,47 @@ const LOG_RECORD =
 // The first line of a Go runtime crash.
 const GO_CRASH = /^(?:panic|fatal error): /;
 
+export interface SpawnDaemonOptions extends RotatingLogStreamOptions {
+  // Maximum time to drain stdio into the log after the daemon emits "exit"
+  // before destroying pipes inherited by grandchildren and firing onExit.
+  readonly exitDrainMs?: number;
+  // Platform override for unit tests; defaults to process.platform.
+  readonly platform?: NodeJS.Platform;
+  // Child process spawner override for unit tests; defaults to node:child_process.spawn.
+  readonly spawnProcess?: typeof spawn;
+}
+
+function windowsSystemRoot(
+  env: Readonly<Record<string, string | undefined>>,
+): string {
+  return (
+    env.SystemRoot ||
+    env.SYSTEMROOT ||
+    env.WINDIR ||
+    env.windir ||
+    process.env.SystemRoot ||
+    process.env.WINDIR ||
+    "C:\\Windows"
+  );
+}
+
 export const spawnDaemon =
   (
     executable: string,
     logFile: string,
-    logOptions?: RotatingLogStreamOptions,
+    logOptions?: SpawnDaemonOptions,
   ): SpawnDaemon =>
   (configFile, env) => {
+    const platform = logOptions?.platform ?? process.platform;
+    const spawnProcess = logOptions?.spawnProcess ?? spawn;
+    const exitDrainMs = logOptions?.exitDrainMs ?? EXIT_DRAIN_MS;
     mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
-    const child = spawn(executable, ["--config", configFile], {
+    const child = spawnProcess(executable, ["--config", configFile], {
       env,
       stdio: ["pipe", "pipe", "pipe"],
       // The daemon must lead its own process group, which it stops with its
       // runtimes. It still exits with the app: its stdin closes then.
-      detached: process.platform !== "win32",
+      detached: platform !== "win32",
       windowsHide: true,
     });
     const log = createRotatingLogStream(logFile, logOptions);
@@ -925,39 +1030,83 @@ export const spawnDaemon =
     let exiting = false;
     let exited: { code: number | null; reason?: string } | undefined;
     let reason: string | undefined;
-    const exit = (code: number | null): void => {
-      if (exiting) return;
-      exiting = true;
-      const result = { code, ...(reason ? { reason } : {}) };
-      log.end();
-      // Listeners hear of the exit once the log file holds everything the
-      // daemon wrote, or once the log has failed.
-      finished(log, () => {
-        exited = result;
-        for (const listener of exits) listener(result.code, result.reason);
-      });
-    };
+    let drainTimer: NodeJS.Timeout | undefined;
     child.stderr.pipe(log, { end: false });
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
     // The daemon prints why it stopped as its last line outside its log;
     // its log records (a timestamp, then the level) may come from any time
     // before. A Go runtime crash leads with its panic line, then a trace.
     let crashed = false;
-    createInterface({ input: child.stderr }).on("line", (line) => {
+    const stderrLines = createInterface({ input: child.stderr });
+    stderrLines.on("line", (line) => {
       const text = line.trim();
       if (!text || crashed || LOG_RECORD.test(text)) return;
       crashed = GO_CRASH.test(text);
       reason = text.slice(0, 500);
     });
-    createInterface({ input: child.stdout }).on("line", (line) => {
+    const stdoutLines = createInterface({ input: child.stdout });
+    stdoutLines.on("line", (line) => {
       if (line.startsWith("{")) for (const listener of lines) listener(line);
-      else if (!log.destroyed) log.write(`${line}\n`);
+      else if (!log.destroyed && !log.writableEnded) log.write(`${line}\n`);
     });
+    const exit = (code: number | null, destroyPipes = false): void => {
+      if (exiting) return;
+      exiting = true;
+      if (drainTimer !== undefined) {
+        clearTimeout(drainTimer);
+        drainTimer = undefined;
+      }
+      if (destroyPipes) {
+        child.stderr.unpipe(log);
+        stderrLines.close();
+        stdoutLines.close();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        child.stdin.destroy();
+      }
+      const result = { code, ...(reason ? { reason } : {}) };
+      log.end();
+      let logTimer: NodeJS.Timeout | undefined;
+      const notify = (): void => {
+        if (exited) return;
+        exited = result;
+        if (logTimer !== undefined) {
+          clearTimeout(logTimer);
+          logTimer = undefined;
+        }
+        for (const listener of exits.splice(0))
+          listener(result.code, result.reason);
+      };
+      logTimer = setTimeout(() => {
+        logTimer = undefined;
+        if (!log.destroyed) log.destroy();
+        notify();
+      }, exitDrainMs);
+      logTimer.unref?.();
+      // Listeners hear of the exit once the log file holds everything the
+      // daemon wrote, or once the log has failed or exceeded the drain cap.
+      finished(log, () => {
+        notify();
+      });
+    };
     // stdin errors when the daemon already exited; exit reports that.
     child.stdin.on("error", () => {});
     child.on("error", (error) => {
       reason = `spawn failed: ${String(error)}`;
-      if (!log.destroyed) log.write(`${reason}\n`);
+      if (!log.destroyed && !log.writableEnded) log.write(`${reason}\n`);
       exit(null);
+    });
+    // If a grandchild inherits stdout/stderr pipes, "close" may never fire
+    // after the daemon itself exits. Allow a bounded drain window after "exit"
+    // before tearing down the pipes and resolving exit listeners.
+    child.once("exit", (code) => {
+      if (exiting || drainTimer !== undefined) return;
+      drainTimer = setTimeout(() => {
+        drainTimer = undefined;
+        exit(code, true);
+      }, exitDrainMs);
+      drainTimer.unref?.();
     });
     // close follows exit once stdout and stderr are drained into the log.
     child.on("close", (code) => exit(code));
@@ -971,14 +1120,61 @@ export const spawnDaemon =
         if (child.stdin.writable) child.stdin.write(`${line}\n`);
       },
       stop: () => child.stdin.end(),
-      // Its whole process group, for a daemon that hangs.
+      // Its whole process group / Windows process tree, for a daemon that hangs.
       kill: () => {
+        if (platform === "win32") {
+          let fallbackSent = false;
+          const fallbackKill = (): void => {
+            if (exiting || fallbackSent) return;
+            fallbackSent = true;
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Already exited.
+            }
+          };
+          try {
+            const termination = windowsTreeTermination(
+              child,
+              windowsSystemRoot(env),
+            );
+            if (termination) {
+              const killer = spawnProcess(
+                termination.command,
+                termination.args,
+                {
+                  stdio: "ignore",
+                  windowsHide: true,
+                  shell: false,
+                },
+              );
+              killer.unref?.();
+              killer.once("error", fallbackKill);
+              killer.once("close", (code) => {
+                if (!exiting && code !== 0) fallbackKill();
+              });
+              return;
+            }
+          } catch {
+            // Fall back to direct termination if taskkill cannot be spawned.
+          }
+          if (child.exitCode === null && child.signalCode === null) {
+            fallbackKill();
+          }
+          return;
+        }
         try {
-          if (process.platform !== "win32" && child.pid)
+          if (child.pid) {
             process.kill(-child.pid, "SIGKILL");
-          else child.kill("SIGKILL");
+          } else {
+            child.kill("SIGKILL");
+          }
         } catch {
-          // Already exited.
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Already exited.
+          }
         }
       },
     };
