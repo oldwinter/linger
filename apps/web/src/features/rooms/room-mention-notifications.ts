@@ -94,6 +94,29 @@ export function roomMentionNotices(
   });
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+/**
+ * Safely reads the non-negative finite `counts.needs_you` badge count from a
+ * Needs You inbox payload, falling back to `0` on missing or malformed shapes.
+ */
+export function needsYouInboxCount(
+  inbox: TeamHubNeedsYouInbox | null | undefined,
+): number {
+  if (!isRecord(inbox) || !isRecord(inbox.counts)) return 0;
+  const raw: unknown = inbox.counts.needs_you;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+    return 0;
+  }
+  return raw;
+}
+
 function truncateNoticeBody(text: string): string {
   const normalized = markdownPlainText(text).replace(/\s+/gu, " ").trim();
   return normalized.length > BODY_LIMIT
@@ -102,16 +125,28 @@ function truncateNoticeBody(text: string): string {
 }
 
 /** Keys of currently active (unsnoozed) pending decisions and blocked terminals. */
-export function needsYouNoticeKeys(inbox: TeamHubNeedsYouInbox): Set<string> {
+export function needsYouNoticeKeys(
+  inbox: TeamHubNeedsYouInbox | null | undefined,
+): Set<string> {
   const keys = new Set<string>();
-  for (const item of inbox.decisions) {
-    if (!item.snoozed && item.card.status === "pending") {
-      keys.add(`decision:${item.decision_id}`);
+  if (!isRecord(inbox)) return keys;
+  const decisions = Array.isArray(inbox.decisions) ? inbox.decisions : [];
+  for (const item of decisions) {
+    if (!isRecord(item) || item.snoozed) continue;
+    const card = isRecord(item.card) ? item.card : undefined;
+    const decisionId = nonEmptyString(item.decision_id);
+    if (card?.status === "pending" && decisionId) {
+      keys.add(`decision:${decisionId}`);
     }
   }
-  for (const terminal of inbox.herdr_terminals) {
-    if (!terminal.snoozed) {
-      keys.add(`terminal:${terminal.id}`);
+  const terminals = Array.isArray(inbox.herdr_terminals)
+    ? inbox.herdr_terminals
+    : [];
+  for (const terminal of terminals) {
+    if (!isRecord(terminal) || terminal.snoozed) continue;
+    const terminalId = nonEmptyString(terminal.id);
+    if (terminalId) {
+      keys.add(`terminal:${terminalId}`);
     }
   }
   return keys;
@@ -123,43 +158,64 @@ export function needsYouNoticeKeys(inbox: TeamHubNeedsYouInbox): Set<string> {
  * startup never replays older items.
  */
 export function needsYouNotices(
-  inbox: TeamHubNeedsYouInbox | undefined,
+  inbox: TeamHubNeedsYouInbox | null | undefined,
   seen: ReadonlySet<string> | undefined,
 ): NeedsYouNotice[] {
-  if (!inbox || !inbox.generated_at || !seen) return [];
+  if (!isRecord(inbox) || !nonEmptyString(inbox.generated_at) || !seen) {
+    return [];
+  }
   const notices: NeedsYouNotice[] = [];
-  for (const item of inbox.decisions) {
-    if (item.snoozed || item.card.status !== "pending") continue;
-    const key = `decision:${item.decision_id}`;
+  const decisions = Array.isArray(inbox.decisions) ? inbox.decisions : [];
+  for (const item of decisions) {
+    if (!isRecord(item) || item.snoozed) continue;
+    const card = isRecord(item.card) ? item.card : undefined;
+    const decisionId = nonEmptyString(item.decision_id);
+    if (!card || card.status !== "pending" || !decisionId) continue;
+    const key = `decision:${decisionId}`;
     if (seen.has(key)) continue;
-    const body = truncateNoticeBody(item.card.title);
+    const cardTitle = nonEmptyString(card.title);
+    const body = cardTitle ? truncateNoticeBody(cardTitle) : "";
     if (!body) continue;
+    const requester = isRecord(card.requester) ? card.requester : undefined;
     notices.push({
       body,
       key,
       kind: "decision",
-      messageId: item.message_id,
-      roomId: item.parent_room_id ?? item.room_id,
-      title: item.room_name || item.card.requester.display_name,
+      messageId: nonEmptyString(item.message_id),
+      roomId:
+        nonEmptyString(item.parent_room_id) ?? nonEmptyString(item.room_id),
+      title:
+        nonEmptyString(item.room_name) ??
+        nonEmptyString(requester?.display_name) ??
+        "",
     });
   }
-  for (const terminal of inbox.herdr_terminals) {
-    if (terminal.snoozed) continue;
-    const key = `terminal:${terminal.id}`;
+  const terminals = Array.isArray(inbox.herdr_terminals)
+    ? inbox.herdr_terminals
+    : [];
+  for (const terminal of terminals) {
+    if (!isRecord(terminal) || terminal.snoozed) continue;
+    const terminalId = nonEmptyString(terminal.id);
+    if (!terminalId) continue;
+    const key = `terminal:${terminalId}`;
     if (seen.has(key)) continue;
     const rawBody =
-      terminal.block_reason ||
-      terminal.tail ||
-      terminal.room_name ||
-      terminal.address;
-    const body = truncateNoticeBody(rawBody);
+      nonEmptyString(terminal.block_reason) ??
+      nonEmptyString(terminal.tail) ??
+      nonEmptyString(terminal.room_name) ??
+      nonEmptyString(terminal.address);
+    const body = rawBody ? truncateNoticeBody(rawBody) : "";
     if (!body) continue;
     notices.push({
       body,
       key,
       kind: "herdr_terminal",
-      roomId: terminal.room_id,
-      title: terminal.name || terminal.title || terminal.computer_name,
+      roomId: nonEmptyString(terminal.room_id),
+      title:
+        nonEmptyString(terminal.name) ??
+        nonEmptyString(terminal.title) ??
+        nonEmptyString(terminal.computer_name) ??
+        "",
     });
   }
   return notices;
@@ -242,8 +298,12 @@ export function useRoomMentionNotifications({
     }
   }, [mute, open, paused, roomId, rooms, snooze]);
 
+  const needsYouGeneratedAt = isRecord(needsYouInbox)
+    ? nonEmptyString(needsYouInbox.generated_at)
+    : undefined;
+
   useEffect(() => {
-    if (!needsYouInbox || !needsYouInbox.generated_at) return;
+    if (!needsYouInbox || !needsYouGeneratedAt) return;
     if (paused && seenNeedsYou.current !== undefined) return;
     const notices = needsYouNotices(needsYouInbox, seenNeedsYou.current);
     seenNeedsYou.current = needsYouNoticeKeys(needsYouInbox);
@@ -270,23 +330,23 @@ export function useRoomMentionNotifications({
         notification.close();
       };
     }
-  }, [needsYouInbox, open, openActionCenter, paused]);
+  }, [needsYouGeneratedAt, needsYouInbox, open, openActionCenter, paused]);
 
-  const needsYouCount = needsYouInbox?.counts.needs_you ?? 0;
+  const needsYouCount = needsYouInboxCount(needsYouInbox);
 
   useEffect(() => {
-    if (!rooms && !needsYouInbox?.generated_at) return;
+    if (!rooms && !needsYouGeneratedAt) return;
     const quiet = quietRoomIds(snooze, mute, new Date());
     const mentionTotal = (rooms ?? []).reduce(
       (sum, room) =>
         quiet.has(room.id) ? sum : sum + room.unread_mention_count,
       0,
     );
-    const total = paused ? 0 : mentionTotal + Math.max(0, needsYouCount);
+    const total = paused ? 0 : mentionTotal + needsYouCount;
     // The Room list updates on every Message; the badge only changes when a
     // mention or Needs You item arrives, clears, or its Room turns quiet.
     if (badge.current === total) return;
     badge.current = total;
     void desktopBadge()?.setBadgeCount(total);
-  }, [mute, needsYouCount, needsYouInbox?.generated_at, paused, rooms, snooze]);
+  }, [mute, needsYouCount, needsYouGeneratedAt, paused, rooms, snooze]);
 }

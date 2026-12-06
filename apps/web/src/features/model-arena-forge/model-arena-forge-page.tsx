@@ -38,6 +38,8 @@ export type ModelArenaForgeTab =
   | "lora_forge";
 
 export interface ModelArenaForgePageProps {
+  /** Optional TeamHub base URL override when using the default API client. */
+  readonly baseUrl?: string;
   /** Optional API client override for tests or embedded hosts. */
   readonly client?: ModelArenaForgeClient;
   /** Local model IDs available on the active Computer. */
@@ -89,6 +91,7 @@ export function ModelArenaForgePage(props: ModelArenaForgePageProps = {}) {
 
 function ModelArenaForgePageContent({
   availableModels: availableModelsProp,
+  baseUrl,
   client,
   inRouter,
   initialTab = "cyber_debate",
@@ -99,8 +102,8 @@ function ModelArenaForgePageContent({
   const runtime = useOptionalTeamHubRuntime();
   const [activeTab, setActiveTab] = useState<ModelArenaForgeTab>(initialTab);
   const resolvedClient = useMemo(
-    () => client ?? createModelArenaForgeClient(),
-    [client],
+    () => client ?? createModelArenaForgeClient({ baseUrl }),
+    [baseUrl, client],
   );
 
   const activeComputer = useActiveComputer({

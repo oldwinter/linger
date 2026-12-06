@@ -1,3 +1,5 @@
+import { resolveTeamHubBaseUrl } from "@/features/teamhub/teamhub-base-url";
+
 import type {
   BattleCategory,
   BattleVote,
@@ -21,16 +23,19 @@ import type {
 export class ModelArenaForgeApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly requestId?: string;
 
   constructor(options: {
     readonly status: number;
     readonly message: string;
     readonly code?: string;
+    readonly requestId?: string;
   }) {
     super(options.message);
     this.name = "ModelArenaForgeApiError";
     this.status = options.status;
     this.code = options.code;
+    this.requestId = options.requestId;
   }
 }
 
@@ -111,9 +116,28 @@ export interface ModelArenaForgeClient {
 }
 
 export interface CreateModelArenaForgeClientOptions {
+  /** Optional TeamHub API base URL (defaults to resolveTeamHubBaseUrl()). */
+  readonly baseUrl?: string;
   /** Base path prefix proxied by TeamHub (default "/v0"). */
   readonly basePath?: string;
   readonly fetchImpl?: typeof fetch;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function buildEndpointUrl(
+  base: URL,
+  basePath: string,
+  endpointPath: string,
+): string {
+  const normalizedPrefix = basePath.replace(/^\/+|\/+$/gu, "");
+  const normalizedEndpoint = endpointPath.replace(/^\/+/u, "");
+  const relativePath = normalizedPrefix
+    ? `${normalizedPrefix}/${normalizedEndpoint}`
+    : normalizedEndpoint;
+  return new URL(relativePath, base).toString();
 }
 
 async function requestJson<T>(
@@ -122,6 +146,7 @@ async function requestJson<T>(
   init?: RequestInit,
 ): Promise<T> {
   const response = await fetchImpl(url, {
+    credentials: "include",
     ...init,
     headers: {
       accept: "application/json",
@@ -134,15 +159,19 @@ async function requestJson<T>(
   if (!response.ok) {
     let message = `Request failed (${String(response.status)})`;
     let code: string | undefined;
+    let requestId: string | undefined;
     try {
-      const payload = (await response.json()) as {
-        error?: { code?: string; message?: string };
-      };
-      if (typeof payload.error?.message === "string") {
-        message = payload.error.message;
-      }
-      if (typeof payload.error?.code === "string") {
-        code = payload.error.code;
+      const payload: unknown = await response.json();
+      if (isRecord(payload) && isRecord(payload.error)) {
+        if (typeof payload.error.message === "string") {
+          message = payload.error.message;
+        }
+        if (typeof payload.error.code === "string") {
+          code = payload.error.code;
+        }
+        if (typeof payload.error.request_id === "string") {
+          requestId = payload.error.request_id;
+        }
       }
     } catch {
       // Keep fallback status message.
@@ -151,6 +180,7 @@ async function requestJson<T>(
       status: response.status,
       message,
       code,
+      requestId,
     });
   }
   return (await response.json()) as T;
@@ -163,14 +193,17 @@ async function requestJson<T>(
 export function createModelArenaForgeClient(
   options: CreateModelArenaForgeClientOptions = {},
 ): ModelArenaForgeClient {
-  const basePath = (options.basePath ?? "/v0").replace(/\/+$/u, "");
-  const fetchImpl = options.fetchImpl ?? fetch;
+  const base = resolveTeamHubBaseUrl(options.baseUrl);
+  const basePath = options.basePath ?? "/v0";
+  const fetchImpl: typeof fetch =
+    options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  const endpoint = (path: string) => buildEndpointUrl(base, basePath, path);
 
   return {
     runCyberDebate(input, signal) {
       return requestJson<CyberDebateResultView>(
         fetchImpl,
-        `${basePath}/local-arena/debates`,
+        endpoint("/local-arena/debates"),
         {
           method: "POST",
           body: JSON.stringify(input),
@@ -181,7 +214,7 @@ export function createModelArenaForgeClient(
     startBlindBattle(input, signal) {
       return requestJson<BlindBattlePendingState>(
         fetchImpl,
-        `${basePath}/local-arena/battles`,
+        endpoint("/local-arena/battles"),
         {
           method: "POST",
           body: JSON.stringify(input),
@@ -192,7 +225,7 @@ export function createModelArenaForgeClient(
     submitBattleVote(battleId, vote) {
       return requestJson<BlindBattleRevealedState>(
         fetchImpl,
-        `${basePath}/local-arena/battles/${encodeURIComponent(battleId)}/vote`,
+        endpoint(`/local-arena/battles/${encodeURIComponent(battleId)}/vote`),
         {
           method: "POST",
           body: JSON.stringify({ vote }),
@@ -202,14 +235,17 @@ export function createModelArenaForgeClient(
     getScoreboard(category, signal) {
       return requestJson<CategoryScoreboardView>(
         fetchImpl,
-        `${basePath}/local-arena/scoreboard?category=${encodeURIComponent(category)}`,
-        { signal },
+        endpoint(
+          `/local-arena/scoreboard?category=${encodeURIComponent(category)}`,
+        ),
+        { method: "GET", signal },
       );
     },
     async listSelfRefineProposals(signal) {
       const payload = await requestJson<{
         readonly proposals: readonly SelfRefineProposalView[];
-      }>(fetchImpl, `${basePath}/local-arena/self-refine/proposals`, {
+      }>(fetchImpl, endpoint("/local-arena/self-refine/proposals"), {
+        method: "GET",
         signal,
       });
       return payload.proposals;
@@ -217,7 +253,7 @@ export function createModelArenaForgeClient(
     async runSelfRefinePass(modelId) {
       const payload = await requestJson<{
         readonly proposalsCreated: readonly SelfRefineProposalView[];
-      }>(fetchImpl, `${basePath}/local-arena/self-refine/run`, {
+      }>(fetchImpl, endpoint("/local-arena/self-refine/run"), {
         method: "POST",
         body: JSON.stringify({ modelId }),
       });
@@ -226,7 +262,9 @@ export function createModelArenaForgeClient(
     acceptSelfRefineProposal(proposalId, variantId) {
       return requestJson<SelfRefineProposalView>(
         fetchImpl,
-        `${basePath}/local-arena/self-refine/proposals/${encodeURIComponent(proposalId)}/accept`,
+        endpoint(
+          `/local-arena/self-refine/proposals/${encodeURIComponent(proposalId)}/accept`,
+        ),
         {
           method: "POST",
           body: JSON.stringify({ variantId }),
@@ -236,7 +274,9 @@ export function createModelArenaForgeClient(
     dismissSelfRefineProposal(proposalId, reason) {
       return requestJson<SelfRefineProposalView>(
         fetchImpl,
-        `${basePath}/local-arena/self-refine/proposals/${encodeURIComponent(proposalId)}/dismiss`,
+        endpoint(
+          `/local-arena/self-refine/proposals/${encodeURIComponent(proposalId)}/dismiss`,
+        ),
         {
           method: "POST",
           body: JSON.stringify({ reason }),
@@ -246,14 +286,14 @@ export function createModelArenaForgeClient(
     getLoraForgeOverview(signal) {
       return requestJson<LoraForgeOverviewView>(
         fetchImpl,
-        `${basePath}/lora-forge/overview`,
-        { signal },
+        endpoint("/lora-forge/overview"),
+        { method: "GET", signal },
       );
     },
     buildPersonalDataset(input) {
       return requestJson<DatasetScrubSummaryView>(
         fetchImpl,
-        `${basePath}/lora-forge/datasets/build`,
+        endpoint("/lora-forge/datasets/build"),
         {
           method: "POST",
           body: JSON.stringify(input),
@@ -263,7 +303,7 @@ export function createModelArenaForgeClient(
     startLoraTraining(input) {
       return requestJson<TrainingJobProgressView>(
         fetchImpl,
-        `${basePath}/lora-forge/jobs`,
+        endpoint("/lora-forge/jobs"),
         {
           method: "POST",
           body: JSON.stringify(input),
@@ -273,14 +313,16 @@ export function createModelArenaForgeClient(
     cancelLoraTraining(jobId) {
       return requestJson<TrainingJobProgressView>(
         fetchImpl,
-        `${basePath}/lora-forge/jobs/${encodeURIComponent(jobId)}/cancel`,
+        endpoint(`/lora-forge/jobs/${encodeURIComponent(jobId)}/cancel`),
         { method: "POST" },
       );
     },
     activateAdapter(adapterId) {
       return requestJson<LoraAdapterVersionView>(
         fetchImpl,
-        `${basePath}/lora-forge/adapters/${encodeURIComponent(adapterId)}/activate`,
+        endpoint(
+          `/lora-forge/adapters/${encodeURIComponent(adapterId)}/activate`,
+        ),
         { method: "POST" },
       );
     },
@@ -288,7 +330,7 @@ export function createModelArenaForgeClient(
       return requestJson<{
         readonly baseModelId: string;
         readonly activeAdapter: LoraAdapterVersionView | null;
-      }>(fetchImpl, `${basePath}/lora-forge/adapters/rollback`, {
+      }>(fetchImpl, endpoint("/lora-forge/adapters/rollback"), {
         method: "POST",
         body: JSON.stringify({ baseModelId }),
       });
@@ -296,7 +338,7 @@ export function createModelArenaForgeClient(
     runSandboxComparison(input, signal) {
       return requestJson<SandboxRunView>(
         fetchImpl,
-        `${basePath}/lora-forge/sandbox/run`,
+        endpoint("/lora-forge/sandbox/run"),
         {
           method: "POST",
           body: JSON.stringify(input),
@@ -307,7 +349,7 @@ export function createModelArenaForgeClient(
     rateSandboxPrompt(runId, promptId, rating) {
       return requestJson<SandboxRunView>(
         fetchImpl,
-        `${basePath}/lora-forge/sandbox/${encodeURIComponent(runId)}/rate`,
+        endpoint(`/lora-forge/sandbox/${encodeURIComponent(runId)}/rate`),
         {
           method: "POST",
           body: JSON.stringify({ promptId, rating }),
