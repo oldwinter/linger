@@ -4,12 +4,184 @@ import { request as httpRequest } from "node:http";
 import { createConnection } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
+
+const livekitMock = await vi.hoisted(async () => {
+  const { EventEmitter: NodeEventEmitter } = await import("node:events");
+  const { ReadableStream: WebReadableStream } = await import("node:stream/web");
+
+  interface MockAudioStreamRecord {
+    readonly stream: InstanceType<
+      typeof WebReadableStream<{ data: Int16Array }>
+    >;
+    readonly track: MockRemoteAudioTrack;
+    controller?: ReadableStreamDefaultController<{ data: Int16Array }>;
+    cancelCalls: number;
+    lockedCancelErrors: unknown[];
+  }
+
+  class MockRemoteAudioTrack {
+    closeAudioStreamsCalls = 0;
+    closeAudioStreams() {
+      this.closeAudioStreamsCalls += 1;
+    }
+  }
+
+  class MockAudioFrame {
+    constructor(
+      readonly data: Int16Array,
+      readonly sampleRate: number,
+      readonly numChannels: number,
+      readonly samplesPerChannel: number,
+    ) {}
+  }
+
+  class MockAudioSource {
+    queuedDuration = 0;
+    closed = false;
+    async captureFrame(_frame: MockAudioFrame) {}
+    async close() {
+      this.closed = true;
+    }
+  }
+
+  class MockLocalAudioTrack {
+    closed = false;
+    constructor(
+      readonly name: string,
+      readonly source: MockAudioSource,
+    ) {}
+    static createAudioTrack(name: string, source: MockAudioSource) {
+      const track = new MockLocalAudioTrack(name, source);
+      state.localTracks.push(track);
+      return track;
+    }
+    async close() {
+      this.closed = true;
+    }
+  }
+
+  class MockTrackPublishOptions {
+    constructor(readonly options: Record<string, unknown>) {}
+  }
+
+  class MockRoom extends NodeEventEmitter {
+    remoteParticipants = new Map();
+    disconnected = false;
+    unpublishedSids: string[] = [];
+    localParticipant = {
+      publishTrack: async () => {
+        if (state.onPublishTrack) {
+          return await state.onPublishTrack(this);
+        }
+        return { sid: "TR_LOCAL_1" };
+      },
+      unpublishTrack: async (sid: string) => {
+        this.unpublishedSids.push(sid);
+      },
+      publishData: async () => undefined,
+    };
+    constructor() {
+      super();
+      state.rooms.push(this);
+    }
+    async connect() {
+      if (state.onConnect) {
+        await state.onConnect(this);
+      }
+    }
+    async disconnect() {
+      this.disconnected = true;
+    }
+  }
+
+  class MockAudioStream extends WebReadableStream<{ data: Int16Array }> {
+    constructor(track: MockRemoteAudioTrack) {
+      let record!: MockAudioStreamRecord;
+      super({
+        start(controller) {
+          record = {
+            stream: undefined as unknown as InstanceType<
+              typeof WebReadableStream<{ data: Int16Array }>
+            >,
+            track,
+            controller,
+            cancelCalls: 0,
+            lockedCancelErrors: [],
+          };
+        },
+        cancel() {
+          record.cancelCalls += 1;
+        },
+      });
+      Object.defineProperty(record, "stream", { value: this });
+      state.audioStreams.push(record);
+    }
+
+    override cancel(reason?: unknown): Promise<void> {
+      const record = state.audioStreams.find((entry) => entry.stream === this);
+      return super.cancel(reason).catch((error: unknown) => {
+        record?.lockedCancelErrors.push(error);
+        throw error;
+      });
+    }
+  }
+
+  const state: {
+    rooms: MockRoom[];
+    localTracks: MockLocalAudioTrack[];
+    audioStreams: MockAudioStreamRecord[];
+    onConnect?: (room: MockRoom) => Promise<void> | void;
+    onPublishTrack?: (room: MockRoom) => Promise<{ sid: string }>;
+    reset: () => void;
+  } = {
+    rooms: [],
+    localTracks: [],
+    audioStreams: [],
+    reset() {
+      this.rooms.length = 0;
+      this.localTracks.length = 0;
+      this.audioStreams.length = 0;
+      this.onConnect = undefined;
+      this.onPublishTrack = undefined;
+    },
+  };
+
+  return {
+    state,
+    MockAudioFrame,
+    MockAudioSource,
+    MockAudioStream,
+    MockLocalAudioTrack,
+    MockRemoteAudioTrack,
+    MockRoom,
+    MockTrackPublishOptions,
+  };
+});
+
+vi.mock("@livekit/rtc-node", () => ({
+  AudioFrame: livekitMock.MockAudioFrame,
+  AudioSource: livekitMock.MockAudioSource,
+  AudioStream: livekitMock.MockAudioStream,
+  LocalAudioTrack: livekitMock.MockLocalAudioTrack,
+  RemoteAudioTrack: livekitMock.MockRemoteAudioTrack,
+  Room: livekitMock.MockRoom,
+  RoomEvent: {
+    TrackPublished: "trackPublished",
+    TrackSubscribed: "trackSubscribed",
+    DataReceived: "dataReceived",
+    Disconnected: "disconnected",
+  },
+  TrackPublishOptions: livekitMock.MockTrackPublishOptions,
+  TrackSource: { SOURCE_MICROPHONE: 2 },
+}));
+
 import {
   VoiceBridge,
   type BridgeLimits,
   type BridgeMedia,
   type BridgeMediaHandlers,
 } from "./bridge.js";
+import { connectLiveKitMedia } from "./bridge-livekit.js";
 import { startBridgeServer } from "./bridge-server.js";
 
 const apiKey = "devkey";
@@ -110,6 +282,7 @@ class FakeMedia implements BridgeMedia {
 const servers: Array<{ close(): Promise<void> }> = [];
 afterEach(async () => {
   await Promise.all(servers.splice(0).map((server) => server.close()));
+  livekitMock.state.reset();
 });
 
 async function bridge(limits: Partial<BridgeLimits> = {}) {
@@ -1068,5 +1241,109 @@ describe("Voice Bridge", () => {
     } finally {
       await voiceBridge.close();
     }
+  });
+});
+
+describe("connectLiveKitMedia", () => {
+  it("cancels locked reply AudioStream readers via reader.cancel() and closes track audio streams on close()", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const replyFrames: Int16Array[] = [];
+      const media = await connectLiveKitMedia({
+        url: livekitUrl,
+        credential: grant(id, 1, { purpose: "chat_live" }),
+        voiceSessionId: id,
+        purpose: "chat_live",
+        handlers: {
+          replyAudio: (pcm) => replyFrames.push(pcm),
+          liveEvent: () => undefined,
+          disconnected: () => undefined,
+        },
+      });
+
+      const room = livekitMock.state.rooms.at(-1)!;
+      const remoteTrack = new livekitMock.MockRemoteAudioTrack();
+      room.emit(
+        "trackSubscribed",
+        remoteTrack,
+        { name: "linger-live-reply" },
+        { identity: "agent-live-runtime" },
+      );
+
+      await vi.waitFor(() =>
+        expect(livekitMock.state.audioStreams).toHaveLength(1),
+      );
+      const record = livekitMock.state.audioStreams[0]!;
+      expect(record.stream.locked).toBe(true);
+
+      record.controller!.enqueue({ data: new Int16Array([7, -8, 9]) });
+      await vi.waitFor(() => expect(replyFrames).toHaveLength(1));
+      expect([...replyFrames[0]!]).toEqual([7, -8, 9]);
+
+      // Close while readReply is actively awaiting reader.read().
+      await media.close();
+
+      expect(record.cancelCalls).toBe(1);
+      expect(record.lockedCancelErrors).toEqual([]);
+      expect(remoteTrack.closeAudioStreamsCalls).toBe(1);
+      expect(room.disconnected).toBe(true);
+      expect(room.unpublishedSids).toEqual(["TR_LOCAL_1"]);
+      expect(livekitMock.state.localTracks.at(-1)!.closed).toBe(true);
+      expect(room.listenerCount("trackSubscribed")).toBe(0);
+
+      // Any late event after close must not construct another AudioStream.
+      room.emit(
+        "trackSubscribed",
+        new livekitMock.MockRemoteAudioTrack(),
+        { name: "linger-live-reply" },
+        { identity: "agent-live-runtime" },
+      );
+      await Promise.resolve();
+      expect(livekitMock.state.audioStreams).toHaveLength(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("cleans up active reply AudioStream readers when connect/publish fails in catch branch", async () => {
+    const remoteTrack = new livekitMock.MockRemoteAudioTrack();
+    livekitMock.state.onPublishTrack = async (room) => {
+      room.emit(
+        "trackSubscribed",
+        remoteTrack,
+        { name: "linger-live-reply" },
+        { identity: "agent-live-runtime" },
+      );
+      await vi.waitFor(() =>
+        expect(livekitMock.state.audioStreams).toHaveLength(1),
+      );
+      throw new Error("publish failed");
+    };
+
+    await expect(
+      connectLiveKitMedia({
+        url: livekitUrl,
+        credential: grant(id, 1, { purpose: "chat_live" }),
+        voiceSessionId: id,
+        purpose: "chat_live",
+        handlers: {
+          replyAudio: () => undefined,
+          liveEvent: () => undefined,
+          disconnected: () => undefined,
+        },
+      }),
+    ).rejects.toThrow("publish failed");
+
+    const record = livekitMock.state.audioStreams[0]!;
+    expect(record.cancelCalls).toBe(1);
+    expect(record.lockedCancelErrors).toEqual([]);
+    expect(remoteTrack.closeAudioStreamsCalls).toBe(1);
+    expect(livekitMock.state.rooms.at(-1)!.disconnected).toBe(true);
+    expect(livekitMock.state.localTracks.at(-1)!.closed).toBe(true);
   });
 });
