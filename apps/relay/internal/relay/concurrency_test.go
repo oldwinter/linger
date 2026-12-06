@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -89,6 +90,28 @@ func TestServerShutdownConcurrentWithConnectsAndSpares(t *testing.T) {
 	srv.mu.Unlock()
 	if remainingSockets != 0 {
 		t.Fatalf("expected 0 remaining sockets after Shutdown, got %d", remainingSockets)
+	}
+}
+
+func TestServerAcceptRejectsUpgradesAfterShutdown(t *testing.T) {
+	srv, base := newTestServer(t, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	for _, path := range []string{"/v1/host", "/v1/connect/00112233445566778899aabbccddeeff"} {
+		conn, resp, err := websocket.DefaultDialer.Dial(base+path, nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if err == nil || resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("dial %s after Shutdown: expected 503, got resp=%v err=%v", path, resp, err)
+		}
 	}
 }
 

@@ -193,8 +193,8 @@ func (s *Server) Handler() http.Handler {
 }
 
 // Shutdown closes every open socket with going away and waits for them to
-// finish or for ctx to end. Call it after http.Server.Shutdown, which does not
-// track upgraded connections.
+// finish or for ctx to end. It is safe to call concurrently with or after
+// http.Server.Shutdown, which does not track upgraded connections.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.shuttingDown = true
@@ -244,6 +244,16 @@ func (s *Server) untrack(k *socket) {
 }
 
 func (s *Server) accept(w http.ResponseWriter, r *http.Request, limit int) *socket {
+	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		http.Error(w, "relay shutting down", http.StatusServiceUnavailable)
+		return nil
+	}
+	s.open.Add(1)
+	s.mu.Unlock()
+	defer s.open.Done()
+
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return nil
