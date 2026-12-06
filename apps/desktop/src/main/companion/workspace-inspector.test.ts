@@ -213,7 +213,7 @@ describe("workspace-inspector", () => {
     expect(ws).toBeDefined();
 
     // Tree hides .git and escaping symlinks, marks .env restricted.
-    const tree = listWorkspaceTree(ws!, "", "");
+    const tree = await listWorkspaceTree(ws!, "", "");
     expect(tree.ok).toBe(true);
     if (!tree.ok) return;
     const names = tree.data.entries.map((e) => e.name);
@@ -230,14 +230,14 @@ describe("workspace-inspector", () => {
     ).toBe(false);
 
     // Search filter narrows entries.
-    const filtered = listWorkspaceTree(ws!, "", "readme");
+    const filtered = await listWorkspaceTree(ws!, "", "readme");
     expect(filtered.ok).toBe(true);
     if (filtered.ok) {
       expect(filtered.data.entries.map((e) => e.name)).toEqual(["README.md"]);
     }
 
     // Normal UTF-8 file read.
-    const goFile = readWorkspaceFile(ws!, "src/main.go");
+    const goFile = await readWorkspaceFile(ws!, "src/main.go");
     expect(goFile.ok).toBe(true);
     if (goFile.ok) {
       expect(goFile.data.language).toBe("go");
@@ -247,11 +247,11 @@ describe("workspace-inspector", () => {
     }
 
     // .env.example is allowed.
-    const envEx = readWorkspaceFile(ws!, ".env.example");
+    const envEx = await readWorkspaceFile(ws!, ".env.example");
     expect(envEx.ok).toBe(true);
 
     // Binary file returns is_binary=true with empty content.
-    const bin = readWorkspaceFile(ws!, "binary.bin");
+    const bin = await readWorkspaceFile(ws!, "binary.bin");
     expect(bin.ok).toBe(true);
     if (bin.ok) {
       expect(bin.data.is_binary).toBe(true);
@@ -259,7 +259,7 @@ describe("workspace-inspector", () => {
     }
 
     // Oversized file is strictly capped and marked truncated.
-    const big = readWorkspaceFile(ws!, "big.txt");
+    const big = await readWorkspaceFile(ws!, "big.txt");
     expect(big.ok).toBe(true);
     if (big.ok) {
       expect(big.data.truncated).toBe(true);
@@ -269,7 +269,7 @@ describe("workspace-inspector", () => {
     }
 
     // Symlink escaping workspace root is rejected with 403 PATH_OUTSIDE_WORKSPACE.
-    const escaped = readWorkspaceFile(ws!, "escape-link.txt");
+    const escaped = await readWorkspaceFile(ws!, "escape-link.txt");
     expect(escaped.ok).toBe(false);
     if (!escaped.ok) {
       expect(escaped.status).toBe(403);
@@ -278,7 +278,7 @@ describe("workspace-inspector", () => {
 
     // Direct .env and symlink-to-.env are both rejected with 403 SENSITIVE_FILE_BLOCKED.
     for (const p of [".env", "harmless-name.txt"]) {
-      const blocked = readWorkspaceFile(ws!, p);
+      const blocked = await readWorkspaceFile(ws!, p);
       expect(blocked.ok, p).toBe(false);
       if (!blocked.ok) {
         expect(blocked.status).toBe(403);
@@ -371,7 +371,7 @@ describe("workspace-inspector", () => {
     expect(ws).toBeDefined();
 
     // Tree listing hides symlinks targeting .git and marks symlink-to-.env as restricted.
-    const treeRoot = listWorkspaceTree(ws!, "", "");
+    const treeRoot = await listWorkspaceTree(ws!, "", "");
     expect(treeRoot.ok).toBe(true);
     if (treeRoot.ok) {
       const names = treeRoot.data.entries.map((e) => e.name);
@@ -384,7 +384,7 @@ describe("workspace-inspector", () => {
     }
 
     // Recursive search also hides .git symlinks.
-    const treeSearch = listWorkspaceTree(ws!, "", "git");
+    const treeSearch = await listWorkspaceTree(ws!, "", "git");
     expect(treeSearch.ok).toBe(true);
     if (treeSearch.ok) {
       expect(treeSearch.data.entries.map((e) => e.name)).not.toContain(
@@ -396,7 +396,7 @@ describe("workspace-inspector", () => {
     }
 
     // Direct traversal, read, and untracked diff through .git symlinks all return 403 FORBIDDEN_PATH.
-    const treeIntoGit = listWorkspaceTree(ws!, "git-dir-link", "");
+    const treeIntoGit = await listWorkspaceTree(ws!, "git-dir-link", "");
     expect(treeIntoGit.ok).toBe(false);
     if (!treeIntoGit.ok) {
       expect(treeIntoGit.status).toBe(403);
@@ -404,7 +404,7 @@ describe("workspace-inspector", () => {
     }
 
     for (const p of ["git-dir-link/config", "git-cfg-link"]) {
-      const readRes = readWorkspaceFile(ws!, p);
+      const readRes = await readWorkspaceFile(ws!, p);
       expect(readRes.ok, p).toBe(false);
       if (!readRes.ok) {
         expect(readRes.status).toBe(403);
@@ -623,7 +623,7 @@ describe("workspace-inspector", () => {
     const [ws] = await discoverWorkspaceRoots({
       getConfiguredRoots: () => [{ path: repo }],
     });
-    const search = listWorkspaceTree(ws!, "", "README");
+    const search = await listWorkspaceTree(ws!, "", "README");
     expect(search.ok).toBe(true);
     if (search.ok) {
       expect(search.data.entries.map((e) => e.path)).toEqual(["README.md"]);
@@ -867,13 +867,13 @@ describe("workspace-inspector", () => {
       rootBasename: ".ssh",
       source: "configured" as const,
     };
-    const fileAttempt = readWorkspaceFile(fakeSshWs, "prod_deploy");
+    const fileAttempt = await readWorkspaceFile(fakeSshWs, "prod_deploy");
     expect(fileAttempt.ok).toBe(false);
     if (!fileAttempt.ok) {
       expect(fileAttempt.status).toBe(403);
       expect(fileAttempt.code).toBe("SENSITIVE_FILE_BLOCKED");
     }
-    const treeAttempt = listWorkspaceTree(fakeSshWs, "", "");
+    const treeAttempt = await listWorkspaceTree(fakeSshWs, "", "");
     expect(treeAttempt.ok).toBe(false);
     if (!treeAttempt.ok) {
       expect(treeAttempt.status).toBe(403);

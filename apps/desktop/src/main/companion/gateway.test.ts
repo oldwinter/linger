@@ -1,13 +1,14 @@
+import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import https from "node:https";
-import type { AddressInfo } from "node:net";
+import net, { type AddressInfo } from "node:net";
 import path from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { HerdrCoreLocalBridge } from "../herdr-core/local-bridge.js";
 import { silentLog, tempDirectory } from "../test-support.js";
@@ -16,6 +17,7 @@ import {
   buildUpstreamHeaders,
   CompanionGateway,
   isAllowedV0Route,
+  readJsonBody,
 } from "./gateway.js";
 import { PairingManager, ensureHostId } from "./pairing.js";
 import { computeSpkiFingerprint, ensureTlsMaterial } from "./tls.js";
@@ -144,7 +146,9 @@ describe("CompanionGateway end-to-end", () => {
       readonly pairRateLimitWindowMs?: number;
       readonly maxSsePerDevice?: number;
       readonly maxSseTotal?: number;
+      readonly bodyReadTimeoutMs?: number;
       readonly upstreamHeaderTimeoutMs?: number;
+      readonly wsHandshakeTimeoutMs?: number;
       readonly getHerdrCoreBridge?: () => HerdrCoreLocalBridge | undefined;
       readonly workspaceRoots?: readonly {
         readonly path: string;
@@ -237,8 +241,14 @@ describe("CompanionGateway end-to-end", () => {
       ...(options.getHerdrCoreBridge
         ? { getHerdrCoreBridge: options.getHerdrCoreBridge }
         : {}),
+      ...(options.bodyReadTimeoutMs !== undefined
+        ? { bodyReadTimeoutMs: options.bodyReadTimeoutMs }
+        : {}),
       ...(options.upstreamHeaderTimeoutMs !== undefined
         ? { upstreamHeaderTimeoutMs: options.upstreamHeaderTimeoutMs }
+        : {}),
+      ...(options.wsHandshakeTimeoutMs !== undefined
+        ? { wsHandshakeTimeoutMs: options.wsHandshakeTimeoutMs }
         : {}),
       ...(options.workspaceRoots
         ? { getWorkspaceRoots: () => options.workspaceRoots! }
@@ -2043,5 +2053,247 @@ describe("CompanionGateway end-to-end", () => {
       expect(res.status, `${method} ${blockedPath} must return 403`).toBe(403);
     }
     expect(upstreamHits).toEqual([]);
+  });
+
+  it("cleans up upstream WS upgrade and #connections when client disconnects before 101 or upstream handshake times out", async () => {
+    let resolveUpstreamReceived!: () => void;
+    let upstreamReceived = new Promise<void>((resolve) => {
+      resolveUpstreamReceived = resolve;
+    });
+    let resolveUpstreamClosed!: () => void;
+    let upstreamClosed = new Promise<void>((resolve) => {
+      resolveUpstreamClosed = resolve;
+    });
+    let upstreamWasClosed = false;
+
+    const h = await createHarness({
+      tls: false,
+      wsHandshakeTimeoutMs: 150,
+      docUpgrade: (_req, socket) => {
+        // Intentionally hold the upgrade without sending HTTP 101.
+        resolveUpstreamReceived();
+        socket.once("end", () => {
+          if (!socket.destroyed) socket.destroy();
+        });
+        socket.once("close", () => {
+          upstreamWasClosed = true;
+          resolveUpstreamClosed();
+        });
+      },
+    });
+    const paired = await pairOne(h);
+
+    // Case 1: Client initiates WS upgrade then cleanly closes TCP socket before 101 arrives.
+    const clientSock = net.connect(h.port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      clientSock.once("connect", resolve);
+      clientSock.once("error", reject);
+    });
+    clientSock.write(
+      [
+        "GET /document-collaboration/doc-1 HTTP/1.1",
+        `Host: 127.0.0.1:${h.port}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version: 13",
+        `Authorization: Bearer ${paired.token}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    await upstreamReceived;
+    expect(h.gateway.activeConnectionsCount()).toBe(1);
+    expect(h.gateway.activeConnectionsForDevice(paired.device_id).ws).toBe(1);
+
+    // Clean FIN / destroy before 101 must destroy upstreamReq and clear #connections.
+    clientSock.end();
+    clientSock.destroy();
+    await Promise.race([
+      upstreamClosed,
+      new Promise((_resolve, reject) =>
+        setTimeout(() => reject(new Error("upstream socket leaked")), 1_000),
+      ),
+    ]);
+    expect(upstreamWasClosed).toBe(true);
+    expect(h.gateway.activeConnectionsCount()).toBe(0);
+    expect(h.gateway.activeConnectionsForDevice(paired.device_id).total).toBe(
+      0,
+    );
+
+    // Case 2: Hung upstream WS handshake times out with 504 and clears #connections.
+    upstreamWasClosed = false;
+    upstreamReceived = new Promise<void>((resolve) => {
+      resolveUpstreamReceived = resolve;
+    });
+    upstreamClosed = new Promise<void>((resolve) => {
+      resolveUpstreamClosed = resolve;
+    });
+
+    const timeoutSock = net.connect(h.port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      timeoutSock.once("connect", resolve);
+      timeoutSock.once("error", reject);
+    });
+    const responseChunks: Buffer[] = [];
+    const timeoutDone = new Promise<string>((resolve) => {
+      timeoutSock.on("data", (c) =>
+        responseChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)),
+      );
+      timeoutSock.once("close", () =>
+        resolve(Buffer.concat(responseChunks).toString("utf8")),
+      );
+    });
+    timeoutSock.write(
+      [
+        "GET /document-collaboration/doc-hang HTTP/1.1",
+        `Host: 127.0.0.1:${h.port}`,
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version: 13",
+        `Authorization: Bearer ${paired.token}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    await upstreamReceived;
+    const rawReply = await timeoutDone;
+    await upstreamClosed;
+    expect(rawReply).toContain("504 Gateway Timeout");
+    expect(upstreamWasClosed).toBe(true);
+    expect(h.gateway.activeConnectionsCount()).toBe(0);
+  });
+
+  it("settles readJsonBody promptly on aborted/closed streams, oversized bodies, and read timeouts without listener leaks", async () => {
+    const createMockReq = (headers: Record<string, string> = {}) => {
+      const ee = new EventEmitter();
+      const pause = vi.fn();
+      const req = Object.assign(ee, {
+        headers,
+        aborted: false,
+        destroyed: false,
+        pause,
+      });
+      return req as unknown as IncomingMessage &
+        EventEmitter & { pause: ReturnType<typeof vi.fn> };
+    };
+
+    // 1. Aborted stream settles immediately and cleans up all listeners.
+    const abortedReq = createMockReq();
+    const abortedPromise = readJsonBody(abortedReq, 1024, 5_000);
+    abortedReq.emit("data", Buffer.from('{"partial":'));
+    abortedReq.emit("aborted");
+    const abortedResult = await abortedPromise;
+    expect(abortedResult).toMatchObject({ ok: false, status: 400 });
+    expect(abortedReq.listenerCount("data")).toBe(0);
+    expect(abortedReq.listenerCount("end")).toBe(0);
+    expect(abortedReq.listenerCount("error")).toBe(0);
+    expect(abortedReq.listenerCount("aborted")).toBe(0);
+    expect(abortedReq.listenerCount("close")).toBe(0);
+
+    // 2. Closed stream before end settles immediately and cleans up all listeners.
+    const closedReq = createMockReq();
+    const closedPromise = readJsonBody(closedReq, 1024, 5_000);
+    closedReq.emit("close");
+    const closedResult = await closedPromise;
+    expect(closedResult).toMatchObject({ ok: false, status: 400 });
+    expect(closedReq.listenerCount("close")).toBe(0);
+
+    // 3. Oversized chunk pauses stream, removes all listeners, and rejects with 413.
+    const bigReq = createMockReq();
+    const bigPromise = readJsonBody(bigReq, 16, 5_000);
+    bigReq.emit("data", Buffer.alloc(32, 0x41));
+    const bigResult = await bigPromise;
+    expect(bigResult).toMatchObject({
+      ok: false,
+      status: 413,
+      closeConnection: true,
+    });
+    expect(bigReq.pause).toHaveBeenCalledTimes(1);
+    expect(bigReq.listenerCount("data")).toBe(0);
+
+    // 4. Slow/stalled body times out with 408 and cleans up listeners.
+    const slowReq = createMockReq();
+    const slowPromise = readJsonBody(slowReq, 1024, 50);
+    slowReq.emit("data", Buffer.from("{"));
+    const slowResult = await slowPromise;
+    expect(slowResult).toMatchObject({
+      ok: false,
+      status: 408,
+      code: "REQUEST_TIMEOUT",
+      closeConnection: true,
+    });
+    expect(slowReq.pause).toHaveBeenCalledTimes(1);
+    expect(slowReq.listenerCount("data")).toBe(0);
+
+    // 5. End-to-end live gateway rejects stalled and oversized POST bodies cleanly and recovers after mid-body client abort.
+    const h = await createHarness({
+      tls: false,
+      bodyReadTimeoutMs: 120,
+      pairRateLimitMax: 20,
+    });
+
+    // Aborted mid-body POST must settle cleanly on the server.
+    const abortSock = net.connect(h.port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      abortSock.once("connect", resolve);
+      abortSock.once("error", reject);
+    });
+    abortSock.write(
+      [
+        "POST /companion/v1/pair HTTP/1.1",
+        `Host: 127.0.0.1:${h.port}`,
+        "Content-Type: application/json",
+        "Content-Length: 100",
+        "",
+        '{"incomplete":',
+      ].join("\r\n"),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    abortSock.destroy();
+
+    // Oversized POST body gets 413 with Connection: close.
+    const oversized = await requestRaw({
+      tls: false,
+      port: h.port,
+      method: "POST",
+      path: "/companion/v1/pair",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pad: "x".repeat(20_000) }),
+    });
+    expect(oversized.status).toBe(413);
+    expect(oversized.headers.connection).toBe("close");
+
+    // Stalled POST body exceeding bodyReadTimeoutMs returns 408 REQUEST_TIMEOUT and closes socket.
+    const stalledSock = net.connect(h.port, "127.0.0.1");
+    await new Promise<void>((resolve, reject) => {
+      stalledSock.once("connect", resolve);
+      stalledSock.once("error", reject);
+    });
+    const stalledChunks: Buffer[] = [];
+    const stalledClosed = new Promise<string>((resolve) => {
+      stalledSock.on("data", (chunk) =>
+        stalledChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)),
+      );
+      stalledSock.once("close", () =>
+        resolve(Buffer.concat(stalledChunks).toString("utf8")),
+      );
+    });
+    stalledSock.write(
+      [
+        "POST /companion/v1/pair HTTP/1.1",
+        `Host: 127.0.0.1:${h.port}`,
+        "Content-Type: application/json",
+        "Content-Length: 50",
+        "",
+        '{"token":"slow',
+      ].join("\r\n"),
+    );
+    const stalledResponse = await stalledClosed;
+    expect(stalledResponse).toContain("408");
+    expect(stalledResponse).toContain("REQUEST_TIMEOUT");
   });
 });

@@ -14,6 +14,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import * as fsp from "node:fs/promises";
 import path from "node:path";
 
 import { z } from "zod";
@@ -121,6 +122,13 @@ function scoreRecord(
 export interface RecallStoreOptions {
   readonly dataDir: string;
   readonly now?: () => number;
+  /**
+   * When true, skips synchronous disk loading in the constructor so the caller
+   * can hydrate metadata and NDJSON records asynchronously via `loadMetaAsync()`
+   * / `loadRecordsAsync()` (falling back to lazy sync hydration on direct sync
+   * reads or mutations).
+   */
+  readonly deferLoad?: boolean;
 }
 
 export type ScreenRecallConfigPatch = Partial<
@@ -178,6 +186,44 @@ function readBoundedRegularFileSync(
   }
 }
 
+async function readBoundedRegularFileAsync(
+  targetPath: string,
+  maxBytes: number,
+): Promise<string> {
+  const handle = await fsp.open(targetPath, readOnlyNoFollowFlags());
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw new LocalOnlySecurityError(
+        "PATH_OUTSIDE_ROOT",
+        targetPath,
+        "non-regular file rejected in Screen Recall storage",
+      );
+    }
+    if (info.size > maxBytes) {
+      throw new Error(
+        `Screen Recall storage file exceeds ${maxBytes} byte limit`,
+      );
+    }
+    if (info.size === 0) return "";
+    const buffer = Buffer.alloc(info.size);
+    let offset = 0;
+    while (offset < info.size) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        offset,
+        info.size - offset,
+        offset,
+      );
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    return buffer.subarray(0, offset).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
 function appendPrivateLineSync(targetPath: string, line: string): void {
   const fd = openSync(targetPath, appendNoFollowFlags(), 0o600);
   try {
@@ -225,6 +271,12 @@ export class RecallStore {
   #stats: RecallStats = { ...EMPTY_RECALL_STATS };
   #records: RecallRecord[] = [];
   readonly #tokenIndex = new Map<string, Set<string>>();
+  #metaLoaded = false;
+  #recordsLoaded = false;
+  #metaMutated = false;
+  #recordsMutated = false;
+  #metaLoadPromise: Promise<void> | undefined;
+  #recordsLoadPromise: Promise<void> | undefined;
 
   constructor(options: RecallStoreOptions) {
     this.#dataDir = options.dataDir;
@@ -232,7 +284,35 @@ export class RecallStore {
     this.#metaFile = path.join(options.dataDir, "meta.json");
     this.#recordsFile = path.join(options.dataDir, "records.ndjson");
     this.#now = options.now ?? (() => Date.now());
-    this.#load();
+    if (!options.deferLoad) {
+      this.#loadMetaSync();
+      this.#loadRecordsSync();
+    }
+  }
+
+  isMetaLoaded(): boolean {
+    return this.#metaLoaded;
+  }
+
+  isRecordsLoaded(): boolean {
+    return this.#recordsLoaded;
+  }
+
+  async loadMetaAsync(): Promise<void> {
+    if (this.#metaLoaded || this.#metaMutated) return;
+    this.#metaLoadPromise ??= this.#doLoadMetaAsync().finally(() => {
+      this.#metaLoadPromise = undefined;
+    });
+    return this.#metaLoadPromise;
+  }
+
+  async loadRecordsAsync(): Promise<void> {
+    await this.loadMetaAsync();
+    if (this.#recordsLoaded || this.#recordsMutated) return;
+    this.#recordsLoadPromise ??= this.#doLoadRecordsAsync().finally(() => {
+      this.#recordsLoadPromise = undefined;
+    });
+    return this.#recordsLoadPromise;
   }
 
   framesDir(): string {
@@ -240,22 +320,27 @@ export class RecallStore {
   }
 
   config(): ScreenRecallConfig {
+    this.#ensureMetaLoadedSync();
     return this.#config;
   }
 
   stats(): RecallStats {
+    this.#ensureMetaLoadedSync();
     return this.#stats;
   }
 
   records(): readonly RecallRecord[] {
+    this.#ensureRecordsLoadedSync();
     return this.#records;
   }
 
   isPaused(nowMs: number = this.#now()): boolean {
+    this.#ensureMetaLoadedSync();
     if (!this.#paused) return false;
     if (this.#pausedUntilMs !== null && nowMs >= this.#pausedUntilMs) {
       this.#paused = false;
       this.#pausedUntilMs = null;
+      this.#metaMutated = true;
       this.#saveMeta();
       return false;
     }
@@ -270,6 +355,7 @@ export class RecallStore {
   }
 
   updateConfig(patch: ScreenRecallConfigPatch): ScreenRecallConfig {
+    this.#ensureMetaLoadedSync();
     if (
       patch.exclusions !== undefined &&
       (typeof patch.exclusions !== "object" ||
@@ -291,7 +377,11 @@ export class RecallStore {
       assertLoopbackOnlyUrl(merged.localOcrUrl);
     }
     this.#config = merged;
-    if (this.#records.length > this.#config.maxRecords) {
+    this.#metaMutated = true;
+    if (patch.maxRecords !== undefined || patch.enabled === true) {
+      this.#ensureRecordsLoadedSync();
+    }
+    if (this.#recordsLoaded && this.#records.length > this.#config.maxRecords) {
       this.#trimToMaxRecords();
     }
     this.#saveMeta();
@@ -299,17 +389,21 @@ export class RecallStore {
   }
 
   pause(durationMs?: number): void {
+    this.#ensureMetaLoadedSync();
     this.#paused = true;
     this.#pausedUntilMs =
       durationMs !== undefined && durationMs > 0
         ? this.#now() + durationMs
         : null;
+    this.#metaMutated = true;
     this.#saveMeta();
   }
 
   resume(): void {
+    this.#ensureMetaLoadedSync();
     this.#paused = false;
     this.#pausedUntilMs = null;
+    this.#metaMutated = true;
     this.#saveMeta();
   }
 
@@ -317,6 +411,7 @@ export class RecallStore {
     outcome: "unchanged" | "privacy" | "captured",
     capturedAtIso?: string,
   ): void {
+    this.#ensureMetaLoadedSync();
     this.#stats = {
       ...this.#stats,
       framesEvaluated: this.#stats.framesEvaluated + 1,
@@ -331,10 +426,12 @@ export class RecallStore {
           ? capturedAtIso
           : this.#stats.lastCapturedAt,
     };
+    this.#metaMutated = true;
     this.#saveMeta();
   }
 
   insertRecord(record: RecallRecord): void {
+    this.#ensureRecordsLoadedSync();
     const validated = recallRecordSchema.parse(record);
     this.#records.unshift(validated);
     this.#indexRecord(validated);
@@ -343,6 +440,8 @@ export class RecallStore {
       recordsIndexed: this.#records.length,
       lastCapturedAt: validated.captured_at,
     };
+    this.#metaMutated = true;
+    this.#recordsMutated = true;
 
     if (this.#records.length > this.#config.maxRecords) {
       this.#trimToMaxRecords();
@@ -370,6 +469,7 @@ export class RecallStore {
     purgedAtIso: string = new Date(this.#now()).toISOString(),
   ): void {
     if (recordIds.length === 0 && purgedFilesCount === 0) return;
+    this.#ensureRecordsLoadedSync();
     const idSet = new Set(recordIds);
     let mutated = false;
     this.#records = this.#records.map((record) => {
@@ -382,6 +482,7 @@ export class RecallStore {
       };
     });
     if (mutated) {
+      this.#recordsMutated = true;
       this.#rewriteRecordsFile();
     }
     this.#stats = {
@@ -389,10 +490,12 @@ export class RecallStore {
       rawFramesPurged: this.#stats.rawFramesPurged + purgedFilesCount,
       lastPurgedAt: purgedAtIso,
     };
+    this.#metaMutated = true;
     this.#saveMeta();
   }
 
   deleteRecord(recordId: string): boolean {
+    this.#ensureRecordsLoadedSync();
     const index = this.#records.findIndex((item) => item.id === recordId);
     if (index < 0) return false;
     const [removed] = this.#records.splice(index, 1);
@@ -404,6 +507,8 @@ export class RecallStore {
       ...this.#stats,
       recordsIndexed: this.#records.length,
     };
+    this.#metaMutated = true;
+    this.#recordsMutated = true;
     this.#rewriteRecordsFile();
     this.#saveMeta();
     return true;
@@ -417,6 +522,7 @@ export class RecallStore {
     readonly deletedRecords: number;
     readonly deletedFiles: number;
   } {
+    this.#ensureRecordsLoadedSync();
     const kept: RecallRecord[] = [];
     let deletedRecords = 0;
     let deletedFiles = 0;
@@ -441,6 +547,8 @@ export class RecallStore {
         recordsIndexed: this.#records.length,
         rawFramesPurged: this.#stats.rawFramesPurged + deletedFiles,
       };
+      this.#metaMutated = true;
+      this.#recordsMutated = true;
       this.#rewriteRecordsFile();
       this.#saveMeta();
     }
@@ -456,6 +564,7 @@ export class RecallStore {
     readonly evictedRecordIds: readonly string[];
     readonly evictedFiles: number;
   } {
+    this.#ensureRecordsLoadedSync();
     if (!Number.isFinite(maxTotalBytes) || maxTotalBytes < 0) {
       return { evictedRecordIds: [], evictedFiles: 0 };
     }
@@ -537,6 +646,7 @@ export class RecallStore {
   }
 
   search(query: RecallSearchQuery = {}): RecallSearchResult {
+    this.#ensureRecordsLoadedSync();
     const rawQuery =
       typeof query.query === "string"
         ? query.query.slice(0, MAX_SEARCH_QUERY_CHARS)
@@ -659,6 +769,7 @@ export class RecallStore {
     readonly availableTags: readonly string[];
     readonly availableColors: readonly string[];
   } {
+    this.#ensureRecordsLoadedSync();
     const apps = new Set<string>();
     const tags = new Set<string>();
     const colors = new Set<string>();
@@ -681,6 +792,7 @@ export class RecallStore {
   getCurrentScreenContext(
     maxAgeMs: number = DEFAULT_CURRENT_CONTEXT_MAX_AGE_MS,
   ): CurrentScreenContext {
+    this.#ensureRecordsLoadedSync();
     const latest = this.#records[0];
     if (!latest) {
       return {
@@ -764,14 +876,19 @@ export class RecallStore {
     }
   }
 
-  #load(): void {
+  #ensureMetaLoadedSync(): void {
+    if (this.#metaLoaded) return;
+    this.#loadMetaSync();
+  }
+
+  #ensureRecordsLoadedSync(): void {
+    this.#ensureMetaLoadedSync();
+    if (this.#recordsLoaded) return;
+    this.#loadRecordsSync();
+  }
+
+  #applyLoadedMetaRaw(rawMeta: string): void {
     try {
-      this.#assertNotSymlink(this.#dataDir);
-      this.#assertNotSymlink(this.#metaFile);
-      const rawMeta = readBoundedRegularFileSync(
-        this.#metaFile,
-        MAX_META_FILE_BYTES,
-      );
       const parsed: unknown = JSON.parse(rawMeta);
       const validated = persistedMetaSchema.safeParse(parsed);
       if (validated.success) {
@@ -787,44 +904,119 @@ export class RecallStore {
     } catch {
       // Missing, oversized, symlinked, or tampered meta file starts from safe default-OFF settings.
     }
+  }
 
+  #applyLoadedRecordsRaw(rawNdjson: string): void {
+    const loaded: RecallRecord[] = [];
+    for (const line of rawNdjson.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        const validated = recallRecordSchema.safeParse(parsed);
+        if (validated.success) {
+          loaded.push(validated.data);
+        }
+      } catch {
+        // Skip partial/corrupt NDJSON line without discarding valid history.
+      }
+    }
+    loaded.sort(
+      (a, b) => Date.parse(b.captured_at) - Date.parse(a.captured_at),
+    );
+    this.#records = loaded.slice(0, this.#config.maxRecords);
+    this.#rebuildTokenIndex();
+    this.#stats = {
+      ...this.#stats,
+      recordsIndexed: this.#records.length,
+    };
+  }
+
+  #loadMetaSync(): void {
+    this.#metaLoaded = true;
     try {
+      this.#assertNotSymlink(this.#dataDir);
+      this.#assertNotSymlink(this.#metaFile);
+      const rawMeta = readBoundedRegularFileSync(
+        this.#metaFile,
+        MAX_META_FILE_BYTES,
+      );
+      this.#applyLoadedMetaRaw(rawMeta);
+    } catch {
+      // Missing, oversized, symlinked, or tampered meta file starts from safe default-OFF settings.
+    }
+  }
+
+  #loadRecordsSync(): void {
+    this.#recordsLoaded = true;
+    try {
+      this.#assertNotSymlink(this.#dataDir);
       this.#assertNotSymlink(this.#recordsFile);
       const rawNdjson = readBoundedRegularFileSync(
         this.#recordsFile,
         MAX_RECORDS_FILE_BYTES,
       );
-      const loaded: RecallRecord[] = [];
-      for (const line of rawNdjson.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        try {
-          const parsed: unknown = JSON.parse(trimmed);
-          const validated = recallRecordSchema.safeParse(parsed);
-          if (validated.success) {
-            loaded.push(validated.data);
-          }
-        } catch {
-          // Skip partial/corrupt NDJSON line without discarding valid history.
-        }
-      }
-      loaded.sort(
-        (a, b) => Date.parse(b.captured_at) - Date.parse(a.captured_at),
-      );
-      this.#records = loaded.slice(0, this.#config.maxRecords);
-      this.#rebuildTokenIndex();
-      this.#stats = {
-        ...this.#stats,
-        recordsIndexed: this.#records.length,
-      };
+      this.#applyLoadedRecordsRaw(rawNdjson);
     } catch {
       // No NDJSON file yet.
     }
   }
 
+  async #doLoadMetaAsync(): Promise<void> {
+    let rawMeta: string;
+    try {
+      await this.#assertNotSymlinkAsync(this.#dataDir);
+      await this.#assertNotSymlinkAsync(this.#metaFile);
+      rawMeta = await readBoundedRegularFileAsync(
+        this.#metaFile,
+        MAX_META_FILE_BYTES,
+      );
+    } catch {
+      this.#metaLoaded = true;
+      return;
+    }
+    if (this.#metaLoaded || this.#metaMutated) return;
+    this.#metaLoaded = true;
+    this.#applyLoadedMetaRaw(rawMeta);
+  }
+
+  async #doLoadRecordsAsync(): Promise<void> {
+    let rawNdjson: string;
+    try {
+      await this.#assertNotSymlinkAsync(this.#dataDir);
+      await this.#assertNotSymlinkAsync(this.#recordsFile);
+      rawNdjson = await readBoundedRegularFileAsync(
+        this.#recordsFile,
+        MAX_RECORDS_FILE_BYTES,
+      );
+    } catch {
+      this.#recordsLoaded = true;
+      return;
+    }
+    if (this.#recordsLoaded || this.#recordsMutated) return;
+    this.#recordsLoaded = true;
+    this.#applyLoadedRecordsRaw(rawNdjson);
+  }
+
   #assertNotSymlink(targetPath: string): void {
     try {
       const info = lstatSync(targetPath);
+      if (info.isSymbolicLink()) {
+        throw new LocalOnlySecurityError(
+          "PATH_OUTSIDE_ROOT",
+          targetPath,
+          "symlink rejected in Screen Recall storage",
+        );
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+  }
+
+  async #assertNotSymlinkAsync(targetPath: string): Promise<void> {
+    try {
+      const info = await fsp.lstat(targetPath);
       if (info.isSymbolicLink()) {
         throw new LocalOnlySecurityError(
           "PATH_OUTSIDE_ROOT",

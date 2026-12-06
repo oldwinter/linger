@@ -547,4 +547,109 @@ describe("TrayModule availability", () => {
 
     await host.stop("quit");
   });
+
+  it("rebuilds the tray context menu only once across 500 downloading bundle progress updates", async () => {
+    const bus = new EventBus();
+    const tray = new TrayModule({ quit: vi.fn() });
+    let bundleState:
+      | { readonly kind: "idle" }
+      | {
+          readonly kind: "downloading";
+          readonly version: string;
+          readonly changedModules: readonly ("web" | "backend")[];
+          readonly bytesDownloaded: number;
+          readonly bytesTotal: number;
+        }
+      | {
+          readonly kind: "staged";
+          readonly version: string;
+          readonly changedModules: readonly ("web" | "backend")[];
+        } = { kind: "idle" };
+    let orchestratorState:
+      | { readonly kind: "idle" }
+      | {
+          readonly kind: "ready";
+          readonly version: string;
+          readonly diff: {
+            readonly scope: "web" | "backend";
+            readonly action: "reload-web" | "restart-services";
+          };
+        } = { kind: "idle" };
+
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("ComputerDaemon"),
+          computerUseApps: () => [],
+        } as never,
+        {
+          ...stubModule("Status"),
+          current: () => ({
+            tone: "online",
+            label: "Online · Idle",
+            running: 0,
+          }),
+        } as never,
+        { ...stubModule("PowerGuard"), alwaysOn: () => false } as never,
+        stubModule("Enrollment"),
+        stubModule("QuickNote"),
+        { ...stubModule("Updater"), state: () => ({ kind: "idle" }) } as never,
+        {
+          ...stubModule("BundleUpdater"),
+          state: () => bundleState,
+          lastCheckSucceeded: () => true,
+        } as never,
+        {
+          ...stubModule("ReleaseOrchestrator"),
+          state: () => orchestratorState,
+        } as never,
+        { ...stubModule("Diagnostics"), uploadUrl: () => undefined } as never,
+        tray,
+      ],
+      { computerId: "computer-1" },
+      bus,
+    );
+
+    await host.start();
+    const mockTray = state.trays.at(-1)!;
+    // Clear initial startup refresh counts.
+    mockTray.setContextMenu.mockClear();
+    mockTray.setImage.mockClear();
+    mockTray.setToolTip.mockClear();
+
+    const totalBytes = 500 * 32_768;
+    for (let i = 0; i < 500; i += 1) {
+      bundleState = {
+        kind: "downloading",
+        version: "0.2.40",
+        changedModules: ["web"],
+        bytesDownloaded: (i + 1) * 32_768,
+        bytesTotal: totalBytes,
+      };
+      bus.emit("bundle.update_changed", "downloading");
+    }
+
+    // Native menu, icon, and tooltip must only refresh once on entering downloading.
+    expect(mockTray.setContextMenu).toHaveBeenCalledTimes(1);
+    expect(mockTray.setImage).toHaveBeenCalledTimes(1);
+    expect(mockTray.setToolTip).toHaveBeenCalledTimes(1);
+
+    // Transitioning out of downloading (e.g. staged -> ready) refreshes the menu again.
+    bundleState = {
+      kind: "staged",
+      version: "0.2.40",
+      changedModules: ["web"],
+    };
+    orchestratorState = {
+      kind: "ready",
+      version: "0.2.40",
+      diff: { scope: "web", action: "reload-web" },
+    };
+    bus.emit("bundle.update_changed", "staged");
+    expect(mockTray.setContextMenu).toHaveBeenCalledTimes(2);
+
+    await host.stop("quit");
+  });
 });

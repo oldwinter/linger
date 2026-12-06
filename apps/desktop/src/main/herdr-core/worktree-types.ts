@@ -150,7 +150,7 @@ export interface HerdrCoreWorktreePort {
     targetPath: string,
     relPath?: string | null,
     query?: string | null,
-  ): WorktreeServiceResult<WorktreeTreeResponse>;
+  ): Promise<WorktreeServiceResult<WorktreeTreeResponse>>;
   inspectFile(
     targetPath: string,
     relPath: string,

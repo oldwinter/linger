@@ -53,6 +53,7 @@ const MAX_TIMEOUT_MS = 2_147_483_647;
 export class AmbientSentinelModule implements Module {
   readonly name = "AmbientSentinel";
   readonly dependsOn = ["Config"] as const;
+  readonly startAfter = ["WindowManager"] as const;
 
   readonly #store: SentinelStore;
   readonly #classifier: AmbientClassifier;
@@ -74,6 +75,7 @@ export class AmbientSentinelModule implements Module {
     this.#store = new SentinelStore({
       filePath: options.storeFilePath,
       now: this.#now,
+      deferLoad: true,
     });
     this.#classifier =
       options.classifier ??
@@ -100,11 +102,15 @@ export class AmbientSentinelModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     await this.#serializeLifecycle(async () => {
+      if (ctx.signal?.aborted) return;
       this.#ctx = ctx;
       this.#stopping = false;
       this.#started = true;
+      await this.#store.loadAsync();
+      if (this.#stopping || !this.#started || ctx.signal?.aborted) return;
       this.#scheduleAutoResume();
       await this.#reconcileCollectors();
+      if (this.#stopping || !this.#started) return;
       ctx.log.info("sentinel.started", {
         enabled: this.#store.config().enabled,
         paused: this.#store.isPaused(),
@@ -145,6 +151,9 @@ export class AmbientSentinelModule implements Module {
     if (patch.localModelUrl !== undefined) {
       assertLoopbackUrl(patch.localModelUrl);
     }
+    if (!this.#store.isLoaded()) {
+      await this.#store.loadAsync();
+    }
     const updated = this.#store.updateConfig(patch);
     if (!updated.enabled) {
       this.#activeEvalAbort?.abort(new Error("Ambient Sentinel disabled"));
@@ -178,6 +187,9 @@ export class AmbientSentinelModule implements Module {
   }
 
   async pause(durationMs?: number): Promise<void> {
+    if (!this.#store.isLoaded()) {
+      await this.#store.loadAsync();
+    }
     this.#store.pause(durationMs);
     this.#activeEvalAbort?.abort(new Error("Ambient Sentinel paused"));
     this.#activeEvalAbort = undefined;
@@ -190,6 +202,9 @@ export class AmbientSentinelModule implements Module {
 
   async resume(): Promise<void> {
     this.#clearResumeTimer();
+    if (!this.#store.isLoaded()) {
+      await this.#store.loadAsync();
+    }
     this.#store.resume();
     if (this.#started && !this.#stopping) {
       await this.#serializeLifecycle(() => this.#reconcileCollectors());

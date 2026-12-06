@@ -46,6 +46,7 @@ const noopCapturer: ScreenCapturer = {
 export class ScreenRecallModule implements Module {
   readonly name = "ScreenRecall";
   readonly dependsOn = ["Config"] as const;
+  readonly startAfter = ["WindowManager"] as const;
 
   readonly #store: RecallStore;
   readonly #pipeline: CapturePipeline;
@@ -61,6 +62,7 @@ export class ScreenRecallModule implements Module {
     this.#store = new RecallStore({
       dataDir: options.dataDir,
       now: this.#now,
+      deferLoad: true,
     });
     this.#pipeline = new CapturePipeline({
       capturer: options.capturer ?? noopCapturer,
@@ -71,17 +73,25 @@ export class ScreenRecallModule implements Module {
   }
 
   async start(ctx: ModuleContext): Promise<void> {
+    if (ctx.signal?.aborted) return;
     this.#ctx = ctx;
     this.#started = true;
     this.#pipeline.resumePipeline();
-    this.purgeExpiredFrames();
+    await this.#store.loadMetaAsync();
+    if (!this.#started || ctx.signal?.aborted) return;
+    const config = this.#store.config();
+    if (config.enabled) {
+      await this.#store.loadRecordsAsync();
+      if (!this.#started || ctx.signal?.aborted) return;
+      this.purgeExpiredFrames();
+    }
     this.#scheduleAutoResume();
     this.#reconcileTimers();
     ctx.log.info("screen_recall.started", {
-      enabled: this.#store.config().enabled,
+      enabled: config.enabled,
       paused: this.#store.isPaused(),
-      retention_hours: this.#store.config().rawFrameRetentionHours,
-      records_indexed: this.#store.records().length,
+      retention_hours: config.rawFrameRetentionHours,
+      records_indexed: this.#store.stats().recordsIndexed,
     });
   }
 
@@ -241,6 +251,12 @@ export class ScreenRecallModule implements Module {
 
   async captureOnce(manual = false): Promise<CaptureTickOutcome> {
     try {
+      if (!this.#store.isMetaLoaded()) {
+        await this.#store.loadMetaAsync();
+      }
+      if (this.#store.config().enabled && !this.#store.isRecordsLoaded()) {
+        await this.#store.loadRecordsAsync();
+      }
       return await this.#pipeline.evaluateOnce(manual);
     } catch (error) {
       this.#ctx?.log.warn("screen_recall.capture_failed", {
@@ -276,12 +292,14 @@ export class ScreenRecallModule implements Module {
     this.#clearPurgeTimer();
     if (!this.#started) return;
 
-    this.#purgeTimer = setInterval(() => {
-      this.purgeExpiredFrames();
-    }, PURGE_SWEEP_INTERVAL_MS);
-    this.#purgeTimer.unref?.();
-
     const config = this.#store.config();
+    if (config.enabled || this.#store.stats().framesCaptured > 0) {
+      this.#purgeTimer = setInterval(() => {
+        this.purgeExpiredFrames();
+      }, PURGE_SWEEP_INTERVAL_MS);
+      this.#purgeTimer.unref?.();
+    }
+
     if (!config.enabled || this.#store.isPaused()) return;
 
     this.#pollTimer = setInterval(() => {

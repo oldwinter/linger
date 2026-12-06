@@ -25,6 +25,7 @@ import {
   mergeDesktopUpdateState,
   shellUpdateView,
   toTrayUpdateState,
+  trayUpdateSignature,
 } from "./update-state.js";
 import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
@@ -312,6 +313,7 @@ export class AppMenuModule implements Module {
   ];
   readonly #options: AppMenuOptions;
   #ctx: ModuleContext | undefined;
+  #lastUpdateSignature: string | undefined;
   readonly #unsubscribe: (() => void)[] = [];
 
   constructor(options: AppMenuOptions) {
@@ -320,12 +322,18 @@ export class AppMenuModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    this.#lastUpdateSignature = undefined;
     const platform = this.#options.platform ?? process.platform;
     if (platform !== "darwin" || this.#options.headless?.()) return;
+    const onBundleUpdateChanged = (): void => {
+      const update = this.#mergedUpdateState();
+      if (trayUpdateSignature(update) === this.#lastUpdateSignature) return;
+      this.#refresh(update);
+    };
     this.#unsubscribe.push(
       ctx.bus.on("language.changed", () => this.#refresh()),
       ctx.bus.on("update.changed", () => this.#refresh()),
-      ctx.bus.on("bundle.update_changed", () => this.#refresh()),
+      ctx.bus.on("bundle.update_changed", onBundleUpdateChanged),
       ctx.bus.on("shortcuts.changed", () => this.#refresh()),
       ctx.bus.on("power.changed", () => this.#refresh()),
       ctx.bus.on("computer.changed", () => this.#refresh()),
@@ -334,6 +342,7 @@ export class AppMenuModule implements Module {
   }
 
   async stop(): Promise<void> {
+    this.#lastUpdateSignature = undefined;
     for (const off of this.#unsubscribe.splice(0)) off();
   }
 
@@ -390,9 +399,11 @@ export class AppMenuModule implements Module {
     this.#navigate(ACTION_CENTER_NAVIGATE_PATH);
   }
 
-  #refresh(): void {
+  #refresh(precomputedUpdate?: TrayUpdateState): void {
     const ctx = this.#ctx;
     if (!ctx) return;
+    const update = precomputedUpdate ?? this.#mergedUpdateState();
+    this.#lastUpdateSignature = trayUpdateSignature(update);
     const t = ctx.get<LanguageModule>("Language").t;
     const updater = ctx.get<UpdaterModule>("Updater");
     const diagnostics = ctx.get<DiagnosticsModule>("Diagnostics");
@@ -404,7 +415,7 @@ export class AppMenuModule implements Module {
       diagnostics.uploadUrl() && this.#options.sendDiagnostics,
     );
     const template = buildMacAppMenuTemplate({
-      update: this.#mergedUpdateState(),
+      update,
       t,
       enrolled: Boolean(ctx.config.get().computerId),
       preventSleep: power?.alwaysOn() ?? false,

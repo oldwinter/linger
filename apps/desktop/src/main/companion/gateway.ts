@@ -60,7 +60,13 @@ export interface CompanionGatewayOptions {
   readonly pairRateLimitWindowMs?: number;
   readonly maxSsePerDevice?: number;
   readonly maxSseTotal?: number;
+  readonly maxConnections?: number;
+  readonly headersTimeoutMs?: number;
+  readonly requestTimeoutMs?: number;
+  readonly keepAliveTimeoutMs?: number;
+  readonly bodyReadTimeoutMs?: number;
   readonly upstreamHeaderTimeoutMs?: number;
+  readonly wsHandshakeTimeoutMs?: number;
   readonly stopTimeoutMs?: number;
 }
 
@@ -77,7 +83,13 @@ const DEFAULT_PAIR_RATE_LIMIT_MAX = 15;
 const DEFAULT_PAIR_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_MAX_SSE_PER_DEVICE = 4;
 const DEFAULT_MAX_SSE_TOTAL = 16;
+const DEFAULT_MAX_HTTP_CONNECTIONS = 256;
+const DEFAULT_HEADERS_TIMEOUT_MS = 10_000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
+const DEFAULT_BODY_READ_TIMEOUT_MS = 15_000;
 const DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 15_000;
+const DEFAULT_WS_HANDSHAKE_TIMEOUT_MS = 15_000;
 const DEFAULT_STOP_TIMEOUT_MS = 2_000;
 
 const STRIPPED_UPSTREAM_HEADERS = new Set([
@@ -514,54 +526,92 @@ function parseBearerToken(req: IncomingMessage): string | undefined {
   return match?.[1];
 }
 
-function readJsonBody(
-  req: IncomingMessage,
-  maxBytes: number,
-): Promise<
+export type ReadJsonBodyResult =
   | { readonly ok: true; readonly data: unknown }
   | {
       readonly ok: false;
       readonly status: number;
       readonly code: string;
       readonly message: string;
+      readonly closeConnection?: boolean;
+    };
+
+export function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  timeoutMs = DEFAULT_BODY_READ_TIMEOUT_MS,
+): Promise<ReadJsonBodyResult> {
+  const rawContentLength = req.headers["content-length"];
+  const lengthHeader = Array.isArray(rawContentLength)
+    ? rawContentLength[0]
+    : rawContentLength;
+  if (lengthHeader !== undefined) {
+    const trimmedLen = lengthHeader.trim();
+    if (/^\d+$/u.test(trimmedLen)) {
+      const declared = Number(trimmedLen);
+      if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+        req.pause();
+        return Promise.resolve({
+          ok: false,
+          status: 413,
+          code: "INVALID_REQUEST",
+          message: "Request body is too large.",
+          closeConnection: true,
+        });
+      }
     }
-> {
+  }
+
+  if (req.aborted || req.destroyed) {
+    return Promise.resolve({
+      ok: false,
+      status: 400,
+      code: "INVALID_REQUEST",
+      message: "Request body stream aborted.",
+      closeConnection: true,
+    });
+  }
+
   return new Promise((resolve) => {
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
+    let timer: NodeJS.Timeout | undefined;
 
-    const finish = (
-      result:
-        | { readonly ok: true; readonly data: unknown }
-        | {
-            readonly ok: false;
-            readonly status: number;
-            readonly code: string;
-            readonly message: string;
-          },
-    ): void => {
+    const finish = (result: ReadJsonBodyResult): void => {
       if (settled) return;
       settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      chunks.length = 0;
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+      req.off("close", onClose);
       resolve(result);
     };
 
-    req.on("data", (chunk: Buffer) => {
+    const onData = (chunk: Buffer): void => {
+      if (settled) return;
       total += chunk.length;
       if (total > maxBytes) {
-        req.resume();
+        req.pause();
         finish({
           ok: false,
           status: 413,
           code: "INVALID_REQUEST",
           message: "Request body is too large.",
+          closeConnection: true,
         });
         return;
       }
       chunks.push(chunk);
-    });
+    };
 
-    req.on("end", () => {
+    const onEnd = (): void => {
       const text = Buffer.concat(chunks).toString("utf8").trim();
       if (!text) {
         finish({
@@ -582,16 +632,59 @@ function readJsonBody(
           message: "Request body must be valid JSON.",
         });
       }
-    });
+    };
 
-    req.on("error", () => {
+    const onError = (): void => {
       finish({
         ok: false,
         status: 400,
         code: "INVALID_REQUEST",
         message: "Failed to read request body.",
+        closeConnection: true,
       });
-    });
+    };
+
+    const onAborted = (): void => {
+      finish({
+        ok: false,
+        status: 400,
+        code: "INVALID_REQUEST",
+        message: "Request body stream aborted.",
+        closeConnection: true,
+      });
+    };
+
+    const onClose = (): void => {
+      if (!settled) {
+        finish({
+          ok: false,
+          status: 400,
+          code: "INVALID_REQUEST",
+          message: "Request connection closed before body completed.",
+          closeConnection: true,
+        });
+      }
+    };
+
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => {
+        req.pause();
+        finish({
+          ok: false,
+          status: 408,
+          code: "REQUEST_TIMEOUT",
+          message: "Timed out reading request body.",
+          closeConnection: true,
+        });
+      }, timeoutMs);
+      timer.unref?.();
+    }
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
   });
 }
 
@@ -706,6 +799,10 @@ export class CompanionGateway {
     return this.#options.tlsMaterial?.fingerprint ?? "";
   }
 
+  activeConnectionsCount(): number {
+    return this.#connections.size;
+  }
+
   activeConnectionsForDevice(deviceId: string): {
     readonly total: number;
     readonly sse: number;
@@ -765,6 +862,16 @@ export class CompanionGateway {
           onRequest,
         )
       : http.createServer(onRequest);
+
+    server.headersTimeout =
+      this.#options.headersTimeoutMs ?? DEFAULT_HEADERS_TIMEOUT_MS;
+    server.requestTimeout =
+      this.#options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    server.keepAliveTimeout =
+      this.#options.keepAliveTimeoutMs ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+    server.maxHeadersCount = 100;
+    server.maxConnections =
+      this.#options.maxConnections ?? DEFAULT_MAX_HTTP_CONNECTIONS;
 
     server.on("connection", (socket) => {
       this.#sockets.add(socket);
@@ -939,7 +1046,7 @@ export class CompanionGateway {
 
     const query = new URLSearchParams(search);
     if (subAction === "tree") {
-      const result = listWorkspaceTree(
+      const result = await listWorkspaceTree(
         target,
         query.get("path"),
         query.get("q"),
@@ -958,7 +1065,11 @@ export class CompanionGateway {
         rawMax !== null && rawMax !== ""
           ? Number.parseInt(rawMax, 10)
           : undefined;
-      const result = readWorkspaceFile(target, query.get("path"), maxBytes);
+      const result = await readWorkspaceFile(
+        target,
+        query.get("path"),
+        maxBytes,
+      );
       if (!result.ok) {
         writeError(res, result.status, result.code, result.message);
         return;
@@ -1150,9 +1261,36 @@ export class CompanionGateway {
         );
         return;
       }
-      const bodyResult = await readJsonBody(req, MAX_JSON_BODY_BYTES);
+      const bodyResult = await readJsonBody(
+        req,
+        MAX_JSON_BODY_BYTES,
+        this.#options.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS,
+      );
       if (!bodyResult.ok) {
-        writeError(res, bodyResult.status, bodyResult.code, bodyResult.message);
+        if (bodyResult.closeConnection) {
+          const socket = req.socket;
+          if (!res.destroyed && !res.writableEnded) {
+            res.once("finish", () => {
+              if (socket && !socket.destroyed) socket.destroy();
+            });
+            writeError(
+              res,
+              bodyResult.status,
+              bodyResult.code,
+              bodyResult.message,
+              { connection: "close" },
+            );
+          } else if (socket && !socket.destroyed) {
+            socket.destroy();
+          }
+        } else {
+          writeError(
+            res,
+            bodyResult.status,
+            bodyResult.code,
+            bodyResult.message,
+          );
+        }
         return;
       }
       const outcome = await this.#options.pairing.pair(bodyResult.data);
@@ -1718,6 +1856,9 @@ export class CompanionGateway {
         rejectUpgrade(socket, 503, "Service Unavailable");
         return;
       }
+      if (socket.destroyed) {
+        return;
+      }
       const connId = this.#trackConnection({
         deviceId: device.device_id,
         kind: "ws",
@@ -1765,6 +1906,10 @@ export class CompanionGateway {
       upgrade: "websocket",
     });
 
+    if (socket.destroyed) {
+      return;
+    }
+
     const upstreamReq = requester({
       protocol: isHttps ? "https:" : "http:",
       hostname: target.hostname,
@@ -1776,27 +1921,77 @@ export class CompanionGateway {
     });
 
     let upstreamSocketRef: Duplex | undefined;
+    let handshakeTimer: NodeJS.Timeout | undefined;
+    let upgraded = false;
     let cleanedUp = false;
 
-    const connId = this.#trackConnection({
-      deviceId: device.device_id,
-      kind: "ws",
-      destroy: () => {
-        upstreamReq.destroy();
-        if (upstreamSocketRef && !upstreamSocketRef.destroyed) {
-          upstreamSocketRef.destroy();
-        }
-        if (!socket.destroyed) socket.destroy();
-      },
-    });
+    const clearHandshakeTimer = (): void => {
+      if (handshakeTimer) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = undefined;
+      }
+    };
 
     const cleanup = (): void => {
       if (cleanedUp) return;
       cleanedUp = true;
+      clearHandshakeTimer();
+      socket.off("end", onPreUpgradeEnd);
       this.#untrackConnection(connId);
     };
 
+    const teardown = (): void => {
+      cleanup();
+      if (!upstreamReq.destroyed) upstreamReq.destroy();
+      if (upstreamSocketRef && !upstreamSocketRef.destroyed) {
+        upstreamSocketRef.destroy();
+      }
+      if (!socket.destroyed) socket.destroy();
+    };
+
+    const onPreUpgradeEnd = (): void => teardown();
+
+    const connId = this.#trackConnection({
+      deviceId: device.device_id,
+      kind: "ws",
+      destroy: teardown,
+    });
+
+    // Attach client disconnect cleanup immediately after creating upstreamReq
+    // so disconnecting (FIN or RST) before the upstream 101 response tears down
+    // upstreamReq and removes connId from #connections without leaking.
+    // HTTP server sockets use allowHalfOpen=true, so a clean client FIN emits
+    // "end" before "close" until the server half is destroyed.
+    socket.once("close", teardown);
+    socket.once("end", onPreUpgradeEnd);
+    socket.once("error", teardown);
+
+    const handshakeTimeoutMs =
+      this.#options.wsHandshakeTimeoutMs ??
+      this.#options.upstreamHeaderTimeoutMs ??
+      DEFAULT_WS_HANDSHAKE_TIMEOUT_MS;
+    if (handshakeTimeoutMs > 0 && Number.isFinite(handshakeTimeoutMs)) {
+      handshakeTimer = setTimeout(() => {
+        if (cleanedUp || upgraded) return;
+        cleanup();
+        if (!upstreamReq.destroyed) upstreamReq.destroy();
+        if (upstreamSocketRef && !upstreamSocketRef.destroyed) {
+          upstreamSocketRef.destroy();
+        }
+        rejectUpgrade(socket, 504, "Gateway Timeout");
+      }, handshakeTimeoutMs);
+      handshakeTimer.unref?.();
+    }
+
     upstreamReq.on("upgrade", (reply, upstreamSocket, upstreamHead) => {
+      clearHandshakeTimer();
+      socket.off("end", onPreUpgradeEnd);
+      if (cleanedUp || socket.destroyed) {
+        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+        teardown();
+        return;
+      }
+      upgraded = true;
       upstreamSocketRef = upstreamSocket;
       const lines = [
         `HTTP/1.1 101 ${reply.statusMessage || "Switching Protocols"}`,
@@ -1814,19 +2009,14 @@ export class CompanionGateway {
       upstreamSocket.pipe(socket);
       socket.pipe(upstreamSocket);
 
-      const teardown = (): void => {
-        cleanup();
-        if (!upstreamSocket.destroyed) upstreamSocket.destroy();
-        if (!socket.destroyed) socket.destroy();
-      };
-      upstreamSocket.on("close", teardown);
-      upstreamSocket.on("error", teardown);
-      socket.on("close", teardown);
-      socket.on("error", teardown);
+      upstreamSocket.once("close", teardown);
+      upstreamSocket.once("error", teardown);
     });
 
     upstreamReq.on("response", (reply) => {
+      clearHandshakeTimer();
       reply.resume();
+      if (cleanedUp) return;
       cleanup();
       rejectUpgrade(
         socket,
@@ -1836,6 +2026,8 @@ export class CompanionGateway {
     });
 
     upstreamReq.on("error", (error) => {
+      clearHandshakeTimer();
+      if (cleanedUp) return;
       cleanup();
       rejectUpgrade(socket, 502, "Bad Gateway");
       this.#options.log?.warn("companion.ws_proxy_error", {
@@ -1844,11 +2036,9 @@ export class CompanionGateway {
       });
     });
 
-    socket.on("error", () => {
-      cleanup();
-      upstreamReq.destroy();
-      if (upstreamSocketRef && !upstreamSocketRef.destroyed) {
-        upstreamSocketRef.destroy();
+    upstreamReq.once("close", () => {
+      if (!upgraded && !cleanedUp) {
+        teardown();
       }
     });
 

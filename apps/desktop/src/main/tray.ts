@@ -53,6 +53,7 @@ import {
   mergeDesktopUpdateState,
   shellUpdateView,
   toTrayUpdateState,
+  trayUpdateSignature,
 } from "./update-state.js";
 import type { UpdaterModule } from "./updater.js";
 import type { WindowManagerModule } from "./window-manager.js";
@@ -140,6 +141,7 @@ export class TrayModule implements Module, DesktopTrayHost {
   #tray: Tray | undefined;
   #unreadCount = 0;
   #lastTitle: string | undefined;
+  #lastUpdateSignature: string | undefined;
   #started = false;
   #frame = 0;
   #animation: NodeJS.Timeout | undefined;
@@ -155,6 +157,7 @@ export class TrayModule implements Module, DesktopTrayHost {
     this.#ctx = ctx;
     this.#started = false;
     this.#lastTitle = undefined;
+    this.#lastUpdateSignature = undefined;
     try {
       if (headlessDisplay()) throw new Error("No display");
       this.#tray = new Tray(this.#icon());
@@ -170,12 +173,17 @@ export class TrayModule implements Module, DesktopTrayHost {
       if (this.#computerUseApps().length > 0) this.#refresh();
     };
     nativeTheme.on("updated", onThemeUpdated);
+    const onBundleUpdateChanged = (): void => {
+      const update = this.#mergedUpdateState();
+      if (trayUpdateSignature(update) === this.#lastUpdateSignature) return;
+      this.#refresh(update);
+    };
     this.#unsubscribe.push(
       ctx.bus.on("status.changed", () => this.#refresh()),
       ctx.bus.on("computer_use.changed", () => this.#refresh()),
       ctx.bus.on("power.changed", () => this.#refresh()),
       ctx.bus.on("update.changed", () => this.#refresh()),
-      ctx.bus.on("bundle.update_changed", () => this.#refresh()),
+      ctx.bus.on("bundle.update_changed", onBundleUpdateChanged),
       ctx.bus.on("hud-island.changed", () => this.#refresh()),
       ctx.bus.on("language.changed", () => this.#refresh()),
       () => {
@@ -198,6 +206,7 @@ export class TrayModule implements Module, DesktopTrayHost {
     }
     this.#frame = 0;
     this.#lastTitle = undefined;
+    this.#lastUpdateSignature = undefined;
     this.#tray?.destroy();
     this.#tray = undefined;
     this.#icons.clear();
@@ -276,7 +285,9 @@ export class TrayModule implements Module, DesktopTrayHost {
     return this.#computerUseBadge;
   }
 
-  #refresh(): void {
+  #refresh(precomputedUpdate?: TrayUpdateState): void {
+    const update = precomputedUpdate ?? this.#mergedUpdateState();
+    this.#lastUpdateSignature = trayUpdateSignature(update);
     const tone = this.#status().tone;
     const computerUseActive = this.#computerUseApps().length > 0;
     const animate =
@@ -296,7 +307,7 @@ export class TrayModule implements Module, DesktopTrayHost {
     this.#tray.setImage(this.#icon());
     this.#applyTitle();
     this.#applyToolTip();
-    this.#tray.setContextMenu(this.#menu());
+    this.#tray.setContextMenu(this.#menu(update));
   }
 
   get #t() {
@@ -347,11 +358,11 @@ export class TrayModule implements Module, DesktopTrayHost {
     );
   }
 
-  #menu(): Menu {
+  #menu(precomputedUpdate?: TrayUpdateState): Menu {
     const power = this.#ctx!.get<PowerGuardModule>("PowerGuard");
     const hudIsland = this.#optional<HudIslandModule>("HudIsland");
     const status = this.#status();
-    const update = this.#mergedUpdateState();
+    const update = precomputedUpdate ?? this.#mergedUpdateState();
     const items = trayMenu(
       {
         status,
