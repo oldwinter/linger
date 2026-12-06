@@ -362,7 +362,13 @@ from the saved choice keeps the saved source (`local`, `subscription`, or
 `subscription`. The installer reads `model-source.json` (`readByokEnvironment`)
 and delegates all writes (including `--<runtime>-path` and `--bundled-pi-path`
 filtering) solely to the Go Daemon CLI (`linger-computer-daemon model-source
-apply`), with zero TypeScript post-write. `prepareLocalModels`
+apply`), with zero TypeScript post-write. Across `checkByokEndpoint`,
+`listByokModels`, `prepareByokRuntime`, `applyNativeSource`, and
+`mountSavedByokSource`, structured JSON errors on stdout take precedence over
+`stderr`; when stdout carries no structured error, `byok-source.ts` delegates
+to the shared bounded, control-stripped, secret-redacted stderr parser in
+`localmodels-failure.ts` and normalizes runtime-state ownership refusals to
+`LOCALMODELS_STATE_OWNER_UNSAFE` with recovery guidance. `prepareLocalModels`
 (`local-models.ts`) plans from the library document returned by
 `linger-computer-daemon localmodels setup-inspect` on explicit
 setup/approval/replan (not cold resume), honoring an explicit setup
