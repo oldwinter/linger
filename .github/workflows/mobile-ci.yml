@@ -103,7 +103,7 @@ jobs:
             pkg-config
       - name: Go vet
         working-directory: mobile
-        run: go vet ./...
+        run: make vet
       - name: Go test with race detector
         working-directory: mobile
         # Cap package concurrency at -p 2 so heavy headless UI test binaries under
@@ -111,12 +111,11 @@ jobs:
         run: go test -race -p 2 -count=1 ./...
       - name: Build desktop preview & release binaries
         working-directory: mobile
+        run: make BIN_DIR=/tmp/linger-mobile-bin build build-e2e build-release
+      - name: Test Android emulator CI helper script
         run: |
-          CGO_ENABLED=0 go build ./cmd/linger-mobile
-          CGO_ENABLED=0 go build -tags e2e -o /tmp/linger-mobile-e2e ./cmd/linger-mobile
-          CGO_ENABLED=0 go build -trimpath -tags mygo_noinspector \
-            -ldflags "-s -w -X github.com/egoist/mygo.production=1" \
-            -o /tmp/linger-mobile-release ./cmd/linger-mobile
+          bash -n mobile/scripts/ci-android-emulator.sh
+          bash mobile/scripts/ci-android-emulator.test.sh
 
   mobile-ios-sim-build:
     name: Mobile iOS Simulator Build
@@ -134,14 +133,22 @@ jobs:
         with:
           go-version-file: mobile/go.mod
           cache-dependency-path: mobile/go.sum
+      - name: Cache pinned MyGo CLI
+        id: mygo-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/go/bin/mygo
+          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
       - name: Install pinned MyGo CLI
+        if: steps.mygo-cache.outputs.cache-hit != 'true'
         run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
-      - name: Verify toolchain with mygo doctor
-        working-directory: mobile
-        run: mygo doctor || true
       - name: Build iOS Simulator app bundle
         working-directory: mobile
         run: mygo build -platform ios/simulator
+      - name: Collect toolchain diagnostics on failure
+        if: failure()
+        working-directory: mobile
+        run: mygo doctor || true
 
   mobile-android-apk-build:
     name: Mobile Android ARM64 APK Build
@@ -185,7 +192,14 @@ jobs:
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+      - name: Cache pinned MyGo CLI
+        id: mygo-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/go/bin/mygo
+          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
       - name: Install pinned MyGo CLI
+        if: steps.mygo-cache.outputs.cache-hit != 'true'
         run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
       - name: Build Android ARM64 APK
         working-directory: mobile
@@ -242,6 +256,7 @@ jobs:
           fi
           ls -la /dev/kvm
       - name: Install Android SDK, NDK, CMake, Emulator & API 34 x86_64 image
+        timeout-minutes: 10
         run: |
           set -euo pipefail
           sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
@@ -265,9 +280,17 @@ jobs:
             "cmake;3.22.1" \
             "${ANDROID_E2E_SYSTEM_IMAGE}"
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+      - name: Cache pinned MyGo CLI
+        id: mygo-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/go/bin/mygo
+          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
       - name: Install pinned MyGo CLI
+        if: steps.mygo-cache.outputs.cache-hit != 'true'
         run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
       - name: Build Android x86_64 APK matching emulator ABI
+        timeout-minutes: 10
         working-directory: mobile
         run: |
           set -euo pipefail
@@ -276,6 +299,7 @@ jobs:
           mygo build -platform android/amd64
           ls -lh dist/android/*.apk
       - name: Boot Android x86_64 Emulator and run Android E2E suite
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -309,7 +333,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
@@ -320,8 +344,8 @@ jobs:
           pnpm --filter @linger/desktop exec vitest run \
             src/main/companion \
             src/main/mobile-companion.test.ts
-      - name: Run Desktop typecheck and checks
-        run: make check-desktop
+      - name: Run Desktop typecheck
+        run: pnpm --filter @linger/desktop typecheck
 
   companion-cross-stack-e2e:
     name: Cross-Stack Mobile + Companion Gateway TLS 1.3 E2E

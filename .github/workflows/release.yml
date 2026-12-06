@@ -97,47 +97,115 @@ jobs:
           retention-days: 1
 
   build:
+    name: build (darwin-arm64)
     needs: [prepare, build-macos-window-share]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read
       packages: read
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [darwin-arm64, linux-x64]
-        include:
-          - target: darwin-arm64
-            docker_image: dmgtool
-          - target: linux-x64
-            docker_image: ""
     env:
       DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_OUT: ${{ github.workspace }}/.linger-runtime/desktop-release
       LINGER_NATIVE_POSTGRES_DIR: ${{ github.workspace }}/.linger-runtime/native-deps
     steps:
       - uses: actions/checkout@v7
+      - name: Configure external download timeouts and retries
+        run: |
+          set -euo pipefail
+          guards="$RUNNER_TEMP/download-guards"
+          mkdir -p "$guards"
+          cat >"$guards/.curlrc" <<'EOF'
+          connect-timeout = 30
+          max-time = 600
+          speed-time = 60
+          speed-limit = 1024
+          retry = 3
+          retry-delay = 5
+          retry-connrefused
+          EOF
+          cat >"$guards/sitecustomize.py" <<'EOF'
+          import os
+          import socket
+
+          try:
+              _timeout = float(os.environ.get("LINGER_DOWNLOAD_SOCKET_TIMEOUT", "60"))
+              if _timeout > 0:
+                  socket.setdefaulttimeout(_timeout)
+          except Exception:
+              pass
+          EOF
+          echo "CURL_HOME=$guards" >>"$GITHUB_ENV"
+          echo "PYTHONPATH=$guards${PYTHONPATH:+:$PYTHONPATH}" >>"$GITHUB_ENV"
       - uses: actions/download-artifact@v8
-        if: matrix.target == 'darwin-arm64'
         with:
           name: linger-window-share
           path: ${{ runner.temp }}/window-share
           skip-decompress: true
       - name: Mark macOS window-share helper executable
-        if: matrix.target == 'darwin-arm64'
         run: chmod 0755 "${{ runner.temp }}/window-share/linger-window-share"
       - uses: ./.github/actions/desktop-build
         with:
-          target: ${{ matrix.target }}
-          docker-image: ${{ matrix.docker_image }}
+          target: darwin-arm64
+          docker-image: dmgtool
           require-macos-signing: "false"
-          macos-window-share-bin: ${{ matrix.target == 'darwin-arm64' && format('{0}/window-share/linger-window-share', runner.temp) || '' }}
+          macos-window-share-bin: ${{ runner.temp }}/window-share/linger-window-share
           ghcr-token: ${{ github.token }}
           diagnostics-upload-url: ${{ secrets.LINGER_DIAGNOSTICS_UPLOAD_URL }}
           macos-developer-id-p12-base64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
           macos-developer-id-password: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
           macos-notary-key-json: ${{ secrets.MACOS_NOTARY_KEY_JSON }}
+
+  # Split from the darwin-arm64 build so linux-x64 starts immediately after
+  # prepare instead of waiting on the macOS ScreenCaptureKit helper runner.
+  build-linux:
+    name: build (linux-x64)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    env:
+      DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_OUT: ${{ github.workspace }}/.linger-runtime/desktop-release
+      LINGER_NATIVE_POSTGRES_DIR: ${{ github.workspace }}/.linger-runtime/native-deps
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure external download timeouts and retries
+        run: |
+          set -euo pipefail
+          guards="$RUNNER_TEMP/download-guards"
+          mkdir -p "$guards"
+          cat >"$guards/.curlrc" <<'EOF'
+          connect-timeout = 30
+          max-time = 600
+          speed-time = 60
+          speed-limit = 1024
+          retry = 3
+          retry-delay = 5
+          retry-connrefused
+          EOF
+          cat >"$guards/sitecustomize.py" <<'EOF'
+          import os
+          import socket
+
+          try:
+              _timeout = float(os.environ.get("LINGER_DOWNLOAD_SOCKET_TIMEOUT", "60"))
+              if _timeout > 0:
+                  socket.setdefaulttimeout(_timeout)
+          except Exception:
+              pass
+          EOF
+          echo "CURL_HOME=$guards" >>"$GITHUB_ENV"
+          echo "PYTHONPATH=$guards${PYTHONPATH:+:$PYTHONPATH}" >>"$GITHUB_ENV"
+      - uses: ./.github/actions/desktop-build
+        with:
+          target: linux-x64
+          docker-image: ""
+          require-macos-signing: "false"
+          ghcr-token: ${{ github.token }}
+          diagnostics-upload-url: ${{ secrets.LINGER_DIAGNOSTICS_UPLOAD_URL }}
 
   build-win32:
     name: build (win32-x64)
@@ -153,6 +221,33 @@ jobs:
       LINGER_NATIVE_POSTGRES_DIR: ${{ github.workspace }}/.linger-runtime/native-deps
     steps:
       - uses: actions/checkout@v7
+      - name: Configure external download timeouts and retries
+        run: |
+          set -euo pipefail
+          guards="$RUNNER_TEMP/download-guards"
+          mkdir -p "$guards"
+          cat >"$guards/.curlrc" <<'EOF'
+          connect-timeout = 30
+          max-time = 600
+          speed-time = 60
+          speed-limit = 1024
+          retry = 3
+          retry-delay = 5
+          retry-connrefused
+          EOF
+          cat >"$guards/sitecustomize.py" <<'EOF'
+          import os
+          import socket
+
+          try:
+              _timeout = float(os.environ.get("LINGER_DOWNLOAD_SOCKET_TIMEOUT", "60"))
+              if _timeout > 0:
+                  socket.setdefaulttimeout(_timeout)
+          except Exception:
+              pass
+          EOF
+          echo "CURL_HOME=$guards" >>"$GITHUB_ENV"
+          echo "PYTHONPATH=$guards${PYTHONPATH:+:$PYTHONPATH}" >>"$GITHUB_ENV"
       - uses: ./.github/actions/desktop-build
         with:
           target: win32-x64
@@ -218,6 +313,7 @@ jobs:
             mobile-gradle-${{ runner.os }}-${{ env.MYGO_VERSION }}-
             mobile-gradle-${{ runner.os }}-
       - name: Install Android SDK platform, build-tools, NDK & CMake
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
@@ -234,9 +330,17 @@ jobs:
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.2.12479018" >>"$GITHUB_ENV"
+      - name: Cache pinned MyGo CLI
+        id: mygo-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/go/bin/mygo
+          key: mygo-${{ runner.os }}-${{ runner.arch }}-${{ env.MYGO_VERSION }}
       - name: Install pinned MyGo CLI
+        if: steps.mygo-cache.outputs.cache-hit != 'true'
         run: go install "github.com/egoist/mygo/cmd/mygo@${MYGO_VERSION}"
       - name: Build Android ARM64 APK
+        timeout-minutes: 30
         working-directory: mobile
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -292,7 +396,8 @@ jobs:
           retention-days: 7
 
   release:
-    needs: [prepare, build, build-win32, windows-smoke, build-android]
+    needs:
+      [prepare, build, build-linux, build-win32, windows-smoke, build-android]
     if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -340,6 +445,7 @@ jobs:
       # prune staging artifacts for this run and any prior completed attempts
       # of the same release to avoid exhausting the Actions storage quota.
       - name: Prune published staging artifacts
+        timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
@@ -356,14 +462,14 @@ jobs:
             local artifact_id
             while IFS= read -r artifact_id; do
               [ -n "$artifact_id" ] || continue
-              if gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null; then
+              if timeout 30s gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" >/dev/null; then
                 deleted=$((deleted + 1))
               else
                 echo "::warning::Failed to delete staging artifact $artifact_id from run $target_run_id"
               fi
             done < <(
               (
-                gh api --paginate \
+                timeout 30s gh api --paginate \
                   "repos/$GITHUB_REPOSITORY/actions/runs/$target_run_id/artifacts?per_page=100" \
                   | jq -r --arg prefix "$match_prefix" '
                       .artifacts[]?
@@ -389,7 +495,7 @@ jobs:
           prune_run_artifacts "$RUN_ID"
 
           workflow_id="$(
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
+            timeout 30s gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" \
               | jq -r '.workflow_id // empty' \
               || true
           )"
@@ -406,7 +512,7 @@ jobs:
               pruned_runs+="$prior_run_id "
             done < <(
               (
-                gh api -X GET \
+                timeout 30s gh api -X GET \
                   -f branch="$RELEASE_TAG" \
                   -f status=completed \
                   -f per_page=20 \
@@ -425,7 +531,7 @@ jobs:
             prune_run_artifacts "$prior_run_id" "LingerX-${RELEASE_VERSION}-"
           done < <(
             (
-              gh api -X GET \
+              timeout 30s gh api -X GET \
                 -f status=completed \
                 -f per_page=20 \
                 "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id/runs" \
