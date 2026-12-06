@@ -7,29 +7,30 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/composio"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/feishu"
 )
 
-// The pinned session lock covers status, identity, and the resulting product
-// mutation. Provider calls share one 30s deadline; Gmail attempts do not retry.
-// A failed attempt is retried by its River job, so the attempt count alone sets
-// the backoff.
+// connectionCheck serializes concurrent in-process status/identity checks per
+// upstream without holding a PostgreSQL connection across external HTTP/RPC
+// I/O or nested pool queries. Provider calls share one 30s deadline; Gmail
+// attempts do not retry. A failed attempt is retried by its River job, so the
+// attempt count alone sets the backoff.
 type connectionCheck struct {
-	service    *Service
-	connection Connection
-	session    *pgxpool.Conn
-	lockKey    string
-	cancel     context.CancelFunc
-	attempt    int
-	failure    error
-	retryDelay time.Duration
-	phase      string
-	retryAt    time.Time
+	service     *Service
+	connection  Connection
+	lockKey     string
+	releaseOnce sync.Once
+	cancel      context.CancelFunc
+	attempt     int
+	failure     error
+	retryDelay  time.Duration
+	phase       string
+	retryAt     time.Time
 	// hourlyRetryFloor applies the Connection status-check hourly wait. Reauthorization
 	// checks leave it off so a connect link can still complete.
 	hourlyRetryFloor bool
@@ -43,32 +44,39 @@ type connectionCheckDeferred struct{ until time.Time }
 func (e *connectionCheckDeferred) Error() string        { return "external connection check deferred" }
 func (e *connectionCheckDeferred) Is(target error) bool { return target == pgx.ErrNoRows }
 
-// beginConnectionCheck takes the per-upstream lock. A busy upstream defers the
-// check by a minute; attempt is the River attempt that owns this check.
+// beginConnectionCheck claims the per-upstream in-process check slot without
+// pinning a database connection. A busy upstream defers the check by a minute;
+// attempt is the River attempt that owns this check.
 func (s *Service) beginConnectionCheck(ctx context.Context, connection Connection, attempt int) (context.Context, *connectionCheck, error) {
-	session, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return ctx, nil, err
-	}
-	check := &connectionCheck{service: s, connection: connection, session: session, lockKey: "external-connection-check:" + connection.UpstreamConnectionID, attempt: attempt}
-	var locked bool
-	if err = session.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1,0))`, check.lockKey).Scan(&locked); err != nil {
-		// Cancellation can hide a successful lock acquisition. Do not return
-		// that session to the pool with unknown advisory-lock ownership.
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = session.Hijack().Close(closeCtx)
-		return ctx, nil, err
-	}
-	if !locked {
-		session.Release()
+	lockKey := connection.UpstreamConnectionID
+	if !s.tryClaimConnectionCheck(lockKey) {
 		return ctx, nil, &connectionCheckDeferred{until: time.Now().Add(time.Minute)}
 	}
+	check := &connectionCheck{service: s, connection: connection, lockKey: lockKey, attempt: attempt}
 	ctx, check.cancel = context.WithTimeout(ctx, 30*time.Second)
 	if connection.Provider == "gmail" {
 		ctx, _ = composio.WithProviderAttemptBudget(ctx, 2)
 	}
 	return ctx, check, nil
+}
+
+func (s *Service) tryClaimConnectionCheck(upstreamID string) bool {
+	s.connectionChecksMu.Lock()
+	defer s.connectionChecksMu.Unlock()
+	if s.connectionChecks == nil {
+		s.connectionChecks = make(map[string]struct{})
+	}
+	if _, busy := s.connectionChecks[upstreamID]; busy {
+		return false
+	}
+	s.connectionChecks[upstreamID] = struct{}{}
+	return true
+}
+
+func (s *Service) releaseConnectionCheck(upstreamID string) {
+	s.connectionChecksMu.Lock()
+	delete(s.connectionChecks, upstreamID)
+	s.connectionChecksMu.Unlock()
 }
 
 const (
@@ -186,17 +194,12 @@ func connectionCheckResult(previous error, failure *connectionCheckFailure) erro
 }
 
 func (check *connectionCheck) release() {
-	if check.session == nil {
+	if check == nil || check.service == nil || check.lockKey == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	var unlocked bool
-	if err := check.session.QueryRow(ctx, `SELECT pg_advisory_unlock(hashtextextended($1,0))`, check.lockKey).Scan(&unlocked); err != nil || !unlocked {
-		_ = check.session.Hijack().Close(ctx)
-		return
-	}
-	check.session.Release()
+	check.releaseOnce.Do(func() {
+		check.service.releaseConnectionCheck(check.lockKey)
+	})
 }
 
 type connectionCheckFailure struct {

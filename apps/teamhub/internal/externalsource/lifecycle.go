@@ -171,9 +171,9 @@ func (s *Service) reconcileConnectionJob(ctx context.Context, connectionID strin
 	check.hourlyRetryFloor = true
 	check.firstAttempt = firstAttempt
 	defer check.finish(&resultErr)
-	// A preceding replica may have completed after our due-row snapshot.
+	// A preceding attempt may have completed after our due-row snapshot.
 	var stillDue bool
-	if err = check.session.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM external_connections WHERE id=$1 AND revision=$2 AND upstream_connection_id=$3 AND status=$4 AND next_status_check_at<=now())`, connection.ID, connection.Revision, connection.UpstreamConnectionID, connection.Status).Scan(&stillDue); err != nil {
+	if err = s.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM external_connections WHERE id=$1 AND revision=$2 AND upstream_connection_id=$3 AND status=$4 AND next_status_check_at<=now())`, connection.ID, connection.Revision, connection.UpstreamConnectionID, connection.Status).Scan(&stillDue); err != nil {
 		return err
 	}
 	if !stillDue {
@@ -181,6 +181,7 @@ func (s *Service) reconcileConnectionJob(ctx context.Context, connectionID strin
 	}
 	// A rejected duplicate's upstream is already being revoked.
 	if linkExpired && connection.StatusErrorCode == "duplicate_remote_principal" {
+		check.release()
 		return s.abandonConnectionAttempt(ctx, connection)
 	}
 
@@ -194,11 +195,13 @@ func (s *Service) reconcileConnectionJob(ctx context.Context, connectionID strin
 			"status", string(status),
 			"reason", string(report.Reason),
 			"upstream_gone", err != nil && upstreamGone(err))
+		check.release()
 		return s.abandonConnectionAttempt(ctx, connection)
 	}
 	if err != nil {
 		code, _, failConnection := connectionStatusFailurePolicy(err, firstAttempt)
 		if failConnection {
+			check.release()
 			nextCheck := terminalConnectionFailureNextCheck(time.Now().UTC(), firstAttempt, connection.ConnectExpiresAt)
 			if mutationErr := s.commitAccountExternalConnectionsMutation(ctx, connection.AccountID, func(tx pgx.Tx) (bool, error) {
 				result, updateErr := tx.Exec(ctx, `UPDATE external_connections SET status='failed',connect_url=NULL,status_checked_at=now(),status_error_code=$3,status_check_requested_at=NULL,next_status_check_at=$4,updated_at=now() WHERE id=$1 AND revision=$2 AND status NOT IN ('disconnecting','revoke_pending','revoked')`, connection.ID, connection.Revision, code, nextCheck)
@@ -218,6 +221,7 @@ func (s *Service) reconcileConnectionJob(ctx context.Context, connectionID strin
 			return nil
 		}
 		delay := check.failed("connection_status", err)
+		check.release()
 		if mutationErr := s.commitAccountExternalConnectionsMutation(ctx, connection.AccountID, func(tx pgx.Tx) (bool, error) {
 			result, updateErr := tx.Exec(ctx, `UPDATE external_connections SET status_error_code=$3,next_status_check_at=now()+$4::interval,status_check_requested_at=NULL,updated_at=now() WHERE id=$1 AND revision=$2`, connection.ID, connection.Revision, code, durationInterval(delay))
 			return updateErr == nil && result.RowsAffected() == 1 && (connection.StatusErrorCode != code || connection.StatusCheckRequestedAt != nil), updateErr
@@ -231,6 +235,7 @@ func (s *Service) reconcileConnectionJob(ctx context.Context, connectionID strin
 	if identifyErr != nil {
 		errorCode, _, failConnection := connectionIdentityFailurePolicy(connection.Provider, identifyErr)
 		retryAfter := check.failed("identity_refresh", identifyErr)
+		check.release()
 		updateErr := s.commitAccountExternalConnectionsMutation(ctx, connection.AccountID, func(tx pgx.Tx) (bool, error) {
 			query := `UPDATE external_connections SET status_checked_at=now(),status_error_code=$3,status_check_requested_at=NULL,next_status_check_at=now()+$4::interval,updated_at=now() WHERE id=$1 AND revision=$2 AND status NOT IN ('disconnecting','revoke_pending','revoked')`
 			if failConnection {
@@ -252,6 +257,7 @@ func (s *Service) reconcileConnectionJob(ctx context.Context, connectionID strin
 		}
 		return identifyErr
 	}
+	check.release()
 	if outcome, duplicateErr := s.reconcileDuplicateConnection(ctx, connection, status, connectionIdentity{Label: identityLabel, PrincipalKey: principal, RemoteTeamID: teamID, RemoteTeamName: teamName, UserID: userID}); duplicateErr != nil || outcome != duplicateConnectionNone {
 		return duplicateErr
 	}

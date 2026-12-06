@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -94,14 +95,15 @@ func (s *Service) voiceLiveRoomProgress(ctx context.Context, session voicelive.S
 const voiceLiveDocumentLockWait = 30 * time.Second
 
 // executeVoiceLiveToolInTurn runs calls that name the same Document one at a
-// time, in every TeamHub process: the model often calls several tools on one
-// Document at once (an edit beside a rename, two attachments), and each
-// would otherwise find the Document moved under it.
+// time: the model often calls several tools on one Document at once (an edit
+// beside a rename, two attachments), and each would otherwise find the Document
+// moved under it.
 func (s *Service) executeVoiceLiveToolInTurn(ctx context.Context, session voicelive.Session, request teamhubinternal.VoiceLiveToolCall) (string, error) {
 	var target struct {
 		DocumentID string `json:"document_id"`
 	}
 	_ = json.Unmarshal([]byte(request.Arguments), &target)
+	target.DocumentID = strings.TrimSpace(target.DocumentID)
 	output, err := s.executeVoiceLiveToolOn(ctx, session, request, target.DocumentID)
 	// A Document the call worked on keeps its email draft ready to send.
 	var result struct {
@@ -116,23 +118,62 @@ func (s *Service) executeVoiceLiveToolInTurn(ctx context.Context, session voicel
 	return output, err
 }
 
-// executeVoiceLiveToolOn runs one call, holding documentID's lock if any.
+// executeVoiceLiveToolOn runs one call, holding documentID's in-process lock
+// if any. Serialization happens in memory rather than on a database transaction
+// so tool calls that perform nested queries or long-running RPC/HTTP work never
+// pin or self-deadlock the connection pool.
 func (s *Service) executeVoiceLiveToolOn(ctx context.Context, session voicelive.Session, request teamhubinternal.VoiceLiveToolCall, documentID string) (string, error) {
 	if documentID == "" {
 		return s.executeVoiceLiveTool(ctx, session, request)
 	}
-	tx, err := s.pool.Begin(ctx)
+	unlock, err := s.acquireVoiceLiveDocumentLock(ctx, documentID)
 	if err != nil {
 		return "", err
 	}
-	// The transaction holds the lock and nothing else; ending it releases it.
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer unlock()
+	return s.executeVoiceLiveTool(ctx, session, request)
+}
+
+func (s *Service) acquireVoiceLiveDocumentLock(ctx context.Context, documentID string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.documentLocksMu.Lock()
+	if s.documentLocks == nil {
+		s.documentLocks = make(map[string]*voiceLiveDocumentLock)
+	}
+	entry := s.documentLocks[documentID]
+	if entry == nil {
+		entry = &voiceLiveDocumentLock{ch: make(chan struct{}, 1)}
+		s.documentLocks[documentID] = entry
+	}
+	entry.refs++
+	s.documentLocksMu.Unlock()
+
+	releaseRef := func() {
+		s.documentLocksMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && s.documentLocks[documentID] == entry {
+			delete(s.documentLocks, documentID)
+		}
+		s.documentLocksMu.Unlock()
+	}
+
 	wait, cancel := context.WithTimeout(ctx, voiceLiveDocumentLockWait)
 	defer cancel()
-	if _, err := tx.Exec(wait, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "voice_live_document:"+documentID); err != nil {
-		return "", err
+	select {
+	case entry.ch <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-entry.ch
+				releaseRef()
+			})
+		}, nil
+	case <-wait.Done():
+		releaseRef()
+		return nil, wait.Err()
 	}
-	return s.executeVoiceLiveTool(ctx, session, request)
 }
 
 func (s *Service) executeVoiceLiveTool(ctx context.Context, session voicelive.Session, request teamhubinternal.VoiceLiveToolCall) (string, error) {

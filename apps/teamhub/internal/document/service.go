@@ -173,6 +173,8 @@ type Service struct {
 	ephemeralConnectionTokenKey []byte
 	latestProjectionMu          sync.Mutex
 	latestProjectionFlights     map[string]*latestProjectionFlight
+	nativeImportMu              sync.Mutex
+	nativeImportInFlight        map[string]struct{}
 }
 
 type cursorState struct {

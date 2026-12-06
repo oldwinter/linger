@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -47,8 +48,10 @@ func (NativeImportMigrationArgs) InsertOpts() river.InsertOpts {
 
 // NativeImportMigrationWorker finishes a native Document import. Each import
 // has one River job; RunDocument is the in-process fast path that upload and
-// publication call after their commit. Both claim the migration row with a row
-// lock held by one transaction, so exactly one of them completes the import.
+// publication call after their commit. Both coordinate via an in-process claim
+// during external I/O and verify pending state inside the final short commit
+// transaction, so no database transaction or connection is held across object
+// storage reads, asset planning/uploads, or Runtime imports.
 type NativeImportMigrationWorker struct {
 	river.WorkerDefaults[NativeImportMigrationArgs]
 	documents *Service
@@ -103,26 +106,52 @@ func (worker *NativeImportMigrationWorker) RunDocument(ctx context.Context, docu
 	return worked, err
 }
 
-// migrate runs one import attempt in a transaction that holds the migration
-// row lock until it commits. final marks the last job attempt, after which a
-// retryable failure is recorded as failed instead of left pending.
+// tryClaimNativeImport claims documentID for in-process native import work so
+// RunDocument and the River worker do not duplicate external I/O while keeping
+// the database connection pool free.
+func (s *Service) tryClaimNativeImport(documentID string) (func(), bool) {
+	s.nativeImportMu.Lock()
+	if s.nativeImportInFlight == nil {
+		s.nativeImportInFlight = make(map[string]struct{})
+	}
+	if _, busy := s.nativeImportInFlight[documentID]; busy {
+		s.nativeImportMu.Unlock()
+		return nil, false
+	}
+	s.nativeImportInFlight[documentID] = struct{}{}
+	s.nativeImportMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.nativeImportMu.Lock()
+			delete(s.nativeImportInFlight, documentID)
+			s.nativeImportMu.Unlock()
+		})
+	}, true
+}
+
+// migrate runs one import attempt: claim in-process -> short read of pending
+// metadata -> object storage / asset staging / Runtime import with no open
+// database transaction -> short commit transaction with row-level verification.
+// final marks the last job attempt, after which a retryable failure is recorded
+// as failed instead of left pending.
 func (worker *NativeImportMigrationWorker) migrate(ctx context.Context, documentID string, final bool) (bool, error) {
 	if worker == nil || worker.documents == nil || worker.documents.pool == nil || worker.documents.objects == nil {
 		return false, ErrInvalidInput
 	}
-	tx, err := worker.documents.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
-	if err != nil {
-		return false, err
+	releaseClaim, claimed := worker.documents.tryClaimNativeImport(documentID)
+	if !claimed {
+		return false, errNativeImportBusy
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	claim, found, err := worker.lock(ctx, tx, documentID)
+	defer releaseClaim()
+
+	claim, found, err := worker.loadPendingClaim(ctx, documentID)
 	if err != nil || !found {
 		return false, err
 	}
 	fail := func(cause error) (bool, error) {
-		// Release the row lock before recording the outcome. A retryable cause
-		// stays pending for the job; a terminal cause or the final attempt fails it.
-		_ = tx.Rollback(ctx)
+		// A retryable cause stays pending for the job; a terminal cause or the
+		// final attempt marks the pending row failed.
 		if !terminalNativeImportFailure(cause) && !final {
 			return true, cause
 		}
@@ -206,11 +235,31 @@ func (worker *NativeImportMigrationWorker) migrate(ctx context.Context, document
 	); err != nil {
 		return fail(err)
 	}
-	if err := worker.complete(ctx, tx, claim, materializationID, allowedAssetIDs, computed); err != nil {
+	completed, err := worker.commitCompletion(ctx, claim, materializationID, allowedAssetIDs, computed)
+	if err != nil {
 		return fail(err)
 	}
+	return completed, nil
+}
+
+func (worker *NativeImportMigrationWorker) commitCompletion(
+	ctx context.Context,
+	claim nativeImportClaim,
+	materializationID string,
+	assetIDs []string,
+	computed ImportedState,
+) (bool, error) {
+	tx, err := worker.documents.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	completed, err := worker.complete(ctx, tx, claim, materializationID, assetIDs, computed)
+	if err != nil || !completed {
+		return false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
-		return fail(err)
+		return false, err
 	}
 	return true, nil
 }
@@ -226,21 +275,12 @@ func nativeImportRetryDelay(attempt int) time.Duration {
 	return time.Duration(1<<shift) * time.Second
 }
 
-// lock claims the pending import for tx. A transaction-scoped advisory lock is
-// the claim: it blocks the other path until tx ends without holding the
-// Document row, which asset uploads lock meanwhile. An import that is
-// completed or failed by then, or that does not exist, is done.
-func (worker *NativeImportMigrationWorker) lock(ctx context.Context, tx pgx.Tx, documentID string) (nativeImportClaim, bool, error) {
-	var claimed bool
-	if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))`,
-		"document-native-import|"+documentID).Scan(&claimed); err != nil {
-		return nativeImportClaim{}, false, err
-	}
-	if !claimed {
-		return nativeImportClaim{}, false, errNativeImportBusy
-	}
+// loadPendingClaim reads the pending import metadata in a single short query
+// without opening a transaction. An import that is already completed or failed,
+// or that does not exist, reports found=false.
+func (worker *NativeImportMigrationWorker) loadPendingClaim(ctx context.Context, documentID string) (nativeImportClaim, bool, error) {
 	var claim nativeImportClaim
-	err := tx.QueryRow(ctx, `SELECT document.id,document.tenant_id,document.native_import_source_version_id,
+	err := worker.documents.pool.QueryRow(ctx, `SELECT document.id,document.tenant_id,document.native_import_source_version_id,
 		version.content_object_id,version.sha256,version.size_bytes,version.filename,
 		document.owner_actor_id
 		FROM documents document
@@ -283,24 +323,27 @@ func (worker *NativeImportMigrationWorker) complete(
 	materializationID string,
 	assetIDs []string,
 	computed ImportedState,
-) error {
-	var format, currentVersionID string
-	if err := tx.QueryRow(ctx, `SELECT document.format,document.current_version_id
+) (bool, error) {
+	var format, currentVersionID, importStatus string
+	if err := tx.QueryRow(ctx, `SELECT document.format,coalesce(document.current_version_id,''),coalesce(document.native_import_status,'')
 		FROM documents document
 		WHERE document.id=$1 AND document.tenant_id=$2
-		FOR NO KEY UPDATE`, claim.DocumentID, claim.TenantID).Scan(&format, &currentVersionID); err != nil {
+		FOR NO KEY UPDATE`, claim.DocumentID, claim.TenantID).Scan(&format, &currentVersionID, &importStatus); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrConflict
+			return false, ErrConflict
 		}
-		return err
+		return false, err
+	}
+	if importStatus != "pending" {
+		return false, nil
 	}
 	if (format != "markdown" && format != "md") || currentVersionID != claim.VersionID {
-		return ErrConflict
+		return false, ErrConflict
 	}
 	revisionID := stableCreateID("document_revision_", claim.DocumentID, materializationID)
 	manifest, err := worker.documents.restoreAssetManifest(ctx, tx, claim.TenantID, claim.DocumentID, assetIDs)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO document_revisions(
 		id,tenant_id,document_id,persisted_seq,state_vector,full_state_fingerprint,
@@ -309,7 +352,7 @@ func (worker *NativeImportMigrationWorker) complete(
 	ON CONFLICT (id) DO NOTHING`, revisionID, claim.TenantID, claim.DocumentID,
 		computed.StateVector, computed.FullStateFingerprint, computed.StateBytes,
 		computed.StateBytesSHA256, manifest, computed.CompleteThreadIDs, claim.ActorID); err != nil {
-		return err
+		return false, err
 	}
 	title := claim.Filename
 	if base := strings.TrimSuffix(claim.Filename, filepath.Ext(claim.Filename)); base != "" {
@@ -318,24 +361,27 @@ func (worker *NativeImportMigrationWorker) complete(
 	if _, err := tx.Exec(ctx, `UPDATE documents SET title=$3,format='blocknote',
 		native_representation_format='markdown',current_version_id=NULL,updated_at=GREATEST(updated_at,clock_timestamp())
 		WHERE id=$1 AND tenant_id=$2`, claim.DocumentID, claim.TenantID, title); err != nil {
-		return err
+		return false, err
 	}
 	if err := insertBodyTx(ctx, tx, claim.DocumentID, computed.StateBytes, computed.StateVector,
 		assetIDs, computed.CompleteThreadIDs, claim.ActorID); err != nil {
-		return err
+		return false, err
 	}
 	result, err := tx.Exec(ctx, `UPDATE documents
 		SET native_import_status='completed'
 		WHERE id=$1 AND tenant_id=$2 AND native_import_status='pending'`,
 		claim.DocumentID, claim.TenantID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if result.RowsAffected() != 1 {
-		return fmt.Errorf("complete Native import migration: %w", ErrConflict)
+		return false, fmt.Errorf("complete Native import migration: %w", ErrConflict)
 	}
 	// Readers learn that the uploaded file became an editable Draft.
-	return appendDocumentEvent(ctx, tx, claim.TenantID, claim.DocumentID, claim.ActorID,
+	if err := appendDocumentEvent(ctx, tx, claim.TenantID, claim.DocumentID, claim.ActorID,
 		stableCreateID("document_event_native_import_", claim.DocumentID, claim.VersionID),
-		"native_import", claim.VersionID, "document.draft_updated")
+		"native_import", claim.VersionID, "document.draft_updated"); err != nil {
+		return false, err
+	}
+	return true, nil
 }
