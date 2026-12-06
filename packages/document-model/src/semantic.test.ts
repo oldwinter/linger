@@ -1,7 +1,7 @@
 import { BlockNoteEditor } from "@blocknote/core";
 import type { PartialBlock } from "@blocknote/core";
 import { blocksToYXmlFragment } from "@blocknote/core/yjs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 
 import {
@@ -152,6 +152,112 @@ describe("Room Document semantic mutation model", () => {
       }),
     ).toThrow(/comment/);
   });
+
+  it("releases media renderer window listeners across repeated replace_body_html calls", async () => {
+    const state = stateWithBlocks([
+      {
+        id: "image",
+        type: "image",
+        props: { url: "document-asset:asset_image", caption: "Chart" },
+      },
+      {
+        id: "video",
+        type: "video",
+        props: { url: "document-asset:asset_video", caption: "Demo" },
+      },
+      { id: "paragraph", type: "paragraph", content: "Original" },
+    ]);
+    const exported = await exportRoomDocumentRevision({
+      revisionId: "revision_media_replace_html",
+      schemaVersion: 1,
+      state: {
+        stateBytes: state,
+        bytesSha256: stateDigest(state),
+        stateVector: Y.encodeStateVectorFromUpdate(state),
+        stateHash: stateDigest(state),
+        stateHashVersion: 1,
+        completeReferences: inspectRoomDocumentState(state).completeReferences,
+        warnings: [],
+      },
+      assetManifest: [
+        {
+          id: "asset_image",
+          mediaType: "image/png",
+          sizeBytes: 1,
+          sha256: "a".repeat(64),
+          title: "Chart",
+        },
+        {
+          id: "asset_video",
+          mediaType: "video/mp4",
+          sizeBytes: 1,
+          sha256: "b".repeat(64),
+          title: "Demo",
+        },
+      ],
+      format: "html",
+    });
+    const html = new TextDecoder()
+      .decode(exported.bytes)
+      .replace("Original", "Updated");
+
+    // Warm up one call so JSDOM's one-time DOMSelector listeners are settled.
+    const warmup = applyRoomDocumentSemanticMutation({
+      mutationId: "replace-media-warmup",
+      schemaVersion: "blocknote-semantic-v1",
+      currentTitle: "Title",
+      stateBytes: state,
+      allowedDocumentAssetIds: ["asset_image", "asset_video"],
+      operations: [{ kind: "replace_body_html", html }],
+    });
+    expect(warmup.status).toBe("applied");
+
+    const add = vi.spyOn(window, "addEventListener");
+    const remove = vi.spyOn(window, "removeEventListener");
+    try {
+      for (let iteration = 0; iteration < 50; iteration += 1) {
+        const result = applyRoomDocumentSemanticMutation({
+          mutationId: `replace-media-${iteration}`,
+          schemaVersion: "blocknote-semantic-v1",
+          currentTitle: "Title",
+          stateBytes: state,
+          allowedDocumentAssetIds: ["asset_image", "asset_video"],
+          operations: [{ kind: "replace_body_html", html }],
+        });
+        expect(result.status).toBe("applied");
+      }
+      // Also verify listeners are released when round-trip validation rejects HTML.
+      expect(() =>
+        applyRoomDocumentSemanticMutation({
+          mutationId: "replace-media-invalid",
+          schemaVersion: "blocknote-semantic-v1",
+          currentTitle: "Title",
+          stateBytes: state,
+          allowedDocumentAssetIds: ["asset_image", "asset_video"],
+          operations: [
+            { kind: "replace_body_html", html: html + "<p>Untracked</p>" },
+          ],
+        }),
+      ).toThrow();
+
+      expect(add.mock.calls.length).toBeGreaterThan(0);
+      expect(remove.mock.calls.length).toBe(add.mock.calls.length);
+      for (const [type, listener] of add.mock.calls) {
+        expect(
+          remove.mock.calls.some(
+            ([removedType, removedListener]) =>
+              removedType === type && removedListener === listener,
+          ),
+        ).toBe(true);
+      }
+    } finally {
+      for (const [type, listener, options] of add.mock.calls) {
+        window.removeEventListener(type, listener, options);
+      }
+      add.mockRestore();
+      remove.mockRestore();
+    }
+  }, 15_000);
 
   it("applies stable block operations deterministically and returns the complete result", () => {
     const state = stateWithBlocks([

@@ -1,4 +1,3 @@
-import { BlockNoteEditor } from "@blocknote/core";
 import type {
   DefaultBlockSchema,
   DefaultInlineContentSchema,
@@ -9,8 +8,13 @@ import { blocksToYXmlFragment } from "@blocknote/core/yjs";
 import * as Y from "yjs";
 import { isRecord } from "@linger/service-kit";
 
-import { inspectRoomDocumentState } from "./document-state.js";
 import {
+  getSharedBlockNoteEditor,
+  normalizeBlocks,
+} from "./blocknote-runtime.js";
+import { inspectRoomDocument } from "./document-state.js";
+import {
+  ROOM_DOCUMENT_MAX_STATE_BYTES,
   ROOM_DOCUMENT_SCHEMA_VERSION,
   RoomDocumentModelError,
   sha256Hex,
@@ -108,33 +112,29 @@ function inspectBlocks(
     return { documentAssetIds: [], documentThreadIds: [] };
   }
   const document = new Y.Doc({ gc: true });
-  let editor:
-    | BlockNoteEditor<
-        DefaultBlockSchema,
-        DefaultInlineContentSchema,
-        DefaultStyleSchema
-      >
-    | undefined;
   try {
-    editor = BlockNoteEditor.create({ initialContent: blocks });
-    if (!preservesRoomDocumentSemanticFields(blocks, editor.document))
+    const normalized = normalizeBlocks(blocks);
+    if (!preservesRoomDocumentSemanticFields(blocks, normalized))
       throw invalidBlocks(
         "Semantic mutation Blocks contain unsupported fields or formatting that cannot be preserved",
       );
     blocksToYXmlFragment(
-      editor,
-      editor.document,
+      getSharedBlockNoteEditor(),
+      normalized,
       document.getXmlFragment("prosemirror"),
     );
-    return inspectRoomDocumentState(Y.encodeStateAsUpdate(document))
-      .completeReferences;
+    if (
+      Y.encodeStateAsUpdate(document).byteLength > ROOM_DOCUMENT_MAX_STATE_BYTES
+    ) {
+      throw invalidBlocks("Room Document state exceeds 32 MiB");
+    }
+    return inspectRoomDocument(document).completeReferences;
   } catch (error) {
     if (error instanceof RoomDocumentModelError) throw error;
     throw invalidBlocks(
       "Semantic mutation Blocks do not match the BlockNote schema",
     );
   } finally {
-    editor?.unmount();
     document.destroy();
   }
 }

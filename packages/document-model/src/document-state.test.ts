@@ -1,7 +1,7 @@
 import { BlockNoteEditor } from "@blocknote/core";
 import type { PartialBlock } from "@blocknote/core";
 import { blocksToYXmlFragment } from "@blocknote/core/yjs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 
 import {
@@ -146,6 +146,30 @@ describe("Room Document state inspection", () => {
       hasMediaBlocks: false,
     });
     expect(Y.encodeStateVector(copy)).toEqual(stateVector);
+  });
+
+  it("reuses the shared schema without creating a new BlockNoteEditor per inspection", async () => {
+    const document = await materializedDocument("alpha\nbeta\ngamma");
+    const stateBytes = Y.encodeStateAsUpdate(document);
+    // Warm up the lazy shared schema once.
+    const baseline = inspectRoomDocument(decoded(document));
+    expect(baseline.completeReferences).toEqual({
+      documentAssetIds: [],
+      documentThreadIds: [],
+    });
+
+    const createSpy = vi.spyOn(BlockNoteEditor, "create");
+    try {
+      for (let iteration = 0; iteration < 50; iteration += 1) {
+        expect(inspectRoomDocument(decoded(document))).toEqual(baseline);
+      }
+      for (let iteration = 0; iteration < 10; iteration += 1) {
+        expect(inspectRoomDocumentState(stateBytes)).toEqual(baseline);
+      }
+      expect(createSpy).not.toHaveBeenCalled();
+    } finally {
+      createSpy.mockRestore();
+    }
   });
 });
 

@@ -1,12 +1,12 @@
-import { BlockNoteEditor } from "@blocknote/core";
-import type {
-  Block,
-  DefaultBlockSchema,
-  DefaultInlineContentSchema,
-  DefaultStyleSchema,
-} from "@blocknote/core";
-import { blocksToYXmlFragment, yDocToBlocks } from "@blocknote/core/yjs";
+import { yDocToBlocks } from "@blocknote/core/yjs";
 import * as Y from "yjs";
+
+import {
+  getSharedBlockNoteEditor,
+  withDisposableBlockRenderers,
+  writeBlocksToYXmlFragment,
+  type DefaultBlock,
+} from "./blocknote-runtime.js";
 
 import { replaceWorkingCopyBlocks } from "./working-copy.js";
 import { inspectRoomDocumentState } from "./document-state.js";
@@ -37,11 +37,6 @@ const maximumOperations = 64;
 const maximumRequestBytes = 256 << 10;
 const commentMarkPattern = /^comment(?:--[A-Za-z0-9+/=]{8})?$/;
 
-type DefaultBlock = Block<
-  DefaultBlockSchema,
-  DefaultInlineContentSchema,
-  DefaultStyleSchema
->;
 export { characterCount };
 export type { RoomDocumentSemanticBlock };
 
@@ -89,186 +84,198 @@ export function applyRoomDocumentSemanticMutation(input: {
   validateInput(input);
   const initialInspection = inspectRoomDocumentState(input.stateBytes);
   const current = new Y.Doc({ gc: true });
-  Y.applyUpdate(current, input.stateBytes);
-  const baseVector = Y.encodeStateVector(current);
-  let title = input.currentTitle;
-  let blocksChanged = false;
-  let directStateChanged = false;
-  const commentOperations = input.operations.filter(
-    (operation) => operation.kind === "replace_comment_text",
-  );
-  const nativeEdit = input.operations.find(
-    (op): op is NativeDocumentEdit => op.kind === "edit_document",
-  );
-  if (nativeEdit) {
-    if (input.operations.length !== 1)
-      throw invalidSemantic("Native edit must be one operation");
-    validateNativeDocumentEdit(nativeEdit);
-  }
-  if (nativeEdit?.command === "str_replace") {
-    current.clientID = stableClientID(input.mutationId);
-    const result = nativeDocumentTextEdit(current, nativeEdit);
-    if (result) return result;
-    directStateChanged = true;
-  } else if (nativeEdit?.command === "append") {
-    const operation = nativeDocumentBlockEdit([], nativeEdit, input.mutationId);
-    if ("status" in operation) return operation;
-    if (operation.kind !== "append_blocks")
-      throw invalidSemantic("Append must produce new blocks");
-    current.clientID = stableClientID(input.mutationId);
-    // Build only the new tail. Never round-trip or rewrite existing nodes:
-    // they may contain comment anchors or formatting the parser cannot emit.
-    const target = documentWithBlocks(validatedBlocks(operation.blocks));
-    try {
-      const additions = blockGroup(target)
-        .toArray()
-        .map((node) => {
-          if (!(node instanceof Y.XmlElement || node instanceof Y.XmlText))
-            throw invalidSemantic("Append produced an unsupported node");
-          return node.clone();
-        });
-      const group = blockGroup(current);
-      current.transact(
-        () => group.insert(group.length, additions),
+  try {
+    Y.applyUpdate(current, input.stateBytes);
+    const baseVector = Y.encodeStateVector(current);
+    let title = input.currentTitle;
+    let blocksChanged = false;
+    let directStateChanged = false;
+    const commentOperations = input.operations.filter(
+      (operation) => operation.kind === "replace_comment_text",
+    );
+    const nativeEdit = input.operations.find(
+      (op): op is NativeDocumentEdit => op.kind === "edit_document",
+    );
+    if (nativeEdit) {
+      if (input.operations.length !== 1)
+        throw invalidSemantic("Native edit must be one operation");
+      validateNativeDocumentEdit(nativeEdit);
+    }
+    if (nativeEdit?.command === "str_replace") {
+      current.clientID = stableClientID(input.mutationId);
+      const result = nativeDocumentTextEdit(current, nativeEdit);
+      if (result) return result;
+      directStateChanged = true;
+    } else if (nativeEdit?.command === "append") {
+      const operation = nativeDocumentBlockEdit(
+        [],
+        nativeEdit,
         input.mutationId,
       );
-    } finally {
-      target.destroy();
-    }
-    directStateChanged = true;
-  } else if (input.operations.some((op) => op.kind === "replace_body_blocks")) {
-    const operation = input.operations[0]!;
-    if (
-      input.operations.length !== 1 ||
-      operation.kind !== "replace_body_blocks"
-    )
-      throw invalidSemantic("Body replacement must be a single operation");
-    current.clientID = stableClientID(input.mutationId);
-    replaceWorkingCopyBlocks(current, operation.blocks);
-    directStateChanged = true;
-  } else if (commentOperations.length > 0) {
-    if (input.operations.length !== 1 || commentOperations.length !== 1) {
-      throw invalidSemantic(
-        "Comment text replacement cannot be combined with other operations",
-      );
-    }
-    current.clientID = stableClientID(input.mutationId);
-    const conflict = applyCommentTextReplacement(
-      current,
-      commentOperations[0]!,
-    );
-    if (conflict !== undefined) return conflict;
-    directStateChanged = true;
-  } else {
-    const reader = BlockNoteEditor.create();
-    let blocks: RoomDocumentSemanticBlock[];
-    try {
-      blocks = structuredClone(
-        yDocToBlocks(reader, current, blockNoteFragmentKey) as DefaultBlock[],
-      );
-    } finally {
-      reader.unmount();
-    }
-    for (const requestedOperation of input.operations) {
-      if (
-        initialInspection.completeReferences.documentThreadIds.length > 0 &&
-        requestedOperation.kind !== "set_title" &&
-        !(
-          requestedOperation.kind === "edit_document" &&
-          requestedOperation.command === "set_title"
-        )
-      )
-        throw invalidSemantic(
-          "Block edits cannot preserve anchored comments; use the selected text action",
-        );
-      const operation =
-        requestedOperation.kind === "edit_document"
-          ? nativeDocumentBlockEdit(
-              blocks,
-              requestedOperation,
-              input.mutationId,
-            )
-          : requestedOperation;
       if ("status" in operation) return operation;
-      if (operation.kind === "replace_body_blocks")
+      if (operation.kind !== "append_blocks")
+        throw invalidSemantic("Append must produce new blocks");
+      current.clientID = stableClientID(input.mutationId);
+      // Build only the new tail. Never round-trip or rewrite existing nodes:
+      // they may contain comment anchors or formatting the parser cannot emit.
+      const target = documentWithBlocks(validatedBlocks(operation.blocks));
+      try {
+        const additions = blockGroup(target)
+          .toArray()
+          .map((node) => {
+            if (!(node instanceof Y.XmlElement || node instanceof Y.XmlText))
+              throw invalidSemantic("Append produced an unsupported node");
+            return node.clone();
+          });
+        const group = blockGroup(current);
+        current.transact(
+          () => group.insert(group.length, additions),
+          input.mutationId,
+        );
+      } finally {
+        target.destroy();
+      }
+      directStateChanged = true;
+    } else if (
+      input.operations.some((op) => op.kind === "replace_body_blocks")
+    ) {
+      const operation = input.operations[0]!;
+      if (
+        input.operations.length !== 1 ||
+        operation.kind !== "replace_body_blocks"
+      )
         throw invalidSemantic("Body replacement must be a single operation");
-      if (operation.kind === "replace_body_html") {
-        if (input.operations.length !== 1)
-          throw invalidSemantic(
-            "Whole-body replacement cannot preserve anchored comments; use targeted semantic edits",
-          );
-        blocks = parseReplacementHTML(operation.html);
-        blocksChanged = true;
-        continue;
-      }
-      if (operation.kind === "set_title") {
-        validateTitle(operation.title);
-        title = operation.title;
-        continue;
-      }
-      if (operation.kind === "replace_comment_text") {
+      current.clientID = stableClientID(input.mutationId);
+      replaceWorkingCopyBlocks(current, operation.blocks);
+      directStateChanged = true;
+    } else if (commentOperations.length > 0) {
+      if (input.operations.length !== 1 || commentOperations.length !== 1) {
         throw invalidSemantic(
           "Comment text replacement cannot be combined with other operations",
         );
       }
-      const conflict = applyBlockOperation(blocks, operation);
-      if (conflict !== undefined) return conflict;
-      blocksChanged = true;
-    }
-    if (blocksChanged) {
-      const target = documentWithBlocks(blocks);
       current.clientID = stableClientID(input.mutationId);
-      const currentGroup = blockGroup(current);
-      const replacements = blockGroup(target)
-        .toArray()
-        .filter(
-          (node): node is Y.XmlElement | Y.XmlText =>
-            node instanceof Y.XmlElement || node instanceof Y.XmlText,
+      const conflict = applyCommentTextReplacement(
+        current,
+        commentOperations[0]!,
+      );
+      if (conflict !== undefined) return conflict;
+      directStateChanged = true;
+    } else {
+      let blocks: RoomDocumentSemanticBlock[] = structuredClone(
+        yDocToBlocks(
+          getSharedBlockNoteEditor(),
+          current,
+          blockNoteFragmentKey,
+        ) as DefaultBlock[],
+      );
+      for (const requestedOperation of input.operations) {
+        if (
+          initialInspection.completeReferences.documentThreadIds.length > 0 &&
+          requestedOperation.kind !== "set_title" &&
+          !(
+            requestedOperation.kind === "edit_document" &&
+            requestedOperation.command === "set_title"
+          )
         )
-        .map((node) => node.clone());
-      current.transact(() => {
-        currentGroup.delete(0, currentGroup.length);
-        currentGroup.insert(0, replacements);
-      }, input.mutationId);
+          throw invalidSemantic(
+            "Block edits cannot preserve anchored comments; use the selected text action",
+          );
+        const operation =
+          requestedOperation.kind === "edit_document"
+            ? nativeDocumentBlockEdit(
+                blocks,
+                requestedOperation,
+                input.mutationId,
+              )
+            : requestedOperation;
+        if ("status" in operation) return operation;
+        if (operation.kind === "replace_body_blocks")
+          throw invalidSemantic("Body replacement must be a single operation");
+        if (operation.kind === "replace_body_html") {
+          if (input.operations.length !== 1)
+            throw invalidSemantic(
+              "Whole-body replacement cannot preserve anchored comments; use targeted semantic edits",
+            );
+          blocks = parseReplacementHTML(operation.html);
+          blocksChanged = true;
+          continue;
+        }
+        if (operation.kind === "set_title") {
+          validateTitle(operation.title);
+          title = operation.title;
+          continue;
+        }
+        if (operation.kind === "replace_comment_text") {
+          throw invalidSemantic(
+            "Comment text replacement cannot be combined with other operations",
+          );
+        }
+        const conflict = applyBlockOperation(blocks, operation);
+        if (conflict !== undefined) return conflict;
+        blocksChanged = true;
+      }
+      if (blocksChanged) {
+        const target = documentWithBlocks(blocks);
+        try {
+          current.clientID = stableClientID(input.mutationId);
+          const currentGroup = blockGroup(current);
+          const replacements = blockGroup(target)
+            .toArray()
+            .filter(
+              (node): node is Y.XmlElement | Y.XmlText =>
+                node instanceof Y.XmlElement || node instanceof Y.XmlText,
+            )
+            .map((node) => node.clone());
+          current.transact(() => {
+            currentGroup.delete(0, currentGroup.length);
+            currentGroup.insert(0, replacements);
+          }, input.mutationId);
+        } finally {
+          target.destroy();
+        }
+      }
     }
-  }
 
-  let stateBytes = input.stateBytes;
-  let update: Uint8Array = new Uint8Array();
-  let endStateVector = baseVector;
-  let inspection = initialInspection;
-  if (blocksChanged || directStateChanged) {
-    stateBytes = Y.encodeStateAsUpdate(current);
-    update = Y.encodeStateAsUpdate(current, baseVector);
-    endStateVector = Y.encodeStateVector(current);
-    inspection = inspectRoomDocumentState(stateBytes);
+    let stateBytes = input.stateBytes;
+    let update: Uint8Array = new Uint8Array();
+    let endStateVector = baseVector;
+    let inspection = initialInspection;
+    if (blocksChanged || directStateChanged) {
+      stateBytes = Y.encodeStateAsUpdate(current);
+      update = Y.encodeStateAsUpdate(current, baseVector);
+      endStateVector = Y.encodeStateVector(current);
+      inspection = inspectRoomDocumentState(stateBytes);
+    }
+    if (stateBytes.byteLength > ROOM_DOCUMENT_MAX_STATE_BYTES) {
+      throw invalidSemantic("Semantic mutation result exceeds 32 MiB");
+    }
+    const allowedAssets = new Set(input.allowedDocumentAssetIds);
+    if (
+      inspection.completeReferences.documentAssetIds.some(
+        (assetId) => !allowedAssets.has(assetId),
+      )
+    ) {
+      throw invalidSemantic(
+        "Semantic mutation referenced an unpinned Document Asset",
+      );
+    }
+    const stateHash = sha256Hex(stateBytes);
+    return {
+      status: "applied",
+      title,
+      update,
+      updateSha256: sha256Hex(update),
+      stateBytes,
+      stateBytesSha256: stateHash,
+      endStateVector,
+      stateHash,
+      stateHashVersion: ROOM_DOCUMENT_STATE_HASH_VERSION,
+      completeReferences: inspection.completeReferences,
+    };
+  } finally {
+    current.destroy();
   }
-  if (stateBytes.byteLength > ROOM_DOCUMENT_MAX_STATE_BYTES) {
-    throw invalidSemantic("Semantic mutation result exceeds 32 MiB");
-  }
-  const allowedAssets = new Set(input.allowedDocumentAssetIds);
-  if (
-    inspection.completeReferences.documentAssetIds.some(
-      (assetId) => !allowedAssets.has(assetId),
-    )
-  ) {
-    throw invalidSemantic(
-      "Semantic mutation referenced an unpinned Document Asset",
-    );
-  }
-  const stateHash = sha256Hex(stateBytes);
-  return {
-    status: "applied",
-    title,
-    update,
-    updateSha256: sha256Hex(update),
-    stateBytes,
-    stateBytesSha256: stateHash,
-    endStateVector,
-    stateHash,
-    stateHashVersion: ROOM_DOCUMENT_STATE_HASH_VERSION,
-    completeReferences: inspection.completeReferences,
-  };
 }
 
 type BlockOperation = Exclude<
@@ -516,19 +523,16 @@ function collectIDs(blocks: RoomDocumentSemanticBlock[]): Set<string> {
 
 function documentWithBlocks(blocks: RoomDocumentSemanticBlock[]): Y.Doc {
   const document = new Y.Doc({ gc: true });
-  const editor = BlockNoteEditor.create({ initialContent: blocks });
   try {
-    blocksToYXmlFragment(
-      editor,
-      editor.document,
+    writeBlocksToYXmlFragment(
+      blocks,
       document.getXmlFragment(blockNoteFragmentKey),
     );
   } catch {
+    document.destroy();
     throw invalidSemantic(
       "Semantic mutation result does not match the BlockNote schema",
     );
-  } finally {
-    editor.unmount();
   }
   return document;
 }
@@ -646,8 +650,7 @@ function parseReplacementHTML(html: string): RoomDocumentSemanticBlock[] {
     throw invalidSemantic(
       "Replacement requires unique stable data-id on every block",
     );
-  const editor = BlockNoteEditor.create();
-  try {
+  return withDisposableBlockRenderers((editor) => {
     const blocks = editor.tryParseHTMLToBlocks(html);
     const parsedIds: string[] = [];
     const visit = (items: typeof blocks) => {
@@ -676,7 +679,5 @@ function parseReplacementHTML(html: string): RoomDocumentSemanticBlock[] {
         "Replacement HTML contains formatting that cannot be preserved",
       );
     return blocks;
-  } finally {
-    editor.unmount();
-  }
+  });
 }

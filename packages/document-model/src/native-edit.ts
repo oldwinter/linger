@@ -1,5 +1,5 @@
-import { BlockNoteEditor } from "@blocknote/core";
 import * as Y from "yjs";
+import { getSharedBlockNoteEditor } from "./blocknote-runtime.js";
 import {
   characterCount,
   type RoomDocumentBlockOperation,
@@ -164,13 +164,8 @@ export function nativeDocumentBlockEdit(
     return nativeFileEdit(blocks, edit, mutationId);
   if (edit.command === "str_replace") throw invalid();
   if (!edit.content?.trim()) throw invalid();
-  const editor = BlockNoteEditor.create();
-  let parsed: RoomDocumentSemanticBlock[];
-  try {
-    parsed = editor.tryParseMarkdownToBlocks(edit.content);
-  } finally {
-    editor.unmount();
-  }
+  const parsed: RoomDocumentSemanticBlock[] =
+    getSharedBlockNoteEditor().tryParseMarkdownToBlocks(edit.content);
   if (!parsed.length) throw invalid();
   let count = 0;
   const assign = (items: RoomDocumentSemanticBlock[]) => {

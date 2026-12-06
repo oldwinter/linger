@@ -1,17 +1,13 @@
-import {
-  BlockNoteEditor,
-  BlockNoteSchema,
-  defaultBlockSpecs,
-} from "@blocknote/core";
-import type {
-  Block,
-  DefaultBlockSchema,
-  DefaultInlineContentSchema,
-  DefaultStyleSchema,
-} from "@blocknote/core";
+import type { BlockNoteEditor } from "@blocknote/core";
 import { yDocToBlocks } from "@blocknote/core/yjs";
 import * as Y from "yjs";
 import { isRecord } from "@linger/service-kit";
+
+import {
+  getSharedBlockNoteEditor,
+  withDisposableBlockRenderers,
+  type DefaultBlock,
+} from "./blocknote-runtime.js";
 
 import {
   inspectRoomDocumentState,
@@ -24,12 +20,6 @@ import {
   RoomDocumentModelError,
   sha256Hex,
 } from "./state-invariants.js";
-
-type DefaultBlock = Block<
-  DefaultBlockSchema,
-  DefaultInlineContentSchema,
-  DefaultStyleSchema
->;
 
 export type RoomDocumentExportFormat =
   | "markdown"
@@ -99,15 +89,19 @@ export async function exportRoomDocumentRevision(input: {
   }
 
   const document = new Y.Doc({ gc: true });
-  document.getXmlFragment("prosemirror");
-  Y.applyUpdate(document, input.state.stateBytes);
-  if (
-    !bytesEqual(Y.encodeStateVector(document), input.state.stateVector) ||
-    input.state.bytesSha256 !== input.state.stateHash
-  ) {
-    throw invalidExport(
-      "Room Document export state fingerprint is inconsistent",
-    );
+  try {
+    document.getXmlFragment("prosemirror");
+    Y.applyUpdate(document, input.state.stateBytes);
+    if (
+      !bytesEqual(Y.encodeStateVector(document), input.state.stateVector) ||
+      input.state.bytesSha256 !== input.state.stateHash
+    ) {
+      throw invalidExport(
+        "Room Document export state fingerprint is inconsistent",
+      );
+    }
+  } finally {
+    document.destroy();
   }
 
   const blocks = readExportBlocks(input.state.stateBytes);
@@ -189,47 +183,15 @@ function exportBlocks(
   if (format === "plain_text") {
     return { content: plainTextBlocks(blocks).join("\n"), warnings: [] };
   }
-  const destroyRenderers: (() => void)[] = [];
-  // Full HTML serialization renders detached block views, but BlockNote does
-  // not call their destroy hooks. Give this export its own implementations so
-  // the views release window listeners without mutating the shared schema.
-  const blockSpecs = Object.fromEntries(
-    Object.entries(defaultBlockSpecs).map(([name, spec]) => [
-      name,
-      {
-        ...spec,
-        implementation: {
-          ...spec.implementation,
-          render(...args: Parameters<typeof spec.implementation.render>) {
-            const rendered = Reflect.apply(
-              spec.implementation.render,
-              this,
-              args,
-            ) as ReturnType<typeof spec.implementation.render>;
-            if (rendered.destroy)
-              destroyRenderers.push(() => rendered.destroy!());
-            return rendered;
-          },
-        },
-      },
-    ]),
-  ) as typeof defaultBlockSpecs;
-  const editor = BlockNoteEditor.create({
-    initialContent: blocks,
-    schema: BlockNoteSchema.create({ blockSpecs }),
-  });
-  try {
+  return withDisposableBlockRenderers((editor) => {
     if (format === "markdown") {
       return exportMarkdown(editor, blocks, assetManifest);
     }
     return {
-      content: editor.blocksToFullHTML(editor.document),
+      content: editor.blocksToFullHTML(blocks),
       warnings: [],
     };
-  } finally {
-    for (const destroy of destroyRenderers.reverse()) destroy();
-    editor.unmount();
-  }
+  });
 }
 
 function exportMarkdown(
@@ -430,13 +392,12 @@ function escapeHTML(value: string): string {
 
 export function readExportBlocks(stateBytes: Uint8Array): DefaultBlock[] {
   const document = new Y.Doc({ gc: true });
-  Y.applyUpdate(document, stateBytes);
-  removeCommentAnnotations(document.getXmlFragment("prosemirror"));
-  const editor = BlockNoteEditor.create();
   try {
-    return yDocToBlocks(editor, document, "prosemirror");
+    Y.applyUpdate(document, stateBytes);
+    removeCommentAnnotations(document.getXmlFragment("prosemirror"));
+    return yDocToBlocks(getSharedBlockNoteEditor(), document, "prosemirror");
   } finally {
-    editor.unmount();
+    document.destroy();
   }
 }
 

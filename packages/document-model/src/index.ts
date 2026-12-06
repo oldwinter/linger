@@ -1,13 +1,12 @@
-import { BlockNoteEditor } from "@blocknote/core";
-import type {
-  Block,
-  DefaultBlockSchema,
-  DefaultInlineContentSchema,
-  DefaultStyleSchema,
-  PartialBlock,
-} from "@blocknote/core";
-import { blocksToYXmlFragment, yDocToBlocks } from "@blocknote/core/yjs";
+import { yDocToBlocks } from "@blocknote/core/yjs";
 import * as Y from "yjs";
+
+import {
+  getSharedBlockNoteEditor,
+  writeBlocksToYXmlFragment,
+  type DefaultBlock,
+  type DefaultPartialBlock,
+} from "./blocknote-runtime.js";
 
 import {
   ROOM_DOCUMENT_MAX_REFERENCES,
@@ -55,17 +54,6 @@ const utf8 = new TextDecoder("utf-8", { fatal: true });
 const externalMediaWarning =
   "External media was converted to text because Document Assets are not available during materialization";
 const rawDataMediaPattern = /\bsrc\s*=\s*(?:"data:|'data:|data:)/iu;
-
-type DefaultBlock = Block<
-  DefaultBlockSchema,
-  DefaultInlineContentSchema,
-  DefaultStyleSchema
->;
-type DefaultPartialBlock = PartialBlock<
-  DefaultBlockSchema,
-  DefaultInlineContentSchema,
-  DefaultStyleSchema
->;
 
 export type RoomDocumentSourceKind =
   | "blank"
@@ -126,47 +114,48 @@ export async function materializeRoomDocument(input: {
     allowedDocumentAssetIds,
   });
   const document = new Y.Doc({ gc: true, guid: input.materializationId });
-  document.clientID = materializationClientId(input.materializationId);
-  const editor = BlockNoteEditor.create({ initialContent: blocks });
   try {
-    blocksToYXmlFragment(
-      editor,
-      editor.document,
+    document.clientID = materializationClientId(input.materializationId);
+    writeBlocksToYXmlFragment(
+      blocks,
       document.getXmlFragment(blockNoteFragmentKey),
     );
+
+    const stateBytes = Y.encodeStateAsUpdate(document);
+    if (stateBytes.byteLength > ROOM_DOCUMENT_MAX_STATE_BYTES) {
+      throw new RoomDocumentModelError(
+        "payload_too_large",
+        "Materialized Room Document state exceeds 32 MiB",
+      );
+    }
+    const bytesSha256 = sha256Hex(stateBytes);
+    const inspection = inspectRoomDocumentState(stateBytes);
+
+    return {
+      stateBytes,
+      bytesSha256,
+      stateVector: Y.encodeStateVector(document),
+      stateHash: bytesSha256,
+      stateHashVersion: ROOM_DOCUMENT_STATE_HASH_VERSION,
+      completeReferences: inspection.completeReferences,
+      warnings,
+    };
   } finally {
-    editor.unmount();
+    document.destroy();
   }
-
-  const stateBytes = Y.encodeStateAsUpdate(document);
-  if (stateBytes.byteLength > ROOM_DOCUMENT_MAX_STATE_BYTES) {
-    throw new RoomDocumentModelError(
-      "payload_too_large",
-      "Materialized Room Document state exceeds 32 MiB",
-    );
-  }
-  const bytesSha256 = sha256Hex(stateBytes);
-  const inspection = inspectRoomDocumentState(stateBytes);
-
-  return {
-    stateBytes,
-    bytesSha256,
-    stateVector: Y.encodeStateVector(document),
-    stateHash: bytesSha256,
-    stateHashVersion: ROOM_DOCUMENT_STATE_HASH_VERSION,
-    completeReferences: inspection.completeReferences,
-    warnings,
-  };
 }
 
 export function readRoomDocumentBlocks(stateBytes: Uint8Array): DefaultBlock[] {
   const document = new Y.Doc({ gc: true });
-  Y.applyUpdate(document, stateBytes);
-  const editor = BlockNoteEditor.create();
   try {
-    return yDocToBlocks(editor, document, blockNoteFragmentKey);
+    Y.applyUpdate(document, stateBytes);
+    return yDocToBlocks(
+      getSharedBlockNoteEditor(),
+      document,
+      blockNoteFragmentKey,
+    );
   } finally {
-    editor.unmount();
+    document.destroy();
   }
 }
 
@@ -238,8 +227,7 @@ function sourceToBlocks(input: {
       "Embedded media must be imported as a Document Asset before materialization",
     );
   }
-  const parser = BlockNoteEditor.create();
-  let parsed: DefaultBlock[];
+  const parser = getSharedBlockNoteEditor();
   // BlockNote currently drops images inside HTML table cells. Move those images
   // immediately after their table so imports retain the media (and its Asset
   // reference) instead of silently losing it. Table text remains in place.
@@ -249,14 +237,10 @@ function sourceToBlocks(input: {
     /<img\b/i.test(source)
       ? liftTableImages(source)
       : source;
-  try {
-    parsed =
-      input.sourceKind === "markdown"
-        ? parser.tryParseMarkdownToBlocks(source)
-        : parser.tryParseHTMLToBlocks(importSource);
-  } finally {
-    parser.unmount();
-  }
+  const parsed =
+    input.sourceKind === "markdown"
+      ? parser.tryParseMarkdownToBlocks(source)
+      : parser.tryParseHTMLToBlocks(importSource);
   const warnings: string[] = [];
   const blockIDs = { next: 0 };
   const blocks = parsed.map((block) =>
