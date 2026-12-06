@@ -37,37 +37,76 @@ export async function connectLiveKitMedia(
   const publisher = `publisher-${input.voiceSessionId}`;
   const live = input.purpose === "chat_live";
   const room = new Room();
-  const readers = new Set<AudioStream>();
+  const readers = new Set<{
+    readonly reader: ReadableStreamDefaultReader<AudioFrame>;
+    readonly track: RemoteAudioTrack;
+  }>();
   let closed = false;
+  const closeReaders = async () => {
+    const active = [...readers];
+    readers.clear();
+    for (const { reader, track } of active) {
+      await reader.cancel().catch(() => {});
+      try {
+        track.closeAudioStreams();
+      } catch {
+        // Best-effort teardown of native audio stream handles.
+      }
+    }
+  };
   const fromRuntime = (participant: RemoteParticipant | undefined) =>
     participant !== undefined && participant.identity !== publisher;
   const subscribe = (
     publication: RemoteTrackPublication,
     participant: RemoteParticipant,
   ) => {
-    if (publication.name === liveReplyTrackName && fromRuntime(participant))
+    if (
+      !closed &&
+      publication.name === liveReplyTrackName &&
+      fromRuntime(participant)
+    )
       publication.setSubscribed(true);
   };
   const readReply = async (track: RemoteAudioTrack) => {
+    if (closed) return;
     const stream = new AudioStream(track, {
       sampleRate: bridgeSampleRate,
       numChannels: 1,
       frameSizeMs: replyFrameMs,
     });
-    readers.add(stream);
+    const reader = stream.getReader();
+    const entry = { reader, track };
+    if (closed) {
+      await reader.cancel().catch(() => {});
+      try {
+        track.closeAudioStreams();
+      } catch {
+        // Best-effort teardown if closed concurrently.
+      }
+      return;
+    }
+    readers.add(entry);
     try {
-      for await (const frame of stream) {
-        if (closed) break;
-        input.handlers.replyAudio(frame.data);
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done || closed) break;
+        input.handlers.replyAudio(value.data);
       }
     } finally {
-      readers.delete(stream);
+      readers.delete(entry);
+      await reader.cancel().catch(() => {});
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader lock may already be released.
+      }
     }
   };
   if (live) {
     room.on(RoomEvent.TrackPublished, subscribe);
     room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       if (
+        !closed &&
         track instanceof RemoteAudioTrack &&
         publication.name === liveReplyTrackName &&
         fromRuntime(participant)
@@ -134,7 +173,7 @@ export async function connectLiveKitMedia(
         if (closed) return;
         closed = true;
         room.removeAllListeners();
-        for (const reader of readers) await reader.cancel().catch(() => {});
+        await closeReaders();
         if (publication.sid)
           await local.unpublishTrack(publication.sid).catch(() => {});
         await track.close().catch(() => {});
@@ -146,6 +185,7 @@ export async function connectLiveKitMedia(
   } catch (error) {
     closed = true;
     room.removeAllListeners();
+    await closeReaders();
     await track.close().catch(() => {});
     await source.close().catch(() => {});
     await room.disconnect().catch(() => {});

@@ -402,7 +402,12 @@ describe("LocalASRProvider", () => {
 
     await sendChunked(stream, makePcm(1_000, 8_000));
     await sendChunked(stream, makePcm(3_000, 0)); // decodes slowly meanwhile
+    // Silence behind the in-flight final must not emit coverage ahead of it.
+    expect(events).toEqual([]);
     releaseFinal();
+    await vi.waitFor(() =>
+      expect(events.some((event) => event.kind === "progress")).toBe(true),
+    );
     await stream.finish();
     await reading;
     await stream.close();
@@ -1262,5 +1267,390 @@ describe("LocalASRProvider", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("enforces a per-request hard timeout on relay and direct HTTP transcription calls", async () => {
+    const relaySignals: AbortSignal[] = [];
+    const relayFetch = vi.fn(
+      (_url: URL | string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (signal) {
+            relaySignals.push(signal);
+            signal.addEventListener(
+              "abort",
+              () => reject(signal.reason ?? new Error("aborted")),
+              { once: true },
+            );
+          }
+        }),
+    );
+
+    const relayProvider = new LocalASRProvider({
+      mode: "hardware_control",
+      transcribeTimeoutMs: 40,
+      segmentCloseMs: 200,
+      relay: {
+        url: "http://127.0.0.1:4319",
+        token: "internal-tok",
+        tenantId: "tenant-1",
+        ownerActorId: "actor-1",
+        computerId: "computer-1",
+      },
+      fetchImpl: relayFetch as unknown as typeof fetch,
+      createVad: async () => new ScriptedVad(),
+    });
+
+    const relayStream = await relayProvider.open(new AbortController().signal);
+    const relayReading = (async () => {
+      for await (const _event of relayStream.events()) {
+        // drain
+      }
+    })();
+    await sendChunked(relayStream, makePcm(300, 8_000));
+    await sendChunked(relayStream, makePcm(300, 0));
+
+    const relayError = await relayReading.catch((error: unknown) => error);
+    expect(relayError).toBeInstanceOf(VoiceFailure);
+    expect(relayError).toMatchObject({
+      code: "local_asr_timeout",
+      recoverable: true,
+    });
+    expect(isLocalModelFailure(relayError)).toBe(false);
+    expect(voiceTrackFailureCode(relayError)).toBe("local_asr_timeout");
+    expect(relaySignals).toHaveLength(1);
+    expect(relaySignals[0]!.aborted).toBe(true);
+    await relayStream.close();
+
+    const directSignals: AbortSignal[] = [];
+    const directFetch = vi.fn(
+      (_url: URL | string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (signal) {
+            directSignals.push(signal);
+            signal.addEventListener(
+              "abort",
+              () => reject(signal.reason ?? new Error("aborted")),
+              { once: true },
+            );
+          }
+        }),
+    );
+
+    const directProvider = new LocalASRProvider({
+      mode: "hardware_control",
+      transcribeTimeoutMs: 40,
+      segmentCloseMs: 200,
+      directUrl: "http://127.0.0.1:18771",
+      fetchImpl: directFetch as unknown as typeof fetch,
+      createVad: async () => new ScriptedVad(),
+    });
+
+    const directStream = await directProvider.open(
+      new AbortController().signal,
+    );
+    const directReading = (async () => {
+      for await (const _event of directStream.events()) {
+        // drain
+      }
+    })();
+    await sendChunked(directStream, makePcm(300, 8_000));
+    await sendChunked(directStream, makePcm(300, 0));
+
+    const directError = await directReading.catch((error: unknown) => error);
+    expect(directError).toBeInstanceOf(VoiceFailure);
+    expect(directError).toMatchObject({
+      code: "local_asr_timeout",
+      recoverable: true,
+    });
+    expect(isLocalModelFailure(directError)).toBe(false);
+    expect(directSignals).toHaveLength(1);
+    expect(directSignals[0]!.aborted).toBe(true);
+    await directStream.close();
+  });
+
+  it("times out a hung transcribeFn during warm-up and final decode without poisoning the provider", async () => {
+    let warmUpCalls = 0;
+    const provider = new LocalASRProvider({
+      mode: "chat_dictation",
+      warmUp: true,
+      transcribeTimeoutMs: 40,
+      segmentCloseMs: 200,
+      createVad: async () => new ScriptedVad(),
+      transcribe: async (input) => {
+        if (input.partial) {
+          warmUpCalls += 1;
+          if (warmUpCalls === 1) {
+            // Simulate a hung backend that ignores input.signal.
+            return await new Promise<never>(() => undefined);
+          }
+          return { text: "" };
+        }
+        return await new Promise<never>(() => undefined);
+      },
+    });
+
+    const first = await provider.open(new AbortController().signal);
+    expect(provider.engineLoading()).toBe(true);
+    await provider.engineSettled();
+    expect(provider.engineLoading()).toBe(false);
+
+    // Warm-up timeout must not poison the provider: next open warms cleanly.
+    const second = await provider.open(new AbortController().signal);
+    await provider.engineSettled();
+    expect(warmUpCalls).toBe(2);
+
+    // A hung final decode fails the stream promptly with recoverable local_asr_timeout.
+    const reading = (async () => {
+      for await (const _event of second.events()) {
+        // drain
+      }
+    })();
+    await sendChunked(second, makePcm(300, 8_000));
+    await sendChunked(second, makePcm(300, 0));
+    await expect(reading).rejects.toMatchObject({
+      code: "local_asr_timeout",
+      recoverable: true,
+    });
+
+    await first.close();
+    await second.close();
+  });
+
+  it("bounds pending final segment count and WAV bytes with recoverable local_asr_backlog", async () => {
+    let firstFinalSignal: AbortSignal | undefined;
+    let releaseFirstFinal!: () => void;
+    const firstFinalStarted = new Promise<void>((resolve) => {
+      releaseFirstFinal = resolve;
+    });
+    const providerByCount = new LocalASRProvider({
+      mode: "hardware_control",
+      segmentCloseMs: 200,
+      preRollMs: 0,
+      partialIntervalMs: 10_000,
+      maxPendingFinals: 3,
+      createVad: async () => new ScriptedVad(),
+      transcribe: async (input) => {
+        firstFinalSignal ??= input.signal;
+        releaseFirstFinal();
+        return await new Promise((_resolve, reject) => {
+          input.signal.addEventListener(
+            "abort",
+            () => reject(input.signal.reason ?? new Error("aborted")),
+            { once: true },
+          );
+        });
+      },
+    });
+
+    const countStream = await providerByCount.open(
+      new AbortController().signal,
+    );
+    const countReading = (async () => {
+      for await (const _event of countStream.events()) {
+        // drain
+      }
+    })();
+
+    // First 3 segments fit within maxPendingFinals = 3.
+    for (let i = 0; i < 3; i += 1) {
+      await sendChunked(countStream, makePcm(250, 8_000));
+      await sendChunked(countStream, makePcm(300, 0));
+    }
+    await firstFinalStarted;
+
+    // 4th closed segment exceeds maxPendingFinals -> fails sendPCM and events().
+    await sendChunked(countStream, makePcm(250, 8_000));
+    await expect(
+      sendChunked(countStream, makePcm(300, 0)),
+    ).rejects.toMatchObject({
+      code: "local_asr_backlog",
+      recoverable: true,
+    });
+    const countEventError = await countReading.catch((error: unknown) => error);
+    expect(countEventError).toBeInstanceOf(VoiceFailure);
+    expect(countEventError).toMatchObject({
+      code: "local_asr_backlog",
+      recoverable: true,
+    });
+    expect(isLocalModelFailure(countEventError)).toBe(false);
+    expect(firstFinalSignal?.aborted).toBe(true);
+    await countStream.close();
+
+    // Byte cap: each ~1.2s segment is ~38.4 KB WAV; 60 KB allows 1 segment and rejects the 2nd.
+    const providerByBytes = new LocalASRProvider({
+      mode: "hardware_control",
+      segmentCloseMs: 200,
+      preRollMs: 0,
+      partialIntervalMs: 10_000,
+      maxPendingFinals: 16,
+      maxPendingFinalBytes: 60_000,
+      createVad: async () => new ScriptedVad(),
+      transcribe: async (input) =>
+        await new Promise((_resolve, reject) => {
+          input.signal.addEventListener(
+            "abort",
+            () => reject(input.signal.reason ?? new Error("aborted")),
+            { once: true },
+          );
+        }),
+    });
+
+    const bytesStream = await providerByBytes.open(
+      new AbortController().signal,
+    );
+    const bytesReading = (async () => {
+      for await (const _event of bytesStream.events()) {
+        // drain
+      }
+    })();
+
+    await sendChunked(bytesStream, makePcm(1_000, 8_000));
+    await sendChunked(bytesStream, makePcm(300, 0));
+    await sendChunked(bytesStream, makePcm(1_000, 8_000));
+    await expect(
+      sendChunked(bytesStream, makePcm(300, 0)),
+    ).rejects.toMatchObject({
+      code: "local_asr_backlog",
+      recoverable: true,
+    });
+    await expect(bytesReading).rejects.toMatchObject({
+      code: "local_asr_backlog",
+      recoverable: true,
+    });
+    await bytesStream.close();
+
+    // Healthy draining releases counters so sessions longer than maxPendingFinals succeed.
+    let decoded = 0;
+    const healthyProvider = new LocalASRProvider({
+      mode: "hardware_control",
+      segmentCloseMs: 200,
+      preRollMs: 0,
+      partialIntervalMs: 10_000,
+      maxPendingFinals: 2,
+      createVad: async () => new ScriptedVad(),
+      transcribe: async () => {
+        decoded += 1;
+        return { text: `ok ${decoded}` };
+      },
+    });
+    const healthyStream = await healthyProvider.open(
+      new AbortController().signal,
+    );
+    const healthyEvents: ASREvent[] = [];
+    const healthyReading = (async () => {
+      for await (const event of healthyStream.events())
+        healthyEvents.push(event);
+    })();
+    for (let i = 0; i < 6; i += 1) {
+      await sendChunked(healthyStream, makePcm(250, 8_000));
+      await sendChunked(healthyStream, makePcm(300, 0));
+      await vi.waitFor(() =>
+        expect(healthyEvents.filter((e) => e.kind === "final").length).toBe(
+          i + 1,
+        ),
+      );
+    }
+    await healthyStream.finish();
+    await healthyReading;
+    await healthyStream.close();
+  });
+
+  it("coalesces 10 seconds of silence behind an in-flight final into at most one queued progress task without breaking ordering", async () => {
+    let notifyFirstFinalStarted!: () => void;
+    const firstFinalStarted = new Promise<void>((resolve) => {
+      notifyFirstFinalStarted = resolve;
+    });
+    let releaseFirstFinal!: () => void;
+    const firstFinalGate = new Promise<void>((resolve) => {
+      releaseFirstFinal = resolve;
+    });
+    let finalCalls = 0;
+
+    const provider = new LocalASRProvider({
+      mode: "hardware_control",
+      segmentCloseMs: 400,
+      partialIntervalMs: 10_000,
+      progressIntervalMs: 500,
+      preRollMs: 300,
+      createVad: async () => new ScriptedVad(),
+      transcribe: async (input) => {
+        if (input.partial) return { text: "" };
+        finalCalls += 1;
+        if (finalCalls === 1) {
+          notifyFirstFinalStarted();
+          await firstFinalGate;
+        }
+        return { text: `segment ${finalCalls}` };
+      },
+    });
+
+    const stream = await provider.open(new AbortController().signal);
+    const events: ASREvent[] = [];
+    const reading = (async () => {
+      for await (const event of stream.events()) events.push(event);
+    })();
+
+    // Close segment 1 so final #1 blocks the serial queue.
+    await sendChunked(stream, makePcm(500, 8_000));
+    await sendChunked(stream, makePcm(450, 0));
+    await firstFinalStarted;
+
+    // Feed 10 seconds of silence (~312 VAD windows at 32 ms) while final #1 is busy.
+    await sendChunked(stream, makePcm(10_000, 0));
+    expect(events).toEqual([]);
+
+    const internalQueue = (
+      stream as unknown as { serialQueue: readonly unknown[] }
+    ).serialQueue;
+    expect(internalQueue.length).toBeLessThanOrEqual(1);
+
+    // Feed a second speech segment + another 2 seconds of silence while final #1 is
+    // still blocked: the first silence slot must freeze before final #2 so coverage
+    // remains strictly monotonic across final #1 -> progress -> final #2 -> progress.
+    await sendChunked(stream, makePcm(500, 8_000));
+    await sendChunked(stream, makePcm(2_500, 0));
+    // Expect: [coalesced progress #1, final #2, coalesced progress #2] = 3 entries.
+    expect(internalQueue.length).toBe(3);
+
+    releaseFirstFinal();
+    await vi.waitFor(() =>
+      expect(events.filter((event) => event.kind === "final")).toHaveLength(2),
+    );
+    await vi.waitFor(() =>
+      expect(
+        events.filter((event) => event.kind === "progress").length,
+      ).toBeGreaterThanOrEqual(2),
+    );
+    const progressBeforeFinish = events.filter(
+      (event) => event.kind === "progress",
+    );
+    // Exactly 1 progress for the 10 s silence before segment #2, and 1 for the 2 s silence after.
+    expect(progressBeforeFinish).toHaveLength(2);
+
+    await stream.finish();
+    await reading;
+    await stream.close();
+
+    const committed = events
+      .map((event) => event.committedThroughMs)
+      .filter((value): value is number => value !== undefined);
+    expect(committed.length).toBeGreaterThanOrEqual(4);
+    for (let i = 1; i < committed.length; i += 1) {
+      expect(committed[i]).toBeGreaterThanOrEqual(committed[i - 1]!);
+    }
+    const finals = events.filter((event) => event.kind === "final");
+    expect(finals.map((event) => event.text)).toEqual([
+      "segment 1",
+      "segment 2",
+    ]);
+    // First coalesced progress sits cleanly between final #1 and final #2.
+    expect(progressBeforeFinish[0]!.committedThroughMs!).toBeGreaterThanOrEqual(
+      10_500,
+    );
+    expect(progressBeforeFinish[0]!.committedThroughMs!).toBeLessThanOrEqual(
+      finals[1]!.startOffsetMs,
+    );
   });
 });
