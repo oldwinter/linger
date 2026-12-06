@@ -16,7 +16,6 @@ import (
 )
 
 func TestCompressResponsesCompressesLargeJSONOnly(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	large := strings.Repeat(`{"skill_bindings":"same text again and again"},`, 200)
 	engine.GET("/large", func(c *gin.Context) { c.Data(http.StatusOK, "application/json; charset=utf-8", []byte(large)) })
@@ -82,7 +81,6 @@ func TestCompressResponsesCompressesLargeJSONOnly(t *testing.T) {
 }
 
 func TestCompressResponsesLeavesEventStreamsFlushing(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	release := make(chan struct{})
 	engine.GET("/events", func(c *gin.Context) {

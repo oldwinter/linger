@@ -86,7 +86,6 @@ func TestRegisterExternalChannelsTunnelOptionalLifecycle(t *testing.T) {
 }
 
 func TestInboundWebhookAndExternalChannelEnforceMaxBytesReader413(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
 	t.Run("inbound webhook rejects body over 1 MiB with 413", func(t *testing.T) {

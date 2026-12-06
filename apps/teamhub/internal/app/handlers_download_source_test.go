@@ -39,7 +39,6 @@ func (f *downloadSourceComputerFake) RedetectLocalComputerDownloadSource(context
 }
 
 func TestDownloadSourceRejectsInvalidPreferenceBeforeTheComputer(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	app := &App{logger: slog.New(slog.DiscardHandler)}
 	management := &downloadSourceComputerFake{}
 	app.localComputers = management
@@ -70,7 +69,6 @@ func TestDownloadSourceRejectsInvalidPreferenceBeforeTheComputer(t *testing.T) {
 }
 
 func TestDownloadSourceMutationsStayOfflineWhenTheComputerIsOffline(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	seen := time.Now().Add(-time.Minute)
 	offline := agentruntimestate.LocalComputer{
 		ComputerID: "computer_1",

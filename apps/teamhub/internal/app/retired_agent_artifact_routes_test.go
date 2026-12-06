@@ -11,7 +11,6 @@ import (
 )
 
 func TestRetiredAgentArtifactRoutesAreAbsent(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{cfg: config.ForTest(func(c *config.Config) {
 		c.TeamHubInternalToken = "service-token"
 	})}

@@ -78,7 +78,6 @@ func testCanceledRequestErrorBoundary(t *testing.T, handle func(*App, *gin.Conte
 }
 
 func TestRequestContextDoesNotLogCanceledRequestAsHTTP200(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	var logs bytes.Buffer
 	a := &App{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
 	engine := gin.New()
