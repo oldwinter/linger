@@ -250,5 +250,94 @@ describe("AmbientSentinelModule", () => {
     expect(() => linkStore.updateConfig({ enabled: true })).toThrow(
       /symlinked storage path/i,
     );
+
+    // Enforces max rule cap and rejects malformed non-object config sub-patches.
+    const capStore = new SentinelStore({
+      filePath: path.join(tempDirectory(), "cap.json"),
+    });
+    expect(() => capStore.updateConfig({ sources: null as never })).toThrow(
+      /Invalid sources patch/,
+    );
+    const tooManyRules = Array.from({ length: 101 }, (_, idx) => ({
+      id: `r-${idx}`,
+      name: `Rule ${idx}`,
+      naturalCondition: "Downloaded invoice .pdf",
+      preferredAction: "quick_note_prompt" as const,
+      enabled: true,
+    }));
+    expect(() => capStore.setRules(tooManyRules)).toThrow(/at most 100 rules/i);
+  });
+
+  it("serializes collector start vs stop races, stops replaced collectors, and avoids 32-bit pause timer overflow", async () => {
+    vi.useFakeTimers();
+    let nowMs = Date.parse("2026-12-01T14:00:00Z");
+    const dir = tempDirectory();
+
+    let resolveStart!: () => void;
+    let slowActive = false;
+    let stopCalls = 0;
+    const slowCollector: SignalCollector = {
+      source: "browser",
+      start: async () => {
+        slowActive = true;
+        await new Promise<void>((resolve) => {
+          resolveStart = resolve;
+        });
+      },
+      stop: () => {
+        slowActive = false;
+        stopCalls += 1;
+      },
+    };
+
+    const sentinel = new AmbientSentinelModule({
+      storeFilePath: path.join(dir, "race-sentinel.json"),
+      collectors: { browser: slowCollector },
+      now: () => nowMs,
+    });
+    const host = testHost([stubModule("Config"), sentinel]);
+    await host.start();
+
+    // Trigger async collector start, then call stop() before start() resolves.
+    const enabling = sentinel.updateConfig({
+      enabled: true,
+      sources: { browser: true },
+    });
+    await Promise.resolve();
+    const stopping = host.stop("quit");
+    resolveStart();
+    await Promise.all([enabling, stopping]);
+
+    // Slow collector MUST have been stopped cleanly and never left active after stop().
+    expect(slowActive).toBe(false);
+    expect(stopCalls).toBeGreaterThanOrEqual(1);
+    expect(sentinel.getSnapshot().activeSources).toEqual([]);
+
+    // Replacing an active collector stops the previous one cleanly.
+    const spyA = createSpyCollector("clipboard");
+    const spyB = createSpyCollector("clipboard");
+    const sentinel2 = new AmbientSentinelModule({
+      storeFilePath: path.join(dir, "replace-sentinel.json"),
+      collectors: { clipboard: spyA.collector },
+      now: () => nowMs,
+    });
+    const host2 = testHost([stubModule("Config"), sentinel2]);
+    await host2.start();
+    await sentinel2.updateConfig({
+      enabled: true,
+      sources: { clipboard: true },
+    });
+    expect(spyA.isActive()).toBe(true);
+
+    sentinel2.registerCollector(spyB.collector);
+    await sentinel2.pause(30 * 24 * 60 * 60_000); // > 24.8 days
+    expect(spyA.isActive()).toBe(false);
+    expect(spyB.isActive()).toBe(false);
+
+    nowMs += 10_000;
+    vi.advanceTimersByTime(10_000);
+    expect(sentinel2.getSnapshot().paused).toBe(true);
+
+    await host2.stop("quit");
   });
 });

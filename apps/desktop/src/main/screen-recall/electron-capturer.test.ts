@@ -762,6 +762,43 @@ describe("electron-capturer", () => {
           windowTitle: "",
         }),
       ).toBeNull();
+
+      // 3) Visible password manager or sensitive banking/.env window alongside active
+      //    window blocks full-screen fallback to prevent capturing side-by-side secrets.
+      for (const sensitiveVisible of [
+        "All Vaults — 1Password",
+        "KeePassXC - Database.kdbx",
+        "Chase Online Banking — Checking",
+        "vim .env.production — zsh",
+      ]) {
+        const sensitiveFallback = createElectronScreenCapturer({
+          desktopCapturer: {
+            getSources: async () => [
+              makeSource("window:9:0", sensitiveVisible),
+              makeSource("screen:0:0", "Entire Screen"),
+            ],
+          },
+          platform: "linux",
+        });
+        expect(
+          await sensitiveFallback.captureActiveWindow({
+            windowId: "linux:44",
+            appName: "Notes",
+            windowTitle: "Scratchpad",
+          }),
+          sensitiveVisible,
+        ).toBeNull();
+      }
+
+      // 4) Windows PATH injection via tampered SystemRoot is ignored.
+      const winEnv = buildMinimalProbeEnv("win32", {
+        SystemRoot: "C:\\Windows;C:\\AttackerBin",
+        TEMP: "C:\\Temp\r\nevil",
+      });
+      expect(winEnv.PATH).toBe(
+        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0;C:\\Windows\\System32;C:\\Windows",
+      );
+      expect(winEnv.TEMP).toBeUndefined();
     });
   });
 });

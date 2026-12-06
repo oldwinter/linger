@@ -207,14 +207,18 @@ describe("privacy-exclusions", () => {
       "/(a|aa)+$/",
       "/(a{1,5})+$/",
       "/(a+)\\1+$/",
+      "/(a+)(a+)b/",
+      "/.*a.*a.*b/",
       "/.*a.*a.*a.*a.*b/",
+      "/a{0,32}a{0,32}a{0,32}a{0,32}a{0,32}b/",
+      "/a{0,100}b/",
       "/foo/g",
     ];
     const startMs = Date.now();
     const verdict = evaluatePrivacyGuard(
       win({
         appName: "Notes",
-        windowTitle: `${"a".repeat(60)}!`,
+        windowTitle: `${"a".repeat(200)}!`,
       }),
       {
         enabled: true,

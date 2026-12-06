@@ -16,7 +16,7 @@ export const diagnosticsDialogs = (
 ): DiagnosticsPrompts => {
   const show = async (options: MessageBoxOptions): Promise<number> => {
     const parent = window();
-    const { response } = await (parent
+    const { response } = await (parent && !parent.isDestroyed?.()
       ? dialog.showMessageBox(parent, options)
       : dialog.showMessageBox(options));
     return response;

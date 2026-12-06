@@ -1,13 +1,18 @@
 import { randomBytes } from "node:crypto";
 import {
-  appendFileSync,
   chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
-  readFileSync,
+  openSync,
+  readdirSync,
+  readSync,
   renameSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import path from "node:path";
 
@@ -125,6 +130,74 @@ export type ScreenRecallConfigPatch = Partial<
 >;
 
 const DEFAULT_CURRENT_CONTEXT_MAX_AGE_MS = 10 * 60_000;
+const MAX_META_FILE_BYTES = 512 * 1024;
+const MAX_RECORDS_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_SEARCH_QUERY_CHARS = 512;
+const MAX_SEARCH_QUERY_TOKENS = 32;
+
+const readOnlyNoFollowFlags = (): number =>
+  fsConstants.O_RDONLY |
+  (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
+
+const appendNoFollowFlags = (): number =>
+  fsConstants.O_WRONLY |
+  fsConstants.O_CREAT |
+  fsConstants.O_APPEND |
+  (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
+
+function readBoundedRegularFileSync(
+  targetPath: string,
+  maxBytes: number,
+): string {
+  const fd = openSync(targetPath, readOnlyNoFollowFlags());
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) {
+      throw new LocalOnlySecurityError(
+        "PATH_OUTSIDE_ROOT",
+        targetPath,
+        "non-regular file rejected in Screen Recall storage",
+      );
+    }
+    if (info.size > maxBytes) {
+      throw new Error(
+        `Screen Recall storage file exceeds ${maxBytes} byte limit`,
+      );
+    }
+    if (info.size === 0) return "";
+    const buffer = Buffer.alloc(info.size);
+    let offset = 0;
+    while (offset < info.size) {
+      const read = readSync(fd, buffer, offset, info.size - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    return buffer.subarray(0, offset).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function appendPrivateLineSync(targetPath: string, line: string): void {
+  const fd = openSync(targetPath, appendNoFollowFlags(), 0o600);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) {
+      throw new LocalOnlySecurityError(
+        "PATH_OUTSIDE_ROOT",
+        targetPath,
+        "non-regular file rejected in Screen Recall storage",
+      );
+    }
+    const payload = Buffer.from(line, "utf8");
+    let written = 0;
+    while (written < payload.length) {
+      written += writeSync(fd, payload, written, payload.length - written);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /**
  * 100% local private recall index persisted as NDJSON (`records.ndjson`) +
@@ -197,6 +270,14 @@ export class RecallStore {
   }
 
   updateConfig(patch: ScreenRecallConfigPatch): ScreenRecallConfig {
+    if (
+      patch.exclusions !== undefined &&
+      (typeof patch.exclusions !== "object" ||
+        patch.exclusions === null ||
+        Array.isArray(patch.exclusions))
+    ) {
+      throw new Error("Invalid exclusions patch");
+    }
     const merged = screenRecallConfigSchema.parse({
       ...this.#config,
       ...patch,
@@ -268,9 +349,10 @@ export class RecallStore {
     } else {
       this.#ensurePrivateDataDir();
       this.#assertNotSymlink(this.#recordsFile);
-      appendFileSync(this.#recordsFile, `${JSON.stringify(validated)}\n`, {
-        mode: 0o600,
-      });
+      appendPrivateLineSync(
+        this.#recordsFile,
+        `${JSON.stringify(validated)}\n`,
+      );
       if (process.platform !== "win32") {
         try {
           chmodSync(this.#recordsFile, 0o600);
@@ -366,13 +448,122 @@ export class RecallStore {
     return { deletedRecords, deletedFiles };
   }
 
+  /**
+   * Enforces a total disk-byte cap across raw frame files inside `framesDir`,
+   * evicting oldest raw frames first while preserving structured text records.
+   */
+  enforceRawFramesQuota(maxTotalBytes: number): {
+    readonly evictedRecordIds: readonly string[];
+    readonly evictedFiles: number;
+  } {
+    if (!Number.isFinite(maxTotalBytes) || maxTotalBytes < 0) {
+      return { evictedRecordIds: [], evictedFiles: 0 };
+    }
+    const resolvedRoot = path.resolve(this.#framesDir);
+    let rootInfo;
+    try {
+      rootInfo = lstatSync(resolvedRoot);
+    } catch {
+      return { evictedRecordIds: [], evictedFiles: 0 };
+    }
+    if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) {
+      return { evictedRecordIds: [], evictedFiles: 0 };
+    }
+
+    const fileEntries: {
+      readonly filePath: string;
+      readonly size: number;
+      readonly mtimeMs: number;
+    }[] = [];
+    let totalBytes = 0;
+    for (const entry of readdirSync(resolvedRoot, { withFileTypes: true })) {
+      if (entry.isSymbolicLink() || !entry.isFile()) continue;
+      const fullPath = path.join(resolvedRoot, entry.name);
+      try {
+        const safe = assertFramePathWithinRoot(resolvedRoot, fullPath);
+        const info = lstatSync(safe);
+        if (info.isSymbolicLink() || !info.isFile()) continue;
+        totalBytes += info.size;
+        fileEntries.push({
+          filePath: safe,
+          size: info.size,
+          mtimeMs: info.mtimeMs,
+        });
+      } catch {
+        // Skip invalid or vanished entries.
+      }
+    }
+
+    if (totalBytes <= maxTotalBytes) {
+      return { evictedRecordIds: [], evictedFiles: 0 };
+    }
+
+    const recordIdByPath = new Map<string, string>();
+    for (const record of this.#records) {
+      if (!record.raw_frame_path) continue;
+      try {
+        recordIdByPath.set(
+          assertFramePathWithinRoot(resolvedRoot, record.raw_frame_path),
+          record.id,
+        );
+      } catch {
+        // Ignore invalid paths outside framesDir.
+      }
+    }
+
+    fileEntries.sort(
+      (a, b) => a.mtimeMs - b.mtimeMs || a.filePath.localeCompare(b.filePath),
+    );
+    const evictedRecordIds: string[] = [];
+    let evictedFiles = 0;
+    for (const candidate of fileEntries) {
+      if (totalBytes <= maxTotalBytes) break;
+      if (this.#unlinkFrameSafe(candidate.filePath)) {
+        totalBytes = Math.max(0, totalBytes - candidate.size);
+        evictedFiles += 1;
+        const ownerId = recordIdByPath.get(candidate.filePath);
+        if (ownerId) evictedRecordIds.push(ownerId);
+      }
+    }
+
+    if (evictedRecordIds.length > 0 || evictedFiles > 0) {
+      this.markRawFramesPurged(
+        evictedRecordIds,
+        evictedFiles,
+        new Date(this.#now()).toISOString(),
+      );
+    }
+    return { evictedRecordIds, evictedFiles };
+  }
+
   search(query: RecallSearchQuery = {}): RecallSearchResult {
-    const queryTokens = query.query ? tokenize(query.query) : [];
-    const appFilter = query.appName?.trim().toLowerCase() || undefined;
-    const tagFilter = query.tag?.trim().toLowerCase() || undefined;
-    const colorFilter = query.color?.trim().toLowerCase() || undefined;
-    const fromMs = query.from ? Date.parse(query.from) : Number.NaN;
-    const toMs = query.to ? Date.parse(query.to) : Number.NaN;
+    const rawQuery =
+      typeof query.query === "string"
+        ? query.query.slice(0, MAX_SEARCH_QUERY_CHARS)
+        : "";
+    const queryTokens = rawQuery
+      ? tokenize(rawQuery).slice(0, MAX_SEARCH_QUERY_TOKENS)
+      : [];
+    const appFilter =
+      typeof query.appName === "string"
+        ? query.appName.trim().toLowerCase() || undefined
+        : undefined;
+    const tagFilter =
+      typeof query.tag === "string"
+        ? query.tag.trim().toLowerCase() || undefined
+        : undefined;
+    const colorFilter =
+      typeof query.color === "string"
+        ? query.color.trim().toLowerCase() || undefined
+        : undefined;
+    const fromMs =
+      typeof query.from === "string" && query.from
+        ? Date.parse(query.from)
+        : Number.NaN;
+    const toMs =
+      typeof query.to === "string" && query.to
+        ? Date.parse(query.to)
+        : Number.NaN;
 
     let candidateIds: Set<string> | null = null;
     if (queryTokens.length > 0) {
@@ -441,8 +632,16 @@ export class RecallStore {
       );
     });
 
-    const offset = Math.max(0, query.offset ?? 0);
-    const limit = Math.max(1, Math.min(200, query.limit ?? 50));
+    const rawOffset =
+      typeof query.offset === "number" && Number.isFinite(query.offset)
+        ? Math.floor(query.offset)
+        : 0;
+    const rawLimit =
+      typeof query.limit === "number" && Number.isFinite(query.limit)
+        ? Math.floor(query.limit)
+        : 50;
+    const offset = Math.max(0, Math.min(20_000, rawOffset));
+    const limit = Math.max(1, Math.min(200, rawLimit));
     const items = scored.slice(offset, offset + limit).map((s) => s.record);
     const facets = this.facets();
 
@@ -569,7 +768,10 @@ export class RecallStore {
     try {
       this.#assertNotSymlink(this.#dataDir);
       this.#assertNotSymlink(this.#metaFile);
-      const rawMeta = readFileSync(this.#metaFile, "utf8");
+      const rawMeta = readBoundedRegularFileSync(
+        this.#metaFile,
+        MAX_META_FILE_BYTES,
+      );
       const parsed: unknown = JSON.parse(rawMeta);
       const validated = persistedMetaSchema.safeParse(parsed);
       if (validated.success) {
@@ -583,12 +785,15 @@ export class RecallStore {
         this.#stats = validated.data.stats;
       }
     } catch {
-      // Missing, symlinked, or tampered meta file starts from safe default-OFF settings.
+      // Missing, oversized, symlinked, or tampered meta file starts from safe default-OFF settings.
     }
 
     try {
       this.#assertNotSymlink(this.#recordsFile);
-      const rawNdjson = readFileSync(this.#recordsFile, "utf8");
+      const rawNdjson = readBoundedRegularFileSync(
+        this.#recordsFile,
+        MAX_RECORDS_FILE_BYTES,
+      );
       const loaded: RecallRecord[] = [];
       for (const line of rawNdjson.split(/\r?\n/)) {
         const trimmed = line.trim();

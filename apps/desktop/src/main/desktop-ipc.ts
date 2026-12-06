@@ -1,3 +1,5 @@
+import os from "node:os";
+
 import { app, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { LOCAL_MODEL_ID_PATTERN } from "@linger/service-kit/local-model-id";
 import { z } from "zod";
@@ -23,7 +25,8 @@ import {
   type WorkspaceGrant,
 } from "./config.js";
 import { ConnectorOAuth } from "./connector-oauth.js";
-import type { DiagnosticsModule } from "./diagnostics.js";
+import { homeRedactor, type DiagnosticsModule } from "./diagnostics.js";
+import { redactDiagnostics } from "./diagnostics-redaction.js";
 import type { DriverUpdaterHost } from "./driver-updater.js";
 import type { EnrollmentModule } from "./enrollment.js";
 import {
@@ -35,12 +38,12 @@ import type { LanguageModule } from "./language.js";
 import type { LocalModelsStorageHost } from "./local-models-storage.js";
 import type { LocalServerModule } from "./local-server.js";
 import type { Module, ModuleContext } from "./modules.js";
-import { sameOrigin } from "./navigation.js";
+import { hasControlChars, sameOrigin } from "./navigation.js";
 import type { PowerGuardModule } from "./power-guard.js";
 import type { ReleaseOrchestratorModule } from "./release-orchestrator.js";
 import type { ScreenRecallModule } from "./screen-recall/module.js";
 import type { AmbientSentinelModule } from "./sentinel/module.js";
-import type { SentinelRuleInput } from "./sentinel/types.js";
+import { quietHoursSchema, sentinelRuleInputSchema } from "./sentinel/types.js";
 import { applyShellTheme } from "./shell-theme.js";
 import {
   runDesktopPermissionStep,
@@ -65,7 +68,55 @@ export interface DesktopMobileCompanionHost {
   show(): void;
 }
 
-const grantIdInput = z.string().min(1).max(128);
+const FORBIDDEN_OBJECT_KEYS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+const MAX_IPC_ERROR_CHARS = 500;
+const MAX_INSPECT_DEPTH = 6;
+
+const noControlChars = (value: string): boolean => !hasControlChars(value);
+
+function hasForbiddenObjectKeys(value: unknown, depth = 0): boolean {
+  if (depth > MAX_INSPECT_DEPTH) return true;
+  if (value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) {
+    return value.some((item) => hasForbiddenObjectKeys(item, depth + 1));
+  }
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) return true;
+    if (
+      hasForbiddenObjectKeys((value as Record<string, unknown>)[key], depth + 1)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizeErrorForRenderer(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const withoutHome = homeRedactor(os.homedir());
+  const redacted = withoutHome(redactDiagnostics(raw)).trim();
+  if (!redacted) return "Operation failed";
+  return redacted.length > MAX_IPC_ERROR_CHARS
+    ? `${redacted.slice(0, MAX_IPC_ERROR_CHARS - 3)}...`
+    : redacted;
+}
+
+function rejectForbiddenKeys(value: unknown): unknown {
+  if (hasForbiddenObjectKeys(value)) {
+    throw new Error("Invalid IPC payload");
+  }
+  return value;
+}
+
+const grantIdInput = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine(noControlChars, "Invalid grant id");
 // Electron's badge is a count on the app icon, so it takes only a small
 // non-negative integer.
 const badgeCountInput = z.number().int().min(0).max(1_000_000);
@@ -78,7 +129,11 @@ const changelogVersionInput = z
   .min(1)
   .max(64)
   .regex(/^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$/);
-const voiceWindowFrameNameInput = z.string().min(1).max(128);
+const voiceWindowFrameNameInput = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine(noControlChars, "Invalid frame name");
 const voiceWindowBoundsInput = z
   .object({
     expanded: z.boolean(),
@@ -90,7 +145,13 @@ const voiceWindowBoundsInput = z
 // server must not be able to repoint the app. It changes on app://offline.
 const settingsPatchInput = z
   .object({
-    displayName: z.string().min(1).max(120).optional(),
+    displayName: z
+      .string()
+      .trim()
+      .min(1)
+      .max(120)
+      .refine(noControlChars, "Invalid display name")
+      .optional(),
     preventSleep: z.boolean().optional(),
   })
   .strict();
@@ -114,7 +175,12 @@ const shortcutsPatchInput = z
 
 const worktreeOpenInput = z
   .object({
-    path: z.string().trim().min(1).max(4096),
+    path: z
+      .string()
+      .trim()
+      .min(1)
+      .max(4096)
+      .refine(noControlChars, "Path must not contain control characters"),
     app: z.enum(["vscode", "cursor", "finder"]),
   })
   .strict();
@@ -146,7 +212,13 @@ const permissionStepInput = z.discriminatedUnion("action", [
 
 const driverInstallRequestInput = z
   .object({
-    gpuName: z.string().trim().min(1).max(200).optional(),
+    gpuName: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .refine(noControlChars, "Invalid GPU name")
+      .optional(),
     requiredCuda: z
       .string()
       .trim()
@@ -160,9 +232,14 @@ const storageTargetPathInput = z
   .string()
   .min(1)
   .max(4096)
-  .refine((value) => !value.includes("\0"), "Path must not contain NUL bytes");
+  .refine(noControlChars, "Path must not contain control characters");
 
-const ambientIdInput = z.string().trim().min(1).max(160);
+const ambientIdInput = z
+  .string()
+  .trim()
+  .min(1)
+  .max(160)
+  .refine(noControlChars, "Invalid identifier");
 const optionalDurationMsInput = z
   .number()
   .finite()
@@ -170,8 +247,163 @@ const optionalDurationMsInput = z
   .max(7 * 24 * 60 * 60_000)
   .optional();
 const sentinelTriggerStatusInput = z.enum(["pending", "accepted", "dismissed"]);
-const blockedEntryInput = z.string().trim().min(1).max(200);
-const plainObjectInput = z.record(z.string(), z.unknown());
+const blockedEntryInput = z
+  .string()
+  .trim()
+  .min(1)
+  .max(200)
+  .refine(noControlChars, "Invalid exclusion entry");
+const sentinelConfigPatchInput = z
+  .object({
+    enabled: z.boolean().optional(),
+    sources: z
+      .object({
+        clipboard: z.boolean().optional(),
+        downloads: z.boolean().optional(),
+        terminal: z.boolean().optional(),
+        browser: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+    localModelUrl: z
+      .string()
+      .min(1)
+      .max(2048)
+      .refine(noControlChars, "Invalid URL")
+      .optional(),
+    localModelId: z
+      .string()
+      .min(1)
+      .max(160)
+      .refine(noControlChars, "Invalid model id")
+      .optional(),
+    modelTimeoutMs: z.number().int().min(500).max(60_000).optional(),
+    confidenceThreshold: z.number().finite().min(0).max(1).optional(),
+    defaultRuleCooldownMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(24 * 60 * 60 * 1000)
+      .optional(),
+    maxTriggersPerHour: z.number().int().min(1).max(200).optional(),
+    minTriggerGapMs: z
+      .number()
+      .int()
+      .min(0)
+      .max(60 * 60 * 1000)
+      .optional(),
+    quietHours: quietHoursSchema.partial().strict().optional(),
+    maxLedgerEntries: z.number().int().min(10).max(1000).optional(),
+  })
+  .strict();
+const sentinelRuleStrictInput = sentinelRuleInputSchema.strict();
+const screenRecallConfigPatchInput = z
+  .object({
+    enabled: z.boolean().optional(),
+    checkIntervalMs: z.number().int().min(1_000).max(300_000).optional(),
+    minCaptureGapMs: z.number().int().min(500).max(300_000).optional(),
+    visualDeltaThreshold: z.number().finite().min(0.01).max(1).optional(),
+    rawFrameRetentionHours: z.number().finite().min(0).max(168).optional(),
+    maxRecords: z.number().int().min(50).max(20_000).optional(),
+    localVlmUrl: z
+      .string()
+      .min(1)
+      .max(2048)
+      .refine(noControlChars, "Invalid URL")
+      .optional(),
+    localVlmModelId: z
+      .string()
+      .min(1)
+      .max(160)
+      .refine(noControlChars, "Invalid model id")
+      .optional(),
+    localOcrUrl: z
+      .string()
+      .min(1)
+      .max(2048)
+      .refine(noControlChars, "Invalid URL")
+      .nullable()
+      .optional(),
+    inferenceTimeoutMs: z.number().int().min(1_000).max(120_000).optional(),
+    exclusions: z
+      .object({
+        blockedApps: z
+          .array(
+            z
+              .string()
+              .trim()
+              .min(1)
+              .max(120)
+              .refine(noControlChars, "Invalid app name"),
+          )
+          .max(200)
+          .optional(),
+        blockedTitlePatterns: z
+          .array(
+            z
+              .string()
+              .trim()
+              .min(1)
+              .max(200)
+              .refine(noControlChars, "Invalid title pattern"),
+          )
+          .max(200)
+          .optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+const screenRecallSearchInput = z
+  .object({
+    query: z
+      .string()
+      .max(512)
+      .refine(noControlChars, "Invalid query")
+      .optional(),
+    appName: z
+      .string()
+      .max(120)
+      .refine(noControlChars, "Invalid app filter")
+      .optional(),
+    tag: z
+      .string()
+      .max(64)
+      .refine(noControlChars, "Invalid tag filter")
+      .optional(),
+    color: z
+      .string()
+      .max(64)
+      .refine(noControlChars, "Invalid color filter")
+      .optional(),
+    from: z.string().max(64).refine(noControlChars, "Invalid date").optional(),
+    to: z.string().max(64).refine(noControlChars, "Invalid date").optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+    offset: z.number().int().min(0).max(20_000).optional(),
+  })
+  .strict();
+const mobileCompanionCommandInput = z
+  .unknown()
+  .refine(
+    (value) =>
+      typeof value === "object" &&
+      value !== null &&
+      !Array.isArray(value) &&
+      Object.keys(value).length <= 16 &&
+      !hasForbiddenObjectKeys(value),
+    "Invalid mobile companion command",
+  )
+  .pipe(
+    z
+      .object({
+        op: z
+          .string()
+          .min(1)
+          .max(64)
+          .refine(noControlChars, "Invalid operation"),
+      })
+      .passthrough(),
+  );
 const piPrewarmReasonInput = z.enum(["byok", "local", "pi"]);
 
 const view = (grant: WorkspaceGrant): WorkspaceGrantView => ({ ...grant });
@@ -277,6 +509,7 @@ export class DesktopIpcModule implements Module {
     ipcMain.handle(IPC.connectorOAuthPrepare, (event: IpcMainInvokeEvent) => {
       const contents = windows.webContents();
       const origin = ctx.config.get().serverUrl;
+      const frameOrigin = event.senderFrame?.origin;
       if (
         !contents ||
         contents.isDestroyed?.() ||
@@ -284,13 +517,17 @@ export class DesktopIpcModule implements Module {
         !origin ||
         event.sender !== contents ||
         event.senderFrame !== contents.mainFrame ||
+        (typeof frameOrigin === "string" && !sameOrigin(frameOrigin, origin)) ||
         !sameOrigin(contents.getURL(), origin)
       ) {
         throw new Error("Not allowed");
       }
       return oauth.prepare((account) => {
+        const activeServer = ctx.config.get().serverUrl;
         if (
           contents.isDestroyed() ||
+          !activeServer ||
+          !sameOrigin(activeServer, origin) ||
           !sameOrigin(contents.getURL(), origin) ||
           contents !== windows.webContents()
         )
@@ -339,7 +576,9 @@ export class DesktopIpcModule implements Module {
           contents.isDestroyed?.() ||
           !contents.mainFrame ||
           event.sender !== contents ||
-          event.senderFrame !== contents.mainFrame
+          event.senderFrame !== contents.mainFrame ||
+          (typeof contents.getURL === "function" &&
+            !sameOrigin(contents.getURL(), serverUrl))
         ) {
           ctx.log.warn("ipc.rejected_origin", { channel });
           throw new Error("Not allowed");
@@ -405,7 +644,7 @@ export class DesktopIpcModule implements Module {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         ctx.log.warn("local_server.account_sign_in_failed", { error: message });
-        return { ok: false, message };
+        return { ok: false, message: sanitizeErrorForRenderer(error) };
       }
     });
     handle(IPC.localAccountSyncEmail, async (): Promise<void> => {
@@ -463,11 +702,15 @@ export class DesktopIpcModule implements Module {
     );
     // The same save as the tray's; the page learns only whether it worked.
     handle(IPC.diagnosticsSave, async () => {
+      let failureMessage: string | undefined;
       try {
         await diagnostics.save();
       } catch (error) {
         ctx.log.warn("ipc.diagnostics_failed", { error: String(error) });
-        throw error;
+        failureMessage = sanitizeErrorForRenderer(error);
+      }
+      if (failureMessage !== undefined) {
+        throw new Error(failureMessage);
       }
     });
     const bundleStore = optionalModule<BundleStoreModule>("BundleStore");
@@ -639,11 +882,13 @@ export class DesktopIpcModule implements Module {
         ambientSentinel.getSnapshot(),
       );
       handleMainFrame(IPC.ambientSentinelUpdateConfig, (patch) =>
-        ambientSentinel.updateConfig(plainObjectInput.parse(patch)),
+        ambientSentinel.updateConfig(
+          sentinelConfigPatchInput.parse(rejectForbiddenKeys(patch)),
+        ),
       );
       handleMainFrame(IPC.ambientSentinelAddRule, (rule) =>
         ambientSentinel.addRule(
-          plainObjectInput.parse(rule) as unknown as SentinelRuleInput,
+          sentinelRuleStrictInput.parse(rejectForbiddenKeys(rule)),
         ),
       );
       handleMainFrame(IPC.ambientSentinelToggleRule, (ruleId, enabled) =>
@@ -677,11 +922,15 @@ export class DesktopIpcModule implements Module {
         screenRecall.getSnapshot(),
       );
       handleMainFrame(IPC.screenRecallUpdateConfig, (patch) =>
-        screenRecall.updateConfig(plainObjectInput.parse(patch)),
+        screenRecall.updateConfig(
+          screenRecallConfigPatchInput.parse(rejectForbiddenKeys(patch)),
+        ),
       );
       handleMainFrame(IPC.screenRecallSearch, (query) =>
         screenRecall.search(
-          query === undefined ? {} : plainObjectInput.parse(query),
+          query === undefined
+            ? {}
+            : screenRecallSearchInput.parse(rejectForbiddenKeys(query)),
         ),
       );
       handleMainFrame(IPC.screenRecallAddBlockedApp, (appName) =>
@@ -723,7 +972,7 @@ export class DesktopIpcModule implements Module {
     if (mobileCompanion) {
       handleMainFrame(IPC.mobileCompanionState, () => mobileCompanion.state());
       handleMainFrame(IPC.mobileCompanionRun, (command) =>
-        mobileCompanion.runCommand(command),
+        mobileCompanion.runCommand(mobileCompanionCommandInput.parse(command)),
       );
       handleMainFrame(IPC.mobileCompanionOpenWindow, () => {
         mobileCompanion.show();
@@ -732,7 +981,15 @@ export class DesktopIpcModule implements Module {
 
     const sendToWindow = (channel: string, payload: unknown): void => {
       const contents = windows.webContents();
-      if (contents && !contents.isDestroyed?.()) {
+      const serverUrl = ctx.config.get().serverUrl;
+      const currentOrigin = contents?.getURL?.() || contents?.mainFrame?.origin;
+      if (
+        contents &&
+        !contents.isDestroyed?.() &&
+        serverUrl &&
+        currentOrigin &&
+        sameOrigin(currentOrigin, serverUrl)
+      ) {
         contents.send(channel, payload);
       }
     };

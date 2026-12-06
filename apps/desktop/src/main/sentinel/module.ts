@@ -41,6 +41,8 @@ const ALL_SOURCES: readonly SentinelSourceKind[] = [
   "terminal",
   "browser",
 ];
+const MAX_PENDING_EVENTS = 128;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * Desktop main-process module for Feature #6: Zero-Cost 24/7 Local Ambient Sentinel.
@@ -55,13 +57,17 @@ export class AmbientSentinelModule implements Module {
   readonly #store: SentinelStore;
   readonly #classifier: AmbientClassifier;
   readonly #collectors = new Map<SentinelSourceKind, SignalCollector>();
-  readonly #activeSources = new Set<SentinelSourceKind>();
+  readonly #activeCollectors = new Map<SentinelSourceKind, SignalCollector>();
   readonly #listeners = new Set<TriggerListener>();
   readonly #now: () => number;
   #ctx: ModuleContext | undefined;
   #started = false;
+  #stopping = false;
   #resumeTimer: NodeJS.Timeout | undefined;
+  #lifecycleChain: Promise<unknown> = Promise.resolve();
   #eventChain: Promise<unknown> = Promise.resolve();
+  #pendingEvents = 0;
+  #activeEvalAbort: AbortController | undefined;
 
   constructor(options: AmbientSentinelModuleOptions) {
     this.#now = options.now ?? (() => Date.now());
@@ -87,28 +93,34 @@ export class AmbientSentinelModule implements Module {
 
   registerCollector(collector: SignalCollector): void {
     this.#collectors.set(collector.source, collector);
-    if (this.#started) {
-      void this.#reconcileCollectors();
+    if (this.#started && !this.#stopping) {
+      void this.#serializeLifecycle(() => this.#reconcileCollectors());
     }
   }
 
   async start(ctx: ModuleContext): Promise<void> {
-    this.#ctx = ctx;
-    this.#started = true;
-    this.#scheduleAutoResume();
-    await this.#reconcileCollectors();
-    ctx.log.info("sentinel.started", {
-      enabled: this.#store.config().enabled,
-      paused: this.#store.isPaused(),
-      active_sources: [...this.#activeSources],
-      rule_count: this.#store.rules().length,
+    await this.#serializeLifecycle(async () => {
+      this.#ctx = ctx;
+      this.#stopping = false;
+      this.#started = true;
+      this.#scheduleAutoResume();
+      await this.#reconcileCollectors();
+      ctx.log.info("sentinel.started", {
+        enabled: this.#store.config().enabled,
+        paused: this.#store.isPaused(),
+        active_sources: [...this.#activeCollectors.keys()],
+        rule_count: this.#store.rules().length,
+      });
     });
   }
 
   async stop(reason: StopReason): Promise<void> {
+    this.#stopping = true;
     this.#started = false;
     this.#clearResumeTimer();
-    await this.#stopAllCollectors();
+    this.#activeEvalAbort?.abort(new Error("Ambient Sentinel stopping"));
+    this.#activeEvalAbort = undefined;
+    await this.#serializeLifecycle(() => this.#stopAllCollectors());
     await this.#eventChain.catch(() => undefined);
     this.#ctx?.log.info("sentinel.stopped", { reason });
   }
@@ -122,7 +134,7 @@ export class AmbientSentinelModule implements Module {
       paused,
       pausedUntil: this.#store.pausedUntilIso(nowMs),
       running: this.#started && config.enabled && !paused,
-      activeSources: [...this.#activeSources],
+      activeSources: [...this.#activeCollectors.keys()],
       rules: this.#store.rules(),
       stats: this.#store.stats(),
       recentTriggers: this.#store.triggers(),
@@ -134,8 +146,12 @@ export class AmbientSentinelModule implements Module {
       assertLoopbackUrl(patch.localModelUrl);
     }
     const updated = this.#store.updateConfig(patch);
-    if (this.#started) {
-      await this.#reconcileCollectors();
+    if (!updated.enabled) {
+      this.#activeEvalAbort?.abort(new Error("Ambient Sentinel disabled"));
+      this.#activeEvalAbort = undefined;
+    }
+    if (this.#started && !this.#stopping) {
+      await this.#serializeLifecycle(() => this.#reconcileCollectors());
     }
     this.#ctx?.log.info("sentinel.config_updated", {
       enabled: updated.enabled,
@@ -163,7 +179,9 @@ export class AmbientSentinelModule implements Module {
 
   async pause(durationMs?: number): Promise<void> {
     this.#store.pause(durationMs);
-    await this.#stopAllCollectors();
+    this.#activeEvalAbort?.abort(new Error("Ambient Sentinel paused"));
+    this.#activeEvalAbort = undefined;
+    await this.#serializeLifecycle(() => this.#stopAllCollectors());
     this.#scheduleAutoResume();
     this.#ctx?.log.info("sentinel.paused", {
       duration_ms: durationMs ?? null,
@@ -173,8 +191,8 @@ export class AmbientSentinelModule implements Module {
   async resume(): Promise<void> {
     this.#clearResumeTimer();
     this.#store.resume();
-    if (this.#started) {
-      await this.#reconcileCollectors();
+    if (this.#started && !this.#stopping) {
+      await this.#serializeLifecycle(() => this.#reconcileCollectors());
     }
     this.#ctx?.log.info("sentinel.resumed", {});
   }
@@ -199,15 +217,25 @@ export class AmbientSentinelModule implements Module {
 
   /**
    * Evaluates a single signal event through the 2-stage local gate.
-   * Returns `null` if the sentinel is disabled, paused, or the event's source is disabled.
+   * Returns `null` if the sentinel is stopping, overloaded, disabled, paused,
+   * or the event's source is disabled.
    */
   ingestEvent(event: SentinelEvent): Promise<EvaluationOutcome | null> {
-    const task = this.#eventChain.then(() => this.#processEvent(event));
+    if (this.#stopping || this.#pendingEvents >= MAX_PENDING_EVENTS) {
+      return Promise.resolve(null);
+    }
+    this.#pendingEvents += 1;
+    const task = this.#eventChain
+      .then(() => this.#processEvent(event))
+      .finally(() => {
+        this.#pendingEvents = Math.max(0, this.#pendingEvents - 1);
+      });
     this.#eventChain = task.catch(() => undefined);
     return task;
   }
 
   async #processEvent(event: SentinelEvent): Promise<EvaluationOutcome | null> {
+    if (this.#stopping) return null;
     const config = this.#store.config();
     const nowMs = this.#now();
     if (!config.enabled || this.#store.isPaused(nowMs)) {
@@ -218,11 +246,29 @@ export class AmbientSentinelModule implements Module {
     }
 
     this.#store.recordEventSeen(nowMs);
-    const outcome = await this.#classifier.evaluate(
-      event,
-      this.#store.rules(),
-      config,
-    );
+    const abortController = new AbortController();
+    this.#activeEvalAbort = abortController;
+    let outcome: EvaluationOutcome;
+    try {
+      outcome = await this.#classifier.evaluate(
+        event,
+        this.#store.rules(),
+        config,
+        abortController.signal,
+      );
+    } finally {
+      if (this.#activeEvalAbort === abortController) {
+        this.#activeEvalAbort = undefined;
+      }
+    }
+
+    if (
+      this.#stopping ||
+      !this.#store.config().enabled ||
+      this.#store.isPaused(this.#now())
+    ) {
+      return null;
+    }
 
     switch (outcome.kind) {
       case "dropped_prefilter":
@@ -263,69 +309,105 @@ export class AmbientSentinelModule implements Module {
     return outcome;
   }
 
+  #serializeLifecycle<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.#lifecycleChain.then(fn, fn);
+    this.#lifecycleChain = next.catch(() => undefined);
+    return next;
+  }
+
   async #reconcileCollectors(): Promise<void> {
     const config = this.#store.config();
     const shouldRun =
-      this.#started && config.enabled && !this.#store.isPaused();
+      this.#started &&
+      !this.#stopping &&
+      config.enabled &&
+      !this.#store.isPaused();
 
     for (const source of ALL_SOURCES) {
       const collector = this.#collectors.get(source);
+      const activeCollector = this.#activeCollectors.get(source);
       const wantActive = Boolean(
         collector && shouldRun && config.sources[source],
       );
-      const isActive = this.#activeSources.has(source);
 
-      if (wantActive && !isActive && collector) {
+      // Stop any previously active collector if it is no longer wanted OR was replaced.
+      if (activeCollector && (!wantActive || activeCollector !== collector)) {
         try {
-          await collector.start((event) => {
-            void this.ingestEvent(event);
-          });
-          this.#activeSources.add(source);
-        } catch (error) {
-          this.#ctx?.log.warn("sentinel.collector_start_failed", {
-            source,
-            error: String(error),
-          });
-        }
-      } else if (!wantActive && isActive && collector) {
-        try {
-          await collector.stop();
+          await activeCollector.stop();
         } catch (error) {
           this.#ctx?.log.warn("sentinel.collector_stop_failed", {
             source,
             error: String(error),
           });
         } finally {
-          this.#activeSources.delete(source);
+          if (this.#activeCollectors.get(source) === activeCollector) {
+            this.#activeCollectors.delete(source);
+          }
+        }
+      }
+
+      if (
+        wantActive &&
+        collector &&
+        this.#activeCollectors.get(source) !== collector
+      ) {
+        try {
+          await collector.start((event) => {
+            void this.ingestEvent(event);
+          });
+          // Re-verify state after async start in case stop/pause/disable arrived concurrently.
+          const latestConfig = this.#store.config();
+          const stillWanted =
+            this.#started &&
+            !this.#stopping &&
+            latestConfig.enabled &&
+            !this.#store.isPaused() &&
+            latestConfig.sources[source] &&
+            this.#collectors.get(source) === collector;
+          if (!stillWanted) {
+            await Promise.resolve(collector.stop()).catch(() => undefined);
+          } else {
+            this.#activeCollectors.set(source, collector);
+          }
+        } catch (error) {
+          this.#ctx?.log.warn("sentinel.collector_start_failed", {
+            source,
+            error: String(error),
+          });
         }
       }
     }
   }
 
   async #stopAllCollectors(): Promise<void> {
-    for (const source of [...this.#activeSources]) {
-      const collector = this.#collectors.get(source);
-      if (collector) {
-        try {
-          await collector.stop();
-        } catch (error) {
-          this.#ctx?.log.warn("sentinel.collector_stop_failed", {
-            source,
-            error: String(error),
-          });
-        }
+    for (const [source, collector] of [...this.#activeCollectors.entries()]) {
+      try {
+        await collector.stop();
+      } catch (error) {
+        this.#ctx?.log.warn("sentinel.collector_stop_failed", {
+          source,
+          error: String(error),
+        });
       }
-      this.#activeSources.delete(source);
+      this.#activeCollectors.delete(source);
     }
   }
 
   #scheduleAutoResume(): void {
     this.#clearResumeTimer();
     const untilIso = this.#store.pausedUntilIso();
-    if (!untilIso || !this.#started) return;
-    const delayMs = Math.max(0, Date.parse(untilIso) - this.#now());
+    if (!untilIso || !this.#started || this.#stopping) return;
+    const untilMs = Date.parse(untilIso);
+    if (Number.isNaN(untilMs)) return;
+    const remainingMs = Math.max(0, untilMs - this.#now());
+    const delayMs = Math.min(remainingMs, MAX_TIMEOUT_MS);
     this.#resumeTimer = setTimeout(() => {
       this.#resumeTimer = undefined;
+      if (!this.#started || this.#stopping) return;
+      if (this.#now() < untilMs) {
+        this.#scheduleAutoResume();
+        return;
+      }
       void this.resume();
     }, delayMs);
     this.#resumeTimer.unref?.();

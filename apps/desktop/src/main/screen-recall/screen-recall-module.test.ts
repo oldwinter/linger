@@ -129,4 +129,73 @@ describe("ScreenRecallModule", () => {
 
     await host.stop("quit");
   });
+
+  it("aborts and discards in-flight capture on pause/stop and avoids 32-bit timer overflow on long pause", async () => {
+    vi.useFakeTimers();
+    let nowMs = Date.parse("2026-12-01T14:00:00Z");
+    const dataDir = tempDirectory();
+
+    let resolveIndex!: (meta: ExtractedVisionMetadata) => void;
+    let observedAborted = false;
+
+    const recall = new ScreenRecallModule({
+      dataDir,
+      now: () => nowMs,
+      capturer: {
+        getActiveWindow: async () => ({
+          windowId: "w-slow",
+          appName: "Notes",
+          windowTitle: "Draft",
+        }),
+        captureActiveWindow: async (window): Promise<CapturedFrame> => ({
+          window,
+          capturedAtMs: nowMs,
+          mimeType: "image/png",
+          imageBytes: Buffer.from("slow-png"),
+        }),
+      },
+      indexer: {
+        indexFrame: async (_frame, _config, signal) => {
+          signal?.addEventListener("abort", () => {
+            observedAborted = true;
+          });
+          return new Promise<ExtractedVisionMetadata>((resolve) => {
+            resolveIndex = resolve;
+          });
+        },
+      },
+    });
+
+    const host = testHost([stubModule("Config"), recall]);
+    await host.start();
+    recall.updateConfig({ enabled: true, rawFrameRetentionHours: 24 });
+
+    // Start capture, then pause while indexFrame is still in flight.
+    const inFlight = recall.captureOnce();
+    await Promise.resolve();
+    await Promise.resolve();
+    recall.pause(30 * 24 * 60 * 60_000); // > 24.8 days (exceeds 32-bit setTimeout max)
+    expect(observedAborted).toBe(true);
+
+    // Even if the slow indexer resolves anyway, the invalidated frame MUST NOT commit.
+    resolveIndex({
+      app_name: "Notes",
+      window_title: "Draft",
+      summary: "Should not persist",
+      extracted_text: "secret",
+      visual_tags: [],
+      dominant_colors: [],
+      urls: [],
+    });
+    const outcome = await inFlight;
+    expect(outcome.kind).toBe("skipped_privacy");
+    expect(recall.search().items).toHaveLength(0);
+
+    // Advancing 10 seconds must NOT prematurely resume a 30-day pause via 32-bit overflow.
+    nowMs += 10_000;
+    vi.advanceTimersByTime(10_000);
+    expect(recall.getSnapshot().paused).toBe(true);
+
+    await host.stop("quit");
+  });
 });

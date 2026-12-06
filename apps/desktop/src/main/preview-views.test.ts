@@ -425,4 +425,85 @@ describe("PreviewViews", () => {
     await call(IPC.previewOpen, "a", "https://example.com/");
     expect(state.views).toHaveLength(2);
   });
+
+  it("enforces bounds limits, popup burst cap, beforeunload neutralization, off-origin report guard, and listener cleanup", async () => {
+    expect(
+      windowBounds(
+        { x: 0, y: 0, width: 100_000, height: 100 },
+        { x: 0, y: 0 },
+        1,
+      ),
+    ).toBeUndefined();
+    expect(
+      windowBounds(
+        { x: -50_000, y: 0, width: 100, height: 100 },
+        { x: 0, y: 0 },
+        1,
+      ),
+    ).toBeUndefined();
+
+    const { call, page, mainFrame } = setup();
+    // Control chars in preview id are refused.
+    expect(() =>
+      state.handlers.get(IPC.previewOpen)!(
+        { sender: page, senderFrame: mainFrame },
+        "bad\nid",
+        "https://github.com/",
+      ),
+    ).toThrow("Not allowed");
+
+    await call(IPC.previewOpen, "a", "https://github.com/");
+    const view = state.views[0]!;
+    const contents = view.webContents;
+    expect(view.options).toMatchObject({
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        nodeIntegrationInWorker: false,
+        nodeIntegrationInSubFrames: false,
+        webviewTag: false,
+        allowRunningInsecureContent: false,
+        navigateOnDragDrop: false,
+      },
+    });
+
+    // beforeunload traps are neutralized on both preview view and popups.
+    const preventUnload = { preventDefault: vi.fn() };
+    contents.emit("will-prevent-unload", preventUnload);
+    expect(preventUnload.preventDefault).toHaveBeenCalledOnce();
+
+    // Burst of > MAX_POPUPS did-create-window events immediately closes excess popups.
+    const popups = [
+      new state.MockPopup(),
+      new state.MockPopup(),
+      new state.MockPopup(),
+    ];
+    for (const popup of popups) {
+      contents.emit("did-create-window", popup);
+    }
+    expect(popups[0]!.close).not.toHaveBeenCalled();
+    expect(popups[1]!.close).not.toHaveBeenCalled();
+    expect(popups[2]!.close).toHaveBeenCalledOnce();
+
+    // Popup redirects also refresh window title with host.
+    popups[0]!.webContents.url = "https://oauth.example.org/done";
+    popups[0]!.webContents.emit("did-redirect-navigation");
+    expect(popups[0]!.setTitle).toHaveBeenCalledWith("oauth.example.org");
+
+    // Off-origin main page never receives previewState pushes.
+    page.send.mockClear();
+    page.url = "https://untrusted.example.net/";
+    contents.emit("did-navigate");
+    expect(page.send).not.toHaveBeenCalled();
+
+    // Closing cleans up listeners so late events cannot send state or reload.
+    page.url = `${server}/rooms/a`;
+    await call(IPC.previewClose, "a");
+    contents.destroyed = false;
+    contents.emit("did-navigate");
+    contents.emit("render-process-gone", {}, { reason: "crashed" });
+    expect(page.send).not.toHaveBeenCalled();
+    expect(contents.reload).not.toHaveBeenCalled();
+  });
 });

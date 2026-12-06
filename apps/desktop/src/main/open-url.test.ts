@@ -1,8 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { openWithXdg, sanitizeXdgTarget } from "./open-url.js";
+import {
+  openWithXdg,
+  sanitizeExternalUrl,
+  sanitizeXdgEnv,
+  sanitizeXdgTarget,
+} from "./open-url.js";
 
 const clean: string[] = [];
 afterEach(async () => {
@@ -70,6 +75,20 @@ describe.skipIf(process.platform === "win32")("openWithXdg", () => {
       "-e",
       "relative/path",
       `https://example.com/${"a".repeat(9000)}`,
+      "smb://fileserver.local/share/payload.sh",
+      "search-ms:query=passwords",
+      "ms-msdt:/id PCWDiagnostic",
+      "\\\\fileserver\\share\\evil.bat",
+      "//fileserver/share/evil.sh",
+      "/tmp/models/../../etc/passwd",
+      "/tmp/Evil.app",
+      "/tmp/Evil.app/Contents/MacOS",
+      "/tmp/Installer.pkg",
+      "/tmp/launch.command",
+      "/tmp/run.bat",
+      "/tmp/run.sh",
+      "/tmp/launcher.desktop",
+      "/tmp/payload.AppImage",
     ]) {
       expect(() => sanitizeXdgTarget(bad)).toThrow(
         /Refusing|Invalid xdg-open target/,
@@ -78,5 +97,68 @@ describe.skipIf(process.platform === "win32")("openWithXdg", () => {
         /Refusing|Invalid xdg-open target/,
       );
     }
+  });
+
+  it("supports strict external URL allowlist, rejects non-directory local targets, and sanitizes child env", async () => {
+    expect(sanitizeExternalUrl("https://example.com/a?x=1")).toBe(
+      "https://example.com/a?x=1",
+    );
+    expect(
+      sanitizeExternalUrl("mailto:support@example.com", { allowMailto: true }),
+    ).toBe("mailto:support@example.com");
+    expect(sanitizeExternalUrl("mailto:support@example.com")).toBeUndefined();
+    for (const bad of [
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "data:text/html,hi",
+      "smb://host/share",
+      "search-ms:query=x",
+      "ms-msdt:/id",
+      "\\\\server\\share\\file",
+      "//server/share/file",
+      "mailto:bad@example.com\r\nBcc:evil@example.com",
+    ]) {
+      expect(sanitizeExternalUrl(bad, { allowMailto: true })).toBeUndefined();
+    }
+
+    const dir = await mkdtemp(path.join(tmpdir(), "xdg-dir-"));
+    clean.push(dir);
+    const subDir = path.join(dir, "workspace");
+    await mkdir(subDir);
+    const regularFile = path.join(dir, "extensionless-binary");
+    await writeFile(regularFile, "#!/bin/sh\necho hi\n", { mode: 0o700 });
+    const linkedDir = path.join(dir, "symlink-dir");
+    await symlink(subDir, linkedDir);
+
+    const command = await opener("process.exit(0)");
+    await expect(openWithXdg(subDir, { command })).resolves.toBeUndefined();
+    await expect(openWithXdg(regularFile, { command })).rejects.toThrow(
+      /non-directory/i,
+    );
+    await expect(openWithXdg(linkedDir, { command })).rejects.toThrow(
+      /non-directory/i,
+    );
+
+    const cleanEnv = sanitizeXdgEnv({
+      PATH: "/usr/bin:/bin",
+      HOME: "/home/alice",
+      DISPLAY: ":0",
+      NODE_OPTIONS: "--require=/tmp/evil.js",
+      ELECTRON_RUN_AS_NODE: "1",
+      LD_PRELOAD: "/tmp/hook.so",
+      DYLD_INSERT_LIBRARIES: "/tmp/hook.dylib",
+      LINGER_COMPUTER_TOKEN: "secret-computer-token",
+      TEAMHUB_LOCAL_IDENTITY_KEY: "secret-identity-key",
+      OPENAI_API_KEY: "synthetic-key",
+    });
+    expect(cleanEnv.PATH).toBe("/usr/bin:/bin");
+    expect(cleanEnv.DISPLAY).toBe(":0");
+    expect(cleanEnv.NODE_OPTIONS).toBeUndefined();
+    expect(cleanEnv.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    expect(cleanEnv.LD_PRELOAD).toBeUndefined();
+    expect(cleanEnv.DYLD_INSERT_LIBRARIES).toBeUndefined();
+    expect(cleanEnv.LINGER_COMPUTER_TOKEN).toBeUndefined();
+    expect(cleanEnv.TEAMHUB_LOCAL_IDENTITY_KEY).toBeUndefined();
+    expect(cleanEnv.OPENAI_API_KEY).toBeUndefined();
   });
 });

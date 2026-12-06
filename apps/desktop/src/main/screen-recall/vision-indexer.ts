@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { z } from "zod";
 
+import { redactDiagnostics } from "../diagnostics-redaction.js";
 import {
   assertLoopbackOnlyUrl,
   LocalOnlySecurityError,
@@ -112,6 +113,15 @@ function sanitizeExtractedUrl(raw: string): string | null {
       parsed.searchParams.delete(key);
     }
   }
+  if (parsed.hash) {
+    const fragmentLower = parsed.hash.slice(1).toLowerCase();
+    if (
+      fragmentLower.includes("=") &&
+      SENSITIVE_QUERY_KEYS.some((word) => fragmentLower.includes(word))
+    ) {
+      parsed.hash = "";
+    }
+  }
   return parsed.toString();
 }
 
@@ -159,11 +169,14 @@ function parseVisionJson(
     }
     return {
       app_name: frame.window.appName.trim() || data.app_name || "",
-      window_title: frame.window.windowTitle.trim() || data.window_title || "",
-      summary:
+      window_title: redactDiagnostics(
+        frame.window.windowTitle.trim() || data.window_title || "",
+      ),
+      summary: redactDiagnostics(
         data.summary ||
-        `${frame.window.appName}: ${frame.window.windowTitle}`.slice(0, 240),
-      extracted_text: extractedText,
+          `${frame.window.appName}: ${frame.window.windowTitle}`.slice(0, 240),
+      ),
+      extracted_text: redactDiagnostics(extractedText),
       visual_tags: normalizeTagList(data.visual_tags, 16),
       dominant_colors: normalizeTagList(data.dominant_colors, 6),
       urls: [...cleanUrls].slice(0, 20),
@@ -184,12 +197,11 @@ function fallbackMetadata(
   }
   return {
     app_name: frame.window.appName,
-    window_title: frame.window.windowTitle,
-    summary: `${frame.window.appName} — ${frame.window.windowTitle}`.slice(
-      0,
-      240,
+    window_title: redactDiagnostics(frame.window.windowTitle),
+    summary: redactDiagnostics(
+      `${frame.window.appName} — ${frame.window.windowTitle}`.slice(0, 240),
     ),
-    extracted_text: ocrText.slice(0, 8_000),
+    extracted_text: redactDiagnostics(ocrText.slice(0, 8_000)),
     visual_tags: [],
     dominant_colors: [],
     urls: [...cleanUrls],
@@ -213,6 +225,7 @@ export interface VisionIndexer {
       ScreenRecallConfig,
       "localVlmUrl" | "localVlmModelId" | "localOcrUrl" | "inferenceTimeoutMs"
     >,
+    signal?: AbortSignal,
   ): Promise<ExtractedVisionMetadata>;
 }
 
@@ -246,11 +259,13 @@ export class LocalVisionIndexer implements VisionIndexer {
       ScreenRecallConfig,
       "localVlmUrl" | "localVlmModelId" | "localOcrUrl" | "inferenceTimeoutMs"
     >,
+    signal?: AbortSignal,
   ): Promise<ExtractedVisionMetadata> {
     const vlmUrl = assertLoopbackOnlyUrl(config.localVlmUrl);
     const ocrUrl = config.localOcrUrl
       ? assertLoopbackOnlyUrl(config.localOcrUrl)
       : null;
+    signal?.throwIfAborted();
 
     const base64Image = frame.imageBytes.toString("base64");
     const dataUri = `data:${frame.mimeType};base64,${base64Image}`;
@@ -262,7 +277,9 @@ export class LocalVisionIndexer implements VisionIndexer {
         base64Image,
         frame.mimeType,
         config.inferenceTimeoutMs,
+        signal,
       );
+      signal?.throwIfAborted();
     }
 
     const safeAppName = sanitizeUntrustedFenceData(frame.window.appName, 160);
@@ -293,6 +310,13 @@ export class LocalVisionIndexer implements VisionIndexer {
       },
     ];
 
+    const requestSignal = signal
+      ? AbortSignal.any([
+          AbortSignal.timeout(config.inferenceTimeoutMs),
+          signal,
+        ])
+      : AbortSignal.timeout(config.inferenceTimeoutMs);
+
     const response = await this.#fetchFn(vlmUrl.toString(), {
       method: "POST",
       headers: {
@@ -300,7 +324,7 @@ export class LocalVisionIndexer implements VisionIndexer {
         accept: "application/json",
       },
       redirect: "error",
-      signal: AbortSignal.timeout(config.inferenceTimeoutMs),
+      signal: requestSignal,
       body: JSON.stringify({
         model: config.localVlmModelId,
         temperature: 0,
@@ -314,6 +338,7 @@ export class LocalVisionIndexer implements VisionIndexer {
     });
 
     if (!response.ok) {
+      await response.body?.cancel?.().catch(() => undefined);
       if (ocrText) {
         return fallbackMetadata(frame, ocrText);
       }
@@ -333,7 +358,7 @@ export class LocalVisionIndexer implements VisionIndexer {
     if (!extracted.extracted_text && ocrText) {
       return {
         ...extracted,
-        extracted_text: ocrText.slice(0, 8_000),
+        extracted_text: redactDiagnostics(ocrText.slice(0, 8_000)),
       };
     }
     return extracted;
@@ -344,8 +369,12 @@ export class LocalVisionIndexer implements VisionIndexer {
     base64Image: string,
     mimeType: string,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<string> {
     try {
+      const requestSignal = signal
+        ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal])
+        : AbortSignal.timeout(timeoutMs);
       const response = await this.#fetchFn(ocrUrl.toString(), {
         method: "POST",
         headers: {
@@ -353,13 +382,16 @@ export class LocalVisionIndexer implements VisionIndexer {
           accept: "application/json",
         },
         redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: requestSignal,
         body: JSON.stringify({
           image_base64: base64Image,
           mime_type: mimeType,
         }),
       });
-      if (!response.ok) return "";
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => undefined);
+        return "";
+      }
       const payload = await readBoundedJsonResponse<OcrEndpointResponse>(
         response,
         MAX_LOCAL_HTTP_RESPONSE_BYTES,

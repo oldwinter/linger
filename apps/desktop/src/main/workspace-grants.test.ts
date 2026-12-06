@@ -1,4 +1,10 @@
-import { existsSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
@@ -14,6 +20,7 @@ import {
 import {
   WorkspaceGrantsModule,
   isWithinWorkspaceGrant,
+  validateWorkspaceGrantPath,
 } from "./workspace-grants.js";
 
 const pickNothing = async () => undefined;
@@ -193,6 +200,137 @@ describe("WorkspaceGrantsModule", () => {
       await expect(grants.add(`${target}\0evil`)).rejects.toThrow(
         /Workspace path is invalid/,
       );
+      await host.stop("quit");
+    },
+  );
+
+  it("blocks filesystem roots, home root, OS system dirs, and credential/LingerX state directories", () => {
+    const posixOpts = {
+      platform: "darwin" as const,
+      homeDir: "/Users/alice",
+      env: { LINGER_HOME: "/Users/alice/.custom-linger" },
+      tempDir: "/var/folders/xx/tmp",
+    };
+    for (const blocked of [
+      "/",
+      "/etc",
+      "/private/etc/ssh",
+      "/System/Library",
+      "/usr/local",
+      "/Users/alice",
+      "/Users/alice/",
+      "/Users/alice/.ssh",
+      "/Users/alice/.ssh/keys",
+      "/Users/alice/.aws",
+      "/Users/alice/.gnupg",
+      "/Users/alice/.kube",
+      "/Users/alice/.linger",
+      "/Users/alice/.lingerx",
+      "/Users/alice/.lingerx/state",
+      "/Users/alice/.custom-linger",
+      "/Users/alice/Library",
+      "/Users/alice/Library/Keychains",
+      "/Users/alice/Library/Application Support",
+      "/Users/alice/Library/Application Support/LingerX",
+      "/Users/alice/Library/Application Support/LingerX/computer",
+    ]) {
+      expect(
+        () => validateWorkspaceGrantPath(blocked, posixOpts),
+        blocked,
+      ).toThrow(/Refusing to grant/i);
+    }
+
+    // Legitimate workspace directories inside home remain allowed.
+    for (const allowed of [
+      "/Users/alice/LingerX",
+      "/Users/alice/Projects/demo",
+      "/Users/alice/.ssh-docs",
+    ]) {
+      expect(() =>
+        validateWorkspaceGrantPath(allowed, posixOpts),
+      ).not.toThrow();
+    }
+
+    const winOpts = {
+      platform: "win32" as const,
+      homeDir: "C:\\Users\\Alice",
+      env: {
+        SystemRoot: "C:\\Windows",
+        SystemDrive: "C:",
+        APPDATA: "C:\\Users\\Alice\\AppData\\Roaming",
+        LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local",
+      },
+      tempDir: "C:\\Users\\Alice\\AppData\\Local\\Temp",
+    };
+    for (const blocked of [
+      "C:\\",
+      "\\\\fileserver\\share",
+      "C:\\Windows\\System32",
+      "C:\\Program Files",
+      "C:\\Users\\Alice",
+      "c:\\users\\alice\\.ssh",
+      "C:\\Users\\Alice\\.aws",
+      "C:\\Users\\Alice\\.gnupg",
+      "C:\\Users\\Alice\\.lingerx",
+      "C:\\Users\\Alice\\AppData\\Roaming",
+      "C:\\Users\\Alice\\AppData\\Roaming\\LingerX",
+      "C:\\Users\\Alice\\AppData\\Local\\LingerX\\state",
+    ]) {
+      expect(
+        () => validateWorkspaceGrantPath(blocked, winOpts),
+        blocked,
+      ).toThrow(/Refusing to grant/i);
+    }
+    expect(() =>
+      validateWorkspaceGrantPath("C:\\Users\\Alice\\LingerX", winOpts),
+    ).not.toThrow();
+
+    // Containment helper rejects NUL bytes and relative paths.
+    expect(isWithinWorkspaceGrant("/foo/bar", "/foo/bar/a\0b", "linux")).toBe(
+      false,
+    );
+    expect(isWithinWorkspaceGrant("foo/bar", "foo/bar/baz", "linux")).toBe(
+      false,
+    );
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "blocks symlinked paths into sensitive credential folders, deduplicates trailing slashes, and serializes concurrent add()",
+    async () => {
+      const fakeHome = tempDirectory();
+      const fakeSsh = path.join(fakeHome, ".ssh");
+      mkdirSync(fakeSsh, { recursive: true });
+      const projectDir = path.join(fakeHome, "Projects", "app");
+      mkdirSync(projectDir, { recursive: true });
+      const symlinkToSsh = path.join(fakeHome, "Projects", "sneaky-link");
+      symlinkSync(fakeSsh, symlinkToSsh);
+
+      const grants = new WorkspaceGrantsModule({
+        pickDirectory: pickNothing,
+        homeDir: fakeHome,
+      });
+      const host = testHost([stubModule("Config"), grants], {});
+      await host.start();
+
+      // Symlink targeting ~/.ssh is rejected after realpath resolution.
+      await expect(grants.add(symlinkToSsh)).rejects.toThrow(
+        /Refusing to grant/i,
+      );
+      // Relative path is rejected.
+      await expect(grants.add("relative/project")).rejects.toThrow(
+        /Workspace path is invalid/i,
+      );
+
+      // Concurrent add() calls with trailing-slash variations produce exactly one grant.
+      const [g1, g2, g3] = await Promise.all([
+        grants.add(projectDir),
+        grants.add(`${projectDir}/`),
+        grants.add(`${projectDir}//`),
+      ]);
+      expect(grants.list()).toHaveLength(1);
+      expect(g2.grantId).toBe(g1.grantId);
+      expect(g3.grantId).toBe(g1.grantId);
+
       await host.stop("quit");
     },
   );
