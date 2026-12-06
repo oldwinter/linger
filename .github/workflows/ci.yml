@@ -542,9 +542,10 @@ jobs:
         with:
           go: true
           go-version-file: apps/computer/local-daemon/go.mod
-          # Only Windows Node job in CI, so it alone saves the Windows
-          # node_modules and pnpm-verified caches on main pushes.
-          save-node-modules: ${{ github.event_name == 'push' }}
+          # Only Windows Node job in CI: save pnpm-verified on main pushes.
+          # Windows never tar-caches node_modules (MSYS2 tar corrupts pnpm
+          # NTFS junctions); setup-node caches the flat pnpm store instead.
+          save-pnpm-verified: ${{ github.event_name == 'push' }}
       # Restore read-only from the Windows Go module and build caches that
       # computer_go_windows saves on main.
       - name: Point the Go caches at the runner temp directory
@@ -653,7 +654,7 @@ jobs:
             --keep-latest gomod-relay-v2-Linux-X64- \
             --keep-latest gomod-Windows-X64- \
             --keep-latest node-modules-Linux-X64- \
-            --keep-latest node-modules-Windows-X64- \
+            --keep-latest node-cache-Windows-x64-pnpm- \
             --keep-latest pnpm-verified-Linux- \
             --keep-latest pnpm-verified-Windows- \
             --keep-latest teamhub-tools-Linux- \
@@ -667,9 +668,9 @@ jobs:
             --keep-latest desktop-gobuild-linux-x64- \
             --keep-latest desktop-gobuild-win32-x64- \
             --drop-prefix setup-go-Linux-x64-ubuntu26- \
+            --drop-prefix node-modules-Windows-X64- \
             --drop-if-present gomod-relay-Linux-:gomod-relay-v2-Linux- \
             --drop-if-present node-cache-Linux-x64-pnpm-:node-modules-Linux-X64- \
-            --drop-if-present node-cache-Windows-x64-pnpm-:node-modules-Windows-X64- \
             --drop-if-present setup-go-Linux-x64-ubuntu24-:mobile-go-Linux-X64- \
             --drop-if-present setup-go-macOS-:mobile-go-macOS- \
             --prune-tag-caches

@@ -15,7 +15,10 @@ inputs:
     description: Path to the go.mod file whose Go toolchain version setup-go installs and caches.
     default: "apps/teamhub/go.mod"
   save-node-modules:
-    description: Save the installed node_modules when no entry matched. Only one job per OS passes true, so other jobs on that OS never upload the same tree.
+    description: Save the installed node_modules and pnpm-verified caches on POSIX runners when no entry matched. Ignored for node_modules on Windows, where MSYS2 tar corrupts pnpm NTFS junctions. Only one job per OS passes true, so other jobs on that OS never upload the same tree.
+    default: "false"
+  save-pnpm-verified:
+    description: Save only the pnpm lockfile verification cache when no entry matched, without saving node_modules. Used on Windows where setup-node caches the flat pnpm store instead.
     default: "false"
 
 runs:
@@ -123,9 +126,13 @@ runs:
     # fetch without the pnpm store. The paths match pnpm-workspace.yaml's
     # `packages` globs and must stay identical in the save step below, since
     # the cache version hashes them.
+    # Skipped on Windows: Git for Windows' MSYS2 tar does not recreate pnpm's
+    # NTFS directory junctions cleanly (restored junctions fail realpath/stat
+    # with EPERM). Windows caches the flat content-addressable pnpm store via
+    # actions/setup-node and links node_modules natively instead.
     - id: node-modules
       uses: actions/cache/restore@v6
-      if: inputs.install == 'true'
+      if: inputs.install == 'true' && runner.os != 'Windows'
       with:
         path: |
           node_modules
@@ -151,8 +158,9 @@ runs:
       if: inputs.node == 'true'
       with:
         node-version-file: .node-version
-        # The pnpm store is needed only when the node_modules entry missed.
-        cache: ${{ inputs.install == 'true' && steps.node-modules.outputs.cache-hit != 'true' && 'pnpm' || '' }}
+        # Always cache the flat pnpm store on Windows (where node_modules is
+        # never tar-cached) and on other OSes when the node_modules entry missed.
+        cache: ${{ inputs.install == 'true' && (runner.os == 'Windows' || steps.node-modules.outputs.cache-hit != 'true') && 'pnpm' || '' }}
     # The caller caches Go per job: setup-go's one shared entry is saved by
     # whichever job finishes first, often one that compiled no Go, and its key
     # never changes while go.sum stays the same.
@@ -183,9 +191,9 @@ runs:
           echo "has-pnpm-verified=true" >>"$GITHUB_OUTPUT"
         fi
     # Saved before any check runs, so tool caches such as node_modules/.vite
-    # never enter the entry.
+    # never enter the entry. Never saved on Windows (see restore step above).
     - uses: actions/cache/save@v6
-      if: inputs.install == 'true' && inputs.save-node-modules == 'true' && steps.node-modules.outputs.cache-hit != 'true'
+      if: inputs.install == 'true' && runner.os != 'Windows' && inputs.save-node-modules == 'true' && steps.node-modules.outputs.cache-hit != 'true'
       with:
         path: |
           node_modules
@@ -194,7 +202,7 @@ runs:
           contracts/generated/typescript/node_modules
         key: ${{ steps.node-modules.outputs.cache-primary-key }}
     - uses: actions/cache/save@v6
-      if: inputs.install == 'true' && inputs.save-node-modules == 'true' && steps.pnpm-verified.outputs.cache-hit != 'true' && steps.pnpm-install.outputs.has-pnpm-verified == 'true'
+      if: inputs.install == 'true' && (inputs.save-node-modules == 'true' || inputs.save-pnpm-verified == 'true') && steps.pnpm-verified.outputs.cache-hit != 'true' && steps.pnpm-install.outputs.has-pnpm-verified == 'true'
       with:
         path: ${{ steps.versions.outputs.pnpm-verified }}
         key: ${{ steps.pnpm-verified.outputs.cache-primary-key }}

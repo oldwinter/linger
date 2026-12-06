@@ -609,6 +609,9 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
       setupNodeModules?.with?.path,
     );
     expect(desktopNodeModules?.with?.key).toBe(setupNodeModules?.with?.key);
+    expect(String(desktopNodeModules?.if ?? "")).toContain(
+      "runner.os != 'Windows'",
+    );
 
     const desktopSetupNode = desktopBuildAction.runs.steps.find((step) =>
       String(step.uses ?? "").startsWith("actions/setup-node@"),
@@ -617,6 +620,9 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
     expect(desktopSetupNode?.with?.cache).not.toBe("pnpm");
     expect(String(desktopSetupNode?.with?.cache ?? "")).toContain(
       "steps.node-modules.outputs.cache-hit != 'true'",
+    );
+    expect(String(desktopSetupNode?.with?.cache ?? "")).toContain(
+      "runner.os == 'Windows'",
     );
   });
 
@@ -672,10 +678,47 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
     expect(crossStackSaves).toEqual([]);
   });
 
-  it("persists Windows node_modules and shares Windows Go toolcache/gomod/gobuild in teamhub_cli_windows (CI-02)", () => {
+  it("avoids Windows node_modules tar caching while keeping pnpm store, pnpm-verified, and Go caches in teamhub_cli_windows (CI-02)", () => {
     expect(setupAction.inputs?.["go-version-file"]?.default).toBe(
       "apps/teamhub/go.mod",
     );
+    expect(setupAction.inputs?.["save-pnpm-verified"]?.default).toBe("false");
+
+    const setupNodeModulesRestore = setupAction.runs.steps.find(
+      (step) => step.id === "node-modules",
+    );
+    expect(String(setupNodeModulesRestore?.if ?? "")).toContain(
+      "runner.os != 'Windows'",
+    );
+    const setupNodeModulesSave = setupAction.runs.steps.find(
+      (step) =>
+        String(step.uses ?? "").startsWith("actions/cache/save@") &&
+        String(step.with?.key ?? "").includes(
+          "steps.node-modules.outputs.cache-primary-key",
+        ),
+    );
+    expect(setupNodeModulesSave).toBeDefined();
+    expect(String(setupNodeModulesSave?.if ?? "")).toContain(
+      "runner.os != 'Windows'",
+    );
+    const setupPnpmVerifiedSave = setupAction.runs.steps.find(
+      (step) =>
+        String(step.uses ?? "").startsWith("actions/cache/save@") &&
+        String(step.with?.key ?? "").includes(
+          "steps.pnpm-verified.outputs.cache-primary-key",
+        ),
+    );
+    expect(setupPnpmVerifiedSave).toBeDefined();
+    expect(String(setupPnpmVerifiedSave?.if ?? "")).toContain(
+      "inputs.save-pnpm-verified == 'true'",
+    );
+    const setupNodeStep = setupAction.runs.steps.find((step) =>
+      String(step.uses ?? "").startsWith("actions/setup-node@"),
+    );
+    expect(String(setupNodeStep?.with?.cache ?? "")).toContain(
+      "runner.os == 'Windows'",
+    );
+
     const setupVersionsRun =
       setupAction.runs.steps.find((step) => step.id === "versions")?.run ?? "";
     expect(setupVersionsRun).toContain("go-toolcache-root");
@@ -691,13 +734,30 @@ describe("GitHub Actions cache hygiene and Windows CLI cache policy (#422)", () 
     const winCliSetup = winCliSteps.find(
       (step) => step.uses === "./.github/actions/setup",
     );
-    expect(winCliSetup?.with?.["save-node-modules"]).toBe(
+    expect(winCliSetup?.with?.["save-node-modules"]).toBeUndefined();
+    expect(winCliSetup?.with?.["save-pnpm-verified"]).toBe(
       "${{ github.event_name == 'push' }}",
     );
     expect(winCliSetup?.with?.go).toBe(true);
     expect(winCliSetup?.with?.["go-version-file"]).toBe(
       "apps/computer/local-daemon/go.mod",
     );
+
+    const ciPruneRun = (ci.jobs["prune-caches"]?.steps ?? [])
+      .map((s) => s.run ?? "")
+      .join("\n");
+    const ciKeepPrefixes = extractFlagValues(ciPruneRun, "--keep-latest");
+    const ciDropPrefixes = extractFlagValues(ciPruneRun, "--drop-prefix");
+    const ciDropIfPresent = extractFlagValues(ciPruneRun, "--drop-if-present");
+    expect(ciKeepPrefixes).toContain("node-cache-Windows-x64-pnpm-");
+    expect(ciKeepPrefixes).toContain("pnpm-verified-Windows-");
+    expect(ciKeepPrefixes).not.toContain("node-modules-Windows-X64-");
+    expect(ciDropPrefixes).toContain("node-modules-Windows-X64-");
+    expect(
+      ciDropIfPresent.some((rule) =>
+        rule.startsWith("node-cache-Windows-x64-pnpm-:"),
+      ),
+    ).toBe(false);
 
     const winCliRestoreKeys = winCliSteps
       .filter((step) =>
