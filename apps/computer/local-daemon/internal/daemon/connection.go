@@ -464,8 +464,6 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 		return errors.New("Runner Gateway welcome omitted connection epoch")
 	}
 	d.setConnectionWelcome(command.ConnectionEpoch, time.Now())
-	contentURL := command.ContextContentURL
-	d.contentURL.Store(&contentURL)
 	if d.selfUpdate != nil {
 		d.selfUpdate.WelcomeAccepted(ctx, command.TargetRelease)
 	}
@@ -504,6 +502,7 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	d.herdrCoreStream.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreStream))
 	d.herdrCoreStatusKind.Store(slices.Contains(command.ServiceFeatures, serviceFeatureHerdrCoreStatusKind))
 	d.closeHerdrCoreStreams("connection_epoch_changed")
+	d.windowsGitBashFeature.Store(slices.Contains(command.ServiceFeatures, serviceFeatureWindowsGitBash))
 	d.antigravityHistory.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityHistory))
 	d.antigravityUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeatureAntigravityUsageProvider))
 	d.piUsageProvider.Store(slices.Contains(command.ServiceFeatures, serviceFeaturePiUsageProvider))
@@ -516,6 +515,11 @@ func (d *Daemon) acceptRunnerWelcome(ctx, connectionCtx context.Context, stream 
 	if err := d.activateStreamAndReplay(ctx, stream, command.ReconcileOperationIDs, localModels, helloRev); err != nil {
 		return err
 	}
+	// Publish contentURL only after welcome service_features and post-welcome
+	// diagnostics have been recorded and sent, so background prefix warm-up
+	// never observes a new contentURL with stale feature flags.
+	contentURL := command.ContextContentURL
+	d.contentURL.Store(&contentURL)
 	d.setLocalSpeechStream(stream, localVoiceAsr)
 	d.setLocalTtsStream(stream, localVoiceTts)
 	d.setSubscriptionPoolStream(stream, subscriptionPoolSync)
@@ -625,7 +629,8 @@ func (d *Daemon) UpdateRuntimeInventory(ctx context.Context, runtimes []string, 
 	if err := d.diagnosticsStream.Send(ctx, protocol.Event{
 		Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 		RunnerID: d.computerID, Revision: revision, SentAt: time.Now().UTC(),
-		Payload: payload,
+		WindowsGitBash: d.WindowsGitBashReport(),
+		Payload:        payload,
 	}); err != nil {
 		return err
 	}
@@ -734,6 +739,7 @@ func (d *Daemon) clearDiagnosticsStream(stream transport.Stream) {
 		d.herdrCoreV1.Store(false)
 		d.herdrCoreStream.Store(false)
 		d.herdrCoreStatusKind.Store(false)
+		d.windowsGitBashFeature.Store(false)
 		d.antigravityHistory.Store(false)
 		d.antigravityUsageProvider.Store(false)
 		d.piUsageProvider.Store(false)
@@ -912,9 +918,10 @@ func (d *Daemon) setLocalTtsStream(stream transport.Stream, enabled bool) {
 
 // activateStreamAndReplay makes stream the live connection; localModels says
 // whether its Agent Service accepts runner.local_models. It publishes the
-// latest runtime diagnostics when inventory advanced after runner.hello or
-// when the Agent Service advertises dynamic_reasoning_efforts and runner.hello
-// filtered out non-legacy efforts.
+// latest runtime diagnostics when inventory advanced after runner.hello, when
+// the Agent Service advertises dynamic_reasoning_efforts and runner.hello
+// filtered out non-legacy efforts, or when a Windows Computer reports
+// negotiated windows_git_bash availability.
 func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.Stream, operationIDs []string, localModels bool, helloRev uint64) error {
 	d.connectionMu.Lock()
 	defer d.connectionMu.Unlock()
@@ -929,6 +936,7 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		return err
 	}
 	allowDynamicEfforts := d.dynamicReasoningEfforts.Load()
+	reportWindowsGitBash := d.WindowsGitBashReport()
 	// Lock order is strictly connectionMu -> inventoryMu; never invert.
 	d.inventoryMu.Lock()
 	latestRev := d.diagnosticsRevision
@@ -936,7 +944,8 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 	_, filtered := filterLegacyReasoningEffortsJSON(d.runtimeDiagnostics)
 	needPublish := len(latestDiag) > 0 &&
 		((helloRev != 0 && latestRev > d.sentDiagnosticsRevision) ||
-			(allowDynamicEfforts && filtered))
+			(allowDynamicEfforts && filtered) ||
+			reportWindowsGitBash != nil)
 	if needPublish && latestRev <= d.sentDiagnosticsRevision {
 		d.diagnosticsRevision = nextRevisionAbove(saturatingIncrement(d.diagnosticsRevision), d.runtimeObservations)
 		latestRev = d.diagnosticsRevision
@@ -949,7 +958,8 @@ func (d *Daemon) activateStreamAndReplay(ctx context.Context, stream transport.S
 		if err := stream.Send(ctx, protocol.Event{
 			Type: protocol.EventRuntimeDiagnostics, ProtocolVersion: d.protocolVersion,
 			RunnerID: d.computerID, Revision: latestRev, SentAt: time.Now().UTC(),
-			Payload: latestDiag,
+			WindowsGitBash: reportWindowsGitBash,
+			Payload:        latestDiag,
 		}); err != nil {
 			return err
 		}

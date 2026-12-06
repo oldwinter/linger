@@ -97,6 +97,15 @@ export class RunnerConnections {
 
   readonly #connectionEpochs = new Map<string, number>();
 
+  readonly #lastWindowsGitBash = new Map<
+    string,
+    {
+      readonly platform: string;
+      readonly daemonVersion: string;
+      readonly enabled: boolean;
+    }
+  >();
+
   readonly #computerMutationTails = new Map<string, Promise<void>>();
 
   readonly #localComputerReadyListeners = new Set<
@@ -442,6 +451,13 @@ export class RunnerConnections {
           void this.owners.subscriptionPool().reconcileOnConnect(connection);
         },
       });
+    const priorGitBash = this.#lastWindowsGitBash.get(hello.runner_id);
+    const windowsGitBash =
+      priorGitBash !== undefined &&
+      priorGitBash.platform === hello.platform &&
+      priorGitBash.daemonVersion === hello.daemon_version
+        ? priorGitBash.enabled
+        : false;
     const connection: ConnectedRunner = {
       connectionId: this.context.createId(),
       runnerId: hello.runner_id,
@@ -463,6 +479,7 @@ export class RunnerConnections {
       phase: "reconciling",
       operationReconciled: false,
       runtimeDiagnosticsRevision: 0,
+      windowsGitBash,
       localModelsRevision: 0,
       localSpeechRevision: 0,
       localTtsRevision: 0,
@@ -603,6 +620,7 @@ export class RunnerConnections {
               "quota_limit_metadata",
               "local_models_forward_compat",
               "local_speech_forward_compat",
+              "windows_git_bash",
             ],
           }
         : {}),
@@ -718,6 +736,14 @@ export class RunnerConnections {
         runtime_diagnostics: envelope.runtime_diagnostics,
       });
       connection.runtimeDiagnosticsRevision = envelope.revision;
+      if (envelope.windows_git_bash !== undefined) {
+        connection.windowsGitBash = envelope.windows_git_bash;
+        this.#lastWindowsGitBash.set(connection.runnerId, {
+          platform: connection.hello.platform,
+          daemonVersion: connection.hello.daemon_version,
+          enabled: envelope.windows_git_bash,
+        });
+      }
       connection.hello.runtime_diagnostics = envelope.runtime_diagnostics;
       const previousRuntimes = connection.hello.runtimes;
       connection.hello.runtimes = compatibleRuntimeTypes(
@@ -1397,6 +1423,10 @@ export class RunnerConnections {
 
   localComputerPlatform(computerId: string): string | undefined {
     return this.#connections.get(computerId)?.hello.platform;
+  }
+
+  localComputerHasWindowsGitBash(computerId: string): boolean {
+    return this.#connections.get(computerId)?.windowsGitBash === true;
   }
 
   hasConnection(computerId: string): boolean {
