@@ -26,6 +26,33 @@ const replyFrameMs = 20;
 /** Hard cap on incoming LiveKit data packets decoded into JSON. */
 const maxLiveDataPayloadBytes = 64 * 1024;
 
+export interface LiveKitMediaDeps {
+  readonly createRoom?: () => Room;
+  readonly createAudioSource?: (
+    sampleRate: number,
+    numChannels: number,
+  ) => AudioSource;
+  readonly createLocalAudioTrack?: (
+    name: string,
+    source: AudioSource,
+  ) => LocalAudioTrack;
+  readonly createAudioStream?: (
+    track: RemoteAudioTrack,
+    options: {
+      sampleRate: number;
+      numChannels: number;
+      frameSizeMs: number;
+    },
+  ) => ReadableStream<AudioFrame>;
+  readonly isRemoteAudioTrack?: (track: unknown) => track is RemoteAudioTrack;
+}
+
+interface ActiveReplyReader {
+  readonly reader: ReadableStreamDefaultReader<AudioFrame>;
+  readonly track: RemoteAudioTrack;
+  cleaned: boolean;
+}
+
 /**
  * Joins the VoiceSession's Room with the phone's grant and publishes the
  * microphone as a browser does: source microphone, no DTX, RED on. For Live
@@ -33,11 +60,27 @@ const maxLiveDataPayloadBytes = 64 * 1024;
  */
 export async function connectLiveKitMedia(
   input: Parameters<ConnectBridgeMedia>[0],
+  deps?: LiveKitMediaDeps,
 ): Promise<BridgeMedia> {
   const publisher = `publisher-${input.voiceSessionId}`;
   const live = input.purpose === "chat_live";
-  const room = new Room();
-  const readers = new Set<AudioStream>();
+  const createRoom = deps?.createRoom ?? (() => new Room());
+  const createAudioSource =
+    deps?.createAudioSource ??
+    ((sampleRate, numChannels) => new AudioSource(sampleRate, numChannels));
+  const createLocalAudioTrack =
+    deps?.createLocalAudioTrack ??
+    ((name, source) => LocalAudioTrack.createAudioTrack(name, source));
+  const createAudioStream =
+    deps?.createAudioStream ??
+    ((track, options) => new AudioStream(track, options));
+  const isRemoteAudioTrack =
+    deps?.isRemoteAudioTrack ??
+    ((track: unknown): track is RemoteAudioTrack =>
+      track instanceof RemoteAudioTrack);
+
+  const room = createRoom();
+  const readers = new Set<ActiveReplyReader>();
   let closed = false;
   const fromRuntime = (participant: RemoteParticipant | undefined) =>
     participant !== undefined && participant.identity !== publisher;
@@ -45,30 +88,55 @@ export async function connectLiveKitMedia(
     publication: RemoteTrackPublication,
     participant: RemoteParticipant,
   ) => {
+    if (closed) return;
     if (publication.name === liveReplyTrackName && fromRuntime(participant))
       publication.setSubscribed(true);
   };
+  const cleanupEntry = async (entry: ActiveReplyReader) => {
+    if (entry.cleaned) return;
+    entry.cleaned = true;
+    readers.delete(entry);
+    await entry.reader.cancel().catch(() => {});
+    try {
+      entry.reader.releaseLock();
+    } catch {
+      // Ignore if reader lock is already released.
+    }
+    try {
+      entry.track.closeAudioStreams();
+    } catch {
+      // Ignore if native track streams are already closed.
+    }
+  };
+  const cancelReplyReaders = async () => {
+    for (const entry of [...readers]) await cleanupEntry(entry);
+  };
   const readReply = async (track: RemoteAudioTrack) => {
-    const stream = new AudioStream(track, {
+    if (closed) return;
+    const stream = createAudioStream(track, {
       sampleRate: bridgeSampleRate,
       numChannels: 1,
       frameSizeMs: replyFrameMs,
     });
-    readers.add(stream);
+    const reader = stream.getReader();
+    const entry: ActiveReplyReader = { reader, track, cleaned: false };
+    readers.add(entry);
     try {
-      for await (const frame of stream) {
-        if (closed) break;
-        input.handlers.replyAudio(frame.data);
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done || closed) break;
+        input.handlers.replyAudio(value.data);
       }
     } finally {
-      readers.delete(stream);
+      await cleanupEntry(entry);
     }
   };
   if (live) {
     room.on(RoomEvent.TrackPublished, subscribe);
     room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+      if (closed) return;
       if (
-        track instanceof RemoteAudioTrack &&
+        isRemoteAudioTrack(track) &&
         publication.name === liveReplyTrackName &&
         fromRuntime(participant)
       )
@@ -76,6 +144,7 @@ export async function connectLiveKitMedia(
     });
     room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
       if (
+        closed ||
         topic !== liveTopic ||
         !fromRuntime(participant) ||
         payload.byteLength > maxLiveDataPayloadBytes
@@ -93,8 +162,8 @@ export async function connectLiveKitMedia(
   room.on(RoomEvent.Disconnected, () => {
     if (!closed) input.handlers.disconnected();
   });
-  const source = new AudioSource(bridgeSampleRate, 1);
-  const track = LocalAudioTrack.createAudioTrack("microphone", source);
+  const source = createAudioSource(bridgeSampleRate, 1);
+  const track = createLocalAudioTrack("microphone", source);
   try {
     await room.connect(input.url, input.credential, {
       autoSubscribe: false,
@@ -134,7 +203,7 @@ export async function connectLiveKitMedia(
         if (closed) return;
         closed = true;
         room.removeAllListeners();
-        for (const reader of readers) await reader.cancel().catch(() => {});
+        await cancelReplyReaders();
         if (publication.sid)
           await local.unpublishTrack(publication.sid).catch(() => {});
         await track.close().catch(() => {});
@@ -146,6 +215,7 @@ export async function connectLiveKitMedia(
   } catch (error) {
     closed = true;
     room.removeAllListeners();
+    await cancelReplyReaders();
     await track.close().catch(() => {});
     await source.close().catch(() => {});
     await room.disconnect().catch(() => {});

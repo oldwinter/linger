@@ -2,6 +2,14 @@ import { createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { request as httpRequest } from "node:http";
 import { createConnection } from "node:net";
+import {
+  RoomEvent,
+  type AudioFrame,
+  type AudioSource,
+  type LocalAudioTrack,
+  type RemoteAudioTrack,
+  type Room,
+} from "@livekit/rtc-node";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
@@ -10,6 +18,7 @@ import {
   type BridgeMedia,
   type BridgeMediaHandlers,
 } from "./bridge.js";
+import { connectLiveKitMedia } from "./bridge-livekit.js";
 import { startBridgeServer } from "./bridge-server.js";
 
 const apiKey = "devkey";
@@ -1068,5 +1077,184 @@ describe("Voice Bridge", () => {
     } finally {
       await voiceBridge.close();
     }
+  });
+});
+
+describe("connectLiveKitMedia", () => {
+  function createMockLiveKitEnv(options?: {
+    onPublishTrack?: (room: EventEmitter) => Promise<{ sid?: string }>;
+  }) {
+    const roomEmitter = new EventEmitter();
+    const disconnect = vi.fn(async () => undefined);
+    const unpublishTrack = vi.fn(async () => undefined);
+    const publishTrack = vi.fn(
+      async () =>
+        (await options?.onPublishTrack?.(roomEmitter)) ?? { sid: "TR_LOCAL_1" },
+    );
+    const publishData = vi.fn(async () => undefined);
+    const room = Object.assign(roomEmitter, {
+      connect: vi.fn(async () => undefined),
+      disconnect,
+      remoteParticipants: new Map(),
+      localParticipant: {
+        publishTrack,
+        unpublishTrack,
+        publishData,
+      },
+    });
+    const sourceClose = vi.fn(async () => undefined);
+    const audioSource = {
+      queuedDuration: 0,
+      captureFrame: vi.fn(async () => undefined),
+      close: sourceClose,
+    };
+    const localTrackClose = vi.fn(async () => undefined);
+    const localTrack = {
+      close: localTrackClose,
+    };
+
+    return {
+      room,
+      audioSource,
+      localTrack,
+      disconnect,
+      unpublishTrack,
+      sourceClose,
+      localTrackClose,
+    };
+  }
+
+  it("cancels locked reply AudioStream readers and closes track audio streams on media.close()", async () => {
+    const env = createMockLiveKitEnv();
+    let streamController!: ReadableStreamDefaultController<AudioFrame>;
+    let underlyingCancelCalls = 0;
+    let streamCount = 0;
+    let createdStream: ReadableStream<AudioFrame> | undefined;
+    const remoteTrack = {
+      closeAudioStreams: vi.fn(),
+    };
+
+    const replyChunks: Int16Array[] = [];
+    const media = await connectLiveKitMedia(
+      {
+        url: livekitUrl,
+        credential: "jwt-token",
+        voiceSessionId: "vs_live_1",
+        purpose: "chat_live",
+        handlers: {
+          replyAudio: (samples) => replyChunks.push(samples),
+          liveEvent: () => undefined,
+          disconnected: () => undefined,
+        },
+      },
+      {
+        createRoom: () => env.room as unknown as Room,
+        createAudioSource: () => env.audioSource as unknown as AudioSource,
+        createLocalAudioTrack: () =>
+          env.localTrack as unknown as LocalAudioTrack,
+        isRemoteAudioTrack: (track): track is RemoteAudioTrack =>
+          track === remoteTrack,
+        createAudioStream: () => {
+          streamCount += 1;
+          createdStream = new ReadableStream<AudioFrame>({
+            start(controller) {
+              streamController = controller;
+            },
+            cancel() {
+              underlyingCancelCalls += 1;
+            },
+          });
+          return createdStream;
+        },
+      },
+    );
+
+    env.room.emit(
+      RoomEvent.TrackSubscribed,
+      remoteTrack,
+      { name: "linger-live-reply" },
+      { identity: "runtime-agent" },
+    );
+    expect(streamCount).toBe(1);
+    expect(createdStream?.locked).toBe(true);
+
+    streamController.enqueue({
+      data: new Int16Array([10, -10, 20]),
+    } as AudioFrame);
+    await vi.waitFor(() => expect(replyChunks).toHaveLength(1));
+    expect(Array.from(replyChunks[0]!)).toEqual([10, -10, 20]);
+
+    await media.close();
+
+    expect(underlyingCancelCalls).toBe(1);
+    expect(createdStream?.locked).toBe(false);
+    expect(remoteTrack.closeAudioStreams).toHaveBeenCalledTimes(1);
+    expect(env.unpublishTrack).toHaveBeenCalledWith("TR_LOCAL_1");
+    expect(env.localTrackClose).toHaveBeenCalledTimes(1);
+    expect(env.sourceClose).toHaveBeenCalledTimes(1);
+    expect(env.disconnect).toHaveBeenCalledTimes(1);
+
+    // Late TrackSubscribed after close must not construct another AudioStream.
+    env.room.emit(
+      RoomEvent.TrackSubscribed,
+      remoteTrack,
+      { name: "linger-live-reply" },
+      { identity: "runtime-agent" },
+    );
+    expect(streamCount).toBe(1);
+  });
+
+  it("cleans up reply stream readers and track audio streams when connection setup fails", async () => {
+    let underlyingCancelCalls = 0;
+    const remoteTrack = {
+      closeAudioStreams: vi.fn(),
+    };
+    const env = createMockLiveKitEnv({
+      onPublishTrack: async (room) => {
+        room.emit(
+          RoomEvent.TrackSubscribed,
+          remoteTrack,
+          { name: "linger-live-reply" },
+          { identity: "runtime-agent" },
+        );
+        throw new Error("publish track failed");
+      },
+    });
+
+    await expect(
+      connectLiveKitMedia(
+        {
+          url: livekitUrl,
+          credential: "jwt-token",
+          voiceSessionId: "vs_live_fail",
+          purpose: "chat_live",
+          handlers: {
+            replyAudio: () => undefined,
+            liveEvent: () => undefined,
+            disconnected: () => undefined,
+          },
+        },
+        {
+          createRoom: () => env.room as unknown as Room,
+          createAudioSource: () => env.audioSource as unknown as AudioSource,
+          createLocalAudioTrack: () =>
+            env.localTrack as unknown as LocalAudioTrack,
+          isRemoteAudioTrack: (track): track is RemoteAudioTrack =>
+            track === remoteTrack,
+          createAudioStream: () =>
+            new ReadableStream<AudioFrame>({
+              cancel() {
+                underlyingCancelCalls += 1;
+              },
+            }),
+        },
+      ),
+    ).rejects.toThrow("publish track failed");
+
+    expect(underlyingCancelCalls).toBe(1);
+    expect(remoteTrack.closeAudioStreams).toHaveBeenCalledTimes(1);
+    expect(env.localTrackClose).toHaveBeenCalledTimes(1);
+    expect(env.sourceClose).toHaveBeenCalledTimes(1);
+    expect(env.disconnect).toHaveBeenCalledTimes(1);
   });
 });
