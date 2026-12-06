@@ -2,8 +2,7 @@ import docFrameUrl from "./office-preview-frame-doc.ts?worker&url";
 import docxFrameUrl from "./office-preview-frame-docx.ts?worker&url";
 import pptFrameUrl from "./office-preview-frame-ppt.ts?worker&url";
 import pptxFrameUrl from "./office-preview-frame-pptx.ts?worker&url";
-import xlsFrameUrl from "./office-preview-frame-xls.ts?worker&url";
-import xlsxFrameUrl from "./office-preview-frame-xlsx.ts?worker&url";
+import sheetFrameUrl from "./office-preview-frame-sheet.ts?worker&url";
 import { getOfficePreviewExtension } from "./office-preview-file-metadata";
 
 const frameUrls = {
@@ -11,8 +10,8 @@ const frameUrls = {
   docx: docxFrameUrl,
   ppt: pptFrameUrl,
   pptx: pptxFrameUrl,
-  xls: xlsFrameUrl,
-  xlsx: xlsxFrameUrl,
+  xls: sheetFrameUrl,
+  xlsx: sheetFrameUrl,
 };
 const frameSources = new Map<string, Promise<string | undefined>>();
 

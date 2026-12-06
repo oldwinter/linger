@@ -77,20 +77,26 @@ it("uses Vite's live graph in development", async () => {
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it("fetches only the selected format and keeps each format cached independently", async () => {
+it("fetches only the selected format and shares the spreadsheet bundle across xls and xlsx", async () => {
   vi.stubEnv("DEV", false);
   const fetch = vi.fn(async (url: string) => new Response(url));
   vi.stubGlobal("fetch", fetch);
-  const { loadOfficePreviewFrameSource } =
+  const { getOfficePreviewFrameUrl, loadOfficePreviewFrameSource } =
     await import("./office-preview-frame-source");
+  expect(getOfficePreviewFrameUrl("legacy.xls")).toBe(
+    getOfficePreviewFrameUrl("modern.xlsx"),
+  );
   const pptx = loadOfficePreviewFrameSource("sample.pptx");
   const xlsx = loadOfficePreviewFrameSource("sample.xlsx");
-  await Promise.all([pptx, xlsx]);
+  const xls = loadOfficePreviewFrameSource("legacy.xls");
+  await Promise.all([pptx, xlsx, xls]);
+  expect(xls).toBe(xlsx);
   expect(loadOfficePreviewFrameSource("another.PPTX")).toBe(pptx);
   expect(loadOfficePreviewFrameSource("another.xlsx")).toBe(xlsx);
+  expect(loadOfficePreviewFrameSource("another.XLS")).toBe(xlsx);
   expect(fetch).toHaveBeenCalledTimes(2);
   expect(fetch.mock.calls[0]?.[0]).toContain("office-preview-frame-pptx-");
-  expect(fetch.mock.calls[1]?.[0]).toContain("office-preview-frame-xlsx");
+  expect(fetch.mock.calls[1]?.[0]).toContain("office-preview-frame-sheet");
 });
 
 it("does not evict another format when a request fails", async () => {

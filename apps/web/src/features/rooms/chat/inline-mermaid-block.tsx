@@ -1,10 +1,11 @@
 import { Copy01Icon, Tick02Icon } from "@hugeicons/core-free-icons";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { renderMermaidSvg } from "../mermaid-preview-adapter";
 import { chatMessages } from "./chat.messages";
 
 export interface InlineMermaidBlockProps {
@@ -23,11 +24,14 @@ type RenderState =
   | { kind: "ready"; svg: string };
 
 const MAX_MERMAID_SOURCE_LENGTH = 50_000;
+export const INLINE_MERMAID_DEBOUNCE_MS = 200;
 
 /**
  * Lazy-loaded inline Mermaid diagram renderer for fenced `mermaid` code blocks
- * in chat messages. Sanitizes SVG via DOMPurify, offers a Diagram / Code
- * toggle, and falls back gracefully to source code on syntax or DOM errors.
+ * in chat messages. Delegates parsing and rendering to the sandboxed Mermaid
+ * preview runtime, debounces streaming updates with AbortSignal cancellation,
+ * offers a Diagram / Code toggle, and falls back gracefully to source code on
+ * syntax or DOM errors.
  */
 export function InlineMermaidBlock({
   code,
@@ -37,7 +41,6 @@ export function InlineMermaidBlock({
   onCopy,
 }: InlineMermaidBlockProps) {
   const t = useT();
-  const renderKey = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const [mode, setMode] = useState<MermaidViewMode>("diagram");
   const [state, setState] = useState<RenderState>({ kind: "loading" });
   const [darkTheme, setDarkTheme] = useState(
@@ -46,6 +49,7 @@ export function InlineMermaidBlock({
       document.documentElement.dataset.theme === "dark",
   );
   const svgHostRef = useRef<HTMLDivElement>(null);
+  const lastStartedCodeRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (
@@ -66,57 +70,64 @@ export function InlineMermaidBlock({
   }, []);
 
   useEffect(() => {
+    const trimmed = code.trim();
+    if (
+      !trimmed ||
+      trimmed.length > MAX_MERMAID_SOURCE_LENGTH ||
+      typeof document === "undefined" ||
+      typeof DOMParser === "undefined"
+    ) {
+      setState({ kind: "error" });
+      return;
+    }
+
     let cancelled = false;
+    const controller = new AbortController();
     setState({ kind: "loading" });
 
-    async function renderDiagram() {
-      const trimmed = code.trim();
-      if (
-        !trimmed ||
-        trimmed.length > MAX_MERMAID_SOURCE_LENGTH ||
-        typeof document === "undefined" ||
-        typeof DOMParser === "undefined"
-      ) {
-        if (!cancelled) setState({ kind: "error" });
-        return;
-      }
+    // Coalesce rapid token updates while an Agent is streaming a fenced
+    // Mermaid block; theme switches for an already-rendered block run right away.
+    const delayMs =
+      lastStartedCodeRef.current === trimmed ? 0 : INLINE_MERMAID_DEBOUNCE_MS;
+
+    const renderDiagram = async () => {
+      if (cancelled || controller.signal.aborted) return;
+      lastStartedCodeRef.current = trimmed;
       try {
-        const [{ default: mermaid }, { default: DOMPurify }] =
-          await Promise.all([import("mermaid"), import("dompurify")]);
-        if (cancelled) return;
-        mermaid.initialize({
-          htmlLabels: false,
-          maxTextSize: MAX_MERMAID_SOURCE_LENGTH,
-          securityLevel: "strict",
-          startOnLoad: false,
-          theme: darkTheme ? "dark" : "neutral",
+        const sanitized = await renderMermaidSvg(trimmed, {
+          signal: controller.signal,
         });
-        await mermaid.parse(trimmed);
-        if (cancelled) return;
-        const { svg } = await mermaid.render(
-          `chat-mermaid-${renderKey}`,
-          trimmed,
-        );
-        if (cancelled) return;
-        const sanitized = DOMPurify.sanitize(svg, {
-          FORBID_TAGS: ["foreignObject", "script"],
-          USE_PROFILES: { svg: true, svgFilters: true },
-        });
+        if (cancelled || controller.signal.aborted) return;
         if (!sanitized || !sanitized.includes("<svg")) {
           setState({ kind: "error" });
           return;
         }
         setState({ kind: "ready", svg: sanitized });
       } catch {
-        if (!cancelled) setState({ kind: "error" });
+        if (!cancelled && !controller.signal.aborted) {
+          setState({ kind: "error" });
+        }
       }
+    };
+
+    const timer =
+      delayMs > 0
+        ? window.setTimeout(() => {
+            void renderDiagram();
+          }, delayMs)
+        : undefined;
+    if (delayMs === 0) {
+      void renderDiagram();
     }
 
-    void renderDiagram();
     return () => {
       cancelled = true;
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+      }
+      controller.abort();
     };
-  }, [code, darkTheme, renderKey]);
+  }, [code, darkTheme]);
 
   useEffect(() => {
     const host = svgHostRef.current;
@@ -125,9 +136,12 @@ export function InlineMermaidBlock({
       host.replaceChildren();
       return;
     }
-    const parsed = new DOMParser().parseFromString(state.svg, "image/svg+xml");
+    // DOMPurify serializes sanitized SVG as HTML (which may contain HTML entities
+    // such as `&nbsp;` from Mermaid labels), so parse with the HTML5 parser which
+    // still creates SVG elements in the SVG namespace.
+    const parsed = new DOMParser().parseFromString(state.svg, "text/html");
     const svgNode = parsed.querySelector("svg");
-    if (!svgNode || parsed.querySelector("parsererror")) {
+    if (!svgNode) {
       host.replaceChildren();
       setState({ kind: "error" });
       return;
