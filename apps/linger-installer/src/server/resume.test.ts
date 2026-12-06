@@ -774,7 +774,7 @@ test("cold resume forwards daemonStateDirectory to the native engine", async () 
         }) as never,
       pending: async () => false,
       supervisorsStale: async () => false,
-      retireManager: async () => undefined,
+      retireManager: async () => false,
       engines: {
         "source-native": {
           run,
