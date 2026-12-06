@@ -129,6 +129,7 @@ func (a *App) removePairedPhone(c *gin.Context) {
 	if a.mobileGateway != nil {
 		a.mobileGateway.Disconnect(phoneID)
 	}
+	a.notifyAccountSessionsRevoked(currentPrincipal(c).Session.AccountID)
 	c.Status(http.StatusNoContent)
 }
 

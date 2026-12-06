@@ -2,19 +2,25 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
 const systemTelemetryStreamInterval = 1500 * time.Millisecond
+
+func (a *App) systemTelemetryInterval() time.Duration {
+	if a != nil && a.systemTelemetryIntervalOverride > 0 {
+		return a.systemTelemetryIntervalOverride
+	}
+	return systemTelemetryStreamInterval
+}
 
 var systemTelemetryErrorMessages = map[httpapi.SystemTelemetryErrorCode]string{
 	httpapi.SystemTelemetryErrorCodeLocalComputerOffline: "Local Computer is offline",
@@ -57,27 +63,32 @@ func (a *App) streamLocalComputerSystemTelemetry(c *gin.Context) {
 		return
 	}
 	principal := currentPrincipal(c)
+	sessionWatch := a.watchSessionRevocation(principal.Token, principal.Session.AccountID)
+	defer sessionWatch.Close()
+	tokenRevokedCh, accountRevokedCh := sessionWatch.Channels()
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
-	flusher, ok := c.Writer.(http.Flusher)
+	writer, ok := a.newSSEWriter(c)
 	if !ok {
 		a.internalError(c, "stream system telemetry", errors.New("response writer does not support flushing"))
 		return
 	}
-	if _, err := fmt.Fprint(c.Writer, ": connected\n\n"); err != nil {
+	defer writer.Close()
+	if !writer.writeRaw(": connected\n\n") {
 		return
 	}
-	flusher.Flush()
-	if !a.ensureStreamSession(c, flusher, principal.Token) {
+	if !a.ensureStreamSession(c, writer, principal.Token) {
 		return
 	}
+	streamCtx, cancelStream := a.streamContext(c.Request.Context())
+	defer cancelStream()
 
 	writeFrame := func(ctx context.Context) bool {
 		// Refresh Computer online state from store on every tick so reconnects show immediately.
-		current, err := a.agentRuntimeState.GetLocalComputer(ctx, computer.ComputerID)
+		current, err := a.getLocalComputerForStream(ctx, computer.ComputerID)
 		if err != nil || current.Owner.TenantID != computer.Owner.TenantID || current.Status == "removed" {
 			return false
 		}
@@ -95,48 +106,60 @@ func (a *App) streamLocalComputerSystemTelemetry(c *gin.Context) {
 				Supported:     true,
 			}
 		}
-		encoded, err := json.Marshal(view)
-		if err != nil {
-			return false
-		}
-		if _, err := fmt.Fprintf(c.Writer, "event: telemetry\ndata: %s\n\n", encoded); err != nil {
-			return false
-		}
-		flusher.Flush()
-		return true
+		return writer.writeEvent("telemetry", "", view)
 	}
 
-	if !writeFrame(c.Request.Context()) {
+	if !writeFrame(streamCtx) {
 		return
 	}
 
-	ticker := time.NewTicker(systemTelemetryStreamInterval)
+	ticker := time.NewTicker(a.systemTelemetryInterval())
 	defer ticker.Stop()
-	expiresIn := time.Until(principal.Session.ExpiresAt.Time)
-	if expiresIn < 0 {
-		expiresIn = 0
-	}
-	expiry := time.NewTimer(expiresIn)
+	expiry := time.NewTimer(max(time.Millisecond, time.Until(principal.Session.ExpiresAt.Time)))
 	defer expiry.Stop()
+	var streamsDoneCh <-chan struct{}
+	if a.streamsDone != nil {
+		streamsDoneCh = a.streamsDone.Done()
+	}
 
 	for {
 		select {
 		case <-c.Request.Context().Done():
 			return
-		case <-a.streamsDone.Done():
+		case <-streamsDoneCh:
 			return
 		case <-expiry.C:
-			_ = a.ensureStreamSession(c, flusher, principal.Token)
-			return
-		case <-ticker.C:
-			if !a.ensureStreamSession(c, flusher, principal.Token) {
+			if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 				return
 			}
-			if !writeFrame(c.Request.Context()) {
+		case ev, ok := <-tokenRevokedCh:
+			if !ok || ev.Kind == realtime.SessionRevokedKind {
+				if !a.ensureStreamSession(c, writer, principal.Token) {
+					return
+				}
+			}
+		case ev, ok := <-accountRevokedCh:
+			if !ok || ev.Kind == realtime.SessionRevokedKind {
+				if !a.ensureStreamSession(c, writer, principal.Token) {
+					return
+				}
+			}
+		case <-ticker.C:
+			if !a.ensureStreamSession(c, writer, principal.Token) {
+				return
+			}
+			if !writeFrame(streamCtx) {
 				return
 			}
 		}
 	}
+}
+
+func (a *App) getLocalComputerForStream(ctx context.Context, computerID string) (agentruntimestate.LocalComputer, error) {
+	if a.localComputerGetter != nil {
+		return a.localComputerGetter(ctx, computerID)
+	}
+	return a.agentRuntimeState.GetLocalComputer(ctx, computerID)
 }
 
 func (a *App) systemTelemetryComputer(c *gin.Context) (agentruntimestate.LocalComputer, string, bool) {
@@ -145,11 +168,11 @@ func (a *App) systemTelemetryComputer(c *gin.Context) (agentruntimestate.LocalCo
 	if !ok {
 		return agentruntimestate.LocalComputer{}, "", false
 	}
-	if a.agentRuntimeState == nil {
+	if a.agentRuntimeState == nil && a.localComputerGetter == nil {
 		a.writeSystemTelemetryError(c, httpapi.SystemTelemetryErrorCodeServiceUnavailable)
 		return agentruntimestate.LocalComputer{}, "", false
 	}
-	computer, err := a.agentRuntimeState.GetLocalComputer(c.Request.Context(), computerID)
+	computer, err := a.getLocalComputerForStream(c.Request.Context(), computerID)
 	switch {
 	case errors.Is(err, agentruntimestate.ErrNotFound), errors.Is(err, agentruntimestate.ErrInvalid),
 		err == nil && (computer.Owner.TenantID != tenantID || computer.Status == "removed"):

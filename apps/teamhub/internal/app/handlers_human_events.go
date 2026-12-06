@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -20,9 +22,163 @@ import (
 // cursors only for the Rooms it displays.
 const maxEventStreamRoomCursors = 50
 
-// maxCachedRoomTenants bounds each SSE connection's Room-to-Tenant lookup cache
-// so global Room traffic from other Tenants cannot grow memory without limit.
-const maxCachedRoomTenants = 1024
+// maxCachedRoomTenants bounds the process-wide Room-to-Tenant lookup cache
+// so Room traffic cannot grow memory without limit.
+const maxCachedRoomTenants = 4096
+
+// maxStreamSessionCheckInterval caps how long an active /v0/events stream
+// reuses a verified session across rapid wake bursts before revalidating
+// against PostgreSQL. Explicit session revocations still wake the stream
+// immediately through the Broker's revocation topic.
+const maxStreamSessionCheckInterval = 5 * time.Second
+
+const roomTenantFetchTimeout = 5 * time.Second
+
+type roomTenantFlight struct {
+	done   chan struct{}
+	result map[string]string
+	err    error
+}
+
+// roomTenantCache shares immutable Room-to-Tenant mappings across all
+// /v0/events streams and the realtime Broker, coalescing concurrent misses.
+type roomTenantCache struct {
+	mu       sync.RWMutex
+	tenants  map[string]string
+	inflight map[string]*roomTenantFlight
+}
+
+func (c *roomTenantCache) Lookup(roomID string) (string, bool) {
+	c.mu.RLock()
+	tenantID, ok := c.tenants[roomID]
+	c.mu.RUnlock()
+	return tenantID, ok
+}
+
+func (c *roomTenantCache) Put(roomID, tenantID string) {
+	if roomID == "" || tenantID == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.tenants == nil {
+		c.tenants = make(map[string]string)
+	} else if len(c.tenants) >= maxCachedRoomTenants {
+		if _, exists := c.tenants[roomID]; !exists {
+			clear(c.tenants)
+		}
+	}
+	c.tenants[roomID] = tenantID
+	c.mu.Unlock()
+}
+
+func (c *roomTenantCache) Resolve(
+	ctx context.Context,
+	roomIDs []string,
+	fetch func(context.Context, []string) (map[string]string, error),
+) (map[string]string, error) {
+	result := make(map[string]string, len(roomIDs))
+	var missing []string
+	c.mu.RLock()
+	for _, roomID := range roomIDs {
+		if tenantID, ok := c.tenants[roomID]; ok {
+			result[roomID] = tenantID
+		} else {
+			missing = append(missing, roomID)
+		}
+	}
+	c.mu.RUnlock()
+	if len(missing) == 0 {
+		return result, nil
+	}
+
+	type pendingWait struct {
+		roomID string
+		flight *roomTenantFlight
+	}
+	var waits []pendingWait
+	var toFetch []string
+	var batchFlight *roomTenantFlight
+
+	c.mu.Lock()
+	if c.tenants == nil {
+		c.tenants = make(map[string]string)
+	}
+	if c.inflight == nil {
+		c.inflight = make(map[string]*roomTenantFlight)
+	}
+	seenMissing := make(map[string]struct{}, len(missing))
+	for _, roomID := range missing {
+		if _, dup := seenMissing[roomID]; dup {
+			continue
+		}
+		seenMissing[roomID] = struct{}{}
+		if tenantID, ok := c.tenants[roomID]; ok {
+			result[roomID] = tenantID
+			continue
+		}
+		if flight, ok := c.inflight[roomID]; ok {
+			waits = append(waits, pendingWait{roomID: roomID, flight: flight})
+			continue
+		}
+		if batchFlight == nil {
+			batchFlight = &roomTenantFlight{done: make(chan struct{})}
+		}
+		c.inflight[roomID] = batchFlight
+		toFetch = append(toFetch, roomID)
+	}
+	c.mu.Unlock()
+
+	if len(toFetch) > 0 {
+		fetched, err := func() (fetched map[string]string, err error) {
+			defer func() {
+				c.mu.Lock()
+				if err == nil && len(fetched) > 0 {
+					if len(c.tenants)+len(fetched) > maxCachedRoomTenants {
+						clear(c.tenants)
+					}
+					for roomID, tenantID := range fetched {
+						if roomID != "" && tenantID != "" {
+							c.tenants[roomID] = tenantID
+						}
+					}
+				}
+				batchFlight.result = fetched
+				batchFlight.err = err
+				for _, roomID := range toFetch {
+					delete(c.inflight, roomID)
+				}
+				close(batchFlight.done)
+				c.mu.Unlock()
+			}()
+			fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), roomTenantFetchTimeout)
+			defer cancel()
+			return fetch(fetchCtx, toFetch)
+		}()
+		if err != nil {
+			return nil, err
+		}
+		for _, roomID := range toFetch {
+			if tenantID := fetched[roomID]; tenantID != "" {
+				result[roomID] = tenantID
+			}
+		}
+	}
+
+	for _, w := range waits {
+		select {
+		case <-w.flight.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if w.flight.err != nil {
+			return nil, w.flight.err
+		}
+		if tenantID := w.flight.result[w.roomID]; tenantID != "" {
+			result[w.roomID] = tenantID
+		}
+	}
+	return result, nil
+}
 
 var roomCursorPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}:[0-9]{1,19}$`)
 
@@ -102,17 +258,28 @@ func classifyHumanWakes(wakes []realtime.Event, cursors map[string]int64) humanW
 	return burst
 }
 
+// filteredHumanWakeBurst is a humanWakeBurst narrowed to events owned by one
+// stream's Tenant or tracked cursors.
+type filteredHumanWakeBurst struct {
+	reconcile   bool
+	cursorRooms []string
+	otherRooms  []realtime.Invalidation
+	hints       []realtime.Invalidation
+}
+
+func (b filteredHumanWakeBurst) hasWork() bool {
+	return b.reconcile || len(b.cursorRooms) > 0 || len(b.otherRooms) > 0 || len(b.hints) > 0
+}
+
 // humanEventStream is the state of one /v0/events connection.
 type humanEventStream struct {
 	app       *App
-	c         *gin.Context
-	flusher   http.Flusher
+	ctx       context.Context
+	writer    *sseWriter
 	accountID string
 	// tenantID is the Human's Space, the only Tenant whose hints it forwards.
 	tenantID string
 	cursors  map[string]int64
-	// roomTenants caches each Room's Tenant; a Room never changes Tenant.
-	roomTenants map[string]string
 }
 
 // streamEvents is the browser's single business SSE.
@@ -128,82 +295,124 @@ func (a *App) streamEvents(c *gin.Context) {
 		return
 	}
 	principal := currentPrincipal(c)
+	topic := realtime.HumanEventsTopic
+	if principal.Session.HumanTenantID != "" {
+		topic = realtime.HumanEventsTenantTopic(principal.Session.HumanTenantID)
+	}
 	// Subscribe before the initial replay so a concurrent commit is either in
 	// the replay or observed as a later wake.
-	subscription := a.broker.Subscribe(realtime.HumanEventsTopic)
+	subscription := a.broker.Subscribe(topic)
 	defer subscription.Close()
+	sessionWatch := a.watchSessionRevocation(principal.Token, principal.Session.AccountID)
+	defer sessionWatch.Close()
+	tokenRevokedCh, accountRevokedCh := sessionWatch.Channels()
+
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
-	flusher, ok := c.Writer.(http.Flusher)
+	writer, ok := a.newSSEWriter(c)
 	if !ok {
 		a.internalError(c, "stream events", errors.New("response writer does not support flushing"))
 		return
 	}
-	if _, err := fmt.Fprint(c.Writer, ": connected\n\n"); err != nil {
+	defer writer.Close()
+	if !writer.writeRaw(": connected\n\n") {
 		return
 	}
-	flusher.Flush()
-	if !a.ensureStreamSession(c, flusher, principal.Token) {
+	if !a.ensureStreamSession(c, writer, principal.Token) {
 		return
 	}
+	lastSessionCheck := time.Now()
+	streamCtx, cancelStream := a.streamContext(c.Request.Context())
+	defer cancelStream()
 	stream := &humanEventStream{
-		app: a, c: c, flusher: flusher, accountID: principal.Session.AccountID,
-		tenantID: principal.Session.HumanTenantID, cursors: cursors, roomTenants: make(map[string]string),
+		app: a, ctx: streamCtx, writer: writer, accountID: principal.Session.AccountID,
+		tenantID: principal.Session.HumanTenantID, cursors: cursors,
 	}
 	if !stream.syncCursorRooms(stream.cursorRoomIDs()) || !stream.writeResync("connected") {
 		return
 	}
 
-	heartbeat := time.NewTicker(a.cfg.SSEHeartbeatInterval)
-	defer heartbeat.Stop()
-	expiresIn := time.Until(principal.Session.ExpiresAt.Time)
-	if expiresIn < 0 {
-		expiresIn = 0
+	heartbeatInterval := a.cfg.SSEHeartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = 15 * time.Second
 	}
-	expiry := time.NewTimer(expiresIn)
+	sessionCheckInterval := min(heartbeatInterval, maxStreamSessionCheckInterval)
+	heartbeat := time.NewTicker(heartbeatInterval)
+	defer heartbeat.Stop()
+	expiry := time.NewTimer(max(time.Millisecond, time.Until(principal.Session.ExpiresAt.Time)))
 	defer expiry.Stop()
+	var streamsDoneCh <-chan struct{}
+	if a.streamsDone != nil {
+		streamsDoneCh = a.streamsDone.Done()
+	}
 	for {
 		select {
 		case <-c.Request.Context().Done():
 			return
-		case <-a.streamsDone.Done():
+		case <-streamsDoneCh:
 			return
 		case <-subscription.Done():
 			return
 		case wake := <-subscription.Events():
-			if !a.ensureStreamSession(c, flusher, principal.Token) ||
-				!stream.apply(classifyHumanWakes(subscription.Drain(wake), stream.cursors)) {
+			filtered, ok := stream.filterBurst(classifyHumanWakes(subscription.Drain(wake), stream.cursors))
+			if !ok {
 				return
+			}
+			if !filtered.hasWork() {
+				continue
+			}
+			if now := time.Now(); now.Sub(lastSessionCheck) >= sessionCheckInterval {
+				if !a.ensureStreamSession(c, writer, principal.Token) {
+					return
+				}
+				lastSessionCheck = now
+			}
+			if !stream.apply(filtered) {
+				return
+			}
+		case ev, ok := <-tokenRevokedCh:
+			if !ok || ev.Kind == realtime.SessionRevokedKind {
+				if !a.ensureStreamSession(c, writer, principal.Token) {
+					return
+				}
+				lastSessionCheck = time.Now()
+			}
+		case ev, ok := <-accountRevokedCh:
+			if !ok || ev.Kind == realtime.SessionRevokedKind {
+				if !a.ensureStreamSession(c, writer, principal.Token) {
+					return
+				}
+				lastSessionCheck = time.Now()
 			}
 		case <-heartbeat.C:
 			// The heartbeat rereads the cursor Rooms, so a lost notification
 			// delays a Room Event by at most one heartbeat.
-			if !a.ensureStreamSession(c, flusher, principal.Token) ||
-				!stream.syncCursorRooms(stream.cursorRoomIDs()) {
+			if !a.ensureStreamSession(c, writer, principal.Token) {
 				return
 			}
-			if _, err := fmt.Fprint(c.Writer, ": heartbeat\n\n"); err != nil {
+			lastSessionCheck = time.Now()
+			if !stream.syncCursorRooms(stream.cursorRoomIDs()) {
 				return
 			}
-			flusher.Flush()
+			if !writer.writeRaw(": heartbeat\n\n") {
+				return
+			}
 		case <-expiry.C:
-			if !a.resetStreamSessionExpiry(c, flusher, principal.Token, expiry) {
+			if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 				return
 			}
+			lastSessionCheck = time.Now()
 		}
 	}
 }
 
-func (s *humanEventStream) apply(burst humanWakeBurst) bool {
-	if burst.reconcile {
-		if !s.syncCursorRooms(s.cursorRoomIDs()) || !s.writeResync("hints_lost") {
-			return false
-		}
-	} else if len(burst.cursorRooms) > 0 && !s.syncCursorRooms(burst.cursorRooms) {
-		return false
+func (s *humanEventStream) filterBurst(burst humanWakeBurst) (filteredHumanWakeBurst, bool) {
+	filtered := filteredHumanWakeBurst{
+		reconcile:   burst.reconcile,
+		cursorRooms: burst.cursorRooms,
 	}
 	if len(burst.otherRooms) > 0 {
 		roomIDs := make([]string, 0, len(burst.otherRooms))
@@ -211,16 +420,41 @@ func (s *humanEventStream) apply(burst humanWakeBurst) bool {
 			roomIDs = append(roomIDs, roomID)
 		}
 		slices.Sort(roomIDs)
-		if !s.resolveRoomTenants(roomIDs) {
-			return false
+		tenants, ok := s.resolveRoomTenants(roomIDs)
+		if !ok {
+			return filteredHumanWakeBurst{}, false
 		}
 		for _, roomID := range roomIDs {
-			if !s.writeInvalidation(realtime.Invalidation{
-				TenantID: s.roomTenants[roomID], Resource: realtime.InvalidateRoom,
-				ID: roomID, RoomSeq: burst.otherRooms[roomID],
-			}) {
-				return false
+			tenantID := tenants[roomID]
+			if tenantID == "" || tenantID != s.tenantID {
+				continue
 			}
+			filtered.otherRooms = append(filtered.otherRooms, realtime.Invalidation{
+				TenantID: tenantID, Resource: realtime.InvalidateRoom,
+				ID: roomID, RoomSeq: burst.otherRooms[roomID],
+			})
+		}
+	}
+	for _, hint := range burst.hints {
+		if hint.TenantID == "" || hint.TenantID != s.tenantID {
+			continue
+		}
+		filtered.hints = append(filtered.hints, hint)
+	}
+	return filtered, true
+}
+
+func (s *humanEventStream) apply(burst filteredHumanWakeBurst) bool {
+	if burst.reconcile {
+		if !s.syncCursorRooms(s.cursorRoomIDs()) || !s.writeResync("hints_lost") {
+			return false
+		}
+	} else if len(burst.cursorRooms) > 0 && !s.syncCursorRooms(burst.cursorRooms) {
+		return false
+	}
+	for _, hint := range burst.otherRooms {
+		if !s.writeInvalidation(hint) {
+			return false
 		}
 	}
 	for _, hint := range burst.hints {
@@ -247,8 +481,7 @@ func (s *humanEventStream) syncCursorRooms(roomIDs []string) bool {
 	if len(roomIDs) == 0 {
 		return true
 	}
-	ctx := s.c.Request.Context()
-	latest, err := s.app.collaboration.RoomEventWatermarks(ctx, s.accountID, roomIDs)
+	latest, err := s.app.collaboration.RoomEventWatermarks(s.ctx, s.accountID, roomIDs)
 	if err != nil {
 		return false
 	}
@@ -260,6 +493,7 @@ func (s *humanEventStream) syncCursorRooms(roomIDs []string) bool {
 			lost = append(lost, roomID)
 			continue
 		}
+		s.app.roomTenants.Put(roomID, s.tenantID)
 		if !s.sendRoomEvents(roomID, watermark) {
 			return false
 		}
@@ -267,11 +501,12 @@ func (s *humanEventStream) syncCursorRooms(roomIDs []string) bool {
 	if len(lost) == 0 {
 		return true
 	}
-	if !s.resolveRoomTenants(lost) {
+	tenants, ok := s.resolveRoomTenants(lost)
+	if !ok {
 		return false
 	}
 	for _, roomID := range lost {
-		if !s.writeInvalidation(realtime.Invalidation{TenantID: s.roomTenants[roomID], Resource: realtime.InvalidateRoom, ID: roomID}) {
+		if !s.writeInvalidation(realtime.Invalidation{TenantID: tenants[roomID], Resource: realtime.InvalidateRoom, ID: roomID}) {
 			return false
 		}
 	}
@@ -280,7 +515,7 @@ func (s *humanEventStream) syncCursorRooms(roomIDs []string) bool {
 
 func (s *humanEventStream) sendRoomEvents(roomID string, through int64) bool {
 	for s.cursors[roomID] < through {
-		rows, err := s.app.collaboration.RoomEventsThrough(s.c.Request.Context(), s.accountID, roomID,
+		rows, err := s.app.collaboration.RoomEventsThrough(s.ctx, s.accountID, roomID,
 			s.cursors[roomID], through, int32(s.app.cfg.SSEReplayBatchSize))
 		if err != nil {
 			return false
@@ -295,38 +530,33 @@ func (s *humanEventStream) sendRoomEvents(roomID string, through int64) bool {
 			if err != nil {
 				return false
 			}
-			if _, err := fmt.Fprintf(s.c.Writer, "event: room.event\ndata: %s\n\n", encoded); err != nil {
+			if !s.writer.writeEventBuffered("room.event", encoded) {
 				return false
 			}
 			s.cursors[roomID] = row.RoomSeq
 		}
-		s.flusher.Flush()
+		if !s.writer.flush() {
+			return false
+		}
 	}
 	return true
 }
 
-// resolveRoomTenants fills the Tenant of each uncached Room with one read.
-func (s *humanEventStream) resolveRoomTenants(roomIDs []string) bool {
-	var unknown []string
-	for _, roomID := range roomIDs {
-		if _, found := s.roomTenants[roomID]; !found {
-			unknown = append(unknown, roomID)
-		}
+func (a *App) lookupRoomTenants(ctx context.Context, roomIDs []string) (map[string]string, error) {
+	if a.roomTenantsLookup != nil {
+		return a.roomTenantsLookup(ctx, roomIDs)
 	}
-	if len(unknown) == 0 {
-		return true
-	}
-	tenants, err := s.app.collaboration.RoomTenants(s.c.Request.Context(), unknown)
+	return a.collaboration.RoomTenants(ctx, roomIDs)
+}
+
+// resolveRoomTenants fills the Tenant of each uncached Room through the
+// process-wide coalesced cache.
+func (s *humanEventStream) resolveRoomTenants(roomIDs []string) (map[string]string, bool) {
+	tenants, err := s.app.roomTenants.Resolve(s.ctx, roomIDs, s.app.lookupRoomTenants)
 	if err != nil {
-		return false
+		return nil, false
 	}
-	if len(s.roomTenants)+len(tenants) > maxCachedRoomTenants {
-		clear(s.roomTenants)
-	}
-	for roomID, tenantID := range tenants {
-		s.roomTenants[roomID] = tenantID
-	}
-	return true
+	return tenants, true
 }
 
 // writeInvalidation forwards a hint of the Human's Space; a Room that no
@@ -335,23 +565,11 @@ func (s *humanEventStream) writeInvalidation(hint realtime.Invalidation) bool {
 	if hint.TenantID == "" || hint.TenantID != s.tenantID {
 		return true
 	}
-	encoded, err := json.Marshal(resourceInvalidatedEvent{
+	return s.writer.writeEvent("resource.invalidated", "", resourceInvalidatedEvent{
 		TenantID: hint.TenantID, Resource: hint.Resource, ID: hint.ID, RoomSeq: hint.RoomSeq,
 	})
-	if err != nil {
-		return false
-	}
-	if _, err := fmt.Fprintf(s.c.Writer, "event: resource.invalidated\ndata: %s\n\n", encoded); err != nil {
-		return false
-	}
-	s.flusher.Flush()
-	return true
 }
 
 func (s *humanEventStream) writeResync(reason string) bool {
-	if _, err := fmt.Fprintf(s.c.Writer, "event: stream.resync\ndata: {\"reason\":%q}\n\n", reason); err != nil {
-		return false
-	}
-	s.flusher.Flush()
-	return true
+	return s.writer.writeRaw(fmt.Sprintf("event: stream.resync\ndata: {\"reason\":%q}\n\n", reason))
 }

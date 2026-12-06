@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -22,53 +21,61 @@ func (a *App) streamAgentWakes(c *gin.Context) {
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
-	flusher, ok := c.Writer.(http.Flusher)
+	writer, ok := a.newSSEWriter(c)
 	if !ok {
 		a.internalError(c, "stream Agent wakes", fmt.Errorf("response writer does not support flushing"))
 		return
 	}
-	if !writeServiceWakeEvent(c, flusher, "reconcile", struct{}{}) {
+	defer writer.Close()
+	if !writeServiceWakeEvent(writer, "reconcile", struct{}{}) {
 		return
 	}
-	heartbeat := time.NewTicker(a.cfg.SSEHeartbeatInterval)
+	heartbeatInterval := a.cfg.SSEHeartbeatInterval
+	if heartbeatInterval <= 0 {
+		heartbeatInterval = 15 * time.Second
+	}
+	heartbeat := time.NewTicker(heartbeatInterval)
 	defer heartbeat.Stop()
+	var streamsDoneCh <-chan struct{}
+	if a.streamsDone != nil {
+		streamsDoneCh = a.streamsDone.Done()
+	}
 	for {
 		select {
 		case <-c.Request.Context().Done():
 			return
-		case <-a.streamsDone.Done():
+		case <-streamsDoneCh:
 			return
 		case <-subscription.Done():
 			return
 		case wake := <-subscription.Events():
-			if !writeAgentWake(c, flusher, wake) {
+			if !writeAgentWake(writer, wake) {
 				return
 			}
 		case <-heartbeat.C:
-			if _, err := fmt.Fprint(c.Writer, ": heartbeat\n\n"); err != nil {
+			if !writer.writeRaw(": heartbeat\n\n") {
 				return
 			}
-			flusher.Flush()
 		}
 	}
 }
 
 // writeAgentWake writes one hint; it reports false once the stream is gone.
-func writeAgentWake(c *gin.Context, flusher http.Flusher, wake realtime.Event) bool {
+func writeAgentWake(writer *sseWriter, wake realtime.Event) bool {
 	switch {
 	case wake.Kind == realtime.ReconcileKind:
-		return writeServiceWakeEvent(c, flusher, "reconcile", struct{}{})
+		return writeServiceWakeEvent(writer, "reconcile", struct{}{})
 	case wake.Kind == realtime.TaskClaimableKind:
-		return writeServiceWakeEvent(c, flusher, wake.Kind, struct{}{})
+		return writeServiceWakeEvent(writer, wake.Kind, struct{}{})
 	case wake.ContextKey == "":
 		return true
 	case wake.Kind == "context.changed":
-		return writeServiceWakeEvent(c, flusher, wake.Kind, struct {
+		return writeServiceWakeEvent(writer, wake.Kind, struct {
 			ContextKey    string `json:"context_key"`
 			StateRevision string `json:"state_revision"`
 		}{wake.ContextKey, strconv.FormatInt(wake.Revision, 10)})
 	case wake.Kind == realtime.ContextPrepareKind, wake.Kind == realtime.RunQueuedKind, wake.Kind == realtime.RunSteeredKind:
-		return writeServiceWakeEvent(c, flusher, wake.Kind, struct {
+		return writeServiceWakeEvent(writer, wake.Kind, struct {
 			ContextKey string `json:"context_key"`
 		}{wake.ContextKey})
 	default:
@@ -77,14 +84,6 @@ func writeAgentWake(c *gin.Context, flusher http.Flusher, wake realtime.Event) b
 }
 
 // Shared by service-only wake streams; payloads never contain product content.
-func writeServiceWakeEvent(c *gin.Context, flusher http.Flusher, event string, payload any) bool {
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return false
-	}
-	if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", event, encoded); err != nil {
-		return false
-	}
-	flusher.Flush()
-	return true
+func writeServiceWakeEvent(writer *sseWriter, event string, payload any) bool {
+	return writer.writeEvent(event, "", payload)
 }
