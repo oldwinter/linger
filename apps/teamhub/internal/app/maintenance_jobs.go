@@ -8,6 +8,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 )
 
 // The interval of every periodic job tests do not shorten (the others are in
@@ -39,6 +40,9 @@ const (
 	// scheduleRepairInterval re-enqueues schedule occurrences that a lost job
 	// left overdue. Pending jobs dedupe, so most sweeps enqueue nothing.
 	scheduleRepairInterval = 5 * time.Minute
+	// quotaWatchdogSweepInterval recovers quota-waiting Tasks whose reset window
+	// passed after sleep, restart, or a lost or disabled wake trigger.
+	quotaWatchdogSweepInterval = taskexecution.DefaultQuotaWatchdogInterval
 	// lookAroundSweepInterval checks for due proactive read-only Look Around
 	// schedules and wakes expired snoozed suggestions.
 	lookAroundSweepInterval = 5 * time.Minute
@@ -82,6 +86,7 @@ type (
 	activitySyncSweepArgs        struct{}
 	retentionArgs                struct{}
 	lookAroundSweepArgs          struct{}
+	quotaWatchdogSweepArgs       struct{}
 )
 
 func (agentCredentialGCArgs) Kind() string                 { return "maintenance.agent_credential_gc" }
@@ -125,6 +130,9 @@ func (retentionArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpt
 
 func (lookAroundSweepArgs) Kind() string                 { return "maintenance.look_around_sweep" }
 func (lookAroundSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
+
+func (quotaWatchdogSweepArgs) Kind() string                 { return "maintenance.quota_watchdog_sweep" }
+func (quotaWatchdogSweepArgs) InsertOpts() river.InsertOpts { return maintenanceInsertOpts }
 
 func (connectionAuthReconcileArgs) Kind() string {
 	return "typedcard.connection_auth_reconcile"
@@ -225,6 +233,13 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 		_, err := a.lookAround.EnqueueDueSweeps(ctx)
 		return err
 	})
+	addSweepWorker[quotaWatchdogSweepArgs](workers, func(ctx context.Context) error {
+		if a.taskExecutions == nil {
+			return nil
+		}
+		_, err := a.taskExecutions.SweepDueQuotaWaitingTasks(ctx)
+		return err
+	})
 
 	var periodic []*river.PeriodicJob
 	if lifecycleWorkers {
@@ -232,6 +247,7 @@ func (a *App) maintenanceJobs(workers *river.Workers, lifecycleWorkers bool) []*
 	}
 	return append(periodic,
 		sweepSchedule[scheduleRepairArgs](scheduleRepairInterval),
+		sweepSchedule[quotaWatchdogSweepArgs](quotaWatchdogSweepInterval),
 		sweepSchedule[lookAroundSweepArgs](lookAroundSweepInterval),
 		sweepSchedule[retentionArgs](retentionInterval),
 	)

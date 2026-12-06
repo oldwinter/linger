@@ -1,0 +1,16 @@
+# Protected self-evolution evaluator, invariant, benchmark, and CI gate surface.
+# Changes under these paths require explicit human approval from @oldwinter and
+# the `evolution-evaluator-approved` pull request label.
+
+/evolution/policy.json @oldwinter
+/evolution/schema.mjs @oldwinter
+/evolution/ratchet-cli.mjs @oldwinter
+/evolution/evaluator-guard.mjs @oldwinter
+/evolution/ux/journeys.json @oldwinter
+/.agents/skills/document-durability/ @oldwinter
+/.agents/skills/runner-operation-lifecycle/ @oldwinter
+/.agents/skills/verify/ @oldwinter
+/apps/computer/benchmarks/real-app-eval/lib/stats.mjs @oldwinter
+/apps/web/build-assets.mjs @oldwinter
+/.github/CODEOWNERS @oldwinter
+/.github/workflows/evolution-ratchet.yml @oldwinter

@@ -1,0 +1,143 @@
+name: Evolution Ratchet
+
+# Protects the self-evolution evaluator perimeter on pull requests and merge
+# groups, runs the zero-dependency Node test suites under evolution/, and
+# publishes a daily offline fitness scorecard summary and artifact.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+  schedule:
+    # 23:00 Asia/Shanghai (15:00 UTC), after the 22:00 upstream sync.
+    - cron: "0 15 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: evolution-ratchet-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+
+env:
+  BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event_name == 'merge_group' && github.event.merge_group.base_sha || 'HEAD' }}
+
+jobs:
+  evaluator-guard:
+    name: Evaluator Guard
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          node: "true"
+          install: "false"
+          go: "false"
+      - name: Enforce protected evaluator perimeter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_APPROVED: ${{ contains(github.event.pull_request.labels.*.name, 'evolution-evaluator-approved') }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          APPROVED="$PR_APPROVED"
+          if [ "$EVENT_NAME" = merge_group ]; then
+            APPROVED=false
+            if ! node evolution/evaluator-guard.mjs --base "$BASE" --head HEAD --approved-label false >/dev/null 2>&1; then
+              # Protected files changed in this merge group. Approve only when
+              # every changed protected file belongs to an associated pull
+              # request carrying the evolution-evaluator-approved label.
+              mapfile -t pr_numbers < <(
+                while IFS= read -r sha; do
+                  [ -n "$sha" ] || continue
+                  gh api "repos/$GITHUB_REPOSITORY/commits/$sha/pulls" --jq '.[].number' || true
+                done < <(git rev-list "$BASE..HEAD") | LC_ALL=C sort -u
+              )
+              approved_files_list="$RUNNER_TEMP/evaluator-approved-files.txt"
+              : >"$approved_files_list"
+              for pr in "${pr_numbers[@]}"; do
+                pr_approved="$(
+                  gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" \
+                    --jq 'any(.labels[]?; .name == "evolution-evaluator-approved")' \
+                    || echo false
+                )"
+                if [ "$pr_approved" = true ]; then
+                  gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$pr/files" --jq '.[].filename' \
+                    >>"$approved_files_list" || true
+                fi
+              done
+              if comm -23 \
+                <(git diff --name-only "$BASE" HEAD | LC_ALL=C sort -u) \
+                <(LC_ALL=C sort -u "$approved_files_list") \
+                | node evolution/evaluator-guard.mjs --files-from - --approved-label false >/dev/null 2>&1; then
+                APPROVED=true
+              fi
+            fi
+          fi
+          node evolution/evaluator-guard.mjs --base "$BASE" --head HEAD --approved-label "$APPROVED"
+
+  evolution-tests:
+    name: Evolution Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          node: "true"
+          install: "false"
+          go: "false"
+      - name: Run evolution node:test suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t test_files < <(find evolution -type f -name '*.test.mjs' | LC_ALL=C sort)
+          if [ "${#test_files[@]}" -eq 0 ]; then
+            echo "::error::No evolution/**/*.test.mjs test files found."
+            exit 1
+          fi
+          printf 'Running %d evolution test suite(s):\n' "${#test_files[@]}"
+          printf '  - %s\n' "${test_files[@]}"
+          node --test "${test_files[@]}"
+
+  daily-scorecard:
+    name: Daily Scorecard
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup
+        with:
+          node: "true"
+          install: "false"
+          go: "false"
+      - name: Collect offline evolution scorecard
+        shell: bash
+        run: |
+          set -euo pipefail
+          node evolution/collect-scorecard.mjs \
+            --offline \
+            --out "$RUNNER_TEMP/scorecard.json" \
+            --markdown-out "$RUNNER_TEMP/scorecard.md"
+          cat "$RUNNER_TEMP/scorecard.md" >>"$GITHUB_STEP_SUMMARY"
+      - name: Upload scorecard artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: evolution-daily-scorecard-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/scorecard.json
+            ${{ runner.temp }}/scorecard.md
+          if-no-files-found: error
+          retention-days: 30

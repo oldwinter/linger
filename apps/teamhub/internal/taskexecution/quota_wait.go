@@ -2,6 +2,7 @@ package taskexecution
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -12,16 +13,27 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/riverqueue/river"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/jobs"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 )
 
 const (
 	// QuotaWakeSource marks a Work Item waiting for a subscription quota window reset.
 	QuotaWakeSource = "quota_reset"
+	// QuotaEscalatedWakeSource marks a Work Item escalated out of automatic quota
+	// recovery after reaching MaxAutoQuotaResumes, matching Web UI's manual label.
+	QuotaEscalatedWakeSource = "manual"
 	// QuotaStopReasonCode records an Attempt paused due to subscription rate limits.
 	QuotaStopReasonCode = "quota_rate_limited"
+	// QuotaResumeLimitReasonCode records a Task escalated to manual intervention
+	// after exhausting consecutive automatic quota resumes.
+	QuotaResumeLimitReasonCode = "quota_resume_limit_reached"
+	// MaxAutoQuotaResumes bounds consecutive automatic quota-reset resumes before
+	// escalating the Task to manual human attention.
+	MaxAutoQuotaResumes = 6
 	// DefaultQuotaResumeBackoff is used when a rate_limited terminal carries no
 	// explicit reset timestamp.
 	DefaultQuotaResumeBackoff = 30 * time.Minute
@@ -35,6 +47,16 @@ const (
 	// QuotaResumeSpreadSeconds distributes concurrent tasks deterministically
 	// across a 0..15s window beyond QuotaResumeBaseJitter.
 	QuotaResumeSpreadSeconds = 16
+
+	// QuotaResumeSourceScheduled identifies a resume triggered by a once_wait Routine.
+	QuotaResumeSourceScheduled = "scheduled"
+	// QuotaResumeSourceRiverJob identifies a resume triggered by fallback QuotaResumeArgs.
+	QuotaResumeSourceRiverJob = "river_job"
+	// QuotaResumeSourceWatchdog identifies a resume triggered by the periodic watchdog sweep.
+	QuotaResumeSourceWatchdog = "watchdog"
+	// QuotaResumeSourceAccountReady identifies an early resume triggered when a
+	// subscription account becomes healthy.
+	QuotaResumeSourceAccountReady = "account_ready"
 
 	maxQuotaWaitReasonRunes = 500
 	maxSoftQuotaReplyRunes  = 600
@@ -309,10 +331,13 @@ func DeterministicQuotaResumeAt(taskID string, resetsAt, now time.Time) time.Tim
 	if target.After(maxTarget) {
 		target = maxTarget
 	}
+	return target.Add(QuotaResumeBaseJitter + quotaResumeSpread(taskID)).Truncate(time.Second)
+}
+
+func quotaResumeSpread(taskID string) time.Duration {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(strings.TrimSpace(taskID)))
-	spread := time.Duration(h.Sum32()%QuotaResumeSpreadSeconds) * time.Second
-	return target.Add(QuotaResumeBaseJitter + spread).Truncate(time.Second)
+	return time.Duration(h.Sum32()%QuotaResumeSpreadSeconds) * time.Second
 }
 
 // FormatQuotaWaitReason formats a human-friendly Work Item wait_reason string
@@ -320,10 +345,52 @@ func DeterministicQuotaResumeAt(taskID string, resetsAt, now time.Time) time.Tim
 func FormatQuotaWaitReason(runtime string, resetsAt time.Time) string {
 	label := quotaRuntimeLabel(runtime)
 	reason := fmt.Sprintf("%s subscription quota resets at %s", label, resetsAt.UTC().Format(time.RFC3339))
+	return clampQuotaWaitReason(reason)
+}
+
+// FormatQuotaEscalatedWaitReason formats the Work Item wait_reason recorded
+// when a Task exhausts its consecutive automatic quota-resume budget and
+// escalates to manual intervention.
+func FormatQuotaEscalatedWaitReason(runtime string, maxResumes int) string {
+	if maxResumes <= 0 {
+		maxResumes = MaxAutoQuotaResumes
+	}
+	normalized := strings.ToLower(strings.TrimSpace(runtime))
+	var reason string
+	if normalized != "" {
+		reason = fmt.Sprintf(
+			"Automatic quota resume limit (%d consecutive attempts) reached for %s; manual intervention required.",
+			maxResumes,
+			quotaRuntimeLabel(normalized),
+		)
+	} else {
+		reason = fmt.Sprintf(
+			"Automatic quota resume limit (%d consecutive attempts) reached; manual intervention required.",
+			maxResumes,
+		)
+	}
+	return clampQuotaWaitReason(reason)
+}
+
+func clampQuotaWaitReason(reason string) string {
 	if utf8.RuneCountInString(reason) > maxQuotaWaitReasonRunes {
 		return string([]rune(reason)[:maxQuotaWaitReasonRunes])
 	}
 	return reason
+}
+
+func formatQuotaEscalationReport(taskTitle, taskID string, maxResumes int, waitReason string, quiet bool) string {
+	report := fmt.Sprintf(
+		"Task %s (%s) paused after %d consecutive automatic quota resumes and now requires manual intervention: %s",
+		taskTitle,
+		taskID,
+		maxResumes,
+		waitReason,
+	)
+	if quiet {
+		report += " " + quietTaskNote + "Remind the user without it, or say nothing."
+	}
+	return report
 }
 
 func quotaRuntimeLabel(runtime string) string {
@@ -357,50 +424,393 @@ func parseQuotaResetsAt(raw string, now time.Time) time.Time {
 	return now.UTC().Add(DefaultQuotaResumeBackoff)
 }
 
+// QuotaResumeOutcome describes the result of evaluating a quota-waiting Task
+// for automatic recovery.
+type QuotaResumeOutcome string
+
+const (
+	// QuotaResumeOutcomeSkipped means the Task was no longer eligible (already
+	// resumed, archived, moved to a newer revision, mismatched runtime, or closed).
+	QuotaResumeOutcomeSkipped QuotaResumeOutcome = "skipped"
+	// QuotaResumeOutcomeResumed means the Task was woken with a new Attempt.
+	QuotaResumeOutcomeResumed QuotaResumeOutcome = "resumed"
+	// QuotaResumeOutcomeEscalated means the Task reached MaxAutoQuotaResumes and
+	// was escalated to manual intervention instead of starting another Attempt.
+	QuotaResumeOutcomeEscalated QuotaResumeOutcome = "escalated"
+)
+
+// QuotaResumeOptions controls fencing, runtime filtering, provenance tagging,
+// and dead-letter bounds for automatic quota recovery.
+type QuotaResumeOptions struct {
+	// ExpectedGeneration, when > 0, skips resuming if the Task moved generations.
+	ExpectedGeneration int64
+	// ExpectedExecutionRevision, when > 0, skips resuming if the Task already
+	// advanced past this revision (for example, resumed and entered a newer wait).
+	ExpectedExecutionRevision int64
+	// RuntimeFilter, when non-empty, skips Tasks whose paused runtime is known
+	// and differs from this runtime.
+	RuntimeFilter string
+	// Source tags structured fact metadata (scheduled, river_job, watchdog, account_ready).
+	Source string
+	// MaxAutoResumes caps consecutive automatic resumes before escalating to
+	// manual intervention. Zero defaults to MaxAutoQuotaResumes; a negative value
+	// disables the cap.
+	MaxAutoResumes int
+}
+
+// QuotaResumeDecision reports the transactional decision taken on one Task.
+type QuotaResumeDecision struct {
+	Outcome           QuotaResumeOutcome
+	TaskID            string
+	TenantID          string
+	Generation        int64
+	ExecutionRevision int64
+	AutoResumeCount   int
+	Runtime           string
+	WaitReason        string
+}
+
+// QuotaFactRecord is the minimal projection of task_execution_facts needed to
+// inspect quota pause/resume streaks without requiring a database dependency.
+type QuotaFactRecord struct {
+	ExecutionStatus string
+	ReasonCode      string
+	Payload         []byte
+	CreatedAt       time.Time
+}
+
+type quotaFactPayloadView struct {
+	QuotaAutoResume bool   `json:"quota_auto_resume"`
+	Runtime         string `json:"runtime"`
+	ResumeAt        string `json:"resume_at"`
+	QuotaResetsAt   string `json:"quota_resets_at"`
+}
+
+// CountConsecutiveAutoQuotaResumes counts how many consecutive automatic quota
+// resumes occurred in facts (ordered by ascending execution_revision) since the
+// last non-quota progress or human/Meta intervention.
+func CountConsecutiveAutoQuotaResumes(facts []QuotaFactRecord) int {
+	consecutive := 0
+	pausedForQuota := false
+	for _, fact := range facts {
+		switch {
+		case fact.ExecutionStatus == "idle" && fact.ReasonCode == QuotaStopReasonCode:
+			pausedForQuota = true
+		case fact.ExecutionStatus == "running" && isQuotaAutoResumeFact(fact, pausedForQuota):
+			consecutive++
+			pausedForQuota = false
+		case fact.ExecutionStatus == "running":
+			consecutive = 0
+			pausedForQuota = false
+		case fact.ExecutionStatus == "idle" && fact.ReasonCode == QuotaResumeLimitReasonCode:
+			pausedForQuota = false
+		default:
+			consecutive = 0
+			pausedForQuota = false
+		}
+	}
+	return consecutive
+}
+
+func isQuotaAutoResumeFact(fact QuotaFactRecord, afterQuotaPause bool) bool {
+	if len(fact.Payload) > 0 {
+		var view quotaFactPayloadView
+		if json.Unmarshal(fact.Payload, &view) == nil && view.QuotaAutoResume {
+			return true
+		}
+	}
+	// Legacy facts committed before structured quota_auto_resume tagging still
+	// appear as a system wake immediately following a quota_rate_limited pause.
+	return afterQuotaPause && fact.ReasonCode == TaskInputSystem
+}
+
+// LatestQuotaRuntime returns the normalized runtime recorded in the newest
+// quota-pause fact payload, or empty string when unknown.
+func LatestQuotaRuntime(facts []QuotaFactRecord) string {
+	for i := len(facts) - 1; i >= 0; i-- {
+		fact := facts[i]
+		if fact.ReasonCode != QuotaStopReasonCode && fact.ReasonCode != QuotaResumeLimitReasonCode {
+			continue
+		}
+		if rt := extractQuotaFactRuntime(fact.Payload); rt != "" {
+			return rt
+		}
+	}
+	return ""
+}
+
+func extractQuotaFactRuntime(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var view quotaFactPayloadView
+	if json.Unmarshal(raw, &view) != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(view.Runtime))
+}
+
+func quotaRuntimeMatchesFilter(taskRuntime, filter string) bool {
+	normFilter := strings.ToLower(strings.TrimSpace(filter))
+	normTask := strings.ToLower(strings.TrimSpace(taskRuntime))
+	if normFilter == "" || normTask == "" {
+		return true
+	}
+	return normTask == normFilter
+}
+
+func storeFactsToQuotaFactRecords(rows []store.TaskExecutionFact) []QuotaFactRecord {
+	out := make([]QuotaFactRecord, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, QuotaFactRecord{
+			ExecutionStatus: row.ExecutionStatus,
+			ReasonCode:      textValue(row.ReasonCode),
+			Payload:         row.Payload,
+			CreatedAt:       row.CreatedAt.Time,
+		})
+	}
+	return out
+}
+
+func countConsecutiveAutoQuotaResumesFromStoreFacts(rows []store.TaskExecutionFact) int {
+	return CountConsecutiveAutoQuotaResumes(storeFactsToQuotaFactRecords(rows))
+}
+
 // ResumeQuotaWaitingTaskTx resumes a Task that is still in waiting state with
 // wake_source="quota_reset" and task_execution_status="idle". It returns true
-// if the Task was resumed and false if it was already resumed, canceled, or
-// closed.
+// if the Task was resumed and false if it was already resumed, canceled,
+// closed, or escalated after reaching MaxAutoQuotaResumes.
 func ResumeQuotaWaitingTaskTx(ctx context.Context, tx pgx.Tx, taskID, reason string) (bool, error) {
-	if tx == nil || strings.TrimSpace(taskID) == "" {
-		return false, ErrInvalid
-	}
-	queries := store.New(tx)
-	snapshot, err := queries.LockTaskExecutionSnapshot(ctx, strings.TrimSpace(taskID))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
+	decision, err := ResumeOrEscalateQuotaWaitingTaskTx(ctx, tx, taskID, reason, QuotaResumeOptions{
+		Source:         QuotaResumeSourceScheduled,
+		MaxAutoResumes: MaxAutoQuotaResumes,
+	})
 	if err != nil {
 		return false, err
 	}
+	return decision.Outcome == QuotaResumeOutcomeResumed, nil
+}
+
+// ResumeOrEscalateQuotaWaitingTaskTx atomically locks taskID inside tx,
+// re-verifies waiting/quota_reset/idle eligibility and optional revision
+// fences, enforces the consecutive MaxAutoQuotaResumes dead-letter guard, and
+// either starts a new Attempt or escalates the Task to manual intervention.
+func ResumeOrEscalateQuotaWaitingTaskTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	taskID, reason string,
+	opts QuotaResumeOptions,
+) (QuotaResumeDecision, error) {
+	trimmedTaskID := strings.TrimSpace(taskID)
+	if tx == nil || trimmedTaskID == "" {
+		return QuotaResumeDecision{}, ErrInvalid
+	}
+	queries := store.New(tx)
+	snapshot, err := queries.LockTaskExecutionSnapshot(ctx, trimmedTaskID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return QuotaResumeDecision{Outcome: QuotaResumeOutcomeSkipped, TaskID: trimmedTaskID}, nil
+	}
+	if err != nil {
+		return QuotaResumeDecision{}, err
+	}
 	if snapshot.ArchivedAt.Valid ||
+		!snapshot.TaskExecutionGeneration.Valid ||
+		!snapshot.TaskExecutionRevision.Valid ||
 		snapshot.WorkItemState != "waiting" ||
 		snapshot.WakeSource.String != QuotaWakeSource ||
 		snapshot.TaskExecutionStatus.String != "idle" {
-		return false, nil
+		return QuotaResumeDecision{
+			Outcome:           QuotaResumeOutcomeSkipped,
+			TaskID:            snapshot.TaskID,
+			TenantID:          snapshot.TenantID,
+			Generation:        intValue(snapshot.TaskExecutionGeneration),
+			ExecutionRevision: intValue(snapshot.TaskExecutionRevision),
+		}, nil
 	}
+	generation := snapshot.TaskExecutionGeneration.Int64
+	revision := snapshot.TaskExecutionRevision.Int64
+	if opts.ExpectedGeneration > 0 && generation != opts.ExpectedGeneration {
+		return QuotaResumeDecision{
+			Outcome:           QuotaResumeOutcomeSkipped,
+			TaskID:            snapshot.TaskID,
+			TenantID:          snapshot.TenantID,
+			Generation:        generation,
+			ExecutionRevision: revision,
+		}, nil
+	}
+	if opts.ExpectedExecutionRevision > 0 && revision != opts.ExpectedExecutionRevision {
+		return QuotaResumeDecision{
+			Outcome:           QuotaResumeOutcomeSkipped,
+			TaskID:            snapshot.TaskID,
+			TenantID:          snapshot.TenantID,
+			Generation:        generation,
+			ExecutionRevision: revision,
+		}, nil
+	}
+
 	// Do not wake a Task whose executing Agent was revoked while waiting.
 	if snapshot.ResultAgentActorID != "" {
 		if _, regErr := queries.GetActiveAgentRegistrationForAdmission(ctx, store.GetActiveAgentRegistrationForAdmissionParams{
 			ActorID: snapshot.ResultAgentActorID, TenantID: snapshot.TenantID,
 		}); errors.Is(regErr, pgx.ErrNoRows) {
-			return false, nil
+			return QuotaResumeDecision{
+				Outcome:           QuotaResumeOutcomeSkipped,
+				TaskID:            snapshot.TaskID,
+				TenantID:          snapshot.TenantID,
+				Generation:        generation,
+				ExecutionRevision: revision,
+			}, nil
 		} else if regErr != nil {
-			return false, regErr
+			return QuotaResumeDecision{}, regErr
 		}
 	}
+
+	factRows, err := queries.ListTaskExecutionFacts(ctx, store.ListTaskExecutionFactsParams{
+		TaskID:     snapshot.TaskID,
+		Generation: generation,
+	})
+	if err != nil {
+		return QuotaResumeDecision{}, err
+	}
+	factRecords := storeFactsToQuotaFactRecords(factRows)
+	runtime := LatestQuotaRuntime(factRecords)
+	if !quotaRuntimeMatchesFilter(runtime, opts.RuntimeFilter) {
+		return QuotaResumeDecision{
+			Outcome:           QuotaResumeOutcomeSkipped,
+			TaskID:            snapshot.TaskID,
+			TenantID:          snapshot.TenantID,
+			Generation:        generation,
+			ExecutionRevision: revision,
+			Runtime:           runtime,
+		}, nil
+	}
+
+	source := strings.TrimSpace(opts.Source)
+	if source == "" {
+		source = QuotaResumeSourceScheduled
+	}
+	maxResumes := opts.MaxAutoResumes
+	if maxResumes == 0 {
+		maxResumes = MaxAutoQuotaResumes
+	}
+	consecutive := CountConsecutiveAutoQuotaResumes(factRecords)
+	if maxResumes > 0 && consecutive >= maxResumes {
+		return escalateQuotaWaitingTaskTx(ctx, queries, snapshot, runtime, consecutive, maxResumes, source)
+	}
+
 	body := strings.TrimSpace(reason)
 	if body == "" {
 		body = "Subscription quota reset window reached; automatically resuming task."
 	}
-	if _, err := AppendTaskInput(ctx, queries, TaskInput{
-		TaskID: snapshot.TaskID,
-		Cause:  TaskInputSystem,
-		Body:   body,
-	}); err != nil {
-		return false, err
+	if utf8.RuneCountInString(body) > MaxTaskInputRunes {
+		body = string([]rune(body)[:MaxTaskInputRunes])
 	}
-	return true, nil
+	extraPayload := map[string]any{
+		"quota_auto_resume":         true,
+		"quota_auto_resume_attempt": consecutive + 1,
+		"quota_auto_resume_source":  source,
+	}
+	if runtime != "" {
+		extraPayload["runtime"] = runtime
+	}
+	res, err := appendDelegatedTaskInput(ctx, queries, snapshot, snapshot.TaskID, TaskInputSystem, body, false, extraPayload)
+	if err != nil {
+		return QuotaResumeDecision{}, err
+	}
+	return QuotaResumeDecision{
+		Outcome:           QuotaResumeOutcomeResumed,
+		TaskID:            snapshot.TaskID,
+		TenantID:          snapshot.TenantID,
+		Generation:        generation,
+		ExecutionRevision: res.ExecutionRevision,
+		AutoResumeCount:   consecutive + 1,
+		Runtime:           runtime,
+	}, nil
+}
+
+func escalateQuotaWaitingTaskTx(
+	ctx context.Context,
+	queries *store.Queries,
+	snapshot store.LockTaskExecutionSnapshotRow,
+	runtime string,
+	consecutive, maxResumes int,
+	source string,
+) (QuotaResumeDecision, error) {
+	generation := snapshot.TaskExecutionGeneration.Int64
+	nextRevision := snapshot.TaskExecutionRevision.Int64 + 1
+	waitReason := FormatQuotaEscalatedWaitReason(runtime, maxResumes)
+	payload := map[string]any{
+		"auto_resume_count":    consecutive,
+		"max_auto_resumes":     maxResumes,
+		"previous_wait_reason": snapshot.WaitReason.String,
+		"wait_reason":          waitReason,
+		"wake_source":          QuotaEscalatedWakeSource,
+		"escalated_by":         source,
+	}
+	if runtime != "" {
+		payload["runtime"] = runtime
+	}
+	if err := insertFact(ctx, queries, factInput{
+		TaskID:                 snapshot.TaskID,
+		TenantID:               snapshot.TenantID,
+		Generation:             generation,
+		Revision:               nextRevision,
+		Kind:                   "TASK_EXECUTION_CHANGED",
+		Status:                 "idle",
+		ControlSettledRevision: intValue(snapshot.TaskControlSettledRevision),
+		ReasonCode:             QuotaResumeLimitReasonCode,
+		Payload:                payload,
+	}); err != nil {
+		return QuotaResumeDecision{}, err
+	}
+	if _, err := queries.AdvanceTaskExecutionStatus(ctx, store.AdvanceTaskExecutionStatusParams{
+		WorkItemState:             "waiting",
+		Resolution:                pgtype.Text{},
+		NextStatus:                "idle",
+		ReasonCode:                optionalText(QuotaResumeLimitReasonCode),
+		WaitReason:                optionalText(waitReason),
+		WakeSource:                optionalText(QuotaEscalatedWakeSource),
+		TaskID:                    snapshot.TaskID,
+		TenantID:                  snapshot.TenantID,
+		Generation:                generation,
+		ExpectedExecutionRevision: snapshot.TaskExecutionRevision.Int64,
+		ExpectedControlRevision:   intValue(snapshot.TaskControlRevision),
+		ExpectedStatus:            "idle",
+	}); errors.Is(err, pgx.ErrNoRows) {
+		return QuotaResumeDecision{}, ErrConflict
+	} else if err != nil {
+		return QuotaResumeDecision{}, err
+	}
+	report := formatQuotaEscalationReport(snapshot.Title, snapshot.TaskID, maxResumes, waitReason, snapshot.Quiet)
+	if err := appendTaskReport(ctx, queries, snapshot, generation, report); err != nil {
+		return QuotaResumeDecision{}, err
+	}
+	eventRoomID := strings.TrimSpace(snapshot.EventRoomID)
+	if eventRoomID == "" {
+		eventRoomID = strings.TrimSpace(snapshot.OriginRoomID)
+	}
+	if eventRoomID != "" {
+		if err := appendExecutionEventsForRooms(ctx, queries, snapshot.TenantID, []string{eventRoomID}, snapshot.TaskID,
+			snapshot.ResultAgentActorID, snapshot.Version, nextRevision, "idle", true); err != nil {
+			return QuotaResumeDecision{}, err
+		}
+	} else if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
+		TenantID: snapshot.TenantID,
+		Resource: realtime.InvalidateWorkItems,
+		ID:       snapshot.TenantID,
+	}); err != nil {
+		return QuotaResumeDecision{}, err
+	}
+	return QuotaResumeDecision{
+		Outcome:           QuotaResumeOutcomeEscalated,
+		TaskID:            snapshot.TaskID,
+		TenantID:          snapshot.TenantID,
+		Generation:        generation,
+		ExecutionRevision: nextRevision,
+		AutoResumeCount:   consecutive,
+		Runtime:           runtime,
+		WaitReason:        waitReason,
+	}, nil
 }
 
 func enqueueQuotaResumeJobTx(ctx context.Context, tx pgx.Tx, args QuotaResumeArgs, resumeAt time.Time) error {

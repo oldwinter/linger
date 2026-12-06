@@ -11,6 +11,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/document"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/lookaround"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/taskexecution"
 )
 
 // A finished sweep must not block the next period. River keeps completed jobs
@@ -86,6 +87,25 @@ func TestPeriodicJobsRunAtMostOnceAMinute(t *testing.T) {
 		if got := periodicIntervalOf(t, job); got < time.Minute {
 			t.Fatalf("periodic job %d runs every %s, want at least a minute", i, got)
 		}
+	}
+}
+
+func TestMaintenanceJobsSchedulesQuotaWatchdogSweep(t *testing.T) {
+	workers := river.NewWorkers()
+	periodic := (&App{cfg: config.Default()}).maintenanceJobs(workers, false)
+	kinds := registeredKinds(workers)
+	if !slices.Contains(kinds, "maintenance.quota_watchdog_sweep") {
+		t.Fatalf("registered maintenance kinds = %v, missing maintenance.quota_watchdog_sweep", kinds)
+	}
+	foundInterval := false
+	for _, job := range periodic {
+		if periodicIntervalOf(t, job) == taskexecution.DefaultQuotaWatchdogInterval {
+			foundInterval = true
+			break
+		}
+	}
+	if !foundInterval {
+		t.Fatalf("expected periodic job with interval %s", taskexecution.DefaultQuotaWatchdogInterval)
 	}
 }
 

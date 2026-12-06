@@ -434,6 +434,28 @@ func stopTaskAttempt(
 		"attempt_id": attempt.ID, "attempt_number": attempt.AttemptNumber, "stop_reason_code": outcome.stopReason,
 	}
 	if outcome.wakeSource == QuotaWakeSource {
+		facts, err := queries.ListTaskExecutionFacts(ctx, store.ListTaskExecutionFactsParams{
+			TaskID:     input.TaskID,
+			Generation: input.ExecutionGeneration,
+		})
+		if err != nil {
+			return err
+		}
+		consecutive := countConsecutiveAutoQuotaResumesFromStoreFacts(facts)
+		if consecutive >= MaxAutoQuotaResumes {
+			waitReason := FormatQuotaEscalatedWaitReason(outcome.quotaRuntime, MaxAutoQuotaResumes)
+			factPayload["auto_resume_count"] = consecutive
+			factPayload["max_auto_resumes"] = MaxAutoQuotaResumes
+			factPayload["wait_reason"] = waitReason
+			factPayload["wake_source"] = QuotaEscalatedWakeSource
+			factPayload["escalated_by"] = "attempt_reconcile"
+			if outcome.quotaRuntime != "" {
+				factPayload["runtime"] = outcome.quotaRuntime
+			}
+			reports = append(reports, formatQuotaEscalationReport(snapshot.Title, input.TaskID, MaxAutoQuotaResumes, waitReason, snapshot.Quiet))
+			return settleTaskStatusWithWaiting(ctx, queries, lease, snapshot, input,
+				"waiting", "", "idle", QuotaResumeLimitReasonCode, waitReason, QuotaEscalatedWakeSource, reports, factPayload)
+		}
 		resumeAt := DeterministicQuotaResumeAt(input.TaskID, outcome.quotaResetsAt, now)
 		factPayload["wait_reason"] = outcome.waitReason
 		factPayload["wake_source"] = outcome.wakeSource

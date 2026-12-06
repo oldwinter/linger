@@ -49,14 +49,27 @@ type quotaResumeWorker struct {
 	pool *pgxpool.Pool
 }
 
-// Work resumes a quota-waiting Task once its scheduled reset window passes.
+// Work resumes a quota-waiting Task once its scheduled reset window passes,
+// fenced by the job's generation and execution revision so a stale job never
+// wakes a newer quota pause prematurely.
 func (w *quotaResumeWorker) Work(ctx context.Context, job *river.Job[QuotaResumeArgs]) error {
 	tx, err := w.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := ResumeQuotaWaitingTaskTx(ctx, tx, job.Args.TaskID, "Subscription quota reset window reached; automatically resuming task."); err != nil {
+	if _, err := ResumeOrEscalateQuotaWaitingTaskTx(
+		ctx,
+		tx,
+		job.Args.TaskID,
+		"Subscription quota reset window reached; automatically resuming task.",
+		QuotaResumeOptions{
+			ExpectedGeneration:        job.Args.Generation,
+			ExpectedExecutionRevision: job.Args.ExecutionRevision,
+			Source:                    QuotaResumeSourceRiverJob,
+			MaxAutoResumes:            MaxAutoQuotaResumes,
+		},
+	); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

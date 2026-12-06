@@ -30,12 +30,16 @@ func (a *App) registerSubscriptionAccounts(cfg config.Config, deps Deps) {
 		))
 	}
 	svc.SetOnAccountReady(func(ctx context.Context, tenantID, runtime string) {
-		if a.reminders == nil {
-			return
-		}
 		reason := fmt.Sprintf("Subscription account for %s became ready; resuming waiting task.", runtime)
-		if _, err := a.reminders.TriggerQuotaResetResume(ctx, tenantID, "", reason); err != nil {
-			a.logger.Warn("trigger early quota-reset resume", "tenant_id", tenantID, "runtime", runtime, "error", err)
+		if a.reminders != nil {
+			if _, err := a.reminders.TriggerQuotaResetResume(ctx, tenantID, "", reason); err != nil {
+				a.logger.Warn("trigger early quota-reset resume", "tenant_id", tenantID, "runtime", runtime, "error", err)
+			}
+		}
+		if a.taskExecutions != nil {
+			if _, err := a.taskExecutions.ResumeQuotaWaitingTasksForTenant(ctx, tenantID, runtime, reason); err != nil {
+				a.logger.Warn("resume orphaned quota-waiting tasks on account ready", "tenant_id", tenantID, "runtime", runtime, "error", err)
+			}
 		}
 	})
 	a.subscriptionAccounts = svc

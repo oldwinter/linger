@@ -636,6 +636,7 @@ func (a *App) registerAgentAuthorization() *agentauth.Service {
 func (a *App) registerTasks() {
 	a.workItems = workitem.New(a.pool)
 	taskExecutionService := taskexecution.New(a.pool)
+	taskExecutionService.SetLogger(a.logger)
 	if a.reminders != nil {
 		taskExecutionService.SetQuotaWaitScheduler(func(ctx context.Context, tx pgx.Tx, req taskexecution.QuotaWaitRequest) error {
 			_, err := a.reminders.ScheduleQuotaWaitTx(ctx, tx, reminder.QuotaWaitScheduleRequest{
