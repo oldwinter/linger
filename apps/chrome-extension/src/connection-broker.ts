@@ -253,6 +253,9 @@ export class ConnectionBroker {
     acquireInitialTab: (signal: AbortSignal) => Promise<ChromeTab>,
     createdByExtension: boolean,
   ): Promise<string> {
+    if (channel.closed) {
+      throw new Error("Relay channel closed before session attached");
+    }
     const session = new ClientSession(
       this.#api,
       channel,
@@ -260,12 +263,13 @@ export class ConnectionBroker {
       options,
     );
     const sessionId = createSessionId(++this.#lastSessionCounter);
-    this.#sessions.set(sessionId, session);
-    this.#didChangeActivity();
 
     let closedEarly = false;
+    let cleanedUp = false;
     const attachAbort = new AbortController();
-    session.onClose = () => {
+    const cleanupOnce = (): void => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       closedEarly = true;
       attachAbort.abort();
       const closeExtensionTabs = this.#revokedSessions.delete(session);
@@ -275,7 +279,19 @@ export class ConnectionBroker {
       void this.#cleanupClosedSession(session, ownedTabs, closeExtensionTabs);
     };
 
+    session.onClose = cleanupOnce;
+    if (session.closed) {
+      cleanupOnce();
+      throw new Error("Relay channel closed before session attached");
+    }
+
+    this.#sessions.set(sessionId, session);
+    this.#didChangeActivity();
+
     try {
+      if (closedEarly || session.closed) {
+        throw new Error("Relay channel closed before session attached");
+      }
       this.#groups.register(session, options.tabGroup);
       const tab = await acquireInitialTab(attachAbort.signal);
       if (closedEarly || session.closed) {
@@ -303,6 +319,7 @@ export class ConnectionBroker {
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       session.close(detail);
+      cleanupOnce();
       throw error;
     }
   }

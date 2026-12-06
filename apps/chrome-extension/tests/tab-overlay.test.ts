@@ -162,4 +162,134 @@ describe("TabOverlay", () => {
       ),
     ).toBe(true);
   });
+
+  it("isolates overlay executionContextIds per CDP session and clears them on executionContextsCleared and Target.detachedFromTarget", async () => {
+    const sent: SentEval[] = [];
+    const api = createOverlayApi(async (method, params) => {
+      sent.push({ method, params });
+      if (method === "Page.addScriptToEvaluateOnNewDocument") {
+        return { identifier: "script-oopif" };
+      }
+      if (method === "Page.getFrameTree") {
+        return { frameTree: { frame: { id: "main-frame" } } };
+      }
+      if (method === "Page.createIsolatedWorld") {
+        return { executionContextId: 2 };
+      }
+      return { ok: true };
+    });
+
+    const overlay = new TabOverlay(api, 13, true);
+    try {
+      await overlay.install();
+
+      // An OOPIF destroying its own context id 2 (same small integer as the
+      // primary session's overlay context) must NOT be swallowed and must NOT
+      // clear the primary session's active overlay context.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 2 },
+          "oopif-session-1",
+        ),
+      ).toBe(false);
+
+      const beforeAction = sent.length;
+      overlay.setAction("click", 300);
+      expect(
+        sent
+          .slice(beforeAction)
+          .some(
+            (cmd) =>
+              cmd.method === "Runtime.evaluate" &&
+              cmd.params?.["contextId"] === 2,
+          ),
+      ).toBe(true);
+
+      // A flattened CDP session reporting our overlay world is tracked and
+      // swallowed only for that session, without touching primary context or
+      // other OOPIF sessions.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextCreated",
+          { context: { id: 2, name: "linger-control-overlay" } },
+          "pw-flat-1",
+        ),
+      ).toBe(true);
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 2 },
+          "oopif-session-2",
+        ),
+      ).toBe(false);
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 2 },
+          "pw-flat-1",
+        ),
+      ).toBe(true);
+
+      // Target.detachedFromTarget clears tracked contexts for that session and
+      // passes through to Playwright.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextCreated",
+          { context: { id: 9, name: "linger-control-overlay" } },
+          "pw-flat-2",
+        ),
+      ).toBe(true);
+      expect(
+        overlay.interceptEvent("Target.detachedFromTarget", {
+          sessionId: "pw-flat-2",
+        }),
+      ).toBe(false);
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextDestroyed",
+          { executionContextId: 9 },
+          "pw-flat-2",
+        ),
+      ).toBe(false);
+
+      // executionContextsCleared on an OOPIF passes through and does NOT clear
+      // the primary session's active overlay context.
+      expect(
+        overlay.interceptEvent(
+          "Runtime.executionContextsCleared",
+          {},
+          "oopif-session-1",
+        ),
+      ).toBe(false);
+      const beforeActionAfterOopifClear = sent.length;
+      overlay.setAction("key", 300);
+      expect(
+        sent
+          .slice(beforeActionAfterOopifClear)
+          .some(
+            (cmd) =>
+              cmd.method === "Runtime.evaluate" &&
+              cmd.params?.["contextId"] === 2,
+          ),
+      ).toBe(true);
+
+      // executionContextsCleared on the primary session passes through to
+      // Playwright, clears the active context, and purges stale world IDs so
+      // reused IDs on the next document are never swallowed.
+      expect(
+        overlay.interceptEvent("Runtime.executionContextsCleared", {}),
+      ).toBe(false);
+      const beforeActionAfterMainClear = sent.length;
+      overlay.setAction("key", 300);
+      expect(sent.slice(beforeActionAfterMainClear)).toEqual([]);
+      expect(
+        overlay.interceptEvent("Runtime.executionContextDestroyed", {
+          executionContextId: 2,
+        }),
+      ).toBe(false);
+    } finally {
+      overlay.stopHeartbeat();
+    }
+  });
 });

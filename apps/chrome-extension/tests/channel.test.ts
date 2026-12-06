@@ -105,4 +105,39 @@ describe("WebSocketChannel", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("marks channels constructed from CLOSING or CLOSED sockets as closed and rejects open() if closed mid-handshake", async () => {
+    class EarlyClosingWebSocket extends FakeWebSocket {
+      constructor(_url?: string) {
+        super();
+        this.readyState = FakeWebSocket.CONNECTING;
+        queueMicrotask(() => {
+          this.readyState = FakeWebSocket.OPEN;
+          this.onopen?.();
+          // Simulate socket transitioning to CLOSED before open() resumes.
+          this.readyState = FakeWebSocket.CLOSED;
+          this.onclose?.();
+        });
+      }
+    }
+
+    vi.stubGlobal("WebSocket", EarlyClosingWebSocket);
+    try {
+      for (const state of [FakeWebSocket.CLOSING, FakeWebSocket.CLOSED]) {
+        const ws = new FakeWebSocket();
+        ws.readyState = state;
+        const channel = new WebSocketChannel(ws as unknown as WebSocket);
+        expect(channel.closed).toBe(true);
+        expect(ws.onmessage).toBeNull();
+        expect(ws.onclose).toBeNull();
+        expect(ws.onerror).toBeNull();
+      }
+
+      await expect(
+        WebSocketChannel.open("ws://127.0.0.1:41999/extension/early-close"),
+      ).rejects.toThrow(/WebSocket closed before open/u);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

@@ -1600,7 +1600,10 @@ function cursorActionSource(
 export class TabOverlay {
   readonly #api: ChromeApi;
   readonly #tabId: number;
-  readonly #worldContextIds = new Set<number>();
+  readonly #worldContextIdsBySession = new Map<
+    string | undefined,
+    Set<number>
+  >();
   #scriptIdentifier: string | undefined;
   #mainFrameId: string | undefined;
   #activeContextId: number | undefined;
@@ -1691,7 +1694,7 @@ export class TabOverlay {
         : undefined;
     if (contextId === undefined) return false;
 
-    this.#worldContextIds.add(contextId);
+    this.#trackWorldContext(undefined, contextId);
     this.#activeContextId = contextId;
     const mounted = await this.#evalOverlayRaw({
       contextId,
@@ -1840,7 +1843,7 @@ export class TabOverlay {
     this.#scriptIdentifier = undefined;
     this.#mainFrameId = undefined;
     this.#activeContextId = undefined;
-    this.#worldContextIds.clear();
+    this.#worldContextIdsBySession.clear();
   }
 
   async uninstall(): Promise<void> {
@@ -1891,7 +1894,7 @@ export class TabOverlay {
         context?.name === OVERLAY_WORLD_NAME &&
         typeof context.id === "number"
       ) {
-        this.#worldContextIds.add(context.id);
+        this.#trackWorldContext(sessionId, context.id);
         const frameId =
           typeof context.auxData?.frameId === "string"
             ? context.auxData.frameId
@@ -1916,16 +1919,46 @@ export class TabOverlay {
         typeof params === "object" && params !== null
           ? (params as { executionContextId?: unknown }).executionContextId
           : undefined;
-      if (typeof id === "number" && this.#worldContextIds.has(id)) {
-        this.#worldContextIds.delete(id);
-        if (this.#activeContextId === id) {
+      const sessionContexts = this.#worldContextIdsBySession.get(sessionId);
+      if (typeof id === "number" && sessionContexts?.has(id)) {
+        sessionContexts.delete(id);
+        if (sessionContexts.size === 0) {
+          this.#worldContextIdsBySession.delete(sessionId);
+        }
+        if (sessionId === undefined && this.#activeContextId === id) {
           this.#activeContextId = undefined;
         }
         return true;
       }
       return false;
     }
+    if (method === "Runtime.executionContextsCleared") {
+      this.#worldContextIdsBySession.delete(sessionId);
+      if (sessionId === undefined) {
+        this.#activeContextId = undefined;
+      }
+      return false;
+    }
+    if (method === "Target.detachedFromTarget") {
+      const detachedSessionId =
+        typeof params === "object" && params !== null
+          ? (params as { sessionId?: unknown }).sessionId
+          : undefined;
+      if (typeof detachedSessionId === "string") {
+        this.#worldContextIdsBySession.delete(detachedSessionId);
+      }
+      return false;
+    }
     return false;
+  }
+
+  #trackWorldContext(sessionId: string | undefined, contextId: number): void {
+    let ids = this.#worldContextIdsBySession.get(sessionId);
+    if (!ids) {
+      ids = new Set<number>();
+      this.#worldContextIdsBySession.set(sessionId, ids);
+    }
+    ids.add(contextId);
   }
 
   async #moveCursor(
