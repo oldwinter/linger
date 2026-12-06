@@ -48,6 +48,7 @@ import {
 import { probeLinuxStatusNotifierHost } from "./linux-tray-probe.js";
 import { trayMessages } from "./tray.messages.js";
 import {
+  cancelWaitingDesktopUpdate,
   installDesktopUpdate,
   mergeDesktopUpdateState,
   shellUpdateView,
@@ -472,6 +473,29 @@ export class TrayModule implements Module, DesktopTrayHost {
         const bundleUpdater =
           this.#optional<BundleUpdaterModule>("BundleUpdater");
         void installDesktopUpdate({ updater, orchestrator, bundleUpdater });
+        break;
+      }
+      case "install-update-now": {
+        const updater = ctx.get<UpdaterModule>("Updater");
+        const orchestrator = this.#optional<ReleaseOrchestratorModule>(
+          "ReleaseOrchestrator",
+        );
+        const bundleUpdater =
+          this.#optional<BundleUpdaterModule>("BundleUpdater");
+        void installDesktopUpdate({
+          updater,
+          orchestrator,
+          bundleUpdater,
+          force: true,
+        });
+        break;
+      }
+      case "cancel-update-wait": {
+        const updater = ctx.get<UpdaterModule>("Updater");
+        const orchestrator = this.#optional<ReleaseOrchestratorModule>(
+          "ReleaseOrchestrator",
+        );
+        cancelWaitingDesktopUpdate({ updater, orchestrator });
         break;
       }
       case "check-update":

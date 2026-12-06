@@ -260,6 +260,41 @@ describe("UpdaterModule", () => {
     await nextHost.stop("quit");
   });
 
+  it("cancels waiting back to ready and stops running tasks immediately when forced", async () => {
+    const feed = release("0.17.0");
+    const stopTasksBeforeUpdate = vi.fn(async () => {});
+    const { updater, host, setRunning, restarts } = await setup(feed, {
+      stopTasksBeforeUpdate,
+    });
+    try {
+      await updater.check();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+
+      setRunning(2);
+      await updater.install();
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.17.0" });
+
+      // Cancel waiting: returns to ready and detaches the idle trigger.
+      updater.cancelWait();
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+      setRunning(0);
+      await Promise.resolve();
+      expect(restarts()).toBe(0);
+      expect(updater.state()).toEqual({ kind: "ready", version: "0.17.0" });
+
+      // Enter waiting again while tasks are busy, then force-install immediately.
+      setRunning(3);
+      await updater.install();
+      expect(updater.state()).toEqual({ kind: "waiting", version: "0.17.0" });
+
+      await updater.install({ force: true });
+      expect(stopTasksBeforeUpdate).toHaveBeenCalledOnce();
+      expect(restarts()).toBe(1);
+    } finally {
+      await host.stop("quit");
+    }
+  });
+
   it("refuses a manifest signed by another key", async () => {
     const feed = {
       ...release("0.17.0"),

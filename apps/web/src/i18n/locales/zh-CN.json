@@ -1,6 +1,7 @@
 {
   "accountMenu": {
     "available": "LingerX {version} 可以更新了",
+    "cancelUpdateWait": "取消等待",
     "checking": "正在检查更新…",
     "downloadUpdate": "下载更新",
     "downloading": "正在下载 LingerX {version}…",
@@ -16,6 +17,8 @@
     "serviceReady": "有可用的服务更新",
     "serviceWaiting": "任务完成后更新服务",
     "settings": "设置",
+    "stopTasksAndUpdateNow": "停止任务并立即更新",
+    "stopTasksAndUpdateServicesNow": "停止任务并立即更新服务",
     "tryAgain": "重试",
     "updateServices": "更新服务",
     "version": "版本 {version}",

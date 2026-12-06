@@ -20,6 +20,7 @@ import {
 } from "./tray-menu.js";
 import { trayMessages as tm } from "./tray.messages.js";
 import {
+  cancelWaitingDesktopUpdate,
   installDesktopUpdate,
   mergeDesktopUpdateState,
   shellUpdateView,
@@ -34,6 +35,8 @@ export interface AppMenuActions {
   readonly showMainWindow?: () => void;
   readonly checkForUpdates: () => void;
   readonly installUpdate: () => void;
+  readonly installUpdateNow?: () => void;
+  readonly cancelUpdateWait?: () => void;
   readonly newNote: () => void;
   readonly reconnect?: () => void;
   readonly togglePreventSleep?: () => void;
@@ -54,61 +57,95 @@ export interface MacAppMenuOptions {
   readonly quickNoteAccelerator?: string | null;
 }
 
-function updateMenuItem(
+function updateMenuItems(
   update: TrayUpdateState,
   actions: AppMenuActions,
   t: Translate,
-): MenuItemConstructorOptions {
+): MenuItemConstructorOptions[] {
   const isServiceUpdate = update.scope === "web" || update.scope === "backend";
   switch (update.kind) {
     case "ready":
-      return {
-        label: isServiceUpdate
-          ? t(tm.updateServices)
-          : t(tm.restartToUpdate, { version: update.version }),
-        click: () => actions.installUpdate(),
-      };
+      return [
+        {
+          label: isServiceUpdate
+            ? t(tm.updateServices)
+            : t(tm.restartToUpdate, { version: update.version }),
+          click: () => actions.installUpdate(),
+        },
+      ];
     case "available":
-      return {
-        label: t(tm.download, { version: update.version }),
-        click: () => actions.installUpdate(),
-      };
+      return [
+        {
+          label: t(tm.download, { version: update.version }),
+          click: () => actions.installUpdate(),
+        },
+      ];
     case "downloading":
-      return {
-        label: isServiceUpdate
-          ? t(tm.serviceDownloading)
-          : t(tm.downloading, { version: update.version }),
-        enabled: false,
-      };
+      return [
+        {
+          label: isServiceUpdate
+            ? t(tm.serviceDownloading)
+            : t(tm.downloading, { version: update.version }),
+          enabled: false,
+        },
+      ];
     case "waiting":
-      return {
-        label: isServiceUpdate
-          ? t(tm.serviceWaiting)
-          : t(tm.waiting, { version: update.version }),
-        enabled: false,
-      };
+      return [
+        {
+          label: isServiceUpdate
+            ? t(tm.serviceWaiting)
+            : t(tm.waiting, { version: update.version }),
+          enabled: false,
+        },
+        ...(actions.installUpdateNow
+          ? [
+              {
+                label: isServiceUpdate
+                  ? t(tm.stopTasksAndUpdateServicesNow)
+                  : t(tm.stopTasksAndUpdateNow, { version: update.version }),
+                click: () => actions.installUpdateNow?.(),
+              },
+            ]
+          : []),
+        ...(actions.cancelUpdateWait
+          ? [
+              {
+                label: t(tm.cancelUpdateWait),
+                click: () => actions.cancelUpdateWait?.(),
+              },
+            ]
+          : []),
+      ];
     case "checking":
-      return {
-        label: t(tm.checkingForUpdates),
-        enabled: false,
-      };
+      return [
+        {
+          label: t(tm.checkingForUpdates),
+          enabled: false,
+        },
+      ];
     case "installing":
-      return {
-        label: isServiceUpdate
-          ? t(tm.serviceInstalling)
-          : t(tm.restartToUpdate, { version: update.version }),
-        enabled: false,
-      };
+      return [
+        {
+          label: isServiceUpdate
+            ? t(tm.serviceInstalling)
+            : t(tm.restartToUpdate, { version: update.version }),
+          enabled: false,
+        },
+      ];
     case "failed":
-      return {
-        label: t(tm.tryUpdatingAgain),
-        click: () => actions.checkForUpdates(),
-      };
+      return [
+        {
+          label: t(tm.tryUpdatingAgain),
+          click: () => actions.checkForUpdates(),
+        },
+      ];
     case "idle":
-      return {
-        label: t(tm.checkForUpdates),
-        click: () => actions.checkForUpdates(),
-      };
+      return [
+        {
+          label: t(tm.checkForUpdates),
+          click: () => actions.checkForUpdates(),
+        },
+      ];
   }
 }
 
@@ -153,7 +190,7 @@ export function buildMacAppMenuTemplate({
           accelerator: "CommandOrControl+,",
           click: () => actions.openSettings?.(),
         },
-        updateMenuItem(update, actions, t),
+        ...updateMenuItems(update, actions, t),
         { type: "separator" },
         {
           label: t(tm.newNote),
@@ -391,6 +428,24 @@ export class AppMenuModule implements Module {
               "ReleaseOrchestrator",
             ),
             bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
+          });
+        },
+        installUpdateNow: () => {
+          void installDesktopUpdate({
+            updater,
+            orchestrator: this.#optional<ReleaseOrchestratorModule>(
+              "ReleaseOrchestrator",
+            ),
+            bundleUpdater: this.#optional<BundleUpdaterModule>("BundleUpdater"),
+            force: true,
+          });
+        },
+        cancelUpdateWait: () => {
+          cancelWaitingDesktopUpdate({
+            updater,
+            orchestrator: this.#optional<ReleaseOrchestratorModule>(
+              "ReleaseOrchestrator",
+            ),
           });
         },
         newNote: () => ctx.get<QuickNoteModule>("QuickNote").show(),

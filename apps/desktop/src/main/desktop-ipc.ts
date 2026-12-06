@@ -49,6 +49,7 @@ import {
 import type { DesktopTrayHost } from "./tray.js";
 import { DEFAULT_FEED_URL } from "./update-manifest.js";
 import {
+  cancelWaitingDesktopUpdate,
   installDesktopUpdate,
   mergeDesktopUpdateState,
   shellUpdateView,
@@ -503,6 +504,17 @@ export class DesktopIpcModule implements Module {
     handle(IPC.updateState, () => mergedUpdateState());
     handle(IPC.updateInstall, async () => {
       await installDesktopUpdate({ updater, orchestrator, bundleUpdater });
+    });
+    handle(IPC.updateInstallNow, async () => {
+      await installDesktopUpdate({
+        updater,
+        orchestrator,
+        bundleUpdater,
+        force: true,
+      });
+    });
+    handle(IPC.updateCancelWait, () => {
+      cancelWaitingDesktopUpdate({ updater, orchestrator });
     });
     handle(IPC.updateCheck, async () => {
       await Promise.all([updater.check(), bundleUpdater?.check()]);

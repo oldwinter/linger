@@ -454,6 +454,18 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     quit: async () => {
       lifecycle.requestUpdateQuit();
     },
+    stopTasksBeforeUpdate: async () => {
+      const current = config.get();
+      await Promise.allSettled([
+        stopActiveRoomRunsBeforeQuit({
+          serverUrl: current.serverUrl,
+          tenantId: current.tenantId,
+          sessionCookie: webSessionCookie,
+          log,
+        }),
+        daemon.stopTasksAndTerminate(),
+      ]);
+    },
     openExternal: (url) => shell.openExternal(url),
   });
   // The app's own macOS permissions, which the daemon asks about over stdio
@@ -632,6 +644,15 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       existsSync(process.env.LINGER_TEST_BUSY_FILE)
         ? 1
         : 0),
+    stopActiveOperations: async () => {
+      const current = config.get();
+      await stopActiveRoomRunsBeforeQuit({
+        serverUrl: current.serverUrl,
+        tenantId: current.tenantId,
+        sessionCookie: webSessionCookie,
+        log,
+      });
+    },
     ...(healthGateTimeoutMs !== undefined &&
     Number.isFinite(healthGateTimeoutMs)
       ? { healthGateTimeoutMs }

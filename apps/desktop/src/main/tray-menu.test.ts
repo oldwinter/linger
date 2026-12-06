@@ -512,5 +512,46 @@ describe("the tray in Chinese", () => {
       action: "install-update",
       label: "Restart to Update (0.2.0)",
     });
+
+    // Waiting state offers both immediate force-install and cancel-wait actions.
+    const waitingShell = menu({
+      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
+      preventSleep: false,
+      enrolled: true,
+      update: { kind: "waiting", version: "0.3.4" },
+    });
+    expect(waitingShell.slice(2, 5)).toEqual([
+      { kind: "label", label: "Updating to 0.3.4 When Tasks Finish" },
+      {
+        kind: "action",
+        action: "install-update-now",
+        label: "Stop Tasks & Update Now (0.3.4)",
+      },
+      {
+        kind: "action",
+        action: "cancel-update-wait",
+        label: "Cancel Waiting",
+      },
+    ]);
+
+    const waitingService = menu({
+      status: { tone: "busy", label: "Running 2 Tasks", running: 2 },
+      preventSleep: false,
+      enrolled: true,
+      update: { kind: "waiting", version: "0.3.4", scope: "backend" },
+    });
+    expect(waitingService.slice(2, 5)).toEqual([
+      { kind: "label", label: "Will Update Services When Tasks Finish" },
+      {
+        kind: "action",
+        action: "install-update-now",
+        label: "Stop Tasks & Update Services Now",
+      },
+      {
+        kind: "action",
+        action: "cancel-update-wait",
+        label: "Cancel Waiting",
+      },
+    ]);
   });
 });

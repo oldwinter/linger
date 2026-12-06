@@ -112,6 +112,8 @@ const api: LingerDesktopApi = {
       };
     },
     install: () => ipcRenderer.invoke(IPC.updateInstall),
+    installNow: () => ipcRenderer.invoke(IPC.updateInstallNow),
+    cancelWait: () => ipcRenderer.invoke(IPC.updateCancelWait),
     check: () => ipcRenderer.invoke(IPC.updateCheck),
     getInfo: () => ipcRenderer.invoke(IPC.updateInfo),
     setChannel: (channel) => ipcRenderer.invoke(IPC.updateSetChannel, channel),

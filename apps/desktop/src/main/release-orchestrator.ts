@@ -52,6 +52,9 @@ export interface ReleaseProgressUpdate {
 export interface ReleaseOrchestratorHooks {
   readonly activeOperations: () => number;
   readonly isVoiceIdle?: () => Promise<boolean>;
+  // Gracefully stops active operations when the user chooses to apply a
+  // waiting backend service update immediately instead of waiting for drain.
+  readonly stopActiveOperations?: () => Promise<void>;
   /**
    * Suspends automatic unreachable-server recovery (e.g. `LocalServer` watch /
    * load_failed / retry) for the full duration of a release transition or
@@ -434,27 +437,37 @@ export class ReleaseOrchestratorModule implements Module {
     await this.#stagingPromise;
   }
 
-  applyStaged(): Promise<boolean> {
+  cancelWait(): void {
+    if (this.#shuttingDown || this.#state.kind !== "waiting") return;
+    this.#setState({
+      kind: "ready",
+      version: this.#state.version,
+      diff: this.#state.diff,
+    });
+  }
+
+  applyStaged(options?: { readonly force?: boolean }): Promise<boolean> {
     if (this.#shuttingDown || !this.#ctx) return Promise.resolve(false);
     if (this.#applyingPromise) return this.#applyingPromise;
-    const run = this.#applyStagedInternal().finally(() => {
+    const force = options?.force === true;
+    const run = this.#applyStagedInternal(force).finally(() => {
       if (this.#applyingPromise === run) this.#applyingPromise = undefined;
     });
     this.#applyingPromise = run;
     return run;
   }
 
-  async #applyStagedInternal(): Promise<boolean> {
+  async #applyStagedInternal(force: boolean): Promise<boolean> {
     if (this.#recoveryPromise) await this.#recoveryPromise;
     if (this.#activeRollback) await this.#activeRollback;
     if (this.#stagingPromise) await this.#stagingPromise;
     if (this.#shuttingDown) return false;
     const version = this.#stagedVersion;
     if (!version) return false;
-    return this.#applyVersion(version);
+    return this.#applyVersion(version, force);
   }
 
-  async #applyVersion(version: string): Promise<boolean> {
+  async #applyVersion(version: string, force: boolean): Promise<boolean> {
     const ctx = this.#ctx!;
     const store = ctx.get<BundleStoreModule>("BundleStore");
     const watchdog = ctx.get<HealthWatchdogModule>("HealthWatchdog");
@@ -469,8 +482,21 @@ export class ReleaseOrchestratorModule implements Module {
         (this.#hooks.isVoiceIdle ? !(await this.#hooks.isVoiceIdle()) : false);
       if (this.#shuttingDown) return false;
       if (busy) {
-        this.#setState({ kind: "waiting", version, diff });
-        return false;
+        if (!force) {
+          this.#setState({ kind: "waiting", version, diff });
+          return false;
+        }
+        if (this.#hooks.stopActiveOperations) {
+          ctx.log.info("release_orchestrator.stopping_operations_for_force", {
+            version,
+          });
+          await this.#hooks.stopActiveOperations().catch((error) => {
+            ctx.log.warn("release_orchestrator.stop_operations_failed", {
+              error: String(error),
+            });
+          });
+          if (this.#shuttingDown) return false;
+        }
       }
     }
     if (this.#shuttingDown) return false;
