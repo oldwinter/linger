@@ -181,4 +181,49 @@ describe("updateFetch", () => {
     controller.abort(new Error("stop update"));
     await expect(pending).rejects.toThrow(/stop update|Aborted/);
   });
+
+  it("forwards content-length headers and blocks SSRF redirects from public HTTPS origins to private/loopback hosts", async () => {
+    const url = await serve((_req, res) => {
+      res.writeHead(200, {
+        "content-length": "5",
+        "content-type": "application/json",
+      });
+      res.end("hello");
+    });
+    const okRes = await updateFetch(new URL(`${url}/manifest.json`));
+    expect(okRes.headers.get("content-length")).toBe("5");
+    expect(okRes.headers.get("content-type")).toBe("application/json");
+    expect(await okRes.text()).toBe("hello");
+
+    for (const restrictedTarget of [
+      "https://127.0.0.1:8443/secret",
+      "https://169.254.169.254/latest/meta-data/",
+      "https://[::ffff:127.0.0.1]/secret",
+    ]) {
+      const httpsSpy = vi.spyOn(https, "get").mockImplementation(((
+        _url: unknown,
+        _opts: unknown,
+        cb: unknown,
+      ) => {
+        const req = Object.assign(new EventEmitter(), {
+          setTimeout: vi.fn(),
+          destroy: vi.fn(),
+        });
+        const res = Object.assign(new EventEmitter(), {
+          statusCode: 302,
+          headers: { location: restrictedTarget },
+          destroy: vi.fn(),
+        });
+        queueMicrotask(() => (cb as (r: unknown) => void)(res));
+        return req;
+      }) as never);
+      try {
+        await expect(
+          updateFetch(new URL("https://releases.example.com/manifest.json")),
+        ).rejects.toThrow("Refusing update redirect to restricted host");
+      } finally {
+        httpsSpy.mockRestore();
+      }
+    }
+  });
 });

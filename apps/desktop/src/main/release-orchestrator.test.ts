@@ -2312,4 +2312,93 @@ describe("ReleaseOrchestratorModule & HealthWatchdogModule", () => {
       await host.stop("quit");
     }
   });
+
+  it("prevents stale concurrent onBundleStaged from overwriting newer version and cancels completePauseMs immediately on prepareShutdown", async () => {
+    const home = await makeTempDir("linger-orch-race-");
+    const store = new BundleStoreModule({ home, target: "darwin-arm64" });
+    const watchdog = new HealthWatchdogModule();
+    let completeStarted!: () => void;
+    const onCompletePause = new Promise<void>((resolve) => {
+      completeStarted = resolve;
+    });
+    const orch = new ReleaseOrchestratorModule({
+      activeOperations: () => 0,
+      restartServices: async () => {},
+      buildHealthProbes: () => [{ name: "web", check: async () => true }],
+      onProgress: (p) => {
+        if (p.stage === "complete") completeStarted();
+      },
+      completePauseMs: 30_000,
+      rollbackPauseMs: 0,
+      healthGateTimeoutMs: 500,
+      healthGateIntervalMs: 10,
+    });
+    const bus = new EventBus();
+    const host = new ModuleHost(
+      [
+        {
+          name: "Config",
+          dependsOn: [],
+          start: async () => {},
+          stop: async () => {},
+        },
+        store,
+        watchdog,
+        orch,
+      ],
+      {
+        config: new ConfigStore(path.join(home, "config.json")),
+        log: noopLog,
+        bus,
+      },
+    );
+    await host.start();
+    try {
+      await store.writeReleaseDescriptor(
+        makeRelease("0.3.0", { web: "0", backend: "0" }),
+      );
+      await store.beginPending({
+        appVersion: "0.3.0",
+        releaseFile: "releases/0.3.0/release.json",
+        updatedAt: new Date().toISOString(),
+      });
+      await store.commitPending();
+      await store.writeReleaseDescriptor(
+        makeRelease("0.3.1", { web: "1", backend: "0" }),
+      );
+      await store.writeReleaseDescriptor(
+        makeRelease("0.3.2", { web: "2", backend: "0" }),
+      );
+
+      // Slow down readRelease for 0.3.1 so 0.3.2 resolves first; 0.3.1 must NOT clobber 0.3.2.
+      const origReadRelease = store.readRelease.bind(store);
+      let releaseOlder!: () => void;
+      const olderGate = new Promise<void>((resolve) => {
+        releaseOlder = resolve;
+      });
+      const spy = vi
+        .spyOn(store, "readRelease")
+        .mockImplementation(async (v) => {
+          if (v === "0.3.1") await olderGate;
+          return origReadRelease(v);
+        });
+      const slowOld = orch.onBundleStaged("0.3.1");
+      await orch.onBundleStaged("0.3.2");
+      releaseOlder();
+      await slowOld;
+      spy.mockRestore();
+
+      expect(orch.state()).toMatchObject({ kind: "ready", version: "0.3.2" });
+
+      // Apply 0.3.2 (which enters a 30s completePauseMs) and verify prepareShutdown aborts the timer promptly.
+      const applyPromise = orch.applyStaged();
+      await onCompletePause;
+      const startMs = Date.now();
+      await orch.prepareShutdown(5_000);
+      await applyPromise;
+      expect(Date.now() - startMs).toBeLessThan(2_000);
+    } finally {
+      await host.stop("quit");
+    }
+  });
 });

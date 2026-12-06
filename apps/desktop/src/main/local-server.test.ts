@@ -68,6 +68,7 @@ import {
   PasswordChangeError,
   proveLocalServer,
   runChild,
+  sanitizeChildEnv,
   RUNTIME_LOOKUP_HINT_MS,
   RUNTIME_LOOKUP_LIMIT_MS,
   SignInRejectedError,
@@ -9589,6 +9590,123 @@ describe("followHttps", () => {
         }),
     );
     await expect(fetcher("https://example.com/a")).rejects.toThrow(/HTTPS/);
+  });
+
+  it("rejects initial non-HTTPS URLs, embedded credentials, and SSRF redirects to restricted hosts, and strips auth headers cross-origin", async () => {
+    const calls: Array<{ url: string; headers: Headers }> = [];
+    const fetcher = followHttps(async (input, init) => {
+      const u =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      calls.push({ url: u, headers: new Headers(init?.headers) });
+      if (u === "https://origin-a.example/start") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://origin-b.example/asset" },
+        });
+      }
+      if (u === "https://origin-a.example/ssrf") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "https://169.254.169.254/latest/meta-data/" },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    });
+
+    await expect(fetcher("http://example.com/a")).rejects.toThrow(/HTTPS/);
+    await expect(fetcher("https://user:pass@example.com/a")).rejects.toThrow(
+      /credentials/,
+    );
+    await expect(fetcher("https://origin-a.example/ssrf")).rejects.toThrow(
+      /restricted host/,
+    );
+
+    const ok = await fetcher("https://origin-a.example/start", {
+      headers: {
+        authorization: "Bearer secret",
+        cookie: "sid=secret",
+        accept: "*/*",
+      },
+    });
+    expect(ok.status).toBe(200);
+    expect(calls.at(-1)?.url).toBe("https://origin-b.example/asset");
+    expect(calls.at(-1)?.headers.get("authorization")).toBeNull();
+    expect(calls.at(-1)?.headers.get("cookie")).toBeNull();
+    expect(calls.at(-1)?.headers.get("accept")).toBe("*/*");
+  });
+});
+
+describe("sanitizeChildEnv", () => {
+  it("strips dynamic loader injection variables and unrelated secrets without mutating source env", () => {
+    const source: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin:/bin",
+      HOME: "/Users/test",
+      LD_PRELOAD: "/tmp/hook.so",
+      LD_AUDIT: "/tmp/audit.so",
+      DYLD_INSERT_LIBRARIES: "/tmp/hook.dylib",
+      DYLD_FORCE_FLAT_NAMESPACE: "1",
+      NODE_OPTIONS: "--require=/tmp/inject.js",
+      NODE_PATH: "/tmp/modules",
+      ELECTRON_RUN_AS_NODE: "1",
+      LINGER_COMPUTER_TOKEN: "secret-computer-token",
+      TEAMHUB_LOCAL_IDENTITY_KEY: "secret-identity-key",
+    };
+    const sanitized = sanitizeChildEnv(source);
+    expect(sanitized.PATH).toBe("/usr/bin:/bin");
+    expect(sanitized.HOME).toBe("/Users/test");
+    expect(sanitized.LD_PRELOAD).toBeUndefined();
+    expect(sanitized.LD_AUDIT).toBeUndefined();
+    expect(sanitized.DYLD_INSERT_LIBRARIES).toBeUndefined();
+    expect(sanitized.DYLD_FORCE_FLAT_NAMESPACE).toBeUndefined();
+    expect(sanitized.NODE_OPTIONS).toBeUndefined();
+    expect(sanitized.NODE_PATH).toBeUndefined();
+    expect(sanitized.ELECTRON_RUN_AS_NODE).toBeUndefined();
+    expect(sanitized.LINGER_COMPUTER_TOKEN).toBeUndefined();
+    expect(sanitized.TEAMHUB_LOCAL_IDENTITY_KEY).toBeUndefined();
+    expect(source.LD_PRELOAD).toBe("/tmp/hook.so");
+  });
+});
+
+describe("InstallerApi response body cleanup", () => {
+  it("cancels /api/session response body on both success and failure to avoid undici leaks", async () => {
+    let okCancelled = false;
+    const okStream = new ReadableStream({
+      cancel() {
+        okCancelled = true;
+      },
+    });
+    const api = await InstallerApi.open(
+      "http://127.0.0.1:41234/#token=abc",
+      async () =>
+        new Response(okStream, {
+          status: 200,
+          headers: {
+            "set-cookie": "linger_installer_session=tok123; HttpOnly; Path=/",
+          },
+        }),
+      10,
+    );
+    expect(api).toBeInstanceOf(InstallerApi);
+    expect(okCancelled).toBe(true);
+
+    let errCancelled = false;
+    const errStream = new ReadableStream({
+      cancel() {
+        errCancelled = true;
+      },
+    });
+    await expect(
+      InstallerApi.open(
+        "http://127.0.0.1:41234/#token=bad",
+        async () => new Response(errStream, { status: 401 }),
+        10,
+      ),
+    ).rejects.toThrow(/refused the session/);
+    expect(errCancelled).toBe(true);
   });
 });
 

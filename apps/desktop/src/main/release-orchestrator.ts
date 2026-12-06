@@ -210,6 +210,7 @@ export class ReleaseOrchestratorModule implements Module {
   #ctx: ModuleContext | undefined;
   #state: OrchestratorState = { kind: "idle" };
   #stagedVersion: string | undefined;
+  #stagingSeq = 0;
   #stagingPromise: Promise<void> | undefined;
   #applyingPromise: Promise<boolean> | undefined;
   #recoveryPromise: Promise<boolean> | undefined;
@@ -252,16 +253,26 @@ export class ReleaseOrchestratorModule implements Module {
 
   async start(ctx: ModuleContext): Promise<void> {
     this.#ctx = ctx;
+    for (const off of this.#unsubscribe.splice(0)) off();
     this.#shuttingDown = false;
     this.#shutdownController = new AbortController();
     this.#prepareShutdownPromise = undefined;
     this.#unsubscribe.push(
       ctx.bus.on("bundle.staged", (appVersion) => {
-        void this.onBundleStaged(appVersion);
+        void this.onBundleStaged(appVersion).catch((err) => {
+          ctx.log.warn("release_orchestrator.stage_failed", {
+            appVersion,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
       }),
       ctx.bus.on("runtime.activity", (running) => {
         if (running === 0 && this.#state.kind === "waiting") {
-          void this.applyStaged();
+          void this.applyStaged().catch((err) => {
+            ctx.log.warn("release_orchestrator.apply_failed", {
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
         }
       }),
     );
@@ -381,10 +392,18 @@ export class ReleaseOrchestratorModule implements Module {
   }
 
   async onBundleStaged(appVersion: string): Promise<void> {
-    if (this.#shuttingDown || this.#state.kind === "applying") return;
+    if (
+      !this.#ctx ||
+      this.#shuttingDown ||
+      this.#activeRollback ||
+      this.#state.kind === "applying"
+    ) {
+      return;
+    }
     if (this.#state.kind === "waiting" && this.#state.version === appVersion) {
       return;
     }
+    const seq = ++this.#stagingSeq;
     const task = (async () => {
       const store = this.#ctx!.get<BundleStoreModule>("BundleStore");
       const next = await store.readRelease(appVersion);
@@ -392,8 +411,10 @@ export class ReleaseOrchestratorModule implements Module {
       const current = await store.currentRelease();
       const diff = diffReleaseModules(current, next);
       if (
+        seq !== this.#stagingSeq ||
         this.#shuttingDown ||
         this.#applyingPromise ||
+        this.#activeRollback ||
         this.#state.kind === "applying"
       ) {
         return;
@@ -414,7 +435,7 @@ export class ReleaseOrchestratorModule implements Module {
   }
 
   applyStaged(): Promise<boolean> {
-    if (this.#shuttingDown) return Promise.resolve(false);
+    if (this.#shuttingDown || !this.#ctx) return Promise.resolve(false);
     if (this.#applyingPromise) return this.#applyingPromise;
     const run = this.#applyStagedInternal().finally(() => {
       if (this.#applyingPromise === run) this.#applyingPromise = undefined;
@@ -425,7 +446,9 @@ export class ReleaseOrchestratorModule implements Module {
 
   async #applyStagedInternal(): Promise<boolean> {
     if (this.#recoveryPromise) await this.#recoveryPromise;
+    if (this.#activeRollback) await this.#activeRollback;
     if (this.#stagingPromise) await this.#stagingPromise;
+    if (this.#shuttingDown) return false;
     const version = this.#stagedVersion;
     if (!version) return false;
     return this.#applyVersion(version);
@@ -444,11 +467,13 @@ export class ReleaseOrchestratorModule implements Module {
       const busy =
         this.#hooks.activeOperations() > 0 ||
         (this.#hooks.isVoiceIdle ? !(await this.#hooks.isVoiceIdle()) : false);
+      if (this.#shuttingDown) return false;
       if (busy) {
         this.#setState({ kind: "waiting", version, diff });
         return false;
       }
     }
+    if (this.#shuttingDown) return false;
 
     this.#setState({ kind: "applying", version, diff });
     // Cancel any active post-commit observation window from the prior release
@@ -647,7 +672,11 @@ export class ReleaseOrchestratorModule implements Module {
         version,
       });
       const completePauseMs = this.#hooks.completePauseMs ?? 350;
-      if (completePauseMs > 0) await delay(completePauseMs);
+      if (completePauseMs > 0) {
+        await delay(completePauseMs, undefined, {
+          signal: this.#shutdownController.signal,
+        }).catch(() => undefined);
+      }
       if (this.#shuttingDown) {
         return true;
       }
@@ -881,6 +910,7 @@ export class ReleaseOrchestratorModule implements Module {
     writeFenceActive = false,
     skipDenylist = false,
   ): Promise<{ readonly manualRecoveryBlocked: boolean }> {
+    if (this.#activeRollback) return this.#activeRollback;
     const run = this.#performRollbackInner(
       failedVersion,
       previousRelease,
@@ -1211,7 +1241,9 @@ export class ReleaseOrchestratorModule implements Module {
         });
         const rollbackPauseMs = this.#hooks.rollbackPauseMs ?? 900;
         if (!this.#shuttingDown && rollbackPauseMs > 0) {
-          await delay(rollbackPauseMs);
+          await delay(rollbackPauseMs, undefined, {
+            signal: this.#shutdownController.signal,
+          }).catch(() => undefined);
         }
         if (!this.#shuttingDown) {
           await this.#hooks.onRollbackComplete?.(notice);

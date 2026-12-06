@@ -7,6 +7,7 @@ import {
   channelFeedUrls,
   evaluateShellCompatibility,
   isInRolloutBucket,
+  resolveArtifactUrl,
   rolloutBucketFor,
   verifyAnyManifest,
   verifyAppManifestV3,
@@ -158,5 +159,35 @@ describe("Schema 3 update manifest & compatibility gates", () => {
     expect(isInRolloutBucket("install-uuid-12345", bucket + 1)).toBe(true);
     expect(isInRolloutBucket("install-uuid-12345", bucket)).toBe(false);
     expect(isInRolloutBucket("install-uuid-12345", 0, true)).toBe(true);
+  });
+
+  it("rejects path-traversal minNativeDepsHash and unsafe artifact URLs", () => {
+    const { privateKey, publicPem } = makeKeys();
+    const badHash = makeManifestV3();
+    badHash.compat.minNativeDepsHash = "../../etc/passwd";
+    const badBytes = Buffer.from(JSON.stringify(badHash));
+    const badSig = sign(null, badBytes, privateKey).toString("base64");
+    expect(() => verifyAppManifestV3(badBytes, badSig, publicPem)).toThrow(
+      ManifestError,
+    );
+
+    expect(() =>
+      resolveArtifactUrl(
+        "https://cdn.example.com/linger",
+        "https://user:pass@cdn.example.com/web.tar.zst",
+      ),
+    ).toThrow(ManifestError);
+    expect(() =>
+      resolveArtifactUrl(
+        "https://cdn.example.com/linger",
+        "//evil.example.com/web.tar.zst",
+      ),
+    ).toThrow(ManifestError);
+    expect(() =>
+      resolveArtifactUrl(
+        "https://cdn.example.com/linger",
+        "bundles/../escape.tar.zst",
+      ),
+    ).toThrow(ManifestError);
   });
 });

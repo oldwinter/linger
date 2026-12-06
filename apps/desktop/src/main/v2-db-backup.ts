@@ -3,8 +3,13 @@ import {
   spawn,
   type ChildProcess,
 } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { chmod, mkdir, open, readFile, rm } from "node:fs/promises";
+import {
+  constants as fsConstants,
+  existsSync,
+  readdirSync,
+  readFileSync,
+} from "node:fs";
+import { chmod, lstat, mkdir, open, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import { parseEnv, promisify } from "node:util";
 
@@ -89,7 +94,50 @@ export interface V2DatabaseBackupHooks {
 
 const PG_TOOL_TIMEOUT_MS = 5 * 60_000;
 const PG_TOOL_MAX_BUFFER = 16 * 1024 * 1024;
+const MAX_CONFIG_FILE_BYTES = 1 * 1024 * 1024;
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const SAFE_INSTANCE_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const STRIPPED_PG_ENV_KEYS = new Set([
+  "LD_PRELOAD",
+  "LD_AUDIT",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_FORCE_FLAT_NAMESPACE",
+  "NODE_OPTIONS",
+  "NODE_PATH",
+  "ELECTRON_RUN_AS_NODE",
+  "LINGER_COMPUTER_TOKEN",
+  "TEAMHUB_LOCAL_IDENTITY_KEY",
+  "TEAMHUB_DATABASE_URL",
+]);
+
+function sanitizePostgresEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (STRIPPED_PG_ENV_KEYS.has(key.toUpperCase())) continue;
+    clean[key] = value;
+  }
+  return clean;
+}
+
+async function readBoundedLocalConfig(
+  filePath: string,
+  label: string,
+): Promise<string | undefined> {
+  let info;
+  try {
+    info = await lstat(filePath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  if (info.isSymbolicLink() || !info.isFile()) {
+    throw new Error(`${label} must be a regular file`);
+  }
+  if (info.size > MAX_CONFIG_FILE_BYTES) {
+    throw new Error(`${label} exceeds maximum allowed size`);
+  }
+  return readFile(filePath, "utf8");
+}
 
 function safeReaddir(dirPath: string): string[] {
   try {
@@ -341,6 +389,11 @@ export async function resolveDatabaseConnection(
   const rawUrl = env.TEAMHUB_DATABASE_URL?.trim();
   if (rawUrl) {
     const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+      throw new Error(
+        `Unsupported TEAMHUB_DATABASE_URL protocol: ${parsed.protocol}`,
+      );
+    }
     const password = parsed.password
       ? decodeURIComponent(parsed.password)
       : undefined;
@@ -354,18 +407,24 @@ export async function resolveDatabaseConnection(
   }
 
   const instanceName = options.instanceName ?? "desktop";
-  const instanceRoot = path.join(options.home, "instances", instanceName);
-
-  let instanceRaw: string;
-  try {
-    instanceRaw = await readFile(
-      path.join(instanceRoot, "instance.json"),
-      "utf8",
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
+  if (
+    !SAFE_INSTANCE_NAME_RE.test(instanceName) ||
+    instanceName === "." ||
+    instanceName === ".." ||
+    instanceName.includes("..")
+  ) {
+    throw new Error(`Invalid instance name: ${instanceName}`);
   }
+  const instanceRoot = resolveSafeHomePath(
+    options.home,
+    path.posix.join("instances", instanceName),
+  );
+
+  const instanceRaw = await readBoundedLocalConfig(
+    path.join(instanceRoot, "instance.json"),
+    "instance.json",
+  );
+  if (instanceRaw === undefined) return undefined;
 
   let instanceJson: { source?: { ports?: { postgres?: unknown } } };
   try {
@@ -385,16 +444,11 @@ export async function resolveDatabaseConnection(
     return undefined;
   }
 
-  let servicesEnvRaw: string;
-  try {
-    servicesEnvRaw = await readFile(
-      path.join(instanceRoot, "services.env"),
-      "utf8",
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-    throw error;
-  }
+  const servicesEnvRaw = await readBoundedLocalConfig(
+    path.join(instanceRoot, "services.env"),
+    "services.env",
+  );
+  if (servicesEnvRaw === undefined) return undefined;
 
   const parsedEnv = parseEnv(servicesEnvRaw);
   const password = parsedEnv.LINGER_POSTGRES_PASSWORD?.trim();
@@ -566,6 +620,7 @@ async function streamAtomicRestore(params: {
   let abortedPgRestoreByPsql = false;
   let abortedPsqlByPgRestore = false;
   let killEscalationTimer: NodeJS.Timeout | undefined;
+  let pgRestoreKillTimer: NodeJS.Timeout | undefined;
 
   const terminateChild = (child: ChildProcess) => {
     if (child.exitCode !== null || child.signalCode !== null) return;
@@ -573,6 +628,22 @@ async function streamAtomicRestore(params: {
       child.kill("SIGTERM");
     } catch {
       // Ignore already-exited child process.
+    }
+  };
+
+  const terminatePgRestore = () => {
+    terminateChild(pgRestore);
+    if (!pgRestoreKillTimer) {
+      pgRestoreKillTimer = setTimeout(() => {
+        if (pgRestore.exitCode === null && pgRestore.signalCode === null) {
+          try {
+            pgRestore.kill("SIGKILL");
+          } catch {
+            // Ignore already-exited child process.
+          }
+        }
+      }, 2_000);
+      pgRestoreKillTimer.unref?.();
     }
   };
 
@@ -599,7 +670,7 @@ async function streamAtomicRestore(params: {
 
   const timeoutTimer = setTimeout(() => {
     timedOut = true;
-    terminateChild(pgRestore);
+    terminatePgRestore();
     abortPsqlTransaction();
   }, params.timeoutMs);
   timeoutTimer.unref?.();
@@ -667,7 +738,7 @@ async function streamAtomicRestore(params: {
       psqlError = error;
       if (!pgRestoreDone && !abortedPsqlByPgRestore) {
         abortedPgRestoreByPsql = true;
-        terminateChild(pgRestore);
+        terminatePgRestore();
       }
       finish(null, null);
     });
@@ -675,7 +746,7 @@ async function streamAtomicRestore(params: {
       psql.stdin.destroy();
       if (!pgRestoreDone && !abortedPsqlByPgRestore) {
         abortedPgRestoreByPsql = true;
-        terminateChild(pgRestore);
+        terminatePgRestore();
       }
       finish(code, signal);
     });
@@ -693,6 +764,7 @@ async function streamAtomicRestore(params: {
   ]).finally(() => {
     clearTimeout(timeoutTimer);
     clearTimeout(killEscalationTimer);
+    clearTimeout(pgRestoreKillTimer);
   });
 
   if (timedOut) {
@@ -757,7 +829,7 @@ export function createV2DatabaseBackupHooks(
     toolEnv: NodeJS.ProcessEnv,
     conn: DatabaseConnectionConfig,
   ): NodeJS.ProcessEnv => ({
-    ...toolEnv,
+    ...sanitizePostgresEnv(toolEnv),
     LC_MESSAGES: "C",
     ...(conn.password ? { PGPASSWORD: conn.password } : {}),
     ...(conn.sslmode ? { PGSSLMODE: conn.sslmode } : {}),
@@ -806,7 +878,8 @@ export function createV2DatabaseBackupHooks(
         readFileText: options.readFileText,
       });
 
-      const safeVersion = appVersion.replace(/[^A-Za-z0-9._-]/g, "_");
+      const safeVersion =
+        appVersion.replace(/[^A-Za-z0-9._-]/g, "_") || "unknown";
       const relFile = path.posix.join(
         "instances",
         "desktop",
@@ -815,11 +888,44 @@ export function createV2DatabaseBackupHooks(
       );
       const absFile = resolveSafeHomePath(home, relFile);
       const backupsDir = path.dirname(absFile);
+      const existingDir = await lstat(backupsDir).catch(() => undefined);
+      if (
+        existingDir &&
+        (existingDir.isSymbolicLink() || !existingDir.isDirectory())
+      ) {
+        throw new Error(
+          "Database backups directory is not a regular directory",
+        );
+      }
       await mkdir(backupsDir, { recursive: true, mode: 0o700 });
+      const createdDir = await lstat(backupsDir);
+      if (createdDir.isSymbolicLink() || !createdDir.isDirectory()) {
+        throw new Error(
+          "Database backups directory is not a regular directory",
+        );
+      }
       if (platform !== "win32") {
         await chmod(backupsDir, 0o700);
-        // Pre-create with 0o600 so dump contents are never world-readable while written.
-        const handle = await open(absFile, "w", 0o600);
+      }
+      const existingFile = await lstat(absFile).catch(() => undefined);
+      if (existingFile) {
+        if (existingFile.isDirectory()) {
+          throw new Error("Database backup target path is a directory");
+        }
+        await rm(absFile, { force: true });
+      }
+      if (platform !== "win32") {
+        // Pre-create exclusively without following symlinks at 0o600 so dump
+        // contents are never world-readable while written.
+        const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+        const handle = await open(
+          absFile,
+          fsConstants.O_CREAT |
+            fsConstants.O_EXCL |
+            fsConstants.O_WRONLY |
+            noFollow,
+          0o600,
+        );
         await handle.close();
       }
 
@@ -847,6 +953,10 @@ export function createV2DatabaseBackupHooks(
       }
 
       if (platform !== "win32") {
+        const finalInfo = await lstat(absFile).catch(() => undefined);
+        if (!finalInfo || finalInfo.isSymbolicLink() || !finalInfo.isFile()) {
+          throw new Error("Database backup output is not a regular file");
+        }
         await chmod(absFile, 0o600);
       }
       options.log.info("release_orchestrator.db_backed_up", {
@@ -885,6 +995,27 @@ export function createV2DatabaseBackupHooks(
       const tool = resolvePostgresTool("pg_restore", toolOptions);
 
       const absFile = resolveSafeHomePath(home, relFile);
+      const backupsRoot = resolveSafeHomePath(
+        home,
+        path.posix.join("instances", "desktop", "backups"),
+      );
+      const relToBackups = path.relative(backupsRoot, absFile);
+      if (
+        !relToBackups ||
+        relToBackups === ".." ||
+        relToBackups.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relToBackups)
+      ) {
+        throw new Error(
+          "Database backup path must stay inside instances/desktop/backups",
+        );
+      }
+      const backupInfo = await lstat(absFile).catch(() => undefined);
+      if (backupInfo && (backupInfo.isSymbolicLink() || !backupInfo.isFile())) {
+        throw new Error(
+          "Database backup file is a symlink or not a regular file",
+        );
+      }
       const pgRestoreEnv = buildSpawnEnv(tool.env, conn);
       const psqlEnv = buildSpawnEnv(psqlTool.env, conn);
 

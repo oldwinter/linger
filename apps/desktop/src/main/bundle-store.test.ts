@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
   rm,
+  symlink,
   utimes,
   writeFile,
 } from "node:fs/promises";
@@ -424,6 +426,103 @@ describe("BundleStoreModule", () => {
       );
     } finally {
       await restarted2.host.stop("quit");
+    }
+  });
+
+  it("rejects path traversal in store/release/seed paths and never follows symlinks in GC or currentDaemonExecutable", async () => {
+    const home = await makeTempDir("linger-store-sec-home-");
+    const external = await makeTempDir("linger-store-sec-ext-");
+    const sentinel = path.join(external, "keep.txt");
+    await writeFile(sentinel, "do-not-delete", "utf8");
+    const { store, host } = await startStore(home);
+    try {
+      expect(() => store.moduleDir("web", "../escape")).toThrow(/Unsafe/);
+      expect(() => store.nodeDepsDir("../../escape")).toThrow(/Unsafe/);
+      await expect(store.readRelease("../escape")).rejects.toThrow(/Unsafe/);
+      await expect(
+        store.stageModuleArchive("web", "../escape", sentinel, "a".repeat(64)),
+      ).rejects.toThrow(/Unsafe/);
+
+      // Reject seed-manifest.json referencing archive outside seedDir.
+      const badSeed = await makeTempDir("linger-store-bad-seed-");
+      await writeFile(
+        path.join(badSeed, "seed-manifest.json"),
+        JSON.stringify({
+          schema: 1,
+          appVersion: "0.2.0",
+          channel: "stable",
+          target: "darwin-arm64",
+          compat: {
+            minShellVersion: "0.2.0",
+            minNativeDepsHash: `sha256:${"a".repeat(64)}`,
+            runnerGatewayProtocol: 1,
+            dbSchemaEpoch: 1,
+            rollbackSafe: true,
+          },
+          infra: {
+            node: "infra/node/v26",
+            postgres: "infra/postgres/pg17",
+            voiceTools: "infra/voice-tools/lk1",
+            nodeDeps: "infra/node-deps/nd-aaaaaaaaaaaaaaaa",
+          },
+          bundles: {
+            "node-native-deps": {
+              artifactId: "nd-1",
+              file: "../escape.tar.zst",
+              sha256: "a".repeat(64),
+              bytes: 10,
+            },
+            web: {
+              artifactId: "web-1",
+              file: "web.tar.zst",
+              sha256: "a".repeat(64),
+              bytes: 10,
+            },
+            backend: {
+              artifactId: "backend-1",
+              file: "backend.tar.zst",
+              sha256: "a".repeat(64),
+              bytes: 10,
+            },
+          },
+        }),
+        "utf8",
+      );
+      await expect(store.importSeed(badSeed)).rejects.toThrow(
+        /escapes base directory/,
+      );
+
+      if (process.platform !== "win32") {
+        // GC must not traverse a symlinked store/<mod> directory or delete external targets.
+        const modLink = path.join(home, "store", "web");
+        await symlink(external, modLink);
+        const relLink = path.join(home, "releases", "0.0.1-symlink");
+        await symlink(external, relLink);
+        await store.gc({ minAgeMs: 0, nowMs: Date.now() + 10_000 });
+        expect(await readFile(sentinel, "utf8")).toBe("do-not-delete");
+        expect(await lstat(relLink).catch(() => undefined)).toBeUndefined();
+        await rm(modLink, { force: true });
+
+        // currentDaemonExecutable must refuse a symlink pointing outside home.
+        const rel = makeDescriptor("0.2.99", "999999999999");
+        await store.writeReleaseDescriptor(rel);
+        await store.beginPending({
+          appVersion: rel.appVersion,
+          releaseFile: `releases/${rel.appVersion}/release.json`,
+          updatedAt: new Date().toISOString(),
+        });
+        await store.commitPending();
+        const daemonDir = path.join(
+          home,
+          rel.modules.backend.path,
+          "computer-daemon",
+        );
+        await mkdir(daemonDir, { recursive: true });
+        await symlink(sentinel, path.join(daemonDir, "linger-computer-daemon"));
+        expect(await store.currentDaemonExecutable("darwin")).toBeUndefined();
+      }
+    } finally {
+      await host.stop("quit");
     }
   });
 });
