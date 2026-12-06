@@ -131,7 +131,6 @@ func newZeroComposioConnectorFixture(
 	composioConns map[string][]externalsource.Connection,
 ) *zeroComposioConnectorFixture {
 	t.Helper()
-	gin.SetMode(gin.TestMode)
 
 	repo := directgoogle.NewMemoryRepository()
 	repo.GrantMember("tenant_zero", "acct_owner")

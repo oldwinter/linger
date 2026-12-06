@@ -35,6 +35,11 @@ describe("CI outputs", () => {
       "contracts/generated/typescript/src/index.ts",
       "contracts/fixtures/example.json",
     ],
+    "voice-runtime": [
+      "apps/voice-runtime/src/main.ts",
+      "packages/service-kit/src/index.ts",
+      "contracts/generated/typescript/src/index.ts",
+    ],
     "teamhub-cli": [
       "apps/teamhub-cli/src/main.ts",
       "packages/service-kit/src/index.ts",
@@ -83,11 +88,14 @@ describe("CI outputs", () => {
     ],
     "computer-go": [
       "apps/computer/package.json",
+      "apps/computer/tools/pi-mcp.mjs",
+      "apps/computer/tests/computer-tools.test.ts",
       "pnpm-lock.yaml",
       "apps/computer/local-daemon/internal/daemon/daemon.go",
       "apps/computer/run-test.sh",
       "contracts/generated/go/runnergateway/types.go",
       "contracts/runner-gateway/fixtures/example.json",
+      "scripts/computer-tool-bundle.mjs",
       "scripts/managed-tools-install.mjs",
       "scripts/local-computer-node-distributions.mjs",
       "scripts/test-fixtures/managed-tools-fixture.mjs",
@@ -121,6 +129,7 @@ describe("CI outputs", () => {
   const nodeKeys = [
     "web",
     "packages",
+    "voice-runtime",
     "teamhub-cli",
     "chrome-extension",
     "installer",

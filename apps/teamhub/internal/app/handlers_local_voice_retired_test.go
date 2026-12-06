@@ -106,7 +106,6 @@ func TestLocalVoiceViewsDropRetiredRuntimes(t *testing.T) {
 }
 
 func TestLocalVoiceActionsRefuseToFetchOrUseRetiredModels(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{}
 	engine := gin.New()
 	engine.Use(func(c *gin.Context) { c.Set("request_id", "request") })
@@ -150,7 +149,6 @@ func modelIDs[M any](models []M, id func(M) string) string {
 }
 
 func TestLocalTtsSynthesisRefusesARetiredModel(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{}
 	for model, wantOK := range map[string]bool{"qwen3-tts-1.7b-customvoice": false, "kokoro-v1.1-zh": false, "kokoro-v1.0-int8": true} {
 		recorder := httptest.NewRecorder()

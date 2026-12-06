@@ -147,7 +147,6 @@ func TestExternalAppJobsWithoutListeners(t *testing.T) {
 
 // The Voice Runtime callbacks answer only with voice media on.
 func TestVoiceRuntimeCallbacksNeedVoiceMedia(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name  string
 		media voicemedia.Plane
@@ -177,7 +176,6 @@ func TestVoiceRuntimeCallbacksNeedVoiceMedia(t *testing.T) {
 
 // Live runs on xAI alone; dictation and Recording transcribe with local speech or Soniox.
 func TestVoiceSessionPurposeNeedsItsProvider(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name, purpose, xai string
 		transcription      bool

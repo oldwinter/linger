@@ -120,7 +120,6 @@ func TestModelSourceSwitchOnlyRuntimeScopesByokAndLocalToPi(t *testing.T) {
 }
 
 func TestWriteModelSourceFailureMapsByokGatewayFailedWithComputerDetail(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	application := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	run := func(err error) (int, httpapi.ErrorResponse) {
 		t.Helper()
@@ -185,7 +184,6 @@ func TestWriteModelSourceFailureMapsByokGatewayFailedWithComputerDetail(t *testi
 }
 
 func TestWriteModelSourceFailureClassifiesTimeoutsCancelsAndRedactsAllowedMessages(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	a := &App{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
 
 	run := func(cancelReq bool, err error) (int, httpapi.ErrorResponse) {

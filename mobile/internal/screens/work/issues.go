@@ -340,7 +340,7 @@ func (s *Screen) viewCreateWorkItemSheet(c *ui.Context) {
 										bg = ex.BrandTint
 										fg = ex.BrandText
 									}
-									chip := ui.Row(c.Key("ca_"+act.ID)).MinHeight(theme.TouchTarget).
+									chip := ui.Row(c.Key("ca_" + act.ID)).MinHeight(theme.TouchTarget).
 										AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 										Role(ui.RoleButton).Label(act.DisplayName).Checked(selected).Disabled(s.createBusy)
 									chip.Children(func() {
@@ -382,7 +382,7 @@ func (s *Screen) viewCreateWorkItemSheet(c *ui.Context) {
 										bg = t.Accent
 										fg = t.AccentText
 									}
-									chip := ui.Row(c.Key("cr_"+id)).MinHeight(theme.TouchTarget).
+									chip := ui.Row(c.Key("cr_" + id)).MinHeight(theme.TouchTarget).
 										AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
 										Role(ui.RoleButton).Label(label).Checked(selected).Disabled(s.createBusy)
 									chip.Children(func() {

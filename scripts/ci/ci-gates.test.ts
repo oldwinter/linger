@@ -1,0 +1,149 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
+import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
+
+const repositoryRoot = process.cwd();
+
+interface WorkflowStep {
+  id?: string;
+  name?: string;
+  uses?: string;
+  if?: string;
+  run?: string;
+  "working-directory"?: string;
+  with?: Record<string, unknown>;
+}
+
+interface WorkflowJob {
+  name?: string;
+  needs?: string | string[];
+  outputs?: Record<string, string>;
+  steps?: WorkflowStep[];
+}
+
+interface ParsedWorkflow {
+  jobs: Record<string, WorkflowJob>;
+}
+
+interface ParsedAction {
+  runs: {
+    steps: WorkflowStep[];
+  };
+}
+
+function readText(relativePath: string): string {
+  return readFileSync(path.join(repositoryRoot, relativePath), "utf8");
+}
+
+function readYaml<T>(relativePath: string): T {
+  return parse(readText(relativePath)) as T;
+}
+
+describe("CI quality gates for Go -race, lint, gofmt, voice-runtime, computer TS, and web bundle budgets", () => {
+  const ci = readYaml<ParsedWorkflow>(".github/workflows/ci.yml");
+  const mobileCi = readYaml<ParsedWorkflow>(".github/workflows/mobile-ci.yml");
+  const checkAction = readYaml<ParsedAction>(
+    ".github/actions/check/action.yml",
+  );
+  const rootMakefile = readText("Makefile");
+  const teamhubMakefile = readText("apps/teamhub/Makefile");
+  const mobileMakefile = readText("mobile/Makefile");
+
+  it("enables -race in TeamHub unit tests invoked by check (teamhub)", () => {
+    const testTarget = teamhubMakefile.slice(
+      teamhubMakefile.indexOf("\ntest:\n"),
+      teamhubMakefile.indexOf("\ntest-race:\n"),
+    );
+    expect(testTarget).toContain("TEST_DATABASE_URL= go test -race ");
+    expect(testTarget).toContain("cd ../../skills && go test -race ./...");
+    expect(testTarget).toContain(
+      "cd ../../packages/secguard-go && go test -race ./...",
+    );
+  });
+
+  it("enforces gofmt, golangci-lint, and core package -race in check-computer-go and computer_go CI", () => {
+    const targetSection = rootMakefile.slice(
+      rootMakefile.indexOf("COMPUTER_GO_RACE_PACKAGES :="),
+      rootMakefile.indexOf("\ncheck-computer-release:\n"),
+    );
+    expect(targetSection).toContain("gofmt -l cmd internal");
+    expect(targetSection).toContain("$(MAKE) -C apps/teamhub lint-go-daemon");
+    expect(targetSection).toContain(
+      "go test -race $(COMPUTER_GO_RACE_PACKAGES)",
+    );
+    for (const pkg of [
+      "./internal/daemon",
+      "./cmd/linger-computer-daemon",
+      "./internal/linger/transport",
+      "./internal/linger/context",
+      "./internal/computerconfig",
+      "./internal/localmodels",
+    ]) {
+      expect(targetSection).toContain(pkg);
+    }
+
+    const computerGoJob = ci.jobs.computer_go;
+    expect(computerGoJob).toBeDefined();
+    const checkout = (computerGoJob?.steps ?? []).find((step) =>
+      String(step.uses ?? "").startsWith("actions/checkout@"),
+    );
+    expect(checkout?.with?.["fetch-depth"]).toBe(0);
+
+    const computerGoRuns = (computerGoJob?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(computerGoRuns).toContain("pnpm --filter @linger/computer check");
+
+    const restoreToolsStep = checkAction.runs.steps.find(
+      (step) =>
+        String(step.uses ?? "").startsWith("actions/cache/restore@") &&
+        String(step.with?.path ?? "") === "apps/teamhub/.tools/bin" &&
+        String(step.if ?? "").includes("computer-go"),
+    );
+    expect(restoreToolsStep).toBeDefined();
+
+    const pruneRun = (ci.jobs["prune-caches"]?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(pruneRun).toContain("--keep-latest golangci-lint-daemon-Linux-");
+  });
+
+  it("enforces gofmt in mobile/Makefile and Mobile Companion CI", () => {
+    expect(mobileMakefile).toContain("fmt-check:");
+    expect(mobileMakefile).toContain("gofmt -l cmd internal");
+    expect(mobileMakefile).toMatch(/^check:.*fmt-check/m);
+
+    const mobileSteps = mobileCi.jobs["mobile-go-test"]?.steps ?? [];
+    const fmtStep = mobileSteps.find(
+      (step) =>
+        step["working-directory"] === "mobile" &&
+        String(step.run ?? "").includes("make fmt-check"),
+    );
+    expect(fmtStep).toBeDefined();
+  });
+
+  it("wires check (voice-runtime) in CI and check action", () => {
+    expect(ci.jobs.changes?.outputs?.["voice-runtime"]).toBe(
+      "${{ steps.filter.outputs['voice-runtime'] }}",
+    );
+    const voiceJob = ci.jobs.voice_runtime;
+    expect(voiceJob?.name).toBe("check (voice-runtime)");
+    const checkStep = (voiceJob?.steps ?? []).find(
+      (step) => step.uses === "./.github/actions/check",
+    );
+    expect(checkStep?.with?.app).toBe("voice-runtime");
+
+    const planRun =
+      checkAction.runs.steps.find((step) => step.id === "plan")?.run ?? "";
+    expect(planRun).toContain("voice-runtime");
+  });
+
+  it("enforces make check-web-build in web-static CI job", () => {
+    const webStaticRuns = (ci.jobs["web-static"]?.steps ?? [])
+      .map((step) => step.run ?? "")
+      .join("\n");
+    expect(webStaticRuns).toContain("make check-web-build");
+  });
+});

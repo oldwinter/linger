@@ -24,7 +24,7 @@ const (
 	cliDirectory      = ".teamhub/cli"
 	cliConfigFile     = ".teamhub/cli/config.json"
 	cliRunFile        = ".teamhub/cli/run.json"
-	cliTokenFile      = ".teamhub/cli/token"
+	cliTokenFile      = ".teamhub/cli/token" //nolint:gosec // relative file path constant, not a credential
 	cliTokenFileLocal = "token"
 )
 

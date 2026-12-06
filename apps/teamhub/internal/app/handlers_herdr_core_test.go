@@ -507,7 +507,6 @@ func TestHerdrCoreAttachUpstreamURLOmitsTokenQuery(t *testing.T) {
 }
 
 func TestPutHerdrCoreTerminalFileRejectsUnsafeFilenames(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	application := &App{}
 	for _, badName := range []string{"", ".", "..", "../etc/passwd", "dir/file.txt", `dir\file.txt`, "bad\x00name", "bad\nname", strings.Repeat("a", 256)} {
 		if validHerdrCorePutFilename(badName) {

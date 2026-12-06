@@ -52,7 +52,6 @@ func TestConnectedAppsResponsesKeepWireShape(t *testing.T) {
 // The CLI shows the Agent issues, never messages, so a domain error's issues
 // reach the response.
 func TestConnectedAppsErrorsCarryTheirIssues(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
 	issue := agentconnectedapps.Issue{Path: "tool_version", Code: "tool_version_unavailable", Message: "The pinned version is gone"}
