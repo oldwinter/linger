@@ -3,6 +3,7 @@ package account
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -23,12 +24,21 @@ type PasswordChange struct {
 }
 
 func validPasswordChange(input PasswordChange) bool {
-	return input.AccountID != "" && input.SessionID != "" && input.CurrentPassword != "" && len(input.CurrentPassword) <= PasswordMaxBytes && ValidNewPassword(input.NewPassword)
+	return input.AccountID != "" &&
+		input.SessionID != "" &&
+		!strings.ContainsRune(input.AccountID, '\x00') &&
+		!strings.ContainsRune(input.SessionID, '\x00') &&
+		input.CurrentPassword != "" &&
+		len(input.CurrentPassword) <= PasswordMaxBytes &&
+		ValidNewPassword(input.NewPassword)
 }
 
 // ChangePassword serializes with login and set-password on the Account row, then
 // locks and rechecks the authenticated Session. Never reverse this lock order.
 func (l *Lifecycle) ChangePassword(ctx context.Context, input PasswordChange) error {
+	if l == nil || l.pool == nil {
+		return errors.New("account lifecycle is not configured")
+	}
 	if !validPasswordChange(input) {
 		return ErrInvalidPasswordChange
 	}
@@ -70,10 +80,14 @@ func (l *Lifecycle) ChangePassword(ctx context.Context, input PasswordChange) er
 	// the credential or Sessions; operational errors roll back.
 	windowStart, used := now, 0
 	if windowStarted != nil && windowStarted.Add(passwordChangeWindow).After(now) {
-		if *attempts >= passwordChangeLimit {
+		attemptCount := 0
+		if attempts != nil {
+			attemptCount = *attempts
+		}
+		if attemptCount >= passwordChangeLimit {
 			return &RateLimitError{RetryAfter: windowStarted.Add(passwordChangeWindow).Sub(now)}
 		}
-		windowStart, used = *windowStarted, *attempts
+		windowStart, used = *windowStarted, attemptCount
 	}
 	if _, err := tx.Exec(ctx, `update accounts set password_change_window_started_at=$2,password_change_attempts=$3 where id=$1`, input.AccountID, windowStart, used+1); err != nil {
 		return err

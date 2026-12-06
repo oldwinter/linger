@@ -13,6 +13,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -66,6 +67,12 @@ func NewProfileService(pool *pgxpool.Pool) *ProfileService { return &ProfileServ
 
 // Get reads the signed-in Account's profile and reports email as its Email.
 func (s *ProfileService) Get(ctx context.Context, accountID, tenantID, email string) (Profile, error) {
+	if s == nil || s.pool == nil {
+		return Profile{}, errors.New("profile service is not configured")
+	}
+	if accountID == "" || tenantID == "" || strings.ContainsRune(accountID, '\x00') || strings.ContainsRune(tenantID, '\x00') {
+		return Profile{}, ErrProfileNotFound
+	}
 	actorID, err := s.humanActorID(ctx, accountID, tenantID)
 	if err != nil {
 		return Profile{}, err
@@ -80,6 +87,12 @@ func (s *ProfileService) Get(ctx context.Context, accountID, tenantID, email str
 
 // GetActor reads one Human actor's profile; the result has no Email.
 func (s *ProfileService) GetActor(ctx context.Context, tenantID, actorID string) (Profile, error) {
+	if s == nil || s.pool == nil {
+		return Profile{}, errors.New("profile service is not configured")
+	}
+	if tenantID == "" || actorID == "" || strings.ContainsRune(tenantID, '\x00') || strings.ContainsRune(actorID, '\x00') {
+		return Profile{}, ErrProfileNotFound
+	}
 	current, err := load(ctx, s.pool, tenantID, actorID)
 	if err != nil {
 		return Profile{}, err
@@ -90,6 +103,12 @@ func (s *ProfileService) GetActor(ctx context.Context, tenantID, actorID string)
 // Patch applies a Patch to the signed-in Account's profile and reports email as
 // its Email.
 func (s *ProfileService) Patch(ctx context.Context, accountID, tenantID, email string, patch Patch) (Profile, error) {
+	if s == nil || s.pool == nil {
+		return Profile{}, errors.New("profile service is not configured")
+	}
+	if accountID == "" || tenantID == "" || strings.ContainsRune(accountID, '\x00') || strings.ContainsRune(tenantID, '\x00') {
+		return Profile{}, ErrProfileNotFound
+	}
 	actorID, err := s.humanActorID(ctx, accountID, tenantID)
 	if err != nil {
 		return Profile{}, err
@@ -104,6 +123,12 @@ func (s *ProfileService) Patch(ctx context.Context, accountID, tenantID, email s
 
 // PatchActor applies a Patch to one Human actor's profile; the result has no Email.
 func (s *ProfileService) PatchActor(ctx context.Context, tenantID, actorID string, patch Patch) (Profile, error) {
+	if s == nil || s.pool == nil {
+		return Profile{}, errors.New("profile service is not configured")
+	}
+	if tenantID == "" || actorID == "" || strings.ContainsRune(tenantID, '\x00') || strings.ContainsRune(actorID, '\x00') {
+		return Profile{}, ErrProfileNotFound
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Profile{}, err
@@ -196,12 +221,12 @@ func mergeGenerated(current record, generated Fields) record {
 		}
 	}
 	if !current.BioUserManaged {
-		if bio, ok := normalizedOptionalText(generated.Bio, MaxBioBytes); ok {
+		if bio, ok := normalizedOptionalText(generated.Bio, MaxBioBytes, true); ok {
 			next.Bio = bio
 		}
 	}
 	if !current.OrganizationUserManaged {
-		if organization, ok := normalizedOptionalText(generated.Organization, MaxOrganizationBytes); ok {
+		if organization, ok := normalizedOptionalText(generated.Organization, MaxOrganizationBytes, false); ok {
 			next.Organization = organization
 		}
 	}
@@ -218,10 +243,11 @@ func applyPatch(current record, patch Patch) (record, error) {
 		output *string
 	}{{patch.AvatarImage, &next.AvatarImage}, {patch.BackgroundImage, &next.BackgroundImage}} {
 		if field.input != nil {
-			if !validProfileImage(*field.input) {
+			normalized, ok := normalizeProfileImage(*field.input)
+			if !ok {
 				return record{}, ErrProfileInvalid
 			}
-			*field.output = *field.input
+			*field.output = normalized
 		}
 	}
 	if patch.Name != nil {
@@ -233,14 +259,14 @@ func applyPatch(current record, patch Patch) (record, error) {
 		next.NameUserManaged = true
 	}
 	if patch.Bio != nil {
-		if !validField(*patch.Bio, MaxBioBytes) {
+		if !validMultilineField(*patch.Bio, MaxBioBytes) {
 			return record{}, ErrProfileInvalid
 		}
 		next.Bio = *patch.Bio
 		next.BioUserManaged = true
 	}
 	if patch.Organization != nil {
-		if !validField(*patch.Organization, MaxOrganizationBytes) {
+		if !validSingleLineField(*patch.Organization, MaxOrganizationBytes) {
 			return record{}, ErrProfileInvalid
 		}
 		next.Organization = *patch.Organization
@@ -251,16 +277,42 @@ func applyPatch(current record, patch Patch) (record, error) {
 
 func normalizedName(value string) (string, bool) {
 	name := strings.TrimSpace(value)
-	return name, name != "" && utf8.ValidString(name) && len(name) <= MaxNameBytes
+	return name, name != "" && validSingleLineField(name, MaxNameBytes)
 }
 
-func normalizedOptionalText(value string, maximum int) (string, bool) {
+func normalizedOptionalText(value string, maximum int, multiline bool) (string, bool) {
 	text := strings.TrimSpace(value)
-	return text, text != "" && validField(text, maximum)
+	if text == "" {
+		return "", false
+	}
+	if multiline {
+		return text, validMultilineField(text, maximum)
+	}
+	return text, validSingleLineField(text, maximum)
 }
 
-func validField(value string, maximum int) bool {
-	return utf8.ValidString(value) && len(value) <= maximum
+func validSingleLineField(value string, maximum int) bool {
+	if !utf8.ValidString(value) || len(value) > maximum {
+		return false
+	}
+	for _, r := range value {
+		if r == '\x00' || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validMultilineField(value string, maximum int) bool {
+	if !utf8.ValidString(value) || len(value) > maximum {
+		return false
+	}
+	for _, r := range value {
+		if r == '\x00' || (unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t') {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *ProfileService) humanActorID(ctx context.Context, accountID, tenantID string) (string, error) {

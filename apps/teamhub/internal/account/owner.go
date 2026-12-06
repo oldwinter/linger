@@ -43,6 +43,9 @@ func CreateOwner(ctx context.Context, pool *pgxpool.Pool, email, password string
 }
 
 func createOwner(ctx context.Context, pool *pgxpool.Pool, email, password string, onlyAccount bool) (bool, error) {
+	if pool == nil {
+		return false, errors.New("database pool is not configured")
+	}
 	email, err := normalizeEmail(email)
 	if err != nil || !ValidNewPassword(password) {
 		return false, ErrInvalidOwner
@@ -106,6 +109,9 @@ func provisionOwner(ctx context.Context, tx pgx.Tx, email, passwordHash string, 
 // SetPassword replaces an Account password from the operator command line and
 // revokes the Account's sessions. It is the reset path for a forgotten password.
 func SetPassword(ctx context.Context, pool *pgxpool.Pool, email, password string) error {
+	if pool == nil {
+		return errors.New("database pool is not configured")
+	}
 	email, err := normalizeEmail(email)
 	if err != nil || !ValidNewPassword(password) {
 		return ErrInvalidOwner

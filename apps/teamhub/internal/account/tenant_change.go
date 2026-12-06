@@ -2,7 +2,9 @@ package account
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -23,6 +25,12 @@ var tenantInvalidations = map[string]string{
 // resource behind a Tenant-level change must be refetched. PostgreSQL sends
 // identical hints of one transaction once.
 func PublishTenantChange(ctx context.Context, queries *store.Queries, tenantID, change string) error {
+	if queries == nil {
+		return errors.New("tenant change store is not configured")
+	}
+	if strings.TrimSpace(tenantID) == "" || strings.TrimSpace(tenantID) != tenantID {
+		return errors.New("tenant ID is invalid")
+	}
 	resource, found := tenantInvalidations[change]
 	if !found {
 		return fmt.Errorf("unknown Tenant change %q", change)

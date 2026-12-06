@@ -99,7 +99,12 @@ func externalNonOwnerBlockedAction(action string) bool {
 		"update_look_around_config", "trigger_look_around_run",
 		"create_webhook", "update_webhook", "rotate_webhook_secret", "delete_webhook",
 		"add_subscription_account", "update_subscription_account", "remove_subscription_account", "reset_subscription_account_cooldown",
-		"create_agent", "update_agent":
+		"create_agent", "update_agent",
+		"write_personal_profile", "start_personal_profile_build", "update_account_profile",
+		"manage_auto_reminders", "drop_proactive_subscription",
+		"ask_herdr_pane", "ask_herdr_core_terminal", "call_herdr_core",
+		"request_computer_permission", "request_browser_connection",
+		"add_room_member", "hand_off_to_room", "create_room", "create_team_md":
 		return true
 	}
 	return false
@@ -117,9 +122,12 @@ func externalChannelWriteAction(action string) bool {
 
 // stage1SensitiveWriteAction lists every sensitive write action subject to
 // Stage 1 Fail-Closed protection when called with a legacy th_agent_* token.
-func stage1SensitiveWriteAction(action string) bool {
+func stage1SensitiveWriteAction(ctx context.Context, action string) bool {
 	if taskContextBlocked(action) {
 		return true
+	}
+	if action == "call_herdr_core" {
+		return !IsReadOnlyHerdrCoreTool(HerdrCoreToolFromContext(ctx))
 	}
 	switch action {
 	case "execute_app_tool", "prepare_external_reply",
@@ -128,7 +136,8 @@ func stage1SensitiveWriteAction(action string) bool {
 		"manage_auto_reminders", "generate_local_media",
 		"apply_document_semantic_mutation", "reply_document_comment", "replace_document_comment_text",
 		"write_personal_profile", "start_personal_profile_build", "update_account_profile",
-		"act_under_mandate", "add_room_member":
+		"act_under_mandate", "add_room_member",
+		"ask_herdr_pane", "ask_herdr_core_terminal":
 		return true
 	}
 	return false
@@ -149,6 +158,9 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 	}
 	runClaim := messagecreation.RunClaim(ctx)
 	if runClaim != "" {
+		if !validAuthTokenField(runClaim, 256) {
+			return ErrInvalid
+		}
 		if err := applyActiveLocalRunConstraints(ctx, tx, auth, runClaim); err != nil {
 			return err
 		}
@@ -159,7 +171,7 @@ func enforceStage1LegacyRunBinding(ctx context.Context, tx pgx.Tx, auth *Authori
 		return err
 	}
 
-	if !stage1SensitiveWriteAction(action) {
+	if !stage1SensitiveWriteAction(ctx, action) {
 		return nil
 	}
 
@@ -239,10 +251,16 @@ func applyActiveLocalRunConstraints(ctx context.Context, tx pgx.Tx, auth *Author
 		return err
 	}
 	auth.RunID = runID
+	if policyMode != "" && !validPolicyMode(policyMode) {
+		return ErrForbidden
+	}
 	if policyMode == agentcredential.PolicyModeReadOnlySweep {
 		auth.PolicyMode = agentcredential.PolicyModeReadOnlySweep
 	}
-	if execKind == "alter_ego" && taskID.Valid && taskID.String != "" {
+	if execKind == "alter_ego" {
+		if !taskID.Valid || strings.TrimSpace(taskID.String) == "" {
+			return ErrForbidden
+		}
 		auth.ParticipantTaskID = taskID.String
 	}
 	if taint := agentcredential.ParseExternalTaintJSON(taintRaw); taint.Tainted {
@@ -290,10 +308,16 @@ func requireMatchingActiveLocalRun(ctx context.Context, tx pgx.Tx, auth *Authori
 		return err
 	}
 	auth.RunID = runID
+	if policyMode != "" && !validPolicyMode(policyMode) {
+		return ErrForbidden
+	}
 	if policyMode == agentcredential.PolicyModeReadOnlySweep {
 		auth.PolicyMode = agentcredential.PolicyModeReadOnlySweep
 	}
-	if execKind == "alter_ego" && taskID.Valid && taskID.String != "" {
+	if execKind == "alter_ego" {
+		if !taskID.Valid || strings.TrimSpace(taskID.String) == "" {
+			return ErrForbidden
+		}
 		auth.ParticipantTaskID = taskID.String
 	}
 	if taint := agentcredential.ParseExternalTaintJSON(taintRaw); taint.Tainted {
