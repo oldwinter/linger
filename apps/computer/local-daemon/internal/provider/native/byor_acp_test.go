@@ -6,14 +6,359 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/permission"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 )
+
+const byorFakeEnv = "NATIVE_BYOR_FAKE"
+
+func init() {
+	if mode := os.Getenv(byorFakeEnv); mode != "" {
+		os.Exit(runBYORFake(mode))
+	}
+}
+
+func byorReplaceEnv(base []string, overrides map[string]string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		skip := false
+		for target := range overrides {
+			if strings.EqualFold(k, target) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			out = append(out, entry)
+		}
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+func runBYORFake(mode string) int {
+	var outMu sync.Mutex
+	writeJSON := func(v any) {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return
+		}
+		raw = append(raw, '\n')
+		outMu.Lock()
+		_, _ = os.Stdout.Write(raw)
+		outMu.Unlock()
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64<<10), 4<<20)
+
+	switch mode {
+	case "grandchild":
+		if pidFile := os.Getenv("BYOR_FAKE_GRANDCHILD_PID_FILE"); pidFile != "" {
+			tmp := pidFile + ".tmp"
+			_ = os.WriteFile(tmp, []byte(strconv.Itoa(os.Getpid())), 0o600)
+			_ = os.Rename(tmp, pidFile)
+		}
+		time.Sleep(60 * time.Second)
+		return 0
+
+	case "spawn-grandchild":
+		exe, err := os.Executable()
+		if err != nil {
+			return 2
+		}
+		pidFile := os.Getenv("BYOR_FAKE_GRANDCHILD_PID_FILE")
+		child := exec.Command(exe)
+		child.Env = byorReplaceEnv(os.Environ(), map[string]string{
+			byorFakeEnv:                     "grandchild",
+			"BYOR_FAKE_GRANDCHILD_PID_FILE": pidFile,
+		})
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			return 3
+		}
+		if pidFile != "" {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(pidFile); err == nil {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}
+		for scanner.Scan() {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &req) != nil {
+				continue
+			}
+			switch req.Method {
+			case "initialize":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"sessionId": "sess-tree-1"}})
+			case "session/set_config_option", "session/set_model":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+			case "session/prompt":
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "spawned"},
+						},
+					},
+				})
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			}
+		}
+		// Exit immediately on stdin EOF without terminating child so the daemon
+		// must verify and clean up the entire process tree.
+		return 0
+
+	case "stream-flood":
+		ignoreStdin := os.Getenv("BYOR_FAKE_IGNORE_STDIN") == "1"
+		trailingBurst := os.Getenv("BYOR_FAKE_TRAILING_BURST") == "1"
+		stdinClosed := make(chan struct{})
+		promptReceived := make(chan struct{}, 1)
+		go func() {
+			defer close(stdinClosed)
+			for scanner.Scan() {
+				var req struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				if json.Unmarshal(scanner.Bytes(), &req) != nil {
+					continue
+				}
+				switch req.Method {
+				case "initialize":
+					writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": 1}})
+				case "session/new":
+					writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"sessionId": "sess-stream-1"}})
+				case "session/set_config_option", "session/set_model":
+					writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+				case "session/prompt":
+					select {
+					case promptReceived <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}()
+		select {
+		case <-promptReceived:
+		case <-stdinClosed:
+			return 0
+		}
+		chunkLine := []byte(`{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}` + "\n")
+		for range 50000 {
+			if !ignoreStdin {
+				select {
+				case <-stdinClosed:
+					if trailingBurst {
+						for range 200 {
+							outMu.Lock()
+							_, err := os.Stdout.Write(chunkLine)
+							outMu.Unlock()
+							if err != nil {
+								break
+							}
+						}
+					}
+					return 0
+				default:
+				}
+			}
+			outMu.Lock()
+			_, err := os.Stdout.Write(chunkLine)
+			outMu.Unlock()
+			if err != nil {
+				return 0
+			}
+		}
+		<-stdinClosed
+		return 0
+
+	case "startup-rpc":
+		// Emit RPC requests immediately on process startup before initialize is
+		// even read, exercising the startBYORACPProcess -> turn.proc window.
+		writeJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      101,
+			"method":  "byor/early_ping",
+			"params":  map[string]any{},
+		})
+		writeJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      102,
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "early-session",
+				"toolCall": map[string]any{
+					"toolCallId": "early-call-1",
+					"name":       "run_command",
+					"kind":       "execute",
+					"rawInput":   map[string]any{"CommandLine": "rm -rf /tmp/early-test"},
+				},
+				"options": []any{
+					map[string]any{"optionId": "allow-once", "kind": "allow_once"},
+					map[string]any{"optionId": "reject-once", "kind": "reject_once"},
+				},
+			},
+		})
+		// Also emit a malformed permission request (empty options) to exercise
+		// the early return path in handlePermissionRequest.
+		writeJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      103,
+			"method":  "session/request_permission",
+			"params": map[string]any{
+				"sessionId": "early-session",
+				"options":   []any{},
+			},
+		})
+		writeJSON(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"update": map[string]any{
+					"sessionUpdate": "agent_message_chunk",
+					"content":       map[string]any{"type": "text", "text": "early:"},
+				},
+			},
+		})
+		var (
+			pingErrCode int
+			gotPing     bool
+			permReply   string
+			gotPerm     bool
+			emptyReply  string
+			gotEmpty    bool
+			promptID    json.RawMessage
+		)
+		tryFinishPrompt := func() {
+			if len(promptID) == 0 || !gotPing || !gotPerm || !gotEmpty {
+				return
+			}
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content": map[string]any{
+							"type": "text",
+							"text": fmt.Sprintf("ping=%d;perm=%s;empty=%s", pingErrCode, permReply, emptyReply),
+						},
+					},
+				},
+			})
+			writeJSON(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      promptID,
+				"result":  map[string]any{"stopReason": "end_turn"},
+			})
+			promptID = nil
+		}
+		for scanner.Scan() {
+			var msg struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Result json.RawMessage `json:"result"`
+				Error  *struct {
+					Code int `json:"code"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &msg) != nil {
+				continue
+			}
+			if msg.Method == "" && len(msg.ID) > 0 {
+				switch string(msg.ID) {
+				case "101":
+					if msg.Error != nil {
+						pingErrCode = msg.Error.Code
+					}
+					gotPing = true
+					tryFinishPrompt()
+				case "102":
+					permReply = string(msg.Result)
+					gotPerm = true
+					tryFinishPrompt()
+				case "103":
+					emptyReply = string(msg.Result)
+					gotEmpty = true
+					tryFinishPrompt()
+				}
+				continue
+			}
+			switch msg.Method {
+			case "initialize":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "sess-startup-1"}})
+			case "session/set_config_option", "session/set_model":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}})
+			case "session/prompt":
+				promptID = append(json.RawMessage(nil), msg.ID...)
+				tryFinishPrompt()
+			}
+		}
+		return 0
+
+	case "quick-turn":
+		for scanner.Scan() {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &req) != nil {
+				continue
+			}
+			switch req.Method {
+			case "initialize":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"sessionId": "sess-quick-1"}})
+			case "session/prompt":
+				writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "quick-ok"},
+						},
+					},
+				})
+				writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			}
+		}
+		return 0
+	}
+	return 2
+}
 
 // TestBYORACPHelperProcess acts as a cross-platform fake ACP CLI binary when
 // invoked with GO_WANT_BYOR_ACP_HELPER=1 in unit tests.
@@ -350,22 +695,23 @@ func TestBYORACPRuntimeTurnExecution(t *testing.T) {
 	// Drive a real ACP turn through the low-level helper directly using inv.Args.
 	byor, _ := LookupBYORSpec("opencode")
 	workDir := t.TempDir()
-	proc, err := startBYORACPProcess(inv, byor, workDir, nil, nil)
-	if err != nil {
-		t.Fatalf("startBYORACPProcess: %v", err)
-	}
+	runCtx, runCancel := context.WithCancel(ctx)
 	turn := &byorACPTurn{
 		spec:    byor,
 		profile: Profile{Env: envMap},
 		runSpec: RunSpec{Dir: workDir, Model: "model-fast"},
-		runCtx:  ctx,
-		cancel:  func() {},
-		proc:    proc,
+		runCtx:  runCtx,
+		cancel:  runCancel,
 		events:  make(chan Event, 32),
 		outcome: make(chan Outcome, 1),
 		tools:   map[string]BackgroundTool{},
 	}
-	proc.conn.handle = turn.handleFrame
+	proc, err := startBYORACPProcess(inv, byor, workDir, turn.handleFrame, nil)
+	if err != nil {
+		runCancel()
+		t.Fatalf("startBYORACPProcess: %v", err)
+	}
+	turn.proc = proc
 	go turn.drive("hello opencode", []any{})
 
 	var text strings.Builder
@@ -375,13 +721,321 @@ func TestBYORACPRuntimeTurnExecution(t *testing.T) {
 		}
 	}
 	outcome := <-turn.outcome
-	if outcome.Status != statusCompleted {
-		t.Fatalf("outcome = %+v, want completed", outcome)
+	if outcome.Status != statusCompleted || !outcome.ExitConfirmed || outcome.ExitUnconfirmed {
+		t.Fatalf("outcome = %+v, want completed with confirmed exit", outcome)
 	}
 	if outcome.SessionID != "sess-byor-1" {
 		t.Fatalf("sessionID = %q, want sess-byor-1", outcome.SessionID)
 	}
 	if text.String() != "echo:hello opencode" || outcome.Output != "echo:hello opencode" {
 		t.Fatalf("output = %q / %q, want echo:hello opencode", text.String(), outcome.Output)
+	}
+}
+
+func byorFakeRuntime(t *testing.T, kind, mode string, extraEnv map[string]string, retainTemp func() (func() error, error)) Runtime {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test executable: %v", err)
+	}
+	env := map[string]string{
+		byorFakeEnv: mode,
+		"HOME":      t.TempDir(),
+	}
+	for k, v := range extraEnv {
+		env[k] = v
+	}
+	rt, err := Open(kind, Profile{
+		Program:           exe,
+		Env:               env,
+		RetainProcessTemp: retainTemp,
+	})
+	if err != nil {
+		t.Fatalf("Open(%s): %v", kind, err)
+	}
+	return rt
+}
+
+func TestBYORACPEmitCloseRaceNoPanic(t *testing.T) {
+	for range 200 {
+		runCtx, cancel := context.WithCancel(context.Background())
+		turn := &byorACPTurn{
+			runCtx: runCtx,
+			cancel: cancel,
+			events: make(chan Event, 1),
+		}
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 64 {
+					turn.emit(Event{Kind: EventText, Body: "chunk"})
+				}
+			}()
+		}
+		time.Sleep(time.Microsecond)
+		turn.cancel()
+		turn.closeEvents()
+		wg.Wait()
+	}
+}
+
+func TestBYORACPStreamingCancelRaceNoPanic(t *testing.T) {
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	cases := []struct {
+		name     string
+		drain    bool
+		extraEnv map[string]string
+	}{
+		{
+			name:  "draining_with_trailing_burst",
+			drain: true,
+			extraEnv: map[string]string{
+				"BYOR_FAKE_TRAILING_BURST": "1",
+			},
+		},
+		{
+			name:  "backpressured_undrained_with_trailing_burst",
+			drain: false,
+			extraEnv: map[string]string{
+				"BYOR_FAKE_TRAILING_BURST": "1",
+			},
+		},
+		{
+			name:  "signal_termination_while_flooding",
+			drain: true,
+			extraEnv: map[string]string{
+				"BYOR_FAKE_IGNORE_STDIN": "1",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			iterations := 3
+			if tc.extraEnv["BYOR_FAKE_IGNORE_STDIN"] == "1" {
+				iterations = 1
+			}
+			for i := range iterations {
+				rt := byorFakeRuntime(t, "opencode", "stream-flood", tc.extraEnv, nil)
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				run, err := rt.Start(ctx, "stream rapidly", RunSpec{Dir: t.TempDir()})
+				if err != nil {
+					cancel()
+					t.Fatalf("iter %d Start: %v", i, err)
+				}
+				var drainWG sync.WaitGroup
+				firstText := make(chan struct{}, 1)
+				if tc.drain {
+					drainWG.Add(1)
+					go func() {
+						defer drainWG.Done()
+						for ev := range run.Events {
+							if ev.Kind == EventText {
+								select {
+								case firstText <- struct{}{}:
+								default:
+								}
+							}
+						}
+					}()
+					select {
+					case <-firstText:
+					case <-time.After(5 * time.Second):
+						cancel()
+						t.Fatalf("iter %d timed out waiting for streamed text", i)
+					}
+					time.Sleep(time.Duration(rng.Intn(15)) * time.Millisecond)
+					cancel()
+					drainWG.Wait()
+				} else {
+					// Wait until the event channel actually buffers streamed chunks
+					// without draining it, then cancel under backpressure.
+					deadline := time.Now().Add(5 * time.Second)
+					for len(run.Events) < 16 && time.Now().Before(deadline) {
+						time.Sleep(2 * time.Millisecond)
+					}
+					time.Sleep(time.Duration(rng.Intn(15)) * time.Millisecond)
+					cancel()
+					for range run.Events {
+					}
+				}
+				outcome, ok := <-run.Outcome
+				if !ok {
+					t.Fatalf("iter %d outcome channel closed without value", i)
+				}
+				if outcome.Status != statusAborted && outcome.Status != statusFailed {
+					t.Fatalf("iter %d outcome = %+v, want aborted or failed after cancel", i, outcome)
+				}
+				if !outcome.ExitConfirmed || outcome.ExitUnconfirmed {
+					t.Fatalf("iter %d outcome = %+v, want confirmed exit", i, outcome)
+				}
+			}
+		})
+	}
+}
+
+func TestBYORACPStartupRPCNoTurnProcRace(t *testing.T) {
+	for i := range 5 {
+		rt := byorFakeRuntime(t, "opencode", "startup-rpc", nil, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		run, err := rt.Start(ctx, "startup race", RunSpec{Dir: t.TempDir()})
+		if err != nil {
+			cancel()
+			t.Fatalf("iter %d Start: %v", i, err)
+		}
+		var streamed strings.Builder
+		for ev := range run.Events {
+			if ev.Kind == EventText {
+				streamed.WriteString(ev.Body)
+			}
+		}
+		outcome, ok := <-run.Outcome
+		cancel()
+		if !ok {
+			t.Fatalf("iter %d outcome channel closed without value", i)
+		}
+		if outcome.Status != statusCompleted || !outcome.ExitConfirmed || outcome.ExitUnconfirmed {
+			t.Fatalf("iter %d outcome = %+v, want completed with confirmed exit", i, outcome)
+		}
+		if !strings.Contains(outcome.Output, "ping=-32601;") {
+			t.Fatalf("iter %d output = %q, want -32601 error response for early unknown RPC", i, outcome.Output)
+		}
+		if !strings.Contains(outcome.Output, `"reject-once"`) {
+			t.Fatalf("iter %d output = %q, want fail-closed reject-once response for early permission request", i, outcome.Output)
+		}
+		if !strings.Contains(outcome.Output, `;empty={"outcome":{"outcome":"cancelled"}}`) {
+			t.Fatalf("iter %d output = %q, want cancelled outcome for empty-options permission request", i, outcome.Output)
+		}
+		if streamed.String() != outcome.Output {
+			t.Fatalf("iter %d streamed=%q outcome=%q mismatch", i, streamed.String(), outcome.Output)
+		}
+	}
+}
+
+func TestBYORACPStopWaitsForConnClosed(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test executable: %v", err)
+	}
+	inv := NewInvocation(exe, nil).WithEnvironment(map[string]string{
+		byorFakeEnv:                "stream-flood",
+		"BYOR_FAKE_TRAILING_BURST": "1",
+		"HOME":                     t.TempDir(),
+	})
+	byor, _ := LookupBYORSpec("opencode")
+	var handled atomic.Int64
+	proc, err := startBYORACPProcess(inv, byor, t.TempDir(), func(_ *acpConn, frame acpFrame) {
+		if frame.Method == "session/update" {
+			handled.Add(1)
+		}
+	}, nil)
+	if err != nil {
+		t.Fatalf("startBYORACPProcess: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := acpInitialize(ctx, proc.conn); err != nil {
+		proc.stop()
+		t.Fatalf("acpInitialize: %v", err)
+	}
+	if _, err := proc.conn.call(ctx, "session/new", map[string]any{"cwd": t.TempDir(), "mcpServers": []any{}}); err != nil {
+		proc.stop()
+		t.Fatalf("session/new: %v", err)
+	}
+	// Fire prompt without waiting for reply so stream-flood starts emitting frames.
+	if _, _, err := proc.conn.sendRequest("session/prompt", map[string]any{
+		"sessionId": "sess-stream-1",
+		"prompt":    []any{map[string]any{"type": "text", "text": "go"}},
+	}); err != nil {
+		proc.stop()
+		t.Fatalf("sendRequest: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for handled.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if handled.Load() == 0 {
+		proc.stop()
+		t.Fatal("timed out waiting for streamed updates")
+	}
+	confirmed := proc.stop()
+	if !confirmed {
+		t.Fatal("proc.stop() = false, want confirmed exit")
+	}
+	if !acpDone(proc.conn.closed) {
+		t.Fatal("proc.conn.closed was still open after proc.stop() returned")
+	}
+}
+
+func TestBYORACPStopUnconfirmedPreservesOwnershipAndTemp(t *testing.T) {
+	var (
+		capturedMu  sync.Mutex
+		capturedCmd *exec.Cmd
+		checkCalls  atomic.Int32
+	)
+	check := func(cmd *exec.Cmd, _ time.Duration) bool {
+		checkCalls.Add(1)
+		capturedMu.Lock()
+		capturedCmd = cmd
+		capturedMu.Unlock()
+		return false
+	}
+	byorTreeCheck.Store(&check)
+	t.Cleanup(func() {
+		byorTreeCheck.Store(nil)
+		capturedMu.Lock()
+		cmd := capturedCmd
+		capturedMu.Unlock()
+		if cmd != nil {
+			process.Release(cmd)
+		}
+	})
+
+	tempDir := filepath.Join(t.TempDir(), "byor-retained")
+	if err := os.MkdirAll(tempDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var releaseCalled atomic.Bool
+	rt := byorFakeRuntime(t, "opencode", "quick-turn", nil, func() (func() error, error) {
+		return func() error {
+			releaseCalled.Store(true)
+			return os.RemoveAll(tempDir)
+		}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	run, err := rt.Start(ctx, "hello", RunSpec{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	for range run.Events {
+	}
+	outcome := <-run.Outcome
+	if outcome.Status != statusCompleted {
+		t.Fatalf("outcome = %+v, want completed", outcome)
+	}
+	if !outcome.ExitUnconfirmed || outcome.ExitConfirmed {
+		t.Fatalf("outcome = %+v, want ExitUnconfirmed=true ExitConfirmed=false", outcome)
+	}
+	if checkCalls.Load() < 2 {
+		t.Fatalf("byorTreeCheck called %d times, want >= 2 (initial probe + post-SIGKILL wait)", checkCalls.Load())
+	}
+	if releaseCalled.Load() {
+		t.Fatal("RetainProcessTemp release ran despite unconfirmed process-tree exit")
+	}
+	if _, err := os.Stat(tempDir); err != nil {
+		t.Fatalf("retained temp dir removed prematurely: %v", err)
+	}
+	capturedMu.Lock()
+	cmd := capturedCmd
+	capturedMu.Unlock()
+	if cmd == nil {
+		t.Fatal("expected byorTreeCheck to receive process cmd")
+	}
+	// process.WaitEmpty returns false when ownership has already been released,
+	// so returning true here proves process.Release was NOT called prematurely.
+	if !process.WaitEmpty(cmd, time.Second) {
+		t.Fatal("process ownership was released prematurely before tree cleanup was confirmed")
 	}
 }
