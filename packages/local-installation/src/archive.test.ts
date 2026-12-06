@@ -439,6 +439,91 @@ describe("extractArchiveFallback", () => {
     expect(await readdir(partialPass2Out)).toEqual([]);
   });
 
+  it("skips macOS AppleDouble tar metadata entries like ._. while still rejecting unsafe names and symlinks", async () => {
+    const buildTar = (
+      entries: Array<{
+        name: string;
+        content?: string;
+        typeflag?: string;
+        linkname?: string;
+      }>,
+    ): Buffer => {
+      const blocks: Buffer[] = [];
+      for (const entry of entries) {
+        const body = Buffer.from(entry.content ?? "", "utf8");
+        const header = Buffer.alloc(512, 0);
+        header.write(entry.name, 0, 100, "utf8");
+        header.write("0000644\0", 100, 8, "ascii");
+        header.write("0000000\0", 108, 8, "ascii");
+        header.write("0000000\0", 116, 8, "ascii");
+        header.write(
+          `${body.length.toString(8).padStart(11, "0")}\0`,
+          124,
+          12,
+          "ascii",
+        );
+        header.write("00000000000\0", 136, 12, "ascii");
+        header.fill(0x20, 148, 156);
+        header.write(entry.typeflag ?? "0", 156, 1, "ascii");
+        if (entry.linkname) {
+          header.write(entry.linkname, 157, 100, "utf8");
+        }
+        header.write("ustar\0", 257, 6, "ascii");
+        header.write("00", 263, 2, "ascii");
+        let sum = 0;
+        for (let i = 0; i < 512; i++) sum += header[i]!;
+        header.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+        blocks.push(header);
+        if (body.length > 0) {
+          blocks.push(body);
+          const rem = body.length % 512;
+          if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
+        }
+      }
+      blocks.push(Buffer.alloc(1024, 0));
+      return Buffer.concat(blocks);
+    };
+
+    const root = await scratch();
+
+    // 1. BSD tar on macOS emits regular AppleDouble entries `._.` and `nested/._ok.txt`.
+    // They must be skipped safely without failing extraction or writing metadata to disk.
+    const macTarZst = path.join(root, "macos-bundle.tar.zst");
+    await writeFile(
+      macTarZst,
+      zstdCompressSync(
+        buildTar([
+          { name: "._.", content: "appledouble-root" },
+          { name: "./nested/._ok.txt", content: "appledouble-file" },
+          { name: "./nested/ok.txt", content: "clean-payload" },
+        ]),
+      ),
+    );
+    const out = path.join(root, "out");
+    await mkdir(out, { recursive: true });
+    await extractArchiveFallback(macTarZst, out, { strip: 0 });
+    expect(await readFile(path.join(out, "nested", "ok.txt"), "utf8")).toBe(
+      "clean-payload",
+    );
+    expect(await readdir(out)).toEqual(["nested"]);
+    expect(await readdir(path.join(out, "nested"))).toEqual(["ok.txt"]);
+
+    // 2. Non-AppleDouble trailing-dot files and AppleDouble-named symlinks must still be rejected.
+    for (const [label, entry] of [
+      ["trailing-dot", { name: "evil.", content: "bad" }],
+      ["appledouble-symlink", { name: "._.", typeflag: "2", linkname: "ok" }],
+      ["windows-reserved", { name: "CON.txt", content: "bad" }],
+    ] as const) {
+      const badPath = path.join(root, `${label}.tar.zst`);
+      await writeFile(badPath, zstdCompressSync(buildTar([entry])));
+      const badOut = path.join(root, `out-${label}`);
+      await mkdir(badOut, { recursive: true });
+      await expect(extractArchiveFallback(badPath, badOut)).rejects.toThrow(
+        /Unsafe tar archive entry rejected/,
+      );
+    }
+  });
+
   it("rejects unsupported archive extensions", async () => {
     const root = await scratch();
     const file = path.join(root, "bundle.7z");
