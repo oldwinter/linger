@@ -3,7 +3,10 @@ package connectoringress
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"runtime"
 	"strings"
@@ -94,6 +97,161 @@ func TestShutdownUnblocksLongPollAndActiveWSAndIsIdempotent(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("long-poll did not unblock on Service.Shutdown")
+	}
+}
+
+func TestBeginShutdownUnblocksLongPollBeforeHTTPServerShutdown(t *testing.T) {
+	clock := &fakeClock{now: time.Unix(1_750_000_000, 0).UTC()}
+	key := []byte("test_begin_shutdown_key_32_bytes")
+	svc, err := New(Options{
+		HostAuthKey:   key,
+		Now:           clock.Now,
+		DeliveryLease: 5 * time.Second,
+		MaxPollWait:   25 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	mux := http.NewServeMux()
+	svc.Register(mux)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpServer := &http.Server{Handler: mux}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = httpServer.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Shutdown(ctx)
+		_ = httpServer.Close()
+		<-serveDone
+	})
+
+	baseURL := "http://" + ln.Addr().String()
+	wsURL := "ws://" + ln.Addr().String() + "/v1/connectors/hosts/"
+	hostID := "host_begin_shutdown_01"
+	tok := DeriveHostToken(key, hostID)
+
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport}
+
+	// Start a 25s long-poll request against the real http.Server.
+	type pollRes struct {
+		status int
+		count  int
+		err    error
+	}
+	pollDone := make(chan pollRes, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, baseURL+"/v1/connectors/hosts/"+hostID+"/poll?wait_ms=25000&limit=10", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, reqErr := client.Do(req)
+		if reqErr != nil {
+			pollDone <- pollRes{err: reqErr}
+			return
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Envelopes []Envelope `json:"envelopes"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&body)
+		pollDone <- pollRes{status: resp.StatusCode, count: len(body.Envelopes), err: decErr}
+	}()
+
+	// Connect an active outbound WebSocket tunnel.
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL+hostID+"/ws", http.Header{
+		"Authorization": []string{"Bearer " + tok},
+	})
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	defer conn.Close()
+	awaitWSReady(t, conn)
+
+	// Deterministically wait until the long-poll handler is parked in select.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		svc.mu.Lock()
+		pollers := 0
+		if h := svc.hosts[hostID]; h != nil {
+			pollers = h.pollers
+		}
+		svc.mu.Unlock()
+		if pollers > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for long-poll registration")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Concurrent BeginShutdown calls must be idempotent and unblock long-polls immediately.
+	var beginWG sync.WaitGroup
+	for range 2 {
+		beginWG.Add(1)
+		go func() {
+			defer beginWG.Done()
+			svc.BeginShutdown()
+		}()
+	}
+	beginWG.Wait()
+
+	// http.Server.Shutdown must complete promptly without waiting for the 25s long-poll.
+	httpShutCtx, cancelHTTP := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelHTTP()
+	start := time.Now()
+	if err := httpServer.Shutdown(httpShutCtx); err != nil {
+		t.Fatalf("httpServer.Shutdown failed after BeginShutdown: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("httpServer.Shutdown took %v after BeginShutdown, want < 1s", elapsed)
+	}
+
+	select {
+	case res := <-pollDone:
+		if res.err != nil || res.status != http.StatusOK || res.count != 0 {
+			t.Fatalf("unexpected long-poll result after BeginShutdown: %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("long-poll did not return after BeginShutdown")
+	}
+
+	// Existing hijacked WS tunnel stays open until Shutdown drains it with CloseGoingAway.
+	awaitWSReady(t, conn)
+	wsClosed := make(chan error, 1)
+	go func() {
+		for {
+			if _, _, readErr := conn.ReadMessage(); readErr != nil {
+				wsClosed <- readErr
+				return
+			}
+		}
+	}()
+
+	wsShutCtx, cancelWS := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelWS()
+	if err := svc.Shutdown(wsShutCtx); err != nil {
+		t.Fatalf("Shutdown after BeginShutdown failed: %v", err)
+	}
+	select {
+	case readErr := <-wsClosed:
+		var closeErr *websocket.CloseError
+		if !errors.As(readErr, &closeErr) || closeErr.Code != websocket.CloseGoingAway {
+			t.Fatalf("expected websocket.CloseGoingAway (1001), got %v", readErr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("active WS tunnel did not receive CloseGoingAway on Shutdown")
 	}
 }
 
