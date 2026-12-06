@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
@@ -35,13 +36,37 @@ type HerdrReport struct {
 // ErrUnknownComputer means the reporting Computer is not an enrolled one.
 var ErrUnknownComputer = errors.New("local computer is not enrolled")
 
+// validHerdrTargetToken trims and validates a herdr pane ID or herdr-core
+// terminal address so untrusted identifiers cannot inject newlines, CLI flags,
+// path traversal, or shell/XML metacharacters into post-fence prompt commands.
+func validHerdrTargetToken(raw string) (string, bool) {
+	token := strings.TrimSpace(raw)
+	if token == "" || !utf8.ValidString(token) || utf8.RuneCountInString(token) > 256 {
+		return "", false
+	}
+	if strings.HasPrefix(token, "-") || strings.HasPrefix(token, "/") || strings.HasSuffix(token, "/") {
+		return "", false
+	}
+	if hasControlOrSpace(token) || strings.ContainsAny(token, "\\;|&$`'\"()<>") {
+		return "", false
+	}
+	for _, segment := range strings.Split(token, "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return "", false
+		}
+	}
+	return token, true
+}
+
 // EnqueueHerdrEvent queues a herdr report as a proactive event of the
 // Computer's owner, taken from TeamHub's own record. A pane state is one
 // matter state, so a repeated report is judged once.
 func (s *Service) EnqueueHerdrEvent(ctx context.Context, report HerdrReport) error {
-	if report.Kind != HerdrAgentBlocked && report.Kind != HerdrAgentFinished || strings.TrimSpace(report.PaneID) == "" || report.StateChangeSeq < 0 {
+	paneID, validPane := validHerdrTargetToken(report.PaneID)
+	if report.Kind != HerdrAgentBlocked && report.Kind != HerdrAgentFinished || !validPane || report.StateChangeSeq < 0 {
 		return ErrInvalidEvent
 	}
+	report.PaneID = paneID
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -66,22 +91,27 @@ func (s *Service) EnqueueHerdrEvent(ctx context.Context, report HerdrReport) err
 // therefore carries herdr's state counter; pane IDs are per herdr server, so
 // it carries the Computer too.
 func HerdrEvent(tenantID, ownerActorID string, report HerdrReport) Event {
+	paneID := strings.TrimSpace(report.PaneID)
 	what := "A coding agent is waiting for an answer"
 	if report.Kind == HerdrAgentFinished {
 		what = "A coding agent finished its work"
 	}
 	summary := summaryLines(
-		[2]string{"What", what}, [2]string{"Agent", report.Agent}, [2]string{"Agent name", report.Name},
-		[2]string{"Directory", report.Cwd}, [2]string{"Title", report.Title}, [2]string{"Pane", report.PaneID},
-		[2]string{"Last lines of the pane", report.Tail},
+		[2]string{"What", what},
+		[2]string{"Agent", truncateRunes(strings.TrimSpace(report.Agent), 120)},
+		[2]string{"Agent name", truncateRunes(strings.TrimSpace(report.Name), 200)},
+		[2]string{"Directory", truncateRunes(strings.TrimSpace(report.Cwd), 2048)},
+		[2]string{"Title", truncateRunes(strings.TrimSpace(report.Title), 500)},
+		[2]string{"Pane", truncateRunes(paneID, 256)},
+		[2]string{"Last lines of the pane", truncateTailRunes(report.Tail, 8000)},
 	)
 	state := strconv.FormatInt(report.StateChangeSeq, 10)
 	return Event{
 		ComputerID: report.ComputerID, TenantID: tenantID, OwnerActorID: ownerActorID,
-		Source: SourceHerdr, Kind: report.Kind, ExternalID: herdrExternalID(report.ComputerID, report.PaneID, report.StateChangeSeq),
+		Source: SourceHerdr, Kind: report.Kind, ExternalID: herdrExternalID(report.ComputerID, paneID, report.StateChangeSeq),
 		State: state, Summary: summary,
-		Actor: &EventActor{Kind: EventActorSystem, DisplayName: report.Agent},
-		Herdr: &HerdrPane{PaneID: report.PaneID, StateChangeSeq: report.StateChangeSeq},
+		Actor: &EventActor{Kind: EventActorSystem, DisplayName: truncateRunes(strings.TrimSpace(report.Agent), 120)},
+		Herdr: &HerdrPane{PaneID: paneID, StateChangeSeq: report.StateChangeSeq},
 	}
 }
 
@@ -111,7 +141,7 @@ func (s *Service) HerdrAskable(ctx context.Context, owner Owner, computerID, pan
 	state := strconv.FormatInt(stateChangeSeq, 10)
 	matter := eventMatter(SourceHerdr, herdrExternalID(computerID, paneID, stateChangeSeq), state)
 	queries := store.New(s.pool)
-	now := s.now()
+	now := s.clockNow()
 	for _, day := range []time.Time{Day(now), Day(now.Add(-24 * time.Hour))} {
 		reminded, err := queries.GetProactiveSignalReminded(ctx, store.GetProactiveSignalRemindedParams{
 			TenantID: owner.TenantID, OwnerActorID: owner.ActorID, Source: "event", SourceKey: SourceKey("event", matter, day),

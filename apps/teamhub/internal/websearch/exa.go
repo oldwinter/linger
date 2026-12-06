@@ -46,11 +46,14 @@ func (p *providers) exaSearch(ctx context.Context, key string, request Request) 
 	if json.Unmarshal(a.body, &decoded) != nil {
 		return Outcome{}, &Failure{Code: CodeProviderUnavailable}
 	}
-	results := make([]Result, 0, len(decoded.Results))
+	results := make([]Result, 0, min(len(decoded.Results), request.Limit))
 	for _, item := range decoded.Results {
+		if len(results) >= request.Limit {
+			break
+		}
 		results = appendResult(results, item.Title, item.URL, strings.Join(item.Highlights, " "), item.PublishedDate)
 	}
-	return Outcome{Results: limitResults(results, request.Limit)}, nil
+	return Outcome{Results: results}, nil
 }
 
 // exaContents reads one page as Markdown with its links kept. Exa reports a

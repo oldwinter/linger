@@ -9,6 +9,8 @@ package websearch
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,6 +19,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -347,6 +350,9 @@ func (s *Service) keys(ctx context.Context) (keyring, error) {
 	ring := keyring{}
 	for _, row := range rows {
 		b := Backend(row.Backend)
+		if !KeyBackend(b) {
+			continue
+		}
 		saved := savedKey{sealed: row.ApiKeyCiphertext, state: row.State, row: row}
 		opened, openErr := []byte(nil), ErrStorageMissing
 		if s.box != nil {
@@ -364,6 +370,7 @@ func (s *Service) keys(ctx context.Context) (keyring, error) {
 			s.warnUnreadable(b, row.ApiKeyCiphertext)
 		} else {
 			saved.key = string(opened)
+			clear(opened)
 		}
 		ring[b] = saved
 	}
@@ -371,10 +378,11 @@ func (s *Service) keys(ctx context.Context) (keyring, error) {
 }
 
 func (s *Service) warnUnreadable(b Backend, sealed []byte) {
-	if s.box == nil {
+	if s.box == nil || !KeyBackend(b) {
 		return
 	}
-	digest := string(sealed)
+	sum := sha256.Sum256(sealed)
+	digest := hex.EncodeToString(sum[:])
 	s.mu.Lock()
 	logged := s.unreadable[b] == digest
 	s.unreadable[b] = digest
@@ -436,6 +444,12 @@ func (s *Service) List(ctx context.Context, withQuota bool) (List, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() {
+				if recover() != nil {
+					views[i].Quota = Quota{From: "unavailable", Reason: "provider_unavailable"}
+					s.logger.Error("web_search.quota_panic", "backend", string(b))
+				}
+			}()
 			views[i].Quota = s.providers.quota(quotaCtx, b, ring[b].key)
 		}()
 	}
@@ -451,7 +465,8 @@ func (s *Service) List(ctx context.Context, withQuota bool) (List, error) {
 func (s *Service) view(ring keyring, b Backend) BackendView {
 	def := definitions[b]
 	view := BackendView{
-		ID: b, Name: def.name, Description: def.description, Tier: TierKey, Commands: def.commands, Filters: def.filters,
+		ID: b, Name: def.name, Description: def.description, Tier: TierKey,
+		Commands: slices.Clone(def.commands), Filters: slices.Clone(def.filters),
 		MaxLimit: def.maxLimit, MaxSites: def.maxSites, Keyless: def.keyless, OfficialKeyCheck: def.officialCheck,
 		FreeTier: def.freeTier, KeyURL: def.keyURL, Status: ring.status(b), KeyState: "none",
 		Quota: Quota{From: "unavailable", Reason: "no_key"},
@@ -519,8 +534,8 @@ func (s *Service) Backend(ctx context.Context, b Backend) (BackendView, error) {
 
 func validKey(key string) (string, bool) {
 	key = strings.TrimSpace(key)
-	return key, key != "" && len(key) <= MaxKeyBytes && strings.IndexFunc(key, unicode.IsSpace) < 0 &&
-		strings.IndexFunc(key, unicode.IsControl) < 0
+	return key, key != "" && len(key) <= MaxKeyBytes && utf8.ValidString(key) &&
+		strings.IndexFunc(key, unicode.IsSpace) < 0 && strings.IndexFunc(key, unicode.IsControl) < 0
 }
 
 // SaveKey checks key with the provider's official endpoint when it has one,
@@ -579,6 +594,19 @@ func (s *Service) SaveReplayed(ctx context.Context, b Backend, key string, reque
 		return Replay{}, ErrStorageMissing
 	}
 	request.Backend = b
+	if request.Command == CommandOpen && b == Brave {
+		request.Query = strings.TrimSpace(request.Query)
+		request.URL = strings.TrimSpace(request.URL)
+		if request.Query != "" || request.Limit != 0 || request.Recency != "" || len(request.Sites) > 0 || !webURL(request.URL) {
+			return Replay{}, ErrInvalid
+		}
+	} else {
+		var normErr error
+		request, normErr = Normalize(request)
+		if normErr != nil {
+			return Replay{}, normErr
+		}
+	}
 	outcome, observed, err := s.providers.run(ctx, b, key, request)
 	var failure *Failure
 	state := "verified"
@@ -675,7 +703,8 @@ func Normalize(request Request) (Request, error) {
 	request.URL = strings.TrimSpace(request.URL)
 	switch request.Command {
 	case CommandSearch:
-		if request.Query == "" || len([]rune(request.Query)) > MaxQueryRunes || request.URL != "" ||
+		if request.Query == "" || !utf8.ValidString(request.Query) || hasDisallowedQueryControl(request.Query) ||
+			utf8.RuneCountInString(request.Query) > MaxQueryRunes || request.URL != "" ||
 			request.Backend != "" && !SearchBackend(request.Backend) || request.Limit < 0 || request.Limit > MaxLimit ||
 			len(request.Sites) > 10 {
 			return Request{}, ErrInvalid
@@ -688,12 +717,16 @@ func Normalize(request Request) (Request, error) {
 		default:
 			return Request{}, ErrInvalid
 		}
-		for i, site := range request.Sites {
-			site = strings.ToLower(strings.TrimSpace(site))
-			if !validHost(site) || slices.Contains(request.Sites[:i], site) {
-				return Request{}, ErrInvalid
+		if len(request.Sites) > 0 {
+			sites := make([]string, len(request.Sites))
+			for i, site := range request.Sites {
+				site = strings.ToLower(strings.TrimSpace(site))
+				if !validHost(site) || slices.Contains(sites[:i], site) {
+					return Request{}, ErrInvalid
+				}
+				sites[i] = site
 			}
-			request.Sites[i] = site
+			request.Sites = sites
 		}
 	case CommandOpen:
 		if request.Query != "" || request.Limit != 0 || request.Recency != "" || len(request.Sites) > 0 ||
@@ -704,6 +737,12 @@ func Normalize(request Request) (Request, error) {
 		return Request{}, ErrInvalid
 	}
 	return request, nil
+}
+
+func hasDisallowedQueryControl(value string) bool {
+	return strings.IndexFunc(value, func(r rune) bool {
+		return unicode.IsControl(r) && !unicode.IsSpace(r)
+	}) >= 0
 }
 
 // supports refuses, before any call, a request the backend cannot honor.
@@ -725,6 +764,10 @@ func supports(b Backend, request Request) bool {
 // TeamHub's order; there is no fallback to another backend after a failure.
 // A key failure names the backend the card should show.
 func (s *Service) Run(ctx context.Context, request Request) (Outcome, error) {
+	request, err := Normalize(request)
+	if err != nil {
+		return Outcome{}, err
+	}
 	ring, err := s.keys(ctx)
 	if err != nil {
 		return Outcome{}, err

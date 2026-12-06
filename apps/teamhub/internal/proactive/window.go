@@ -3,17 +3,30 @@ package proactive
 import (
 	"context"
 	"errors"
+	"math"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
+	"github.com/simplexai-labs/linger/secguard-go/fence"
 )
 
 // WindowSize is how many ordinary messages of an AnotherMe direct Room the
 // Agent's proactive review judges at once.
 const WindowSize = 20
+
+const (
+	maxWakeBodyRunes    = 20000
+	maxPlanItemRunes    = 1000
+	maxPlanDueTextRunes = 200
+)
+
+var planDelimiterTagPattern = regexp.MustCompile(`(?i)<\s*/?\s*(items|part-1)\b[^<>\r\n]*>?`)
 
 // ErrNotAnotherMeRoom means the Agent is not the active AnotherMe of the Room.
 var ErrNotAnotherMeRoom = errors.New("not an active AnotherMe direct Room")
@@ -105,6 +118,9 @@ func (s *Service) NextWindow(ctx context.Context, agentManagementID, roomID stri
 
 // FinishWindow marks the window starting at judgedCount as judged.
 func (s *Service) FinishWindow(ctx context.Context, agentManagementID, roomID string, judgedCount int64) error {
+	if judgedCount < 0 || judgedCount > math.MaxInt64-WindowSize {
+		return ErrInvalidEvent
+	}
 	queries := store.New(s.pool)
 	if _, err := s.anotherMeRoom(ctx, queries, agentManagementID, roomID); err != nil {
 		return err
@@ -121,7 +137,7 @@ func (s *Service) FinishWindow(ctx context.Context, agentManagementID, roomID st
 // QueueWake queues a hidden wake for the AnotherMe, spoken by its Human. It
 // goes out once the Room has been quiet for three minutes.
 func (s *Service) QueueWake(ctx context.Context, agentManagementID, roomID, body string) error {
-	if strings.TrimSpace(body) == "" {
+	if strings.TrimSpace(body) == "" || !utf8.ValidString(body) || strings.ContainsRune(body, 0) || utf8.RuneCountInString(body) > maxWakeBodyRunes {
 		return ErrInvalidEvent
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -188,25 +204,7 @@ func (s *Service) QueuePlanWake(ctx context.Context, owner Owner, itemIDs []stri
 		return err
 	}
 	rules := guideline.JudgeRules().Rules
-	lines := []string{reminder.Prompt(reminder.NightlyPlan, nil), "<part-1>"}
-	for _, rule := range rules {
-		lines = append(lines, "- "+rule)
-	}
-	if len(rules) == 0 {
-		lines = append(lines, "(none learned yet)")
-	}
-	lines = append(lines, "</part-1>", "<items>")
-	for _, item := range items {
-		line := "- " + item.ID + " (" + item.Kind + ") " + item.Content
-		if item.DueAt.Valid {
-			line += "; due: " + item.DueAt.Time.In(time.Local).Format("2006-01-02 15:04 -07:00")
-		}
-		if item.DueText.Valid {
-			line += "; due text: " + item.DueText.String
-		}
-		lines = append(lines, line)
-	}
-	lines = append(lines, "</items>", reminder.Prompt(reminder.Arranging, nil))
+	lines := formatPlanWakeLines(rules, items)
 	if err := reminder.EnqueueTx(ctx, tx, reminder.Wake{
 		Source: reminder.SourcePlan, TenantID: owner.TenantID, RoomID: chat.RoomID.String, Author: human, Agent: agent,
 		Body: strings.Join(lines, "\n"),
@@ -214,6 +212,56 @@ func (s *Service) QueuePlanWake(ctx context.Context, owner Owner, itemIDs []stri
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+func formatPlanWakeLines(rules []string, items []store.ListOpenTrackingItemsByIDRow) []string {
+	lines := []string{reminder.Prompt(reminder.NightlyPlan, nil), "<part-1>"}
+	for _, rule := range rules {
+		lines = append(lines, "- "+sanitizePlanLine(rule, maxRuleRunes))
+	}
+	if len(rules) == 0 {
+		lines = append(lines, "(none learned yet)")
+	}
+	lines = append(lines, "</part-1>", "<items>")
+	for _, item := range items {
+		line := "- " + sanitizePlanLine(item.ID, 128) + " (" + sanitizePlanLine(item.Kind, 64) + ") " + sanitizePlanLine(item.Content, maxPlanItemRunes)
+		if item.DueAt.Valid {
+			line += "; due: " + item.DueAt.Time.In(time.Local).Format("2006-01-02 15:04 -07:00")
+		}
+		if item.DueText.Valid {
+			line += "; due text: " + sanitizePlanLine(item.DueText.String, maxPlanDueTextRunes)
+		}
+		lines = append(lines, line)
+	}
+	lines = append(lines, "</items>", reminder.Prompt(reminder.Arranging, nil))
+	return lines
+}
+
+// sanitizePlanLine flattens newlines/control characters, neutralizes reserved
+// prompt and plan delimiter tags (<part-1>, <items>, etc.), and caps rune count
+// so untrusted Tracking Items cannot break out of the <items> fence.
+func sanitizePlanLine(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for _, r := range trimmed {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case unicode.IsControl(r):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	cleaned := fence.NeutralizeTags(strings.TrimSpace(b.String()))
+	cleaned = planDelimiterTagPattern.ReplaceAllStringFunc(cleaned, func(match string) string {
+		return strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(match)
+	})
+	return truncateRunes(cleaned, maxRunes)
 }
 
 func (s *Service) anotherMeRoom(ctx context.Context, queries *store.Queries, agentManagementID, roomID string) (store.GetAnotherMeRoomForAgentRow, error) {

@@ -12,6 +12,9 @@ import (
 // AnotherMe one listener Routine, so its new events reach proactive
 // judgement.
 func (s *Service) SweepListeners(ctx context.Context) error {
+	if s == nil || s.pool == nil {
+		return errors.New("proactive service pool is unavailable")
+	}
 	missing, err := store.New(s.pool).ListAnotherMeConnectionsWithoutListener(ctx, store.ListAnotherMeConnectionsWithoutListenerParams{
 		Providers: ListenerProviders(), RoutineKeyPrefix: ListenerRoutineKey + ":",
 	})
