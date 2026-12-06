@@ -2,7 +2,9 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { AutoHeight } from "./auto-height";
 import { Button } from "./button";
+import { ColorPalette } from "./color-palette";
 import { FormFeedback } from "./form-feedback";
 import { SettingsGroup, SettingsRow, SettingsRowText } from "./settings-group";
 import { UnderlineTabs } from "./underline-tabs";
@@ -154,5 +156,113 @@ describe("UI primitives", () => {
     const footer = screen.getByText("Helpful footer note.");
     expect(footer).toHaveClass("text-xs", "leading-4");
     expect(footer.className).not.toContain("leading-[18px]");
+  });
+
+  it("cleans up ColorPalette drag listeners on unmount, lostpointercapture, and disabled transitions", () => {
+    const onChange = vi.fn();
+    const view = render(
+      <ColorPalette aria-label="Accent" onChange={onChange} value="#9F56F2" />,
+    );
+    const field = screen.getByRole("slider", {
+      name: /saturation and brightness/i,
+    });
+    vi.spyOn(field, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 100, 100),
+    );
+    const addSpy = vi.spyOn(field, "addEventListener");
+    const removeSpy = vi.spyOn(field, "removeEventListener");
+
+    fireEvent.pointerDown(field, { clientX: 50, clientY: 50, pointerId: 1 });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(addSpy).toHaveBeenCalledWith("pointermove", expect.any(Function));
+
+    // Unmounting mid-drag removes every attached pointer listener.
+    view.unmount();
+    for (const type of [
+      "pointermove",
+      "pointerup",
+      "pointercancel",
+      "lostpointercapture",
+    ]) {
+      expect(removeSpy).toHaveBeenCalledWith(type, expect.any(Function));
+    }
+
+    onChange.mockClear();
+    const { rerender } = render(
+      <ColorPalette aria-label="Accent" onChange={onChange} value="#9F56F2" />,
+    );
+    const activeField = screen.getByRole("slider", {
+      name: /saturation and brightness/i,
+    });
+    vi.spyOn(activeField, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 100, 100),
+    );
+    fireEvent.pointerDown(activeField, {
+      clientX: 25,
+      clientY: 25,
+      pointerId: 2,
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    fireEvent(activeField, new Event("lostpointercapture"));
+    fireEvent.pointerMove(activeField, {
+      clientX: 75,
+      clientY: 75,
+      pointerId: 2,
+    });
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    // Becoming disabled mid-drag cleans up listeners and ignores keyboard nudges.
+    fireEvent.pointerDown(activeField, {
+      clientX: 40,
+      clientY: 40,
+      pointerId: 3,
+    });
+    expect(onChange).toHaveBeenCalledTimes(2);
+    rerender(
+      <ColorPalette
+        aria-label="Accent"
+        disabled
+        onChange={onChange}
+        value="#9F56F2"
+      />,
+    );
+    fireEvent.pointerMove(activeField, {
+      clientX: 80,
+      clientY: 80,
+      pointerId: 3,
+    });
+    fireEvent.keyDown(activeField, { key: "ArrowRight" });
+    expect(onChange).toHaveBeenCalledTimes(2);
+  });
+
+  it("cancels AutoHeight appear animation frame on unmount and avoids redundant cancelAnimationFrame when appear is false", () => {
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockReturnValue(42);
+    const cancelSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation(() => {});
+    try {
+      const staticView = render(
+        <AutoHeight>
+          <div>Static</div>
+        </AutoHeight>,
+      );
+      staticView.unmount();
+      expect(rafSpy).not.toHaveBeenCalled();
+      expect(cancelSpy).not.toHaveBeenCalled();
+
+      const appearView = render(
+        <AutoHeight appear>
+          <div>Animated</div>
+        </AutoHeight>,
+      );
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+      appearView.unmount();
+      expect(cancelSpy).toHaveBeenCalledExactlyOnceWith(42);
+    } finally {
+      rafSpy.mockRestore();
+      cancelSpy.mockRestore();
+    }
   });
 });

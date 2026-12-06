@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { defineGlobalProperty } from "@/test/global-properties";
 
@@ -542,5 +543,135 @@ describe("ActionMenu", () => {
     // Clicking an openOnHover trigger toggles the menu closed.
     fireEvent.click(trigger);
     expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("focuses menu items and keyboard-opened submenus deterministically without requestAnimationFrame", async () => {
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation(() => 1);
+    try {
+      render(
+        <ActionMenu
+          items={[
+            {
+              children: [
+                { label: "Disabled", disabled: true },
+                { label: "md" },
+              ],
+              label: "New File",
+            },
+            { label: "Rename" },
+          ]}
+          label="Create"
+        />,
+      );
+
+      const trigger = screen.getByRole("button", { name: "Create" });
+      fireEvent.click(trigger);
+
+      const newFile = screen.getByRole("menuitem", { name: "New File" });
+      expect(newFile).toHaveFocus();
+
+      fireEvent.keyDown(newFile, { key: "ArrowRight" });
+      const submenu = await screen.findByRole("menu", { name: "New File" });
+      expect(
+        within(submenu).getByRole("menuitem", { name: "md" }),
+      ).toHaveFocus();
+
+      fireEvent.keyDown(submenu, { key: "ArrowLeft" });
+      expect(newFile).toHaveFocus();
+      fireEvent.keyDown(screen.getByRole("menu", { name: "Create" }), {
+        key: "Escape",
+      });
+      expect(trigger).toHaveFocus();
+      expect(rafSpy).not.toHaveBeenCalled();
+    } finally {
+      rafSpy.mockRestore();
+    }
+  });
+
+  it("cancels pending hover-close timers on close/reopen and clears stale submenus on outside dismissal", () => {
+    vi.useFakeTimers();
+    try {
+      const hoverView = render(
+        <ActionMenu
+          items={[{ label: "Open Agent Info" }]}
+          label="Agent"
+          openOnHover
+        />,
+      );
+      const trigger = screen.getByRole("button", { name: "Agent" });
+      fireEvent.pointerEnter(trigger, { pointerType: "mouse" });
+      expect(screen.getByRole("menu", { name: "Agent" })).toBeVisible();
+
+      fireEvent.pointerLeave(trigger, { pointerType: "mouse" });
+      act(() => {
+        vi.advanceTimersByTime(50);
+      });
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(screen.queryByRole("menu", { name: "Agent" })).toBeNull();
+
+      // Reopen before the old 150ms hover-close timer would have elapsed.
+      fireEvent.pointerEnter(trigger, { pointerType: "mouse" });
+      act(() => {
+        vi.advanceTimersByTime(200);
+      });
+      expect(screen.getByRole("menu", { name: "Agent" })).toBeVisible();
+      hoverView.unmount();
+
+      render(
+        <ActionMenu
+          items={[
+            { children: [{ label: "Archive" }], label: "More" },
+            { label: "Rename" },
+          ]}
+          label="Row actions"
+        />,
+      );
+      const rowTrigger = screen.getByRole("button", { name: "Row actions" });
+      fireEvent.click(rowTrigger);
+      fireEvent.click(screen.getByRole("menuitem", { name: "More" }));
+      expect(screen.getByRole("menu", { name: "More" })).toBeVisible();
+
+      fireEvent.pointerDown(document.body, { button: 0, pointerId: 1 });
+      fireEvent.pointerUp(document.body, { button: 0, pointerId: 1 });
+      expect(screen.queryByRole("menu")).toBeNull();
+
+      fireEvent.click(rowTrigger);
+      expect(screen.getByRole("menu", { name: "Row actions" })).toBeVisible();
+      expect(screen.queryByRole("menu", { name: "More" })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves keyboard-navigated menuitem focus across unrelated parent rerenders", () => {
+    function RerenderMenuHarness() {
+      const [tick, setTick] = useState(0);
+      return (
+        <div>
+          <button onClick={() => setTick((n) => n + 1)} type="button">
+            Tick {tick}
+          </button>
+          <ActionMenu
+            items={[{ label: "First" }, { label: "Second" }]}
+            label="Items"
+          />
+        </div>
+      );
+    }
+
+    render(<RerenderMenuHarness />);
+    fireEvent.click(screen.getByRole("button", { name: "Items" }));
+    const menu = screen.getByRole("menu", { name: "Items" });
+    const first = within(menu).getByRole("menuitem", { name: "First" });
+    const second = within(menu).getByRole("menuitem", { name: "Second" });
+    expect(first).toHaveFocus();
+
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(second).toHaveFocus();
+
+    fireEvent.click(screen.getByRole("button", { name: "Tick 0" }));
+    expect(second).toHaveFocus();
   });
 });
