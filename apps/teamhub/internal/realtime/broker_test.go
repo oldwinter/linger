@@ -367,3 +367,154 @@ func TestBrokerHighConcurrencySubscribePublishDrainClose(t *testing.T) {
 		t.Fatalf("expected all closed subscriptions cleaned up, got topics=%d", remaining)
 	}
 }
+
+func TestBrokerHumanEventsTenantShardingIsolatesTenants(t *testing.T) {
+	broker := NewBroker(8)
+	broker.SetRoomTenantLookup(func(roomID string) (string, bool) {
+		if roomID == "room_a" {
+			return "tenant_a", true
+		}
+		return "", false
+	})
+	subA := broker.Subscribe(HumanEventsTenantTopic("tenant_a"))
+	defer subA.Close()
+	subB := broker.Subscribe(HumanEventsTenantTopic("tenant_b"))
+	defer subB.Close()
+
+	// Tenant invalidation routes exclusively to that Tenant's sharded topic.
+	broker.Publish(Event{Topic: "tenant:tenant_a", Kind: "invalidate.document", ResourceID: "doc_1"})
+	select {
+	case ev := <-subA.Events():
+		if ev.Topic != "tenant:tenant_a" || ev.ResourceID != "doc_1" {
+			t.Fatalf("subA event=%+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tenant_a subscriber did not receive tenant_a invalidation")
+	}
+	select {
+	case ev := <-subB.Events():
+		t.Fatalf("tenant_b subscriber received tenant_a invalidation: %+v", ev)
+	default:
+	}
+
+	// Cached room.event routes exclusively to its owning Tenant.
+	broker.Publish(Event{Topic: "room:room_a", Kind: "room.event", ResourceID: "evt_1", Sequence: 1})
+	select {
+	case ev := <-subA.Events():
+		if ev.Topic != "room:room_a" || ev.Sequence != 1 {
+			t.Fatalf("subA room event=%+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tenant_a subscriber did not receive cached room_a event")
+	}
+	select {
+	case ev := <-subB.Events():
+		t.Fatalf("tenant_b subscriber received cached room_a event: %+v", ev)
+	default:
+	}
+
+	// Explicit TenantID on room.event also routes exclusively to that Tenant.
+	broker.Publish(Event{Topic: "room:room_explicit", Kind: "room.event", ResourceID: "evt_2", Sequence: 2, TenantID: "tenant_a"})
+	select {
+	case ev := <-subA.Events():
+		if ev.Topic != "room:room_explicit" {
+			t.Fatalf("subA explicit room event=%+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tenant_a subscriber did not receive explicit-tenant room event")
+	}
+	select {
+	case ev := <-subB.Events():
+		t.Fatalf("tenant_b subscriber received explicit-tenant room event: %+v", ev)
+	default:
+	}
+
+	// Uncached room.event broadcasts to all active tenant topics so the first
+	// event of a newly created Room is never missed.
+	broker.Publish(Event{Topic: "room:room_uncached", Kind: "room.event", ResourceID: "evt_3", Sequence: 1})
+	for name, sub := range map[string]*Subscription{"tenant_a": subA, "tenant_b": subB} {
+		select {
+		case ev := <-sub.Events():
+			if ev.Topic != "room:room_uncached" {
+				t.Fatalf("%s event=%+v", name, ev)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s did not receive uncached room event", name)
+		}
+	}
+}
+
+func TestBrokerHumanEventsTenantSlowSubscriberCollapsesToReconcile(t *testing.T) {
+	broker := NewBroker(2)
+	sub := broker.Subscribe(HumanEventsTenantTopic("tenant_a"))
+	defer sub.Close()
+	for seq := int64(1); seq <= 6; seq++ {
+		broker.Publish(Event{Topic: "tenant:tenant_a", Kind: "invalidate.room", ResourceID: "room_1", Sequence: seq})
+	}
+	select {
+	case <-sub.Done():
+		t.Fatal("slow tenant human-events subscriber was disconnected")
+	default:
+	}
+	burst := sub.Drain(<-sub.Events())
+	reconciles := 0
+	for _, ev := range burst {
+		if ev.Kind == ReconcileKind {
+			reconciles++
+		}
+	}
+	if reconciles != 1 || len(burst) > 2 {
+		t.Fatalf("burst=%+v want 1 reconcile and len<=2", burst)
+	}
+}
+
+func TestBrokerSessionRevokedTopicDeliversAndIgnoresPublishAll(t *testing.T) {
+	broker := NewBroker(2)
+	tokenSub := broker.Subscribe(SessionTokenRevokedTopic("deadbeef"))
+	defer tokenSub.Close()
+	accountSub := broker.Subscribe(SessionAccountRevokedTopic("acct_1"))
+	defer accountSub.Close()
+	humanSub := broker.Subscribe(HumanEventsTenantTopic("tenant_a"))
+	defer humanSub.Close()
+
+	// LISTEN reconnects must not spuriously trigger session revocation checks.
+	broker.PublishAll()
+	select {
+	case ev := <-humanSub.Events():
+		if ev.Kind != ReconcileKind {
+			t.Fatalf("humanSub event=%+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("humanSub did not receive PublishAll reconcile")
+	}
+	for name, sub := range map[string]*Subscription{"token": tokenSub, "account": accountSub} {
+		select {
+		case ev := <-sub.Events():
+			t.Fatalf("%s received unexpected PublishAll event=%+v", name, ev)
+		default:
+		}
+	}
+
+	// Publishing multiple revocations never disconnects or leaks to human topics.
+	for range 5 {
+		broker.Publish(Event{Topic: SessionTokenRevokedTopic("deadbeef"), Kind: SessionRevokedKind})
+	}
+	select {
+	case <-tokenSub.Done():
+		t.Fatal("session revocation subscription closed on overflow")
+	default:
+	}
+	select {
+	case ev := <-tokenSub.Events():
+		if ev.Kind != SessionRevokedKind {
+			t.Fatalf("tokenSub event=%+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tokenSub did not receive revocation event")
+	}
+	select {
+	case ev := <-humanSub.Events():
+		t.Fatalf("humanSub received leaked revocation event=%+v", ev)
+	default:
+	}
+}

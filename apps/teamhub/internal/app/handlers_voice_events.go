@@ -3,13 +3,13 @@ package app
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voice"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
@@ -63,29 +63,22 @@ func (a *App) streamVoiceEvents(c *gin.Context) {
 	if a.writeVoiceMediaError(c, "open voice events", err) {
 		return
 	}
+	sessionWatch := a.watchSessionRevocation(principal.Token, principal.Session.AccountID)
+	defer sessionWatch.Close()
+	tokenRevokedCh, accountRevokedCh := sessionWatch.Channels()
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache, no-transform")
 	c.Header("Connection", "keep-alive")
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
-	response := http.NewResponseController(c.Writer)
-	defer func() { _ = response.SetWriteDeadline(time.Time{}) }()
+	writer, ok := a.newSSEWriter(c)
+	if !ok {
+		a.internalError(c, "stream voice events", errors.New("response writer does not support flushing"))
+		return
+	}
+	defer writer.Close()
 	write := func(name, id string, value any) bool {
-		data, marshalErr := json.Marshal(value)
-		if marshalErr != nil {
-			return false
-		}
-		_ = response.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if id != "" {
-			if _, err := fmt.Fprintf(c.Writer, "id: %s\n", id); err != nil {
-				return false
-			}
-		}
-		if _, err := fmt.Fprintf(c.Writer, "event: %s\ndata: %s\n\n", name, data); err != nil {
-			return false
-		}
-		c.Writer.Flush()
-		return c.Request.Context().Err() == nil
+		return writer.writeEvent(name, id, value)
 	}
 	revoked := func(err error) bool {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -211,7 +204,7 @@ func (a *App) streamVoiceEvents(c *gin.Context) {
 			// Revalidate the login session and membership, and recover
 			// notifications missed during a listener outage: the snapshot
 			// sends only what changed, the partial only when it moved.
-			if !a.ensureStreamSession(c, c.Writer, principal.Token) {
+			if !a.ensureStreamSession(c, writer, principal.Token) {
 				return
 			}
 			partialAt, stateErr := a.voice.VoiceStreamState(c.Request.Context(), store.GetVoiceStreamStateParams{
@@ -234,8 +227,20 @@ func (a *App) streamVoiceEvents(c *gin.Context) {
 			if !write("voice.ready", "", struct{}{}) {
 				return
 			}
+		case ev, ok := <-tokenRevokedCh:
+			if !ok || ev.Kind == realtime.SessionRevokedKind {
+				if !a.ensureStreamSession(c, writer, principal.Token) {
+					return
+				}
+			}
+		case ev, ok := <-accountRevokedCh:
+			if !ok || ev.Kind == realtime.SessionRevokedKind {
+				if !a.ensureStreamSession(c, writer, principal.Token) {
+					return
+				}
+			}
 		case <-expiry.C:
-			if !a.resetStreamSessionExpiry(c, c.Writer, principal.Token, expiry) {
+			if !a.resetStreamSessionExpiry(c, writer, principal.Token, expiry) {
 				return
 			}
 		}

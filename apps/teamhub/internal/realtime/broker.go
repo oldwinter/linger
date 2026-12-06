@@ -15,6 +15,9 @@ type Event struct {
 	Sequence   int64
 	Revision   int64
 	ContextKey string
+	// TenantID optionally names the Tenant that owns a room.event wake so the
+	// Broker can route it directly to that Tenant's sharded browser topic.
+	TenantID string
 }
 
 const (
@@ -24,22 +27,48 @@ const (
 	// AgentInboxWakeTopic is service-only. Payloads name a Context and what
 	// changed for it; the Agent Service reads the work itself.
 	AgentInboxWakeTopic = "agent-inbox:all"
-	// HumanEventsTopic feeds every browser /v0/events stream of this process:
+	// HumanEventsTopic feeds global browser /v0/events subscribers:
 	// each committed Room Event wake and each Tenant invalidation hint, with
 	// its original Topic. Streams authorize what they forward.
 	HumanEventsTopic = "human-events:all"
+	// HumanEventsTenantTopicPrefix prefixes each Tenant-sharded browser
+	// /v0/events topic so cross-Tenant traffic does not wake unrelated tabs.
+	HumanEventsTenantTopicPrefix = "human-events:tenant:"
+	// SessionRevokedTopicPrefix prefixes in-process session revocation wakes.
+	SessionRevokedTopicPrefix = "session-revoked:"
+	// SessionRevokedKind tells active streams that a session may have been
+	// revoked and must be revalidated immediately.
+	SessionRevokedKind = "session.revoked"
 )
+
+// HumanEventsTenantTopic returns the Tenant-sharded browser /v0/events topic.
+func HumanEventsTenantTopic(tenantID string) string {
+	return HumanEventsTenantTopicPrefix + tenantID
+}
+
+// SessionTokenRevokedTopic returns the in-process revocation topic for one
+// session token's hex-encoded SHA-256 digest.
+func SessionTokenRevokedTopic(tokenDigestHex string) string {
+	return SessionRevokedTopicPrefix + "token:" + tokenDigestHex
+}
+
+// SessionAccountRevokedTopic returns the in-process revocation topic for an
+// Account whose sessions were revoked (for example, on password change).
+func SessionAccountRevokedTopic(accountID string) string {
+	return SessionRevokedTopicPrefix + "account:" + accountID
+}
 
 // Broker broadcasts non-persisted wake-up hints to in-process Topic subscribers. Hints come only from Listener
 // commit notifications, and each committed row is delivered at most once.
 // Publishing must not wait for slow subscribers; after a normal Topic disconnect, SSE cursors and PostgreSQL restore state,
 // and Agent Inbox hints collapse into a bounded reread hint when the queue is full.
 type Broker struct {
-	mu            sync.Mutex
-	queueCapacity int
-	nextID        uint64
-	topics        map[string]map[uint64]*Subscription
-	workWakes     map[string]func(reconnect bool)
+	mu               sync.Mutex
+	queueCapacity    int
+	nextID           uint64
+	topics           map[string]map[uint64]*Subscription
+	workWakes        map[string]func(reconnect bool)
+	roomTenantLookup func(roomID string) (string, bool)
 }
 
 // Subscription provides a Topic's wake-up queue and an independent lifecycle signal.
@@ -74,6 +103,15 @@ func (b *Broker) SetWorkWake(topic string, wake func(reconnect bool)) {
 	b.workWakes[topic] = wake
 }
 
+// SetRoomTenantLookup configures an in-memory, non-blocking Room-to-Tenant
+// lookup used to route room.event wakes to a single Tenant's sharded browser
+// topic instead of fanning out to every Tenant. lookup must not block or do I/O.
+func (b *Broker) SetRoomTenantLookup(lookup func(roomID string) (string, bool)) {
+	b.mu.Lock()
+	b.roomTenantLookup = lookup
+	b.mu.Unlock()
+}
+
 // Subscribe registers an in-process subscription to the given Topic.
 func (b *Broker) Subscribe(topic string) *Subscription {
 	b.mu.Lock()
@@ -94,13 +132,28 @@ func (b *Broker) Subscribe(topic string) *Subscription {
 func (b *Broker) Publish(event Event) {
 	b.mu.Lock()
 	wake, work := b.workWakes[event.Topic]
+	roomLookup := b.roomTenantLookup
 	b.mu.Unlock()
 	if work {
 		wake(false)
 		return
 	}
 	b.publishDirect(event)
-	if humanEvent(event) {
+	if hint, ok := InvalidationFromEvent(event); ok {
+		b.publishTo(HumanEventsTenantTopic(hint.TenantID), event)
+		b.publishTo(HumanEventsTopic, event)
+		return
+	}
+	if roomID, ok := roomEventRoomID(event); ok {
+		tenantID := event.TenantID
+		if tenantID == "" && roomLookup != nil {
+			tenantID, _ = roomLookup(roomID)
+		}
+		if tenantID != "" {
+			b.publishTo(HumanEventsTenantTopic(tenantID), event)
+		} else {
+			b.publishToPrefix(HumanEventsTenantTopicPrefix, event)
+		}
 		b.publishTo(HumanEventsTopic, event)
 	}
 }
@@ -113,6 +166,9 @@ func (b *Broker) PublishAll() {
 	wakes := slices.Collect(maps.Values(b.workWakes))
 	for topic, subscriptions := range b.topics {
 		if _, work := b.workWakes[topic]; work {
+			continue
+		}
+		if strings.HasPrefix(topic, SessionRevokedTopicPrefix) {
 			continue
 		}
 		for id, subscription := range subscriptions {
@@ -131,14 +187,12 @@ func (b *Broker) PublishAll() {
 	}
 }
 
-// humanEvent selects what browsers follow: committed Room Events and Tenant
-// invalidation hints. Draft and voice wakes keep their own streams.
-func humanEvent(event Event) bool {
-	if strings.HasPrefix(event.Topic, "room:") {
-		return event.Kind == "room.event" && event.Sequence > 0
+func roomEventRoomID(event Event) (string, bool) {
+	roomID, found := strings.CutPrefix(event.Topic, "room:")
+	if !found || roomID == "" || event.Kind != "room.event" || event.Sequence <= 0 {
+		return "", false
 	}
-	_, hint := InvalidationFromEvent(event)
-	return hint
+	return roomID, true
 }
 
 func (b *Broker) publishDirect(event Event) {
@@ -149,14 +203,32 @@ func (b *Broker) publishDirect(event Event) {
 func (b *Broker) publishTo(topic string, event Event) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for id, subscription := range b.topics[topic] {
+	b.publishToLocked(topic, event)
+}
+
+func (b *Broker) publishToPrefix(prefix string, event Event) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for topic := range b.topics {
+		if strings.HasPrefix(topic, prefix) {
+			b.publishToLocked(topic, event)
+		}
+	}
+}
+
+func (b *Broker) publishToLocked(topic string, event Event) {
+	subscriptions := b.topics[topic]
+	if len(subscriptions) == 0 {
+		return
+	}
+	for id, subscription := range subscriptions {
 		if !subscription.enqueueLocked(event) {
 			// A full queue means the subscriber cannot keep up. Disconnecting it protects the publish path, and the client replays from its last cursor.
 			subscription.closeLocked()
-			delete(b.topics[topic], id)
+			delete(subscriptions, id)
 		}
 	}
-	if len(b.topics[topic]) == 0 {
+	if len(subscriptions) == 0 {
 		delete(b.topics, topic)
 	}
 }
@@ -166,8 +238,15 @@ func (s *Subscription) enqueueLocked(event Event) bool {
 		s.coalesceInboxWakeLocked(event)
 		return true
 	}
-	if s.topic == HumanEventsTopic {
+	if s.topic == HumanEventsTopic || strings.HasPrefix(s.topic, HumanEventsTenantTopicPrefix) {
 		s.collapseWhenFullLocked(event)
+		return true
+	}
+	if strings.HasPrefix(s.topic, SessionRevokedTopicPrefix) {
+		select {
+		case s.events <- event:
+		default:
+		}
 		return true
 	}
 	select {

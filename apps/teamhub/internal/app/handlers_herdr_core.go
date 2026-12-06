@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -26,6 +27,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentruntimestate"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/ids"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/proactive"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/realtime"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/roomagent"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	api "github.com/simplexai-labs/linger/contracts-go/nodeservicesinternal"
@@ -35,14 +37,18 @@ import (
 )
 
 const (
-	herdrCoreAttachDomain      = "herdr-core-attach-v1"
-	herdrCoreAttachTokenTTL    = 60 * time.Second
-	herdrCoreAttachWSPath      = "/v1/herdr-core/attach"
-	herdrCoreMaxPutBodyBytes   = 16 << 20
-	herdrCoreMaxWSFrameBytes   = 2 << 20
-	herdrCoreWSWriteTimeout    = 15 * time.Second
-	herdrCoreOpCacheTTL        = 15 * time.Minute
-	herdrCoreOpCacheMaxEntries = 1024
+	herdrCoreAttachDomain           = "herdr-core-attach-v1"
+	herdrCoreAttachTokenTTL         = 60 * time.Second
+	herdrCoreAttachWSPath           = "/v1/herdr-core/attach"
+	herdrCoreMaxPutBodyBytes        = 16 << 20
+	herdrCoreMaxWSFrameBytes        = 2 << 20
+	herdrCoreWSWriteTimeout         = 15 * time.Second
+	herdrCoreWSPingInterval         = 20 * time.Second
+	herdrCoreWSReadTimeout          = 60 * time.Second
+	herdrCoreWSSessionCheckInterval = 30 * time.Second
+	herdrCoreWSCloseGraceTimeout    = 250 * time.Millisecond
+	herdrCoreOpCacheTTL             = 15 * time.Minute
+	herdrCoreOpCacheMaxEntries      = 1024
 )
 
 // HerdrCoreAttachTokenClaims matches Node Services' verified attach token shape.
@@ -224,11 +230,11 @@ func (a *App) herdrCoreComputerOwner(c *gin.Context) (tenantID, ownerActorID, co
 		a.writeError(c, http.StatusUnauthorized, "UNAUTHENTICATED", "Active session is required")
 		return "", "", "", false
 	}
-	if a.agentRuntimeState == nil {
+	if a.agentRuntimeState == nil && a.localComputerGetter == nil {
 		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Local Computers are unavailable")
 		return "", "", "", false
 	}
-	computer, err := a.agentRuntimeState.GetLocalComputer(c.Request.Context(), computerID)
+	computer, err := a.getLocalComputerForStream(c.Request.Context(), computerID)
 	switch {
 	case errors.Is(err, agentruntimestate.ErrNotFound), errors.Is(err, agentruntimestate.ErrInvalid),
 		err == nil && computer.Owner.TenantID != tenantID:
@@ -1020,6 +1026,14 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 		a.writeError(c, http.StatusServiceUnavailable, "HERDR_CORE_UNAVAILABLE", "Node Services PTY relay is unavailable")
 		return
 	}
+	if !a.trackActiveStream() {
+		a.writeError(c, http.StatusServiceUnavailable, "DRAINING", "service is draining")
+		return
+	}
+	defer a.untrackActiveStream()
+	streamCtx, cancelStream := a.streamContext(c.Request.Context())
+	defer cancelStream()
+	principal := currentPrincipal(c)
 	claims := HerdrCoreAttachTokenClaims{
 		V:            1,
 		SessionID:    ids.New("hcs"),
@@ -1048,7 +1062,7 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 	upstreamHeaders := http.Header{
 		"Authorization": []string{"Bearer " + token},
 	}
-	upstreamConn, upstreamResp, err := dialer.DialContext(c.Request.Context(), upstreamURL, upstreamHeaders)
+	upstreamConn, upstreamResp, err := dialer.DialContext(streamCtx, upstreamURL, upstreamHeaders)
 	if err != nil {
 		if upstreamResp != nil {
 			_ = upstreamResp.Body.Close()
@@ -1077,7 +1091,10 @@ func (a *App) attachHerdrCoreTerminal(c *gin.Context) {
 	}
 	defer func() { _ = clientConn.Close() }()
 
-	proxyWebSockets(c.Request.Context(), clientConn, upstreamConn)
+	sessionWatch := a.watchSessionRevocation(principal.Token, principal.Session.AccountID)
+	defer sessionWatch.Close()
+
+	proxyWebSocketsWithOptions(streamCtx, clientConn, upstreamConn, a.herdrCoreWSOptions(principal, sessionWatch))
 }
 
 func (a *App) allowHerdrCoreWSOrigin(r *http.Request) bool {
@@ -1222,50 +1239,165 @@ func herdrCoreAttachUpstreamURL(nodeServicesBaseURL string) (string, error) {
 	return parsed.String(), nil
 }
 
+type wsProxyOptions struct {
+	pingInterval         time.Duration
+	readTimeout          time.Duration
+	writeTimeout         time.Duration
+	closeGraceTimeout    time.Duration
+	sessionCheckInterval time.Duration
+	sessionExpiresAt     time.Time
+	checkSession         func(context.Context) (time.Time, bool, error)
+	sessionRevoked       *sessionRevocationWatch
+}
+
+func (o wsProxyOptions) withDefaults() wsProxyOptions {
+	if o.pingInterval <= 0 {
+		o.pingInterval = herdrCoreWSPingInterval
+	}
+	if o.readTimeout <= 0 {
+		o.readTimeout = herdrCoreWSReadTimeout
+	}
+	if o.writeTimeout <= 0 {
+		o.writeTimeout = herdrCoreWSWriteTimeout
+	}
+	if o.closeGraceTimeout <= 0 {
+		o.closeGraceTimeout = herdrCoreWSCloseGraceTimeout
+	}
+	if o.sessionCheckInterval <= 0 {
+		o.sessionCheckInterval = herdrCoreWSSessionCheckInterval
+	}
+	return o
+}
+
+func (a *App) herdrCoreWSOptions(p principal, watch *sessionRevocationWatch) wsProxyOptions {
+	var opts wsProxyOptions
+	if a != nil && a.herdrCoreWSOptionsOverride != nil {
+		opts = *a.herdrCoreWSOptionsOverride
+	}
+	if opts.sessionExpiresAt.IsZero() && p.Session.ExpiresAt.Valid {
+		opts.sessionExpiresAt = p.Session.ExpiresAt.Time
+	}
+	if opts.sessionRevoked == nil {
+		opts.sessionRevoked = watch
+	}
+	if opts.checkSession == nil && a != nil && (a.sessions != nil || a.streamSessionChecker != nil) && len(p.Token) > 0 {
+		token := p.Token
+		opts.checkSession = func(checkCtx context.Context) (time.Time, bool, error) {
+			session, err := a.activeStreamSession(checkCtx, token)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return time.Time{}, false, nil
+			}
+			if err != nil {
+				if checkCtx.Err() == nil && (a.streamsDone == nil || a.streamsDone.Err() == nil) {
+					a.logger.Error("herdr_core_ws_session.lookup_failed", "error", err)
+				}
+				return time.Time{}, false, err
+			}
+			return session.ExpiresAt.Time, true, nil
+		}
+	}
+	return opts
+}
+
 // proxyWebSockets pumps binary and text frames bidirectionally between client
 // and upstream Node Services relay until either side closes or ctx ends.
 func proxyWebSockets(ctx context.Context, clientConn, upstreamConn *websocket.Conn) {
-	clientConn.SetReadLimit(herdrCoreMaxWSFrameBytes)
-	upstreamConn.SetReadLimit(herdrCoreMaxWSFrameBytes)
+	proxyWebSocketsWithOptions(ctx, clientConn, upstreamConn, wsProxyOptions{})
+}
 
-	ctx, cancel := context.WithCancel(ctx)
+func proxyWebSocketsWithOptions(ctx context.Context, clientConn, upstreamConn *websocket.Conn, opts wsProxyOptions) {
+	opts = opts.withDefaults()
+
+	configureConn := func(conn *websocket.Conn) {
+		conn.SetReadLimit(herdrCoreMaxWSFrameBytes)
+		_ = conn.SetReadDeadline(time.Now().Add(opts.readTimeout))
+		conn.SetPongHandler(func(string) error {
+			return conn.SetReadDeadline(time.Now().Add(opts.readTimeout))
+		})
+		conn.SetPingHandler(func(appData string) error {
+			_ = conn.SetReadDeadline(time.Now().Add(opts.readTimeout))
+			return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(opts.writeTimeout))
+		})
+	}
+	configureConn(clientConn)
+	configureConn(upstreamConn)
+
+	proxyCtx, cancelProxy := context.WithCancel(ctx)
+	var closeNoticeOnce sync.Once
+	var closeCode atomic.Int32
+	var closeReason atomic.Value
+	setCloseNotice := func(code int, reason string) {
+		closeNoticeOnce.Do(func() {
+			closeCode.Store(int32(code))
+			closeReason.Store(reason)
+		})
+	}
+	markPeerClosed := func() {
+		closeNoticeOnce.Do(func() {})
+	}
+
 	closerDone := make(chan struct{})
 	go func() {
 		defer close(closerDone)
-		<-ctx.Done()
+		<-proxyCtx.Done()
+		code := int(closeCode.Load())
+		reason, _ := closeReason.Load().(string)
+		if code == 0 && ctx.Err() != nil {
+			code = websocket.CloseGoingAway
+			reason = "server shutting down"
+		}
+		if code != 0 {
+			frame := websocket.FormatCloseMessage(code, reason)
+			deadline := time.Now().Add(opts.closeGraceTimeout)
+			var closeWG sync.WaitGroup
+			closeWG.Add(2)
+			go func() {
+				defer closeWG.Done()
+				_ = clientConn.WriteControl(websocket.CloseMessage, frame, deadline)
+			}()
+			go func() {
+				defer closeWG.Done()
+				_ = upstreamConn.WriteControl(websocket.CloseMessage, frame, deadline)
+			}()
+			closeWG.Wait()
+		}
 		_ = clientConn.Close()
 		_ = upstreamConn.Close()
 	}()
 	defer func() {
-		cancel()
+		cancelProxy()
 		<-closerDone
 	}()
 
 	var wg sync.WaitGroup
 	pump := func(dst, src *websocket.Conn) {
 		defer wg.Done()
-		defer cancel()
+		defer cancelProxy()
 		for {
 			msgType, payload, err := src.ReadMessage()
 			if err != nil {
-				closeCode := websocket.CloseNormalClosure
-				closeReason := ""
-				var closeErr *websocket.CloseError
-				if errors.As(err, &closeErr) && closeErr.Code >= 1000 && closeErr.Code != 1005 && closeErr.Code != 1006 {
-					closeCode = closeErr.Code
-					closeReason = closeErr.Text
+				if proxyCtx.Err() == nil {
+					markPeerClosed()
+					peerCode := websocket.CloseNormalClosure
+					peerReason := ""
+					var closeErr *websocket.CloseError
+					if errors.As(err, &closeErr) && closeErr.Code >= 1000 && closeErr.Code != 1005 && closeErr.Code != 1006 {
+						peerCode = closeErr.Code
+						peerReason = closeErr.Text
+					}
+					_ = dst.WriteControl(
+						websocket.CloseMessage,
+						websocket.FormatCloseMessage(peerCode, peerReason),
+						time.Now().Add(min(opts.writeTimeout, 2*time.Second)),
+					)
 				}
-				_ = dst.WriteControl(
-					websocket.CloseMessage,
-					websocket.FormatCloseMessage(closeCode, closeReason),
-					time.Now().Add(2*time.Second),
-				)
 				return
 			}
+			_ = src.SetReadDeadline(time.Now().Add(opts.readTimeout))
 			if msgType != websocket.BinaryMessage && msgType != websocket.TextMessage {
 				continue
 			}
-			if err := dst.SetWriteDeadline(time.Now().Add(herdrCoreWSWriteTimeout)); err != nil {
+			if err := dst.SetWriteDeadline(time.Now().Add(opts.writeTimeout)); err != nil {
 				return
 			}
 			if err := dst.WriteMessage(msgType, payload); err != nil {
@@ -1274,9 +1406,92 @@ func proxyWebSockets(ctx context.Context, clientConn, upstreamConn *websocket.Co
 		}
 	}
 
-	wg.Add(2)
+	wg.Add(3)
 	go pump(upstreamConn, clientConn)
 	go pump(clientConn, upstreamConn)
+	go func() {
+		defer wg.Done()
+		pingTicker := time.NewTicker(opts.pingInterval)
+		defer pingTicker.Stop()
+
+		var sessionTicker *time.Ticker
+		var sessionTickCh <-chan time.Time
+		if opts.checkSession != nil && opts.sessionCheckInterval > 0 {
+			sessionTicker = time.NewTicker(opts.sessionCheckInterval)
+			defer sessionTicker.Stop()
+			sessionTickCh = sessionTicker.C
+		}
+
+		var expiryTimer *time.Timer
+		var expiryCh <-chan time.Time
+		if opts.checkSession != nil && !opts.sessionExpiresAt.IsZero() {
+			expiryTimer = time.NewTimer(max(time.Millisecond, time.Until(opts.sessionExpiresAt)))
+			defer expiryTimer.Stop()
+			expiryCh = expiryTimer.C
+		}
+
+		tokenRevokedCh, accountRevokedCh := opts.sessionRevoked.Channels()
+		verifySession := func() bool {
+			if opts.checkSession == nil {
+				return true
+			}
+			checkCtx, checkCancel := context.WithTimeout(proxyCtx, min(opts.writeTimeout, 5*time.Second))
+			newExpiry, valid, err := opts.checkSession(checkCtx)
+			checkCancel()
+			if err != nil || !valid {
+				setCloseNotice(websocket.ClosePolicyViolation, "session expired")
+				cancelProxy()
+				return false
+			}
+			if expiryTimer != nil && !newExpiry.IsZero() {
+				if !expiryTimer.Stop() {
+					select {
+					case <-expiryTimer.C:
+					default:
+					}
+				}
+				expiryTimer.Reset(max(time.Millisecond, time.Until(newExpiry)))
+			}
+			return true
+		}
+
+		for {
+			select {
+			case <-proxyCtx.Done():
+				return
+			case <-pingTicker.C:
+				deadline := time.Now().Add(opts.writeTimeout)
+				if err := clientConn.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
+					cancelProxy()
+					return
+				}
+				if err := upstreamConn.WriteControl(websocket.PingMessage, nil, deadline); err != nil {
+					cancelProxy()
+					return
+				}
+			case <-sessionTickCh:
+				if !verifySession() {
+					return
+				}
+			case <-expiryCh:
+				if !verifySession() {
+					return
+				}
+			case ev, ok := <-tokenRevokedCh:
+				if !ok || ev.Kind == realtime.SessionRevokedKind {
+					if !verifySession() {
+						return
+					}
+				}
+			case ev, ok := <-accountRevokedCh:
+				if !ok || ev.Kind == realtime.SessionRevokedKind {
+					if !verifySession() {
+						return
+					}
+				}
+			}
+		}
+	}()
 	wg.Wait()
 }
 

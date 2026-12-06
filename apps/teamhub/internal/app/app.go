@@ -95,39 +95,50 @@ const skillPackageProbeRetryMax = 10 * time.Minute
 // App aggregates the Human API, PostgreSQL, Artifact Storage, the SSE Broker, and the optional Room Agent worker.
 // Callers must call Close before the process exits, so long-lived connections and background workers stop before the connection pool closes.
 type App struct {
-	draining                  atomic.Bool
-	closeOnce                 sync.Once
-	closeDone                 chan struct{}
-	cfg                       config.Config
-	pool                      *pgxpool.Pool
-	queries                   *store.Queries
-	handler                   http.Handler
-	logger                    *slog.Logger
-	broker                    *realtime.Broker
-	roomPresence              roomPresenceThrottle
-	realtimeListener          *realtime.Listener
-	streamsDone               context.Context
-	stopStreams               context.CancelFunc
-	workerContext             context.Context
-	stopWorkers               context.CancelFunc
-	workerStartMu             sync.Mutex
-	workerWG                  sync.WaitGroup
-	writeFencePollInterval    time.Duration
-	riverClient               *river.Client[pgx.Tx]
-	artifacts                 artifactstore.ObjectStore
-	documentPreviews          *document.PreviewService
-	documentRuntime           *roomdocument.HTTPRuntime
-	documentTextNormalizer    documenttext.Normalizer
-	wikiDispatch              *document.WikiRefreshDispatcher
-	personalInsightsGenerate  bool
-	signingKey                []byte
-	agentManagement           roomagent.AgentManagement
-	localComputers            roomagent.LocalComputerManagement
-	settleBrowserConnections  func(ctx context.Context, tenantID, ownerActorID, computerID string) error
-	browserPairingWatchMu     sync.Mutex
-	browserPairingWatchSeq    uint64
-	browserPairingWatchCancel map[string]browserPairingWatchEntry
-	voiceMedia                voicemedia.Plane
+	draining                        atomic.Bool
+	closeOnce                       sync.Once
+	closeDone                       chan struct{}
+	cfg                             config.Config
+	pool                            *pgxpool.Pool
+	queries                         *store.Queries
+	handler                         http.Handler
+	logger                          *slog.Logger
+	broker                          *realtime.Broker
+	roomPresence                    roomPresenceThrottle
+	realtimeListener                *realtime.Listener
+	streamsDone                     context.Context
+	stopStreams                     context.CancelFunc
+	activeStreamsMu                 sync.Mutex
+	streamsStopped                  bool
+	activeStreamsWG                 sync.WaitGroup
+	roomTenants                     roomTenantCache
+	sseWriteTimeoutOverride         time.Duration
+	systemTelemetryIntervalOverride time.Duration
+	herdrCoreWSOptionsOverride      *wsProxyOptions
+	streamSessionChecker            func(context.Context, []byte) (store.GetActiveSessionRow, error)
+	roomTenantsLookup               func(context.Context, []string) (map[string]string, error)
+	localComputerGetter             func(context.Context, string) (agentruntimestate.LocalComputer, error)
+	liveReplyRoomGetter             func(context.Context, string) (string, error)
+	workerContext                   context.Context
+	stopWorkers                     context.CancelFunc
+	workerStartMu                   sync.Mutex
+	workerWG                        sync.WaitGroup
+	writeFencePollInterval          time.Duration
+	riverClient                     *river.Client[pgx.Tx]
+	artifacts                       artifactstore.ObjectStore
+	documentPreviews                *document.PreviewService
+	documentRuntime                 *roomdocument.HTTPRuntime
+	documentTextNormalizer          documenttext.Normalizer
+	wikiDispatch                    *document.WikiRefreshDispatcher
+	personalInsightsGenerate        bool
+	signingKey                      []byte
+	agentManagement                 roomagent.AgentManagement
+	localComputers                  roomagent.LocalComputerManagement
+	settleBrowserConnections        func(ctx context.Context, tenantID, ownerActorID, computerID string) error
+	browserPairingWatchMu           sync.Mutex
+	browserPairingWatchSeq          uint64
+	browserPairingWatchCancel       map[string]browserPairingWatchEntry
+	voiceMedia                      voicemedia.Plane
 	// voiceKeys resolves the Soniox and xAI keys at each use.
 	voiceKeys        *voicekey.Service
 	voiceLocalASRURL string
@@ -544,7 +555,7 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 	}
 	workerContext, stopWorkers := context.WithCancel(context.Background())
 	queries := store.New(pool)
-	return &App{
+	application := &App{
 		cfg: cfg, pool: pool, queries: queries, logger: slog.Default(),
 		broker: broker, streamsDone: streamsDone, stopStreams: stopStreams,
 		workerContext: workerContext, stopWorkers: stopWorkers,
@@ -560,6 +571,8 @@ func newApp(cfg config.Config, deps Deps, pool *pgxpool.Pool, signingKey []byte,
 		benchmarkHandler:       benchmark.NewHandler(benchmark.NewService(benchmark.NewPostgresRepository(queries))),
 		localAiLab:             localailab.NewService(queries),
 	}
+	broker.SetRoomTenantLookup(application.roomTenants.Lookup)
+	return application
 }
 
 // registerFeatures builds every domain feature in dependency order; a
@@ -1084,8 +1097,32 @@ func newDatabasePoolConfig(cfg config.Config, tracer pgx.QueryTracer) (*pgxpool.
 // Handler returns the HTTP handler with the public routes and authentication middleware.
 func (a *App) Handler() http.Handler { return a.handler }
 
-// StopStreams actively closes existing SSE and Voice Stream connections, but keeps the database and background workers running for the graceful shutdown phase.
-func (a *App) StopStreams() { a.stopStreams() }
+// StopStreams actively closes existing SSE, Voice Stream, and WebSocket proxy
+// connections, but keeps the database and background workers running for the
+// graceful shutdown phase.
+func (a *App) StopStreams() {
+	a.activeStreamsMu.Lock()
+	a.streamsStopped = true
+	stop := a.stopStreams
+	a.activeStreamsMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
+func (a *App) trackActiveStream() bool {
+	a.activeStreamsMu.Lock()
+	defer a.activeStreamsMu.Unlock()
+	if a.streamsStopped || (a.streamsDone != nil && a.streamsDone.Err() != nil) {
+		return false
+	}
+	a.activeStreamsWG.Add(1)
+	return true
+}
+
+func (a *App) untrackActiveStream() {
+	a.activeStreamsWG.Done()
+}
 
 // Close stops long-lived connections and background workers, waits for the workers to exit, then closes the database connection pool.
 func (a *App) Close() { _ = a.CloseContext(context.Background()) }
@@ -1107,6 +1144,7 @@ func (a *App) CloseContext(ctx context.Context) error {
 			if a.googleDirectSyncer != nil {
 				a.googleDirectSyncer.Close()
 			}
+			a.activeStreamsWG.Wait()
 			a.workerWG.Wait()
 			if a.realtimeListener != nil {
 				a.realtimeListener.Close()
