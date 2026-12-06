@@ -70,6 +70,278 @@ func runningSectionHeaderQuery() NodeQuery {
 	}
 }
 
+// FindChatComposerNode locates the active Room Chat message composer EditText
+// without being fooled by earlier scrolled/unclipped EditText nodes inside the
+// message timeline (such as editor.DiffView on Permission decision cards or
+// custom-answer TextFields on Question decision cards) or top search inputs.
+func FindChatComposerNode(nodes []UINode, screenH int) (UINode, bool) {
+	idx, ok := findChatComposerIndex(nodes, screenH)
+	if !ok {
+		return UINode{}, false
+	}
+	return nodes[idx], true
+}
+
+// FindChatComposerAutomationNode locates the active Room Chat message composer
+// in a MyGo AutomationClient tree using the same dock-exclusion, explicit-label,
+// and Send-button-anchored rules as FindChatComposerNode (in DIP coordinates).
+func FindChatComposerAutomationNode(nodes []AutomationNode, pkg string) (AutomationNode, bool) {
+	visibleUI := make([]UINode, 0, len(nodes))
+	visibleAuto := make([]AutomationNode, 0, len(nodes))
+	for _, n := range nodes {
+		converted := AutomationNodesToUINodes([]AutomationNode{n}, pkg)
+		if len(converted) == 0 {
+			continue
+		}
+		visibleUI = append(visibleUI, converted[0])
+		visibleAuto = append(visibleAuto, n)
+	}
+	idx, ok := findChatComposerIndex(visibleUI, 0)
+	if !ok {
+		return AutomationNode{}, false
+	}
+	return visibleAuto[idx], true
+}
+
+func matchesAnyExactLabel(n UINode, labels []string) bool {
+	for _, want := range labels {
+		if want == "" {
+			continue
+		}
+		if strings.EqualFold(n.Text, want) || strings.EqualFold(n.ContentDesc, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func inferEffectiveScreenHeight(nodes []UINode, screenH int) int {
+	if screenH > 0 {
+		return screenH
+	}
+	maxBottom := 0
+	for _, n := range nodes {
+		if n.Bounds.IsValid() && n.Bounds.Bottom > maxBottom {
+			maxBottom = n.Bounds.Bottom
+		}
+	}
+	return maxBottom
+}
+
+// bottomDockTopY returns the top Y coordinate of the horizontal bottom
+// navigation dock when visible in the lower 30% of the viewport. Returns 0 when
+// the dock is hidden (for example while the software keyboard is open) or when
+// navigation uses a vertical left rail on wide tablets/foldables.
+func bottomDockTopY(nodes []UINode, screenH int) int {
+	effectiveH := inferEffectiveScreenHeight(nodes, screenH)
+	if effectiveH <= 0 {
+		return 0
+	}
+	minDockY := effectiveH * 70 / 100
+	navContainerLabels := LocalizedLabels("nav.navigation")
+	tabLabels := LocalizedLabels("tab.rooms", "tab.live", "tab.work", "tab.library", "tab.more")
+
+	dockTop := 0
+	recordTop := func(top int) {
+		if top > 0 && (dockTop == 0 || top < dockTop) {
+			dockTop = top
+		}
+	}
+
+	var bottomTabs []Bounds
+	for _, n := range nodes {
+		if !n.Bounds.IsValid() || n.Bounds.Top < minDockY {
+			continue
+		}
+		if matchesAnyExactLabel(n, navContainerLabels) && n.Bounds.Width() > n.Bounds.Height() {
+			recordTop(n.Bounds.Top)
+			continue
+		}
+		if matchesAnyExactLabel(n, tabLabels) {
+			bottomTabs = append(bottomTabs, n.Bounds)
+		}
+	}
+
+	horizontalTabs := false
+	for i := 0; i < len(bottomTabs) && !horizontalTabs; i++ {
+		for j := i + 1; j < len(bottomTabs); j++ {
+			dy := bottomTabs[i].Top - bottomTabs[j].Top
+			if dy < 0 {
+				dy = -dy
+			}
+			if dy <= 24 && bottomTabs[i].Left != bottomTabs[j].Left {
+				horizontalTabs = true
+				break
+			}
+		}
+	}
+	if dockTop > 0 || horizontalTabs {
+		for _, b := range bottomTabs {
+			recordTop(b.Top)
+		}
+	}
+	return dockTop
+}
+
+func isOccludedByBottomDock(b Bounds, dockTop int) bool {
+	if dockTop <= 0 {
+		return false
+	}
+	_, cy := b.Center()
+	return b.Top >= dockTop || cy >= dockTop
+}
+
+func findChatComposerIndex(nodes []UINode, screenH int) (int, bool) {
+	effectiveH := inferEffectiveScreenHeight(nodes, screenH)
+	dockTop := bottomDockTopY(nodes, effectiveH)
+
+	// 1. Prefer an explicit composer accessibility label match (populated by MyGo's
+	// AutomationClient and any accessibility provider that exports label/hint text).
+	composerLabels := LocalizedLabels("chat.composer_a11y")
+	explicitIdx := -1
+	for i, n := range nodes {
+		if !n.Bounds.IsValid() || !n.Enabled || !matchesAnyClass(n.Class, textFieldClasses) {
+			continue
+		}
+		if isOccludedByBottomDock(n.Bounds, dockTop) {
+			continue
+		}
+		if matchesAnyExactLabel(n, composerLabels) {
+			explicitIdx = i
+		}
+	}
+	if explicitIdx >= 0 {
+		return explicitIdx, true
+	}
+
+	// 2. Locate the composer Send button (present in the composer island whether
+	// disabled or enabled) to anchor the message composer directly above it.
+	sendLabels := LocalizedLabels("chat.send")
+	sendIdx := -1
+	sendBestScore := -1
+	for i, n := range nodes {
+		if !n.Bounds.IsValid() || matchesAnyClass(n.Class, textFieldClasses) {
+			continue
+		}
+		if isOccludedByBottomDock(n.Bounds, dockTop) {
+			continue
+		}
+		if !matchesAnyExactLabel(n, sendLabels) {
+			continue
+		}
+		score := 10
+		if matchesAnyClass(n.Class, []string{"android.widget.Button", "button"}) {
+			score += 20
+		}
+		// Break ties in favor of the latest node in tree order (composer sits
+		// after the scrollable message timeline).
+		if score >= sendBestScore {
+			sendBestScore = score
+			sendIdx = i
+		}
+	}
+
+	type candidate struct {
+		idx  int
+		node UINode
+	}
+	var candidates []candidate
+	for i, n := range nodes {
+		if !n.Bounds.IsValid() || !n.Enabled || !matchesAnyClass(n.Class, textFieldClasses) {
+			continue
+		}
+		if isOccludedByBottomDock(n.Bounds, dockTop) {
+			continue
+		}
+		candidates = append(candidates, candidate{idx: i, node: n})
+	}
+	if len(candidates) == 0 {
+		return -1, false
+	}
+
+	if sendIdx >= 0 {
+		sendBounds := nodes[sendIdx].Bounds
+		maxGap := effectiveH / 6
+		if maxGap < 96 {
+			maxGap = 96
+		}
+
+		// 2a. Standard Room Chat composer island: TextAreaBase precedes Send in
+		// the UI tree and sits directly above Send's action rail. Selecting the
+		// last matching EditText before sendIdx guarantees viewComposer wins over
+		// any earlier unclipped EditText inside ui.Scroll even if bounds overlap.
+		bestAboveIdx := -1
+		for _, cand := range candidates {
+			if cand.idx >= sendIdx {
+				continue
+			}
+			b := cand.node.Bounds
+			if b.Top >= sendBounds.Top || b.Bottom > sendBounds.Top+16 {
+				continue
+			}
+			gap := sendBounds.Top - b.Bottom
+			if gap < 0 {
+				gap = 0
+			}
+			if gap <= maxGap {
+				bestAboveIdx = cand.idx
+			}
+		}
+		if bestAboveIdx >= 0 {
+			return bestAboveIdx, true
+		}
+
+		// 2b. Single-row composer fallback: EditText preceding Send on roughly
+		// the same horizontal band to the left of Send.
+		bestBesideIdx := -1
+		for _, cand := range candidates {
+			if cand.idx >= sendIdx {
+				continue
+			}
+			b := cand.node.Bounds
+			_, cy := b.Center()
+			if b.Left < sendBounds.Left && cy >= sendBounds.Top-16 && cy <= sendBounds.Bottom+16 {
+				bestBesideIdx = cand.idx
+			}
+		}
+		if bestBesideIdx >= 0 {
+			return bestBesideIdx, true
+		}
+
+		// 2c. Broader above-Send fallback (never select an EditText below Send,
+		// which can only be an unclipped scrolled message node behind the dock).
+		bestPrecedingIdx := -1
+		for _, cand := range candidates {
+			if cand.idx >= sendIdx {
+				continue
+			}
+			_, cy := cand.node.Bounds.Center()
+			if cy < sendBounds.Bottom {
+				bestPrecedingIdx = cand.idx
+			}
+		}
+		if bestPrecedingIdx >= 0 {
+			return bestPrecedingIdx, true
+		}
+		return -1, false
+	}
+
+	// 3. Fallback when Send is absent: restrict to the lower half above the dock
+	// and pick the last EditText in tree order so top search bars and earlier
+	// in-feed fields are avoided.
+	minTopY := effectiveH / 2
+	bestLowerIdx := -1
+	for _, cand := range candidates {
+		if cand.node.Bounds.Top >= minTopY {
+			bestLowerIdx = cand.idx
+		}
+	}
+	if bestLowerIdx >= 0 {
+		return bestLowerIdx, true
+	}
+	return -1, false
+}
+
 type queryWaitResult struct {
 	node            UINode
 	nodes           []UINode
@@ -88,6 +360,34 @@ func (r *Runner) waitForQueryDualChannel(
 	ctx context.Context,
 	stepLabel string,
 	q NodeQuery,
+	timeout time.Duration,
+	autoClient *AutomationClient,
+	retryTapQuery *NodeQuery,
+	swipeOnMiss func(),
+) (queryWaitResult, error) {
+	wantTexts := append(append([]string(nil), q.ExactTexts...), q.ContainsTexts...)
+	if len(wantTexts) == 0 && len(q.Classes) > 0 {
+		wantTexts = q.Classes
+	}
+	return r.waitForMatcherDualChannel(
+		ctx,
+		stepLabel,
+		fmt.Sprintf("%v", wantTexts),
+		func(nodes []UINode, _ bool) (UINode, bool) {
+			return FindNode(nodes, q)
+		},
+		timeout,
+		autoClient,
+		retryTapQuery,
+		swipeOnMiss,
+	)
+}
+
+func (r *Runner) waitForMatcherDualChannel(
+	ctx context.Context,
+	stepLabel string,
+	wantDesc string,
+	match func(nodes []UINode, fromAutomation bool) (UINode, bool),
 	timeout time.Duration,
 	autoClient *AutomationClient,
 	retryTapQuery *NodeQuery,
@@ -133,7 +433,7 @@ func (r *Runner) waitForQueryDualChannel(
 			return UINode{}, nil, nil, false
 		}
 		uiNodes := AutomationNodesToUINodes(aNodes, r.Cfg.PackageID)
-		matchedNode, matched := FindNode(uiNodes, q)
+		matchedNode, matched := match(uiNodes, true)
 		return matchedNode, uiNodes, aNodes, matched
 	}
 
@@ -148,7 +448,7 @@ func (r *Runner) waitForQueryDualChannel(
 				return res, fmt.Errorf("Android ANR dialog visible during %s (visible: %v)", stepLabel, VisibleLabels(nodes, 15))
 			}
 
-			if matchedNode, ok := FindNode(nodes, q); ok {
+			if matchedNode, ok := match(nodes, false); ok {
 				res.node = matchedNode
 				res.nodes = nodes
 				if res.emptyTreePolls > 0 {
@@ -275,27 +575,23 @@ func (r *Runner) waitForQueryDualChannel(
 	}
 
 	res.nodes = lastNodes
-	wantTexts := append(append([]string(nil), q.ExactTexts...), q.ContainsTexts...)
-	if len(wantTexts) == 0 && len(q.Classes) > 0 {
-		wantTexts = q.Classes
-	}
 	if len(res.autoNodes) > 0 {
 		autoVis := VisibleLabels(AutomationNodesToUINodes(res.autoNodes, r.Cfg.PackageID), 15)
-		return res, fmt.Errorf("%s timed out waiting for %v (visible: %v, packages: %v, empty_tree_polls: %d, automation_visible: %v)",
-			stepLabel, wantTexts, VisibleLabels(lastNodes, 15), VisiblePackages(lastNodes, 5), res.emptyTreePolls, autoVis)
+		return res, fmt.Errorf("%s timed out waiting for %s (visible: %v, packages: %v, empty_tree_polls: %d, automation_visible: %v)",
+			stepLabel, wantDesc, VisibleLabels(lastNodes, 15), VisiblePackages(lastNodes, 5), res.emptyTreePolls, autoVis)
 	}
 	if len(lastNodes) > 0 {
 		vis := VisibleLabels(lastNodes, 15)
 		if len(vis) == 0 {
-			return res, fmt.Errorf("%s timed out waiting for %v (visible: %v, packages: %v, empty_tree_polls: %d)",
-				stepLabel, wantTexts, vis, VisiblePackages(lastNodes, 5), res.emptyTreePolls)
+			return res, fmt.Errorf("%s timed out waiting for %s (visible: %v, packages: %v, empty_tree_polls: %d)",
+				stepLabel, wantDesc, vis, VisiblePackages(lastNodes, 5), res.emptyTreePolls)
 		}
-		return res, fmt.Errorf("%s timed out waiting for %v (visible: %v)", stepLabel, wantTexts, vis)
+		return res, fmt.Errorf("%s timed out waiting for %s (visible: %v)", stepLabel, wantDesc, vis)
 	}
 	if lastErr != nil {
 		return res, fmt.Errorf("%s timed out dumping UI hierarchy: %w", stepLabel, lastErr)
 	}
-	return res, fmt.Errorf("%s timed out waiting for %v", stepLabel, wantTexts)
+	return res, fmt.Errorf("%s timed out waiting for %s", stepLabel, wantDesc)
 }
 
 func (r *Runner) tapNodeOrAutomation(
@@ -306,6 +602,20 @@ func (r *Runner) tapNodeOrAutomation(
 ) error {
 	if res.recoveryChannel == "automation_client" && autoClient != nil && len(res.autoNodes) > 0 {
 		if aNode, ok := FindAutomationNode(res.autoNodes, r.Cfg.PackageID, q); ok && aNode.ID != "" {
+			return autoClient.Press(aNode.ID)
+		}
+	}
+	cx, cy := res.node.Bounds.Center()
+	return r.ADB.Tap(ctx, cx, cy)
+}
+
+func (r *Runner) tapChatComposerOrAutomation(
+	ctx context.Context,
+	res queryWaitResult,
+	autoClient *AutomationClient,
+) error {
+	if res.recoveryChannel == "automation_client" && autoClient != nil && len(res.autoNodes) > 0 {
+		if aNode, ok := FindChatComposerAutomationNode(res.autoNodes, r.Cfg.PackageID); ok && aNode.ID != "" {
 			return autoClient.Press(aNode.ID)
 		}
 	}
@@ -552,15 +862,6 @@ func (r *Runner) runRoomChatStep(ctx context.Context, gw *Gateway, screenW, scre
 	}
 
 	// 4. Focus the message composer, type pingMsg via ADB input text, and tap Send.
-	composerBottomQ := NodeQuery{
-		Classes:        textFieldClasses,
-		RequireEnabled: true,
-		MinTopY:        screenH / 2,
-	}
-	composerAnyQ := NodeQuery{
-		Classes:        textFieldClasses,
-		RequireEnabled: true,
-	}
 	sendBtnQ := NodeQuery{
 		ExactTexts:       LocalizedLabels("chat.send"),
 		PreferClickable:  true,
@@ -568,11 +869,11 @@ func (r *Runner) runRoomChatStep(ctx context.Context, gw *Gateway, screenW, scre
 		RequireEnabled:   true,
 	}
 
-	findComposer := func(nodes []UINode) (UINode, bool) {
-		if n, ok := FindNode(nodes, composerBottomQ); ok {
-			return n, true
+	findComposer := func(nodes []UINode, fromAutomation bool) (UINode, bool) {
+		if fromAutomation {
+			return FindChatComposerNode(nodes, 0)
 		}
-		return FindNode(nodes, composerAnyQ)
+		return FindChatComposerNode(nodes, screenH)
 	}
 
 	var sendBtnRes queryWaitResult
@@ -580,13 +881,22 @@ func (r *Runner) runRoomChatStep(ctx context.Context, gw *Gateway, screenW, scre
 	currentRes := chatRes
 
 	for attempt := 0; attempt < 3 && !sendReady; attempt++ {
-		compNode, ok := findComposer(currentRes.nodes)
+		compNode, ok := findComposer(currentRes.nodes, currentRes.recoveryChannel == "automation_client")
 		compRes := currentRes
 		if ok {
 			compRes.node = compNode
 		} else {
 			var compErr error
-			compRes, compErr = r.waitForQueryDualChannel(ctx, "locate message composer", composerAnyQ, r.Cfg.StepTimeout/2, autoClient, nil, nil)
+			compRes, compErr = r.waitForMatcherDualChannel(
+				ctx,
+				"locate message composer",
+				fmt.Sprintf("%v", textFieldClasses),
+				findComposer,
+				r.Cfg.StepTimeout/2,
+				autoClient,
+				nil,
+				nil,
+			)
 			recordWaitMetrics(compRes.emptyTreePolls, compRes.retapCount, compRes.recoveryChannel)
 			if compErr != nil {
 				archiveFailure("11-room-chat-composer-failed", compRes.rawXML, compRes.autoNodes)
@@ -595,9 +905,11 @@ func (r *Runner) runRoomChatStep(ctx context.Context, gw *Gateway, screenW, scre
 			compNode = compRes.node
 			currentRes = compRes
 		}
+		metrics["composer_bounds"] = fmt.Sprintf("[%d,%d][%d,%d]",
+			compNode.Bounds.Left, compNode.Bounds.Top, compNode.Bounds.Right, compNode.Bounds.Bottom)
 
 		// Tap/press composer to focus MyGo TextAreaBase, then type only if empty to avoid duplicate text.
-		if err := r.tapNodeOrAutomation(ctx, compRes, composerAnyQ, autoClient); err != nil {
+		if err := r.tapChatComposerOrAutomation(ctx, compRes, autoClient); err != nil {
 			return StepResult{Artifacts: artifacts, Metrics: metrics}, fmt.Errorf("tap message composer: %w", err)
 		}
 		r.sleep(ctx, r.SettleDelay)
@@ -608,7 +920,7 @@ func (r *Runner) runRoomChatStep(ctx context.Context, gw *Gateway, screenW, scre
 				currentRes.nodes = freshNodes
 				currentRes.rawXML = freshXML
 				currentRes.recoveryChannel = ""
-				if fn, fOK := findComposer(freshNodes); fOK {
+				if fn, fOK := findComposer(freshNodes, false); fOK {
 					alreadyHasText = strings.Contains(fn.Text, pingMsg) || strings.Contains(fn.ContentDesc, pingMsg)
 				}
 			}
