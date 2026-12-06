@@ -179,6 +179,11 @@ type Policy struct {
 
 // DefaultSensitivePaths returns the standard host credential directories and
 // files under hostHome that Runtime subprocesses must never read or write.
+// On macOS, ~/Library/Keychains is intentionally excluded because native macOS
+// runtimes and CLIs (Antigravity, Claude Code, GitHub CLI, and
+// Security.framework TLS trust checks) authenticate via Apple Keychain; denying
+// ~/Library/Keychains at the OS sandbox layer breaks sign-in for non-prestarted
+// Runs and background Tasks.
 func DefaultSensitivePaths(hostHome string) []string {
 	trimmed := strings.TrimSpace(hostHome)
 	if trimmed == "" || !filepath.IsAbs(trimmed) {
@@ -192,9 +197,6 @@ func DefaultSensitivePaths(hostHome string) []string {
 		".kube",
 		".docker",
 		".netrc",
-	}
-	if runtime.GOOS == "darwin" {
-		relPaths = append(relPaths, filepath.Join("Library", "Keychains"))
 	}
 	out := make([]string, 0, len(relPaths))
 	for _, rel := range relPaths {

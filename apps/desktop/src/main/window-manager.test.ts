@@ -2829,4 +2829,56 @@ describe("WindowManagerModule macOS microphone permissions", () => {
 
     await host.stop("quit");
   });
+
+  it("does not throw when stop() destroys a BaseWindow whose contentView getter throws after destruction", async () => {
+    const { host, manager } = setup({ serverUrl: "http://127.0.0.1:3000" });
+    await host.start();
+
+    const win = state.windows.at(-1)!;
+    const rawContentView = win.contentView;
+    const content = contentView().webContents;
+    Object.defineProperty(win, "contentView", {
+      configurable: true,
+      get() {
+        if (win.destroyed) {
+          throw new TypeError("Object has been destroyed");
+        }
+        return rawContentView;
+      },
+    });
+    win.destroy.mockImplementation(() => {
+      win.destroyed = true;
+      win.emit("closed");
+    });
+
+    await expect(host.stop("quit")).resolves.toBeUndefined();
+    expect(rawContentView.listenerCount("bounds-changed")).toBe(0);
+    expect(content.close).toHaveBeenCalledOnce();
+    expect(win.destroy).toHaveBeenCalledOnce();
+    expect(manager.window()).toBeUndefined();
+  });
+
+  it("guards cleanupWindow when closed fires after the BaseWindow is already destroyed", async () => {
+    const { host, manager } = setup({ serverUrl: "http://127.0.0.1:3000" });
+    await host.start();
+
+    const win = state.windows.at(-1)!;
+    const rawContentView = win.contentView;
+    const content = contentView().webContents;
+    Object.defineProperty(win, "contentView", {
+      configurable: true,
+      get() {
+        if (win.destroyed) {
+          throw new TypeError("Object has been destroyed");
+        }
+        return rawContentView;
+      },
+    });
+
+    win.destroyed = true;
+    expect(() => win.emit("closed")).not.toThrow();
+    expect(content.close).toHaveBeenCalledOnce();
+    expect(manager.window()).toBeUndefined();
+    await host.stop("quit");
+  });
 });
