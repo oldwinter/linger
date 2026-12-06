@@ -922,4 +922,86 @@ describe("Live Studio 7-state micro-office and overnight timelapse", () => {
       cancelRafSpy.mockRestore();
     }
   });
+
+  it("constrains long agent role descriptions inside desk cards and widens tracks while the drawer is open", async () => {
+    const runtime = createTestTeamHubRuntime();
+    const snapshot = makeSevenStateSnapshot();
+    const longRoleSnapshot: LiveStudioSnapshotResponse = {
+      ...snapshot,
+      agents: snapshot.agents.map((agent, idx) =>
+        idx === 0
+          ? {
+              ...agent,
+              display_name: "Research Analyst",
+              role: "Turns questions and source material into sourced, defensible research memos across workspaces.",
+            }
+          : agent,
+      ),
+    };
+    runtime.server
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/studio/snapshot",
+        () => longRoleSnapshot,
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", () =>
+        makeOvernightTimelapse(true),
+      );
+
+    renderStudio(runtime);
+    const desk = await screen.findByTestId("studio-desk-actor-idle");
+    const grid = screen.getByTestId("studio-desk-grid");
+
+    expect(desk.className).toContain("min-w-0");
+    const roleNode = within(desk).getByText(/Turns questions and source/i);
+    expect(roleNode.className).toContain("truncate");
+    expect(roleNode.parentElement?.className).toContain("min-w-0");
+    expect(roleNode.parentElement?.parentElement?.className).toContain(
+      "min-w-0",
+    );
+    expect(roleNode.parentElement?.parentElement?.className).toContain(
+      "flex-1",
+    );
+
+    // Closed drawer uses 3 columns at lg+; opening the drawer widens cards to 2 columns until 2xl+.
+    expect(grid.className).toContain("lg:grid-cols-3");
+    fireEvent.click(desk);
+    await screen.findByTestId("live-studio-approval-drawer");
+    expect(grid.className).toContain("2xl:grid-cols-3");
+    expect(grid.className).not.toContain("lg:grid-cols-3");
+  });
+
+  it("uses WCAG AA dark-mode danger text tokens on Live Studio error and unredact alerts", async () => {
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/studio/snapshot", () =>
+        makeSevenStateSnapshot(),
+      )
+      .on("GET", "/v0/tenants/{tenantId}/studio/timelapse", ({ query }) =>
+        makeOvernightTimelapse(query.get("redact") !== "false"),
+      );
+
+    renderStudio(runtime);
+    const redactCheckbox = await screen.findByTestId(
+      "timelapse-redact-checkbox",
+    );
+    fireEvent.click(redactCheckbox);
+
+    const unredactBanner = await screen.findByTestId(
+      "timelapse-unredact-warning",
+    );
+    expect(unredactBanner.className).toContain(
+      "text-(--app-status-danger-text)",
+    );
+    expect(unredactBanner.className).not.toContain("text-app-danger");
+
+    const confirmBtn = within(unredactBanner).getByRole("button", {
+      name: /Show full labels/i,
+    });
+    expect(confirmBtn.className).toContain("!text-(--app-status-danger-text)");
+
+    const errorDesk = screen.getByTestId("studio-desk-actor-error-smoke");
+    expect(errorDesk.innerHTML).not.toContain("text-app-danger");
+    expect(errorDesk.innerHTML).toContain("text-(--app-status-danger-text)");
+  });
 });

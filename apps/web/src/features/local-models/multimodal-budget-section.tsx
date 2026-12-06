@@ -15,12 +15,12 @@ import {
 function strategyBadgeTone(strategy: MultimodalSchedulingStrategy): string {
   switch (strategy) {
     case "coexist":
-      return "bg-[var(--app-status-success-surface)] text-app-success";
+      return "bg-(--app-status-success-surface) text-(--app-status-success-text)";
     case "soft_yield":
-      return "bg-[var(--app-status-warning-surface)] text-app-warning";
+      return "bg-(--app-status-warning-surface) text-(--app-status-warning-text)";
     case "exclusive_lease":
     case "over_budget":
-      return "bg-[var(--app-status-danger-surface)] text-app-danger";
+      return "bg-(--app-status-danger-surface) text-(--app-status-danger-text)";
   }
 }
 
@@ -78,10 +78,10 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
   const headroomText = formatGigabytes(budget.headroomBytes, t);
 
   const statusTone = budget.overSafeCeiling
-    ? "bg-[var(--app-status-danger-surface)] text-app-danger"
+    ? "bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
     : budget.nearSafeCeiling
-      ? "bg-[var(--app-status-warning-surface)] text-app-warning"
-      : "bg-[var(--app-status-success-surface)] text-app-success";
+      ? "bg-(--app-status-warning-surface) text-(--app-status-warning-text)"
+      : "bg-(--app-status-success-surface) text-(--app-status-success-text)";
   const statusText = budget.overSafeCeiling
     ? t(m.multimodalBudgetStatusOver)
     : budget.nearSafeCeiling
@@ -223,8 +223,8 @@ export function MultimodalBudgetSection({ view }: { view: LocalModelsView }) {
               className={
                 llmActive
                   ? budget.overSafeCeiling
-                    ? "bg-[var(--app-status-danger-surface)] text-app-danger"
-                    : "bg-[var(--app-status-success-surface)] text-app-success"
+                    ? "bg-(--app-status-danger-surface) text-(--app-status-danger-text)"
+                    : "bg-(--app-status-success-surface) text-(--app-status-success-text)"
                   : "bg-muted text-muted-foreground"
               }
               label={

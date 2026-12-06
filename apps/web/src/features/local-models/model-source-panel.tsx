@@ -387,6 +387,7 @@ export function ModelSourceTabs({
                 ? (tab) => (
                     <Hint
                       align="start"
+                      floating
                       placement="top"
                       text={t(m.byokExplanation)}
                     >

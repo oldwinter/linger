@@ -23,6 +23,7 @@ import {
 } from "./local-arena/index.js";
 import {
   BaseVsLoraSandbox,
+  createHostMemoryProbe,
   createLoraForgeApp,
   createNodeProcessRunner,
   IdleGateMonitor,
@@ -97,14 +98,15 @@ export async function mountLocalAiLabRoutes(
     logger: options.logger.child({ role: "local-arena" }),
   });
 
+  const hostMemoryProbe = createHostMemoryProbe();
   const idleGateMonitor = new IdleGateMonitor({
-    telemetryProvider: () => ({
+    telemetryProvider: async () => ({
       powerSource: "ac",
       activeInferenceSlots: 0,
       activeUserSessions: 0,
       userIdleSeconds: 600,
       thermalState: "nominal",
-      freeMemoryBytes: os.freemem(),
+      freeMemoryBytes: await hostMemoryProbe.readAvailableMemoryBytes(),
       totalMemoryBytes: os.totalmem(),
       observedAt: new Date().toISOString(),
     }),

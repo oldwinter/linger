@@ -74,17 +74,17 @@ export function HandOffPage() {
 
   if (!ready) {
     return (
-      <main className="mx-auto w-full max-w-xl px-6 py-10">
+      <section className="mx-auto w-full max-w-xl px-6 py-10">
         <p role="status">{t(m.loadingRoom)}</p>
-      </main>
+      </section>
     );
   }
 
   if (room.isError || !room.data) {
     return (
-      <main className="mx-auto w-full max-w-xl px-6 py-10">
+      <section className="mx-auto w-full max-w-xl px-6 py-10">
         <p role="alert">{t(m.roomOpenFailed)}</p>
-      </main>
+      </section>
     );
   }
 
@@ -92,7 +92,7 @@ export function HandOffPage() {
 
   if (room.data.kind === "thread") {
     return (
-      <main className="mx-auto w-full max-w-xl px-6 py-10">
+      <section className="mx-auto w-full max-w-xl px-6 py-10">
         <h1 className="text-2xl text-foreground">{t(m.handOffTitle)}</h1>
         <p className="mt-3 text-sm text-muted-foreground">
           {t(m.handOffThreadNotice)}
@@ -103,7 +103,7 @@ export function HandOffPage() {
         >
           {t(m.backToRooms)}
         </Link>
-      </main>
+      </section>
     );
   }
 
@@ -116,7 +116,7 @@ export function HandOffPage() {
   );
 
   return (
-    <main className="mx-auto w-full max-w-xl px-6 py-10">
+    <section className="mx-auto w-full max-w-xl px-6 py-10">
       <p className="text-sm text-muted-foreground">{room.data.name}</p>
       <h1 className="mt-1 text-2xl text-foreground">{t(m.handOffTitle)}</h1>
       <p className="mt-3 text-sm leading-6 text-muted-foreground">
@@ -179,6 +179,6 @@ export function HandOffPage() {
       >
         {t(m.backToNamedRoom, { name: room.data.name })}
       </Link>
-    </main>
+    </section>
   );
 }

@@ -146,7 +146,10 @@ import {
   type ModelsPageTab,
   useModelSourceSwitch,
 } from "./model-source-panel";
-import { SubscriptionPanel } from "./subscription-panel";
+import {
+  resolveSubscriptionStatus,
+  SubscriptionPanel,
+} from "./subscription-panel";
 import { isSameLocalPiModel } from "@/features/rooms/members/use-agent-model-selection";
 import {
   modelSourceQueryKey,
@@ -537,7 +540,11 @@ function ComputerModels({
     sourceOffline,
     tenantId,
   ]);
-  const status = source.data?.status;
+  const rawStatus = source.data?.status;
+  const resolvedSubscription = rawStatus
+    ? resolveSubscriptionStatus(rawStatus, computer)
+    : undefined;
+  const status = resolvedSubscription?.status;
   const modelSourceUnavailable =
     hasOwnedSource && !offline && source.isSuccess && !status;
   const voicePolicy = useVoiceMediaPolicy(tenantId, hasOwnedSource);
@@ -896,7 +903,11 @@ function ComputerModels({
             {status ? (
               <ModelSourceTabs
                 active={status.mode}
-                activeSummary={activeSourceLabel(status, t)}
+                activeSummary={
+                  resolvedSubscription?.activeRuntimeReady
+                    ? activeSourceLabel(status, t)
+                    : undefined
+                }
                 onChange={changeTab}
                 showVoiceTab={localSpeechEnabled}
                 value={shownTab}

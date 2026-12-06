@@ -12,12 +12,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { TeamHubError } from "@/features/teamhub/teamhub-client";
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import { ConnectedAppsPage } from "./connected-apps-page";
 
 describe("Connected apps", () => {
   afterEach(() => {
     delete (window as { lingerDesktop?: unknown }).lingerDesktop;
+    resetLanguageForTest();
     vi.restoreAllMocks();
   });
 
@@ -1624,6 +1627,83 @@ describe("Connected apps", () => {
         "tab",
       ),
     ).toBe("webhooks");
+  });
+
+  it("keeps Direct Google OAuth visible for zh-CN search queries and Connected only across Mail and Productivity tabs", async () => {
+    const runtime = await testRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/connectors/google-direct",
+      () => ({
+        account_email: "owner@selfhosted.test",
+        auth_mode: "direct_oauth" as const,
+        available_scopes: [],
+        client_id: "12345.apps.googleusercontent.com",
+        client_secret_configured: true,
+        configured: true,
+        connected: true,
+        guardrails: {
+          always_allow_permitted: false,
+          calendar_mutation_tier: "confirm_strict" as const,
+          draft_sha256_lock_required: true,
+          drive_share_tier: "confirm_strict" as const,
+          send_email_tier: "confirm_strict" as const,
+        },
+        loopback_redirect_pattern: "http://127.0.0.1:<port>/oauth2/callback",
+        scopes: ["gmail.readonly" as const, "drive.readonly" as const],
+        services: [],
+        status: "connected" as const,
+        storage_available: true,
+        tenant_id: runtime.seed.tenant.id,
+        token_healthy: true,
+      }),
+    );
+
+    await setLanguage("zh-CN");
+    renderPage(runtime);
+
+    const searchInput = await screen.findByRole("searchbox", {
+      name: zhCN.connectors.searchConnectors,
+    });
+    expect(
+      await screen.findByRole("region", {
+        name: zhCN.googleDirectOAuth.cardTitle,
+      }),
+    ).toBeVisible();
+
+    // Localized zh-CN queries match Direct Google OAuth without a bogus empty state.
+    fireEvent.change(searchInput, { target: { value: "\u76f4\u8fde" } });
+    expect(
+      screen.getByRole("region", { name: zhCN.googleDirectOAuth.cardTitle }),
+    ).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    fireEvent.change(searchInput, { target: { value: "\u8c37\u6b4c" } });
+    expect(
+      screen.getByRole("region", { name: zhCN.googleDirectOAuth.cardTitle }),
+    ).toBeVisible();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    // Connected only keeps connected Direct Google OAuth visible on All and Productivity (Drive).
+    fireEvent.change(searchInput, { target: { value: "" } });
+    fireEvent.click(
+      screen.getByRole("switch", { name: zhCN.connectors.connectedOnly }),
+    );
+    expect(
+      screen.getByRole("region", { name: zhCN.googleDirectOAuth.cardTitle }),
+    ).toBeVisible();
+
+    const categories = screen.getByRole("group", {
+      name: zhCN.connectors.connectorCategories,
+    });
+    fireEvent.click(
+      within(categories).getByRole("button", {
+        name: zhCN.connectors.groupProductivity,
+      }),
+    );
+    expect(
+      screen.getByRole("region", { name: zhCN.googleDirectOAuth.cardTitle }),
+    ).toBeVisible();
   });
 });
 

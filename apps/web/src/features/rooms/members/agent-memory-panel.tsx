@@ -16,8 +16,10 @@ import type {
   TeamHubAgentMemoryRevision,
   TeamHubAgentMemoryRevisionSource,
 } from "@/features/teamhub/teamhub-types";
+import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
+import { formatDateTime } from "@/lib/date-format";
 
 import { teamHubQueryRoot } from "../room-queries";
 import { agentMemoryMessages } from "./agent-memory.messages";
@@ -195,7 +197,7 @@ export function AgentMemoryPanel({
   agentActorId: string;
   tenantId: string;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
 
@@ -703,7 +705,11 @@ export function AgentMemoryPanel({
                       </p>
                     ) : null}
                     <p className="mt-1 text-[10px] text-muted-foreground">
-                      {new Date(rev.created_at).toLocaleString()}
+                      {formatDateTime(
+                        rev.created_at,
+                        undefined,
+                        formatLocale(language),
+                      )}
                     </p>
                     {expanded ? (
                       <div className="mt-2 border-t border-border pt-2">
@@ -769,9 +775,9 @@ function DiffPreview({ lines }: { lines: readonly DiffLine[] }) {
           line.kind === "added" ? "+ " : line.kind === "removed" ? "- " : "  ";
         const className =
           line.kind === "added"
-            ? "block bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+            ? "block bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]"
             : line.kind === "removed"
-              ? "block bg-rose-500/15 text-rose-700 dark:text-rose-300"
+              ? "block bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]"
               : "block text-muted-foreground";
         return (
           <span className={className} key={line.id}>

@@ -18,8 +18,9 @@ import {
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
+import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { agentLookAroundMessages as m } from "./agent-look-around.messages";
 
@@ -138,11 +139,11 @@ function isSafeExternalUrl(raw?: string): raw is string {
   return raw.startsWith("https://") || raw.startsWith("http://");
 }
 
-function formatShortTimestamp(iso?: string): string {
+function formatShortTimestamp(iso?: string, locale?: string): string {
   if (!iso) return "";
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleString(undefined, {
+  return parsed.toLocaleString(locale, {
     month: "short",
     day: "numeric",
     hour: "2-digit",
@@ -153,10 +154,10 @@ function formatShortTimestamp(iso?: string): string {
 function lastStatusToneClass(status: LookAroundLastStatus): string {
   switch (status) {
     case "succeeded":
-      return "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+      return "bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]";
     case "failed":
     case "auto_disabled":
-      return "bg-app-danger/10 text-app-danger";
+      return "bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]";
     case "running":
     case "queued":
       return "bg-primary/10 text-primary";
@@ -168,9 +169,9 @@ function lastStatusToneClass(status: LookAroundLastStatus): string {
 function priorityToneClass(priority: LookAroundSuggestionPriority): string {
   switch (priority) {
     case "urgent":
-      return "bg-app-danger/15 text-app-danger";
+      return "bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]";
     case "high":
-      return "bg-amber-500/15 text-amber-700 dark:text-amber-300";
+      return "bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]";
     case "medium":
       return "bg-primary/10 text-primary";
     default:
@@ -187,7 +188,8 @@ export function AgentLookAroundSection({
 }) {
   const { client } = useTeamHubRuntime();
   const queryClient = useQueryClient();
-  const t = useT();
+  const { language, t } = useTranslation();
+  const timestampLocale = formatLocale(language);
   const formId = useId();
   const [statusFilter, setStatusFilter] =
     useState<SuggestionStatusFilter>("open");
@@ -441,7 +443,7 @@ export function AgentLookAroundSection({
               <Icon icon={Search01Icon} size={15} />
               <span>{t(m.sectionTitle)}</span>
             </h3>
-            <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+            <span className="rounded-full bg-[var(--app-status-success-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--app-status-success-text)]">
               {t(m.readOnlyBadge)}
             </span>
           </div>
@@ -503,7 +505,7 @@ export function AgentLookAroundSection({
             </div>
           ) : config.consecutive_failures > 0 ? (
             <div
-              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+              className="rounded-lg border border-[var(--app-status-warning-border)] bg-[var(--app-status-warning-surface)] px-3 py-2 text-xs text-[var(--app-status-warning-text)]"
               role="status"
             >
               {t(m.consecutiveFailuresWarning, {
@@ -521,8 +523,10 @@ export function AgentLookAroundSection({
               <button
                 aria-checked={config.enabled}
                 aria-label={t(m.toggleLabel)}
-                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                  config.enabled ? "bg-primary" : "bg-sidebar-muted"
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                  config.enabled
+                    ? "border-primary bg-primary"
+                    : "border-app-border-interactive bg-muted"
                 }`}
                 disabled={updateConfigMutation.isPending}
                 onClick={() =>
@@ -532,8 +536,10 @@ export function AgentLookAroundSection({
                 type="button"
               >
                 <span
-                  className={`inline-block h-4 w-4 transform rounded-full bg-background shadow transition-transform ${
-                    config.enabled ? "translate-x-4" : "translate-x-0.5"
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full shadow-xs transition-transform ${
+                    config.enabled
+                      ? "translate-x-4 bg-primary-foreground"
+                      : "translate-x-0.5 bg-foreground/75"
                   }`}
                 />
               </button>
@@ -554,14 +560,20 @@ export function AgentLookAroundSection({
                   {config.last_run_at ? (
                     <span>
                       {t(m.lastRunAt, {
-                        time: formatShortTimestamp(config.last_run_at),
+                        time: formatShortTimestamp(
+                          config.last_run_at,
+                          timestampLocale,
+                        ),
                       })}
                     </span>
                   ) : null}
                   {config.next_run_at ? (
                     <span>
                       {t(m.nextRunAt, {
-                        time: formatShortTimestamp(config.next_run_at),
+                        time: formatShortTimestamp(
+                          config.next_run_at,
+                          timestampLocale,
+                        ),
                       })}
                     </span>
                   ) : null}
@@ -713,7 +725,7 @@ export function AgentLookAroundSection({
               <div className="min-h-4 text-xs">
                 {notice ? (
                   <span
-                    className="text-emerald-700 dark:text-emerald-300"
+                    className="text-[var(--app-status-success-text)]"
                     role="status"
                   >
                     {notice}
@@ -875,13 +887,16 @@ export function AgentLookAroundSection({
                       {item.status === "snoozed" && item.snoozed_until ? (
                         <span>
                           {t(m.snoozedUntil, {
-                            time: formatShortTimestamp(item.snoozed_until),
+                            time: formatShortTimestamp(
+                              item.snoozed_until,
+                              timestampLocale,
+                            ),
                           })}
                         </span>
                       ) : null}
                       {item.status === "promoted" &&
                       item.promoted_work_item_id ? (
-                        <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 dark:text-emerald-300">
+                        <span className="rounded-full bg-[var(--app-status-success-surface)] px-2 py-0.5 font-medium text-[var(--app-status-success-text)]">
                           {workItemNumber
                             ? t(m.promotedLink, { number: workItemNumber })
                             : t(m.promotedIdBadge, {

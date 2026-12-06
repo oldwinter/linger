@@ -9,6 +9,7 @@ import { RuntimeLogo } from "@/features/local-computer/runtime-logo";
 import { TeamHubError } from "@/features/teamhub/teamhub-error";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
+import { type Translate, translate } from "@/i18n/language";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
@@ -41,11 +42,11 @@ const inputClassName =
 function accountStatusTone(status: SubscriptionAccountStatus) {
   switch (status) {
     case "ready":
-      return "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400";
+      return "bg-[var(--app-status-success-surface)] text-[var(--app-status-success-text)]";
     case "rate_limited":
-      return "bg-amber-500/12 text-amber-800 dark:text-amber-300";
+      return "bg-[var(--app-status-warning-surface)] text-[var(--app-status-warning-text)]";
     case "auth_expired":
-      return "bg-destructive/10 text-destructive";
+      return "bg-[var(--app-status-danger-surface)] text-[var(--app-status-danger-text)]";
     case "disabled":
       return "bg-muted text-muted-foreground";
   }
@@ -54,6 +55,7 @@ function accountStatusTone(status: SubscriptionAccountStatus) {
 export function formatCountdown(
   isoTimestamp: string,
   nowMs: number,
+  t: Translate = translate,
 ): string | null {
   const targetMs = Date.parse(isoTimestamp);
   if (!Number.isFinite(targetMs)) return null;
@@ -62,9 +64,13 @@ export function formatCountdown(
   const hours = Math.floor(remainingSec / 3_600);
   const minutes = Math.floor((remainingSec % 3_600) / 60);
   const seconds = remainingSec % 60;
-  if (hours > 0) return `${hours}h ${minutes}m`;
-  if (minutes > 0) return `${minutes}m ${seconds}s`;
-  return `${seconds}s`;
+  if (hours > 0) {
+    return t(m.subscriptionPoolCountdownHoursMinutes, { hours, minutes });
+  }
+  if (minutes > 0) {
+    return t(m.subscriptionPoolCountdownMinutesSeconds, { minutes, seconds });
+  }
+  return t(m.subscriptionPoolCountdownSeconds, { seconds });
 }
 
 function formatCompactTokens(value: number): string {
@@ -82,10 +88,12 @@ function errorMessage(error: unknown, fallback: string): string {
 
 export function SubscriptionAccountsPanel({
   computerId,
+  defaultRuntime = "claude",
   disabled,
   tenantId,
 }: {
   computerId?: string;
+  defaultRuntime?: SubscriptionAccountRuntime;
   disabled: boolean;
   tenantId: string;
 }) {
@@ -98,7 +106,8 @@ export function SubscriptionAccountsPanel({
   const panelRef = useRef<HTMLDivElement>(null);
 
   const [adding, setAdding] = useState(false);
-  const [runtime, setRuntime] = useState<SubscriptionAccountRuntime>("claude");
+  const [runtime, setRuntime] =
+    useState<SubscriptionAccountRuntime>(defaultRuntime);
   const [label, setLabel] = useState("");
   const [homeDir, setHomeDir] = useState("");
   const [feedbackError, setFeedbackError] = useState<string | null>(null);
@@ -300,6 +309,9 @@ export function SubscriptionAccountsPanel({
             disabled={isMutating}
             onClick={() => {
               setFeedbackError(null);
+              if (!adding) {
+                setRuntime(defaultRuntime);
+              }
               setAdding((open) => !open);
             }}
             size="compact"
@@ -417,15 +429,6 @@ export function SubscriptionAccountsPanel({
           </div>
           <div className="mt-3 flex items-center justify-end gap-2">
             <Button
-              disabled={createMutation.isPending}
-              onClick={() => setAdding(false)}
-              size="compact"
-              tone="ghost"
-              type="button"
-            >
-              {t(m.subscriptionPoolCancelAdd)}
-            </Button>
-            <Button
               disabled={!label.trim() || createMutation.isPending}
               loading={createMutation.isPending}
               size="compact"
@@ -487,7 +490,7 @@ export function SubscriptionAccountsPanel({
             );
             const countdown =
               account.status === "rate_limited" && account.cooldown_until
-                ? formatCountdown(account.cooldown_until, nowMs)
+                ? formatCountdown(account.cooldown_until, nowMs, t)
                 : null;
 
             return (
@@ -517,7 +520,7 @@ export function SubscriptionAccountsPanel({
                           {statusLabel(account.status)}
                         </span>
                         {countdown ? (
-                          <span className="font-mono text-[11px] text-amber-700 dark:text-amber-300">
+                          <span className="font-mono text-[11px] text-[var(--app-status-warning-text)]">
                             {t(m.subscriptionPoolResetsIn, {
                               countdown,
                             })}
@@ -580,6 +583,9 @@ export function SubscriptionAccountsPanel({
                       {account.status === "rate_limited" ||
                       account.status === "auth_expired" ? (
                         <Button
+                          aria-label={t(m.subscriptionPoolResetCooldownAria, {
+                            label: account.label,
+                          })}
                           data-voice-risk="confirm"
                           disabled={isMutating}
                           onClick={() => resetMutation.mutate(account.id)}
@@ -591,6 +597,12 @@ export function SubscriptionAccountsPanel({
                         </Button>
                       ) : null}
                       <Button
+                        aria-label={t(
+                          account.enabled
+                            ? m.subscriptionPoolDisableAria
+                            : m.subscriptionPoolEnableAria,
+                          { label: account.label },
+                        )}
                         disabled={isMutating}
                         onClick={() =>
                           updateMutation.mutate({

@@ -495,7 +495,7 @@ export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
 
     function handleKeyDown(event: KeyboardEvent) {
       if (document.querySelector("dialog[open]")) return;
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
         setOpen(false);
         triggerRef.current?.focus();
@@ -508,7 +508,8 @@ export function PrivacyShieldPopover(props: PrivacyShieldPopoverProps) {
       if (
         target instanceof Node &&
         containerRef.current &&
-        !containerRef.current.contains(target)
+        !containerRef.current.contains(target) &&
+        !(target instanceof Element && target.closest("[data-select-portal]"))
       ) {
         setOpen(false);
       }

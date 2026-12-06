@@ -25,6 +25,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type { ModelArenaForgeClient } from "./api";
+import { formatArenaForgeError, formatIdleGateCheckDetail } from "./formatters";
 import { modelArenaForgeStrings as m } from "./model-arena-forge.messages";
 import {
   useActivateAdapterMutation,
@@ -142,9 +143,7 @@ export function LoraForgePanel({
       });
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : t(m.forgeBuildDatasetErrorFallback),
+        formatArenaForgeError(error, t(m.forgeBuildDatasetErrorFallback), t),
       );
     }
   }
@@ -160,9 +159,7 @@ export function LoraForgePanel({
       });
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : t(m.forgeStartTrainingErrorFallback),
+        formatArenaForgeError(error, t(m.forgeStartTrainingErrorFallback), t),
       );
     }
   }
@@ -173,9 +170,7 @@ export function LoraForgePanel({
       await cancelTrainingMutation.mutateAsync(jobId);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : t(m.forgeCancelTrainingErrorFallback),
+        formatArenaForgeError(error, t(m.forgeCancelTrainingErrorFallback), t),
       );
     }
   }
@@ -187,9 +182,7 @@ export function LoraForgePanel({
       await activateAdapterMutation.mutateAsync(adapterId);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : t(m.forgeActivateAdapterErrorFallback),
+        formatArenaForgeError(error, t(m.forgeActivateAdapterErrorFallback), t),
       );
     } finally {
       setPendingAdapterId((current) =>
@@ -205,9 +198,7 @@ export function LoraForgePanel({
       await rollbackAdapterMutation.mutateAsync(modelId);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : t(m.forgeRollbackAdapterErrorFallback),
+        formatArenaForgeError(error, t(m.forgeRollbackAdapterErrorFallback), t),
       );
     } finally {
       setPendingAdapterId((current) =>
@@ -227,7 +218,7 @@ export function LoraForgePanel({
       setSandboxRun(run);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : t(m.forgeSandboxErrorFallback),
+        formatArenaForgeError(error, t(m.forgeSandboxErrorFallback), t),
       );
     }
   }
@@ -244,9 +235,7 @@ export function LoraForgePanel({
       setSandboxRun(updated);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error
-          ? error.message
-          : t(m.forgeRateSandboxErrorFallback),
+        formatArenaForgeError(error, t(m.forgeRateSandboxErrorFallback), t),
       );
     }
   }
@@ -322,7 +311,10 @@ export function LoraForgePanel({
         </div>
 
         {idleGate ? (
-          <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+          <div
+            className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5"
+            data-testid="idle-gate-checks-grid"
+          >
             {idleGate.checks.map((check) => (
               <div
                 className={cn(
@@ -348,7 +340,7 @@ export function LoraForgePanel({
                   </StatusPill>
                 </div>
                 <p className="mt-1.5 break-words text-xs text-muted-foreground">
-                  {check.detail}
+                  {formatIdleGateCheckDetail(check, t)}
                 </p>
               </div>
             ))}

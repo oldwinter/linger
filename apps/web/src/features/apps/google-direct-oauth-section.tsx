@@ -7,9 +7,10 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { StatusPill } from "@/components/ui/status-pill";
 import { teamHubData, teamHubDone } from "@/features/teamhub/teamhub-api";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
-import type { Translate } from "@/i18n/language";
+import { type Translate, translate } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
 import { useT } from "@/i18n/use-translation";
 import { formatUpdatedAt } from "@/lib/date-format";
@@ -57,9 +58,35 @@ export function googleDirectOAuthQueryKey(tenantId: string) {
   return ["teamhub", tenantId, "connectors", "google-direct"] as const;
 }
 
-export function matchesGoogleDirectQuery(normalizedQuery: string): boolean {
+export function googleDirectOAuthQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+) {
+  return {
+    enabled: tenantId.length > 0,
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/connectors/google-direct", {
+          params: { path: { tenantId } },
+        }),
+      ),
+    queryKey: googleDirectOAuthQueryKey(tenantId),
+    retry: false,
+  };
+}
+
+export function isDirectGoogleOAuthConnected(
+  config?: GoogleDirectOAuthConfigView,
+): boolean {
+  return config?.status === "connected" || config?.status === "expired";
+}
+
+export function matchesGoogleDirectQuery(
+  normalizedQuery: string,
+  t: Translate = translate,
+): boolean {
   if (!normalizedQuery) return true;
-  const keywords = [
+  const haystacks = [
     "google",
     "gmail",
     "calendar",
@@ -68,8 +95,14 @@ export function matchesGoogleDirectQuery(normalizedQuery: string): boolean {
     "direct",
     "self-hosted",
     "composio",
+    t(m.cardTitle),
+    t(m.cardSubtitle),
+    t(m.serviceGmail),
+    t(m.serviceCalendar),
+    t(m.serviceDrive),
+    t(m.searchKeywords),
   ];
-  return keywords.some((keyword) => keyword.includes(normalizedQuery));
+  return haystacks.some((text) => text.toLowerCase().includes(normalizedQuery));
 }
 
 function buildCliConnectCommand(
@@ -154,17 +187,7 @@ export function GoogleDirectOAuthSection({
   });
   const tenantId = routeTenantId ?? tenantsQuery.data?.items[0]?.id ?? "";
 
-  const configQuery = useQuery({
-    enabled: tenantId.length > 0,
-    queryFn: () =>
-      teamHubData(
-        client.api.GET("/v0/tenants/{tenantId}/connectors/google-direct", {
-          params: { path: { tenantId } },
-        }),
-      ),
-    queryKey: googleDirectOAuthQueryKey(tenantId),
-    retry: false,
-  });
+  const configQuery = useQuery(googleDirectOAuthQueryOptions(client, tenantId));
 
   const [expanded, setExpanded] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
@@ -334,7 +357,7 @@ export function GoogleDirectOAuthSection({
       ref={sectionRef}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 flex-1 basis-60">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="text-sm font-medium text-foreground">
               {t(m.cardTitle)}
@@ -347,7 +370,7 @@ export function GoogleDirectOAuthSection({
             {t(m.cardSubtitle)}
           </p>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             aria-expanded={showGuide}
             onClick={() => {

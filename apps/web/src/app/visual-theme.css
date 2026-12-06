@@ -17,7 +17,7 @@
   --town-destructive: 14 89% 41%;
   --town-destructive-foreground: 0 0% 100%;
   --town-info: 207 92% 42%;
-  --town-success: 98 48% 35%;
+  --town-success: 98 48% 30%;
   --town-model-accuracy: 227 44% 44%;
   --town-model-efficiency: 95 36% 29%;
   --town-model-multilingual: 270 30% 46%;
@@ -113,7 +113,7 @@
   --app-status-neutral-text: hsl(var(--town-secondary-foreground));
   --app-status-warning-surface: hsl(var(--town-warning) / 0.1);
   --app-status-warning-border: hsl(var(--town-warning) / 0.3);
-  --app-status-warning-text: hsl(var(--town-warning));
+  --app-status-warning-text: hsl(34 95% 30%);
   --app-status-success-surface: hsl(var(--town-success) / 0.1);
   --app-status-success-border: hsl(var(--town-success) / 0.3);
   --app-status-success-text: hsl(var(--town-success));
@@ -292,10 +292,12 @@
   --app-danger-border: hsl(var(--town-destructive) / 0.38);
   --app-status-warning-surface: hsl(var(--town-warning) / 0.14);
   --app-status-warning-border: hsl(var(--town-warning) / 0.35);
+  --app-status-warning-text: hsl(var(--town-warning));
   --app-status-success-surface: hsl(var(--town-success) / 0.14);
   --app-status-success-border: hsl(var(--town-success) / 0.35);
   --app-status-danger-surface: hsl(var(--town-destructive) / 0.14);
   --app-status-danger-border: hsl(var(--town-destructive) / 0.35);
+  --app-status-danger-text: hsl(12 85% 65%);
   --app-card-info-surface: hsl(var(--town-info) / 0.12);
   --app-card-info-border: hsl(var(--town-info) / 0.35);
   --app-card-feedback-surface: hsl(var(--town-destructive) / 0.12);

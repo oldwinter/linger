@@ -451,6 +451,14 @@ function renderPage(
 }
 
 describe("ModelArenaForgePage", () => {
+  it("does not render its own main landmark when nested inside SettingsLayout", () => {
+    const client = createFakeClient();
+    renderPage(client, "cyber_debate");
+
+    expect(screen.queryByRole("main")).toBeNull();
+    expect(document.querySelectorAll("main")).toHaveLength(0);
+  });
+
   it("runs a multi-round Cyber Debate and renders transcript plus Consensus vs Divergence synthesis", async () => {
     const client = createFakeClient();
     renderPage(client, "cyber_debate");
@@ -802,5 +810,74 @@ describe("ModelArenaForgePage", () => {
     expect(screen.getByText(zhCN.modelArenaForge.forgeCheckHold)).toBeVisible();
     expect(screen.queryByText("OK")).toBeNull();
     expect(screen.queryByText("Hold")).toBeNull();
+  });
+
+  it("localizes idle-gate backend details and transport failures in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    const baseClient = createFakeClient();
+    const client = createFakeClient({
+      runCyberDebate: vi.fn(async () => {
+        throw new Error("Failed to fetch");
+      }),
+      getLoraForgeOverview: vi.fn(
+        async (): Promise<LoraForgeOverviewView> => ({
+          ...(await baseClient.getLoraForgeOverview()),
+          idleGate: {
+            permitted: false,
+            checks: [
+              { id: "power", passed: true, detail: "Plugged into AC power" },
+              {
+                id: "idle_slots",
+                passed: true,
+                detail: "All local inference slots are idle",
+              },
+              {
+                id: "user_idle",
+                passed: false,
+                detail: "User active (idle 30s < required 300s)",
+              },
+              {
+                id: "thermal",
+                passed: true,
+                detail: "Thermal nominal (42 C)",
+              },
+              {
+                id: "memory",
+                passed: true,
+                detail: "12.4 GiB free memory headroom",
+              },
+            ],
+            blockingReasons: ["user_idle"],
+            evaluatedAt: "2026-12-02T03:00:00Z",
+          },
+        }),
+      ),
+    });
+
+    renderPage(client, "cyber_debate");
+    fireEvent.change(
+      screen.getByLabelText(zhCN.modelArenaForge.debateTopicLabel),
+      { target: { value: "Should we adopt oMLX prefix cache?" } },
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.modelArenaForge.debateStart }),
+    );
+    expect(
+      await screen.findByText(zhCN.modelArenaForge.localInferenceUnavailable),
+    ).toBeVisible();
+
+    fireEvent.click(
+      screen.getByRole("tab", { name: zhCN.modelArenaForge.tabLoraForge }),
+    );
+    expect(
+      await screen.findByText(zhCN.modelArenaForge.forgeDetailPowerAc),
+    ).toBeVisible();
+    expect(
+      screen.getByText(zhCN.modelArenaForge.forgeDetailSlotsIdle),
+    ).toBeVisible();
+    const checksGrid = screen.getByTestId("idle-gate-checks-grid");
+    expect(checksGrid.className).toContain("lg:grid-cols-3");
+    expect(checksGrid.className).toContain("2xl:grid-cols-5");
+    expect(checksGrid.className).not.toContain("lg:grid-cols-5");
   });
 });

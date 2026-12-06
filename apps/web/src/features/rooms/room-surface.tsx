@@ -563,7 +563,7 @@ function RoomSurfaceContent({
           data-detail-open={Boolean(legacyProfileActor) || panelLayoutActive}
         >
           <div className="flex h-full min-h-0 w-full min-w-0">
-            <section
+            <main
               aria-label={t(roomSurfaceMessages.roomRegion, {
                 name: roomTitle,
               })}
@@ -621,7 +621,7 @@ function RoomSurfaceContent({
                   <Outlet context={roomOutletContext} />
                 </RouteContentBoundary>
               </div>
-            </section>
+            </main>
             {legacyProfileActor ? (
               <Suspense fallback={null}>
                 <ActorProfilePanel

@@ -6,6 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { StrictMode, useState } from "react";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 
@@ -1525,5 +1526,249 @@ describe("ActionCenterDrawer", () => {
         { roomId: "room-origin", taskId: "task-ac-1" },
       ]),
     );
+  });
+
+  it("restores focus to the trigger button after closing with Escape under StrictMode", async () => {
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <StrictMode>
+          <MemoryRouter>
+            <button onClick={() => setOpen(true)} type="button">
+              Action center
+            </button>
+            {open ? (
+              <ActionCenterDrawer
+                failedRoomIds={[]}
+                onClose={() => setOpen(false)}
+                rooms={[makeRoom("room-quiet")]}
+                runningRoomIds={[]}
+                tenantId="tenant-northstar"
+              />
+            ) : null}
+          </MemoryRouter>
+        </StrictMode>
+      );
+    }
+
+    render(<Harness />);
+    const trigger = screen.getByRole("button", { name: "Action center" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const dialog = screen.getByRole("dialog", { name: "Action center" });
+    const closeButton = within(dialog).getByRole("button", {
+      name: "Close action center",
+    });
+    expect(closeButton).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("does not steal focus when navigating to a room from inside the drawer", async () => {
+    const runningRoom = makeRoom("room-working", { name: "Release Ops" });
+
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <MemoryRouter>
+          <button onClick={() => setOpen(true)} type="button">
+            Action center
+          </button>
+          {open ? (
+            <ActionCenterDrawer
+              failedRoomIds={[]}
+              onClose={() => setOpen(false)}
+              rooms={[runningRoom]}
+              runningRoomIds={["room-working"]}
+              tenantId="tenant-northstar"
+            />
+          ) : null}
+        </MemoryRouter>
+      );
+    }
+
+    render(<Harness />);
+    const trigger = screen.getByRole("button", { name: "Action center" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("button", { name: "View Running" }));
+
+    const openRoomLink = screen.getByRole("link", {
+      name: "Open Release Ops",
+    });
+    openRoomLink.focus();
+    fireEvent.click(openRoomLink);
+
+    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    await Promise.resolve();
+    expect(trigger).not.toHaveFocus();
+  });
+
+  it("preserves focus on an external element when closing the drawer", async () => {
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <MemoryRouter>
+          <button onClick={() => setOpen(true)} type="button">
+            Action center
+          </button>
+          <button type="button">Other control</button>
+          {open ? (
+            <ActionCenterDrawer
+              failedRoomIds={[]}
+              onClose={() => setOpen(false)}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId="tenant-northstar"
+            />
+          ) : null}
+        </MemoryRouter>
+      );
+    }
+
+    render(<Harness />);
+    const trigger = screen.getByRole("button", { name: "Action center" });
+    const otherControl = screen.getByRole("button", { name: "Other control" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    expect(
+      screen.getByRole("button", { name: "Close action center" }),
+    ).toHaveFocus();
+
+    otherControl.focus();
+    expect(otherControl).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    await Promise.resolve();
+    expect(otherControl).toHaveFocus();
+    expect(trigger).not.toHaveFocus();
+  });
+
+  it("preserves explicit focus moved by onClose without stealing it back", async () => {
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <MemoryRouter>
+          <button onClick={() => setOpen(true)} type="button">
+            Action center
+          </button>
+          <button id="next-target" type="button">
+            Next target
+          </button>
+          {open ? (
+            <ActionCenterDrawer
+              failedRoomIds={[]}
+              onClose={() => {
+                setOpen(false);
+                document.getElementById("next-target")?.focus();
+              }}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId="tenant-northstar"
+            />
+          ) : null}
+        </MemoryRouter>
+      );
+    }
+
+    render(<Harness />);
+    const trigger = screen.getByRole("button", { name: "Action center" });
+    const nextTarget = screen.getByRole("button", { name: "Next target" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    await Promise.resolve();
+    expect(nextTarget).toHaveFocus();
+    expect(trigger).not.toHaveFocus();
+  });
+
+  it("restores focus to the trigger button after closing via backdrop click", async () => {
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <MemoryRouter>
+          <button onClick={() => setOpen(true)} type="button">
+            Action center
+          </button>
+          {open ? (
+            <ActionCenterDrawer
+              failedRoomIds={[]}
+              onClose={() => setOpen(false)}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId="tenant-northstar"
+            />
+          ) : null}
+        </MemoryRouter>
+      );
+    }
+
+    render(<Harness />);
+    const trigger = screen.getByRole("button", { name: "Action center" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const closeButton = screen.getByRole("button", {
+      name: "Close action center",
+    });
+    expect(closeButton).toHaveFocus();
+
+    // Simulate clicking the unfocusable backdrop, which blurs the close button to body.
+    closeButton.blur();
+    expect(document.activeElement).toBe(document.body);
+    const backdropOverlay = screen.getByTestId("action-center-backdrop")
+      .firstElementChild as HTMLElement;
+    fireEvent.click(backdropOverlay);
+
+    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    await waitFor(() => expect(trigger).toHaveFocus());
+  });
+
+  it("does not restore focus when the trigger unmounted before close", async () => {
+    function Harness() {
+      const [showTrigger, setShowTrigger] = useState(true);
+      const [open, setOpen] = useState(false);
+      return (
+        <MemoryRouter>
+          {showTrigger ? (
+            <button onClick={() => setOpen(true)} type="button">
+              Action center
+            </button>
+          ) : null}
+          <button onClick={() => setShowTrigger(false)} type="button">
+            Hide trigger
+          </button>
+          {open ? (
+            <ActionCenterDrawer
+              failedRoomIds={[]}
+              onClose={() => setOpen(false)}
+              rooms={[]}
+              runningRoomIds={[]}
+              tenantId="tenant-northstar"
+            />
+          ) : null}
+        </MemoryRouter>
+      );
+    }
+
+    render(<Harness />);
+    const trigger = screen.getByRole("button", { name: "Action center" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide trigger" }));
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    expect(screen.queryByRole("dialog", { name: "Action center" })).toBeNull();
+    await Promise.resolve();
+    expect(trigger.isConnected).toBe(false);
+    expect(document.activeElement).not.toBe(trigger);
   });
 });

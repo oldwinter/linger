@@ -7,8 +7,10 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { localModelsQueryKey } from "@/features/local-models/local-models-queries";
 import {
@@ -40,6 +42,10 @@ const runtimeModels = [
 ];
 
 describe("Direct Agent runtime settings", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
+
   it("hides the entry from another Agent sponsor", () => {
     renderSwitch({ currentActorId: "someone-else" });
     expect(screen.queryByRole("button")).toBeNull();
@@ -1002,6 +1008,35 @@ describe("Direct Agent runtime settings", () => {
       "Inkling 2 Mini · High-fidelity compact · UD-Q4_K_XL · PolyStrata · 128K · Loaded",
     );
   });
+
+  it("localizes the trigger accessible name and tooltip in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    const { unmount } = renderSwitch({});
+    const expectedLabel = zhCN.composer.switchModelCurrent.replace(
+      "{model}",
+      "5.4 Sol",
+    );
+    const expectedTitle = zhCN.composer.switchModelCurrentWithEffort
+      .replace("{model}", "5.4 Sol")
+      .replace("{effort}", zhCN.composer.effortMedium);
+    const trigger = await screen.findByRole("button", { name: expectedLabel });
+    expect(trigger).toHaveAttribute("title", expectedTitle);
+    expect(screen.queryByRole("button", { name: /Switch model/i })).toBeNull();
+    unmount();
+
+    const withoutEffort: TeamHubTenantAgent = {
+      ...localAgent(),
+      runtime: {
+        ...localAgent().runtime,
+        reasoning_effort: undefined,
+      },
+    };
+    renderSwitch({ registration: withoutEffort });
+    const plainTrigger = await screen.findByRole("button", {
+      name: expectedLabel,
+    });
+    expect(plainTrigger).toHaveAttribute("title", expectedLabel);
+  });
 });
 
 function renderSwitch({
@@ -1038,7 +1073,7 @@ function renderSwitch({
       },
     ],
   }));
-  render(
+  return render(
     <MemoryRouter>
       <QueryClientProvider
         client={

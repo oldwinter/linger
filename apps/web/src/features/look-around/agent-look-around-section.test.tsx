@@ -1,12 +1,22 @@
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import {
+  formatLocale,
+  resetLanguageForTest,
+  setLanguage,
+} from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
 import { AgentLookAroundSection } from "./agent-look-around-section";
+
+afterEach(() => {
+  resetLanguageForTest();
+});
 
 function renderSection(runtime = createTestTeamHubRuntime()) {
   const queryClient = new QueryClient({
@@ -292,6 +302,69 @@ describe("AgentLookAroundSection", () => {
     expect(
       await screen.findByText(
         "Window start hour must be earlier than window end hour.",
+      ),
+    ).toBeVisible();
+  });
+
+  it("uses data-theme status tokens, distinct unchecked switch styling, and active app locale for timestamps", async () => {
+    const lastRunAt = "2026-12-04T09:30:00Z";
+    const runtime = createTestTeamHubRuntime();
+    runtime.server
+      .on("GET", "/v0/tenants/{tenantId}/agents/{agentId}/look-around", () => ({
+        agent_actor_id: "actor-agent-codex",
+        enabled: false,
+        cadence_preset: "balanced",
+        interval_hours: 4,
+        active_hours_start: 8,
+        active_hours_end: 21,
+        timezone: "Asia/Shanghai",
+        max_duration_sec: 120,
+        scope_repos: [],
+        scope_channels: [],
+        last_status: "succeeded",
+        last_run_at: lastRunAt,
+        consecutive_failures: 0,
+      }))
+      .on(
+        "GET",
+        "/v0/tenants/{tenantId}/agents/{agentId}/look-around/suggestions",
+        () => ({
+          items: [],
+          active_count: 0,
+          max_active_suggestions: 5,
+          featured_suggestions_limit: 3,
+        }),
+      );
+
+    await setLanguage("zh-CN");
+    renderSection(runtime);
+
+    const readOnlyBadge = await screen.findByText(
+      zhCN.agentLookAround.readOnlyBadge,
+    );
+    expect(readOnlyBadge.className).toContain(
+      "text-[var(--app-status-success-text)]",
+    );
+    expect(readOnlyBadge.className).not.toContain("dark:");
+
+    const toggle = await screen.findByRole("switch", {
+      name: zhCN.agentLookAround.toggleLabel,
+    });
+    expect(toggle.className).toContain("border-app-border-interactive");
+    expect(toggle.firstElementChild?.className).toContain("bg-foreground/75");
+
+    const expectedTime = new Date(lastRunAt).toLocaleString(
+      formatLocale("zh-CN"),
+      {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      },
+    );
+    expect(
+      screen.getByText(
+        zhCN.agentLookAround.lastRunAt.replace("{time}", expectedTime),
       ),
     ).toBeVisible();
   });

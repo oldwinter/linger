@@ -162,6 +162,7 @@ export function AccountMenu({
       <ActionMenu
         label={t(accountMenuMessages.label)}
         placement="top-start"
+        menuClassName="app-popover-card fixed z-[100] w-[264px] p-1"
         buttonClassName={`flex size-11 items-center justify-center rounded-full outline-none transition-colors hover:bg-sidebar-muted aria-expanded:bg-sidebar-muted focus-visible:ring-2 focus-visible:ring-ring md:size-8 ${inSettings ? "bg-sidebar-muted" : ""}`}
         trigger={
           <span className="relative flex">
@@ -242,7 +243,7 @@ export function AccountMenu({
                     <button
                       aria-checked={active}
                       className={cn(
-                        "flex min-h-8 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                        "flex min-h-8 min-w-0 items-center justify-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                         active
                           ? "bg-app-surface text-app-ink shadow-sm"
                           : "text-app-muted hover:text-app-ink",
@@ -255,7 +256,7 @@ export function AccountMenu({
                       role="radio"
                       type="button"
                     >
-                      <Icon icon={option.icon} size={14} />
+                      <Icon className="shrink-0" icon={option.icon} size={14} />
                       <span className="truncate">{t(option.label)}</span>
                     </button>
                   );

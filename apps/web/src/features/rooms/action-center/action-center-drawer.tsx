@@ -182,6 +182,7 @@ export function ActionCenterDrawer({
   const titleId = useId();
   const dialogRef = useRef<HTMLElement>(null);
   const closeButtonRef = useRef<HTMLButtonElement>(null);
+  const skipFocusRestoreRef = useRef(false);
   const runtime = useOptionalTeamHubRuntime();
   const desktopComputer = useDesktopComputer();
   const queryClient = useContext(QueryClientContext);
@@ -275,15 +276,17 @@ export function ActionCenterDrawer({
     window.addEventListener("keydown", handleKeyDown);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      if (skipFocusRestoreRef.current) return;
       const focusWasInside =
         !dialog ||
         document.activeElement === null ||
         document.activeElement === document.body ||
+        document.activeElement === document.documentElement ||
         dialog.contains(document.activeElement);
       if (focusWasInside) {
         const fallback = resolveReturnFocus();
         queueMicrotask(() => {
-          if (dialog?.isConnected) return;
+          if (skipFocusRestoreRef.current || dialog?.isConnected) return;
           const active = document.activeElement;
           if (
             active !== null &&
@@ -464,6 +467,7 @@ export function ActionCenterDrawer({
     snoozedCount === 0;
 
   const handleRoomJump = () => {
+    skipFocusRestoreRef.current = true;
     onClose();
     onNavigate?.();
   };

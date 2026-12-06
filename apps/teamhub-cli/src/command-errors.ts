@@ -191,6 +191,30 @@ const exitCodes: Record<ErrorCode, 1 | 2 | 3 | 4 | 5> = {
   service_upgrading: 1,
 };
 
+const templatesWithoutIssues: Partial<Record<RemoteCode, string>> = {
+  invalid_request:
+    "TeamHub rejected the request; check this command's --help and --schema.",
+  invalid_input:
+    "TeamHub rejected the input; check this command's --help and --schema.",
+};
+
+function remoteErrorMessage(
+  code: string,
+  command: string | undefined,
+  hasIssues: boolean,
+): string {
+  if (code === "version_conflict" && !command?.startsWith("docs ")) {
+    return "The resource changed since it was read; read it again before retrying.";
+  }
+  if (!hasIssues && Object.hasOwn(templatesWithoutIssues, code)) {
+    const fallback = templatesWithoutIssues[code as RemoteCode];
+    if (fallback) return fallback;
+  }
+  return Object.hasOwn(templates, code)
+    ? templates[code as RemoteCode]
+    : "The TeamHub operation could not be completed.";
+}
+
 /** Every code with an exit code; the closed-set test reads it. */
 export const knownErrorCodes = Object.keys(exitCodes) as ErrorCode[];
 /** Every code TeamHub can send with a template; the closed-set test reads it. */
@@ -201,17 +225,15 @@ export function formatCommandError(
   context: { command?: string; target?: CommandTarget; usage?: string[] },
 ): CommandError {
   const code: string = error.code;
+  const hasIssues =
+    Array.isArray(error.details.issues) && error.details.issues.length > 0;
   // This CLI authored every local message. Backend and provider prose never
   // reaches the caller: it can reveal routing addresses or credentials, and
   // authority or existence is never inferred from it.
   const message =
     error.origin === "local"
       ? singleLine(error.message)
-      : code === "version_conflict" && !context.command?.startsWith("docs ")
-        ? "The resource changed since it was read; read it again before retrying."
-        : Object.hasOwn(templates, code)
-          ? templates[code as RemoteCode]
-          : "The TeamHub operation could not be completed.";
+      : remoteErrorMessage(code, context.command, hasIssues);
   const details = Object.fromEntries(
     [
       "http_status",

@@ -539,7 +539,7 @@ export function SiliconLeaderboardPanel({
             </div>
           </div>
 
-          <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
             <SegmentedTabs
               items={axisTabs}
               label={t(m.axisTabsLabel)}

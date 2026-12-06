@@ -401,7 +401,7 @@ export function StudioApprovalDrawer({
 
               {riskLevel === "high" ? (
                 <div
-                  className="rounded-xl border border-app-danger-border bg-app-status-danger-surface p-3 text-xs leading-5 text-app-danger"
+                  className="rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-3 text-xs leading-5 text-(--app-status-danger-text)"
                   data-testid="high-risk-review-guard"
                 >
                   {t(m.drawerHighRiskNotice)}
@@ -409,7 +409,10 @@ export function StudioApprovalDrawer({
               ) : null}
 
               {submitError ? (
-                <p className="text-xs text-app-danger" role="alert">
+                <p
+                  className="text-xs text-(--app-status-danger-text)"
+                  role="alert"
+                >
                   {submitError}
                 </p>
               ) : null}
@@ -521,7 +524,7 @@ export function StudioApprovalDrawer({
               </p>
             ) : null}
             {isError && agent.error_streak > 0 ? (
-              <p className="text-xs leading-5 text-app-danger">
+              <p className="text-xs leading-5 text-(--app-status-danger-text)">
                 {t(m.drawerErrorStreakDetail, { count: agent.error_streak })}
               </p>
             ) : null}

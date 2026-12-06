@@ -133,6 +133,20 @@ interface CloseGuard {
   beforeLeave?: () => Promise<void> | undefined;
 }
 
+/** True when a nested modal, menu, or external alert owns Escape first. */
+function hasBlockingEscapeOverlay(panel: HTMLElement | null): boolean {
+  if (
+    document.querySelector('dialog[open], [role="menu"]') ||
+    panel?.querySelector('[aria-expanded="true"]')
+  ) {
+    return true;
+  }
+  for (const dialog of document.querySelectorAll('[role="alertdialog"]')) {
+    if (!panel?.contains(dialog)) return true;
+  }
+  return false;
+}
+
 export default function PocketNotePanel({
   accountId: accountIdProp,
   anchor,
@@ -197,6 +211,38 @@ export default function PocketNotePanel({
     [closeRef],
   );
 
+  function handleEscape(event: KeyboardEvent): boolean {
+    if (
+      event.key !== "Escape" ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      hasBlockingEscapeOverlay(panelRef.current)
+    ) {
+      return false;
+    }
+    const guard = closeGuard.current;
+    if (guard?.dialogOpen?.()) return false;
+    if (guard?.listening()) {
+      event.preventDefault();
+      void guard.stop();
+      return true;
+    }
+    if (guard?.onEscape?.()) {
+      event.preventDefault();
+      return true;
+    }
+    if (panelRef.current?.querySelector('[role="alertdialog"]')) {
+      return false;
+    }
+    event.preventDefault();
+    void Promise.resolve(latestClose.current()).then((closed) => {
+      if (closed) anchor?.focus();
+    });
+    return true;
+  }
+  const onDocumentEscape = useEffectEvent(handleEscape);
+
   useEffect(() => {
     function closeOnOutside(event: PointerEvent) {
       const target = event.target as Node;
@@ -217,26 +263,7 @@ export default function PocketNotePanel({
       void latestClose.current();
     }
     function closeOnEscape(event: KeyboardEvent) {
-      if (
-        event.key !== "Escape" ||
-        event.defaultPrevented ||
-        event.isComposing ||
-        event.keyCode === 229 ||
-        document.querySelector("dialog[open]")
-      ) {
-        return;
-      }
-      const guard = closeGuard.current;
-      if (guard?.dialogOpen?.()) return;
-      event.preventDefault();
-      if (guard?.listening()) {
-        void guard.stop();
-        return;
-      }
-      if (guard?.onEscape?.()) return;
-      void Promise.resolve(latestClose.current()).then((closed) => {
-        if (closed) anchor?.focus();
-      });
+      onDocumentEscape(event);
     }
     document.addEventListener("pointerdown", closeOnOutside);
     document.addEventListener("keydown", closeOnEscape);
@@ -334,6 +361,7 @@ export default function PocketNotePanel({
             key={`${accountId ?? ""}:${tenantId}:${offlineDate}:offline`}
             offlineLoad
             onClose={() => void close()}
+            onEscape={handleEscape}
             onOfflineDraftDiscarded={() => {
               setOfflineDraftVersion((value) => value + 1);
             }}
@@ -400,6 +428,7 @@ export default function PocketNotePanel({
             key={`${accountId ?? ""}:${tenantId}:${today}`}
             onAutoSaveRecoveredConsumed={() => setAutoSaveRecoveredOnce(false)}
             onClose={() => void close()}
+            onEscape={handleEscape}
             onOpenChat={onOpenChat}
             onShowAll={() => setView({ kind: "all" })}
             storedText={todayNote?.text ?? ""}
@@ -479,6 +508,7 @@ function TodayPocketNote({
   offlineLoad = false,
   onAutoSaveRecoveredConsumed,
   onClose,
+  onEscape,
   onOfflineDraftDiscarded,
   onOpenChat,
   onRetryLoad,
@@ -502,6 +532,7 @@ function TodayPocketNote({
   /** Server updated_at token for today's page ("" when empty, undefined only for synthetic empty timestamps). */
   storedUpdatedAt?: string;
   onClose: () => void;
+  onEscape?: (event: KeyboardEvent) => boolean;
   onOfflineDraftDiscarded?: () => void;
   onOpenChat?: () => void;
   onRetryLoad?: () => Promise<void>;
@@ -1238,6 +1269,7 @@ function TodayPocketNote({
               fitContent={Boolean(earlier)}
               maxLength={maximumNoteLength}
               onChange={update}
+              onEscape={onEscape}
               onFull={() => setTruncated(true)}
               ref={editorRef}
               value={text}

@@ -10,11 +10,7 @@ import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
-import {
-  SettingsGroup,
-  SettingsRow,
-  SettingsRowText,
-} from "@/components/ui/settings-group";
+import { SettingsGroup, SettingsRow } from "@/components/ui/settings-group";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { commonMessages } from "@/i18n/common.messages";
@@ -205,7 +201,7 @@ export function AgentMcpServersSection({
         <h3 className="px-1 text-xs font-medium text-muted-foreground">
           {sectionTitle}
         </h3>
-        <SettingsGroup ariaLabel={sectionTitle}>
+        <SettingsGroup>
           <SettingsRow icon={<Icon icon={PlugSocketIcon} size={16} />}>
             <p
               className="flex-1 text-[13px] text-muted-foreground"
@@ -225,7 +221,7 @@ export function AgentMcpServersSection({
         <h3 className="px-1 text-xs font-medium text-muted-foreground">
           {sectionTitle}
         </h3>
-        <SettingsGroup ariaLabel={sectionTitle}>
+        <SettingsGroup>
           <SettingsRow icon={<Icon icon={PlugSocketIcon} size={16} />}>
             <p
               className="min-w-0 flex-1 text-[13px] text-app-danger"
@@ -406,7 +402,7 @@ export function AgentMcpServersSection({
                   className="h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-app-focus"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 items-end gap-2 sm:grid-cols-2">
                 <div className="flex flex-col gap-1">
                   <label
                     htmlFor={`${formId}-header-name`}
@@ -467,12 +463,16 @@ export function AgentMcpServersSection({
         </form>
       ) : null}
 
-      <SettingsGroup ariaLabel={sectionTitle}>
+      <SettingsGroup>
         <SettingsRow>
-          <SettingsRowText
-            title={t(m.inheritSharedLabel)}
-            description={t(m.inheritSharedHint)}
-          />
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium leading-5 text-app-ink">
+              {t(m.inheritSharedLabel)}
+            </p>
+            <p className="mt-px text-xs leading-4 text-app-muted">
+              {t(m.inheritSharedHint)}
+            </p>
+          </div>
           <input
             type="checkbox"
             aria-label={t(m.inheritSharedLabel)}
@@ -485,7 +485,9 @@ export function AgentMcpServersSection({
 
         {agentServers.length === 0 && inheritedServers.length === 0 ? (
           <SettingsRow icon={<Icon icon={PlugSocketIcon} size={16} />}>
-            <SettingsRowText muted title={t(m.empty)} />
+            <p className="min-w-0 flex-1 text-sm font-medium leading-5 text-app-muted">
+              {t(m.empty)}
+            </p>
           </SettingsRow>
         ) : (
           <>
@@ -559,7 +561,7 @@ function McpServerRow({
             </span>
           ) : null}
           {server.auth_configured ? (
-            <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-400">
+            <span className="rounded bg-[var(--app-status-success-surface)] px-1.5 py-0.5 text-[10px] font-medium text-app-success">
               {t(m.authConfigured)}
             </span>
           ) : null}

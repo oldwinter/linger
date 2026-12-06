@@ -241,7 +241,7 @@ function AgentPackageExportSection({ tenantId }: { tenantId: string }) {
 
       {successFilename ? (
         <p
-          className="flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 [overflow-wrap:anywhere] dark:text-emerald-300"
+          className="flex items-center gap-1.5 rounded-xl border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-3 py-2 text-xs text-[var(--app-status-success-text)] [overflow-wrap:anywhere]"
           role="status"
         >
           <Icon className="shrink-0" icon={CheckmarkCircle02Icon} size={14} />
@@ -504,7 +504,7 @@ function AgentPackageImportSection({
               <p className="font-medium text-foreground">
                 {t(m.planWarningsHeading)}
               </p>
-              <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-amber-700 dark:text-amber-300">
+              <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-[var(--app-status-warning-text)]">
                 {preview.plan.warnings.map((warning, idx) => (
                   <li key={`${warning}-${idx}`}>{warning}</li>
                 ))}
@@ -516,7 +516,7 @@ function AgentPackageImportSection({
 
       {importedName ? (
         <p
-          className="flex items-center gap-1.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+          className="flex items-center gap-1.5 rounded-xl border border-[var(--app-status-success-border)] bg-[var(--app-status-success-surface)] px-3 py-2 text-xs text-[var(--app-status-success-text)]"
           role="status"
         >
           <Icon icon={CheckmarkCircle02Icon} size={14} />

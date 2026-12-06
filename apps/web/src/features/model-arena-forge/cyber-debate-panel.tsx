@@ -16,6 +16,7 @@ import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import type { ModelArenaForgeClient } from "./api";
+import { formatArenaForgeError } from "./formatters";
 import { modelArenaForgeStrings as m } from "./model-arena-forge.messages";
 import { useRunCyberDebateMutation } from "./queries";
 import type {
@@ -202,7 +203,7 @@ export function CyberDebatePanel({
       setResult(debateResult);
     } catch (error) {
       setErrorMessage(
-        error instanceof Error ? error.message : t(m.debateErrorFallback),
+        formatArenaForgeError(error, t(m.debateErrorFallback), t),
       );
     } finally {
       if (abortRef.current === controller) {

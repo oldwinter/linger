@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type {
@@ -8,10 +8,21 @@ import type {
   TeamHubAgentMemoryState,
   TeamHubAgentMemoryUpdateRequest,
 } from "@/features/teamhub/teamhub-types";
+import {
+  formatLocale,
+  resetLanguageForTest,
+  setLanguage,
+} from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
+import { formatDateTime } from "@/lib/date-format";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 import { teamHubErrorResponse } from "@/test/teamhub-test-server";
 
 import { AgentMemoryPanel } from "./agent-memory-panel";
+
+afterEach(() => {
+  resetLanguageForTest();
+});
 
 function renderPanel(runtime = createTestTeamHubRuntime()) {
   const queryClient = new QueryClient({
@@ -222,6 +233,83 @@ describe("AgentMemoryPanel", () => {
     expect(
       await screen.findByText(
         "Only this Agent's sponsor can view or edit its persistent memory.",
+      ),
+    ).toBeVisible();
+  });
+
+  it("renders DiffPreview with semantic data-theme status tokens and formats revision timestamps with the active app locale", async () => {
+    const createdAt = "2026-12-01T10:00:00Z";
+    const runtime = createTestTeamHubRuntime();
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory",
+      () => ({
+        agent_actor_id: "actor-codex",
+        revision: 2,
+        summary: "Prefers concise reports",
+        memory: "# Standing Facts\n- Old rule",
+        updated_at: createdAt,
+        journal_months: [],
+      }),
+    );
+    runtime.server.on(
+      "GET",
+      "/v0/tenants/{tenantId}/agents/{agentId}/memory/history",
+      () => ({
+        items: [
+          {
+            id: "rev_2",
+            revision: 2,
+            source: "human_edit",
+            actor_id: "actor-jenny",
+            note: "Updated rule",
+            before_summary: "Prefers concise reports",
+            after_summary: "Prefers concise reports",
+            before_memory: "# Standing Facts\n- Old rule",
+            after_memory: "# Standing Facts\n- New rule",
+            added_lines: 1,
+            removed_lines: 1,
+            created_at: createdAt,
+          },
+        ],
+        has_more: false,
+      }),
+    );
+
+    await setLanguage("zh-CN");
+    renderPanel(runtime);
+
+    const textarea = await screen.findByLabelText(zhCN.agentMemory.memoryLabel);
+    fireEvent.change(textarea, {
+      target: { value: "# Standing Facts\n- New rule" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: zhCN.agentMemory.previewDiffToggle }),
+    );
+
+    const addedLine = screen.getByText(/\+ - New rule/);
+    const removedLine = screen.getByText(/- - Old rule/);
+    expect(addedLine.className).toContain(
+      "bg-[var(--app-status-success-surface)]",
+    );
+    expect(addedLine.className).toContain(
+      "text-[var(--app-status-success-text)]",
+    );
+    expect(removedLine.className).toContain(
+      "bg-[var(--app-status-danger-surface)]",
+    );
+    expect(removedLine.className).toContain(
+      "text-[var(--app-status-danger-text)]",
+    );
+    expect(addedLine.className).not.toContain("dark:");
+    expect(removedLine.className).not.toContain("dark:");
+
+    fireEvent.click(
+      screen.getByRole("tab", { name: zhCN.agentMemory.subtabHistory }),
+    );
+    expect(
+      await screen.findByText(
+        formatDateTime(createdAt, undefined, formatLocale("zh-CN")),
       ),
     ).toBeVisible();
   });

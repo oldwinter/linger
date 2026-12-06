@@ -2564,6 +2564,22 @@ describe("Message Composer reference tokens", () => {
     );
     expect(input).toHaveValue("Ask to look");
   });
+
+  it("toggles the Send button disabled state cleanly without forcing !opacity-100", () => {
+    render(<MessageComposer onSend={vi.fn()} />);
+    const editor = screen.getByLabelText<HTMLTextAreaElement>("Message Room");
+    const sendButton = screen.getByRole("button", { name: "Send message" });
+
+    expect(sendButton).toBeDisabled();
+    expect(sendButton).toHaveClass("message-composer-send");
+    expect(sendButton).not.toHaveClass("disabled:!opacity-100");
+
+    fireEvent.change(editor, { target: { value: "Hello" } });
+    expect(sendButton).toBeEnabled();
+
+    fireEvent.change(editor, { target: { value: "   " } });
+    expect(sendButton).toBeDisabled();
+  });
 });
 
 function stagedReply(

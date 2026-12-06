@@ -102,6 +102,12 @@ var stripManagedOverlayEnvKeys = []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI
 
 var managedProfileHomes = []string{"pi-home", "byok-home", "gateway-home"}
 
+var supportedModelSourceRuntimes = []string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}
+
+func isSupportedModelSourceRuntime(runtimeName string) bool {
+	return slices.Contains(supportedModelSourceRuntimes, runtimeName)
+}
+
 // ReadOverlay reads the persisted model-source.json from stateDir, returning
 // nil when absent or invalid so callers preserve existing behavior. Only
 // PI_CODING_AGENT_DIR is loaded into Environment; legacy CODEX_HOME and
@@ -119,8 +125,8 @@ func ReadOverlay(stateDir string) *OverlayState {
 		return nil
 	}
 	if doc.Schema != modelSourceSchema ||
-		!slices.Contains([]string{"local", "subscription", "byok"}, doc.Mode) ||
-		!slices.Contains([]string{"claude", "codex", "pi"}, doc.Runtime) {
+		!isSupportedModelSourceMode(doc.Mode) ||
+		!isSupportedModelSourceRuntime(doc.Runtime) {
 		return nil
 	}
 	env := make(map[string]string)
@@ -128,7 +134,7 @@ func ReadOverlay(stateDir string) *OverlayState {
 		env["PI_CODING_AGENT_DIR"] = filepath.Clean(value)
 	}
 	paths := make(map[string]string)
-	for _, rt := range []string{"claude", "codex", "pi"} {
+	for _, rt := range managedRuntimeNames {
 		if value := strings.TrimSpace(doc.RuntimePaths[rt]); value != "" && filepath.IsAbs(value) {
 			paths[rt] = filepath.Clean(value)
 		}
@@ -1017,7 +1023,7 @@ func (m *ModelSource) Apply(ctx context.Context, apply ModelSourceApply) (wire.M
 			Message: "Unsupported model source mode.",
 		}
 	}
-	if apply.Runtime != "" && !slices.Contains([]string{"claude", "codex", "pi", "antigravity", "gemini", "cursor", "opencode", "hermes"}, apply.Runtime) {
+	if apply.Runtime != "" && !isSupportedModelSourceRuntime(apply.Runtime) {
 		return wire.ModelSourceStatus{}, &ModelSourceError{
 			Code:    "MODEL_SOURCE_INVALID",
 			Message: "Unsupported AI runtime.",

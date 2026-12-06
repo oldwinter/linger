@@ -22,7 +22,7 @@ import type {
   MeetingCoachStateSnapshot,
   VoiceRegistrySnapshot,
 } from "./types";
-import { VoiceCompanionPage } from "./voice-companion-page";
+import { BriefingRoutePage, VoiceCompanionPage } from "./voice-companion-page";
 
 function createQueryClient(): QueryClient {
   return new QueryClient({
@@ -908,5 +908,126 @@ describe("VoiceCompanionPage", () => {
     expect(
       screen.getByLabelText(zhCN.voiceCompanion.interruptInputLabel),
     ).toHaveValue("Confirm the release checklist");
+  });
+
+  it("classifies 200 HTML SPA fallback responses as structured NOT_FOUND instead of JSON parse errors", async () => {
+    const htmlFetch = vi.fn<typeof fetch>(async () => {
+      return new Response("<!doctype html><html><body>Linger</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      });
+    });
+    const htmlClient = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: htmlFetch,
+    });
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <VoiceCompanionPage client={htmlClient} scope="html-fallback-scope" />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Service unavailable")).toBeVisible();
+    expect(
+      screen.getByText(
+        "Voice companion API route is not mounted on this host.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/Unexpected token/i)).toBeNull();
+  });
+
+  it("wraps the standalone /briefing route in a single scrollable main landmark without duplicating main inside Settings", async () => {
+    const stubFetch = vi.fn<typeof fetch>(async (input) => {
+      const url = new URL(
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url,
+      );
+      if (url.pathname.endsWith("/voices")) {
+        return Response.json({
+          profiles: [],
+          assignments: {
+            another_me: null,
+            podcast_host: null,
+            co_host: null,
+          },
+        });
+      }
+      if (url.pathname.endsWith("/briefings/latest")) {
+        return Response.json({ briefing: null });
+      }
+      return Response.json({
+        privacy: {
+          localOnly: true,
+          cloudUploadBlocked: true,
+          asrEndpointHost: "127.0.0.1",
+          llmEndpointHost: null,
+        },
+        quietMode: false,
+        cards: [],
+        pinnedCardIds: [],
+        windowChunkCount: 0,
+      });
+    });
+    const client = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: stubFetch,
+    });
+
+    const routeView = render(
+      <QueryClientProvider client={createQueryClient()}>
+        <BriefingRoutePage client={client} scope="briefing-route-scope" />
+      </QueryClientProvider>,
+    );
+
+    const main = await screen.findByTestId("briefing-route-main");
+    expect(main.tagName).toBe("MAIN");
+    expect(main.className).toContain("min-h-0");
+    expect(main.className).toContain("flex-1");
+    expect(main.className).toContain("overflow-y-auto");
+    expect(document.querySelectorAll("main")).toHaveLength(1);
+    routeView.unmount();
+
+    // SettingsPage already wraps its outlet in <main>, so VoiceCompanionPage itself stays landmark-free.
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <VoiceCompanionPage client={client} scope="settings-embed-scope" />
+      </QueryClientProvider>,
+    );
+    await screen.findByRole("heading", { level: 1, name: "Bot FM & Briefing" });
+    expect(document.querySelectorAll("main")).toHaveLength(0);
+  });
+
+  it("keeps the pure Web Audio Bot FM tab usable when all local voice-companion endpoints are offline", async () => {
+    const offlineFetch = vi.fn<typeof fetch>(async () => {
+      return new Response(
+        JSON.stringify({
+          error: { code: "NOT_FOUND", message: "Not found" },
+        }),
+        { status: 404, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    const offlineClient = createVoiceCompanionClient({
+      baseOrigin: "http://127.0.0.1:4100",
+      fetchImpl: offlineFetch,
+    });
+
+    render(
+      <QueryClientProvider client={createQueryClient()}>
+        <VoiceCompanionPage client={offlineClient} scope="offline-botfm" />
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Service unavailable")).toBeVisible();
+    const botFmTab = screen.getByRole("tab", { name: "Bot FM" });
+    expect(botFmTab).toBeVisible();
+
+    fireEvent.click(botFmTab);
+    expect(
+      await screen.findByRole("heading", { name: "Bot FM Three-Track Radio" }),
+    ).toBeVisible();
   });
 });

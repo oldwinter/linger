@@ -196,3 +196,68 @@ it("formats duplicate_message with actionable guidance and Existing message deta
   expect(text).not.toContain("Authorization card:");
   expect(text).not.toContain("room:secret");
 });
+
+it("omits 'see the issues' for remote invalid_request and invalid_input when issues are absent or empty without exposing remote prose", () => {
+  for (const [code, noun] of [
+    ["invalid_request", "request"],
+    ["invalid_input", "input"],
+  ] as const) {
+    for (const details of [
+      { http_status: 400, request_id: "request_no_issues" },
+      { http_status: 400, request_id: "request_empty_issues", issues: [] },
+    ]) {
+      const formatted = formatCommandError(
+        new CliError(
+          code,
+          "internal remote prose room:secret",
+          details,
+          "remote",
+        ),
+        { command: "message emoji" },
+      );
+      expect(formatted.message).toBe(
+        `TeamHub rejected the ${noun}; check this command's --help and --schema.`,
+      );
+      expect(formatted.message).not.toContain("see the issues");
+      expect(JSON.stringify(formatted)).not.toMatch(
+        /internal remote prose|room:secret/,
+      );
+    }
+  }
+});
+
+it("keeps 'see the issues' for remote invalid_request and invalid_input when structured issues are present without exposing remote prose", () => {
+  for (const [code, noun] of [
+    ["invalid_request", "request"],
+    ["invalid_input", "input"],
+  ] as const) {
+    const formatted = formatCommandError(
+      new CliError(
+        code,
+        "internal remote prose room:secret",
+        {
+          http_status: 400,
+          request_id: "request_with_issues",
+          issues: [
+            {
+              path: "message_id",
+              code: "reaction_unsupported",
+              message: "This Message does not support Reactions.",
+            },
+          ],
+        },
+        "remote",
+      ),
+      { command: "message emoji" },
+    );
+    expect(formatted.message).toBe(
+      `TeamHub rejected the ${noun}; see the issues, or check this command's --help and --schema.`,
+    );
+    expect(renderCommandError(formatted)).toContain(
+      "Issue: message_id: reaction_unsupported: This Message does not support Reactions.",
+    );
+    expect(JSON.stringify(formatted)).not.toMatch(
+      /internal remote prose|room:secret/,
+    );
+  }
+});

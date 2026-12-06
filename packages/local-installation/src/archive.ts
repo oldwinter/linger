@@ -53,6 +53,29 @@ function hasTarControlChar(value: string): boolean {
   return false;
 }
 
+function isAppleDoubleTarEntry(
+  entry: ReadEntry,
+  strippedParts: readonly string[],
+): boolean {
+  if (
+    entry.type !== "File" &&
+    entry.type !== "OldFile" &&
+    entry.type !== "ContiguousFile"
+  ) {
+    return false;
+  }
+  const leaf = strippedParts[strippedParts.length - 1];
+  return Boolean(leaf && leaf.startsWith("._"));
+}
+
+function tarStrippedParts(rawPath: string, strip: number): string[] {
+  return rawPath
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((part) => part.length > 0 && part !== ".")
+    .slice(strip);
+}
+
 function validateTarEntry(
   entry: ReadEntry,
   resolvedDest: string,
@@ -80,11 +103,19 @@ function validateTarEntry(
   const strippedParts = segments
     .filter((part) => part.length > 0 && part !== ".")
     .slice(strip);
+  const appleDouble = isAppleDoubleTarEntry(entry, strippedParts);
+  const partsToValidate = appleDouble
+    ? strippedParts.slice(0, -1)
+    : strippedParts;
+  const leaf = strippedParts[strippedParts.length - 1];
   if (
-    strippedParts.some(
+    partsToValidate.some(
       (part) =>
         part.includes(":") || /[. ]$/.test(part) || isWindowsReservedName(part),
-    )
+    ) ||
+    (appleDouble &&
+      leaf !== undefined &&
+      (leaf.includes(":") || leaf.endsWith(" ")))
   ) {
     return new Error(`Unsafe tar archive entry rejected: ${rawPath}`);
   }
@@ -199,7 +230,7 @@ export async function extractArchiveFallback(
           extractor.abort(err);
         }
       },
-      filter: (_entryPath, entry) => {
+      filter: (entryPath, entry) => {
         if (validationError) return false;
         entries += 1;
         const size =
@@ -217,6 +248,20 @@ export async function extractArchiveFallback(
         ) {
           limitError = new Error("Archive exceeds extraction limit.");
           limiter.destroy(limitError);
+          return false;
+        }
+        if (
+          "type" in entry &&
+          isAppleDoubleTarEntry(
+            entry,
+            tarStrippedParts(
+              "path" in entry && typeof entry.path === "string"
+                ? entry.path
+                : entryPath,
+              strip,
+            ),
+          )
+        ) {
           return false;
         }
         return !limitError;

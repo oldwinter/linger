@@ -28,6 +28,7 @@ it("hands a named job to someone else in the room", async () => {
   const agent = await screen.findByRole("button", {
     name: "Hand it to Lev8 GTM",
   });
+  expect(screen.queryByRole("main")).toBeNull();
   const person = screen.getByRole("button", { name: "Hand it to Maya Chen" });
   expect(
     screen.queryByRole("button", { name: "Hand it to Jenny Bin" }),

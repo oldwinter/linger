@@ -7,13 +7,21 @@ import {
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { components } from "@linger/wire-contracts/teamhub-public/types";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { createTestTeamHubRuntime } from "@/test/teamhub-test-runtime";
 
-import { GoogleDirectOAuthSection } from "./google-direct-oauth-section";
+import {
+  GoogleDirectOAuthSection,
+  matchesGoogleDirectQuery,
+} from "./google-direct-oauth-section";
+
+afterEach(() => {
+  resetLanguageForTest();
+});
 
 type GoogleDirectConfig = components["schemas"]["GoogleDirectOAuthConfigView"];
 
@@ -386,5 +394,27 @@ describe("GoogleDirectOAuthSection", () => {
     expect(guideBtn).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(guideBtn);
     expect(guideBtn).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it("wraps header actions cleanly on narrow mobile viewports and matches localized zh-CN search queries", async () => {
+    const runtime = createTestTeamHubRuntime();
+    renderSection(runtime);
+
+    const heading = await screen.findByRole("heading", {
+      name: "Direct Google OAuth (Self-Hosted / No Composio)",
+    });
+    const textContainer = heading.closest("div.min-w-0");
+    expect(textContainer?.className).toContain("basis-60");
+    const buttonGroup = screen
+      .getByRole("button", { name: "Start local OAuth" })
+      .closest("div");
+    expect(buttonGroup?.className).not.toContain("shrink-0");
+
+    await setLanguage("zh-CN");
+    expect(matchesGoogleDirectQuery("\u76f4\u8fde")).toBe(true);
+    expect(matchesGoogleDirectQuery("\u8c37\u6b4c")).toBe(true);
+    expect(matchesGoogleDirectQuery("\u4e91\u76d8")).toBe(true);
+    expect(matchesGoogleDirectQuery("direct")).toBe(true);
+    expect(matchesGoogleDirectQuery("definitely-not-google")).toBe(false);
   });
 });

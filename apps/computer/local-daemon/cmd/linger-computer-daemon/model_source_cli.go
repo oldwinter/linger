@@ -98,7 +98,7 @@ func runModelSourceCLI(ctx context.Context, args []string, environment map[strin
 	var configStdin, asJSON bool
 	flags.StringVar(&stateDir, "state-dir", "", "localmodels state directory")
 	flags.StringVar(&mode, "mode", "", "target model source mode (local, subscription, byok)")
-	flags.StringVar(&runtimeName, "runtime", "", "target runtime (claude, codex, pi)")
+	flags.StringVar(&runtimeName, "runtime", "", "target runtime (claude, codex, pi, antigravity, gemini, cursor, opencode, hermes)")
 	flags.StringVar(&modelID, "model", "", "local model ID for local mode")
 	flags.StringVar(&pythonPath, "python", "", "optional localmodels python executable for local mode")
 	flags.StringVar(&moduleDir, "module-dir", "", "optional localmodels module directory for local mode")

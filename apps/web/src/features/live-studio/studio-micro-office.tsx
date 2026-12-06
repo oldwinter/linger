@@ -81,8 +81,8 @@ function statePillTone(
   }
 }
 
-function computeDeskPoint(index: number, total: number) {
-  const cols = total <= 2 ? Math.max(1, total) : 3;
+function computeDeskPoint(index: number, total: number, maxCols = 3) {
+  const cols = Math.min(maxCols, Math.max(1, total));
   const rows = Math.max(1, Math.ceil(total / cols));
   const col = index % cols;
   const row = Math.floor(index / cols);
@@ -340,8 +340,13 @@ export function StudioMicroOffice({
             {visibleHandoffs.map((edge, idx) => {
               const fromIndex = deskIndexByActor.get(edge.from_actor_id) ?? 0;
               const toIndex = deskIndexByActor.get(edge.to_actor_id) ?? 0;
-              const fromPt = computeDeskPoint(fromIndex, agents.length);
-              const toPt = computeDeskPoint(toIndex, agents.length);
+              const maxCols = selectedActorId ? 2 : 3;
+              const fromPt = computeDeskPoint(
+                fromIndex,
+                agents.length,
+                maxCols,
+              );
+              const toPt = computeDeskPoint(toIndex, agents.length, maxCols);
               const midX = (fromPt.x + toPt.x) / 2;
               const midY = Math.min(fromPt.y, toPt.y) - 48 - (idx % 3) * 14;
               const pathD = `M ${fromPt.x} ${fromPt.y} Q ${midX} ${midY} ${toPt.x} ${toPt.y}`;
@@ -381,7 +386,12 @@ export function StudioMicroOffice({
           </svg>
         ) : null}
 
-        <div className="relative z-10 grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3">
+        <div
+          className={`relative z-10 grid grid-cols-1 gap-3.5 sm:grid-cols-2 ${
+            selectedActorId ? "2xl:grid-cols-3" : "lg:grid-cols-3"
+          }`}
+          data-testid="studio-desk-grid"
+        >
           {agents.map((agent) => (
             <StudioAgentDeskCard
               agent={agent}
@@ -439,7 +449,7 @@ function StudioAgentDeskCard({
     <button
       aria-label={t(m.deskCardAria, { name: agent.display_name, state: label })}
       aria-pressed={selected}
-      className={`live-studio-desk group flex w-full cursor-pointer flex-col gap-3 p-3.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+      className={`live-studio-desk group flex min-w-0 w-full cursor-pointer flex-col gap-3 p-3.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
         selected ? "ring-2 ring-ring" : ""
       }`}
       data-actor-id={agent.actor_id}
@@ -452,10 +462,10 @@ function StudioAgentDeskCard({
       title={hoverTitle}
       type="button"
     >
-      <div className="flex items-start justify-between gap-3">
+      <div className="flex min-w-0 items-start justify-between gap-3">
         {/* Character workstation avatar zone */}
         <div
-          className={`relative flex items-center gap-3 ${
+          className={`relative flex min-w-0 flex-1 items-center gap-3 ${
             agent.state === "look_around" && !reducedMotion
               ? "live-studio-patrol-actor"
               : ""
@@ -554,7 +564,7 @@ function StudioAgentDeskCard({
           )}
 
           {agent.state === "error" && agent.error_streak > 0 ? (
-            <span className="text-2xs font-medium text-app-danger tabular-nums">
+            <span className="text-2xs font-medium text-(--app-status-danger-text) tabular-nums">
               {t(m.errorStreakBadge, { count: agent.error_streak })}
             </span>
           ) : null}
@@ -583,8 +593,8 @@ function StudioAgentDeskCard({
 
       {agent.state === "needs_you" ? (
         agent.activity_label ? (
-          <div className="flex items-center justify-between gap-2 text-xs">
-            <span className="truncate text-app-body">
+          <div className="flex min-w-0 items-center justify-between gap-2 text-xs">
+            <span className="min-w-0 flex-1 truncate text-app-body">
               {agent.activity_label}
             </span>
             <span className="shrink-0 font-medium text-app-warning">
@@ -599,8 +609,8 @@ function StudioAgentDeskCard({
       ) : null}
 
       {agent.state === "waiting_quota" ? (
-        <div className="flex items-center justify-between gap-2 text-xs text-app-muted tabular-nums">
-          <span className="truncate">
+        <div className="flex min-w-0 items-center justify-between gap-2 text-xs text-app-muted tabular-nums">
+          <span className="min-w-0 flex-1 truncate">
             {agent.activity_label || t(m.lightingNightQuotaLabel)}
           </span>
           <QuotaDeskCountdownLabel
@@ -612,7 +622,7 @@ function StudioAgentDeskCard({
 
       {agent.state === "error" ? (
         <div className="flex items-center justify-between gap-2">
-          <p className="min-w-0 flex-1 truncate text-xs text-app-danger">
+          <p className="min-w-0 flex-1 truncate text-xs text-(--app-status-danger-text)">
             {agent.activity_label || t(m.stateError)}
           </p>
           {showMonitorSmoke && !reducedMotion ? (
@@ -661,7 +671,7 @@ function StudioAgentDeskCard({
             </svg>
           ) : showMonitorSmoke && reducedMotion ? (
             <span
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-app-danger-border bg-app-status-danger-surface px-1.5 py-0.5 text-2xs font-medium text-app-danger"
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-1.5 py-0.5 text-2xs font-medium text-(--app-status-danger-text)"
               data-testid="monitor-smoke-static-warning"
             >
               <Icon icon={Alert02Icon} size={11} />

@@ -81,4 +81,6 @@ export const googleDirectOAuthMessages = defineMessages("googleDirectOAuth", {
   copyFailed: "Could not copy command. Copy it manually from the box above.",
   guardrailNotice:
     "4-tier guardrails enforced: sending emails, creating or modifying calendar events, and sharing Drive files always require strict Sponsor confirmation with SHA-256 draft locking.",
+  searchKeywords:
+    "google gmail calendar drive oauth direct self-hosted composio",
 });

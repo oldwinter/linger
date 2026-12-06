@@ -8,6 +8,8 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 import { defineGlobalProperty } from "@/test/global-properties";
 
 import type { VoiceProfile, VoiceRoleAssignments } from "./types";
@@ -235,5 +237,29 @@ describe("VoiceCloneStudio", () => {
       expect(trackStop).toHaveBeenCalledTimes(1);
     });
     expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
+  it("localizes the ideal reference clip duration badge in zh-CN without hardcoded English", async () => {
+    await setLanguage("zh-CN");
+    try {
+      render(
+        <VoiceCloneStudio
+          assignments={existingAssignments}
+          onAssignRole={vi.fn()}
+          onDeleteVoice={vi.fn()}
+          onRegisterVoice={vi.fn()}
+          profiles={existingProfiles}
+        />,
+      );
+
+      const expected = zhCN.voiceCompanion.idealDurationBadge.replace(
+        "{seconds}",
+        "10",
+      );
+      expect(screen.getByText(expected)).toBeVisible();
+      expect(screen.queryByText("10s ideal")).toBeNull();
+    } finally {
+      resetLanguageForTest();
+    }
   });
 });

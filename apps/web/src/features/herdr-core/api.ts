@@ -41,6 +41,7 @@ import type {
 
 export type HerdrCoreApiErrorKind =
   | "not_implemented"
+  | "not_installed"
   | "unavailable"
   | "offline"
   | "blocked"
@@ -171,9 +172,21 @@ function defaultBaseOrigin(): string {
   }
 }
 
+const NOT_INSTALLED_PATTERN = /\bnot installed\b/i;
+
+export function isHerdrCoreNotInstalledError(error: unknown): boolean {
+  if (!(error instanceof HerdrCoreApiError)) return false;
+  if (error.kind === "not_installed") return true;
+  if (error.code?.toUpperCase() === "HERDR_CORE_NOT_INSTALLED") return true;
+  return (
+    error.kind === "unavailable" && NOT_INSTALLED_PATTERN.test(error.message)
+  );
+}
+
 function classifyHttpError(
   status: number,
   code: string | undefined,
+  message?: string,
 ): HerdrCoreApiErrorKind {
   const upper = code?.toUpperCase();
   if (status === 501 || (status === 404 && !upper)) {
@@ -197,6 +210,12 @@ function classifyHttpError(
     ) {
       return "offline";
     }
+    if (
+      upper === "HERDR_CORE_NOT_INSTALLED" ||
+      (typeof message === "string" && NOT_INSTALLED_PATTERN.test(message))
+    ) {
+      return "not_installed";
+    }
     return "unavailable";
   }
   return "error";
@@ -210,11 +229,12 @@ function mapTeamHubError(error: unknown): never {
     throw error;
   }
   if (error instanceof TeamHubError) {
+    const message = error.serverMessage ?? error.message;
     throw new HerdrCoreApiError({
       status: error.status,
-      kind: classifyHttpError(error.status, error.code),
+      kind: classifyHttpError(error.status, error.code, message),
       code: error.code,
-      message: error.serverMessage ?? error.message,
+      message,
     });
   }
   if (error instanceof TeamHubTransportError) {
@@ -332,7 +352,7 @@ export function createHerdrCoreClient(
       }
       throw new HerdrCoreApiError({
         status: response.status,
-        kind: classifyHttpError(response.status, code),
+        kind: classifyHttpError(response.status, code, message),
         code,
         message,
       });

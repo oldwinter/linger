@@ -432,6 +432,101 @@ describe("Settings surfaces", () => {
       expect(link).toHaveClass("shrink-0", "whitespace-nowrap");
     }
   });
+
+  it("renders mobile Settings navigation as a single-row horizontal scroll strip and scrolls the active link into view", async () => {
+    const scrollIntoView = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    try {
+      const runtime = await testRuntime();
+      renderSettings(runtime, "/t/tenant-northstar/settings/language");
+
+      const aside = await screen.findByRole("complementary", {
+        name: "Settings navigation",
+      });
+      expect(aside).toHaveClass(
+        "flex-row",
+        "items-center",
+        "border-b",
+        "md:w-[228px]",
+        "md:flex-col",
+        "md:items-stretch",
+        "md:border-r",
+        "md:border-b-0",
+      );
+
+      const nav = within(aside).getByRole("navigation", {
+        name: "Settings sections",
+      });
+      expect(nav).toHaveClass(
+        "min-w-0",
+        "flex-nowrap",
+        "overflow-x-auto",
+        "pb-1",
+        "md:flex-col",
+        "md:overflow-x-visible",
+        "md:overflow-y-auto",
+        "md:pb-0",
+      );
+      expect(nav).not.toHaveClass("flex-wrap");
+
+      const activeLink = within(nav).getByRole("link", { name: "Language" });
+      expect(activeLink).toHaveAttribute("aria-current", "page");
+      expect(scrollIntoView).toHaveBeenCalledWith({
+        block: "nearest",
+        inline: "nearest",
+      });
+    } finally {
+      scrollIntoView.mockRestore();
+    }
+  });
+
+  it("stacks Account credential rows on narrow screens and truncates email and password mask without colliding with actions", async () => {
+    const runtime = await testRuntime();
+    renderSettings(runtime);
+
+    const emailText = await screen.findByText("jenny@northstar.example");
+    const signInRow = emailText.closest<HTMLElement>(
+      '[data-account-credential-row="sign-in"]',
+    );
+    expect(signInRow).not.toBeNull();
+    expect(signInRow).toHaveClass(
+      "flex-col",
+      "sm:flex-row",
+      "sm:flex-wrap",
+      "sm:items-center",
+      "sm:justify-between",
+    );
+    expect(emailText).toHaveClass("min-w-0", "max-w-full", "truncate");
+    expect(signInRow!.firstElementChild).toHaveClass(
+      "min-w-0",
+      "flex-1",
+      "sm:min-w-[220px]",
+    );
+
+    const changePasswordButton = screen.getByRole("button", {
+      name: "Change password",
+    });
+    const passwordRow = changePasswordButton.closest<HTMLElement>(
+      '[data-account-credential-row="password"]',
+    );
+    expect(passwordRow).not.toBeNull();
+    expect(passwordRow).toHaveClass(
+      "flex-col",
+      "sm:flex-row",
+      "sm:flex-wrap",
+      "sm:items-center",
+      "sm:justify-between",
+    );
+    expect(passwordRow!.firstElementChild).toHaveClass(
+      "min-w-0",
+      "flex-1",
+      "sm:min-w-[220px]",
+    );
+    const passwordMask = passwordRow!.querySelector<HTMLElement>(
+      '[aria-hidden="true"]',
+    );
+    expect(passwordMask).not.toBeNull();
+    expect(passwordMask).toHaveClass("min-w-0", "truncate");
+  });
 });
 
 describe("Browser preferences", () => {

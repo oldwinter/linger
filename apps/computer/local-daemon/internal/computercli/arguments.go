@@ -598,7 +598,7 @@ func removeEnabledRuntimes(args *[]string) ([]string, error) {
 		return nil, nil
 	}
 	if !validRuntimeSelection(types) {
-		return nil, newError(categoryUsage, "--enabled-runtime requires unique codex, claude or pi values")
+		return nil, newError(categoryUsage, "--enabled-runtime requires unique codex, claude, pi, antigravity, gemini, cursor, opencode, or hermes values")
 	}
 	return types, nil
 }

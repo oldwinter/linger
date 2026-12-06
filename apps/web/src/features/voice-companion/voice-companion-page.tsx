@@ -700,21 +700,33 @@ function VoiceCompanionPageContent({
           <Skeleton className="h-80 w-full rounded-xl" />
         </div>
       ) : allErrored ? (
-        <div className="flex flex-col items-start gap-3">
-          <FormFeedback tone="danger">
-            {primaryLoadError || t(m.errorLoadingState)}
-          </FormFeedback>
-          <Button
-            data-voice-risk="confirm"
-            onClick={() => {
-              void voicesQuery.refetch();
-              void briefingQuery.refetch();
-              void coachQuery.refetch();
-            }}
-            tone="secondary"
-          >
-            {t(m.retryButton)}
-          </Button>
+        <div className="flex min-w-0 flex-col gap-4">
+          <SegmentedTabs
+            items={workspaceTabs}
+            label={t(m.pageTitle)}
+            onChange={onSelectTab}
+            value={activeTab}
+          />
+          {activeTab === "bot-fm" ? (
+            <BotFmControls />
+          ) : (
+            <div className="flex flex-col items-start gap-3">
+              <FormFeedback tone="danger">
+                {primaryLoadError || t(m.errorLoadingState)}
+              </FormFeedback>
+              <Button
+                data-voice-risk="confirm"
+                onClick={() => {
+                  void voicesQuery.refetch();
+                  void briefingQuery.refetch();
+                  void coachQuery.refetch();
+                }}
+                tone="secondary"
+              >
+                {t(m.retryButton)}
+              </Button>
+            </div>
+          )}
         </div>
       ) : (
         <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_23rem]">
@@ -864,6 +876,25 @@ export function VoiceCompanionPage(props: VoiceCompanionPageProps = {}) {
     <RouterAwareVoiceCompanionPage {...props} />
   ) : (
     <StandaloneVoiceCompanionPage {...props} />
+  );
+}
+
+/**
+ * Top-level `/t/:tenantId/briefing` route wrapper rendered directly inside
+ * `RoomShell`. Provides the single scrollable `<main>` landmark that
+ * `SettingsPage` supplies for `/settings/voice-companion`, preventing bottom
+ * clipping on desktop and mobile while avoiding nested `<main>` landmarks.
+ */
+export function BriefingRoutePage(props: VoiceCompanionPageProps = {}) {
+  const { t } = useTranslation();
+  return (
+    <main
+      aria-label={t(m.pageTitle)}
+      className="workspace-scrollbar min-h-0 flex-1 overflow-y-auto bg-app-canvas [scrollbar-gutter:stable]"
+      data-testid="briefing-route-main"
+    >
+      <VoiceCompanionPage {...props} />
+    </main>
   );
 }
 

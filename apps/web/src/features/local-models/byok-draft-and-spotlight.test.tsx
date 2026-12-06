@@ -684,4 +684,187 @@ describe("Models BYOK draft retention & FeaturedModelSpotlight controls", () => 
       await screen.findByText(/Active: Subscription · Gemini CLI/u),
     ).toBeVisible();
   });
+
+  it("never shows uninstalled Claude Code as In use on a Codex-only Computer and resolves active subscription to Codex", async () => {
+    const lab = labView();
+    const runtime = createTestTeamHubRuntime();
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: lab.computer.computer_id,
+        display_name: lab.computer.display_name,
+        runtimes: [
+          { models: [], status: "not_installed", type: "claude" },
+          {
+            models: [],
+            status: "ready",
+            type: "codex",
+            version: "codex-cli 0.170.2",
+          },
+        ],
+        status: "online",
+      },
+    ];
+    runtime.server
+      .on("GET", modelSourcePath, ({ params }) =>
+        Response.json({
+          computer_id: params.computerId,
+          online: true,
+          status: {
+            byok: { configured: false, key_saved: false },
+            mode: "subscription",
+            runtime: "claude",
+            runtime_model: "",
+          },
+          viewer_is_owner: true,
+        }),
+      )
+      .on("GET", viewPath, () => lab)
+      .on("POST", viewPath, ({ params }) =>
+        Response.json(
+          { action: "refresh", computer_id: params.computerId },
+          { status: 202 },
+        ),
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await queryClient.ensureQueryData(
+      localComputersQueryOptions(runtime.client, tenantId),
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <Suspense fallback={<p>Loading</p>}>
+              <ModelsPage />
+            </Suspense>
+          ),
+          path: "/t/:tenantId/settings/models",
+        },
+      ],
+      { initialEntries: [`/t/${tenantId}/settings/models`] },
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByText(/Active: Subscription · Codex/u),
+    ).toBeVisible();
+    expect(screen.queryByText(/Claude Code.*In use/u)).toBeNull();
+
+    const section = screen.getByRole("region", { name: "Subscription" });
+    expect(within(section).getByText("Subscription · Codex")).toBeVisible();
+    expect(
+      within(section).queryByText("Subscription · Claude Code"),
+    ).toBeNull();
+
+    // Claude Code row shows Not installed + Open Computers settings, not In use.
+    const claudeLabel = within(section).getByText("Claude Code");
+    const claudeRow = claudeLabel.closest(".flex.flex-col.gap-2\\.5")!;
+    expect(
+      within(claudeRow as HTMLElement).getByText("Not installed"),
+    ).toBeVisible();
+    expect(within(claudeRow as HTMLElement).queryByText("In use")).toBeNull();
+    expect(
+      within(claudeRow as HTMLElement).getByRole("link", {
+        name: "Open Computers settings",
+      }),
+    ).toBeVisible();
+
+    // Codex row shows Ready + In use, without a redundant Switch to Codex button.
+    const codexLabel = within(section).getByText("Codex");
+    const codexRow = codexLabel.closest(".flex.flex-col.gap-2\\.5")!;
+    const readyBadge = within(codexRow as HTMLElement).getByText("Ready");
+    expect(readyBadge).toBeVisible();
+    // Status badges use data-theme semantic tokens instead of OS-media dark: classes.
+    expect(readyBadge).toHaveClass("text-app-success");
+    expect(readyBadge.className).not.toMatch(/\bdark:/u);
+    const activePill = within(section).getByText("Subscription · Codex");
+    expect(activePill).toHaveClass("text-app-success");
+    expect(activePill.className).not.toMatch(/\bdark:/u);
+    expect(within(codexRow as HTMLElement).getByText("In use")).toBeVisible();
+    expect(
+      within(codexRow as HTMLElement).queryByRole("button", {
+        name: "Switch to Codex",
+      }),
+    ).toBeNull();
+  });
+
+  it("never shows In use on uninstalled subscription runtimes when no subscription runtime is ready", async () => {
+    const lab = labView();
+    const runtime = createTestTeamHubRuntime();
+    const template = runtime.seed.localComputers[0]!;
+    runtime.seed.localComputers = [
+      {
+        ...template,
+        computer_id: lab.computer.computer_id,
+        display_name: lab.computer.display_name,
+        runtimes: [
+          { models: [], status: "not_installed", type: "claude" },
+          { models: [], status: "not_installed", type: "codex" },
+        ],
+        status: "online",
+      },
+    ];
+    runtime.server
+      .on("GET", modelSourcePath, ({ params }) =>
+        Response.json({
+          computer_id: params.computerId,
+          online: true,
+          status: {
+            byok: { configured: false, key_saved: false },
+            mode: "subscription",
+            runtime: "claude",
+            runtime_model: "",
+          },
+          viewer_is_owner: true,
+        }),
+      )
+      .on("GET", viewPath, () => lab)
+      .on("POST", viewPath, ({ params }) =>
+        Response.json(
+          { action: "refresh", computer_id: params.computerId },
+          { status: 202 },
+        ),
+      );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    await queryClient.ensureQueryData(
+      localComputersQueryOptions(runtime.client, tenantId),
+    );
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <Suspense fallback={<p>Loading</p>}>
+              <ModelsPage />
+            </Suspense>
+          ),
+          path: "/t/:tenantId/settings/models",
+        },
+      ],
+      { initialEntries: [`/t/${tenantId}/settings/models`] },
+    );
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TeamHubRuntimeProvider runtime={runtime}>
+          <RouterProvider router={router} />
+        </TeamHubRuntimeProvider>
+      </QueryClientProvider>,
+    );
+
+    const section = await screen.findByRole("region", { name: "Subscription" });
+    expect(within(section).queryByText("In use")).toBeNull();
+    expect(screen.queryByText(/Active: Subscription/u)).toBeNull();
+  });
 });
