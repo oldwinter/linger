@@ -11,6 +11,7 @@ import (
 	"errors"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,6 +19,9 @@ import (
 const (
 	label                = "linger-local-identity"
 	sessionLabel         = "linger-local-session"
+	keyBytes             = 32
+	encodedKeyLength     = 44
+	encodedProofLength   = 43
 	maxNonceCacheEntries = 1024
 )
 
@@ -29,16 +33,23 @@ var noncePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
 
 // DecodeKey reads TEAMHUB_LOCAL_IDENTITY_KEY: 32 bytes in standard base64.
 func DecodeKey(value string) ([]byte, error) {
-	key, err := base64.StdEncoding.DecodeString(value)
-	if err != nil || len(key) != 32 {
+	if len(value) != encodedKeyLength || strings.ContainsAny(value, " \t\r\n") {
+		return nil, errors.New("TEAMHUB_LOCAL_IDENTITY_KEY must be 32 bytes in standard base64")
+	}
+	key, err := base64.StdEncoding.Strict().DecodeString(value)
+	if err != nil || len(key) != keyBytes {
 		return nil, errors.New("TEAMHUB_LOCAL_IDENTITY_KEY must be 32 bytes in standard base64")
 	}
 	return key, nil
 }
 
-// ValidNonce reports whether nonce is 32 bytes in unpadded base64url.
+// ValidNonce reports whether nonce is 32 bytes in canonical unpadded base64url.
 func ValidNonce(nonce string) bool {
-	return noncePattern.MatchString(nonce)
+	if !noncePattern.MatchString(nonce) {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(nonce)
+	return err == nil && len(decoded) == keyBytes
 }
 
 // Proof is the unpadded base64url HMAC-SHA256 of the label, the nonce and the
@@ -58,8 +69,13 @@ func SessionProof(key []byte, nonce string, timestamp int64, origin string) stri
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// VerifySessionProof compares proof against SessionProof in constant time.
+// VerifySessionProof compares proof against SessionProof in constant time,
+// failing closed on invalid key lengths, malformed nonces, or delimiter-unsafe origins.
 func VerifySessionProof(key []byte, nonce string, timestamp int64, origin, proof string) bool {
+	if len(key) != keyBytes || !ValidNonce(nonce) || origin == "" ||
+		strings.ContainsAny(origin, "\r\n\x00") || len(proof) != encodedProofLength {
+		return false
+	}
 	expected := SessionProof(key, nonce, timestamp, origin)
 	return hmac.Equal([]byte(expected), []byte(proof))
 }
@@ -75,9 +91,13 @@ func NewNonceCache() *NonceCache {
 	return &NonceCache{entries: make(map[string]time.Time)}
 }
 
-// Consume records nonce until now+ttl and returns true if nonce was not already
-// present and the cache has capacity. Expired entries are pruned on each call.
+// Consume records nonce until now+ttl and returns true if nonce is valid, was
+// not already present, and the cache has capacity. Expired entries are pruned
+// on each call.
 func (c *NonceCache) Consume(nonce string, now time.Time, ttl time.Duration) bool {
+	if c == nil || !ValidNonce(nonce) || now.IsZero() || ttl <= 0 {
+		return false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
