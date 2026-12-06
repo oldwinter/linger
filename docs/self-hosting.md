@@ -43,14 +43,13 @@ AGENT_RUNNER_PUBLIC_GATEWAY_URL=ws://192.168.1.10:3000/v1/runner-gateway
 LINGER_SECRET_SEED=<output of: openssl rand -base64 32>
 ```
 
-Voice needs a Soniox key; [Voice](voice.md) shows how to turn it on. To
-develop on the code with hot reload instead, `pnpm dev` runs every service on
-your machine against a PostgreSQL you provide; see
+Voice requires a Soniox key (or xAI key for Live voice) set in app settings or
+`.env`. To develop on the code with hot reload instead, `pnpm dev` runs every
+service on your machine against a PostgreSQL you provide; see
 [Local PostgreSQL 17 for development](local-postgresql.md) and
 [CONTRIBUTING.md](../CONTRIBUTING.md).
 
-To collect the desktop app's diagnostics from your people, run a receiver
-for [Diagnostics upload](diagnostics-upload.md) and set its address as
+To collect desktop diagnostics, set your diagnostics receiver address as
 `diagnosticsUploadUrl` in each app's `config.json`.
 
 To run a Local Computer Daemon unattended on a headless Linux VPS or always-on

@@ -11,10 +11,6 @@ model or the subscription you already pay for joins only when you ask. One
 install sets up a language model, and it stays quick even on a fanless laptop.
 
 Antigravity uses the provider configured in its own CLI through ACP.
-See [Antigravity setup](../apps/computer/README.md#antigravity).
-
-How agents, approvals and background work share a model is in
-[Model scheduling](model-scheduling.md).
 
 ## Model source
 
