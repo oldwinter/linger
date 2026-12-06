@@ -84,6 +84,7 @@ export function ActionMenu({
     undefined,
   );
   const [activeSubmenu, setActiveSubmenu] = useState<number | null>(null);
+  const [submenuFocusSeq, setSubmenuFocusSeq] = useState(0);
   const [position, setPosition] = useState({ left: 8, top: 8 });
   const [menuSide, setMenuSide] = useState<"bottom" | "right" | "top">(
     "bottom",
@@ -94,20 +95,31 @@ export function ActionMenu({
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   function cancelHoverClose() {
-    clearTimeout(hoverCloseTimer.current);
+    if (hoverCloseTimer.current !== undefined) {
+      clearTimeout(hoverCloseTimer.current);
+      hoverCloseTimer.current = undefined;
+    }
   }
+  function closeMenu() {
+    cancelHoverClose();
+    setActiveSubmenu(null);
+    setSubmenuFocusSeq(0);
+    setOpen(false);
+  }
+  const closeMenuFromListener = useEffectEvent(closeMenu);
   function scheduleHoverClose() {
     if (!openOnHover) return;
     cancelHoverClose();
     hoverCloseTimer.current = setTimeout(() => {
+      hoverCloseTimer.current = undefined;
       if (
         !menuRef.current?.contains(document.activeElement) &&
         !submenuRef.current?.contains(document.activeElement)
       )
-        setOpen(false);
+        closeMenu();
     }, 150);
   }
-  useEffect(() => () => clearTimeout(hoverCloseTimer.current), []);
+  useEffect(() => () => cancelHoverClose(), []);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -146,17 +158,31 @@ export function ActionMenu({
   }, [open, placement, followAnchor]);
 
   useEffect(() => {
+    itemRefs.current.length = items.length;
     if (!open || !focusOnOpen) return;
-    const frame = requestAnimationFrame(() => {
-      const preferred = itemRefs.current[initialFocusIndex];
-      const target =
-        preferred && !preferred.disabled
-          ? preferred
-          : itemRefs.current.find((item) => item && !item.disabled);
-      target?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [open, focusOnOpen, initialFocusIndex]);
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      (menuRef.current?.contains(active) ||
+        submenuRef.current?.contains(active)) &&
+      !active.hasAttribute("disabled")
+    ) {
+      return;
+    }
+    const preferred = itemRefs.current[initialFocusIndex];
+    const target =
+      preferred && !preferred.disabled
+        ? preferred
+        : itemRefs.current.find((item) => item && !item.disabled);
+    target?.focus({ preventScroll: true });
+  }, [open, focusOnOpen, initialFocusIndex, items.length]);
+
+  useEffect(() => {
+    if (!open || activeSubmenu === null || submenuFocusSeq === 0) return;
+    submenuRef.current
+      ?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')
+      ?.focus({ preventScroll: true });
+  }, [open, activeSubmenu, submenuFocusSeq]);
 
   useEffect(() => {
     if (!open) return;
@@ -171,7 +197,7 @@ export function ActionMenu({
         // never have meant to use it: its next click belongs to the control.
         if (!openedByHover.current && (event.button ?? 0) === 0)
           suppressFollowUpClick(event);
-        setOpen(false);
+        closeMenuFromListener();
       }
     };
     const closeOnViewportLayoutChange = (event?: Event) => {
@@ -179,7 +205,7 @@ export function ActionMenu({
       if (event?.type === "scroll" && !isViewportScrollTarget(event.target)) {
         return;
       }
-      setOpen(false);
+      closeMenuFromListener();
     };
     const closeHoverOnEscape = (event: globalThis.KeyboardEvent) => {
       if (
@@ -189,8 +215,7 @@ export function ActionMenu({
         !submenuRef.current?.contains(event.target as Node)
       ) {
         event.preventDefault();
-        setActiveSubmenu(null);
-        setOpen(false);
+        closeMenuFromListener();
       }
     };
     document.addEventListener("pointerdown", closeOutside);
@@ -204,11 +229,6 @@ export function ActionMenu({
       window.removeEventListener("scroll", closeOnViewportLayoutChange, true);
     };
   }, [open, followAnchor, openOnHover]);
-
-  function closeMenu() {
-    setActiveSubmenu(null);
-    setOpen(false);
-  }
 
   function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.key === "Escape") {
@@ -260,6 +280,7 @@ export function ActionMenu({
           openedByHover.current = false;
           setOpen((current) => (current && wasOpenedByHover) || !current);
           setActiveSubmenu(null);
+          setSubmenuFocusSeq(0);
         }}
         ref={triggerRef}
         type="button"
@@ -292,7 +313,10 @@ export function ActionMenu({
               >
                 <div
                   className="workspace-scrollbar max-h-[min(28rem,calc(100dvh-32px))] overflow-x-hidden overflow-y-auto overscroll-contain"
-                  onScroll={() => setActiveSubmenu(null)}
+                  onScroll={() => {
+                    setActiveSubmenu(null);
+                    setSubmenuFocusSeq(0);
+                  }}
                 >
                   {header ? (
                     <div className="-mx-1 mb-1 px-3 py-2">{header}</div>
@@ -306,13 +330,8 @@ export function ActionMenu({
                       key={item.label}
                       onOpenSubmenu={(focusFirstChild) => {
                         setActiveSubmenu(index);
-                        if (!focusFirstChild) return;
-                        requestAnimationFrame(() =>
-                          submenuRef.current
-                            ?.querySelector<HTMLButtonElement>(
-                              '[role="menuitem"]:not(:disabled)',
-                            )
-                            ?.focus(),
+                        setSubmenuFocusSeq((seq) =>
+                          focusFirstChild ? seq + 1 : 0,
                         );
                       }}
                       onSelect={() => {
@@ -338,6 +357,7 @@ export function ActionMenu({
                   onBack={() => {
                     const parentIndex = activeSubmenu;
                     setActiveSubmenu(null);
+                    setSubmenuFocusSeq(0);
                     itemRefs.current[parentIndex ?? -1]?.focus();
                   }}
                   onClose={closeMenu}

@@ -2,6 +2,8 @@ import {
   type CSSProperties,
   type KeyboardEvent,
   type PointerEvent,
+  useEffect,
+  useRef,
   useState,
 } from "react";
 
@@ -36,6 +38,12 @@ export function ColorPalette({
   const [lastHue, setLastHue] = useState(hsv.h);
   const hue = hsv.s > 0 && hsv.v > 0 ? hsv.h : lastHue;
   const current = { ...hsv, h: hue };
+  const stopDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => stopDragRef.current?.(), []);
+  useEffect(() => {
+    if (disabled) stopDragRef.current?.();
+  }, [disabled]);
 
   function emit(next: Hsv) {
     setLastHue(next.h);
@@ -47,29 +55,52 @@ export function ColorPalette({
     apply: (x: number, y: number) => void,
   ) {
     if (disabled) return;
+    stopDragRef.current?.();
     const target = event.currentTarget;
-    target.setPointerCapture?.(event.pointerId);
+    const pointerId = event.pointerId;
+    target.setPointerCapture?.(pointerId);
+    const matchesPointer = (pointerEvent: globalThis.PointerEvent) =>
+      pointerId === undefined ||
+      pointerEvent.pointerId === undefined ||
+      pointerEvent.pointerId === pointerId;
     const update = (clientX: number, clientY: number) => {
       const rect = target.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
       apply(
         clamp((clientX - rect.left) / rect.width),
         clamp((clientY - rect.top) / rect.height),
       );
     };
     update(event.clientX, event.clientY);
-    const move = (moveEvent: globalThis.PointerEvent) =>
+    const move = (moveEvent: globalThis.PointerEvent) => {
+      if (!matchesPointer(moveEvent)) return;
       update(moveEvent.clientX, moveEvent.clientY);
-    const stop = () => {
+    };
+    const cleanup = () => {
       target.removeEventListener("pointermove", move);
       target.removeEventListener("pointerup", stop);
       target.removeEventListener("pointercancel", stop);
+      target.removeEventListener("lostpointercapture", cleanup);
+      if (pointerId !== undefined && target.hasPointerCapture?.(pointerId)) {
+        target.releasePointerCapture?.(pointerId);
+      }
+      if (stopDragRef.current === cleanup) {
+        stopDragRef.current = null;
+      }
+    };
+    const stop = (stopEvent: globalThis.PointerEvent) => {
+      if (!matchesPointer(stopEvent)) return;
+      cleanup();
     };
     target.addEventListener("pointermove", move);
     target.addEventListener("pointerup", stop);
     target.addEventListener("pointercancel", stop);
+    target.addEventListener("lostpointercapture", cleanup);
+    stopDragRef.current = cleanup;
   }
 
   function nudgeField(event: KeyboardEvent<HTMLDivElement>) {
+    if (disabled) return;
     const step = event.shiftKey ? 0.1 : 0.02;
     const moves: Record<string, [number, number]> = {
       ArrowDown: [0, -step],
@@ -88,6 +119,7 @@ export function ColorPalette({
   }
 
   function nudgeHue(event: KeyboardEvent<HTMLDivElement>) {
+    if (disabled) return;
     const step = event.shiftKey ? 15 : 3;
     const delta =
       event.key === "ArrowRight" || event.key === "ArrowUp"
