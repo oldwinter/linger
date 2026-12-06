@@ -80,6 +80,7 @@ type WikiCandidateGenerationRequest struct {
 	Mode                                       string
 	BasePages                                  []WikiCandidateBasePage
 	Changes                                    WikiCandidateSourceChanges
+	Annotations                                []WikiCandidateAnnotation
 }
 
 type WikiCandidateGenerationResult struct {
@@ -205,6 +206,10 @@ func (d *WikiRefreshDispatcher) prepareCandidates(
 	if baseRevisionID != "" {
 		mode = "update"
 	}
+	annotations, errorCode, err := d.loadWikiAnnotations(ctx, claimed)
+	if err != nil {
+		return nil, "", WikiCandidateGenerationResult{}, errorCode, err
+	}
 	result, err := d.generator.GenerateWikiCandidates(ctx, WikiCandidateGenerationRequest{
 		SavePreview: func(pages map[string]string) error {
 			if err := validateWikiPreviewPages(pages); err != nil {
@@ -219,6 +224,7 @@ func (d *WikiRefreshDispatcher) prepareCandidates(
 		RefreshID: claimed.ID, TenantID: claimed.TenantID,
 		GeneratorAgentActorID: claimed.GeneratorAgentActorID,
 		Mode:                  mode, BasePages: basePages, Changes: changes,
+		Annotations: annotations,
 	})
 	pages, candidateHash, errorCode, err := validateWikiCandidateGenerationResult(claimed.ID, result, err)
 	return pages, candidateHash, result, errorCode, err
@@ -618,6 +624,40 @@ func (d *WikiRefreshDispatcher) readExactObject(
 		return nil, "object_mismatch", ErrObjectStoreUnavailable
 	}
 	return content, "", nil
+}
+
+// loadWikiAnnotations reads human-authored pinned facts, corrections, and
+// archive exclusions for the refresh's Wiki owner so candidate generation
+// honors them with highest priority.
+func (d *WikiRefreshDispatcher) loadWikiAnnotations(
+	ctx context.Context,
+	claimed claimedWikiRefresh,
+) ([]WikiCandidateAnnotation, string, error) {
+	rows, err := d.pool.Query(ctx, `SELECT ann.id, ann.page_key, ann.kind, ann.target_section, ann.content
+		FROM document_wiki_refreshes refresh
+		JOIN personal_wikis wiki ON wiki.id=refresh.wiki_id AND wiki.tenant_id=refresh.tenant_id
+		JOIN wiki_page_annotations ann ON ann.tenant_id=wiki.tenant_id AND ann.owner_actor_id=wiki.owner_actor_id
+		WHERE refresh.id=$1 AND refresh.tenant_id=$2 AND refresh.status='staging'
+		ORDER BY ann.page_key COLLATE "C", ann.created_at ASC, ann.id ASC
+		LIMIT $3`, claimed.ID, claimed.TenantID, MaxWikiAnnotationsPerOwner)
+	if err != nil {
+		return nil, "settlement_unavailable", err
+	}
+	defer rows.Close()
+	annotations := make([]WikiCandidateAnnotation, 0)
+	for rows.Next() {
+		var item WikiCandidateAnnotation
+		var kind string
+		if err := rows.Scan(&item.ID, &item.PageKey, &kind, &item.TargetSection, &item.Content); err != nil {
+			return nil, "settlement_unavailable", err
+		}
+		item.Kind = WikiPageAnnotationKind(kind)
+		annotations = append(annotations, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "settlement_unavailable", err
+	}
+	return annotations, "", nil
 }
 
 // isWikiCandidateTerminal reports rejections that retrying cannot fix.

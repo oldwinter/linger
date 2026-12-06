@@ -14,6 +14,7 @@ import { wikiMessages as m } from "./wiki.messages";
 export interface HiddenWikiPageItem {
   readonly key: string;
   readonly path: string;
+  readonly state?: "hidden" | "archived";
   readonly title: string;
 }
 
@@ -82,6 +83,11 @@ export function WikiHiddenPagesDisclosure({
               key={page.key}
             >
               <span className="min-w-0 flex-1 truncate">{page.title}</span>
+              {page.state === "archived" ? (
+                <span className="shrink-0 rounded-full border border-app-border bg-app-surface-soft px-1.5 py-0.5 text-[11px] font-medium text-app-muted">
+                  {t(m.archivedBadge)}
+                </span>
+              ) : null}
               <button
                 aria-label={t(m.restorePage, { title: page.title })}
                 className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-full border border-app-border bg-app-surface px-2.5 text-xs font-medium text-app-ink transition-colors hover:border-app-border-strong hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"

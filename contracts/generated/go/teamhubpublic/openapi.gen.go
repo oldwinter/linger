@@ -7883,6 +7883,48 @@ func (e WebhookWhereOp) Valid() bool {
 	}
 }
 
+// Defines values for WikiPageAnnotationKind.
+const (
+	ArchiveExclude WikiPageAnnotationKind = "archive_exclude"
+	Correction     WikiPageAnnotationKind = "correction"
+	PinnedFact     WikiPageAnnotationKind = "pinned_fact"
+)
+
+// Valid indicates whether the value is a known member of the WikiPageAnnotationKind enum.
+func (e WikiPageAnnotationKind) Valid() bool {
+	switch e {
+	case ArchiveExclude:
+		return true
+	case Correction:
+		return true
+	case PinnedFact:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for WikiPageDisplayState.
+const (
+	Archived WikiPageDisplayState = "archived"
+	Hidden   WikiPageDisplayState = "hidden"
+	Keep     WikiPageDisplayState = "keep"
+)
+
+// Valid indicates whether the value is a known member of the WikiPageDisplayState enum.
+func (e WikiPageDisplayState) Valid() bool {
+	switch e {
+	case Archived:
+		return true
+	case Hidden:
+		return true
+	case Keep:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WorkItemActivityKind.
 const (
 	WorkItemActivityKindAccessGrantAdded          WorkItemActivityKind = "access_grant_added"
@@ -9727,6 +9769,16 @@ type CreateMobileRelayNodeRequest struct {
 // CreateRoomHistoryShare defines model for CreateRoomHistoryShare.
 type CreateRoomHistoryShare struct {
 	WebVersion *string `json:"web_version,omitempty"`
+}
+
+// CreateWikiPageAnnotationRequest defines model for CreateWikiPageAnnotationRequest.
+type CreateWikiPageAnnotationRequest struct {
+	Content string `json:"content"`
+
+	// Kind Human-authored curation constraint applied during Personal Wiki synthesis.
+	Kind          WikiPageAnnotationKind `json:"kind"`
+	PageKey       string                 `json:"page_key"`
+	TargetSection *string                `json:"target_section,omitempty"`
 }
 
 // CurrentIdentity defines model for CurrentIdentity.
@@ -14658,6 +14710,11 @@ type ProviderKeyDecisionView struct {
 	AppKey *string `json:"app_key,omitempty"`
 }
 
+// PutWikiPageDisplayStatesRequest defines model for PutWikiPageDisplayStatesRequest.
+type PutWikiPageDisplayStatesRequest struct {
+	Updates []WikiPageDisplayStateUpdate `json:"updates"`
+}
+
 // QuestionDecisionView The view of a question decision: the questions an Agent, its Runtime, or a new Agent's opening asks. The card title is the question card's prompt.
 type QuestionDecisionView struct {
 	Questions []DecisionQuestion `json:"questions"`
@@ -16597,6 +16654,15 @@ type UpdateVoiceSettingsRequest struct {
 	UseGpu            *bool            `json:"use_gpu,omitempty"`
 }
 
+// UpdateWikiPageAnnotationRequest defines model for UpdateWikiPageAnnotationRequest.
+type UpdateWikiPageAnnotationRequest struct {
+	Content *string `json:"content,omitempty"`
+
+	// Kind Human-authored curation constraint applied during Personal Wiki synthesis.
+	Kind          *WikiPageAnnotationKind `json:"kind,omitempty"`
+	TargetSection *string                 `json:"target_section,omitempty"`
+}
+
 // UrlPreviewFraming defines model for UrlPreviewFraming.
 type UrlPreviewFraming struct {
 	// Framing refused: the final response forbids framing by another site (X-Frame-Options DENY or SAMEORIGIN, or a CSP frame-ancestors that allows no page of the Linger page's scheme), so the panel offers a new tab instead of a frame. allowed: it does not. unknown: TeamHub did not read the page, because it was unreachable, slow or redirected too often, TeamHub was busy with other probes, or it is on a non-public address or a port other than 80 and 443, which TeamHub never requests; the panel frames it and lets the browser decide.
@@ -17434,6 +17500,69 @@ type WebhookWhereRule struct {
 
 	// Values Candidate values for the in operator.
 	Values *[]interface{} `json:"values,omitempty"`
+}
+
+// WikiPageAnnotation defines model for WikiPageAnnotation.
+type WikiPageAnnotation struct {
+	Content string `json:"content"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// CreatedByActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	CreatedByActorId Id `json:"created_by_actor_id"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id Id `json:"id"`
+
+	// Kind Human-authored curation constraint applied during Personal Wiki synthesis.
+	Kind WikiPageAnnotationKind `json:"kind"`
+
+	// OwnerActorId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	OwnerActorId  Id     `json:"owner_actor_id"`
+	PageKey       string `json:"page_key"`
+	TargetSection string `json:"target_section"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId Id `json:"tenant_id"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// WikiPageAnnotationKind Human-authored curation constraint applied during Personal Wiki synthesis.
+type WikiPageAnnotationKind string
+
+// WikiPageAnnotationListResponse defines model for WikiPageAnnotationListResponse.
+type WikiPageAnnotationListResponse struct {
+	Items []WikiPageAnnotation `json:"items"`
+}
+
+// WikiPageDisplayState Server-persisted display preference for a Personal Wiki page.
+type WikiPageDisplayState string
+
+// WikiPageDisplayStateEntry defines model for WikiPageDisplayStateEntry.
+type WikiPageDisplayStateEntry struct {
+	PageKey string `json:"page_key"`
+
+	// State Server-persisted display preference for a Personal Wiki page.
+	State WikiPageDisplayState `json:"state"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// WikiPageDisplayStateUpdate defines model for WikiPageDisplayStateUpdate.
+type WikiPageDisplayStateUpdate struct {
+	PageKey string `json:"page_key"`
+
+	// State Server-persisted display preference for a Personal Wiki page.
+	State *WikiPageDisplayState `json:"state,omitempty"`
+}
+
+// WikiPageDisplayStatesResponse defines model for WikiPageDisplayStatesResponse.
+type WikiPageDisplayStatesResponse struct {
+	States []WikiPageDisplayStateEntry `json:"states"`
 }
 
 // WorkItem defines model for WorkItem.
@@ -18353,6 +18482,11 @@ type SearchTenantMessagesParams struct {
 	RoomId *string `form:"room_id,omitempty" json:"room_id,omitempty"`
 }
 
+// ListPersonalWikiAnnotationsParams defines parameters for ListPersonalWikiAnnotations.
+type ListPersonalWikiAnnotationsParams struct {
+	PageKey *string `form:"page_key,omitempty" json:"page_key,omitempty"`
+}
+
 // ListPersonalWikiDocumentsParams defines parameters for ListPersonalWikiDocuments.
 type ListPersonalWikiDocumentsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -19000,6 +19134,15 @@ type CreatePersonalProfileGenerationJSONRequestBody = PersonalProfileGenerationC
 
 // ReplacePersonalProfileJSONRequestBody defines body for ReplacePersonalProfile for application/json ContentType.
 type ReplacePersonalProfileJSONRequestBody = PersonalProfileReplaceRequest
+
+// CreatePersonalWikiAnnotationJSONRequestBody defines body for CreatePersonalWikiAnnotation for application/json ContentType.
+type CreatePersonalWikiAnnotationJSONRequestBody = CreateWikiPageAnnotationRequest
+
+// UpdatePersonalWikiAnnotationJSONRequestBody defines body for UpdatePersonalWikiAnnotation for application/json ContentType.
+type UpdatePersonalWikiAnnotationJSONRequestBody = UpdateWikiPageAnnotationRequest
+
+// PutPersonalWikiDisplayStatesJSONRequestBody defines body for PutPersonalWikiDisplayStates for application/json ContentType.
+type PutPersonalWikiDisplayStatesJSONRequestBody = PutWikiPageDisplayStatesRequest
 
 // UploadPersonalWikiDocumentMultipartRequestBody defines body for UploadPersonalWikiDocument for multipart/form-data ContentType.
 type UploadPersonalWikiDocumentMultipartRequestBody = DocumentUploadRequest

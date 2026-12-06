@@ -83,7 +83,37 @@ export const wikiMessages = defineMessages("wiki", {
   keepPage: "Keep {title}",
   hide: "Hide",
   hidePage: "Hide {title}",
+  archive: "Archive",
+  archivedBadge: "Archived",
+  hiddenBadge: "Hidden",
   deletePage: "Delete {title}",
+  curationPanelTitle: "Pinned facts & corrections",
+  curationPinFactAction: "Pin fact",
+  curationCorrectAction: "Add correction",
+  curationExcludeAction: "Exclude from refresh",
+  curationPinnedFact: "Pinned fact",
+  curationCorrection: "Correction",
+  curationArchiveExclude: "Archive exclusion",
+  curationNewHeading: "New {kind}",
+  curationEditHeading: "Edit {kind}",
+  curationSectionLabel: "Section or item (optional)",
+  curationSectionPlaceholder: "e.g. Overview, Open Work, or i3",
+  curationContentLabel: "Authoritative note",
+  curationPinnedFactPlaceholder:
+    "Write a fact that future Wiki refreshes must preserve verbatim.",
+  curationCorrectionPlaceholder:
+    "Explain what to correct or override in future Wiki refreshes.",
+  curationExcludePlaceholder:
+    "Explain why automated refreshes should skip updating this page.",
+  curationContentRequired: "Enter a fact or correction before saving.",
+  curationSave: "Save",
+  curationCancel: "Cancel",
+  curationSaveFailed: "Could not save annotation.",
+  curationDeleteFailed: "Could not remove annotation.",
+  curationEditItem: "Edit annotation",
+  curationRemoveItem: "Remove annotation",
+  curationEmptyHint:
+    "Pin authoritative facts or add corrections so future automated refreshes preserve your decisions.",
 
   // The sidebar trees: generated pages and Meetings.
   pages: "Pages",

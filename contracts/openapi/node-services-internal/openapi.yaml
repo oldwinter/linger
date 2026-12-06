@@ -3468,6 +3468,40 @@ components:
             $ref: "#/components/schemas/WikiRefreshBasePage"
         changes:
           $ref: "#/components/schemas/WikiRefreshSourceChanges"
+        annotations:
+          type: array
+          maxItems: 1000
+          description: Human-authored pinned facts, corrections, and archive exclusions injected with highest priority during Wiki candidate synthesis.
+          items:
+            $ref: "#/components/schemas/WikiRefreshPageAnnotation"
+    WikiRefreshPageAnnotation:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - page_key
+        - kind
+        - content
+      properties:
+        id:
+          $ref: "#/components/schemas/TeamHubId"
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        kind:
+          type: string
+          enum:
+            - pinned_fact
+            - correction
+            - archive_exclude
+        target_section:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
     WikiRefreshSourceChanges:
       type: object
       additionalProperties: false

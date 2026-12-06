@@ -43,6 +43,7 @@ import { useT } from "@/i18n/use-translation";
 import { useWikiDocuments } from "./knowledge-sidebar-trees";
 import {
   isWikiCollection,
+  isWikiPageHidden,
   useWikiDisplayState,
   wikiCollection,
   wikiCollections,
@@ -169,19 +170,20 @@ export function WikiDirectory({
     (page) => wikiCollection(page) === collection,
   );
   const pages = collectionPages.filter(
-    (page) => display.decisions[wikiPageKey(wikiPagePath(page))] !== "delete",
+    (page) => !isWikiPageHidden(display.decisions, wikiPagePath(page)),
   );
   const hiddenPages: HiddenWikiPageItem[] = (
     collection ? collectionPages : allWikiPages
   )
-    .filter(
-      (page) => display.decisions[wikiPageKey(wikiPagePath(page))] === "delete",
-    )
+    .filter((page) => isWikiPageHidden(display.decisions, wikiPagePath(page)))
     .map((page) => {
       const path = wikiPagePath(page);
+      const key = wikiPageKey(path);
+      const rawState = display.decisions[key];
       return {
-        key: wikiPageKey(path),
+        key,
         path,
+        state: rawState === "archived" ? "archived" : "hidden",
         title: pageRowTitle(page),
       };
     });
@@ -194,7 +196,7 @@ export function WikiDirectory({
     (page) =>
       page.collection === collection &&
       !pageKeys.has(page.key) &&
-      display.decisions[page.key] !== "delete",
+      !isWikiPageHidden(display.decisions, page.key),
   );
   const previewKey = previewPath === null ? null : wikiPageKey(previewPath);
   // The filter belongs to the collection it was typed in, so switching
@@ -481,7 +483,7 @@ export function WikiDirectory({
                       onClick={() => {
                         const path = wikiPagePath(page);
                         const title = pageRowTitle(page);
-                        display.decide(path, "delete");
+                        display.decide(path, "hidden");
                         if (documentId === page.id) {
                           const returnPath = wikiDocumentPath(
                             tenantId,

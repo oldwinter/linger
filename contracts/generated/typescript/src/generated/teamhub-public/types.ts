@@ -2796,6 +2796,67 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/tenants/{tenantId}/personal-wiki/display-states": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List server-persisted display states for the authenticated Human's Personal Wiki pages. */
+    get: operations["listPersonalWikiDisplayStates"];
+    /** Upsert or clear display states for one or more Personal Wiki pages. */
+    put: operations["putPersonalWikiDisplayStates"];
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-wiki/annotations": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    /** List pinned facts, corrections, and archive exclusions for the authenticated Human's Personal Wiki. */
+    get: operations["listPersonalWikiAnnotations"];
+    put?: never;
+    /** Create a pinned fact, correction, or archive exclusion on a Personal Wiki page. */
+    post: operations["createPersonalWikiAnnotation"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/tenants/{tenantId}/personal-wiki/annotations/{annotationId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        annotationId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /** Delete a Personal Wiki page annotation. */
+    delete: operations["deletePersonalWikiAnnotation"];
+    options?: never;
+    head?: never;
+    /** Update an existing Personal Wiki page annotation. */
+    patch: operations["updatePersonalWikiAnnotation"];
+    trace?: never;
+  };
   "/v0/tenants/{tenantId}/memory": {
     parameters: {
       query?: never;
@@ -11780,6 +11841,58 @@ export interface components {
       source_page_key?: string;
       items: components["schemas"]["PersonalWikiRelatedPage"][];
     };
+    /**
+     * @description Server-persisted display preference for a Personal Wiki page.
+     * @enum {string}
+     */
+    WikiPageDisplayState: "keep" | "hidden" | "archived";
+    WikiPageDisplayStateEntry: {
+      page_key: string;
+      state: components["schemas"]["WikiPageDisplayState"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    WikiPageDisplayStatesResponse: {
+      states: components["schemas"]["WikiPageDisplayStateEntry"][];
+    };
+    WikiPageDisplayStateUpdate: {
+      page_key: string;
+      /** @description Omit to clear the override and restore default visibility. */
+      state?: components["schemas"]["WikiPageDisplayState"];
+    };
+    PutWikiPageDisplayStatesRequest: {
+      updates: components["schemas"]["WikiPageDisplayStateUpdate"][];
+    };
+    /**
+     * @description Human-authored curation constraint applied during Personal Wiki synthesis.
+     * @enum {string}
+     */
+    WikiPageAnnotationKind: "pinned_fact" | "correction" | "archive_exclude";
+    WikiPageAnnotation: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      owner_actor_id: components["schemas"]["Id"];
+      page_key: string;
+      kind: components["schemas"]["WikiPageAnnotationKind"];
+      target_section: string;
+      content: string;
+      created_by_actor_id: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+    };
+    WikiPageAnnotationListResponse: {
+      items: components["schemas"]["WikiPageAnnotation"][];
+    };
+    CreateWikiPageAnnotationRequest: {
+      page_key: string;
+      kind: components["schemas"]["WikiPageAnnotationKind"];
+      target_section?: string;
+      content: string;
+    };
+    UpdateWikiPageAnnotationRequest: {
+      kind?: components["schemas"]["WikiPageAnnotationKind"];
+      target_section?: string;
+      content?: string;
+    };
     /** @enum {string} */
     MemoryEntryKind: "daily" | "weekly" | "meeting";
     MeetingFiles: {
@@ -19869,6 +19982,168 @@ export interface operations {
       401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       503: components["responses"]["ServiceUnavailable"];
+    };
+  };
+  listPersonalWikiDisplayStates: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Current display states keyed by normalized Wiki page key. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiPageDisplayStatesResponse"];
+        };
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  putPersonalWikiDisplayStates: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["PutWikiPageDisplayStatesRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated display states for the authenticated Human's Personal Wiki. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiPageDisplayStatesResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  listPersonalWikiAnnotations: {
+    parameters: {
+      query?: {
+        page_key?: string;
+      };
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Human-authored curation annotations for the Personal Wiki. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiPageAnnotationListResponse"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  createPersonalWikiAnnotation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateWikiPageAnnotationRequest"];
+      };
+    };
+    responses: {
+      /** @description Created Wiki page annotation. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiPageAnnotation"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  deletePersonalWikiAnnotation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        annotationId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Wiki page annotation deleted. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+    };
+  };
+  updatePersonalWikiAnnotation: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        tenantId: components["parameters"]["TenantId"];
+        annotationId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["UpdateWikiPageAnnotationRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Wiki page annotation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["WikiPageAnnotation"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
     };
   };
   listPersonalMemoryEntries: {

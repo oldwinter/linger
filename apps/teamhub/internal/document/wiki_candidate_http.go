@@ -380,6 +380,23 @@ func validateWikiCandidateGenerationRequest(request WikiCandidateGenerationReque
 			return ErrInvalidInput
 		}
 	}
+	if len(request.Annotations) > MaxWikiAnnotationsPerOwner {
+		return ErrInvalidInput
+	}
+	for _, annotation := range request.Annotations {
+		if !wikiCandidateIDPattern.MatchString(annotation.ID) || !annotation.Kind.Valid() {
+			return ErrInvalidInput
+		}
+		if _, err := NormalizeWikiPageKey(annotation.PageKey); err != nil {
+			return ErrInvalidInput
+		}
+		if _, err := normalizeAnnotationTargetSection(annotation.TargetSection); err != nil {
+			return ErrInvalidInput
+		}
+		if _, err := normalizeAnnotationContent(annotation.Content); err != nil {
+			return ErrInvalidInput
+		}
+	}
 	return nil
 }
 

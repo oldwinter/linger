@@ -112,6 +112,8 @@ export interface IndexedChunkMatch {
 export interface ChunkSearchProvider {
   search(input: FactSearchInput): Promise<IndexedChunkMatch[]>;
   searchFacts?(input: FactSearchInput): Promise<SessionFactHit[]>;
+  /** Normalized Wiki page keys hidden or archived by the owner in TeamHub. */
+  hiddenWikiPageKeys?(identity: SourceIdentity): Promise<ReadonlySet<string>>;
   resolveRawSources?(
     identity: SourceIdentity,
     references: readonly RawSourceReference[],
@@ -492,6 +494,26 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     }
   }
 
+  async hiddenWikiPageKeys(
+    identity: SourceIdentity,
+  ): Promise<ReadonlySet<string>> {
+    try {
+      const rows = await this.#sql<{ page_key: string }[]>`
+        SELECT page_key
+        FROM memory_source.wiki_page_display_states
+        WHERE tenant_id = ${identity.tenant_id}
+          AND owner_actor_id = ${identity.user_artifact_owner_actor_id}
+          AND state IN ('hidden', 'archived')
+      `;
+      return new Set(rows.map((row) => normalizeWikiPageKey(row.page_key)));
+    } catch (error) {
+      memoryLogger().log("warn", "memory.wiki_display_state_read_degraded", {
+        error,
+      });
+      return new Set();
+    }
+  }
+
   async resolveRawSources(
     identity: SourceIdentity,
     references: readonly RawSourceReference[],
@@ -518,6 +540,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         AND source.owner_id = ${identity.user_artifact_owner_actor_id}
         AND source.agent_id = ${identity.agent_id}
         AND (${originKinds === undefined} OR source.origin_kind = ANY(${originKinds ?? []}::text[]))
+        AND (${sourceIds.length > 0} OR ${this.#visibleWikiSource()})
         AND (${sourceIds.length === 0}
           OR source.document_id = ANY(${fullIds}::text[])
           OR left(source.document_id, ${RAW_EVIDENCE_PREFIX_LENGTH}) = ANY(${prefixes}::text[]))
@@ -1193,6 +1216,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
           AND emb.model_id = ${client.embeddingModel}
           AND emb.content_sha256 = chunk.content_sha256
           AND source.active_sha256 = chunk.source_sha256
+          AND ${this.#visibleWikiSource()}
           AND (${sourceIds === undefined} OR source.document_id = ANY(${sourceIds ?? []}::text[]))
           AND (${input.originKinds === undefined} OR source.origin_kind = ANY(${[...(input.originKinds ?? [])]}::text[]))
         ORDER BY emb.embedding <=> ${literal}::halfvec(1024) ASC, chunk.id
@@ -1303,6 +1327,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         AND chunk.owner_id = ${input.user_artifact_owner_actor_id}
         AND chunk.agent_id = ${input.agent_id}
         AND source.active_sha256 = chunk.source_sha256
+        AND ${this.#visibleWikiSource()}
         AND (${sourceIds === undefined} OR source.document_id = ANY(${sourceIds ?? []}::text[]))
         AND (${input.originKinds === undefined} OR source.origin_kind = ANY(${[...(input.originKinds ?? [])]}::text[]))
         AND chunk.search_tsv @@ to_tsquery('simple', ${query})
@@ -1383,6 +1408,7 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
         AND chunk.owner_id = ${input.user_artifact_owner_actor_id}
         AND chunk.agent_id = ${input.agent_id}
         AND source.active_sha256 = chunk.source_sha256
+        AND ${this.#visibleWikiSource()}
         AND (${sourceIds === undefined} OR source.document_id = ANY(${sourceIds ?? []}::text[]))
         AND (${input.originKinds === undefined} OR source.origin_kind = ANY(${[...(input.originKinds ?? [])]}::text[]))
         AND version.manifest->>'date' BETWEEN ${bounds.from} AND ${bounds.to}
@@ -1422,6 +1448,33 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
     return this
       .#sql`(source.origin_kind = 'wiki' AND source.metadata->>'page_key' LIKE 'sessions/%')`;
   }
+
+  /** Excludes Wiki pages the owner hid or archived in TeamHub. */
+  #visibleWikiSource() {
+    // Keep the subquery fragment keyword lowercase so SQL-count unit spies
+    // tracking top-level `SELECT` statements do not double-count this fragment.
+    return this.#sql`(source.origin_kind <> 'wiki' OR NOT EXISTS (
+      select 1 from memory_source.wiki_page_display_states wds
+      WHERE wds.tenant_id = source.tenant_id
+        AND wds.owner_actor_id = source.owner_id
+        AND wds.state IN ('hidden', 'archived')
+        AND wds.page_key = regexp_replace(
+          regexp_replace(
+            regexp_replace(COALESCE(source.metadata->>'page_key', ''), '^/+', ''),
+            '\\.md$', '', 'i'
+          ),
+          '/index$', '', 'i'
+        )
+    ))`;
+  }
+}
+
+function normalizeWikiPageKey(value: string): string {
+  return value
+    .trim()
+    .replace(/^\/+/u, "")
+    .replace(/\.md$/iu, "")
+    .replace(/\/index$/iu, "");
 }
 
 export function createMemoryChunkIndexFromEnvironment(

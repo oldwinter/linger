@@ -38,6 +38,7 @@ export type WikiCandidateIssueCode =
   | "missing_target_page"
   | "missing_new_source"
   | "missing_index"
+  | "missing_pinned_fact"
   | "no_content_changes"
   | "no_content_pages"
   | "no_markdown_pages"
@@ -82,6 +83,38 @@ interface WikiCandidateInspectionOptions {
   requireContentChange?: boolean;
   requireContentPage?: boolean;
   preserveBaselineContentPages?: boolean;
+  /** Human-pinned facts keyed by normalized Wiki page key that changed pages must preserve. */
+  pinnedFactsByPage?: ReadonlyMap<
+    string,
+    readonly { content: string; targetSection?: string }[]
+  >;
+}
+
+/** Canonical Wiki page key without leading slashes, `.md`, or `/index`. */
+export function normalizeWikiAnnotationPageKey(value: string): string {
+  return value
+    .trim()
+    .replace(/^\/+/u, "")
+    .replace(/\.md$/iu, "")
+    .replace(/\/index$/iu, "");
+}
+
+function normalizeFactText(value: string): string {
+  return value.normalize("NFKC").replace(/\s+/gu, " ").trim().toLowerCase();
+}
+
+/** Returns any pinned facts missing from the rendered Wiki page markdown. */
+export function findMissingPinnedFacts(
+  content: string,
+  pinnedFacts: readonly { content: string; targetSection?: string }[],
+): { content: string; targetSection?: string }[] {
+  if (!pinnedFacts.length) return [];
+  const body = content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/u, "");
+  const normalizedBody = normalizeFactText(body);
+  return pinnedFacts.filter((fact) => {
+    const needle = normalizeFactText(fact.content);
+    return needle.length > 0 && !normalizedBody.includes(needle);
+  });
 }
 
 export async function inspectWikiCandidate(
@@ -442,6 +475,22 @@ function inspectCandidatePage(
         "a concept page must contain source-grounded explanatory body text",
       page: relativePath,
     });
+  }
+  if (changed && !isIndexPage(relativePath) && options.pinnedFactsByPage) {
+    const pinnedFacts = options.pinnedFactsByPage.get(
+      normalizeWikiAnnotationPageKey(relativePath),
+    );
+    if (pinnedFacts?.length) {
+      for (const missing of findMissingPinnedFacts(content, pinnedFacts)) {
+        issues.push({
+          code: "missing_pinned_fact",
+          detail: missing.targetSection
+            ? `human pinned fact for section "${missing.targetSection}" must be preserved verbatim: ${missing.content}`
+            : `human pinned fact must be preserved verbatim: ${missing.content}`,
+          page: relativePath,
+        });
+      }
+    }
   }
   issues.push(...inspectMarkdownLinks(relativePath, content, markdownPathSet));
   return issues;

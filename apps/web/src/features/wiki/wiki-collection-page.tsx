@@ -114,9 +114,13 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
   const all = collections.entries(collection, previews);
   const hiddenPages = collections.hiddenOf(collection).map((page) => {
     const path = wikiPagePath(page);
+    const key = wikiPageKey(path);
+    const rawState = collections.decisions[key];
     return {
-      key: wikiPageKey(path),
+      key,
       path,
+      state:
+        rawState === "archived" ? ("archived" as const) : ("hidden" as const),
       title: pageName(page),
     };
   });

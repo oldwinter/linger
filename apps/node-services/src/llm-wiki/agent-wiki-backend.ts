@@ -33,6 +33,7 @@ import type {
   LlmWikiGenerateRequest,
   LlmWikiGenerateResult,
   WikiInput,
+  WikiPageAnnotation,
 } from "./backend.js";
 import {
   checkpointTree,
@@ -58,8 +59,10 @@ import {
 import { recoverOptionalWikiPages } from "./wiki-candidate-recovery.js";
 import {
   assertValidWikiCandidate,
+  findMissingPinnedFacts,
   identityKey,
   inspectWikiCandidate,
+  normalizeWikiAnnotationPageKey,
   normalizeWikiCandidate,
   WikiCandidateValidationError,
   type WikiCandidateIssue,
@@ -383,6 +386,12 @@ class Generation {
   readonly #abort = new AbortController();
   readonly #onParentAbort?: () => void;
   readonly #batchInstructionTokens = new Map<string, number>();
+  readonly #annotationsByPage = new Map<string, WikiPageAnnotation[]>();
+  readonly #excludedPages = new Set<string>();
+  readonly #pinnedFactsByPage = new Map<
+    string,
+    { content: string; targetSection?: string }[]
+  >();
   #chain: WikiChain | undefined;
 
   private constructor(
@@ -396,6 +405,25 @@ class Generation {
     readonly existingUrls: ReadonlyMap<string, string[]>,
     readonly entities: readonly WikiEntityEntry[],
   ) {
+    for (const annotation of request.annotations ?? []) {
+      const key = normalizeWikiAnnotationPageKey(annotation.pageKey);
+      if (!key) continue;
+      const list = this.#annotationsByPage.get(key) ?? [];
+      list.push(annotation);
+      this.#annotationsByPage.set(key, list);
+      if (annotation.kind === "archive_exclude") {
+        this.#excludedPages.add(key);
+      } else if (annotation.kind === "pinned_fact") {
+        const pinned = this.#pinnedFactsByPage.get(key) ?? [];
+        pinned.push({
+          content: annotation.content,
+          ...(annotation.targetSection
+            ? { targetSection: annotation.targetSection }
+            : {}),
+        });
+        this.#pinnedFactsByPage.set(key, pinned);
+      }
+    }
     if (request.signal) {
       if (request.signal.aborted) {
         this.#abort.abort(request.signal.reason);
@@ -582,6 +610,15 @@ class Generation {
       return;
     }
     const registry = this.#registryFor(pack);
+    const excludedDirective =
+      this.#excludedPages.size > 0
+        ? `\n# Archived or excluded pages (do not route)\n\n${[
+            ...this.#excludedPages,
+          ]
+            .sort(compareCodePoints)
+            .map((key) => `- ${key}`)
+            .join("\n")}\n`
+        : "";
     const refs = new Set(pack.flatMap(sourceRefs));
     const startedAt = Date.now();
     try {
@@ -591,7 +628,7 @@ class Generation {
         task: routeTask(),
         maxInputTokens: this.loopTokens,
         budget: this.request.budget,
-        input: `${registry}\n# Evidence\n\n${pack.map((source) => renderSource(source)).join("\n\n")}`,
+        input: `${registry}${excludedDirective}\n# Evidence\n\n${pack.map((source) => renderSource(source)).join("\n\n")}`,
         environment: this.#todoEnvironment(refs, bucket),
         signal: this.signal,
       });
@@ -659,6 +696,9 @@ ${transcript}`,
     const settledTodos = [...this.#todos.values()].sort(compareTodos);
     for (const todo of settledTodos) {
       const path = todo.page ?? this.#newPagePath(todo, taken);
+      if (this.#excludedPages.has(normalizeWikiAnnotationPageKey(path))) {
+        continue;
+      }
       taken.add(path);
       paths.set(todo, path);
     }
@@ -674,7 +714,11 @@ ${transcript}`,
         removed.set(page, gone.map(rawSourceReference).sort(compareCodePoints));
     }
     for (const page of [...removed.keys()].sort(compareCodePoints)) {
-      if ([...paths.values()].includes(page)) continue;
+      if (
+        [...paths.values()].includes(page) ||
+        this.#excludedPages.has(normalizeWikiAnnotationPageKey(page))
+      )
+        continue;
       const entry = this.entities.find((candidate) => candidate.path === page)!;
       paths.set(
         {
@@ -813,12 +857,32 @@ ${transcript}`,
     return (
       this.#batchTaskInstructionTokens(pages) +
       pages.reduce(
-        (sum, page) => sum + estimateTokens(this.#current(page.path) ?? ""),
+        (sum, page) =>
+          sum +
+          estimateTokens(this.#current(page.path) ?? "") +
+          estimateTokens(this.#pageAuthorityConstraints(page.path)),
         0,
       ) +
       estimateTokens(this.#batchIssuesSuffix(pages, issues)) +
       batchReserveTokens(pages.length)
     );
+  }
+
+  #pageAuthorityConstraints(path: string): string {
+    const constraints = (
+      this.#annotationsByPage.get(normalizeWikiAnnotationPageKey(path)) ?? []
+    ).filter(
+      (item) => item.kind === "pinned_fact" || item.kind === "correction",
+    );
+    if (!constraints.length) return "";
+    const lines = constraints.map((item) => {
+      const tag = item.kind === "pinned_fact" ? "PINNED FACT" : "CORRECTION";
+      const scope = item.targetSection
+        ? ` (Target: ${item.targetSection})`
+        : "";
+      return `- [${tag}]${scope}: ${item.content}`;
+    });
+    return `\nHuman Authority Constraints (HIGHEST PRIORITY — override conflicting raw sources and NEVER drop or contradict pinned facts):\n${lines.join("\n")}\n`;
   }
 
   #batchIssuesSuffix(
@@ -939,11 +1003,12 @@ ${transcript}`,
     const pages = batch.pages.map((page, index) => {
       const current = this.#current(page.path);
       const notes = normalizedNotes(page.todo.notes);
+      const constraints = this.#pageAuthorityConstraints(page.path);
       return `## ${index + 1}. ${page.todo.name}
 
 Type: ${page.todo.type}
 Path: ${page.path} (${page.existing ? "existing page" : "new page"}; object \`${pageObjectType(page)}\`)
-${notes.length ? `\nRouting notes:\n${notes.map((note) => `- ${note}`).join("\n")}\n` : ""}${page.removedRefs?.length ? `\nDeleted sources: ${page.removedRefs.join(", ")}. Remove the facts that only they support: list each in \`removed_refs\` of every summary section that cites it, with the reason, and retract items that rest only on them.\n` : ""}
+${notes.length ? `\nRouting notes:\n${notes.map((note) => `- ${note}`).join("\n")}\n` : ""}${page.removedRefs?.length ? `\nDeleted sources: ${page.removedRefs.join(", ")}. Remove the facts that only they support: list each in \`removed_refs\` of every summary section that cites it, with the reason, and retract items that rest only on them.\n` : ""}${constraints}
 Related pages: ${page.related.length ? page.related.map((entry) => `${entry.path} (${entry.name})`).join("; ") : "none"}
 
 Current page:
@@ -1036,6 +1101,24 @@ ${renderExcerpts(
       const file = join(this.directory, path);
       await mkdir(dirname(file), { recursive: true });
       const content = (await degradeInvalidMermaidFences(markdown)).content;
+      const pinnedFacts = this.#pinnedFactsByPage.get(
+        normalizeWikiAnnotationPageKey(path),
+      );
+      if (pinnedFacts?.length) {
+        const missing = findMissingPinnedFacts(content, pinnedFacts);
+        if (missing.length) {
+          return {
+            ok: false,
+            content: `Human pinned facts must be preserved verbatim on ${path}: ${missing
+              .map((fact) =>
+                fact.targetSection
+                  ? `[${fact.targetSection}] "${fact.content}"`
+                  : `"${fact.content}"`,
+              )
+              .join("; ")}`,
+          };
+        }
+      }
       await writeFile(file, content);
       if (this.request.onPreviewPage) {
         // Final normalization and correction can still repair this page.
@@ -1395,6 +1478,9 @@ ${renderExcerpts(
       requireContentChange: meetings.length > 0,
       preserveBaselineContentPages: true,
       sourceNodeTypes: meetings.length ? ["session"] : [],
+      ...(this.#pinnedFactsByPage.size
+        ? { pinnedFactsByPage: this.#pinnedFactsByPage }
+        : {}),
     });
     if (inspection.warnings?.length)
       writeWikiLog("wiki_candidate_quality_warning", {
@@ -1951,6 +2037,7 @@ function batchTask(pages: readonly PagePlan[]): AgentTask {
 - The evidence shows the routed messages or passages with their citations. Use \`read_source\` when a passage needs more context, and \`read_page\` to check an existing related page before linking it. Pages marked new in this run are being written now: link them by path without reading them.
 - Cite only \`raw:S…\` references shown in the evidence or already on the page.
 - Link related pages with standard relative Markdown links, only to pages listed as related, pages of this task, or pages that exist.
+- When a page lists Human Authority Constraints, every \`[PINNED FACT]\` and \`[CORRECTION]\` takes highest priority over automated source synthesis: preserve every pinned fact verbatim inside its target section (or the opening narrative if no section is named) without contradicting or dropping it, and apply every correction even when older raw sources disagree.
 - When the evidence turns out to support nothing durable about one page, \`skip_page\` it with the reason. The task finishes only when every page is accepted or skipped.
 
 # Shared entity rules

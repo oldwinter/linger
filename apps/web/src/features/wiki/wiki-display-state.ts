@@ -1,8 +1,20 @@
-import { useQuery } from "@tanstack/react-query";
-import { useLibraryTreeState } from "@/features/library/use-library-tree-state";
+import {
+  type QueryClient,
+  queryOptions,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useEffect, useMemo, useRef } from "react";
 import { teamHubIdentityQueryOptions } from "@/features/rooms/room-queries";
+import { teamHubData } from "@/features/teamhub/teamhub-api";
+import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
+import type {
+  TeamHubDocument,
+  TeamHubWikiPageDisplayState,
+  TeamHubWikiPageDisplayStatesResponse,
+} from "@/features/teamhub/teamhub-types";
 import type { WikiGraphData } from "@/features/memory/wiki-graph-model";
 
 import {
@@ -56,6 +68,7 @@ export function wikiPagePath(document: TeamHubDocument) {
 }
 export function wikiPageKey(path: string) {
   return path
+    .trim()
     .replace(/^\/+/, "")
     .replace(/\.md$/i, "")
     .replace(/\/index$/i, "");
@@ -66,89 +79,265 @@ export function wikiCollection(
   const first = wikiPagePath(document).replace(/^\/+/, "").split("/")[0];
   return first && isWikiCollection(first) ? first : null;
 }
-export type WikiDisplayDecisions = Record<string, "keep" | "delete">;
 
-function persistWikiDecisions(key: string, next: WikiDisplayDecisions) {
+export type WikiPageDisplayState = TeamHubWikiPageDisplayState;
+export type WikiDisplayDecision = WikiPageDisplayState | "delete";
+export type WikiDisplayDecisions = Record<string, WikiDisplayDecision>;
+
+/** Reports whether a Wiki page is hidden or archived from default views. */
+export function isWikiPageHidden(
+  decisions: WikiDisplayDecisions,
+  path: string,
+): boolean {
+  const state = decisions[wikiPageKey(path)];
+  return state === "hidden" || state === "archived" || state === "delete";
+}
+
+export function wikiDisplayStatesQueryKey(tenantId: string) {
+  return ["teamhub", tenantId, "personal-wiki", "display-states"] as const;
+}
+
+export function wikiDisplayStatesQueryOptions(
+  client: TeamHubClient,
+  tenantId: string,
+) {
+  return queryOptions({
+    enabled: Boolean(tenantId),
+    queryFn: () =>
+      teamHubData(
+        client.api.GET("/v0/tenants/{tenantId}/personal-wiki/display-states", {
+          params: { path: { tenantId } },
+        }),
+      ),
+    queryKey: wikiDisplayStatesQueryKey(tenantId),
+    staleTime: 30_000,
+  });
+}
+
+function readLegacyLocalDecisions(
+  storageKey: string,
+): Record<string, WikiPageDisplayState> {
   try {
-    window.localStorage.setItem(key, JSON.stringify(next));
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+    const migrated: Record<string, WikiPageDisplayState> = {};
+    for (const [pageKey, choice] of Object.entries(value)) {
+      const normalized = wikiPageKey(pageKey);
+      if (!normalized) continue;
+      if (choice === "keep") migrated[normalized] = "keep";
+      else if (choice === "delete" || choice === "hidden")
+        migrated[normalized] = "hidden";
+      else if (choice === "archived") migrated[normalized] = "archived";
+    }
+    return migrated;
   } catch {
-    /* Keep session state when browser storage is unavailable. */
+    return {};
   }
+}
+
+function removeLegacyLocalDecisions(storageKey: string) {
+  try {
+    window.localStorage.removeItem(storageKey);
+  } catch {
+    /* Ignore unavailable storage. */
+  }
+}
+
+function decisionsFromResponse(
+  data: TeamHubWikiPageDisplayStatesResponse | undefined,
+): WikiDisplayDecisions {
+  if (!data?.states.length) return {};
+  return Object.fromEntries(
+    data.states.map((entry) => [wikiPageKey(entry.page_key), entry.state]),
+  );
+}
+
+function applyOptimisticUpdates(
+  current: TeamHubWikiPageDisplayStatesResponse | undefined,
+  updates: ReadonlyArray<{
+    page_key: string;
+    state?: WikiPageDisplayState;
+  }>,
+): TeamHubWikiPageDisplayStatesResponse {
+  const byKey = new Map(
+    (current?.states ?? []).map((entry) => [
+      wikiPageKey(entry.page_key),
+      entry,
+    ]),
+  );
+  const now = new Date().toISOString();
+  for (const update of updates) {
+    const key = wikiPageKey(update.page_key);
+    if (!key) continue;
+    if (update.state === undefined) {
+      byKey.delete(key);
+    } else {
+      byKey.set(key, {
+        page_key: key,
+        state: update.state,
+        updated_at: now,
+      });
+    }
+  }
+  return {
+    states: [...byKey.values()].sort((left, right) =>
+      left.page_key < right.page_key
+        ? -1
+        : left.page_key > right.page_key
+          ? 1
+          : 0,
+    ),
+  };
+}
+
+const inFlightByClient = new WeakMap<QueryClient, Map<string, number>>();
+
+function adjustInFlight(
+  queryClient: QueryClient,
+  tenantId: string,
+  delta: 1 | -1,
+): number {
+  let byTenant = inFlightByClient.get(queryClient);
+  if (!byTenant) {
+    byTenant = new Map();
+    inFlightByClient.set(queryClient, byTenant);
+  }
+  const next = Math.max(0, (byTenant.get(tenantId) ?? 0) + delta);
+  if (next === 0) byTenant.delete(tenantId);
+  else byTenant.set(tenantId, next);
+  return next;
 }
 
 export function useWikiDisplayState(tenantId: string) {
   const { client } = useTeamHubRuntime();
+  const queryClient = useQueryClient();
   const identity = useQuery(teamHubIdentityQueryOptions(client));
   const accountId = identity.data?.account.id;
-  const key = `${WIKI_DISPLAY_PREFIX}${tenantId}:${accountId ?? "pending"}`;
-  const [decisions, setDecisions] = useLibraryTreeState<WikiDisplayDecisions>(
-    tenantId,
-    key,
-    () => {
-      try {
-        const value: unknown = JSON.parse(
-          window.localStorage.getItem(key) ?? "{}",
+  const legacyKey = accountId
+    ? `${WIKI_DISPLAY_PREFIX}${tenantId}:${accountId}`
+    : undefined;
+  const statesQuery = useQuery(wikiDisplayStatesQueryOptions(client, tenantId));
+
+  const mutation = useMutation({
+    mutationFn: (
+      updates: ReadonlyArray<{
+        page_key: string;
+        state?: WikiPageDisplayState;
+      }>,
+    ) =>
+      teamHubData(
+        client.api.PUT("/v0/tenants/{tenantId}/personal-wiki/display-states", {
+          body: { updates: [...updates] },
+          params: { path: { tenantId } },
+        }),
+      ),
+    onMutate: (updates) => {
+      adjustInFlight(queryClient, tenantId, 1);
+      const queryKey = wikiDisplayStatesQueryKey(tenantId);
+      const previous =
+        queryClient.getQueryData<TeamHubWikiPageDisplayStatesResponse>(
+          queryKey,
         );
-        if (!value || typeof value !== "object" || Array.isArray(value))
-          return {};
-        return Object.fromEntries(
-          Object.entries(value).filter(
-            ([, choice]) => choice === "keep" || choice === "delete",
-          ),
+      queryClient.setQueryData(
+        queryKey,
+        applyOptimisticUpdates(previous, updates),
+      );
+      void queryClient.cancelQueries({ queryKey });
+      return { previous };
+    },
+    onError: (_error, _updates, context) => {
+      if (
+        adjustInFlight(queryClient, tenantId, -1) === 0 &&
+        context?.previous !== undefined
+      ) {
+        queryClient.setQueryData(
+          wikiDisplayStatesQueryKey(tenantId),
+          context.previous,
         );
-      } catch {
-        return {};
       }
     },
-  );
+    onSuccess: (response) => {
+      if (adjustInFlight(queryClient, tenantId, -1) === 0) {
+        queryClient.setQueryData(wikiDisplayStatesQueryKey(tenantId), response);
+      }
+    },
+  });
+
+  // One-time migration from legacy browser localStorage to TeamHub persistence.
+  const migratedKeys = useRef(new Set<string>());
+  const { mutate } = mutation;
+  useEffect(() => {
+    if (!legacyKey || !statesQuery.isSuccess) return;
+    if (migratedKeys.current.has(legacyKey)) return;
+    migratedKeys.current.add(legacyKey);
+    const legacy = readLegacyLocalDecisions(legacyKey);
+    const existing = decisionsFromResponse(statesQuery.data);
+    const pending = Object.entries(legacy)
+      .filter(([key]) => !Object.hasOwn(existing, key))
+      .map(([page_key, state]) => ({ page_key, state }));
+    if (pending.length === 0) {
+      removeLegacyLocalDecisions(legacyKey);
+      return;
+    }
+    mutate(pending.slice(0, 200), {
+      onSuccess: () => removeLegacyLocalDecisions(legacyKey),
+    });
+  }, [legacyKey, mutate, statesQuery.data, statesQuery.isSuccess]);
+
+  const decisions = useMemo<WikiDisplayDecisions>(() => {
+    if (statesQuery.data) return decisionsFromResponse(statesQuery.data);
+    return legacyKey ? readLegacyLocalDecisions(legacyKey) : {};
+  }, [legacyKey, statesQuery.data]);
+
+  const readCurrentDecisions = (): WikiDisplayDecisions => {
+    const cached =
+      queryClient.getQueryData<TeamHubWikiPageDisplayStatesResponse>(
+        wikiDisplayStatesQueryKey(tenantId),
+      );
+    if (cached) return decisionsFromResponse(cached);
+    return legacyKey ? readLegacyLocalDecisions(legacyKey) : {};
+  };
+
   return {
     decisions,
+    error: mutation.error ?? statesQuery.error,
+    pending: mutation.isPending,
     ready: Boolean(accountId),
-    decide(path: string, choice: "keep" | "delete") {
+    decide(path: string, choice: WikiDisplayDecision) {
       if (!accountId) return;
       const targetKey = wikiPageKey(path);
-      setDecisions((current) => {
-        if (current[targetKey] === choice) return current;
-        const next = { ...current, [targetKey]: choice };
-        persistWikiDecisions(key, next);
-        return next;
-      });
+      if (!targetKey) return;
+      const normalized: WikiPageDisplayState =
+        choice === "delete" ? "hidden" : choice;
+      if (readCurrentDecisions()[targetKey] === normalized) return;
+      mutation.mutate([{ page_key: targetKey, state: normalized }]);
     },
     restore(path: string) {
       if (!accountId) return;
       const targetKey = wikiPageKey(path);
-      setDecisions((current) => {
-        if (current[targetKey] !== "delete") return current;
-        const next = { ...current };
-        delete next[targetKey];
-        persistWikiDecisions(key, next);
-        return next;
-      });
+      if (!targetKey || !isWikiPageHidden(readCurrentDecisions(), targetKey))
+        return;
+      mutation.mutate([{ page_key: targetKey }]);
     },
     restoreMany(paths: readonly string[]) {
       if (!accountId || paths.length === 0) return;
-      const targets = new Set(paths.map(wikiPageKey));
-      setDecisions((current) => {
-        let changed = false;
-        const next = { ...current };
-        for (const targetKey of targets) {
-          if (next[targetKey] === "delete") {
-            delete next[targetKey];
-            changed = true;
-          }
-        }
-        if (!changed) return current;
-        persistWikiDecisions(key, next);
-        return next;
-      });
+      const current = readCurrentDecisions();
+      const targets = [...new Set(paths.map(wikiPageKey))].filter(
+        (targetKey) => targetKey && isWikiPageHidden(current, targetKey),
+      );
+      if (targets.length === 0) return;
+      mutation.mutate(targets.map((page_key) => ({ page_key })));
     },
   };
 }
+
 export function filterWikiGraph(
   graph: WikiGraphData,
   decisions: WikiDisplayDecisions,
 ): WikiGraphData {
-  const visible = (id: string) => decisions[wikiPageKey(id)] !== "delete";
+  const visible = (id: string) => !isWikiPageHidden(decisions, id);
   const nodes = graph.nodes
     .filter((node) => visible(node.id))
     .map((node) => ({

@@ -116,12 +116,35 @@ interface ListEntry {
  * Session facts rank in their own channel except in summaries-only searches.
  * `scope` searches one list with the whole budget; `page` continues it.
  */
+/** Canonical Wiki page key without leading slashes, `.md`, or `/index`. */
+export function normalizeWikiPageKey(value: string): string {
+  return value
+    .trim()
+    .replace(/^\/+/u, "")
+    .replace(/\.md$/iu, "")
+    .replace(/\/index$/iu, "");
+}
+
+function filterHiddenWikiMatches(
+  matches: readonly RawMatch[],
+  excludedWikiPageKeys: ReadonlySet<string>,
+): RawMatch[] {
+  if (excludedWikiPageKeys.size === 0) return [...matches];
+  return matches.filter((match) => {
+    if (rawSourceOriginKind(match.source) !== "wiki") return true;
+    const rawPageKey = match.source.metadata?.page_key;
+    if (typeof rawPageKey !== "string" || !rawPageKey.trim()) return true;
+    return !excludedWikiPageKeys.has(normalizeWikiPageKey(rawPageKey));
+  });
+}
+
 export async function queryPersonalKnowledge(
   dataRoot: string,
   input: PersonalKnowledgeQueryRequest,
   options: {
     chunkSearch?: ChunkSearchProvider;
     outputBudgetChars?: number;
+    excludedWikiPageKeys?: ReadonlySet<string>;
   } = {},
 ): Promise<PersonalKnowledgeQueryResponse> {
   const budget = options.outputBudgetChars ?? knowledgeOutputBudget(undefined);
@@ -146,15 +169,33 @@ export async function queryPersonalKnowledge(
           { fallback, maxSources: MAX_ENTRIES[name] },
         )
       : Promise.resolve({ matches: [], limited: false, unavailable: false });
-  const [indexedItems, indexedSummaries, facts] = await Promise.all([
-    search("items", "skip"),
-    search("summaries", "skip"),
-    input.scope === "summaries"
-      ? []
-      : (options.chunkSearch?.searchFacts?.(input) ?? []),
-  ]);
+  const excludedWikiKeysPromise: Promise<ReadonlySet<string>> = !lists.includes(
+    "summaries",
+  )
+    ? Promise.resolve(new Set<string>())
+    : options.excludedWikiPageKeys
+      ? Promise.resolve(
+          new Set([...options.excludedWikiPageKeys].map(normalizeWikiPageKey)),
+        )
+      : (options.chunkSearch?.hiddenWikiPageKeys?.(input) ??
+        Promise.resolve(new Set<string>()));
+  const [indexedItems, indexedSummaries, facts, excludedWikiKeys] =
+    await Promise.all([
+      search("items", "skip"),
+      search("summaries", "skip"),
+      input.scope === "summaries"
+        ? []
+        : (options.chunkSearch?.searchFacts?.(input) ?? []),
+      excludedWikiKeysPromise,
+    ]);
   let itemResult = indexedItems;
-  let summaryResult = indexedSummaries;
+  let summaryResult = {
+    ...indexedSummaries,
+    matches: filterHiddenWikiMatches(
+      indexedSummaries.matches,
+      excludedWikiKeys,
+    ),
+  };
   // A miss in one list must not scan Raw while the other list has index hits.
   if (
     !itemResult.unavailable &&
@@ -162,10 +203,18 @@ export async function queryPersonalKnowledge(
     !itemResult.matches.length &&
     !summaryResult.matches.length
   ) {
-    [itemResult, summaryResult] = await Promise.all([
+    const [fallbackItems, fallbackSummaries] = await Promise.all([
       search("items", "only"),
       search("summaries", "only"),
     ]);
+    itemResult = fallbackItems;
+    summaryResult = {
+      ...fallbackSummaries,
+      matches: filterHiddenWikiMatches(
+        fallbackSummaries.matches,
+        excludedWikiKeys,
+      ),
+    };
   }
   const terms = new Set(
     tokenizeSearchText([input.query, ...(input.alternates ?? [])].join(" ")),

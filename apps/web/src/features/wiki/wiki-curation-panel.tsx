@@ -1,0 +1,375 @@
+import {
+  ArrowRight01Icon,
+  Cancel01Icon,
+  Delete02Icon,
+  PencilEdit01Icon,
+  PinIcon,
+  Undo02Icon,
+  ViewOffIcon,
+} from "@hugeicons/core-free-icons";
+import { useState } from "react";
+
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
+import type {
+  TeamHubWikiPageAnnotation,
+  TeamHubWikiPageAnnotationKind,
+} from "@/features/teamhub/teamhub-types";
+import { useT } from "@/i18n/use-translation";
+import { cn } from "@/lib/cn";
+
+import { useWikiPageAnnotations } from "./wiki-annotations-queries";
+import { isWikiPageHidden, useWikiDisplayState } from "./wiki-display-state";
+import { wikiMessages as m } from "./wiki.messages";
+
+type ComposerMode =
+  | { kind: TeamHubWikiPageAnnotationKind; mode: "create" }
+  | {
+      annotation: TeamHubWikiPageAnnotation;
+      kind: TeamHubWikiPageAnnotationKind;
+      mode: "edit";
+    }
+  | null;
+
+/**
+ * Lightweight human-AI co-creation panel on the Wiki page reading view.
+ * Lets the Human pin authoritative facts, submit correction directives, or
+ * hide/archive a page without turning Wiki into a heavy manual editor.
+ */
+export function WikiCurationPanel({
+  className,
+  pageKey,
+  tenantId,
+}: {
+  className?: string;
+  pageKey: string;
+  tenantId: string;
+}) {
+  const t = useT();
+  const display = useWikiDisplayState(tenantId);
+  const annotations = useWikiPageAnnotations(tenantId, pageKey);
+  const [composer, setComposer] = useState<ComposerMode>(null);
+  const [targetSection, setTargetSection] = useState("");
+  const [content, setContent] = useState("");
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const pageState = display.decisions[pageKey];
+  const hidden = isWikiPageHidden(display.decisions, pageKey);
+
+  function openCreate(kind: TeamHubWikiPageAnnotationKind) {
+    setActionError(null);
+    setTargetSection("");
+    setContent("");
+    setComposer({ kind, mode: "create" });
+  }
+
+  function openEdit(annotation: TeamHubWikiPageAnnotation) {
+    setActionError(null);
+    setTargetSection(annotation.target_section);
+    setContent(annotation.content);
+    setComposer({ annotation, kind: annotation.kind, mode: "edit" });
+  }
+
+  function closeComposer() {
+    setActionError(null);
+    setComposer(null);
+    setTargetSection("");
+    setContent("");
+  }
+
+  async function submitComposer(event: React.FormEvent) {
+    event.preventDefault();
+    if (!composer) return;
+    const trimmed = content.trim();
+    if (!trimmed) {
+      setActionError(t(m.curationContentRequired));
+      return;
+    }
+    setActionError(null);
+    try {
+      if (composer.mode === "create") {
+        await annotations.createAnnotation({
+          content: trimmed,
+          kind: composer.kind,
+          targetSection: targetSection.trim(),
+        });
+      } else {
+        await annotations.updateAnnotation({
+          annotationId: composer.annotation.id,
+          content: trimmed,
+          kind: composer.kind,
+          targetSection: targetSection.trim(),
+        });
+      }
+      closeComposer();
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : t(m.curationSaveFailed),
+      );
+    }
+  }
+
+  async function removeAnnotation(annotationId: string) {
+    setActionError(null);
+    try {
+      await annotations.deleteAnnotation(annotationId);
+      if (
+        composer?.mode === "edit" &&
+        composer.annotation.id === annotationId
+      ) {
+        closeComposer();
+      }
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : t(m.curationDeleteFailed),
+      );
+    }
+  }
+
+  function kindLabel(kind: TeamHubWikiPageAnnotationKind) {
+    if (kind === "pinned_fact") return t(m.curationPinnedFact);
+    if (kind === "correction") return t(m.curationCorrection);
+    return t(m.curationArchiveExclude);
+  }
+
+  return (
+    <section
+      aria-label={t(m.curationPanelTitle)}
+      className={cn("mt-6", className)}
+    >
+      <details
+        className="group border-t border-app-border pt-4"
+        open={annotations.items.length > 0 || composer !== null || hidden}
+      >
+        <summary
+          className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm text-sm font-semibold text-app-ink hover:text-app-body focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus [&::-webkit-details-marker]:hidden"
+          data-voice-risk="never"
+        >
+          <Icon
+            className="transition-transform group-open:rotate-90"
+            icon={ArrowRight01Icon}
+            size={14}
+          />
+          <span>{t(m.curationPanelTitle)}</span>
+          {annotations.items.length > 0 ? (
+            <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-app-muted tabular-nums">
+              {annotations.items.length}
+            </span>
+          ) : null}
+          {pageState === "archived" ? (
+            <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-app-muted">
+              {t(m.archivedBadge)}
+            </span>
+          ) : pageState === "hidden" ? (
+            <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-app-muted">
+              {t(m.hiddenBadge)}
+            </span>
+          ) : null}
+        </summary>
+
+        <div className="mt-3 space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              disabled={annotations.mutating}
+              onClick={() => openCreate("pinned_fact")}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={PinIcon} size={13} />
+              {t(m.curationPinFactAction)}
+            </Button>
+            <Button
+              disabled={annotations.mutating}
+              onClick={() => openCreate("correction")}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={PencilEdit01Icon} size={13} />
+              {t(m.curationCorrectAction)}
+            </Button>
+            <Button
+              disabled={annotations.mutating}
+              onClick={() => openCreate("archive_exclude")}
+              size="compact"
+              tone="secondary"
+            >
+              <Icon icon={ViewOffIcon} size={13} />
+              {t(m.curationExcludeAction)}
+            </Button>
+            <span className="ml-auto flex flex-wrap items-center gap-1.5">
+              {hidden ? (
+                <Button
+                  disabled={!display.ready || display.pending}
+                  onClick={() => display.restore(pageKey)}
+                  size="compact"
+                  tone="secondary"
+                >
+                  <Icon icon={Undo02Icon} size={13} />
+                  {t(m.restore)}
+                </Button>
+              ) : (
+                <>
+                  <Button
+                    data-voice-close
+                    disabled={!display.ready || display.pending}
+                    onClick={() => display.decide(pageKey, "hidden")}
+                    size="compact"
+                    tone="ghost"
+                  >
+                    <Icon icon={ViewOffIcon} size={13} />
+                    {t(m.hide)}
+                  </Button>
+                  <Button
+                    data-voice-risk="never"
+                    disabled={!display.ready || display.pending}
+                    onClick={() => display.decide(pageKey, "archived")}
+                    size="compact"
+                    tone="ghost"
+                  >
+                    {t(m.archive)}
+                  </Button>
+                </>
+              )}
+            </span>
+          </div>
+
+          {actionError ? (
+            <p className="text-xs text-app-danger" role="alert">
+              {actionError}
+            </p>
+          ) : null}
+
+          {composer ? (
+            <form
+              className="space-y-2.5 rounded-lg border border-app-border bg-app-surface-soft p-3"
+              onSubmit={(event) => void submitComposer(event)}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-app-ink">
+                  {composer.mode === "edit"
+                    ? t(m.curationEditHeading, {
+                        kind: kindLabel(composer.kind),
+                      })
+                    : t(m.curationNewHeading, {
+                        kind: kindLabel(composer.kind),
+                      })}
+                </span>
+                <button
+                  aria-label={t(m.curationCancel)}
+                  className="flex size-7 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+                  onClick={closeComposer}
+                  type="button"
+                >
+                  <Icon icon={Cancel01Icon} size={12} />
+                </button>
+              </div>
+              <label className="block space-y-1">
+                <span className="text-xs text-app-muted">
+                  {t(m.curationSectionLabel)}
+                </span>
+                <input
+                  className="w-full rounded-md border border-app-border bg-app-surface px-2.5 py-1.5 text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-app-focus"
+                  maxLength={200}
+                  onChange={(event) => setTargetSection(event.target.value)}
+                  placeholder={t(m.curationSectionPlaceholder)}
+                  type="text"
+                  value={targetSection}
+                />
+              </label>
+              <label className="block space-y-1">
+                <span className="text-xs text-app-muted">
+                  {t(m.curationContentLabel)}
+                </span>
+                <textarea
+                  className="min-h-20 w-full resize-y rounded-md border border-app-border bg-app-surface px-2.5 py-1.5 text-sm text-app-ink outline-none placeholder:text-app-placeholder focus-visible:border-foreground focus-visible:ring-2 focus-visible:ring-app-focus"
+                  maxLength={2000}
+                  onChange={(event) => setContent(event.target.value)}
+                  placeholder={
+                    composer.kind === "pinned_fact"
+                      ? t(m.curationPinnedFactPlaceholder)
+                      : composer.kind === "correction"
+                        ? t(m.curationCorrectionPlaceholder)
+                        : t(m.curationExcludePlaceholder)
+                  }
+                  rows={3}
+                  value={content}
+                />
+              </label>
+              <div className="flex items-center justify-end gap-2">
+                <Button
+                  disabled={annotations.mutating}
+                  onClick={closeComposer}
+                  size="compact"
+                  tone="ghost"
+                  type="button"
+                >
+                  {t(m.curationCancel)}
+                </Button>
+                <Button
+                  disabled={annotations.mutating || !content.trim()}
+                  size="compact"
+                  tone="primary"
+                  type="submit"
+                >
+                  {t(m.curationSave)}
+                </Button>
+              </div>
+            </form>
+          ) : null}
+
+          {annotations.items.length > 0 ? (
+            <ul className="space-y-2">
+              {annotations.items.map((item) => (
+                <li
+                  className="flex items-start justify-between gap-3 rounded-lg border border-app-border bg-app-surface px-3 py-2.5"
+                  key={item.id}
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded-full border border-app-border bg-app-surface-soft px-2 py-0.5 text-xs font-medium text-app-ink">
+                        {kindLabel(item.kind)}
+                      </span>
+                      {item.target_section ? (
+                        <span className="truncate text-xs text-app-muted">
+                          {item.target_section}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="text-sm leading-relaxed break-words whitespace-pre-wrap text-app-body">
+                      {item.content}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      aria-label={t(m.curationEditItem)}
+                      className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+                      disabled={annotations.mutating}
+                      onClick={() => openEdit(item)}
+                      type="button"
+                    >
+                      <Icon icon={PencilEdit01Icon} size={14} />
+                    </button>
+                    <button
+                      aria-label={t(m.curationRemoveItem)}
+                      className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+                      data-voice-risk="never"
+                      disabled={annotations.mutating}
+                      onClick={() => void removeAnnotation(item.id)}
+                      type="button"
+                    >
+                      <Icon icon={Delete02Icon} size={14} />
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : !composer ? (
+            <p className="text-xs leading-relaxed text-app-muted">
+              {t(m.curationEmptyHint)}
+            </p>
+          ) : null}
+        </div>
+      </details>
+    </section>
+  );
+}

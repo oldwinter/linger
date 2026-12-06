@@ -2510,6 +2510,27 @@ func (e WikiRefreshCandidateGenerationRequestMode) Valid() bool {
 	}
 }
 
+// Defines values for WikiRefreshPageAnnotationKind.
+const (
+	ArchiveExclude WikiRefreshPageAnnotationKind = "archive_exclude"
+	Correction     WikiRefreshPageAnnotationKind = "correction"
+	PinnedFact     WikiRefreshPageAnnotationKind = "pinned_fact"
+)
+
+// Valid indicates whether the value is a known member of the WikiRefreshPageAnnotationKind enum.
+func (e WikiRefreshPageAnnotationKind) Valid() bool {
+	switch e {
+	case ArchiveExclude:
+		return true
+	case Correction:
+		return true
+	case PinnedFact:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for WikiRefreshSessionSourceKind.
 const (
 	WikiRefreshSessionSourceKindRecording WikiRefreshSessionSourceKind = "recording"
@@ -4772,8 +4793,10 @@ type WikiRefreshCandidateErrorResponseErrorDisposition string
 
 // WikiRefreshCandidateGenerationRequest `initialize` carries no base pages and at least one added source; `update` carries the current Wiki pages as base pages. `changes` lists 1 to 1,000 sources in total across added, modified, and removed.
 type WikiRefreshCandidateGenerationRequest struct {
-	BasePages []WikiRefreshBasePage    `json:"base_pages"`
-	Changes   WikiRefreshSourceChanges `json:"changes"`
+	// Annotations Human-authored pinned facts, corrections, and archive exclusions injected with highest priority during Wiki candidate synthesis.
+	Annotations *[]WikiRefreshPageAnnotation `json:"annotations,omitempty"`
+	BasePages   []WikiRefreshBasePage        `json:"base_pages"`
+	Changes     WikiRefreshSourceChanges     `json:"changes"`
 
 	// GeneratorAgentActorId Opaque, case-sensitive TeamHub identifier.
 	GeneratorAgentActorId TeamHubId                                 `json:"generator_agent_actor_id"`
@@ -4828,6 +4851,20 @@ type WikiRefreshFrozenSource struct {
 	Sha256    string                    `json:"sha256"`
 	SizeBytes int64                     `json:"size_bytes"`
 }
+
+// WikiRefreshPageAnnotation defines model for WikiRefreshPageAnnotation.
+type WikiRefreshPageAnnotation struct {
+	Content string `json:"content"`
+
+	// Id Opaque, case-sensitive TeamHub identifier.
+	Id            TeamHubId                     `json:"id"`
+	Kind          WikiRefreshPageAnnotationKind `json:"kind"`
+	PageKey       string                        `json:"page_key"`
+	TargetSection *string                       `json:"target_section,omitempty"`
+}
+
+// WikiRefreshPageAnnotationKind defines model for WikiRefreshPageAnnotation.Kind.
+type WikiRefreshPageAnnotationKind string
 
 // WikiRefreshSessionSource Present when the source is a Room or recording Session of the Memory index rather than a Document. Its document_id is then the index source ID and its document_version_id the SHA-256 of the indexed text.
 type WikiRefreshSessionSource struct {

@@ -151,6 +151,18 @@ export type TeamHubPersonalWikiRefresh =
   components["schemas"]["PersonalWikiRefresh"];
 export type TeamHubPersonalWikiRefreshOutcome =
   components["schemas"]["PersonalWikiRefreshOutcome"];
+export type TeamHubWikiPageDisplayState =
+  components["schemas"]["WikiPageDisplayState"];
+export type TeamHubWikiPageDisplayStateEntry =
+  components["schemas"]["WikiPageDisplayStateEntry"];
+export type TeamHubWikiPageDisplayStatesResponse =
+  components["schemas"]["WikiPageDisplayStatesResponse"];
+export type TeamHubWikiPageAnnotationKind =
+  components["schemas"]["WikiPageAnnotationKind"];
+export type TeamHubWikiPageAnnotation =
+  components["schemas"]["WikiPageAnnotation"];
+export type TeamHubWikiPageAnnotationListResponse =
+  components["schemas"]["WikiPageAnnotationListResponse"];
 export type TeamHubMemoryEntry = components["schemas"]["MemoryEntry"];
 export type TeamHubExternalConnection =
   components["schemas"]["ExternalConnection"];

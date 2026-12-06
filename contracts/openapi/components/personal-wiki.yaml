@@ -199,3 +199,136 @@ components:
           maxItems: 20
           items:
             $ref: "#/components/schemas/PersonalWikiRelatedPage"
+    WikiPageDisplayState:
+      type: string
+      description: Server-persisted display preference for a Personal Wiki page.
+      enum: [keep, hidden, archived]
+    WikiPageDisplayStateEntry:
+      type: object
+      additionalProperties: false
+      required: [page_key, state, updated_at]
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        state:
+          $ref: "#/components/schemas/WikiPageDisplayState"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    WikiPageDisplayStatesResponse:
+      type: object
+      additionalProperties: false
+      required: [states]
+      properties:
+        states:
+          type: array
+          items:
+            $ref: "#/components/schemas/WikiPageDisplayStateEntry"
+    WikiPageDisplayStateUpdate:
+      type: object
+      additionalProperties: false
+      required: [page_key]
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        state:
+          description: Omit to clear the override and restore default visibility.
+          $ref: "#/components/schemas/WikiPageDisplayState"
+    PutWikiPageDisplayStatesRequest:
+      type: object
+      additionalProperties: false
+      required: [updates]
+      properties:
+        updates:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            $ref: "#/components/schemas/WikiPageDisplayStateUpdate"
+    WikiPageAnnotationKind:
+      type: string
+      description: Human-authored curation constraint applied during Personal Wiki synthesis.
+      enum: [pinned_fact, correction, archive_exclude]
+    WikiPageAnnotation:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - owner_actor_id
+        - page_key
+        - kind
+        - target_section
+        - content
+        - created_by_actor_id
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        owner_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        kind:
+          $ref: "#/components/schemas/WikiPageAnnotationKind"
+        target_section:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        created_by_actor_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    WikiPageAnnotationListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WikiPageAnnotation"
+    CreateWikiPageAnnotationRequest:
+      type: object
+      additionalProperties: false
+      required: [page_key, kind, content]
+      properties:
+        page_key:
+          type: string
+          minLength: 1
+          maxLength: 512
+        kind:
+          $ref: "#/components/schemas/WikiPageAnnotationKind"
+        target_section:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
+    UpdateWikiPageAnnotationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        kind:
+          $ref: "#/components/schemas/WikiPageAnnotationKind"
+        target_section:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          minLength: 1
+          maxLength: 2000
