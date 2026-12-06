@@ -65,6 +65,7 @@ type fakeADBRunner struct {
 	skipFrontendEcho              bool
 	anrOnSend                     bool
 	emptyDumpsOnRoomChat          int
+	includeOccludedDiffEditText   bool
 }
 
 func newFakeADBRunner(t *testing.T, gw *Gateway) *fakeADBRunner {
@@ -572,6 +573,13 @@ func (f *fakeADBRunner) currentXML() string {
 	case "chat":
 		sendEnabled := strings.TrimSpace(f.draftText) != ""
 		var sentNodes strings.Builder
+		if f.includeOccludedDiffEditText {
+			// Reproduce Run 47655146223: an earlier scrolled Permission decision card's
+			// editor.DiffView exposes an unclipped EditText overlapping the Work bottom
+			// dock tab (x=432..648, y>=2100). Tapping its center switches to Work!
+			sentNodes.WriteString(`<node text="Permission decision: Run go test in linger-mobile" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[40,1400][1040,2400]" />`)
+			sentNodes.WriteString(`<node text="package main&#10;// verified by agent&#10;func main() {}&#10;" class="android.widget.EditText" package="dev.oldwinter.lingerx.mobile" clickable="false" enabled="true" bounds="[100,2240][980,2360]" />`)
+		}
 		for i, msg := range f.sentMessages {
 			top := 700 + i*140
 			fmt.Fprintf(&sentNodes, `<node text="%s" class="android.view.View" package="dev.oldwinter.lingerx.mobile" bounds="[200,%d][1020,%d]" />`, msg, top, top+100)
@@ -1704,5 +1712,46 @@ func TestRunnerRoomChatSkippedByFlag(t *testing.T) {
 	step := findReportStep(rep, "room_chat_e2e")
 	if step == nil || step.Status != "skipped" {
 		t.Fatalf("expected room_chat_e2e status=skipped, got %+v", step)
+	}
+}
+
+func TestRunnerRoomChatIgnoresOccludedDecisionDiffEditTextOverDock(t *testing.T) {
+	gw, err := StartGateway()
+	if err != nil {
+		t.Fatalf("StartGateway: %v", err)
+	}
+	defer gw.Close()
+
+	fakeADB := newFakeADBRunner(t, gw)
+	fakeADB.includeOccludedDiffEditText = true
+
+	artifactsDir := filepath.Join(t.TempDir(), "artifacts-room-chat-occluded-diff")
+	var logBuf bytes.Buffer
+	r := NewRunner(Config{
+		ArtifactsDir:      artifactsDir,
+		StepTimeout:       5 * time.Second,
+		DisableAnimations: true,
+		SkipInstall:       true,
+		SkipCamera:        true,
+		SkipTabs:          true,
+	}, fakeADB, &logBuf)
+	r.PollInterval = 10 * time.Millisecond
+	r.SettleDelay = 10 * time.Millisecond
+	r.StartGateway = func() (*Gateway, error) { return gw, nil }
+	r.ChatPingText = "android-e2e-ping-no-dock-mistap"
+
+	rep, err := r.Run(context.Background())
+	if err != nil || !rep.Passed {
+		t.Fatalf("expected room_chat_e2e to ignore occluded DiffView EditText over Work dock and send message cleanly: err=%v rep=%+v\nlog:\n%s", err, rep, logBuf.String())
+	}
+	step := findReportStep(rep, "room_chat_e2e")
+	if step == nil || step.Status != "passed" {
+		t.Fatalf("expected passed room_chat_e2e step, got %+v", step)
+	}
+	if step.Metrics["composer_bounds"] != "[40,1800][1040,1920]" {
+		t.Fatalf("expected composer_bounds=[40,1800][1040,1920], got %+v", step.Metrics)
+	}
+	if step.Metrics["backend_message_posted"] != "true" || step.Metrics["frontend_message_visible"] != "true" {
+		t.Fatalf("expected message posted and echoed, got %+v", step.Metrics)
 	}
 }
