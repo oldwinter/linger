@@ -1,7 +1,9 @@
 import {
   lazy,
   Suspense,
+  useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -41,9 +43,20 @@ import type {
 } from "@/features/teamhub/teamhub-types";
 import { dashboardPath } from "@/features/work-items/work-item-routes";
 
+import {
+  OPEN_ACTION_CENTER_EVENT,
+  parseActionCenterTab,
+  type OpenActionCenterEventDetail,
+} from "./action-center/action-center-events";
+import {
+  computeActionCenterSummary,
+  type ActionCenterTab,
+} from "./action-center/action-center-summary";
 import { useNeedsYouInbox } from "./action-center/use-needs-you-inbox";
+import { useRecentlyCompletedTasks } from "./action-center/use-recently-completed-tasks";
 import { navigationMessages } from "./room-navigation.messages";
 import { useRoomActivity } from "./use-room-activity";
+import { ACTION_CENTER_COMPLETED_TTL_MS } from "./working-now";
 
 const RoomSecondaryNavigation = lazy(async () => ({
   default: (await import("./room-secondary-navigation"))
@@ -62,6 +75,7 @@ export function RoomNavigation({
   accountId,
   accountMenu,
   actionCenterOpen: controlledActionCenterOpen,
+  actionCenterTabRequest,
   autoListCollapsed = false,
   username,
   anotherMeRoomId,
@@ -71,6 +85,7 @@ export function RoomNavigation({
   onCloseMobile,
   onCreateRoom,
   onExpandAutoCollapsedList,
+  onOpenActionCenter,
   onOpenJump,
   onOpenSearch,
   pendingPathname,
@@ -81,6 +96,7 @@ export function RoomNavigation({
   accountId?: string;
   accountMenu?: ReactNode;
   actionCenterOpen?: boolean;
+  actionCenterTabRequest?: { seq: number; tab?: ActionCenterTab };
   autoListCollapsed?: boolean;
   username: string;
   anotherMeRoomId?: string;
@@ -90,6 +106,7 @@ export function RoomNavigation({
   onCloseMobile: () => void;
   onCreateRoom: () => void;
   onExpandAutoCollapsedList?: () => void;
+  onOpenActionCenter?: (tab?: ActionCenterTab) => void;
   onOpenJump?: () => void;
   onOpenSearch?: () => void;
   pendingPathname?: string;
@@ -100,15 +117,57 @@ export function RoomNavigation({
   const t = useT();
   const spaceName = t(navigationMessages.space, { name: username });
   const [expanded, setExpanded] = useState(false);
-  const [uncontrolledActionCenterOpen, setUncontrolledActionCenterOpen] =
-    useState(false);
+  const [uncontrolledActionCenter, setUncontrolledActionCenter] = useState<{
+    open: boolean;
+    seq: number;
+    tab?: ActionCenterTab;
+  }>({ open: false, seq: 0, tab: undefined });
   const actionCenterOpen =
-    controlledActionCenterOpen ?? uncontrolledActionCenterOpen;
-  function setActionCenterOpen(next: boolean | ((open: boolean) => boolean)) {
-    const value = typeof next === "function" ? next(actionCenterOpen) : next;
-    if (onActionCenterOpenChange) onActionCenterOpenChange(value);
-    else setUncontrolledActionCenterOpen(value);
-  }
+    controlledActionCenterOpen ?? uncontrolledActionCenter.open;
+  const effectiveActionCenterTabRequest =
+    controlledActionCenterOpen !== undefined
+      ? actionCenterTabRequest
+      : {
+          seq: uncontrolledActionCenter.seq,
+          tab: uncontrolledActionCenter.tab,
+        };
+  const openActionCenter = useCallback(
+    (tab?: ActionCenterTab) => {
+      onCloseMobile();
+      if (onOpenActionCenter) {
+        onOpenActionCenter(tab);
+        return;
+      }
+      setUncontrolledActionCenter((current) => ({
+        open: true,
+        seq: current.seq + 1,
+        tab,
+      }));
+      onActionCenterOpenChange?.(true);
+    },
+    [onActionCenterOpenChange, onCloseMobile, onOpenActionCenter],
+  );
+  const closeActionCenter = useCallback(() => {
+    if (onActionCenterOpenChange) {
+      onActionCenterOpenChange(false);
+    } else {
+      setUncontrolledActionCenter((current) => ({
+        ...current,
+        open: false,
+        tab: undefined,
+      }));
+    }
+  }, [onActionCenterOpenChange]);
+  useEffect(() => {
+    if (onOpenActionCenter) return;
+    const handleOpenEvent = (event: Event) => {
+      const detail = (event as CustomEvent<OpenActionCenterEventDetail>).detail;
+      openActionCenter(parseActionCenterTab(detail?.tab));
+    };
+    window.addEventListener(OPEN_ACTION_CENTER_EVENT, handleOpenEvent);
+    return () =>
+      window.removeEventListener(OPEN_ACTION_CENTER_EVENT, handleOpenEvent);
+  }, [onOpenActionCenter, openActionCenter]);
   const actionCenterButtonRef = useRef<HTMLButtonElement>(null);
   // Width also changes when the Room list is dragged wider; animating only while
   // the rail is toggling keeps the drag following the pointer with no lag.
@@ -184,46 +243,23 @@ export function RoomNavigation({
     intervalMs: roomNavigationVisible || actionCenterOpen ? 5_000 : 15_000,
   });
   const needsYouInbox = useNeedsYouInbox(tenant.id, Boolean(tenant.id));
-  const inboxRoomIds = new Set<string>();
-  const decisionTaskIds = new Set<string>();
-  for (const decision of needsYouInbox.data.decisions) {
-    if (!decision.snoozed && decision.room_id) {
-      inboxRoomIds.add(decision.room_id);
-    }
-    if (!decision.snoozed && decision.alter_ego_task_id) {
-      decisionTaskIds.add(decision.alter_ego_task_id);
-    }
-  }
-  for (const terminal of needsYouInbox.data.herdr_terminals) {
-    if (!terminal.snoozed && terminal.room_id) {
-      inboxRoomIds.add(terminal.room_id);
-    }
-  }
-  const activeBackgroundTaskCount = runningTasks.filter(
-    (task) => !decisionTaskIds.has(task.task_id),
-  ).length;
-  const waitingApprovalTaskCount = runningTasks.filter(
-    (task) =>
-      task.status === "waiting_for_approval" &&
-      !decisionTaskIds.has(task.task_id),
-  ).length;
-  const pendingConfirmCount =
-    needsYouInbox.data.counts.needs_you + waitingApprovalTaskCount;
-  const liveOpsCount =
-    countLiveOpsRooms(rooms, runningRoomIds, failedRoomIds, inboxRoomIds) +
-    needsYouInbox.data.counts.needs_you +
-    activeBackgroundTaskCount;
-  const hasUrgentAttention =
-    pendingConfirmCount > 0 ||
-    failedRoomIds.length > 0 ||
-    rooms.some((room) => room.unread_mention_count > 0);
-  const actionCenterBadgeTone: ActionCenterBadgeTone = hasUrgentAttention
-    ? "urgent"
-    : runningTasks.length > 0 && runningRoomIds.length === 0
-      ? "background-task"
-      : runningRoomIds.length > 0
-        ? "running"
-        : "urgent";
+  const actionCenterSummary = useMemo(
+    () =>
+      computeActionCenterSummary({
+        failedRoomIds,
+        inbox: needsYouInbox.data,
+        rooms,
+        runningRoomIds,
+        runningTasks,
+      }),
+    [failedRoomIds, needsYouInbox.data, rooms, runningRoomIds, runningTasks],
+  );
+  const recentlyCompleted = useRecentlyCompletedTasks({
+    activityHealthy,
+    runningTasks,
+    tenantId: tenant.id,
+    ttlMs: ACTION_CENTER_COMPLETED_TTL_MS,
+  });
   return (
     <NavigationDrawer
       ariaLabel={t(navigationMessages.roomNavigation)}
@@ -376,14 +412,18 @@ export function RoomNavigation({
             />
             <RailActionCenterButton
               active={actionCenterOpen}
-              badgeTone={actionCenterBadgeTone}
-              count={liveOpsCount}
               expanded={railExpanded}
+              hasBackgroundTasks={runningTasks.length > 0}
+              needsYouCount={actionCenterSummary.needsYouCount}
               onClick={() => {
-                if (!actionCenterOpen) onCloseMobile();
-                setActionCenterOpen((open) => !open);
+                if (actionCenterOpen) {
+                  closeActionCenter();
+                } else {
+                  openActionCenter();
+                }
               }}
               ref={actionCenterButtonRef}
+              runningCount={actionCenterSummary.runningCount}
             />
             <RailSearchButton
               expanded={railExpanded}
@@ -399,12 +439,16 @@ export function RoomNavigation({
                 accountId={accountId}
                 currentActorId={actorId}
                 failedRoomIds={failedRoomIds}
-                onClose={() => setActionCenterOpen(false)}
+                onClose={closeActionCenter}
                 onNavigate={onCloseMobile}
+                onTaskCanceled={recentlyCompleted.markIgnoredTask}
+                onTaskCancelFailed={recentlyCompleted.unignoreTask}
+                recentlyCompletedTasks={recentlyCompleted.items}
                 returnFocusTo={actionCenterButtonRef}
                 rooms={rooms}
                 runningRoomIds={runningRoomIds}
                 runningTasks={runningTasks}
+                tabRequest={effectiveActionCenterTabRequest}
                 tenantId={tenant.id}
               />
             </Suspense>
@@ -421,13 +465,15 @@ export function RoomNavigation({
               activeRoomId={effectiveRoomId}
               activityHealthy={activityHealthy}
               actorId={actorId}
+              needsYouCount={actionCenterSummary.needsYouCount}
               onCloseMobile={onCloseMobile}
               onCreateRoom={onCreateRoom}
+              onOpenActionCenter={openActionCenter}
               onOpenJump={onOpenJump}
               onOpenSearch={onOpenSearch}
-              pendingConfirmCount={pendingConfirmCount}
               rooms={rooms}
               failedRoomIds={failedRoomIds}
+              runningCount={actionCenterSummary.runningCount}
               runningRoomIds={runningRoomIds}
               runningTasks={runningTasks}
               runningTasksByRoom={runningTasksByRoom}
@@ -490,40 +536,38 @@ function RailLink({
   );
 }
 
-type ActionCenterBadgeTone = "background-task" | "running" | "urgent";
-
 function RailActionCenterButton({
   active,
-  badgeTone,
-  count,
   expanded,
+  hasBackgroundTasks,
+  needsYouCount,
   onClick,
   ref,
+  runningCount,
 }: {
   active: boolean;
-  badgeTone: ActionCenterBadgeTone;
-  count: number;
   expanded: boolean;
+  hasBackgroundTasks: boolean;
+  needsYouCount: number;
   onClick: () => void;
   ref?: Ref<HTMLButtonElement>;
+  runningCount: number;
 }) {
   const t = useT();
   const label = t(navigationMessages.actionCenter);
   const ariaLabel =
-    count > 0 ? t(navigationMessages.actionCenterWithCount, { count }) : label;
-  const badgeText = count > 99 ? "99+" : String(count);
-  const expandedToneClass =
-    badgeTone === "background-task"
-      ? "bg-app-success text-primary-foreground"
-      : badgeTone === "running"
-        ? "bg-app-info text-primary-foreground"
-        : "bg-(--app-unread) text-(--app-unread-foreground)";
-  const collapsedToneClass =
-    badgeTone === "background-task"
-      ? "bg-app-success text-primary-foreground motion-safe:animate-pulse"
-      : badgeTone === "running"
-        ? "bg-app-info text-primary-foreground motion-safe:animate-pulse"
-        : "bg-(--app-unread) text-(--app-unread-foreground)";
+    needsYouCount > 0 && runningCount > 0
+      ? t(navigationMessages.actionCenterNeedsYouAndRunning, {
+          count: needsYouCount,
+          running: runningCount,
+        })
+      : needsYouCount > 0
+        ? t(navigationMessages.actionCenterWithCount, { count: needsYouCount })
+        : runningCount > 0
+          ? t(navigationMessages.actionCenterRunning, { count: runningCount })
+          : label;
+  const badgeText = needsYouCount > 99 ? "99+" : String(needsYouCount);
+  const passiveDotTone = hasBackgroundTasks ? "bg-app-success" : "bg-app-info";
   return (
     <button
       aria-expanded={active}
@@ -539,42 +583,31 @@ function RailActionCenterButton({
     >
       <RoomRailGlyph icon={Activity01Icon} />
       <span className="primary-navigation-label truncate">{label}</span>
-      {count > 0 ? (
+      {needsYouCount > 0 ? (
         <span
           aria-hidden="true"
           className={
             expanded
-              ? `ml-auto mr-2 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-2xs leading-none font-medium tabular-nums ${expandedToneClass}`
-              : `room-rail-badge pointer-events-none absolute top-0.5 right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-2xs leading-none font-semibold tabular-nums ${collapsedToneClass}`
+              ? "ml-auto mr-2 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-(--app-unread) px-1 text-2xs leading-none font-medium text-(--app-unread-foreground) tabular-nums"
+              : "room-rail-badge pointer-events-none absolute top-0.5 right-0.5 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-(--app-unread) px-1 text-2xs leading-none font-semibold text-(--app-unread-foreground) tabular-nums"
           }
+          data-testid="action-center-urgent-badge"
         >
           {badgeText}
         </span>
+      ) : runningCount > 0 ? (
+        <span
+          aria-hidden="true"
+          className={
+            expanded
+              ? `ml-auto mr-2.5 size-2 shrink-0 rounded-full motion-safe:animate-pulse ${passiveDotTone}`
+              : `room-rail-badge pointer-events-none absolute top-1.5 right-1.5 size-2 rounded-full motion-safe:animate-pulse ${passiveDotTone}`
+          }
+          data-testid="action-center-running-dot"
+        />
       ) : null}
     </button>
   );
-}
-
-function countLiveOpsRooms(
-  rooms: readonly TeamHubRoomListItem[],
-  runningRoomIds: readonly string[],
-  failedRoomIds: readonly string[],
-  excludedRoomIds: ReadonlySet<string> = new Set(),
-) {
-  const runningSet = new Set(runningRoomIds);
-  const failedSet = new Set(failedRoomIds);
-  const flagged = new Set<string>();
-  for (const room of rooms) {
-    if (excludedRoomIds.has(room.id)) continue;
-    if (
-      runningSet.has(room.id) ||
-      failedSet.has(room.id) ||
-      room.unread_mention_count > 0
-    ) {
-      flagged.add(room.id);
-    }
-  }
-  return flagged.size;
 }
 
 function RailSearchButton({

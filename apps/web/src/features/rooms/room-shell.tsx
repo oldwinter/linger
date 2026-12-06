@@ -56,6 +56,13 @@ import {
 } from "./mobile-navigation";
 import { routeLayoutKey } from "./route-layout-key";
 import { useActionCenterShortcut } from "./action-center-shortcut";
+import {
+  OPEN_ACTION_CENTER_EVENT,
+  parseActionCenterTab,
+  parseDesktopActionCenterPath,
+  type OpenActionCenterEventDetail,
+} from "./action-center/action-center-events";
+import type { ActionCenterTab } from "./action-center/action-center-summary";
 import { useNeedsYouInbox } from "./action-center/use-needs-you-inbox";
 import { pocketNotesQueryKey } from "./pocket-notes/pocket-note-queries";
 import { requestPocketNoteClose } from "./pocket-notes/pocket-note-hold";
@@ -125,7 +132,6 @@ const AnotherMeArrivedBanner = lazy(async () => ({
 }));
 
 const EMPTY_ROOMS: TeamHubRoomListItem[] = [];
-const DESKTOP_ACTION_CENTER_PATH = "/__action-center";
 
 export function RoomShell() {
   const logout = useLogout();
@@ -222,14 +228,39 @@ function RoomShellReady({
     anotherMeRoomId,
     rooms: roomsQuery.data?.items,
   });
-  const [actionCenterOpen, setActionCenterOpen] = useState(false);
-  const openActionCenter = useCallback(() => setActionCenterOpen(true), []);
+  const [actionCenterState, setActionCenterState] = useState<{
+    open: boolean;
+    seq: number;
+    tab?: ActionCenterTab;
+  }>({ open: false, seq: 0, tab: undefined });
+  const openActionCenter = useCallback((tab?: ActionCenterTab) => {
+    setActionCenterState((current) => ({
+      open: true,
+      seq: current.seq + 1,
+      tab,
+    }));
+  }, []);
+  const setActionCenterOpen = useCallback((open: boolean) => {
+    setActionCenterState((current) =>
+      open
+        ? { open: true, seq: current.seq + 1, tab: undefined }
+        : { ...current, open: false, tab: undefined },
+    );
+  }, []);
+  const openActionCenterForNotification = useCallback(
+    () => openActionCenter("needs-you"),
+    [openActionCenter],
+  );
+  const actionCenterTabRequest = useMemo(
+    () => ({ seq: actionCenterState.seq, tab: actionCenterState.tab }),
+    [actionCenterState.seq, actionCenterState.tab],
+  );
   const needsYouInbox = useNeedsYouInbox(tenantId, Boolean(tenantId));
   useRoomMentionNotifications({
     accountId: identity.account.id,
     needsYouInbox: needsYouInbox.data,
     open: openRoom,
-    openActionCenter,
+    openActionCenter: openActionCenterForNotification,
     roomId: activeRoomId,
     rooms: roomsQuery.data?.items,
   });
@@ -284,11 +315,13 @@ function RoomShellReady({
           </Suspense>
         ) : null}
         <RoomShellContent
-          actionCenterOpen={actionCenterOpen}
+          actionCenterOpen={actionCenterState.open}
+          actionCenterTabRequest={actionCenterTabRequest}
           inert={gateBlocking}
           logout={logout}
           needsYouCount={needsYouInbox.data.counts.needs_you}
           onActionCenterOpenChange={setActionCenterOpen}
+          onOpenActionCenter={openActionCenter}
           onConnectComputer={
             readOnlyBypass ? () => setBypassAccountId(null) : undefined
           }
@@ -385,11 +418,13 @@ function spaceOwnerNameFor(identity: TeamHubCurrentIdentity, tenantId: string) {
 
 function RoomShellContent({
   actionCenterOpen,
+  actionCenterTabRequest,
   inert,
   logout,
   needsYouCount,
   onActionCenterOpenChange,
   onConnectComputer,
+  onOpenActionCenter,
   anotherMeActorId,
   anotherMeRoomId,
   navigationStatus,
@@ -397,11 +432,13 @@ function RoomShellContent({
   tenantId,
 }: {
   actionCenterOpen: boolean;
+  actionCenterTabRequest: { seq: number; tab?: ActionCenterTab };
   inert: boolean;
   logout: ReturnType<typeof useLogout>;
   needsYouCount: number;
   onActionCenterOpenChange: (open: boolean) => void;
   onConnectComputer?: () => void;
+  onOpenActionCenter: (tab?: ActionCenterTab) => void;
   anotherMeActorId?: string;
   anotherMeRoomId?: string;
   rooms: TeamHubRoomListItem[];
@@ -554,7 +591,7 @@ function RoomShellContent({
       } else {
         requestPocketNoteClose();
         closeGlobalSearch();
-        onActionCenterOpenChange(true);
+        onOpenActionCenter();
       }
     },
     {
@@ -579,16 +616,33 @@ function RoomShellContent({
           void navigate(`/t/${encodeURIComponent(tenantId)}/settings/account`);
           return;
         }
-        if (path === DESKTOP_ACTION_CENTER_PATH) {
+        const actionCenterTarget = parseDesktopActionCenterPath(path);
+        if (actionCenterTarget.matched) {
           if (inert) return;
           requestPocketNoteClose();
           closeGlobalSearch();
           setMobileNavigationOpen(false);
-          onActionCenterOpenChange(true);
+          onOpenActionCenter(actionCenterTarget.tab);
         }
       }),
-    [closeGlobalSearch, inert, navigate, onActionCenterOpenChange, tenantId],
+    [closeGlobalSearch, inert, navigate, onOpenActionCenter, tenantId],
   );
+  useEffect(() => {
+    const handleOpenActionCenter = (event: Event) => {
+      if (inert) return;
+      const detail = (event as CustomEvent<OpenActionCenterEventDetail>).detail;
+      requestPocketNoteClose();
+      closeGlobalSearch();
+      setMobileNavigationOpen(false);
+      onOpenActionCenter(parseActionCenterTab(detail?.tab));
+    };
+    window.addEventListener(OPEN_ACTION_CENTER_EVENT, handleOpenActionCenter);
+    return () =>
+      window.removeEventListener(
+        OPEN_ACTION_CENTER_EVENT,
+        handleOpenActionCenter,
+      );
+  }, [closeGlobalSearch, inert, onOpenActionCenter]);
   // Voice page actions wait while a route is loading: lazy routes commit
   // their URL only once their code has arrived.
   const navigating = useRef(false);
@@ -635,6 +689,7 @@ function RoomShellContent({
           <RoomNavigation
             accountId={identity.account.id}
             actionCenterOpen={actionCenterOpen}
+            actionCenterTabRequest={actionCenterTabRequest}
             autoListCollapsed={autoListCollapsed}
             username={spaceOwnerNameFor(identity, tenantId)}
             accountMenu={
@@ -655,6 +710,7 @@ function RoomShellContent({
             onCloseMobile={() => setMobileNavigationOpen(false)}
             onCreateRoom={() => setCreateRoomOpen(true)}
             onExpandAutoCollapsedList={() => setAutoListCollapsed(false)}
+            onOpenActionCenter={onOpenActionCenter}
             onOpenJump={openJumpDialog}
             onOpenSearch={openGlobalSearch}
             pendingPathname={navigation.location?.pathname}

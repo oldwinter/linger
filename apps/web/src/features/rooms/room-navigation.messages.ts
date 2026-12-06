@@ -26,4 +26,6 @@ export const navigationMessages = defineMessages("navigation", {
   searchShortcut: "Search ({shortcut})",
   actionCenter: "Action center",
   actionCenterWithCount: "Action center ({count})",
+  actionCenterRunning: "Action center ({count} running)",
+  actionCenterNeedsYouAndRunning: "Action center ({count}, {running} running)",
 });

@@ -1,7 +1,7 @@
 import {
-  ArrowDown01Icon,
+  AlertCircleIcon,
+  ArrowRight01Icon,
   Cancel01Icon,
-  StopIcon,
   Tick02Icon,
 } from "@hugeicons/core-free-icons";
 import {
@@ -20,15 +20,14 @@ import { Icon } from "@/components/ui/icon";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
+import { dispatchOpenActionCenter } from "./action-center/action-center-events";
+import type { ActionCenterTab } from "./action-center/action-center-summary";
 import { roomListMessages as m } from "./room-list.messages";
 import type { TenantRunningTask } from "./use-room-activity";
-import { workingDuration } from "./working-duration";
 import {
   formatTaskElapsed,
   type FinishedRun,
   type RecentlyCompletedTask,
-  type WorkingNowRoom,
-  type WorkingPhase,
 } from "./working-now";
 
 const MAX_BADGE_PREVIEW_TASKS = 5;
@@ -333,349 +332,124 @@ export function RoomRunningTasksBadge({
 }
 
 /**
- * Single-line expandable Live Task Pulse rendered above Another Me.
- * Zero height when idle; collapses to one compact summary row when active;
- * expands in place to show incremental progress cards and quick controls
- * without echoing chat previews, plus 60-second ephemeral completion notices.
+ * Single-line live trigger bar rendered above Another Me. Zero height when
+ * idle; never expands an inline duplicate task console. Clicking opens Action
+ * Center directly to the urgent "needs-you" tab (including when 0 tasks are
+ * running) or the "running" tab. Also hosts a single-line transient completion
+ * or reply notice slot so feedback never stacks vertically above Another Me.
  */
 export function WorkingNowStrip({
-  cancelingTaskIds,
-  cancelError,
-  clockNow,
-  clockSince,
   finished = [],
-  onCancelTask,
+  needsYouCount = 0,
   onDismissCompleted,
+  onDismissFinished,
   onNavigate,
-  pendingConfirmCount = 0,
+  onOpenActionCenter,
   recentlyCompleted = [],
-  roomNamesById,
-  rooms,
-  runningTasks = [],
+  runningCount = 0,
   tenantId,
 }: {
-  cancelingTaskIds?: ReadonlySet<string>;
-  cancelError?: string | null;
-  clockNow?: number;
-  clockSince?: Readonly<Record<string, number>>;
   finished?: readonly FinishedRun[];
-  onCancelTask?: (task: TenantRunningTask) => Promise<void> | void;
+  needsYouCount?: number;
   onDismissCompleted?: (taskId: string) => void;
+  onDismissFinished?: (roomId: string) => void;
   onNavigate: () => void;
-  pendingConfirmCount?: number;
+  onOpenActionCenter?: (tab: ActionCenterTab) => void;
   recentlyCompleted?: readonly RecentlyCompletedTask[];
-  roomNamesById?: ReadonlyMap<string, string>;
-  rooms: readonly WorkingNowRoom[];
-  runningTasks?: readonly TenantRunningTask[];
+  runningCount?: number;
   tenantId: string;
 }) {
   const t = useT();
-  const [expanded, setExpanded] = useState(false);
-  const panelId = useId();
-  const now = clockNow ?? Date.now();
+  const hasUrgent = needsYouCount > 0;
+  const hasRunning = runningCount > 0;
+  const hasTrigger = hasUrgent || hasRunning;
 
-  const hasActiveWork = runningTasks.length > 0 || rooms.length > 0;
-  const hasCompleted = recentlyCompleted.length > 0;
-  const hasFinishedReplies = finished.length > 0;
+  const latestCompleted =
+    recentlyCompleted.length > 0
+      ? recentlyCompleted[recentlyCompleted.length - 1]
+      : undefined;
+  const latestFinished =
+    !latestCompleted && finished.length > 0
+      ? finished[finished.length - 1]
+      : undefined;
+  const extraTransientCount = Math.max(
+    0,
+    recentlyCompleted.length + finished.length - 1,
+  );
 
-  if (!hasActiveWork && !hasCompleted && !hasFinishedReplies) {
+  if (!hasTrigger && !latestCompleted && !latestFinished) {
     return null;
   }
 
-  const phaseLabel = (phase: WorkingPhase) =>
-    t(
-      phase === "on-your-message"
-        ? m.workingPhaseOnYourMessage
-        : phase === "replying"
-          ? m.workingPhaseReplying
-          : m.workingPhaseWorking,
-    );
+  const targetTab: ActionCenterTab = hasUrgent ? "needs-you" : "running";
 
-  const summaryLabel =
-    runningTasks.length > 0 && rooms.length === 0
-      ? t(m.pulseTasksRunning, { count: runningTasks.length })
-      : runningTasks.length === 0 && rooms.length > 0
-        ? t(m.pulseChatsWorking, { count: rooms.length })
-        : t(m.pulseActiveItems, {
-            count: runningTasks.length + rooms.length,
-          });
-
-  const hasPendingConfirm = pendingConfirmCount > 0;
+  const handleOpen = () => {
+    onNavigate();
+    if (onOpenActionCenter) {
+      onOpenActionCenter(targetTab);
+    } else {
+      dispatchOpenActionCenter(targetTab);
+    }
+  };
 
   return (
     <section aria-label={t(m.workingNow)} className="flex flex-col gap-1">
-      {hasActiveWork ? (
-        <div
+      {hasTrigger ? (
+        <button
           className={cn(
-            "overflow-hidden rounded-lg border transition-colors",
-            hasPendingConfirm
+            "flex min-h-8 w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-app-hover/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            hasUrgent
               ? "border-(--app-status-warning-border) bg-(--app-status-warning-surface)"
               : "border-(--app-status-success-border) bg-(--app-status-success-surface)",
           )}
+          data-testid="live-pulse-trigger"
+          data-tone={hasUrgent ? "needs-you" : "running"}
+          onClick={handleOpen}
+          type="button"
         >
-          <button
-            aria-controls={panelId}
-            aria-expanded={expanded}
-            className="flex min-h-8 w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-app-hover/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            data-testid="live-task-pulse-toggle"
-            onClick={() => setExpanded((value) => !value)}
-            type="button"
-          >
-            <span className="flex min-w-0 flex-1 items-center gap-1.5">
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "size-1.5 shrink-0 rounded-full motion-safe:animate-pulse",
-                  hasPendingConfirm ? "bg-app-warning" : "bg-app-success",
-                )}
-              />
-              <span className="min-w-0 truncate font-medium text-foreground">
-                <span>{summaryLabel}</span>
-                {hasPendingConfirm ? (
-                  <span className="text-(--app-status-warning-text)">
-                    {" · "}
-                    {t(m.pulsePendingConfirm, { count: pendingConfirmCount })}
-                  </span>
-                ) : null}
-              </span>
-            </span>
-            <span className="flex shrink-0 items-center gap-0.5 text-2xs font-medium text-app-muted">
-              <span>{t(expanded ? m.pulseCollapse : m.pulseExpand)}</span>
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+            {hasUrgent ? (
               <Icon
-                className={cn(
-                  "size-3.5 transition-transform",
-                  expanded ? "rotate-180" : "",
-                )}
-                icon={ArrowDown01Icon}
+                className="shrink-0 text-(--app-status-warning-text)"
+                icon={AlertCircleIcon}
                 size={14}
               />
+            ) : (
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full bg-app-success motion-safe:animate-pulse"
+              />
+            )}
+            <span className="min-w-0 truncate font-medium text-foreground">
+              {hasUrgent ? (
+                <>
+                  <span className="text-(--app-status-warning-text)">
+                    {t(m.pulseNeedsYou, { count: needsYouCount })}
+                  </span>
+                  {hasRunning ? (
+                    <span className="text-app-muted">
+                      {" · "}
+                      {t(m.pulseRunningSuffix, { count: runningCount })}
+                    </span>
+                  ) : null}
+                </>
+              ) : (
+                <span>{t(m.pulseRunningOnly, { count: runningCount })}</span>
+              )}
             </span>
-          </button>
-
-          {expanded ? (
-            <div
-              className="workspace-scrollbar max-h-[min(22rem,42dvh)] space-y-1.5 overflow-y-auto border-t border-border/60 bg-card/85 p-2"
-              data-testid="live-task-pulse-panel"
-              id={panelId}
-            >
-              {cancelError ? (
-                <p
-                  className="rounded-md border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-2 py-1 text-2xs text-(--app-status-danger-text)"
-                  role="alert"
-                >
-                  {cancelError}
-                </p>
-              ) : null}
-
-              {runningTasks.length > 0 ? (
-                <ul className="space-y-1.5">
-                  {runningTasks.map((task) => (
-                    <PulseRunningTaskCard
-                      key={task.task_id}
-                      now={now}
-                      onCancelTask={onCancelTask}
-                      onNavigate={onNavigate}
-                      originRoomName={roomNamesById?.get(task.origin_room_id)}
-                      stopping={cancelingTaskIds?.has(task.task_id) ?? false}
-                      task={task}
-                      tenantId={tenantId}
-                    />
-                  ))}
-                </ul>
-              ) : null}
-
-              {rooms.length > 0 ? (
-                <ul className="space-y-1">
-                  {rooms.map((room) => (
-                    <PulseWorkingRoomRow
-                      clockSince={clockSince?.[room.id]}
-                      key={room.id}
-                      label={phaseLabel(room.phase)}
-                      now={now}
-                      onNavigate={onNavigate}
-                      room={room}
-                      tenantId={tenantId}
-                    />
-                  ))}
-                </ul>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-
-      {hasCompleted ? (
-        <RecentlyCompletedTasksList
-          onDismissCompleted={onDismissCompleted}
-          onNavigate={onNavigate}
-          recentlyCompleted={recentlyCompleted}
-          tenantId={tenantId}
-        />
-      ) : null}
-
-      {hasFinishedReplies ? (
-        <FinishedReplies
-          finished={finished}
-          onNavigate={onNavigate}
-          tenantId={tenantId}
-        />
-      ) : null}
-    </section>
-  );
-}
-
-function PulseRunningTaskCard({
-  now,
-  onCancelTask,
-  onNavigate,
-  originRoomName,
-  stopping,
-  task,
-  tenantId,
-}: {
-  now: number;
-  onCancelTask?: (task: TenantRunningTask) => Promise<void> | void;
-  onNavigate: () => void;
-  originRoomName?: string;
-  stopping: boolean;
-  task: TenantRunningTask;
-  tenantId: string;
-}) {
-  const t = useT();
-  const elapsed = formatTaskElapsed(task.started_at, now);
-  const showOriginRoom =
-    Boolean(originRoomName) && originRoomName !== task.assignee_name;
-  const waiting = task.status === "waiting_for_approval";
-
-  return (
-    <li className="rounded-lg border border-border/80 bg-card p-2">
-      <div className="flex items-start justify-between gap-2">
-        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-          {task.title}
-        </span>
-        {elapsed ? (
-          <span className="shrink-0 text-2xs text-app-muted tabular-nums">
-            {elapsed}
           </span>
-        ) : null}
-      </div>
-      {task.assignee_name || waiting ? (
-        <div className="mt-0.5 flex flex-wrap items-center gap-1 text-2xs text-app-muted">
-          {task.assignee_name ? (
-            <span className="min-w-0 truncate font-medium text-app-ink">
-              {task.assignee_name}
-            </span>
-          ) : null}
-          {waiting ? (
-            <span className="shrink-0 rounded-full bg-(--app-status-warning-surface) px-1.5 py-0.5 text-(--app-status-warning-text)">
-              {t(m.pulseWaitingApproval)}
-            </span>
-          ) : null}
-        </div>
+          <Icon
+            className="shrink-0 text-app-muted"
+            icon={ArrowRight01Icon}
+            size={14}
+          />
+        </button>
       ) : null}
-      {showOriginRoom ? (
-        <p className="mt-0.5 truncate text-2xs text-app-muted">
-          {originRoomName}
-        </p>
-      ) : null}
-      {task.latest_summary ? (
-        <p className="mt-1 line-clamp-2 text-2xs leading-4 text-app-muted">
-          {task.latest_summary}
-        </p>
-      ) : null}
-      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-        <Link
-          className="inline-flex min-h-6 items-center rounded-md border border-border bg-app-surface-soft px-2 text-2xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={onNavigate}
-          to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(task.work_item_id)}`}
-        >
-          {t(m.pulseViewTask)}
-        </Link>
-        <Link
-          className="inline-flex min-h-6 items-center rounded-md border border-border bg-card px-2 text-2xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={onNavigate}
-          to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(task.origin_room_id)}/chat`}
-        >
-          {t(m.pulseOpenChat)}
-        </Link>
-        {onCancelTask ? (
-          <button
-            aria-label={t(m.pulseStopTaskAria, { title: task.title })}
-            className="ml-auto inline-flex min-h-6 items-center gap-1 rounded-md border border-border bg-card px-2 text-2xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-            data-voice-risk="confirm"
-            disabled={stopping}
-            onClick={() => void onCancelTask(task)}
-            type="button"
-          >
-            <Icon icon={StopIcon} size={11} />
-            <span>
-              {stopping ? t(m.pulseStoppingTask) : t(m.pulseStopTask)}
-            </span>
-          </button>
-        ) : null}
-      </div>
-    </li>
-  );
-}
 
-function PulseWorkingRoomRow({
-  clockSince,
-  label,
-  now,
-  onNavigate,
-  room,
-  tenantId,
-}: {
-  clockSince?: number;
-  label: string;
-  now: number;
-  onNavigate: () => void;
-  room: WorkingNowRoom;
-  tenantId: string;
-}) {
-  const duration = workingDuration(clockSince, now);
-  return (
-    <li>
-      <Link
-        aria-label={`${room.name}, ${label}`}
-        className="flex items-center justify-between gap-2 rounded-lg border border-border/70 bg-card px-2 py-1.5 transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        onClick={onNavigate}
-        to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(room.id)}/chat`}
-      >
-        <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
-          {room.name}
-        </span>
-        <span className="flex shrink-0 items-center gap-1.5 text-2xs text-app-muted tabular-nums">
-          <span>{label}</span>
-          {duration ? <span>{duration.short}</span> : null}
-        </span>
-      </Link>
-    </li>
-  );
-}
-
-function RecentlyCompletedTasksList({
-  onDismissCompleted,
-  onNavigate,
-  recentlyCompleted,
-  tenantId,
-}: {
-  onDismissCompleted?: (taskId: string) => void;
-  onNavigate: () => void;
-  recentlyCompleted: readonly RecentlyCompletedTask[];
-  tenantId: string;
-}) {
-  const t = useT();
-  return (
-    <ul
-      aria-label={t(m.pulseJustCompleted)}
-      className="flex flex-col gap-1"
-      data-testid="recently-completed-tasks"
-    >
-      {recentlyCompleted.map((task) => (
-        <li
-          className="flex items-center gap-1.5 rounded-lg border border-(--app-status-success-border) bg-(--app-status-success-surface) px-2 py-1.5 text-xs"
-          key={task.taskId}
+      {latestCompleted ? (
+        <div
+          className="flex min-h-8 items-center gap-1.5 rounded-lg border border-(--app-status-success-border) bg-(--app-status-success-surface) px-2 py-1 text-xs"
+          data-testid="working-transient-notice"
         >
           <Icon
             className="shrink-0 text-(--app-status-success-text)"
@@ -683,69 +457,83 @@ function RecentlyCompletedTasksList({
             size={13}
           />
           <Link
-            aria-label={`${t(m.pulseJustCompleted)}: ${task.title}`}
+            aria-label={`${t(m.pulseJustCompleted)}: ${latestCompleted.title}`}
             className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={onNavigate}
-            to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(task.originRoomId)}/chat`}
+            to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(latestCompleted.originRoomId)}/chat`}
           >
             <span className="min-w-0 truncate text-foreground">
               <span className="font-medium text-(--app-status-success-text)">
                 {t(m.pulseJustCompleted)}
               </span>
               {" · "}
-              <span>{task.title}</span>
+              <span>{latestCompleted.title}</span>
             </span>
-            <span className="shrink-0 font-medium text-(--app-status-success-text) underline underline-offset-2">
-              {t(m.pulseViewTask)}
+            <span className="flex shrink-0 items-center gap-1">
+              {extraTransientCount > 0 ? (
+                <span className="rounded-full bg-card/80 px-1.5 text-2xs font-medium text-app-muted tabular-nums">
+                  {t(m.pulseMoreNotices, { count: extraTransientCount })}
+                </span>
+              ) : null}
+              <span className="font-medium text-(--app-status-success-text) underline underline-offset-2">
+                {t(m.pulseViewTask)}
+              </span>
             </span>
           </Link>
           {onDismissCompleted ? (
             <button
-              aria-label={t(m.pulseDismissCompleted, { title: task.title })}
+              aria-label={t(m.pulseDismissCompleted, {
+                title: latestCompleted.title,
+              })}
               className="flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               data-voice-close
-              onClick={() => onDismissCompleted(task.taskId)}
+              onClick={() => onDismissCompleted(latestCompleted.taskId)}
               type="button"
             >
               <Icon icon={Cancel01Icon} size={12} />
             </button>
           ) : null}
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function FinishedReplies({
-  finished,
-  onNavigate,
-  tenantId,
-}: {
-  finished: readonly FinishedRun[];
-  onNavigate: () => void;
-  tenantId: string;
-}) {
-  const t = useT();
-  if (finished.length === 0) return null;
-  return (
-    <ul aria-label={t(m.workingReplies)} className="flex flex-col gap-1">
-      {finished.map((run) => (
-        <li key={run.roomId}>
+        </div>
+      ) : latestFinished ? (
+        <div
+          className="flex min-h-8 items-center gap-1.5 rounded-lg border border-border/70 bg-app-surface px-2 py-1 text-xs"
+          data-testid="working-transient-notice"
+        >
+          <Icon
+            className="shrink-0 text-(--app-status-success-text)"
+            icon={Tick02Icon}
+            size={13}
+          />
           <Link
-            aria-label={`${run.name}, ${run.reply}`}
-            className="block rounded-lg bg-app-hover px-2.5 py-2 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-label={`${latestFinished.name}, ${latestFinished.reply}`}
+            className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             onClick={onNavigate}
-            to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(run.roomId)}/chat`}
+            to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(latestFinished.roomId)}/chat`}
           >
-            <span className="block truncate text-sm text-foreground">
-              {run.name}
+            <span className="min-w-0 truncate text-foreground">
+              <span className="font-medium">{latestFinished.name}</span>
+              {" · "}
+              <span className="text-app-muted">{latestFinished.reply}</span>
             </span>
-            <span className="mt-0.5 block truncate text-xs text-app-muted">
-              {run.reply}
-            </span>
+            {extraTransientCount > 0 ? (
+              <span className="shrink-0 rounded-full bg-app-hover px-1.5 text-2xs font-medium text-app-muted tabular-nums">
+                {t(m.pulseMoreNotices, { count: extraTransientCount })}
+              </span>
+            ) : null}
           </Link>
-        </li>
-      ))}
-    </ul>
+          {onDismissFinished ? (
+            <button
+              aria-label={t(m.pulseDismissReply, { name: latestFinished.name })}
+              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              data-voice-close
+              onClick={() => onDismissFinished(latestFinished.roomId)}
+              type="button"
+            >
+              <Icon icon={Cancel01Icon} size={12} />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </section>
   );
 }

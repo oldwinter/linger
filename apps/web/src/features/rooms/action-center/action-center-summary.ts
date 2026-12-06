@@ -1,0 +1,253 @@
+import type {
+  TeamHubNeedsYouDecisionItem,
+  TeamHubNeedsYouHerdrTerminalItem,
+  TeamHubNeedsYouInbox,
+  TeamHubNeedsYouWorkItemEntry,
+  TeamHubRoomListItem,
+} from "@/features/teamhub/teamhub-types";
+
+import type { TenantRunningTask } from "../use-room-activity";
+
+export type ActionCenterTab = "needs-you" | "waiting" | "running" | "snoozed";
+
+export interface ActiveRoomEntry {
+  room: TeamHubRoomListItem;
+  roomRunning: boolean;
+  threads: TeamHubRoomListItem[];
+}
+
+export interface AttentionThreadEntry {
+  failed: boolean;
+  mentions: number;
+  room: TeamHubRoomListItem;
+}
+
+export interface AttentionRoomEntry {
+  failed: boolean;
+  mentions: number;
+  room: TeamHubRoomListItem;
+  threads: AttentionThreadEntry[];
+}
+
+export interface ActionCenterSummaryInput {
+  failedRoomIds: readonly string[];
+  inbox: TeamHubNeedsYouInbox;
+  rooms: readonly TeamHubRoomListItem[];
+  runningRoomIds: readonly string[];
+  runningTasks: readonly TenantRunningTask[];
+}
+
+export interface ActionCenterSummary {
+  activeDecisions: TeamHubNeedsYouDecisionItem[];
+  activeEntries: ActiveRoomEntry[];
+  activeRunCount: number;
+  activeTerminals: TeamHubNeedsYouHerdrTerminalItem[];
+  activeWaitingItems: TeamHubNeedsYouWorkItemEntry[];
+  attentionEntries: AttentionRoomEntry[];
+  attentionItemCount: number;
+  defaultTab: ActionCenterTab;
+  needsYouCount: number;
+  runningCount: number;
+  runningTasks: readonly TenantRunningTask[];
+  snoozedCount: number;
+  snoozedDecisions: TeamHubNeedsYouDecisionItem[];
+  snoozedTerminals: TeamHubNeedsYouHerdrTerminalItem[];
+  snoozedWaitingItems: TeamHubNeedsYouWorkItemEntry[];
+  waitingCount: number;
+}
+
+/**
+ * Picks the first non-empty Action Center tab in priority order so opening the
+ * drawer without an explicit target never lands on an empty tab while active
+ * work exists elsewhere.
+ */
+export function resolveDefaultActionCenterTab(counts: {
+  needsYouCount: number;
+  runningCount: number;
+  snoozedCount: number;
+  waitingCount: number;
+}): ActionCenterTab {
+  if (counts.needsYouCount > 0) return "needs-you";
+  if (counts.runningCount > 0) return "running";
+  if (counts.waitingCount > 0) return "waiting";
+  if (counts.snoozedCount > 0) return "snoozed";
+  return "needs-you";
+}
+
+/**
+ * Computes the single source of truth for Action Center sections, tab counts,
+ * and rail/sidebar urgency indicators.
+ *
+ * Deduplication guarantees:
+ * - Rooms already represented by an unsnoozed decision or blocked terminal in
+ *   the Needs You inbox do not double-count unread mentions in Needs attention.
+ * - Rooms already represented by a running background task (`origin_room_id` or
+ *   `assignee_room_id`) do not double-count as a separate active run entry.
+ */
+export function computeActionCenterSummary({
+  failedRoomIds,
+  inbox,
+  rooms,
+  runningRoomIds,
+  runningTasks,
+}: ActionCenterSummaryInput): ActionCenterSummary {
+  const activeDecisions = inbox.decisions.filter((item) => !item.snoozed);
+  const activeTerminals = inbox.herdr_terminals.filter((item) => !item.snoozed);
+  const activeWaitingItems = inbox.waiting_work_items.filter(
+    (item) => !item.snoozed,
+  );
+  const snoozedDecisions = inbox.decisions.filter((item) => item.snoozed);
+  const snoozedTerminals = inbox.herdr_terminals.filter((item) => item.snoozed);
+  const snoozedWaitingItems = inbox.waiting_work_items.filter(
+    (item) => item.snoozed,
+  );
+
+  const inboxRoomIds = new Set<string>();
+  for (const decision of activeDecisions) {
+    if (decision.room_id) inboxRoomIds.add(decision.room_id);
+  }
+  for (const terminal of activeTerminals) {
+    if (terminal.room_id) inboxRoomIds.add(terminal.room_id);
+  }
+
+  const taskCoveredRoomIds = new Set<string>();
+  for (const task of runningTasks) {
+    if (task.origin_room_id) taskCoveredRoomIds.add(task.origin_room_id);
+    if (task.assignee_room_id) taskCoveredRoomIds.add(task.assignee_room_id);
+  }
+
+  const runningSet = new Set(runningRoomIds);
+  const failedSet = new Set(failedRoomIds);
+  const topLevelRooms = rooms.filter((room) => room.kind !== "thread");
+  const topLevelById = new Map(
+    topLevelRooms.map((room) => [room.id, room] as const),
+  );
+  const threadRooms = rooms.filter((room) => room.kind === "thread");
+
+  const runningThreadsByParent = new Map<string, TeamHubRoomListItem[]>();
+  const orphanRunningThreads: TeamHubRoomListItem[] = [];
+  const attentionThreadsByParent = new Map<string, AttentionThreadEntry[]>();
+  const orphanAttentionThreads: AttentionThreadEntry[] = [];
+
+  for (const thread of threadRooms) {
+    const parentId = thread.parent_room_id;
+    const hasParent = Boolean(parentId && topLevelById.has(parentId));
+    if (runningSet.has(thread.id) && !taskCoveredRoomIds.has(thread.id)) {
+      if (hasParent && parentId) {
+        const list = runningThreadsByParent.get(parentId) ?? [];
+        list.push(thread);
+        runningThreadsByParent.set(parentId, list);
+      } else {
+        orphanRunningThreads.push(thread);
+      }
+    }
+    const failed = failedSet.has(thread.id);
+    const mentions = inboxRoomIds.has(thread.id)
+      ? 0
+      : thread.unread_mention_count;
+    if (failed || mentions > 0) {
+      const entry: AttentionThreadEntry = { failed, mentions, room: thread };
+      if (hasParent && parentId) {
+        const list = attentionThreadsByParent.get(parentId) ?? [];
+        list.push(entry);
+        attentionThreadsByParent.set(parentId, list);
+      } else {
+        orphanAttentionThreads.push(entry);
+      }
+    }
+  }
+
+  const activeEntries: ActiveRoomEntry[] = [];
+  let activeRunCount = 0;
+  for (const room of topLevelRooms) {
+    const roomRunning =
+      runningSet.has(room.id) && !taskCoveredRoomIds.has(room.id);
+    const childThreads = runningThreadsByParent.get(room.id) ?? [];
+    if (roomRunning || childThreads.length > 0) {
+      activeEntries.push({ room, roomRunning, threads: childThreads });
+      activeRunCount += (roomRunning ? 1 : 0) + childThreads.length;
+    }
+  }
+  for (const thread of orphanRunningThreads) {
+    activeEntries.push({ room: thread, roomRunning: true, threads: [] });
+    activeRunCount += 1;
+  }
+
+  const attentionEntries: AttentionRoomEntry[] = [];
+  let attentionItemCount = 0;
+  for (const room of topLevelRooms) {
+    const failed = failedSet.has(room.id);
+    const mentions = inboxRoomIds.has(room.id) ? 0 : room.unread_mention_count;
+    const childThreads = attentionThreadsByParent.get(room.id) ?? [];
+    if (failed || mentions > 0 || childThreads.length > 0) {
+      attentionEntries.push({ failed, mentions, room, threads: childThreads });
+      attentionItemCount +=
+        (failed || mentions > 0 ? 1 : 0) + childThreads.length;
+    }
+  }
+  for (const threadEntry of orphanAttentionThreads) {
+    attentionEntries.push({
+      failed: threadEntry.failed,
+      mentions: threadEntry.mentions,
+      room: threadEntry.room,
+      threads: [],
+    });
+    attentionItemCount += 1;
+  }
+
+  attentionEntries.sort((left, right) => {
+    const leftFailed =
+      left.failed || left.threads.some((child) => child.failed);
+    const rightFailed =
+      right.failed || right.threads.some((child) => child.failed);
+    if (leftFailed !== rightFailed) return leftFailed ? -1 : 1;
+    const leftMentions =
+      left.mentions +
+      left.threads.reduce((sum, child) => sum + child.mentions, 0);
+    const rightMentions =
+      right.mentions +
+      right.threads.reduce((sum, child) => sum + child.mentions, 0);
+    if (leftMentions !== rightMentions) {
+      return rightMentions - leftMentions;
+    }
+    return (
+      Date.parse(
+        right.room.latest_message?.created_at ?? right.room.updated_at,
+      ) -
+      Date.parse(left.room.latest_message?.created_at ?? left.room.updated_at)
+    );
+  });
+
+  const needsYouCount =
+    activeDecisions.length + activeTerminals.length + attentionItemCount;
+  const waitingCount = activeWaitingItems.length;
+  const runningCount = runningTasks.length + activeRunCount;
+  const snoozedCount =
+    snoozedDecisions.length +
+    snoozedWaitingItems.length +
+    snoozedTerminals.length;
+
+  return {
+    activeDecisions,
+    activeEntries,
+    activeRunCount,
+    activeTerminals,
+    activeWaitingItems,
+    attentionEntries,
+    attentionItemCount,
+    defaultTab: resolveDefaultActionCenterTab({
+      needsYouCount,
+      runningCount,
+      snoozedCount,
+      waitingCount,
+    }),
+    needsYouCount,
+    runningCount,
+    runningTasks,
+    snoozedCount,
+    snoozedDecisions,
+    snoozedTerminals,
+    snoozedWaitingItems,
+    waitingCount,
+  };
+}

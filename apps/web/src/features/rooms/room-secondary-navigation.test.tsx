@@ -71,6 +71,10 @@ function render(ui: ReactElement) {
   return renderInDocument(ui, { wrapper: NavigationProviders });
 }
 
+function LocationProbe() {
+  return <output data-testid="location">{useLocation().pathname}</output>;
+}
+
 describe("RoomSecondaryNavigation attention", () => {
   it("shows the away recap above the Room rows", () => {
     localStorage.removeItem("away-recap-dismissed.v1:account-a:tenant-a");
@@ -102,13 +106,12 @@ describe("RoomSecondaryNavigation attention", () => {
       name: translate(roomList.awayRecapTitle),
     });
     expect(recap).toHaveTextContent(
-      translate(roomList.awayRecapSummaryWithMentions, {
+      translate(roomList.awayRecapStripSummaryWithMentions, {
         mentions: translate(roomList.awayRecapMentions, { count: 1 }),
         messages: translate(roomList.awayRecapNewMessages, { count: 3 }),
-        rooms: translate(roomList.awayRecapInRooms, { count: 1 }),
       }),
     );
-    // Catch up lives inside the recap card while it is open instead of stacking
+    // Catch up lives inside the single 1-line recap strip instead of stacking
     // a second standalone banner above it.
     expect(
       screen.getAllByRole("link", {
@@ -138,7 +141,7 @@ describe("RoomSecondaryNavigation attention", () => {
         name: translate(roomList.awayRecapTitle),
       }),
     ).not.toBeInTheDocument();
-    // Dismissing the recap leaves the standalone Catch up link available.
+    // Dismissing the recap leaves one compact standalone Catch up strip available.
     expect(
       screen.getByRole("link", {
         name: translate(roomList.catchUpChats, { count: 2 }),
@@ -146,39 +149,65 @@ describe("RoomSecondaryNavigation attention", () => {
     ).toHaveAttribute("href", "/t/tenant-a/rooms/catch-up");
   });
 
-  it("compacts Jump anywhere, Who is awake, and Surprise me into one shortcut row", () => {
+  it("moves Jump anywhere, Who is awake, and Surprise me into the header overflow menu", async () => {
+    const onOpenJump = vi.fn();
     render(
       <MemoryRouter initialEntries={["/t/tenant-a/rooms/room-active/chat"]}>
         <Routes>
           <Route
             element={
-              <RoomSecondaryNavigation
-                onCloseMobile={() => undefined}
-                onCreateRoom={() => undefined}
-                rooms={[room("room-active", 0, 0)]}
-                tenant={{
-                  created_at: "2026-07-24T09:00:00Z",
-                  id: "tenant-a",
-                  name: "Northstar",
-                }}
-              />
+              <>
+                <RoomSecondaryNavigation
+                  onCloseMobile={() => undefined}
+                  onCreateRoom={() => undefined}
+                  onOpenJump={onOpenJump}
+                  rooms={[room("room-active", 0, 0)]}
+                  tenant={{
+                    created_at: "2026-07-24T09:00:00Z",
+                    id: "tenant-a",
+                    name: "Northstar",
+                  }}
+                />
+                <LocationProbe />
+              </>
             }
-            path="/t/:tenantId/rooms/:roomId/chat"
+            path="*"
           />
         </Routes>
       </MemoryRouter>,
     );
 
-    const shortcuts = screen.getByRole("group", { name: "Room shortcuts" });
-    expect(
-      within(shortcuts).getByRole("link", { name: "Jump anywhere" }),
-    ).toHaveAttribute("href", "/t/tenant-a/jump");
-    expect(
-      within(shortcuts).getByRole("link", { name: "Who is awake" }),
-    ).toHaveAttribute("href", "/t/tenant-a/awake");
-    expect(
-      within(shortcuts).getByRole("link", { name: "Surprise me" }),
-    ).toHaveAttribute("href", "/t/tenant-a/surprise");
+    // No permanent 3-column shortcut bar clutters the space above Another Me.
+    expect(screen.queryByRole("group", { name: "Room shortcuts" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Room list actions" }));
+    const menu = await screen.findByRole("menu", { name: "Room list actions" });
+    fireEvent.click(
+      within(menu).getByRole("menuitem", { name: /^Jump anywhere/ }),
+    );
+    expect(onOpenJump).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole("button", { name: "Room list actions" }));
+    const awakeMenu = await screen.findByRole("menu", {
+      name: "Room list actions",
+    });
+    fireEvent.click(
+      within(awakeMenu).getByRole("menuitem", { name: "Who is awake" }),
+    );
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/t/tenant-a/awake",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Room list actions" }));
+    const surpriseMenu = await screen.findByRole("menu", {
+      name: "Room list actions",
+    });
+    fireEvent.click(
+      within(surpriseMenu).getByRole("menuitem", { name: "Surprise me" }),
+    );
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/t/tenant-a/surprise",
+    );
   });
 
   it("shows newly created Agents and Rooms first after updates and reloads", () => {
@@ -301,10 +330,6 @@ describe("RoomSecondaryNavigation attention", () => {
     expect(
       screen.queryByRole("link", { name: /^Catch up/ }),
     ).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Jump anywhere/ })).toHaveAttribute(
-      "href",
-      "/t/tenant-a/jump",
-    );
     const chats = screen
       .getByRole("button", { name: "Messages" })
       .closest("section")!;
@@ -831,7 +856,7 @@ describe("Room navigation working indicator", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("gathers working rooms and follows the latest message", () => {
+  it("renders a single-line trigger bar for active runs and opens Action Center to the running tab without an inline panel", () => {
     const asked = room("room-codex", 0, 0);
     asked.direct_peer = {
       display_name: "Codex",
@@ -852,60 +877,35 @@ describe("Room navigation working indicator", () => {
       raw_message: "Ship the brief",
       room_seq: 2,
     };
-    const replying = {
-      ...asked,
-      latest_message: {
-        ...asked.latest_message,
-        author: {
-          display_name: "Codex",
-          id: "actor-codex",
-          kind: "agent" as const,
-          tenant_id: "tenant-a",
-        },
-        id: "message-2",
-        raw_message: "On it.",
-      },
-    };
-    const navigation = (current = asked) => (
+    const onOpenActionCenter = vi.fn();
+    render(
       <MemoryRouter>
         <RoomSecondaryNavigation
           onCloseMobile={() => undefined}
           onCreateRoom={() => undefined}
-          rooms={[current]}
-          runningRoomIds={[current.id]}
+          onOpenActionCenter={onOpenActionCenter}
+          rooms={[asked]}
+          runningRoomIds={[asked.id]}
           tenant={{
             created_at: "2026-07-24T09:00:00Z",
             id: "tenant-a",
             name: "Northstar",
           }}
         />
-      </MemoryRouter>
+      </MemoryRouter>,
     );
-    const view = render(navigation());
     const strip = screen.getByRole("region", { name: "Working now" });
-    const toggle = within(strip).getByTestId("live-task-pulse-toggle");
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle).toHaveTextContent("1 chat working");
+    const trigger = within(strip).getByTestId("live-pulse-trigger");
+    expect(trigger).toHaveAttribute("data-tone", "running");
+    expect(trigger).toHaveTextContent("1 running");
     expect(strip).not.toHaveTextContent("Ship the brief");
 
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-expanded", "true");
-    expect(strip).toHaveTextContent("On your message");
-    expect(strip).not.toHaveTextContent("Ship the brief");
-    expect(
-      within(strip).getByRole("link", { name: "Codex, On your message" }),
-    ).toHaveAttribute("href", "/t/tenant-a/rooms/room-codex/chat");
-
-    view.rerender(navigation(replying));
-    expect(
-      screen.getByRole("region", { name: "Working now" }),
-    ).toHaveTextContent("Replying");
-    expect(
-      screen.getByRole("region", { name: "Working now" }),
-    ).not.toHaveTextContent("On it.");
+    fireEvent.click(trigger);
+    expect(onOpenActionCenter).toHaveBeenCalledWith("running");
+    expect(screen.queryByTestId("live-task-pulse-panel")).toBeNull();
   });
 
-  it("keeps the reply when a run you started finishes in another room", async () => {
+  it("keeps the reply in a dismissible single-line transient notice when a run you started finishes in another room", async () => {
     const asked = room("room-codex", 0, 0);
     asked.latest_message = {
       author: {
@@ -959,15 +959,13 @@ describe("Room navigation working indicator", () => {
     const view = render(navigation(asked, [asked.id]));
     expect(
       await screen.findByRole("region", { name: "Working now" }),
-    ).toHaveTextContent("1 chat working");
+    ).toHaveTextContent("1 running");
     view.rerender(navigation(replied, []));
     const reply = await screen.findByRole("link", {
       name: "Codex, The brief is shipped.",
     });
     expect(reply).toHaveAttribute("href", "/t/tenant-a/rooms/room-codex/chat");
-    expect(
-      screen.queryByTestId("live-task-pulse-toggle"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId("live-pulse-trigger")).not.toBeInTheDocument();
     view.rerender(navigation(replied, [], "room-codex"));
     await waitFor(() =>
       expect(
@@ -1163,7 +1161,7 @@ describe("Another Me card", () => {
     ).toBeVisible();
   });
 
-  it("omits the currently open Room from Working now to avoid duplicating the active chat", () => {
+  it("keeps the unified running count consistent even when viewing the active Room", () => {
     const anotherMe = {
       ...deletedDirectRoom(),
       direct_peer: {
@@ -1177,7 +1175,7 @@ describe("Another Me card", () => {
       name: "Linger",
     };
     const other = room("room-other", 0, 0);
-    const { rerender } = render(
+    render(
       <MemoryRouter>
         <RoomSecondaryNavigation
           activeRoomId={anotherMe.id}
@@ -1194,28 +1192,8 @@ describe("Another Me card", () => {
         />
       </MemoryRouter>,
     );
-    expect(
-      screen.queryByRole("region", { name: "Working now" }),
-    ).not.toBeInTheDocument();
-
-    rerender(
-      <MemoryRouter>
-        <RoomSecondaryNavigation
-          activeRoomId={other.id}
-          anotherMeRoomId={anotherMe.id}
-          onCloseMobile={() => undefined}
-          onCreateRoom={() => undefined}
-          rooms={[anotherMe, other]}
-          runningRoomIds={[anotherMe.id]}
-          tenant={{
-            id: "tenant-a",
-            name: "Northstar",
-            created_at: "2026-07-24T09:00:00Z",
-          }}
-        />
-      </MemoryRouter>,
-    );
-    expect(screen.getByRole("region", { name: "Working now" })).toBeVisible();
+    const trigger = screen.getByTestId("live-pulse-trigger");
+    expect(trigger).toHaveTextContent("1 running");
   });
 
   it("shows how long the Agent has been working", () => {
@@ -2788,24 +2766,7 @@ describe("Live task pulse, row task badges, and Running filter", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders a single-line collapsible pulse bar, expands real task cards, stops tasks, and shows a dismissible 60s completion notice", async () => {
-    const server = new TeamHubTestServer();
-    const canceled: Array<{ roomId: string; taskId: string }> = [];
-    server.on(
-      "POST",
-      "/v0/rooms/{roomId}/background-tasks/{taskId}/cancel",
-      ({ params }) => {
-        canceled.push({ roomId: params.roomId!, taskId: params.taskId! });
-        return { status: "canceled", task_id: params.taskId! };
-      },
-    );
-    const runtime = {
-      ...liveRuntime(),
-      client: createHttpTeamHubClient({
-        fetchRequest: server.fetch,
-        onAuthenticationRequired: () => undefined,
-      }),
-    };
+  it("renders a single-line trigger bar into Action Center (including 0-running urgent state) and a dismissible 60s completion notice", async () => {
     const originRoom = room("room-origin", 0, 0);
     originRoom.name = "Product Ops";
     const runningTask: TenantRunningTask = {
@@ -2831,29 +2792,26 @@ describe("Live task pulse, row task badges, and Running filter", () => {
       work_item_id: "task-pulse-2",
     };
 
-    const queryClient = new QueryClient();
+    const onOpenActionCenter = vi.fn();
     const renderStrip = (
       tasks: readonly TenantRunningTask[],
-      pendingConfirmCount = 0,
+      needsYouCount = 0,
     ) => (
-      <QueryClientProvider client={queryClient}>
-        <TeamHubRuntimeProvider runtime={runtime}>
-          <MemoryRouter>
-            <RoomSecondaryNavigation
-              onCloseMobile={() => undefined}
-              onCreateRoom={() => undefined}
-              pendingConfirmCount={pendingConfirmCount}
-              rooms={[originRoom]}
-              runningTasks={tasks}
-              tenant={{
-                created_at: "2026-07-24T09:00:00Z",
-                id: "tenant-a",
-                name: "Northstar",
-              }}
-            />
-          </MemoryRouter>
-        </TeamHubRuntimeProvider>
-      </QueryClientProvider>
+      <MemoryRouter>
+        <RoomSecondaryNavigation
+          needsYouCount={needsYouCount}
+          onCloseMobile={() => undefined}
+          onCreateRoom={() => undefined}
+          onOpenActionCenter={onOpenActionCenter}
+          rooms={[originRoom]}
+          runningTasks={tasks}
+          tenant={{
+            created_at: "2026-07-24T09:00:00Z",
+            id: "tenant-a",
+            name: "Northstar",
+          }}
+        />
+      </MemoryRouter>
     );
 
     // Idle state takes zero space (does not render the region at all).
@@ -2862,50 +2820,50 @@ describe("Live task pulse, row task badges, and Running filter", () => {
       screen.queryByRole("region", { name: "Working now" }),
     ).not.toBeInTheDocument();
 
-    // Active state renders one compact collapsed pulse line with pending confirmation highlight.
-    view.rerender(renderStrip([runningTask, secondTask], 1));
-    const toggle = screen.getByTestId("live-task-pulse-toggle");
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(toggle).toHaveTextContent("2 tasks running");
-    expect(toggle).toHaveTextContent("1 needs confirmation");
+    // Needs-you items surface in an amber trigger bar even when 0 tasks are running!
+    view.rerender(renderStrip([], 2));
+    const urgentOnlyTrigger = screen.getByTestId("live-pulse-trigger");
+    expect(urgentOnlyTrigger).toHaveAttribute("data-tone", "needs-you");
+    expect(urgentOnlyTrigger).toHaveTextContent("2 items need you");
+    fireEvent.click(urgentOnlyTrigger);
+    expect(onOpenActionCenter).toHaveBeenLastCalledWith("needs-you");
 
-    // Clicking expands in-place cards with incremental progress and Stop action.
-    fireEvent.click(toggle);
-    const panel = screen.getByTestId("live-task-pulse-panel");
-    expect(panel).toHaveTextContent("Run accessibility check");
-    expect(panel).toHaveTextContent("UX Reviewer");
-    expect(panel).toHaveTextContent("Product Ops");
-    expect(panel).toHaveTextContent("Verifying contrast ratios");
-    expect(
-      within(panel).getAllByRole("link", { name: "View" })[0],
-    ).toHaveAttribute("href", "/t/tenant-a/work-items/task-pulse-1");
+    // Urgent + running renders one amber trigger line and opens Action Center directly (no inline panel).
+    view.rerender(renderStrip([runningTask, secondTask], 1));
+    const combinedTrigger = screen.getByTestId("live-pulse-trigger");
+    expect(combinedTrigger).toHaveAttribute("data-tone", "needs-you");
+    expect(combinedTrigger).toHaveTextContent("1 item needs you · 2 running");
+    fireEvent.click(combinedTrigger);
+    expect(onOpenActionCenter).toHaveBeenLastCalledWith("needs-you");
+    expect(screen.queryByTestId("live-task-pulse-panel")).toBeNull();
+
+    // Running-only renders a calm pulsing bar and opens the Running tab.
+    view.rerender(renderStrip([secondTask], 0));
+    const runningTrigger = screen.getByTestId("live-pulse-trigger");
+    expect(runningTrigger).toHaveAttribute("data-tone", "running");
+    expect(runningTrigger).toHaveTextContent("1 running");
+    fireEvent.click(runningTrigger);
+    expect(onOpenActionCenter).toHaveBeenLastCalledWith("running");
+
+    // Completing both tasks keeps strictly one single-line transient notice (with +1 indicator).
+    view.rerender(renderStrip([], 0));
+    const notices = await screen.findAllByTestId("working-transient-notice");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toHaveTextContent("Just completed");
+    expect(notices[0]).toHaveTextContent("Measure bundle size");
+    expect(notices[0]).toHaveTextContent("+1");
 
     fireEvent.click(
-      within(panel).getByRole("button", {
-        name: "Stop task Run accessibility check",
+      within(notices[0]!).getByRole("button", {
+        name: "Dismiss completed notice for Measure bundle size",
       }),
     );
-    await waitFor(() =>
-      expect(canceled).toEqual([
-        { roomId: "room-origin", taskId: "task-pulse-1" },
-      ]),
-    );
-
-    // Manually canceled task-pulse-1 leaves without triggering "Just completed";
-    // task-pulse-2 completing naturally shows a green "Just completed · View" notice.
-    view.rerender(renderStrip([secondTask]));
-    expect(
-      screen.queryByTestId("recently-completed-tasks"),
-    ).not.toBeInTheDocument();
-
-    view.rerender(renderStrip([]));
-    const completedList = await screen.findByTestId("recently-completed-tasks");
-    expect(completedList).toHaveTextContent("Just completed");
-    expect(completedList).toHaveTextContent("Measure bundle size");
+    const nextNotice = await screen.findByTestId("working-transient-notice");
+    expect(nextNotice).toHaveTextContent("Run accessibility check");
 
     fireEvent.click(
-      within(completedList).getByRole("button", {
-        name: "Dismiss completed notice for Measure bundle size",
+      within(nextNotice).getByRole("button", {
+        name: "Dismiss completed notice for Run accessibility check",
       }),
     );
     expect(

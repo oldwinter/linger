@@ -1,5 +1,5 @@
-import { Cancel01Icon } from "@hugeicons/core-free-icons";
-import { type MouseEvent, useMemo, useState } from "react";
+import { ArrowRight01Icon, Cancel01Icon } from "@hugeicons/core-free-icons";
+import { useMemo, useState } from "react";
 import { Link } from "react-router";
 
 import { Icon } from "@/components/ui/icon";
@@ -23,9 +23,8 @@ export interface AwayRecapCatchUp {
 }
 
 /**
- * The card sits above the Room rows and answers "what did I miss?". Its rows
- * open the Room but do not dismiss it: the Rooms that remain unread still
- * belong there after one is read.
+ * Compact 1-line Catch-Up strip above Another Me that summarizes unread
+ * activity without duplicating Room preview rows already listed below.
  */
 export function AwayRecapCard({
   accountId,
@@ -33,7 +32,6 @@ export function AwayRecapCard({
   catchUp,
   dismissedAt: controlledDismissedAt,
   onDismiss,
-  onNavigate,
   rooms,
   tenantId,
 }: {
@@ -42,7 +40,6 @@ export function AwayRecapCard({
   catchUp?: AwayRecapCatchUp;
   dismissedAt?: string | null;
   onDismiss?: (cutoff: string) => void;
-  onNavigate?: (event: MouseEvent<HTMLAnchorElement>, roomId: string) => void;
   rooms: readonly TeamHubRoomListItem[];
   tenantId: string;
 }) {
@@ -77,79 +74,46 @@ export function AwayRecapCard({
   return (
     <section
       aria-label={t(m.awayRecapTitle)}
-      className="rounded-lg bg-app-surface p-2 shadow-outline"
+      className="flex min-h-8 items-center gap-1 rounded-lg bg-app-surface pl-2.5 pr-1 text-xs shadow-outline"
+      data-testid="away-recap-strip"
     >
-      <div className="flex items-start gap-1 px-1">
-        <div className="min-w-0 flex-1">
-          <h2 className="text-xs font-medium text-foreground">
-            {t(m.awayRecapTitle)}
-          </h2>
-          <p className="mt-0.5 text-xs leading-4 text-app-muted">
+      <Link
+        aria-label={catchUpLink.ariaLabel}
+        className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-md py-1.5 text-left transition-colors hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        onClick={catchUpLink.onClick}
+        to={`/t/${tenantId}/rooms/catch-up`}
+      >
+        <span className="min-w-0 truncate text-app-muted">
+          <span className="font-medium text-foreground">
             {summaryText(recap, t)}
-          </p>
-        </div>
-        <button
-          aria-label={t(m.dismissRecap)}
-          className="flex size-8 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
-          data-voice-close
-          onClick={dismiss}
-          title={t(m.dismiss)}
-          type="button"
-        >
-          <Icon icon={Cancel01Icon} size={14} />
-        </button>
-      </div>
-      <ul className="mt-2 space-y-0.5">
-        {recap.rows.map((row) => (
-          <li key={row.id}>
-            <Link
-              className="flex min-w-0 flex-col gap-0.5 rounded-md px-2 py-1.5 transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              onClick={
-                onNavigate ? (event) => onNavigate(event, row.id) : undefined
-              }
-              to={`/t/${tenantId}/rooms/${row.id}/chat`}
-            >
-              <span className="flex min-w-0 items-center gap-1.5">
-                <span className="truncate text-xs font-medium text-foreground">
-                  {row.name}
-                </span>
-                <span className="ml-auto shrink-0 text-2xs tabular-nums text-app-muted">
-                  {row.unreadCount}
-                </span>
-              </span>
-              <span className="truncate text-xs leading-4 text-app-muted">
-                {row.snippet}
-              </span>
-            </Link>
-          </li>
-        ))}
-      </ul>
-      <div className="mt-1.5 border-t border-app-border/50 pt-1.5">
-        <Link
-          aria-label={catchUpLink.ariaLabel}
-          className="flex items-center justify-between rounded-md px-2 py-1 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={catchUpLink.onClick}
-          to={`/t/${tenantId}/rooms/catch-up`}
-        >
-          <span>{catchUpLink.label}</span>
-          <span className="text-2xs tabular-nums text-app-muted">
-            {catchUpLink.count}
           </span>
-        </Link>
-      </div>
+        </span>
+        <span className="inline-flex shrink-0 items-center gap-0.5 font-medium text-foreground">
+          <span>{catchUpLink.label}</span>
+          <Icon className="text-app-muted" icon={ArrowRight01Icon} size={13} />
+        </span>
+      </Link>
+      <button
+        aria-label={t(m.dismissRecap)}
+        className="flex size-7 shrink-0 items-center justify-center rounded-md text-app-muted transition-colors hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
+        data-voice-close
+        onClick={dismiss}
+        title={t(m.dismiss)}
+        type="button"
+      >
+        <Icon icon={Cancel01Icon} size={13} />
+      </button>
     </section>
   );
 }
 
 function summaryText(recap: AwayRecap, t: ReturnType<typeof useT>) {
   const messages = t(m.awayRecapNewMessages, { count: recap.messageCount });
-  const rooms = t(m.awayRecapInRooms, { count: recap.roomCount });
   if (recap.mentionCount === 0) {
-    return t(m.awayRecapSummary, { messages, rooms });
+    return t(m.awayRecapStripSummary, { messages });
   }
-  return t(m.awayRecapSummaryWithMentions, {
+  return t(m.awayRecapStripSummaryWithMentions, {
     mentions: t(m.awayRecapMentions, { count: recap.mentionCount }),
     messages,
-    rooms,
   });
 }

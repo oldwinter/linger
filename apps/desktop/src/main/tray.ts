@@ -40,6 +40,7 @@ import {
 } from "./tray-icon.js";
 import {
   ACTION_CENTER_NAVIGATE_PATH,
+  ACTION_CENTER_RUNNING_NAVIGATE_PATH,
   trayMenu,
   type TrayAction,
   type TrayMenuItem,
@@ -423,16 +424,16 @@ export class TrayModule implements Module, DesktopTrayHost {
     windows?.show();
   }
 
-  #openActionCenter(): void {
+  #openActionCenter(path: string = ACTION_CENTER_NAVIGATE_PATH): void {
     this.#openApp();
     const windows = this.#optional<WindowManagerModule>("WindowManager");
     if (typeof windows?.navigate === "function") {
-      windows.navigate(ACTION_CENTER_NAVIGATE_PATH);
+      windows.navigate(path);
       return;
     }
     const contents = windows?.webContents?.();
     if (contents && !contents.isDestroyed?.()) {
-      contents.send(IPC.windowNavigate, ACTION_CENTER_NAVIGATE_PATH);
+      contents.send(IPC.windowNavigate, path);
     }
   }
 
@@ -448,7 +449,10 @@ export class TrayModule implements Module, DesktopTrayHost {
         this.#openApp();
         break;
       case "open-action-center":
-        this.#openActionCenter();
+        this.#openActionCenter(ACTION_CENTER_NAVIGATE_PATH);
+        break;
+      case "open-action-center-running":
+        this.#openActionCenter(ACTION_CENTER_RUNNING_NAVIGATE_PATH);
         break;
       case "quick-note":
         ctx.get<QuickNoteModule>("QuickNote").show();

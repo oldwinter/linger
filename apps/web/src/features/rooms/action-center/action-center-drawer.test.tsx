@@ -1131,7 +1131,7 @@ describe("ActionCenterDrawer", () => {
     }
   });
 
-  it("keeps Needs you strictly separated from Running and offers a jump to Running when only active runs exist", () => {
+  it("smart-lands on Running when only active runs exist, while keeping Needs you strictly separated with a jump to Running", () => {
     const runningRoom = makeRoom("room-working", { name: "Release Runner" });
     render(
       <MemoryRouter>
@@ -1145,6 +1145,16 @@ describe("ActionCenterDrawer", () => {
       </MemoryRouter>,
     );
 
+    // Without an explicit initialTab, opening with only active runs lands directly on Running.
+    expect(screen.getByRole("tab", { name: /Running/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    const activeSection = screen.getByRole("region", { name: "Active runs" });
+    expect(within(activeSection).getByText("Release Runner")).toBeVisible();
+
+    // Switching to Needs you keeps it strictly separated and offers a quick jump back to Running.
+    fireEvent.click(screen.getByRole("tab", { name: /Needs you/ }));
     expect(
       screen.queryByRole("region", { name: "Active runs" }),
     ).not.toBeInTheDocument();
@@ -1154,8 +1164,11 @@ describe("ActionCenterDrawer", () => {
     ).toBeVisible();
 
     fireEvent.click(screen.getByRole("button", { name: "View Running" }));
-    const activeSection = screen.getByRole("region", { name: "Active runs" });
-    expect(within(activeSection).getByText("Release Runner")).toBeVisible();
+    expect(
+      within(screen.getByRole("region", { name: "Active runs" })).getByText(
+        "Release Runner",
+      ),
+    ).toBeVisible();
   });
 
   it("renders an accessible loading skeleton on Needs you, Waiting, and Snoozed instead of flashing calm empty state while loading", async () => {
@@ -1594,7 +1607,6 @@ describe("ActionCenterDrawer", () => {
     const trigger = screen.getByRole("button", { name: "Action center" });
     trigger.focus();
     fireEvent.click(trigger);
-    fireEvent.click(screen.getByRole("button", { name: "View Running" }));
 
     const openRoomLink = screen.getByRole("link", {
       name: "Open Release Ops",
@@ -1770,5 +1782,113 @@ describe("ActionCenterDrawer", () => {
     await Promise.resolve();
     expect(trigger.isConnected).toBe(false);
     expect(document.activeElement).not.toBe(trigger);
+  });
+
+  it("switches tabs when an external tabRequest arrives while already open and deduplicates task-covered active runs", () => {
+    const originRoom = makeRoom("room-origin", { name: "Release Desk" });
+    const otherRoom = makeRoom("room-other", { name: "General" });
+    const task = {
+      assignee_agent_id: "actor-builder",
+      assignee_name: "Build Bot",
+      origin_room_id: originRoom.id,
+      started_at: new Date(Date.now() - 2 * 60_000).toISOString(),
+      status: "running" as const,
+      task_id: "task-dedup-1",
+      title: "Build release",
+      work_item_id: "task-dedup-1",
+    };
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          failedRoomIds={["room-other"]}
+          onClose={vi.fn()}
+          rooms={[originRoom, otherRoom]}
+          runningRoomIds={[originRoom.id]}
+          runningTasks={[task]}
+          tabRequest={{ seq: 1, tab: "needs-you" }}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("tab", { name: /Needs you/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    // Running tab count is 1 (originRoom is deduplicated because task-dedup-1 covers it).
+    expect(screen.getByRole("tab", { name: /Running/ })).toHaveTextContent("1");
+
+    // External request switches the already-open drawer directly to Running.
+    rerender(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          failedRoomIds={["room-other"]}
+          onClose={vi.fn()}
+          rooms={[originRoom, otherRoom]}
+          runningRoomIds={[originRoom.id]}
+          runningTasks={[task]}
+          tabRequest={{ seq: 2, tab: "running" }}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByRole("tab", { name: /Running/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(
+      screen.getByRole("region", { name: "Background tasks" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("region", { name: "Active runs" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("renders a collapsible Recently completed group at the bottom of the Running tab", () => {
+    const originRoom = makeRoom("room-origin", { name: "Design Ops" });
+    render(
+      <MemoryRouter>
+        <ActionCenterDrawer
+          failedRoomIds={[]}
+          initialTab="running"
+          onClose={vi.fn()}
+          recentlyCompletedTasks={[
+            {
+              assigneeName: "UX Reviewer",
+              completedAt: Date.now() - 90_000,
+              originRoomId: originRoom.id,
+              taskId: "task-done-1",
+              title: "Audit Action Center",
+              workItemId: "wi-done-1",
+            },
+          ]}
+          rooms={[originRoom]}
+          runningRoomIds={[]}
+          runningTasks={[]}
+          tenantId="tenant-northstar"
+        />
+      </MemoryRouter>,
+    );
+
+    const section = screen.getByTestId("action-center-recently-completed");
+    expect(section).toHaveTextContent("Recently completed");
+    expect(section).toHaveTextContent("Audit Action Center");
+    expect(section).toHaveTextContent("UX Reviewer");
+    expect(
+      within(section).getByRole("link", { name: "Open Design Ops" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/rooms/room-origin/chat");
+    expect(
+      within(section).getByRole("link", { name: "Task details" }),
+    ).toHaveAttribute("href", "/t/tenant-northstar/work-items/wi-done-1");
+
+    const toggle = within(section).getByRole("button", {
+      name: /Recently completed/,
+    });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Audit Action Center")).toBeNull();
   });
 });

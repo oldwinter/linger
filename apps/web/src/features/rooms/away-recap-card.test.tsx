@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { beforeEach, describe, expect, it } from "vitest";
 
@@ -8,20 +8,14 @@ import { translate } from "@/i18n/language";
 import { AwayRecapCard } from "./away-recap-card";
 import { roomListMessages as m } from "./room-list.messages";
 
-function recapSummary(
-  messageCount: number,
-  roomCount: number,
-  mentionCount: number,
-) {
+function stripSummary(messageCount: number, mentionCount: number) {
   const messages = translate(m.awayRecapNewMessages, { count: messageCount });
-  const rooms = translate(m.awayRecapInRooms, { count: roomCount });
   if (mentionCount === 0) {
-    return translate(m.awayRecapSummary, { messages, rooms });
+    return translate(m.awayRecapStripSummary, { messages });
   }
-  return translate(m.awayRecapSummaryWithMentions, {
+  return translate(m.awayRecapStripSummaryWithMentions, {
     mentions: translate(m.awayRecapMentions, { count: mentionCount }),
     messages,
-    rooms,
   });
 }
 
@@ -68,7 +62,6 @@ function room(
   };
 }
 
-/** The route keeps `activeRoomId` in step with the link the test clicks. */
 function AwayRecapRoute({
   accountId,
   rooms,
@@ -114,7 +107,7 @@ beforeEach(() => {
 });
 
 describe("AwayRecapCard", () => {
-  it("counts the unread Rooms and names three with their latest snippets", () => {
+  it("renders a single compact Catch-Up strip without duplicating unread Room preview rows", () => {
     renderCard([
       room("room-design", 2, 1, {
         at: `${DAY}11:00:00Z`,
@@ -131,46 +124,42 @@ describe("AwayRecapCard", () => {
       room("room-old", 6, 0, { at: `${DAY}08:00:00Z`, text: "Old news" }),
     ]);
 
+    const strip = screen.getByRole("region", {
+      name: translate(m.awayRecapTitle),
+    });
+    expect(strip).toHaveTextContent(stripSummary(12, 1));
+    expect(strip).toHaveTextContent(translate(m.catchUp));
+    expect(within(strip).queryByRole("list")).toBeNull();
+    expect(screen.queryByText("Ship the draft")).not.toBeInTheDocument();
+    expect(screen.queryByText("Ready to go")).not.toBeInTheDocument();
+    expect(screen.queryByText("Restarted the worker")).not.toBeInTheDocument();
     expect(
-      screen.getByRole("heading", { name: translate(m.awayRecapTitle) }),
-    ).toBeVisible();
-    expect(screen.getByText(recapSummary(12, 4, 1))).toBeVisible();
-    expect(
-      screen.getByRole("button", { name: translate(m.dismissRecap) }),
-    ).toHaveClass("size-8", "focus-visible:ring-app-focus");
-    expect(screen.getByText("Ship the draft")).toBeVisible();
-    expect(screen.getByText("Ready to go")).toBeVisible();
-    expect(screen.getByText("Restarted the worker")).toBeVisible();
-    expect(screen.queryByText("Old news")).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("link", {
-        name: translate(m.catchUpChats, { count: 4 }),
-      }),
-    ).toHaveAttribute("href", "/t/tenant-a/rooms/catch-up");
+      within(strip).getByRole("button", { name: translate(m.dismissRecap) }),
+    ).toHaveClass("focus-visible:ring-app-focus");
+
+    const catchUpLink = within(strip).getByRole("link", {
+      name: translate(m.catchUpChats, { count: 4 }),
+    });
+    expect(catchUpLink).toHaveAttribute("href", "/t/tenant-a/rooms/catch-up");
+    fireEvent.click(catchUpLink);
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/t/tenant-a/rooms/catch-up",
+    );
   });
 
-  it("opens a Room from its row and keeps the other Rooms", () => {
+  it("omits mention count text when there are no unread mentions", () => {
     renderCard([
-      room("room-design", 2, 1, {
-        at: `${DAY}11:00:00Z`,
-        text: "Ship the draft",
-      }),
       room("room-release", 3, 0, {
         at: `${DAY}10:00:00Z`,
         text: "Ready to go",
       }),
     ]);
 
-    fireEvent.click(screen.getByRole("link", { name: /room-design/ }));
-
-    expect(screen.getByTestId("location")).toHaveTextContent(
-      "/t/tenant-a/rooms/room-design/chat",
-    );
-    expect(screen.queryByText("room-design")).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("heading", { name: translate(m.awayRecapTitle) }),
-    ).toBeVisible();
-    expect(screen.getByText("room-release")).toBeVisible();
+    const strip = screen.getByRole("region", {
+      name: translate(m.awayRecapTitle),
+    });
+    expect(strip).toHaveTextContent(stripSummary(3, 0));
+    expect(strip).not.toHaveTextContent("mention");
   });
 
   it("dismisses until a Room has newer activity, per Account", () => {
@@ -186,20 +175,20 @@ describe("AwayRecapCard", () => {
     );
 
     expect(
-      screen.queryByRole("heading", { name: translate(m.awayRecapTitle) }),
+      screen.queryByRole("region", { name: translate(m.awayRecapTitle) }),
     ).not.toBeInTheDocument();
     expect(localStorage.getItem(DISMISSAL_KEY)).toBe(`${DAY}11:00:00Z`);
     first.unmount();
 
     const again = renderCard(rooms);
     expect(
-      screen.queryByRole("heading", { name: translate(m.awayRecapTitle) }),
+      screen.queryByRole("region", { name: translate(m.awayRecapTitle) }),
     ).not.toBeInTheDocument();
     again.unmount();
 
     const otherAccount = renderCard(rooms, { accountId: "account-b" });
     expect(
-      screen.getByRole("heading", { name: translate(m.awayRecapTitle) }),
+      screen.getByRole("region", { name: translate(m.awayRecapTitle) }),
     ).toBeVisible();
     otherAccount.unmount();
 
@@ -210,10 +199,11 @@ describe("AwayRecapCard", () => {
         text: "Ready to go",
       }),
     ]);
-    expect(
-      screen.getByRole("heading", { name: translate(m.awayRecapTitle) }),
-    ).toBeVisible();
-    expect(screen.getByText(recapSummary(6, 2, 1))).toBeVisible();
+    const refreshed = screen.getByRole("region", {
+      name: translate(m.awayRecapTitle),
+    });
+    expect(refreshed).toBeVisible();
+    expect(refreshed).toHaveTextContent(stripSummary(6, 1));
   });
 
   it("shows nothing when no Room has unread Messages", () => {
@@ -223,7 +213,7 @@ describe("AwayRecapCard", () => {
     ]);
 
     expect(
-      screen.queryByRole("heading", { name: translate(m.awayRecapTitle) }),
+      screen.queryByRole("region", { name: translate(m.awayRecapTitle) }),
     ).not.toBeInTheDocument();
   });
 });
