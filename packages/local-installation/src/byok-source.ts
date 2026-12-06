@@ -11,6 +11,12 @@ import {
   type DaemonModelSourceOptions,
 } from "./daemon-model-source.js";
 import {
+  extractLocalmodelsStderrFailure,
+  formatFailureLine,
+  isRuntimeStateOwnerMessage,
+  normalizeFailurePunctuation,
+} from "./localmodels-failure.js";
+import {
   ensureLocalmodelsTool,
   localmodelsBaseDirectory,
   localmodelsStateDirectory,
@@ -399,27 +405,236 @@ function byokStdin(config: ByokEndpoint & Partial<ByokConfiguration>): string {
   });
 }
 
-function endpointFailure(
-  parsed: Record<string, unknown> | undefined,
-  fallback: string,
-  fallbackCode: string,
-): Error {
-  const message =
-    typeof parsed?.message === "string" && parsed.message
-      ? parsed.message
-      : fallback;
-  const code = typeof parsed?.code === "string" ? parsed.code : fallbackCode;
-  return Object.assign(new Error(message), { code });
+/**
+ * Structured error code surfaced when localmodels refuses its fail-closed
+ * runtime-state ownership check (for example, files owned by
+ * BUILTIN\Administrators or another account on Windows).
+ */
+export const LOCALMODELS_STATE_OWNER_UNSAFE = "LOCALMODELS_STATE_OWNER_UNSAFE";
+
+/** Redacted diagnostic extracted from a failed BYOK subprocess stderr stream. */
+export interface ByokStderrFailure {
+  code?: string;
+  message: string;
+}
+
+// Short placeholder keys (for example "k" or "local" for unauthenticated local
+// servers) must not mangle ordinary English words when echoed nowhere; header,
+// assignment, and URL redaction still strip them everywhere credentials appear.
+const MIN_BARE_SECRET_REDACTION_LENGTH = 6;
+const SOURCE_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const MAX_STRUCTURED_MESSAGE_CHARS = 500;
+const PROGRESS_JSON_KINDS = new Set(["progress", "stage"]);
+const RUNTIME_STATE_OWNER_GUIDANCE =
+  "Reset ownership of Linger's local runtime state folder (for example after running as Administrator) to your current user account, or pick a fresh install folder, then retry.";
+
+function redactByokSecret(text: string, secret?: string): string {
+  if (!secret) return text;
+  const trimmed = secret.trim();
+  const candidates = new Set<string>();
+  const add = (value: string) => {
+    if (value.length >= MIN_BARE_SECRET_REDACTION_LENGTH) {
+      candidates.add(value);
+    }
+  };
+  if (trimmed) {
+    // Redact JSON-escaped and URL-encoded forms first so secrets containing
+    // quotes or backslashes inside JSON stderr events are stripped before
+    // JSON decoding and line truncation.
+    const jsonEscapedTrimmed = JSON.stringify(trimmed).slice(1, -1);
+    if (jsonEscapedTrimmed !== trimmed) add(jsonEscapedTrimmed);
+    const encoded = encodeURIComponent(trimmed);
+    if (encoded !== trimmed) add(encoded);
+  }
+  if (secret !== trimmed) {
+    const jsonEscapedRaw = JSON.stringify(secret).slice(1, -1);
+    if (jsonEscapedRaw !== secret) add(jsonEscapedRaw);
+    add(secret);
+  }
+  add(trimmed);
+  if (candidates.size === 0) return text;
+  let sanitized = text;
+  for (const candidate of candidates) {
+    sanitized = sanitized.replaceAll(candidate, "[REDACTED]");
+  }
+  return sanitized;
+}
+
+function isProgressOrSuccessDoc(
+  doc: Record<string, unknown> | undefined,
+): boolean {
+  if (!doc) return true;
+  if (doc.ok === true) return true;
+  if (
+    (typeof doc.kind === "string" && PROGRESS_JSON_KINDS.has(doc.kind)) ||
+    (typeof doc.event === "string" && PROGRESS_JSON_KINDS.has(doc.event))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function structuredErrorCode(
+  doc: Record<string, unknown> | undefined,
+): string | undefined {
+  if (isProgressOrSuccessDoc(doc)) return undefined;
+  return typeof doc?.code === "string" &&
+    SOURCE_ERROR_CODE_PATTERN.test(doc.code.trim())
+    ? doc.code.trim()
+    : undefined;
+}
+
+function structuredErrorMessage(
+  doc: Record<string, unknown> | undefined,
+): string | undefined {
+  if (isProgressOrSuccessDoc(doc)) return undefined;
+  if (typeof doc?.message === "string" && doc.message.trim()) {
+    return doc.message.trim();
+  }
+  if (typeof doc?.error === "string" && doc.error.trim()) {
+    return doc.error.trim();
+  }
+  if (
+    doc?.error &&
+    typeof doc.error === "object" &&
+    !Array.isArray(doc.error)
+  ) {
+    const nested = (doc.error as Record<string, unknown>).message;
+    if (typeof nested === "string" && nested.trim()) return nested.trim();
+  }
+  if (typeof doc?.detail === "string" && doc.detail.trim()) {
+    return doc.detail.trim();
+  }
+  return undefined;
+}
+
+function isRuntimeStateOwnerFailure(
+  code: string | undefined,
+  message: string,
+): boolean {
+  return (
+    code === LOCALMODELS_STATE_OWNER_UNSAFE ||
+    isRuntimeStateOwnerMessage(message)
+  );
+}
+
+function withOwnerGuidance(message: string): string {
+  const normalized = normalizeFailurePunctuation(message);
+  if (/reset ownership|fresh install folder/i.test(normalized)) {
+    return normalized;
+  }
+  const punctuated = /[.!?…]$/.test(normalized) ? normalized : `${normalized}.`;
+  return `${punctuated} ${RUNTIME_STATE_OWNER_GUIDANCE}`;
 }
 
 /**
- * Extracts the final top-level JSON object from stdout, handling sequential
- * mixes of JSONL progress lines and pretty-printed multi-line JSON objects.
+ * Extracts a bounded, secret-redacted failure diagnostic from BYOK subprocess
+ * stderr, attaching actionable recovery guidance and
+ * `LOCALMODELS_STATE_OWNER_UNSAFE` when runtime-state ownership checks fail.
  */
-export function lastJsonObject(
-  stdout: string,
-): Record<string, unknown> | undefined {
-  let last: Record<string, unknown> | undefined;
+export function extractByokStderrFailure(
+  stderr: string,
+  apiKey?: string,
+): ByokStderrFailure | undefined {
+  const diag = extractLocalmodelsStderrFailure(stderr, {
+    requireErrorSignal: true,
+    ...(apiKey ? { redactText: (text) => redactByokSecret(text, apiKey) } : {}),
+  });
+  if (!diag) return undefined;
+  const validCode =
+    diag.code && SOURCE_ERROR_CODE_PATTERN.test(diag.code)
+      ? diag.code
+      : undefined;
+  const ownerFailure = isRuntimeStateOwnerFailure(validCode, diag.message);
+  return {
+    ...(validCode
+      ? { code: validCode }
+      : ownerFailure
+        ? { code: LOCALMODELS_STATE_OWNER_UNSAFE }
+        : {}),
+    message: ownerFailure ? withOwnerGuidance(diag.message) : diag.message,
+  };
+}
+
+function resolveByokToolFailure(
+  parsed: Record<string, unknown> | undefined,
+  stderr: string,
+  fallbackMessage: string,
+  fallbackCode: string,
+  apiKey?: string,
+): { code: string; message: string } {
+  const parsedCode = structuredErrorCode(parsed);
+  const rawParsedMessage = structuredErrorMessage(parsed);
+  if (rawParsedMessage) {
+    const redacted = formatFailureLine(
+      redactByokSecret(rawParsedMessage, apiKey),
+      MAX_STRUCTURED_MESSAGE_CHARS,
+    );
+    if (redacted) {
+      const ownerFailure = isRuntimeStateOwnerFailure(parsedCode, redacted);
+      return {
+        code:
+          parsedCode ??
+          (ownerFailure ? LOCALMODELS_STATE_OWNER_UNSAFE : fallbackCode),
+        message: ownerFailure ? withOwnerGuidance(redacted) : redacted,
+      };
+    }
+  }
+  // A structured JSON answer with an explicit error code owns the outcome even
+  // when it omits message; unrelated stderr warnings must not override it.
+  if (parsedCode) {
+    const redactedFallback =
+      formatFailureLine(
+        redactByokSecret(fallbackMessage, apiKey),
+        MAX_STRUCTURED_MESSAGE_CHARS,
+      ) ?? fallbackMessage;
+    return {
+      code: parsedCode,
+      message:
+        parsedCode === LOCALMODELS_STATE_OWNER_UNSAFE
+          ? withOwnerGuidance(redactedFallback)
+          : redactedFallback,
+    };
+  }
+
+  const stderrDiag = extractByokStderrFailure(stderr, apiKey);
+  if (stderrDiag) {
+    return {
+      code: stderrDiag.code ?? fallbackCode,
+      message: stderrDiag.message,
+    };
+  }
+
+  const redactedFallback =
+    formatFailureLine(
+      redactByokSecret(fallbackMessage, apiKey),
+      MAX_STRUCTURED_MESSAGE_CHARS,
+    ) ?? fallbackMessage;
+  return {
+    code: fallbackCode,
+    message: redactedFallback,
+  };
+}
+
+function endpointFailure(
+  parsed: Record<string, unknown> | undefined,
+  stderr: string,
+  fallback: string,
+  fallbackCode: string,
+  apiKey?: string,
+): Error {
+  const resolved = resolveByokToolFailure(
+    parsed,
+    stderr,
+    fallback,
+    fallbackCode,
+    apiKey,
+  );
+  return Object.assign(new Error(resolved.message), { code: resolved.code });
+}
+
+function extractJsonObjects(stdout: string): Record<string, unknown>[] {
+  const objects: Record<string, unknown>[] = [];
   let depth = 0;
   let start = -1;
   let inString = false;
@@ -450,7 +665,7 @@ export function lastJsonObject(
         try {
           const parsed = JSON.parse(stdout.slice(start, i + 1)) as unknown;
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            last = parsed as Record<string, unknown>;
+            objects.push(parsed as Record<string, unknown>);
           }
         } catch {
           if (retries < 64) {
@@ -470,7 +685,36 @@ export function lastJsonObject(
       escaped = false;
     }
   }
-  return last;
+  return objects;
+}
+
+/**
+ * Extracts the final top-level JSON object from stdout, handling sequential
+ * mixes of JSONL progress lines and pretty-printed multi-line JSON objects.
+ */
+export function lastJsonObject(
+  stdout: string,
+): Record<string, unknown> | undefined {
+  return extractJsonObjects(stdout).at(-1);
+}
+
+/**
+ * Scans stdout JSON objects backwards so trailing stage/progress events cannot
+ * mask an earlier structured error object.
+ */
+function lastErrorJsonObject(
+  stdout: string,
+): Record<string, unknown> | undefined {
+  const objects = extractJsonObjects(stdout);
+  for (let i = objects.length - 1; i >= 0; i -= 1) {
+    const doc = objects[i];
+    if (structuredErrorMessage(doc)) return doc;
+  }
+  for (let i = objects.length - 1; i >= 0; i -= 1) {
+    const doc = objects[i];
+    if (structuredErrorCode(doc)) return doc;
+  }
+  return undefined;
 }
 
 function parseToolJson(stdout: string): Record<string, unknown> | undefined {
@@ -506,6 +750,7 @@ export async function checkByokEndpoint(
   if (!result)
     throw endpointFailure(
       undefined,
+      "",
       "The Computer daemon is unavailable to verify the BYOK endpoint.",
       "BYOK_CHECK_FAILED",
     );
@@ -517,9 +762,11 @@ export async function checkByokEndpoint(
     typeof parsed.url !== "string"
   )
     throw endpointFailure(
-      parsed,
+      lastErrorJsonObject(result.stdout) ?? parsed,
+      result.code !== 0 ? result.stderr : "",
       "Could not verify the BYOK endpoint. Check the URL, API key, model ID and network.",
       "BYOK_CHECK_FAILED",
+      validated.apiKey,
     );
   return {
     ok: true,
@@ -563,6 +810,7 @@ export async function listByokModels(
   if (!result)
     throw endpointFailure(
       undefined,
+      "",
       "The Computer daemon is unavailable to list BYOK models.",
       "BYOK_MODELS_FAILED",
     );
@@ -574,9 +822,11 @@ export async function listByokModels(
     !Array.isArray(parsed.models)
   )
     throw endpointFailure(
-      parsed,
+      lastErrorJsonObject(result.stdout) ?? parsed,
+      result.code !== 0 ? result.stderr : "",
       "Could not list the endpoint's models. Check the URL, API key and network.",
       "BYOK_MODELS_FAILED",
+      validated.apiKey,
     );
   const models: ByokModelListing["models"] = [];
   for (const row of parsed.models as unknown[]) {
@@ -710,28 +960,25 @@ async function applySource(
   );
 }
 
-const SOURCE_ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
-
 function sourceApplyFailure(
   stdout: string,
+  stderr: string,
   message: string,
   code: string,
+  apiKey?: string,
 ): InstallOutcome {
-  let detail = message;
-  let detailCode = code;
-  const errDoc = lastJsonObject(stdout);
-  if (typeof errDoc?.message === "string" && errDoc.message)
-    detail = errDoc.message;
-  if (
-    typeof errDoc?.code === "string" &&
-    SOURCE_ERROR_CODE_PATTERN.test(errDoc.code)
-  )
-    detailCode = errDoc.code;
+  const resolved = resolveByokToolFailure(
+    lastErrorJsonObject(stdout),
+    stderr,
+    message,
+    code,
+    apiKey,
+  );
   return {
     code: 1,
     state: "failed",
-    message: detail,
-    details: { code: detailCode },
+    message: resolved.message,
+    details: { code: resolved.code },
   };
 }
 
@@ -895,8 +1142,10 @@ export async function prepareByokRuntime(
   if (result.code !== 0)
     return sourceApplyFailure(
       result.stdout,
+      result.stderr,
       "BYOK configuration failed. Check the endpoint settings and retry.",
       "BYOK_GATEWAY_FAILED",
+      validated.apiKey,
     );
   options.onEvent({
     kind: "stage",
@@ -950,6 +1199,7 @@ export async function applyNativeSource(
     ? undefined
     : sourceApplyFailure(
         result.stdout,
+        result.stderr,
         "Could not set the model source. Retry setup.",
         "MODEL_SOURCE_FAILED",
       );
@@ -1115,15 +1365,24 @@ export async function mountSavedByokSource(
     if (result.code !== 0)
       failure = sourceApplyFailure(
         result.stdout,
+        result.stderr,
         fallback,
         "BYOK_GATEWAY_FAILED",
       );
   } catch (error) {
     options.signal.throwIfAborted();
+    const errorCode =
+      error instanceof Error &&
+      "code" in error &&
+      typeof error.code === "string" &&
+      SOURCE_ERROR_CODE_PATTERN.test(error.code)
+        ? error.code
+        : "BYOK_GATEWAY_FAILED";
     failure = sourceApplyFailure(
       "",
+      "",
       error instanceof Error && error.message ? error.message : fallback,
-      "BYOK_GATEWAY_FAILED",
+      errorCode,
     );
   }
   if (!failure) {
