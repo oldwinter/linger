@@ -6,6 +6,8 @@ import { trayMessages as m } from "./tray.messages.js";
 import type { AnnouncedUpdate, UpdateState } from "./updater.js";
 
 export const ACTION_CENTER_NAVIGATE_PATH = "/__action-center";
+export const ACTION_CENTER_RUNNING_NAVIGATE_PATH =
+  "/__action-center?tab=running";
 
 export type TrayUpdateState = UpdateState & {
   readonly scope?: UpdateScope;
@@ -15,6 +17,7 @@ export type TrayAction =
   | "enroll"
   | "open"
   | "open-action-center"
+  | "open-action-center-running"
   | "quick-note"
   | "mobile-companion"
   | "toggle-hud-island"
@@ -79,7 +82,7 @@ export const trayMenu = (
       ? [
           {
             kind: "action" as const,
-            action: "open-action-center" as const,
+            action: "open-action-center-running" as const,
             label: t(m.viewRunningTasks, { count: state.status.running }),
           },
         ]

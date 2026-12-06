@@ -76,7 +76,10 @@ import { EventBus } from "./modules.js";
 import type { StatusTone } from "./status.js";
 import { silentLog, stubModule, testHost } from "./test-support.js";
 import { TrayModule } from "./tray.js";
-import { ACTION_CENTER_NAVIGATE_PATH } from "./tray-menu.js";
+import {
+  ACTION_CENTER_NAVIGATE_PATH,
+  ACTION_CENTER_RUNNING_NAVIGATE_PATH,
+} from "./tray-menu.js";
 
 const startTooltipTray = async (
   systemLanguages: string[] = ["en-US"],
@@ -344,14 +347,29 @@ describe("TrayModule tooltip", () => {
     }
   });
 
-  it("opens the app and navigates to Action Center from the tray menu", async () => {
+  it("opens Action Center on the running tab from busy tray and default route when idle", async () => {
     const f = await startTooltipTray(["en-US"], { enrolled: true });
+    const mockTray = state.trays.at(-1)!;
+    const idleMenu = mockTray.setContextMenu.mock.calls.at(-1)?.[0] as {
+      template: MenuItemConstructorOptions[];
+    };
+    const idleActionCenterItem = idleMenu.template.find(
+      (item) => item.label === "Action Center…",
+    );
+    expect(idleActionCenterItem).toBeDefined();
+    idleActionCenterItem?.click?.(
+      undefined as never,
+      undefined,
+      undefined as never,
+    );
+    expect(f.showApp).toHaveBeenCalledTimes(1);
+    expect(f.navigate).toHaveBeenLastCalledWith(ACTION_CENTER_NAVIGATE_PATH);
+
     f.status.tone = "busy";
     f.status.label = "Running 2 Tasks";
     f.status.running = 2;
     f.bus.emit("status.changed", { tone: "busy", label: f.status.label });
 
-    const mockTray = state.trays.at(-1)!;
     const builtMenu = mockTray.setContextMenu.mock.calls.at(-1)?.[0] as {
       template: MenuItemConstructorOptions[];
     };
@@ -360,8 +378,10 @@ describe("TrayModule tooltip", () => {
     );
     expect(runningItem).toBeDefined();
     runningItem?.click?.(undefined as never, undefined, undefined as never);
-    expect(f.showApp).toHaveBeenCalledOnce();
-    expect(f.navigate).toHaveBeenCalledWith(ACTION_CENTER_NAVIGATE_PATH);
+    expect(f.showApp).toHaveBeenCalledTimes(2);
+    expect(f.navigate).toHaveBeenLastCalledWith(
+      ACTION_CENTER_RUNNING_NAVIGATE_PATH,
+    );
 
     await f.host.stop("quit");
   });

@@ -263,6 +263,10 @@
     "openTerminalAria": "打开终端 {name}",
     "openWorkItem": "查看工作项",
     "originRoomLabel": "来自 {name}",
+    "recentlyCompletedAgo": "{duration} 前",
+    "recentlyCompletedHint": "最近 5 分钟",
+    "recentlyCompletedJustNow": "刚刚",
+    "recentlyCompletedTitle": "刚刚完成",
     "resumeWorkItem": "恢复进行",
     "retrying": "正在重试…",
     "runFailed": "运行失败",
@@ -285,7 +289,7 @@
     "summaryCounts": "{running} 个运行中 · {attention} 个需要处理",
     "tabNeedsYou": "待你处理",
     "tabRunning": "运行中",
-    "tabSnoozed": "已暂缓",
+    "tabSnoozed": "已暂缓事项",
     "tabWaiting": "等待中",
     "tabsLabel": "收件箱分组",
     "terminalOffline": "离线",
@@ -5248,6 +5252,8 @@
   },
   "navigation": {
     "actionCenter": "实时中心",
+    "actionCenterNeedsYouAndRunning": "实时中心（{count} 项待处理，{running} 个运行中）",
+    "actionCenterRunning": "实时中心（{count} 个运行中）",
     "actionCenterWithCount": "实时中心（{count}）",
     "briefing": "Bot FM 与早报",
     "closeNavigation": "关闭 Room 导航",
@@ -5913,18 +5919,14 @@
     "agentWorking": "Agent 正在工作",
     "anotherMeArrived": "Another Me 发来新消息",
     "anotherMeChat": "Another Me 对话",
-    "awake": "在线",
-    "awayRecapInRooms": {
-      "other": "在 {count} 个 Room 中"
-    },
     "awayRecapMentions": {
       "other": "{count} 条提及"
     },
     "awayRecapNewMessages": {
       "other": "{count} 条新消息"
     },
-    "awayRecapSummary": "{messages}{rooms}",
-    "awayRecapSummaryWithMentions": "{messages}{rooms}，{mentions}",
+    "awayRecapStripSummary": "离开期间 {messages}",
+    "awayRecapStripSummaryWithMentions": "离开期间 {messages}（{mentions}）",
     "awayRecapTitle": "你离开期间",
     "bringBack": "恢复显示",
     "bringBackRoom": "恢复显示 {name}",
@@ -5961,7 +5963,6 @@
     "finishVoiceInput": "请先完成语音输入",
     "hideChatList": "隐藏对话列表",
     "importAgentPackage": "导入 Agent 包（.linger-agent.zip）",
-    "jump": "跳转",
     "jumpAnywhere": "快速跳转",
     "jumpAnywhereShortcut": "快速跳转（{shortcut}）",
     "lastRunFailed": "上次运行失败",
@@ -5994,26 +5995,18 @@
     "pinChat": "置顶 {name}",
     "pinned": "已置顶",
     "pocketNotes": "随手记",
-    "pulseActiveItems": {
+    "pulseDismissCompleted": "关闭 {title} 的完成提示",
+    "pulseDismissReply": "关闭 {name} 的回复提示",
+    "pulseJustCompleted": "刚完成",
+    "pulseMoreNotices": "+{count}",
+    "pulseNeedsYou": {
+      "other": "{count} 项待你处理"
+    },
+    "pulseRunningOnly": {
       "other": "{count} 项运行中"
     },
-    "pulseChatsWorking": {
-      "other": "{count} 个对话处理中"
-    },
-    "pulseCollapse": "收起",
-    "pulseDismissCompleted": "关闭 {title} 的完成提示",
-    "pulseExpand": "展开",
-    "pulseJustCompleted": "刚完成",
-    "pulseOpenChat": "跳转对话",
-    "pulsePendingConfirm": {
-      "other": "{count} 个待确认"
-    },
-    "pulseStopTask": "停止",
-    "pulseStopTaskAria": "停止任务 {title}",
-    "pulseStopTaskFailed": "无法停止该后台任务。",
-    "pulseStoppingTask": "停止中…",
-    "pulseTasksRunning": {
-      "other": "{count} 个任务运行中"
+    "pulseRunningSuffix": {
+      "other": "{count} 个运行中"
     },
     "pulseViewTask": "查看",
     "pulseWaitingApproval": "待批准",
@@ -6043,7 +6036,6 @@
     "returnToRecording": "返回录音",
     "roomFilter": "Room 筛选",
     "roomListActions": "Room 列表操作",
-    "roomShortcuts": "快捷入口",
     "runningTasksBadgeAria": {
       "other": "{name} 有 {count} 个后台任务运行中"
     },
@@ -6055,7 +6047,6 @@
     },
     "saveSectionName": "保存",
     "search": "搜索",
-    "searchChats": "搜索对话",
     "searchShortcut": "搜索（{shortcut}）",
     "sectionActions": "{name} 分组操作",
     "sectionEmptyDropHint": "拖拽对话到此，或通过对话菜单移入",
@@ -6083,7 +6074,7 @@
     "snoozeRoomUntilTomorrowMorning": "将 Room 稍后提醒至明早",
     "snoozed": "已延后",
     "snoozedRoomsCount": {
-      "other": "{count} 个已延后的 Room"
+      "other": "{count} 个已隐藏的 Room"
     },
     "sortModeDefault": "智能默认",
     "sortModeManual": "手动排序",
@@ -6092,7 +6083,6 @@
     "sortRoomsCurrent": "排序方式：{mode}",
     "startNewMeeting": "开始新会议",
     "stopFailedHint": "录音没能保存，打开后可重试。",
-    "surprise": "发现",
     "surpriseMe": "随机看看",
     "switchedToManualOrder": "已切换为手动排序",
     "turnOffSnoozing": "关闭稍后提醒",
@@ -6110,9 +6100,6 @@
     "voiceUnavailable": "语音连接不可用，点击重试。",
     "whoIsAwake": "查看谁在线",
     "workingNow": "正在工作",
-    "workingPhaseOnYourMessage": "正在处理你的消息",
-    "workingPhaseReplying": "正在回复",
-    "workingPhaseWorking": "正在工作",
     "workingReplies": "已完成的回复"
   },
   "roomSettings": {

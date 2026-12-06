@@ -463,9 +463,47 @@ describe("Room shell Account menu", () => {
       expect(router.state.location.pathname).toBe(
         "/t/tenant-northstar/settings/account",
       );
+
+      // Desktop tray running shortcut passes ?tab=running and lands directly on the Running tab.
+      act(() => navListener?.("/__action-center?tab=running"));
+      const drawer = await screen.findByTestId("action-center-drawer");
+      expect(
+        within(drawer).getByRole("tab", { name: /Running/ }),
+      ).toHaveAttribute("aria-selected", "true");
     } finally {
       delete (window as { lingerDesktop?: unknown }).lingerDesktop;
     }
+  });
+
+  it("opens and switches Action Center tabs via the linger:open-action-center window custom event", async () => {
+    await renderAccountShell({
+      initialEntry: "/t/tenant-northstar/rooms/room-all/chat",
+    });
+
+    expect(screen.queryByTestId("action-center-drawer")).toBeNull();
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("linger:open-action-center", {
+          detail: { tab: "running" },
+        }),
+      );
+    });
+    const drawer = await screen.findByTestId("action-center-drawer");
+    expect(
+      within(drawer).getByRole("tab", { name: /Running/ }),
+    ).toHaveAttribute("aria-selected", "true");
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent("linger:open-action-center", {
+          detail: { tab: "needs-you" },
+        }),
+      );
+    });
+    expect(
+      within(drawer).getByRole("tab", { name: /Needs you/ }),
+    ).toHaveAttribute("aria-selected", "true");
   });
 
   it("buffers a cold-start Desktop window.onNavigate('/__action-center') event until RoomShell mounts", async () => {

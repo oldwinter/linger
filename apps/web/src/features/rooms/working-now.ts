@@ -9,6 +9,9 @@ const previewLimit = 80;
 /** How long a freshly completed background Task stays pinned as a quick jump. */
 export const RECENTLY_COMPLETED_TTL_MS = 60_000;
 
+/** How long completed background Tasks stay inspectable in Action Center. */
+export const ACTION_CENTER_COMPLETED_TTL_MS = 5 * 60_000;
+
 /** A background Task that just transitioned out of the running set. */
 export interface RecentlyCompletedTask {
   assigneeName?: string;
@@ -21,8 +24,8 @@ export interface RecentlyCompletedTask {
 
 /**
  * Computes background Tasks that leave `currentTasks` after previously running,
- * keeping each entry for `RECENTLY_COMPLETED_TTL_MS` unless dismissed or
- * manually canceled.
+ * keeping each entry for `ttlMs` (default `RECENTLY_COMPLETED_TTL_MS`) unless
+ * dismissed or manually canceled.
  */
 export function nextRecentlyCompletedTasks({
   currentTasks,
@@ -30,12 +33,14 @@ export function nextRecentlyCompletedTasks({
   now,
   previousCompleted,
   previousTasks,
+  ttlMs = RECENTLY_COMPLETED_TTL_MS,
 }: {
   currentTasks: readonly TenantRunningTask[];
   dismissedIds: ReadonlySet<string>;
   now: number;
   previousCompleted: readonly RecentlyCompletedTask[];
   previousTasks: readonly TenantRunningTask[];
+  ttlMs?: number;
 }): RecentlyCompletedTask[] {
   const activeIds = new Set(currentTasks.map((task) => task.task_id));
   const next: RecentlyCompletedTask[] = [];
@@ -45,7 +50,7 @@ export function nextRecentlyCompletedTasks({
     if (
       activeIds.has(item.taskId) ||
       dismissedIds.has(item.taskId) ||
-      now - item.completedAt >= RECENTLY_COMPLETED_TTL_MS
+      now - item.completedAt >= ttlMs
     ) {
       continue;
     }

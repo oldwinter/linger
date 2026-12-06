@@ -19,7 +19,7 @@ describe("trayMenu", () => {
     expect(items[0]).toEqual({ kind: "label", label: "Running 2 Tasks" });
     expect(items[1]).toEqual({
       kind: "action",
-      action: "open-action-center",
+      action: "open-action-center-running",
       label: "View Running Tasks (2)…",
     });
     expect(items).toContainEqual({
@@ -30,7 +30,7 @@ describe("trayMenu", () => {
     });
     const actions = items.flatMap((i) => (i.kind === "action" ? i.action : []));
     expect(actions).toEqual([
-      "open-action-center",
+      "open-action-center-running",
       "open",
       "quick-note",
       "enroll",
@@ -117,7 +117,7 @@ describe("trayMenu", () => {
       }).slice(0, 3);
     expect(items(false)[1]).toEqual({
       kind: "action",
-      action: "open-action-center",
+      action: "open-action-center-running",
       label: "View Running Task (1)…",
     });
     expect(items(false)[2]).toEqual({
@@ -414,7 +414,7 @@ describe("the tray in Chinese", () => {
     );
     expect(busyZh[1]).toEqual({
       kind: "action",
-      action: "open-action-center",
+      action: "open-action-center-running",
       label: zhCN.tray.viewRunningTasks.other.replace("{count}", "2"),
     });
 

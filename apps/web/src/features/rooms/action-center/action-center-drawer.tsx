@@ -2,6 +2,7 @@ import {
   Activity01Icon,
   AlarmClockIcon,
   AlertCircleIcon,
+  ArrowDown01Icon,
   ArrowRight01Icon,
   Cancel01Icon,
   Clock01Icon,
@@ -56,6 +57,10 @@ import { PANEL_COLLECTION_TAB_TITLES } from "../task-sidebar/panel-tab-types";
 import type { TenantRunningTask } from "../use-room-activity";
 import { useWorkingClock, workingDuration } from "../working-duration";
 import {
+  ACTION_CENTER_COMPLETED_TTL_MS,
+  type RecentlyCompletedTask,
+} from "../working-now";
+import {
   ActionCenterRunningTaskRow,
   InboxDecisionCardRow,
   InboxHerdrTerminalRow,
@@ -63,10 +68,17 @@ import {
 } from "./action-center-items";
 import { actionCenterMessages as m } from "./action-center.messages";
 import {
+  computeActionCenterSummary,
+  type ActionCenterTab,
+} from "./action-center-summary";
+import {
   needsYouInboxQueryKey,
   type SnoozePresetId,
   useNeedsYouInbox,
 } from "./use-needs-you-inbox";
+import { useRecentlyCompletedTasks } from "./use-recently-completed-tasks";
+
+export type { ActionCenterTab };
 
 const LazyHerdrCoreComputerDialog = lazy(() =>
   import("@/features/herdr-core/herdr-core-computer-drawer").then((module) => ({
@@ -74,9 +86,12 @@ const LazyHerdrCoreComputerDialog = lazy(() =>
   })),
 );
 
-export type ActionCenterTab = "needs-you" | "waiting" | "running" | "snoozed";
-
 const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
+
+export interface ActionCenterTabRequest {
+  seq: number;
+  tab?: ActionCenterTab;
+}
 
 export interface ActionCenterDrawerProps {
   accountId?: string;
@@ -85,11 +100,15 @@ export interface ActionCenterDrawerProps {
   initialTab?: ActionCenterTab;
   onClose: () => void;
   onNavigate?: () => void;
+  onTaskCanceled?: (taskId: string) => void;
+  onTaskCancelFailed?: (taskId: string) => void;
+  recentlyCompletedTasks?: readonly RecentlyCompletedTask[];
   /** Fallback trigger element to restore focus to when the drawer closes. */
   returnFocusTo?: RefObject<HTMLElement | null>;
   rooms: readonly TeamHubRoomListItem[];
   runningRoomIds: readonly string[];
   runningTasks?: readonly TenantRunningTask[];
+  tabRequest?: ActionCenterTabRequest;
   tenantId: string;
 }
 
@@ -121,25 +140,6 @@ function getFocusableElements(root: HTMLElement): HTMLElement[] {
   );
 }
 
-interface ActiveRoomEntry {
-  room: TeamHubRoomListItem;
-  roomRunning: boolean;
-  threads: TeamHubRoomListItem[];
-}
-
-interface AttentionThreadEntry {
-  failed: boolean;
-  mentions: number;
-  room: TeamHubRoomListItem;
-}
-
-interface AttentionRoomEntry {
-  failed: boolean;
-  mentions: number;
-  room: TeamHubRoomListItem;
-  threads: AttentionThreadEntry[];
-}
-
 function roomChatHref(tenantId: string, room: TeamHubRoomListItem): string {
   if (room.kind === "thread" && room.parent_room_id && room.root_message_id) {
     return `/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(room.parent_room_id)}/chat?thread=${encodeURIComponent(room.root_message_id)}`;
@@ -169,13 +169,17 @@ export function ActionCenterDrawer({
   accountId,
   currentActorId,
   failedRoomIds,
-  initialTab = "needs-you",
+  initialTab,
   onClose,
   onNavigate,
+  onTaskCanceled,
+  onTaskCancelFailed,
+  recentlyCompletedTasks,
   returnFocusTo,
   rooms,
   runningRoomIds,
   runningTasks = EMPTY_RUNNING_TASKS,
+  tabRequest,
   tenantId,
 }: ActionCenterDrawerProps) {
   const t = useT();
@@ -186,7 +190,7 @@ export function ActionCenterDrawer({
   const runtime = useOptionalTeamHubRuntime();
   const desktopComputer = useDesktopComputer();
   const queryClient = useContext(QueryClientContext);
-  const [activeTab, setActiveTab] = useState<ActionCenterTab>(initialTab);
+  const [completedExpanded, setCompletedExpanded] = useState(true);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionStatus, setActionStatus] = useState<string | null>(null);
   const [activeTerminal, setActiveTerminal] =
@@ -217,9 +221,21 @@ export function ActionCenterDrawer({
     () => returnFocusTo?.current ?? null,
   );
   const handleClose = useEffectEvent(() => onClose());
+  const localCompleted = useRecentlyCompletedTasks({
+    enabled: recentlyCompletedTasks === undefined,
+    runningTasks,
+    tenantId,
+    ttlMs: ACTION_CENTER_COMPLETED_TTL_MS,
+  });
+  const effectiveRecentlyCompleted =
+    recentlyCompletedTasks ?? localCompleted.items;
   const clockTrackedIds = useMemo(
-    () => [...runningRoomIds, ...runningTasks.map((task) => task.task_id)],
-    [runningRoomIds, runningTasks],
+    () => [
+      ...runningRoomIds,
+      ...runningTasks.map((task) => task.task_id),
+      ...effectiveRecentlyCompleted.map((task) => `done:${task.taskId}`),
+    ],
+    [effectiveRecentlyCompleted, runningRoomIds, runningTasks],
   );
   const workingClock = useWorkingClock(clockTrackedIds);
   const inbox = useNeedsYouInbox(tenantId, true);
@@ -311,154 +327,79 @@ export function ActionCenterDrawer({
     [rooms],
   );
 
-  const {
-    activeEntries,
-    activeRunCount,
-    attentionEntries,
-    attentionItemCount,
-  } = useMemo(() => {
-    const runningSet = new Set(runningRoomIds);
-    const failedSet = new Set(failedRoomIds);
-    const topLevelRooms = rooms.filter((room) => room.kind !== "thread");
-    const topLevelById = new Map(
-      topLevelRooms.map((room) => [room.id, room] as const),
-    );
-    const threadRooms = rooms.filter((room) => room.kind === "thread");
-
-    const runningThreadsByParent = new Map<string, TeamHubRoomListItem[]>();
-    const orphanRunningThreads: TeamHubRoomListItem[] = [];
-    const attentionThreadsByParent = new Map<string, AttentionThreadEntry[]>();
-    const orphanAttentionThreads: AttentionThreadEntry[] = [];
-
-    for (const thread of threadRooms) {
-      const parentId = thread.parent_room_id;
-      const hasParent = Boolean(parentId && topLevelById.has(parentId));
-      if (runningSet.has(thread.id)) {
-        if (hasParent && parentId) {
-          const list = runningThreadsByParent.get(parentId) ?? [];
-          list.push(thread);
-          runningThreadsByParent.set(parentId, list);
-        } else {
-          orphanRunningThreads.push(thread);
-        }
-      }
-      const failed = failedSet.has(thread.id);
-      const mentions = thread.unread_mention_count;
-      if (failed || mentions > 0) {
-        const entry: AttentionThreadEntry = { failed, mentions, room: thread };
-        if (hasParent && parentId) {
-          const list = attentionThreadsByParent.get(parentId) ?? [];
-          list.push(entry);
-          attentionThreadsByParent.set(parentId, list);
-        } else {
-          orphanAttentionThreads.push(entry);
-        }
-      }
-    }
-
-    const active: ActiveRoomEntry[] = [];
-    let runCount = 0;
-    for (const room of topLevelRooms) {
-      const roomRunning = runningSet.has(room.id);
-      const childThreads = runningThreadsByParent.get(room.id) ?? [];
-      if (roomRunning || childThreads.length > 0) {
-        active.push({ room, roomRunning, threads: childThreads });
-        runCount += (roomRunning ? 1 : 0) + childThreads.length;
-      }
-    }
-    for (const thread of orphanRunningThreads) {
-      active.push({ room: thread, roomRunning: true, threads: [] });
-      runCount += 1;
-    }
-
-    const attention: AttentionRoomEntry[] = [];
-    let attentionCount = 0;
-    for (const room of topLevelRooms) {
-      const failed = failedSet.has(room.id);
-      const mentions = room.unread_mention_count;
-      const childThreads = attentionThreadsByParent.get(room.id) ?? [];
-      if (failed || mentions > 0 || childThreads.length > 0) {
-        attention.push({ failed, mentions, room, threads: childThreads });
-        attentionCount +=
-          (failed || mentions > 0 ? 1 : 0) + childThreads.length;
-      }
-    }
-    for (const threadEntry of orphanAttentionThreads) {
-      attention.push({
-        failed: threadEntry.failed,
-        mentions: threadEntry.mentions,
-        room: threadEntry.room,
-        threads: [],
-      });
-      attentionCount += 1;
-    }
-
-    attention.sort((left, right) => {
-      const leftFailed =
-        left.failed || left.threads.some((child) => child.failed);
-      const rightFailed =
-        right.failed || right.threads.some((child) => child.failed);
-      if (leftFailed !== rightFailed) return leftFailed ? -1 : 1;
-      const leftMentions =
-        left.mentions +
-        left.threads.reduce((sum, child) => sum + child.mentions, 0);
-      const rightMentions =
-        right.mentions +
-        right.threads.reduce((sum, child) => sum + child.mentions, 0);
-      if (leftMentions !== rightMentions) {
-        return rightMentions - leftMentions;
-      }
-      return (
-        Date.parse(
-          right.room.latest_message?.created_at ?? right.room.updated_at,
-        ) -
-        Date.parse(left.room.latest_message?.created_at ?? left.room.updated_at)
-      );
-    });
-
-    return {
-      activeEntries: active,
-      activeRunCount: runCount,
-      attentionEntries: attention,
-      attentionItemCount: attentionCount,
-    };
-  }, [failedRoomIds, rooms, runningRoomIds]);
+  const summary = useMemo(
+    () =>
+      computeActionCenterSummary({
+        failedRoomIds,
+        inbox: inbox.data,
+        rooms,
+        runningRoomIds,
+        runningTasks,
+      }),
+    [failedRoomIds, inbox.data, rooms, runningRoomIds, runningTasks],
+  );
 
   const {
     activeDecisions,
+    activeEntries,
+    activeRunCount,
     activeTerminals,
     activeWaitingItems,
+    attentionEntries,
+    attentionItemCount,
+    defaultTab,
+    needsYouCount,
+    runningCount,
+    snoozedCount,
     snoozedDecisions,
     snoozedTerminals,
     snoozedWaitingItems,
-  } = useMemo(
-    () => ({
-      activeDecisions: inbox.data.decisions.filter((item) => !item.snoozed),
-      activeTerminals: inbox.data.herdr_terminals.filter(
-        (item) => !item.snoozed,
-      ),
-      activeWaitingItems: inbox.data.waiting_work_items.filter(
-        (item) => !item.snoozed,
-      ),
-      snoozedDecisions: inbox.data.decisions.filter((item) => item.snoozed),
-      snoozedTerminals: inbox.data.herdr_terminals.filter(
-        (item) => item.snoozed,
-      ),
-      snoozedWaitingItems: inbox.data.waiting_work_items.filter(
-        (item) => item.snoozed,
-      ),
-    }),
-    [inbox.data],
-  );
+    waitingCount,
+  } = summary;
 
-  const needsYouCount =
-    activeDecisions.length + activeTerminals.length + attentionItemCount;
-  const waitingCount = activeWaitingItems.length;
-  const runningCount = runningTasks.length + activeRunCount;
-  const snoozedCount =
-    snoozedDecisions.length +
-    snoozedWaitingItems.length +
-    snoozedTerminals.length;
+  const requestedSeq = tabRequest?.seq ?? 0;
+  const requestedTab = tabRequest?.tab ?? initialTab;
+  const [tabState, setTabState] = useState<{
+    manualTab: ActionCenterTab | null;
+    settledDefaultTab: ActionCenterTab | null;
+    seq: number;
+  }>(() => ({
+    manualTab: requestedTab ?? null,
+    settledDefaultTab: inbox.isLoading ? null : defaultTab,
+    seq: requestedSeq,
+  }));
+
+  let currentTabState = tabState;
+  if (requestedSeq !== tabState.seq) {
+    currentTabState = {
+      manualTab: requestedTab ?? null,
+      settledDefaultTab: inbox.isLoading ? null : defaultTab,
+      seq: requestedSeq,
+    };
+    setTabState(currentTabState);
+  } else if (
+    currentTabState.manualTab === null &&
+    currentTabState.settledDefaultTab === null &&
+    !inbox.isLoading
+  ) {
+    currentTabState = {
+      ...currentTabState,
+      settledDefaultTab: defaultTab,
+    };
+    setTabState(currentTabState);
+  }
+
+  const activeTab: ActionCenterTab =
+    currentTabState.manualTab ??
+    currentTabState.settledDefaultTab ??
+    (needsYouCount > 0 || runningCount > 0 ? defaultTab : "needs-you");
+
+  const setActiveTab = (tab: ActionCenterTab) => {
+    setTabState((current) => ({
+      ...current,
+      manualTab: tab,
+    }));
+  };
 
   const isCompletelyEmpty =
     needsYouCount === 0 &&
@@ -500,6 +441,8 @@ export function ActionCenterDrawer({
   const handleStopBackgroundTask = async (task: TenantRunningTask) => {
     if (!runtime || stoppingTaskIds.has(task.task_id)) return;
     setActionError(null);
+    localCompleted.markIgnoredTask(task.task_id);
+    onTaskCanceled?.(task.task_id);
     setStoppingTaskIds((current) => {
       const next = new Set(current);
       next.add(task.task_id);
@@ -533,6 +476,8 @@ export function ActionCenterDrawer({
         ]);
       }
     } catch {
+      localCompleted.unignoreTask(task.task_id);
+      onTaskCancelFailed?.(task.task_id);
       setActionError(t(m.stopTaskFailed));
     } finally {
       setStoppingTaskIds((current) => {
@@ -849,6 +794,101 @@ export function ActionCenterDrawer({
             );
           })}
         </ul>
+      </section>
+    ) : null;
+
+  const recentlyCompletedSection =
+    effectiveRecentlyCompleted.length > 0 ? (
+      <section
+        aria-label={t(m.recentlyCompletedTitle)}
+        data-testid="action-center-recently-completed"
+      >
+        <button
+          aria-expanded={completedExpanded}
+          className="mb-2 flex w-full items-center justify-between gap-2 rounded-md py-0.5 text-left transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          onClick={() => setCompletedExpanded((value) => !value)}
+          type="button"
+        >
+          <span className="flex min-w-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+            <Icon
+              className="shrink-0 text-(--app-status-success-text)"
+              icon={Tick02Icon}
+              size={13}
+            />
+            <span className="truncate">{t(m.recentlyCompletedTitle)}</span>
+            <span className="font-normal tracking-normal normal-case text-app-subtle">
+              · {t(m.recentlyCompletedHint)}
+            </span>
+          </span>
+          <span className="flex shrink-0 items-center gap-1 text-2xs font-medium text-app-subtle tabular-nums">
+            <span>{effectiveRecentlyCompleted.length}</span>
+            <Icon
+              className={`size-3.5 transition-transform ${completedExpanded ? "" : "-rotate-90"}`}
+              icon={ArrowDown01Icon}
+              size={14}
+            />
+          </span>
+        </button>
+        {completedExpanded ? (
+          <ul className="space-y-2">
+            {[...effectiveRecentlyCompleted].reverse().map((task) => {
+              const originRoom = roomsById.get(task.originRoomId);
+              const originRoomName = originRoom
+                ? roomDisplayName(originRoom)
+                : undefined;
+              const ago = workingDuration(task.completedAt, workingClock.now);
+              return (
+                <li
+                  className="rounded-xl border border-(--app-status-success-border)/70 bg-(--app-status-success-surface)/40 p-2.5"
+                  key={task.taskId}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-xs font-medium text-foreground">
+                          {task.title}
+                        </span>
+                        {task.assigneeName ? (
+                          <StatusPill tone="neutral">
+                            {task.assigneeName}
+                          </StatusPill>
+                        ) : null}
+                      </div>
+                      <p className="mt-0.5 truncate text-2xs text-app-muted">
+                        {ago
+                          ? t(m.recentlyCompletedAgo, { duration: ago.short })
+                          : t(m.recentlyCompletedJustNow)}
+                        {originRoomName
+                          ? ` · ${t(m.originRoomLabel, { name: originRoomName })}`
+                          : ""}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Link
+                        aria-label={t(m.openRoomAria, {
+                          name: originRoomName ?? task.originRoomId,
+                        })}
+                        className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-card px-2.5 text-xs font-medium text-app-muted transition-colors hover:bg-app-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10"
+                        onClick={handleRoomJump}
+                        to={`/t/${encodeURIComponent(tenantId)}/rooms/${encodeURIComponent(task.originRoomId)}/chat`}
+                      >
+                        <span>{t(m.openRoom)}</span>
+                      </Link>
+                      <Link
+                        className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-lg border border-border bg-app-surface-soft px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-app-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-10"
+                        onClick={handleRoomJump}
+                        to={`/t/${encodeURIComponent(tenantId)}/work-items/${encodeURIComponent(task.workItemId)}`}
+                      >
+                        <span>{t(m.openTaskDetails)}</span>
+                        <Icon icon={ArrowRight01Icon} size={12} />
+                      </Link>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        ) : null}
       </section>
     ) : null;
 
@@ -1367,10 +1407,19 @@ export function ActionCenterDrawer({
           ) : null}
 
           {activeTab === "running" ? (
-            backgroundTasksSection || activeRunsSection ? (
+            backgroundTasksSection ||
+            activeRunsSection ||
+            recentlyCompletedSection ? (
               <div className="space-y-5">
+                {!backgroundTasksSection && !activeRunsSection ? (
+                  <CalmEmptyState
+                    description={t(m.emptyRunningDescription)}
+                    title={t(m.emptyRunningTitle)}
+                  />
+                ) : null}
                 {backgroundTasksSection}
                 {activeRunsSection}
+                {recentlyCompletedSection}
               </div>
             ) : (
               <CalmEmptyState

@@ -4,6 +4,7 @@ import {
   Add01Icon,
   AlertCircleIcon,
   ArrowDown01Icon,
+  ArrowRight01Icon,
   Cancel01Icon,
   DragDropVerticalIcon,
   PinIcon,
@@ -11,7 +12,7 @@ import {
   SidebarLeftIcon,
   TickDouble02Icon,
 } from "@hugeicons/core-free-icons";
-import { QueryClientContext, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   type CSSProperties,
   type DragEvent,
@@ -21,7 +22,6 @@ import {
   Suspense,
   type ReactNode,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -30,6 +30,7 @@ import {
 import { Link, useNavigate } from "react-router";
 
 import { useTheme } from "@/app/theme";
+import type { ActionMenuItem } from "@/components/ui/action-menu";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Spinner } from "@/components/ui/spinner";
@@ -40,7 +41,6 @@ import { surprisePath } from "./surprise-room";
 import { whoIsAwakePath } from "./who-is-awake";
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
 import { myRulesQueryOptions } from "@/features/settings/my-rules-queries";
-import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
 import { useT } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
@@ -69,29 +69,25 @@ import {
 } from "./members/agent-avatar";
 import { RoomAvatar } from "./members/room-avatar";
 import { spokenRoomFace } from "./members/room-spoken-face";
+import type { ActionCenterTab } from "./action-center/action-center-summary";
+import { useRecentlyCompletedTasks } from "./action-center/use-recently-completed-tasks";
 import { QuietRemindersControl } from "./another-me-quiet-control";
 import { useAnotherMeQuiet } from "./another-me-quiet";
-import { roomBackgroundTasksQueryKey } from "./chat/use-room-background-tasks";
 import { PocketNoteLauncher } from "./pocket-notes/pocket-note-launcher";
 import {
   draftStorageEntries,
   roomsWithDrafts,
   subscribeRoomComposerDrafts,
 } from "./room-drafts";
-import { tenantRoomActivityQueryKey } from "./room-queries";
 import {
   groupRunningTasksByRoom,
   type TenantRunningTask,
 } from "./use-room-activity";
 import { RoomRunningTasksBadge, WorkingNowStrip } from "./working-now-strip";
 import {
-  buildRoomDisplayNameMap,
-  nextRecentlyCompletedTasks,
   RECENTLY_COMPLETED_TTL_MS,
   trackRunsYouStarted,
-  workingNowRooms,
   type FinishedRun,
-  type RecentlyCompletedTask,
   type RunYouStarted,
 } from "./working-now";
 import { RecordingEntry } from "./voice-control/recording-entry";
@@ -186,7 +182,6 @@ function useDraftRoomIds(
 }
 
 const EMPTY_RUNNING_TASKS: readonly TenantRunningTask[] = [];
-const EMPTY_RECENTLY_COMPLETED: readonly RecentlyCompletedTask[] = [];
 
 export function RoomSecondaryNavigation({
   accountId,
@@ -195,14 +190,16 @@ export function RoomSecondaryNavigation({
   actorId,
   anotherMeRoomId,
   navigationStatus,
+  needsYouCount = 0,
   onCloseMobile,
   onCollapse,
   onCreateRoom,
+  onOpenActionCenter,
   onOpenJump,
   onOpenSearch,
-  pendingConfirmCount = 0,
   rooms,
   failedRoomIds = [],
+  runningCount,
   runningRoomIds = [],
   runningTasks = EMPTY_RUNNING_TASKS,
   runningTasksByRoom,
@@ -217,26 +214,28 @@ export function RoomSecondaryNavigation({
   actorId?: string;
   anotherMeRoomId?: string;
   navigationStatus?: ReactNode;
+  /** Unified deduplicated Action Center Needs You count. */
+  needsYouCount?: number;
   onCloseMobile: () => void;
   /**
    * Given on the desktop app: the header carries the module title and a
-   * collapse control, and Search moves into the list.
+   * collapse control.
    */
   onCollapse?: () => void;
   onCreateRoom: () => void;
+  onOpenActionCenter?: (tab?: ActionCenterTab) => void;
   onOpenJump?: () => void;
   onOpenSearch?: () => void;
-  /** Count of pending decisions/approvals needing Human confirmation. */
-  pendingConfirmCount?: number;
   rooms: TeamHubRoomListItem[];
   failedRoomIds?: readonly string[];
+  /** Unified deduplicated Action Center Running count. */
+  runningCount?: number;
   runningRoomIds?: readonly string[];
   runningTasks?: readonly TenantRunningTask[];
   runningTasksByRoom?: ReadonlyMap<string, readonly TenantRunningTask[]>;
   tenant: TeamHubTenant;
 }) {
   const { client } = useTeamHubRuntime();
-  const queryClient = useContext(QueryClientContext);
   const t = useT();
   const searchTitle = t(roomListMessages.searchShortcut, {
     shortcut: searchShortcutLabel(),
@@ -313,158 +312,36 @@ export function RoomSecondaryNavigation({
     () => runningTasksByRoom ?? groupRunningTasksByRoom(runningTasks),
     [runningTasks, runningTasksByRoom],
   );
-  const roomNamesById = useMemo(() => buildRoomDisplayNameMap(rooms), [rooms]);
-  const [completedState, setCompletedState] = useState<{
-    items: RecentlyCompletedTask[];
-    tenantId: string;
-  }>(() => ({ items: [], tenantId: tenant.id }));
-  const prevRunningTasksRef = useRef<{
-    tasks: readonly TenantRunningTask[];
-    tenantId: string;
-  }>({ tasks: runningTasks, tenantId: tenant.id });
-  const dismissedCompletedRef = useRef<{
-    ids: Set<string>;
-    tenantId: string;
-  }>({ ids: new Set(), tenantId: tenant.id });
-  const [cancelingTaskIds, setCancelingTaskIds] = useState<Set<string>>(
-    () => new Set(),
-  );
-  const [cancelErrorState, setCancelErrorState] = useState<{
-    message: string | null;
-    tenantId: string;
-  }>(() => ({ message: null, tenantId: tenant.id }));
-  const recentlyCompleted =
-    completedState.tenantId === tenant.id
-      ? completedState.items
-      : EMPTY_RECENTLY_COMPLETED;
-  const cancelTaskError =
-    cancelErrorState.tenantId === tenant.id ? cancelErrorState.message : null;
+  const recentlyCompleted = useRecentlyCompletedTasks({
+    activityHealthy,
+    runningTasks,
+    tenantId: tenant.id,
+    ttlMs: RECENTLY_COMPLETED_TTL_MS,
+  });
 
-  useEffect(() => {
-    if (dismissedCompletedRef.current.tenantId !== tenant.id) {
-      dismissedCompletedRef.current = { ids: new Set(), tenantId: tenant.id };
-    }
-    if (prevRunningTasksRef.current.tenantId !== tenant.id) {
-      prevRunningTasksRef.current = {
-        tasks: runningTasks,
-        tenantId: tenant.id,
-      };
-      return;
-    }
-    if (!activityHealthy) return;
-    const previousTasks = prevRunningTasksRef.current.tasks;
-    prevRunningTasksRef.current = { tasks: runningTasks, tenantId: tenant.id };
-    const nowMs = Date.now();
-    const dismissedIds = dismissedCompletedRef.current.ids;
-    setCompletedState((current) => {
-      const priorItems = current.tenantId === tenant.id ? current.items : [];
-      const nextItems = nextRecentlyCompletedTasks({
-        currentTasks: runningTasks,
-        dismissedIds,
-        now: nowMs,
-        previousCompleted: priorItems,
-        previousTasks,
-      });
-      if (
-        current.tenantId === tenant.id &&
-        sameCompletedTasks(priorItems, nextItems)
-      ) {
-        return current;
-      }
-      return { items: nextItems, tenantId: tenant.id };
-    });
-  }, [activityHealthy, runningTasks, tenant.id]);
-
-  useEffect(() => {
-    if (recentlyCompleted.length === 0) return;
-    const earliestExpiry = recentlyCompleted.reduce(
-      (min, item) =>
-        Math.min(min, item.completedAt + RECENTLY_COMPLETED_TTL_MS),
-      Infinity,
-    );
-    const delay = Math.max(50, earliestExpiry - Date.now());
-    const timer = window.setTimeout(() => {
-      const currentNow = Date.now();
-      setCompletedState((current) => {
-        if (current.tenantId !== tenant.id) return current;
-        const kept = current.items.filter(
-          (item) => currentNow - item.completedAt < RECENTLY_COMPLETED_TTL_MS,
-        );
-        return kept.length === current.items.length
-          ? current
-          : { items: kept, tenantId: tenant.id };
-      });
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [recentlyCompleted, tenant.id]);
-
-  function handleDismissCompleted(taskId: string) {
-    if (dismissedCompletedRef.current.tenantId !== tenant.id) {
-      dismissedCompletedRef.current = { ids: new Set(), tenantId: tenant.id };
-    }
-    dismissedCompletedRef.current.ids.add(taskId);
-    setCompletedState((current) =>
-      current.tenantId !== tenant.id
-        ? current
-        : {
-            items: current.items.filter((item) => item.taskId !== taskId),
-            tenantId: tenant.id,
-          },
-    );
+  function handleDismissFinished(roomId: string) {
+    setRunsYouStarted((current) => ({
+      ...current,
+      finished: current.finished.filter((run) => run.roomId !== roomId),
+    }));
   }
 
-  async function handleCancelBackgroundTask(task: TenantRunningTask) {
-    if (
-      typeof client.api?.POST !== "function" ||
-      cancelingTaskIds.has(task.task_id)
-    ) {
-      return;
+  const effectiveRunningCount = useMemo(() => {
+    if (runningCount !== undefined) return runningCount;
+    const taskCoveredRoomIds = new Set<string>();
+    for (const task of runningTasks) {
+      if (task.origin_room_id) taskCoveredRoomIds.add(task.origin_room_id);
+      if (task.assignee_room_id) taskCoveredRoomIds.add(task.assignee_room_id);
     }
-    setCancelErrorState({ message: null, tenantId: tenant.id });
-    if (dismissedCompletedRef.current.tenantId !== tenant.id) {
-      dismissedCompletedRef.current = { ids: new Set(), tenantId: tenant.id };
-    }
-    dismissedCompletedRef.current.ids.add(task.task_id);
-    setCancelingTaskIds((current) => {
-      const next = new Set(current);
-      next.add(task.task_id);
-      return next;
-    });
-    try {
-      await teamHubData(
-        client.api.POST("/v0/rooms/{roomId}/background-tasks/{taskId}/cancel", {
-          params: {
-            path: { roomId: task.origin_room_id, taskId: task.task_id },
-          },
-        }),
-      );
-      if (queryClient) {
-        await Promise.all([
-          queryClient.invalidateQueries({
-            queryKey: tenantRoomActivityQueryKey(tenant.id),
-          }),
-          queryClient.invalidateQueries({
-            queryKey: roomBackgroundTasksQueryKey(
-              tenant.id,
-              task.origin_room_id,
-            ),
-          }),
-        ]);
+    const runningSet = new Set(runningRoomIds);
+    let extraRooms = 0;
+    for (const room of rooms) {
+      if (runningSet.has(room.id) && !taskCoveredRoomIds.has(room.id)) {
+        extraRooms += 1;
       }
-    } catch {
-      dismissedCompletedRef.current.ids.delete(task.task_id);
-      setCancelErrorState({
-        message: t(roomListMessages.pulseStopTaskFailed),
-        tenantId: tenant.id,
-      });
-    } finally {
-      setCancelingTaskIds((current) => {
-        const next = new Set(current);
-        next.delete(task.task_id);
-        return next;
-      });
     }
-  }
+    return runningTasks.length + extraRooms;
+  }, [rooms, runningCount, runningRoomIds, runningTasks]);
 
   const clockIds = useMemo(
     () => [...runningRoomIds, ...runningTasks.map((task) => task.task_id)],
@@ -473,13 +350,6 @@ export function RoomSecondaryNavigation({
   const workingClock = useWorkingClock(clockIds);
   const durationFor = (roomId: string) =>
     workingDuration(workingClock.since[roomId], workingClock.now);
-  const waitingApprovalCount = runningTasks.filter(
-    (task) => task.status === "waiting_for_approval",
-  ).length;
-  const effectivePendingConfirmCount = Math.max(
-    pendingConfirmCount,
-    waitingApprovalCount,
-  );
   const catchUpCount = beginCatchUp(rooms).rooms.length;
   const storedCatchUp = accountId
     ? readCatchUpWalk(accountId, tenant.id)
@@ -812,22 +682,35 @@ export function RoomSecondaryNavigation({
     });
   }
 
-  const searchButton = (
-    <button
-      aria-keyshortcuts="Control+k Meta+k"
-      aria-label={t(roomListMessages.search)}
-      className="room-secondary-navigation-search flex h-8 w-full min-w-0 shrink items-center justify-between gap-1.5 rounded-lg bg-app-surface px-2.5 text-xs text-app-muted shadow-outline transition-colors duration-150 hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:h-11"
-      onClick={() => {
-        onOpenSearch?.();
+  const overflowMenuItems: ActionMenuItem[] = [
+    {
+      label: t(roomListMessages.jumpAnywhereShortcut, {
+        shortcut: jumpShortcutLabel(),
+      }),
+      onSelect: () => {
         onCloseMobile();
-      }}
-      title={searchTitle}
-      type="button"
-    >
-      <span className="truncate">{t(roomListMessages.searchChats)}</span>
-      <Icon className="shrink-0" icon={Search01Icon} size={14} />
-    </button>
-  );
+        if (onOpenJump) {
+          onOpenJump();
+        } else {
+          void navigate(jumpPath(tenant.id));
+        }
+      },
+    },
+    {
+      label: t(roomListMessages.whoIsAwake),
+      onSelect: () => {
+        onCloseMobile();
+        void navigate(whoIsAwakePath(tenant.id));
+      },
+    },
+    {
+      label: t(roomListMessages.surpriseMe),
+      onSelect: () => {
+        onCloseMobile();
+        void navigate(surprisePath(tenant.id));
+      },
+    },
+  ];
 
   return (
     <nav
@@ -858,7 +741,11 @@ export function RoomSecondaryNavigation({
               anotherMeRoomId={anotherMeRoomId}
               tenantId={tenant.id}
             />
-            <RoomListCopyMenu rooms={orderedShownChats} tenantId={tenant.id} />
+            <RoomListCopyMenu
+              extraItems={overflowMenuItems}
+              rooms={orderedShownChats}
+              tenantId={tenant.id}
+            />
           </div>
           <button
             data-voice-close
@@ -888,7 +775,11 @@ export function RoomSecondaryNavigation({
             anotherMeRoomId={anotherMeRoomId}
             tenantId={tenant.id}
           />
-          <RoomListCopyMenu rooms={orderedShownChats} tenantId={tenant.id} />
+          <RoomListCopyMenu
+            extraItems={overflowMenuItems}
+            rooms={orderedShownChats}
+            tenantId={tenant.id}
+          />
           <button
             aria-keyshortcuts="Control+k Meta+k"
             aria-label={t(roomListMessages.search)}
@@ -945,127 +836,47 @@ export function RoomSecondaryNavigation({
         className="room-secondary-navigation-list workspace-scrollbar flex-1 space-y-2 overflow-y-auto pb-1 pt-1.5"
         ref={listRef}
       >
-        <div className="flex flex-col gap-1.5">
-          {onCollapse ? searchButton : null}
-          <div
-            aria-label={t(roomListMessages.roomShortcuts)}
-            className="flex min-h-8 items-center gap-0.5 rounded-lg bg-app-hover p-0.5"
-            role="group"
-          >
-            <Link
-              aria-keyshortcuts="Control+j Meta+j"
-              aria-label={t(roomListMessages.jumpAnywhere)}
-              className="flex min-h-8 min-w-0 flex-auto items-center justify-center gap-1 rounded-md px-1 text-[11px] text-app-muted transition-colors hover:bg-app-surface hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
-              onClick={(event) => {
-                onCloseMobile();
-                if (
-                  !onOpenJump ||
-                  event.button !== 0 ||
-                  event.metaKey ||
-                  event.ctrlKey ||
-                  event.shiftKey ||
-                  event.altKey
-                ) {
-                  return;
-                }
-                event.preventDefault();
-                onOpenJump();
-              }}
-              title={t(roomListMessages.jumpAnywhereShortcut, {
-                shortcut: jumpShortcutLabel(),
-              })}
-              to={jumpPath(tenant.id)}
-            >
-              <span className="truncate whitespace-nowrap">
-                {t(roomListMessages.jump)}
-              </span>
-              <span
-                aria-hidden="true"
-                className="hidden shrink-0 text-2xs text-app-subtle md:inline"
-              >
-                {jumpShortcutLabel()}
-              </span>
-            </Link>
-            <span
-              aria-hidden="true"
-              className="h-3 w-px shrink-0 bg-border/60"
-            />
-            <Link
-              aria-label={t(roomListMessages.whoIsAwake)}
-              className="flex min-h-8 min-w-0 flex-auto items-center justify-center rounded-md px-1 text-[11px] text-app-muted transition-colors hover:bg-app-surface hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
-              onClick={onCloseMobile}
-              title={t(roomListMessages.whoIsAwake)}
-              to={whoIsAwakePath(tenant.id)}
-            >
-              <span className="truncate whitespace-nowrap">
-                {t(roomListMessages.awake)}
-              </span>
-            </Link>
-            <span
-              aria-hidden="true"
-              className="h-3 w-px shrink-0 bg-border/60"
-            />
-            <Link
-              aria-label={t(roomListMessages.surpriseMe)}
-              className="flex min-h-8 min-w-0 flex-auto items-center justify-center rounded-md px-1 text-[11px] text-app-muted transition-colors hover:bg-app-surface hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring min-[360px]:px-1.5"
-              onClick={onCloseMobile}
-              title={t(roomListMessages.surpriseMe)}
-              to={surprisePath(tenant.id)}
-            >
-              <span className="truncate whitespace-nowrap">
-                {t(roomListMessages.surprise)}
-              </span>
-            </Link>
-          </div>
-        </div>
-        {!showingAwayRecap && catchUpAction ? (
-          <Link
-            aria-label={catchUpAction.ariaLabel}
-            className="flex items-center justify-between rounded-lg bg-app-hover px-2.5 py-1.5 text-xs font-medium text-app-ink hover:bg-app-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={catchUpAction.onClick}
-            to={`/t/${tenant.id}/rooms/catch-up`}
-          >
-            {catchUpAction.label}
-            <span className="text-xs text-app-muted tabular-nums">
-              {catchUpAction.count}
-            </span>
-          </Link>
-        ) : null}
         <WorkingNowStrip
-          cancelingTaskIds={cancelingTaskIds}
-          cancelError={cancelTaskError}
-          clockNow={workingClock.now}
-          clockSince={workingClock.since}
           finished={runsYouStarted.finished}
-          onCancelTask={
-            typeof client.api?.POST === "function"
-              ? handleCancelBackgroundTask
-              : undefined
-          }
-          onDismissCompleted={handleDismissCompleted}
+          needsYouCount={needsYouCount}
+          onDismissCompleted={recentlyCompleted.dismissTask}
+          onDismissFinished={handleDismissFinished}
           onNavigate={onCloseMobile}
-          pendingConfirmCount={effectivePendingConfirmCount}
-          recentlyCompleted={recentlyCompleted}
-          roomNamesById={roomNamesById}
-          rooms={workingNowRooms(rooms, runningRoomIds, activeRoomId)}
-          runningTasks={runningTasks}
+          onOpenActionCenter={onOpenActionCenter}
+          recentlyCompleted={recentlyCompleted.items}
+          runningCount={effectiveRunningCount}
           tenantId={tenant.id}
         />
         {/* While the list loads only its skeleton shows; the card and list
             land together once everything has settled. */}
         {navigationStatus ?? (
           <>
-            <AwayRecapCard
-              accountId={accountId}
-              activeRoomId={activeRoomId}
-              catchUp={catchUpAction}
-              dismissedAt={awayRecapDismissedAt}
-              key={recapScopeKey}
-              onDismiss={dismissAwayRecap}
-              onNavigate={completeNavigation}
-              rooms={rooms}
-              tenantId={tenant.id}
-            />
+            {showingAwayRecap ? (
+              <AwayRecapCard
+                accountId={accountId}
+                activeRoomId={activeRoomId}
+                catchUp={catchUpAction}
+                dismissedAt={awayRecapDismissedAt}
+                key={recapScopeKey}
+                onDismiss={dismissAwayRecap}
+                rooms={rooms}
+                tenantId={tenant.id}
+              />
+            ) : catchUpAction ? (
+              <Link
+                aria-label={catchUpAction.ariaLabel}
+                className="flex min-h-8 items-center justify-between gap-2 rounded-lg bg-app-hover px-2.5 py-1.5 text-xs font-medium text-app-ink transition-colors hover:bg-app-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                data-testid="catch-up-strip"
+                onClick={catchUpAction.onClick}
+                to={`/t/${tenant.id}/rooms/catch-up`}
+              >
+                <span className="truncate">{catchUpAction.label}</span>
+                <span className="inline-flex shrink-0 items-center gap-1 text-xs text-app-muted tabular-nums">
+                  <span>{catchUpAction.count}</span>
+                  <Icon icon={ArrowRight01Icon} size={13} />
+                </span>
+              </Link>
+            ) : null}
             {visibleAnotherMeRoom ? (
               <AnotherMeCard
                 accountId={accountId}
@@ -2295,18 +2106,6 @@ function RoomRowStatus({
         </span>
       ) : null}
     </span>
-  );
-}
-
-function sameCompletedTasks(
-  current: readonly RecentlyCompletedTask[],
-  next: readonly RecentlyCompletedTask[],
-) {
-  if (current.length !== next.length) return false;
-  return current.every(
-    (item, index) =>
-      item.taskId === next[index]?.taskId &&
-      item.completedAt === next[index]?.completedAt,
   );
 }
 
