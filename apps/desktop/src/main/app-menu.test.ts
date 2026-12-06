@@ -559,4 +559,82 @@ describe("AppMenuModule", () => {
     cancelItem?.click?.(undefined as never, undefined, undefined as never);
     expect(cancelUpdateWait).toHaveBeenCalledOnce();
   });
+
+  it("skips rebuilding macOS application menu across repeated bundle downloading progress events", async () => {
+    const setMenu = vi.fn();
+    let bundleState:
+      | { readonly kind: "idle" }
+      | {
+          readonly kind: "downloading";
+          readonly version: string;
+          readonly changedModules: readonly ("web" | "backend")[];
+          readonly bytesDownloaded: number;
+          readonly bytesTotal: number;
+        }
+      | {
+          readonly kind: "staged";
+          readonly version: string;
+          readonly changedModules: readonly ("web" | "backend")[];
+        } = { kind: "idle" };
+    const bus = new EventBus();
+    const menuModule = new AppMenuModule({
+      platform: "darwin",
+      setMenu,
+      quit: vi.fn(),
+    });
+    const host = testHost(
+      [
+        stubModule("Config"),
+        new LanguageModule({ systemLanguages: () => ["en-US"] }),
+        {
+          ...stubModule("Updater"),
+          state: () => ({ kind: "idle" }),
+          check: vi.fn(),
+          install: vi.fn(),
+        } as never,
+        {
+          ...stubModule("BundleUpdater"),
+          state: () => bundleState,
+          lastCheckSucceeded: () => true,
+        } as never,
+        { ...stubModule("QuickNote"), show: vi.fn() } as never,
+        { ...stubModule("MobileCompanion"), show: vi.fn() } as never,
+        {
+          ...stubModule("Diagnostics"),
+          uploadUrl: () => undefined,
+          openLogs: vi.fn(),
+          save: vi.fn(),
+        } as never,
+        menuModule,
+      ],
+      {},
+      bus,
+    );
+
+    await host.start();
+    setMenu.mockClear();
+
+    for (let i = 0; i < 500; i += 1) {
+      bundleState = {
+        kind: "downloading",
+        version: "0.2.40",
+        changedModules: ["web"],
+        bytesDownloaded: (i + 1) * 16_384,
+        bytesTotal: 500 * 16_384,
+      };
+      bus.emit("bundle.update_changed", "downloading");
+    }
+    expect(setMenu).toHaveBeenCalledTimes(1);
+
+    // Changing kind/label triggers a rebuild again.
+    bundleState = {
+      kind: "staged",
+      version: "0.2.40",
+      changedModules: ["web"],
+    };
+    bus.emit("bundle.update_changed", "staged");
+    expect(setMenu).toHaveBeenCalledTimes(2);
+
+    await host.stop("quit");
+  });
 });

@@ -423,7 +423,7 @@ describe("HerdrCoreWorktreeService", () => {
       expect(createRes.ok).toBe(false);
       if (!createRes.ok) expect(createRes.code).toBe("INVALID_PATH");
 
-      const treeRes = winService.inspectTree(badWinPath);
+      const treeRes = await winService.inspectTree(badWinPath);
       expect(treeRes.ok).toBe(false);
       if (!treeRes.ok) expect(treeRes.code).toBe("INVALID_PATH");
 

@@ -1,7 +1,11 @@
+import { symlinkSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { stubModule, tempDirectory, testHost } from "../test-support.js";
 import { ScreenRecallModule } from "./module.js";
+import { RecallStore } from "./recall-store.js";
 import {
   LocalOnlySecurityError,
   type ActiveWindowInfo,
@@ -197,5 +201,86 @@ describe("ScreenRecallModule", () => {
     expect(recall.getSnapshot().paused).toBe(true);
 
     await host.stop("quit");
+  });
+
+  it("defers disk index loading out of constructor and skips loading records.ndjson on default-OFF start while preserving symlink checks", async () => {
+    const dataDir = tempDirectory();
+    const seedStore = new RecallStore({ dataDir });
+    seedStore.insertRecord({
+      id: "rec-deferred-1",
+      captured_at: "2026-12-01T14:00:00.000Z",
+      app_name: "Arc",
+      window_title: "Deferred Load Test",
+      summary: "Deferred index entry",
+      extracted_text: "deferred token verification",
+      visual_tags: ["perf"],
+      dominant_colors: ["blue"],
+      urls: [],
+      frame_hash: "h1",
+      raw_frame_path: null,
+      raw_frame_purged_at: null,
+      capture_reason: "manual",
+    });
+
+    const deferredStore = new RecallStore({ dataDir, deferLoad: true });
+    expect(deferredStore.isMetaLoaded()).toBe(false);
+    expect(deferredStore.isRecordsLoaded()).toBe(false);
+    await deferredStore.loadMetaAsync();
+    expect(deferredStore.isMetaLoaded()).toBe(true);
+    expect(deferredStore.isRecordsLoaded()).toBe(false);
+    await deferredStore.loadRecordsAsync();
+    expect(deferredStore.isRecordsLoaded()).toBe(true);
+    expect(deferredStore.search({ query: "deferred" }).items).toHaveLength(1);
+
+    // Module orders itself after WindowManager and hydrates persisted records lazily.
+    const startOrder: string[] = [];
+    const recall = new ScreenRecallModule({ dataDir });
+    expect(recall.startAfter).toContain("WindowManager");
+    const host = testHost([
+      stubModule("Config"),
+      {
+        name: "WindowManager",
+        dependsOn: ["Config"],
+        start: async () => {
+          startOrder.push("WindowManager");
+        },
+        stop: async () => {},
+      },
+      {
+        name: "Observer",
+        dependsOn: ["ScreenRecall"],
+        start: async () => {
+          startOrder.push("AfterScreenRecall");
+        },
+        stop: async () => {},
+      },
+      recall,
+    ]);
+    await host.start();
+    expect(startOrder).toEqual(["WindowManager", "AfterScreenRecall"]);
+    expect(recall.search({ query: "deferred" }).items).toHaveLength(1);
+    await host.stop("quit");
+
+    if (process.platform !== "win32") {
+      const symlinkDataDir = tempDirectory();
+      const outside = path.join(tempDirectory(), "outside-meta.json");
+      writeFileSync(
+        outside,
+        JSON.stringify({
+          version: 1,
+          config: { enabled: true },
+          paused: false,
+          pausedUntilMs: null,
+          stats: {},
+        }),
+      );
+      symlinkSync(outside, path.join(symlinkDataDir, "meta.json"));
+      const symStore = new RecallStore({
+        dataDir: symlinkDataDir,
+        deferLoad: true,
+      });
+      await symStore.loadMetaAsync();
+      expect(symStore.config().enabled).toBe(false);
+    }
   });
 });

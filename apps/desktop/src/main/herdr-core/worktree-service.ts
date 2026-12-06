@@ -1540,16 +1540,16 @@ export class HerdrCoreWorktreeService implements HerdrCoreWorktreePort {
     };
   }
 
-  inspectTree(
+  async inspectTree(
     targetPath: string,
     relPath?: string | null,
     queryFilter?: string | null,
-  ): WorktreeServiceResult<WorktreeTreeResponse> {
+  ): Promise<WorktreeServiceResult<WorktreeTreeResponse>> {
     const validated = this.#validateInspectableRoot(targetPath);
     if (!validated.ok) return validated;
 
     const wsRoot = this.#toWorkspaceRoot(validated.rootReal);
-    const res = listWorkspaceTree(wsRoot, relPath, queryFilter);
+    const res = await listWorkspaceTree(wsRoot, relPath, queryFilter);
     if (!res.ok) {
       return {
         ok: false,

@@ -1,15 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  closeSync,
-  type Dirent,
-  lstatSync,
-  openSync,
-  readdirSync,
-  readSync,
-  realpathSync,
-  statSync,
-} from "node:fs";
+import { type Dirent, realpathSync } from "node:fs";
+import * as fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -427,6 +419,73 @@ export function resolveConfinedTarget(
   return { ok: true, relPath: norm.relPath, absPath, realPath };
 }
 
+export async function resolveConfinedTargetAsync(
+  rootReal: string,
+  rawRelPath: string | null | undefined,
+): Promise<
+  | {
+      readonly ok: true;
+      readonly relPath: string;
+      readonly absPath: string;
+      readonly realPath: string;
+    }
+  | WorkspaceInspectError
+> {
+  const norm = normalizeWorkspaceRelPath(rawRelPath);
+  if (!norm.ok) return norm;
+  const absPath =
+    norm.relPath === "" ? rootReal : path.join(rootReal, norm.relPath);
+  if (!isInsideRoot(rootReal, path.resolve(absPath))) {
+    return {
+      ok: false,
+      status: 403,
+      code: "PATH_OUTSIDE_WORKSPACE",
+      message: "Target path resolves outside the workspace root.",
+    };
+  }
+  let realPath: string;
+  try {
+    realPath = await fsp.realpath(absPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return {
+        ok: false,
+        status: 404,
+        code: "NOT_FOUND",
+        message: "Target path was not found in workspace.",
+      };
+    }
+    return {
+      ok: false,
+      status: 403,
+      code: "PATH_OUTSIDE_WORKSPACE",
+      message: "Unable to verify target path confinement.",
+    };
+  }
+  if (!isInsideRoot(rootReal, realPath)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "PATH_OUTSIDE_WORKSPACE",
+      message: "Symlink resolves outside the workspace root.",
+    };
+  }
+  const relFromRoot = path
+    .relative(rootReal, realPath)
+    .split(path.sep)
+    .join("/");
+  if (hasGitInternalSegment(relFromRoot)) {
+    return {
+      ok: false,
+      status: 403,
+      code: "FORBIDDEN_PATH",
+      message: "Git internal metadata cannot be accessed directly.",
+    };
+  }
+  return { ok: true, relPath: norm.relPath, absPath, realPath };
+}
+
 function inferLanguage(filename: string): string {
   const lower = filename.toLowerCase();
   if (lower === "dockerfile") return "dockerfile";
@@ -617,7 +676,7 @@ async function resolveGitTopLevel(
   const top = res.stdout.trim();
   if (!top) return undefined;
   try {
-    return realpathSync(top);
+    return await fsp.realpath(top);
   } catch {
     return undefined;
   }
@@ -857,8 +916,8 @@ export async function discoverWorkspaceRoots(options: {
     }
     let candidateReal: string;
     try {
-      candidateReal = realpathSync(rawPath);
-      if (!statSync(candidateReal).isDirectory()) continue;
+      candidateReal = await fsp.realpath(rawPath);
+      if (!(await fsp.stat(candidateReal)).isDirectory()) continue;
     } catch {
       continue;
     }
@@ -1127,11 +1186,11 @@ export async function summarizeWorkspace(
   };
 }
 
-export function listWorkspaceTree(
+export async function listWorkspaceTree(
   ws: ResolvedWorkspaceRoot,
   relPath: string | null | undefined,
   queryFilter: string | null | undefined,
-): WorkspaceInspectResult<WorkspaceTreeResponse> {
+): Promise<WorkspaceInspectResult<WorkspaceTreeResponse>> {
   if (hasSensitiveDirectorySegment(ws.rootReal)) {
     return {
       ok: false,
@@ -1141,12 +1200,12 @@ export function listWorkspaceTree(
         "Sensitive credential directories cannot be listed over companion gateway.",
     };
   }
-  const resolved = resolveConfinedTarget(ws.rootReal, relPath);
+  const resolved = await resolveConfinedTargetAsync(ws.rootReal, relPath);
   if (!resolved.ok) return resolved;
 
-  let st: ReturnType<typeof statSync>;
+  let st: Awaited<ReturnType<typeof fsp.stat>>;
   try {
-    st = statSync(resolved.realPath);
+    st = await fsp.stat(resolved.realPath);
   } catch {
     return {
       ok: false,
@@ -1194,7 +1253,7 @@ export function listWorkspaceTree(
       visitedDirs += 1;
       let dirents: Dirent[];
       try {
-        dirents = readdirSync(cur.absDir, { withFileTypes: true });
+        dirents = await fsp.readdir(cur.absDir, { withFileTypes: true });
       } catch {
         continue;
       }
@@ -1209,16 +1268,16 @@ export function listWorkspaceTree(
         let targetRel = entryRel;
         let dirReal = "";
         try {
-          const lst = lstatSync(entryAbs);
+          const lst = await fsp.lstat(entryAbs);
           if (lst.isSymbolicLink()) {
-            const targetReal = realpathSync(entryAbs);
+            const targetReal = await fsp.realpath(entryAbs);
             if (!isInsideRoot(ws.rootReal, targetReal)) continue;
             targetRel = path
               .relative(ws.rootReal, targetReal)
               .split(path.sep)
               .join("/");
             if (hasGitInternalSegment(targetRel)) continue;
-            const tst = statSync(targetReal);
+            const tst = await fsp.stat(targetReal);
             if (tst.isDirectory()) {
               kind = "dir";
               dirReal = targetReal;
@@ -1231,7 +1290,7 @@ export function listWorkspaceTree(
             modifiedAt = tst.mtime.toISOString();
           } else if (lst.isDirectory()) {
             kind = "dir";
-            dirReal = realpathSync(entryAbs);
+            dirReal = await fsp.realpath(entryAbs);
             modifiedAt = lst.mtime.toISOString();
           } else if (lst.isFile()) {
             kind = "file";
@@ -1281,7 +1340,7 @@ export function listWorkspaceTree(
   } else {
     let dirents: Dirent[];
     try {
-      dirents = readdirSync(resolved.realPath, { withFileTypes: true });
+      dirents = await fsp.readdir(resolved.realPath, { withFileTypes: true });
     } catch {
       return {
         ok: false,
@@ -1303,17 +1362,17 @@ export function listWorkspaceTree(
       let targetRel = entryRel;
 
       try {
-        const lst = lstatSync(entryAbs);
+        const lst = await fsp.lstat(entryAbs);
         if (lst.isSymbolicLink()) {
           // Hide symlinks that escape the workspace root or point into .git metadata.
-          const targetReal = realpathSync(entryAbs);
+          const targetReal = await fsp.realpath(entryAbs);
           if (!isInsideRoot(ws.rootReal, targetReal)) continue;
           targetRel = path
             .relative(ws.rootReal, targetReal)
             .split(path.sep)
             .join("/");
           if (hasGitInternalSegment(targetRel)) continue;
-          const tst = statSync(targetReal);
+          const tst = await fsp.stat(targetReal);
           if (tst.isDirectory()) {
             kind = "dir";
           } else if (tst.isFile()) {
@@ -1380,11 +1439,11 @@ export function listWorkspaceTree(
   };
 }
 
-export function readWorkspaceFile(
+export async function readWorkspaceFile(
   ws: ResolvedWorkspaceRoot,
   relPath: string | null | undefined,
   requestedMaxBytes?: number,
-): WorkspaceInspectResult<WorkspaceFileResponse> {
+): Promise<WorkspaceInspectResult<WorkspaceFileResponse>> {
   const norm = normalizeWorkspaceRelPath(relPath);
   if (!norm.ok) return norm;
   if (!norm.relPath) {
@@ -1408,7 +1467,7 @@ export function readWorkspaceFile(
     };
   }
 
-  const resolved = resolveConfinedTarget(ws.rootReal, norm.relPath);
+  const resolved = await resolveConfinedTargetAsync(ws.rootReal, norm.relPath);
   if (!resolved.ok) return resolved;
 
   // Re-check resolved basename in case a non-sensitive symlink points to .env or a private key.
@@ -1426,9 +1485,9 @@ export function readWorkspaceFile(
     };
   }
 
-  let st: ReturnType<typeof statSync>;
+  let st: Awaited<ReturnType<typeof fsp.stat>>;
   try {
-    st = statSync(resolved.realPath);
+    st = await fsp.stat(resolved.realPath);
   } catch {
     return {
       ok: false,
@@ -1457,11 +1516,16 @@ export function readWorkspaceFile(
   const toRead = Math.min(st.size, maxBytes);
   const buf = Buffer.alloc(toRead);
   let bytesRead = 0;
-  let fd: number | undefined;
+  let handle: fsp.FileHandle | undefined;
   try {
-    fd = openSync(resolved.realPath, "r");
+    handle = await fsp.open(resolved.realPath, "r");
     while (bytesRead < toRead) {
-      const n = readSync(fd, buf, bytesRead, toRead - bytesRead, bytesRead);
+      const { bytesRead: n } = await handle.read(
+        buf,
+        bytesRead,
+        toRead - bytesRead,
+        bytesRead,
+      );
       if (n <= 0) break;
       bytesRead += n;
     }
@@ -1473,12 +1537,8 @@ export function readWorkspaceFile(
       message: "Unable to read workspace file.",
     };
   } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore close errors.
-      }
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined);
     }
   }
 
@@ -1775,13 +1835,16 @@ export async function inspectWorkspaceGit(
     const candidateAbs = path.join(ws.rootReal, norm.relPath);
     let existsOnDisk: boolean;
     try {
-      lstatSync(candidateAbs);
+      await fsp.lstat(candidateAbs);
       existsOnDisk = true;
     } catch {
       existsOnDisk = false;
     }
     if (existsOnDisk) {
-      const confined = resolveConfinedTarget(ws.rootReal, norm.relPath);
+      const confined = await resolveConfinedTargetAsync(
+        ws.rootReal,
+        norm.relPath,
+      );
       if (!confined.ok) return confined;
       const relFromRoot = path
         .relative(ws.rootReal, confined.realPath)
@@ -1901,7 +1964,11 @@ export async function inspectWorkspaceGit(
 
   if (diffRelPath && targetChange?.untracked) {
     // Reuse confined file reader for untracked files so symlink/sensitive/binary guards always hold.
-    const fileRes = readWorkspaceFile(ws, diffRelPath, MAX_GIT_DIFF_BYTES);
+    const fileRes = await readWorkspaceFile(
+      ws,
+      diffRelPath,
+      MAX_GIT_DIFF_BYTES,
+    );
     if (!fileRes.ok) return fileRes;
     if (fileRes.data.is_binary) {
       diffText = `Binary untracked file: ${diffRelPath} (${fileRes.data.size_bytes} bytes)`;

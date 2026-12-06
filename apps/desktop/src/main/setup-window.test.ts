@@ -35,6 +35,10 @@ const state = vi.hoisted(() => {
       this.visible = true;
       this.emit("show");
     });
+    readonly hide = vi.fn(() => {
+      this.visible = false;
+      this.emit("hide");
+    });
     readonly focus = vi.fn();
     readonly setBackgroundColor = vi.fn();
     readonly setTitle = vi.fn();
@@ -172,11 +176,16 @@ function setupHost(options: {
     | "reboot_required"
     | "failed";
   piPrewarmer?: BundledPiPrewarmHost;
+  initialServerUrl?: string;
+  signedIn?: () => Promise<boolean>;
 }) {
   const config = new ConfigStore(path.join(tempDirectory(), "config.json"), {
+    ...(options.initialServerUrl
+      ? { serverUrl: options.initialServerUrl }
+      : {}),
     ...(options.initialComputerId
       ? {
-          serverUrl: "http://localhost:3000",
+          serverUrl: options.initialServerUrl ?? "http://localhost:3000",
           computerId: options.initialComputerId,
         }
       : {}),
@@ -266,7 +275,9 @@ function setupHost(options: {
       },
       {
         ...stubModule("Enrollment"),
-        ...({ signedIn: async () => false } as Record<string, unknown>),
+        ...({
+          signedIn: options.signedIn ?? (async () => false),
+        } as Record<string, unknown>),
       },
       {
         ...stubModule("PowerGuard"),
@@ -1137,6 +1148,146 @@ describe("SetupWindowModule", () => {
       expect(enrolled.showMainWindow).toHaveBeenCalledTimes(1);
     } finally {
       await enrolled.host.stop("quit");
+    }
+  });
+
+  it("scopes cookie listening to open visible Setup window and target origin with debounce and single-flight dedup", async () => {
+    vi.useFakeTimers();
+    try {
+      let resolveSignedIn: ((value: boolean) => void) | undefined;
+      const signedIn = vi.fn(
+        () =>
+          new Promise<boolean>((resolve) => {
+            resolveSignedIn = resolve;
+          }),
+      );
+      const { host, setup } = setupHost({
+        initialServerUrl: "https://app.linger.example",
+        show: false,
+        signedIn,
+      });
+
+      await host.start();
+      try {
+        // Setup window has never opened: no cookie listener registered and no /v0/me calls.
+        expect(state.cookies.listenerCount("changed")).toBe(0);
+        state.cookies.emit(
+          "changed",
+          {},
+          { domain: "app.linger.example", name: "teamhub_session" },
+          "explicit",
+          false,
+        );
+        await vi.advanceTimersByTimeAsync(500);
+        expect(signedIn).not.toHaveBeenCalled();
+
+        // Open Setup window: listener attaches.
+        setup.show();
+        const win = state.windows.at(-1)!;
+        expect(state.cookies.listenerCount("changed")).toBe(1);
+
+        // Third-party cookie changes and overwrite removals are ignored.
+        state.cookies.emit(
+          "changed",
+          {},
+          { domain: ".google.com", name: "SID" },
+          "explicit",
+          false,
+        );
+        state.cookies.emit(
+          "changed",
+          {},
+          { domain: "evil-linger.example", name: "teamhub_session" },
+          "explicit",
+          false,
+        );
+        state.cookies.emit(
+          "changed",
+          {},
+          { domain: ".linger.example", name: "teamhub_session" },
+          "overwrite",
+          true,
+        );
+        await vi.advanceTimersByTimeAsync(500);
+        expect(signedIn).not.toHaveBeenCalled();
+
+        // Burst of matching target-origin cookies debounces into a single /v0/me request.
+        for (let i = 0; i < 5; i += 1) {
+          state.cookies.emit(
+            "changed",
+            {},
+            { domain: ".linger.example", name: `c_${i}` },
+            "explicit",
+            false,
+          );
+          await vi.advanceTimersByTimeAsync(30);
+        }
+        expect(signedIn).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(150);
+        expect(signedIn).toHaveBeenCalledTimes(1);
+
+        // Additional cookie updates while first request is in-flight coalesce into a single trailing check.
+        state.cookies.emit(
+          "changed",
+          {},
+          { domain: "app.linger.example", name: "teamhub_session" },
+          "explicit",
+          false,
+        );
+        await vi.advanceTimersByTimeAsync(200);
+        state.cookies.emit(
+          "changed",
+          {},
+          { domain: "app.linger.example", name: "teamhub_session" },
+          "explicit",
+          false,
+        );
+        await vi.advanceTimersByTimeAsync(200);
+        // Still only 1 concurrent in-flight call.
+        expect(signedIn).toHaveBeenCalledTimes(1);
+
+        // Finish first in-flight call -> triggers the single trailing check.
+        resolveSignedIn?.(false);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(signedIn).toHaveBeenCalledTimes(2);
+        resolveSignedIn?.(true);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(signedIn).toHaveBeenCalledTimes(2);
+
+        // Hiding the Setup window detaches the cookie listener and blocks /v0/me requests.
+        win.hide();
+        expect(state.cookies.listenerCount("changed")).toBe(0);
+        state.cookies.emit(
+          "changed",
+          {},
+          { domain: "app.linger.example", name: "teamhub_session" },
+          "explicit",
+          false,
+        );
+        await vi.advanceTimersByTimeAsync(500);
+        expect(signedIn).toHaveBeenCalledTimes(2);
+
+        // Re-showing reattaches, and closing detaches cleanly.
+        win.show();
+        expect(state.cookies.listenerCount("changed")).toBe(1);
+        win.close();
+        expect(state.cookies.listenerCount("changed")).toBe(0);
+        state.cookies.emit(
+          "changed",
+          {},
+          { domain: "app.linger.example", name: "teamhub_session" },
+          "explicit",
+          false,
+        );
+        await vi.advanceTimersByTimeAsync(500);
+        expect(signedIn).toHaveBeenCalledTimes(2);
+      } finally {
+        await host.stop("quit");
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

@@ -208,3 +208,24 @@ export function toTrayUpdateState(
       return { kind: "idle" };
   }
 }
+
+/**
+ * Stable signature covering every field of `TrayUpdateState` that affects the
+ * rendered tray or macOS application menu text/actions (excludes byte progress).
+ */
+export function trayUpdateSignature(state: TrayUpdateState): string {
+  switch (state.kind) {
+    case "available":
+      return `available:${state.version}:${state.scope ?? ""}:${state.url}`;
+    case "downloading":
+    case "ready":
+    case "waiting":
+    case "installing":
+      return `${state.kind}:${state.version}:${state.scope ?? ""}`;
+    case "failed":
+      return `failed:${state.error}`;
+    case "checking":
+    case "idle":
+      return state.kind;
+  }
+}

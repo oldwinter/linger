@@ -158,6 +158,9 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
   const log = fileLogger(path.join(userData, "logs"), {
     stderr: !app.isPackaged,
   });
+  process.once("exit", () => {
+    log.flushSync();
+  });
   // Before any module spawns a child that would inherit installDir as cwd;
   // Chromium's helpers already started there but exit with this process.
   const chdirError = leaveInstallDir({
@@ -217,6 +220,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     askAboutUnreadableConfig,
   );
   if (!config) {
+    log.flushSync();
     app.exit(0);
     return;
   }
@@ -239,6 +243,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       "LingerX could not start",
       error instanceof Error ? error.message : String(error),
     );
+    log.flushSync();
     app.exit(1);
     return;
   }
@@ -1126,7 +1131,10 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
     relaunchIfNeeded: async () => {
       if (lifecycle.shouldRelaunch()) await relaunchApp();
     },
-    exitApp: () => app.exit(0),
+    exitApp: () => {
+      log.flushSync();
+      app.exit(0);
+    },
     onShutdownError: (stage, error) => {
       log.warn("desktop.quit_shutdown_error", {
         stage,
@@ -1159,6 +1167,7 @@ async function main(lifecycle: AppLifecycle): Promise<void> {
       "LingerX",
       language.t(dialogMessages.startFailed, { error: String(error) }),
     );
+    log.flushSync();
     app.exit(1);
   }
 }

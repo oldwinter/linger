@@ -340,4 +340,59 @@ describe("AmbientSentinelModule", () => {
 
     await host2.stop("quit");
   });
+
+  it("defers ledger disk loading out of constructor and starts after WindowManager while preserving async O_NOFOLLOW checks", async () => {
+    const dir = tempDirectory();
+    const storeFile = path.join(dir, "deferred-ledger.json");
+    const seed = new SentinelStore({ filePath: storeFile });
+    seed.updateConfig({ enabled: true, sources: { browser: true } });
+
+    const deferredStore = new SentinelStore({
+      filePath: storeFile,
+      deferLoad: true,
+    });
+    expect(deferredStore.isLoaded()).toBe(false);
+    await deferredStore.loadAsync();
+    expect(deferredStore.isLoaded()).toBe(true);
+    expect(deferredStore.config().enabled).toBe(true);
+
+    const startOrder: string[] = [];
+    const sentinel = new AmbientSentinelModule({ storeFilePath: storeFile });
+    expect(sentinel.startAfter).toContain("WindowManager");
+    const host = testHost([
+      stubModule("Config"),
+      {
+        name: "WindowManager",
+        dependsOn: ["Config"],
+        start: async () => {
+          startOrder.push("WindowManager");
+        },
+        stop: async () => {},
+      },
+      {
+        name: "Observer",
+        dependsOn: ["AmbientSentinel"],
+        start: async () => {
+          startOrder.push("AfterSentinel");
+        },
+        stop: async () => {},
+      },
+      sentinel,
+    ]);
+    await host.start();
+    expect(startOrder).toEqual(["WindowManager", "AfterSentinel"]);
+    expect(sentinel.getSnapshot().config.enabled).toBe(true);
+    await host.stop("quit");
+
+    if (process.platform !== "win32") {
+      const linkPath = path.join(tempDirectory(), "symlink-ledger.json");
+      symlinkSync(storeFile, linkPath);
+      const symStore = new SentinelStore({
+        filePath: linkPath,
+        deferLoad: true,
+      });
+      await symStore.loadAsync();
+      expect(symStore.config().enabled).toBe(false);
+    }
+  });
 });

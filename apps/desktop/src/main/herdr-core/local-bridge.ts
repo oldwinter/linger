@@ -2271,7 +2271,7 @@ export class HerdrCoreLocalBridge {
         );
         return;
       }
-      const result = worktreeService.inspectTree(
+      const result = await worktreeService.inspectTree(
         targetPath.path,
         query.get("rel_path"),
         query.get("q"),

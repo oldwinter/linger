@@ -1,13 +1,18 @@
 import {
-  appendFileSync,
+  closeSync,
+  constants as fsConstants,
   createWriteStream,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   renameSync,
   rmSync,
+  writeSync,
   type WriteStream,
 } from "node:fs";
+import * as fsp from "node:fs/promises";
 import path from "node:path";
 import { Writable } from "node:stream";
 
@@ -15,6 +20,12 @@ export interface Logger {
   info(event: string, fields?: Record<string, unknown>): void;
   warn(event: string, fields?: Record<string, unknown>): void;
   error(event: string, fields?: Record<string, unknown>): void;
+}
+
+export interface FileLogger extends Logger {
+  flush(): Promise<void>;
+  flushSync(): void;
+  close(): Promise<void>;
 }
 
 export interface FileLoggerOptions {
@@ -30,8 +41,42 @@ const DEFAULT_MAX_ROTATIONS = 3;
 const DEFAULT_MAX_AGE_DAYS = 14;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ROTATION_RETRY_COOLDOWN_MS = 5_000;
+const MAX_PENDING_ENTRIES = 4_096;
+const MAX_PENDING_BYTES = 8 * 1024 * 1024;
 const LOG_FILE_RE = /^desktop-(\d{8})(?:\.([1-9]\d*))?\.log$/;
 const ROTATING_TMP_RE = /^desktop-(\d{8})\.rotating\.tmp$/;
+
+const appendNoFollowFlags = (): number =>
+  fsConstants.O_WRONLY |
+  fsConstants.O_CREAT |
+  fsConstants.O_APPEND |
+  (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
+
+function appendPrivateNoFollowSync(file: string, payload: string): void {
+  const fd = openSync(file, appendNoFollowFlags(), 0o600);
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) {
+      throw new Error(`Active log path is not a regular file: ${file}`);
+    }
+    const buf = Buffer.from(payload, "utf8");
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(fd, buf, offset, buf.length - offset);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+async function safeFileSizeAsync(file: string): Promise<number> {
+  try {
+    const info = await fsp.lstat(file);
+    return info.isFile() ? info.size : 0;
+  } catch {
+    return 0;
+  }
+}
 
 function utcDay(date: Date): string {
   return date.toISOString().slice(0, 10).replaceAll("-", "");
@@ -62,12 +107,21 @@ function safeFileSize(file: string): number {
   }
 }
 
+interface PendingLogEntry {
+  readonly date: Date;
+  readonly day: string;
+  readonly payload: string;
+  readonly bytes: number;
+}
+
 // JSON lines under <userData>/logs, local only. Never log credentials,
-// cookies or channel bodies.
+// cookies or channel bodies. Writes are buffered and flushed asynchronously
+// to avoid blocking the Electron main thread on the hot path; call
+// `flushSync()` on process exit to persist any remaining buffered records.
 export function fileLogger(
   directory: string,
   options: FileLoggerOptions = {},
-): Logger {
+): FileLogger {
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   const maxRotations = options.maxRotations ?? DEFAULT_MAX_ROTATIONS;
   const maxAgeDays = options.maxAgeDays ?? DEFAULT_MAX_AGE_DAYS;
@@ -80,7 +134,7 @@ export function fileLogger(
   const stagingLogPath = (day: string): string =>
     path.join(directory, `desktop-${day}.rotating.tmp`);
 
-  const pruneOldLogs = (date: Date): void => {
+  const pruneOldLogsSync = (date: Date): void => {
     try {
       const entries = readdirSync(directory, { withFileTypes: true });
       const todayUtcMs = Date.UTC(
@@ -121,19 +175,84 @@ export function fileLogger(
     }
   };
 
+  const pruneOldLogsAsync = async (date: Date): Promise<void> => {
+    try {
+      const entries = await fsp.readdir(directory, { withFileTypes: true });
+      const todayUtcMs = Date.UTC(
+        date.getUTCFullYear(),
+        date.getUTCMonth(),
+        date.getUTCDate(),
+      );
+      const cutoffMs = todayUtcMs - (maxAgeDays - 1) * DAY_MS;
+      for (const entry of entries) {
+        if (!entry.isFile() || entry.isSymbolicLink()) continue;
+        const tmpMatch = ROTATING_TMP_RE.exec(entry.name);
+        if (tmpMatch) {
+          if (parseUtcDayMs(tmpMatch[1]!) === undefined) continue;
+          await fsp
+            .rm(path.join(directory, entry.name), { force: true })
+            .catch(() => undefined);
+          continue;
+        }
+        const match = LOG_FILE_RE.exec(entry.name);
+        if (!match) continue;
+        const fileDayMs = parseUtcDayMs(match[1]!);
+        if (fileDayMs === undefined) continue;
+        const rotation = match[2] !== undefined ? Number(match[2]) : undefined;
+        const expired = fileDayMs < cutoffMs;
+        const excessRotation =
+          rotation !== undefined && rotation > maxRotations;
+        if (!expired && !excessRotation) continue;
+        await fsp
+          .rm(path.join(directory, entry.name), { force: true })
+          .catch(() => undefined);
+      }
+    } catch {
+      // Logging must never take the app down.
+    }
+  };
+
+  let initialized = false;
+  let closed = false;
   let currentDay: string | undefined;
   let currentBytes = 0;
   let nextRotateAttemptMs = 0;
+  const initialDate = now();
 
-  const seedDay = (date: Date, day: string): void => {
+  const pending: PendingLogEntry[] = [];
+  let pendingBytes = 0;
+  let drainImmediate: NodeJS.Immediate | undefined;
+  let drainPromise: Promise<void> | undefined;
+
+  const seedDaySync = (date: Date, day: string): void => {
     currentDay = day;
     nextRotateAttemptMs = 0;
-    pruneOldLogs(date);
+    pruneOldLogsSync(date);
     currentBytes = safeFileSize(activeLogPath(day));
   };
 
-  const rotate = (day: string): void => {
+  const seedDayAsync = async (date: Date, day: string): Promise<void> => {
+    currentDay = day;
+    nextRotateAttemptMs = 0;
+    await pruneOldLogsAsync(date);
+    currentBytes = await safeFileSizeAsync(activeLogPath(day));
+  };
+
+  const rotateSync = (day: string): void => {
     const activeFile = activeLogPath(day);
+    let activeInfo;
+    try {
+      activeInfo = lstatSync(activeFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        currentBytes = 0;
+        return;
+      }
+      throw error;
+    }
+    if (!activeInfo.isFile()) {
+      throw new Error(`Active log path is not a regular file: ${activeFile}`);
+    }
     if (maxRotations === 0) {
       rmSync(activeFile, { force: true });
       currentBytes = 0;
@@ -191,13 +310,266 @@ export function fileLogger(
     }
   };
 
-  try {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-  } catch {
-    // Logging must never take the app down.
-  }
-  const initialDate = now();
-  seedDay(initialDate, utcDay(initialDate));
+  const rotateAsync = async (day: string): Promise<void> => {
+    const activeFile = activeLogPath(day);
+    let activeInfo;
+    try {
+      activeInfo = await fsp.lstat(activeFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        currentBytes = 0;
+        return;
+      }
+      throw error;
+    }
+    if (!activeInfo.isFile()) {
+      throw new Error(`Active log path is not a regular file: ${activeFile}`);
+    }
+    if (maxRotations === 0) {
+      await fsp.rm(activeFile, { force: true });
+      currentBytes = 0;
+      return;
+    }
+
+    const stagingFile = stagingLogPath(day);
+    try {
+      await fsp.rename(activeFile, stagingFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        currentBytes = 0;
+        return;
+      }
+      throw error;
+    }
+
+    try {
+      for (let index = 1; index <= maxRotations; index += 1) {
+        let info;
+        try {
+          info = await fsp.lstat(rotatedLogPath(day, index));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          throw error;
+        }
+        if (!info.isFile()) {
+          throw new Error(`Rotated log slot is not a regular file: ${index}`);
+        }
+      }
+
+      for (let index = maxRotations - 1; index >= 1; index -= 1) {
+        try {
+          await fsp.rename(
+            rotatedLogPath(day, index),
+            rotatedLogPath(day, index + 1),
+          );
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+      }
+
+      await fsp.rename(stagingFile, rotatedLogPath(day, 1));
+      currentBytes = 0;
+    } catch (error) {
+      try {
+        await fsp.rename(stagingFile, activeFile);
+      } catch {
+        // Best-effort rollback; re-sync byte count from disk below.
+      }
+      currentBytes = await safeFileSizeAsync(activeFile);
+      throw error;
+    }
+  };
+
+  const ensureInitializedAsync = async (): Promise<void> => {
+    if (initialized) return;
+    initialized = true;
+    try {
+      await fsp.mkdir(directory, { recursive: true, mode: 0o700 });
+    } catch {
+      // Logging must never take the app down.
+    }
+    await seedDayAsync(initialDate, utcDay(initialDate));
+  };
+
+  const drainAsync = async (): Promise<void> => {
+    await ensureInitializedAsync();
+    let openHandle: fsp.FileHandle | undefined;
+    let openDay: string | undefined;
+
+    const closeHandle = async (): Promise<void> => {
+      const handle = openHandle;
+      openHandle = undefined;
+      openDay = undefined;
+      if (handle) {
+        await handle.close().catch(() => undefined);
+      }
+    };
+
+    try {
+      while (pending.length > 0) {
+        const head = pending[0]!;
+        if (head.day !== currentDay) {
+          await closeHandle();
+          try {
+            await seedDayAsync(head.date, head.day);
+          } catch {
+            // Logging must never take the app down.
+          }
+        }
+        if (
+          currentBytes > 0 &&
+          currentBytes + head.bytes > maxFileBytes &&
+          head.date.getTime() >= nextRotateAttemptMs
+        ) {
+          await closeHandle();
+          try {
+            await rotateAsync(head.day);
+            nextRotateAttemptMs = 0;
+          } catch {
+            nextRotateAttemptMs =
+              head.date.getTime() + ROTATION_RETRY_COOLDOWN_MS;
+          }
+        }
+
+        // Pop the first entry and coalesce subsequent same-day entries that fit
+        // without crossing the rotation threshold into one async write syscall.
+        const first = pending.shift()!;
+        pendingBytes = Math.max(0, pendingBytes - first.bytes);
+        let batchPayload = first.payload;
+        let batchBytes = first.bytes;
+        const targetDay = first.day;
+        while (pending.length > 0) {
+          const next = pending[0]!;
+          if (next.day !== targetDay) break;
+          if (currentBytes + batchBytes + next.bytes > maxFileBytes) break;
+          pending.shift();
+          pendingBytes = Math.max(0, pendingBytes - next.bytes);
+          batchPayload += next.payload;
+          batchBytes += next.bytes;
+        }
+
+        try {
+          if (!openHandle || openDay !== targetDay) {
+            await closeHandle();
+            const handle = await fsp.open(
+              activeLogPath(targetDay),
+              appendNoFollowFlags(),
+              0o600,
+            );
+            const info = await handle.stat();
+            if (!info.isFile()) {
+              await handle.close().catch(() => undefined);
+              continue;
+            }
+            openHandle = handle;
+            openDay = targetDay;
+          }
+          const buf = Buffer.from(batchPayload, "utf8");
+          let offset = 0;
+          while (offset < buf.length) {
+            const { bytesWritten } = await openHandle.write(
+              buf,
+              offset,
+              buf.length - offset,
+            );
+            if (bytesWritten <= 0) break;
+            offset += bytesWritten;
+          }
+          currentBytes += offset;
+        } catch {
+          await closeHandle();
+        }
+      }
+    } finally {
+      await closeHandle();
+    }
+  };
+
+  const startDrain = (): Promise<void> => {
+    if (drainImmediate) {
+      clearImmediate(drainImmediate);
+      drainImmediate = undefined;
+    }
+    if (!drainPromise) {
+      drainPromise = drainAsync().finally(() => {
+        drainPromise = undefined;
+        if (pending.length > 0 && !closed) {
+          scheduleDrain();
+        }
+      });
+    }
+    return drainPromise;
+  };
+
+  const scheduleDrain = (): void => {
+    if (drainPromise || drainImmediate) return;
+    drainImmediate = setImmediate(() => {
+      drainImmediate = undefined;
+      void startDrain();
+    });
+    drainImmediate.unref?.();
+  };
+
+  const flushSync = (): void => {
+    if (drainImmediate) {
+      clearImmediate(drainImmediate);
+      drainImmediate = undefined;
+    }
+    if (!initialized) {
+      initialized = true;
+      try {
+        mkdirSync(directory, { recursive: true, mode: 0o700 });
+      } catch {
+        // Logging must never take the app down.
+      }
+      seedDaySync(initialDate, utcDay(initialDate));
+    }
+    while (pending.length > 0) {
+      const entry = pending.shift()!;
+      pendingBytes = Math.max(0, pendingBytes - entry.bytes);
+      try {
+        if (entry.day !== currentDay) {
+          seedDaySync(entry.date, entry.day);
+        }
+      } catch {
+        // Logging must never take the app down.
+      }
+      if (
+        currentBytes > 0 &&
+        currentBytes + entry.bytes > maxFileBytes &&
+        entry.date.getTime() >= nextRotateAttemptMs
+      ) {
+        try {
+          rotateSync(entry.day);
+          nextRotateAttemptMs = 0;
+        } catch {
+          nextRotateAttemptMs =
+            entry.date.getTime() + ROTATION_RETRY_COOLDOWN_MS;
+        }
+      }
+      try {
+        appendPrivateNoFollowSync(activeLogPath(entry.day), entry.payload);
+        currentBytes += entry.bytes;
+      } catch {
+        // Logging must never take the app down.
+      }
+    }
+  };
+
+  const flush = async (): Promise<void> => {
+    while (!initialized || pending.length > 0 || drainPromise) {
+      await startDrain();
+    }
+  };
+
+  const close = async (): Promise<void> => {
+    closed = true;
+    await flush();
+  };
+
+  // Defer directory creation and startup retention pruning off the main
+  // thread's synchronous cold-start path.
+  scheduleDrain();
 
   const write =
     (level: string) =>
@@ -206,37 +578,30 @@ export function fileLogger(
       const ts = date.toISOString();
       const line = JSON.stringify({ ts, level, event, ...fields });
       const payload = `${line}\n`;
-      const day = utcDay(date);
-      const lineBytes = Buffer.byteLength(payload, "utf8");
-      try {
-        if (day !== currentDay) {
-          seedDay(date, day);
-        }
-      } catch {
-        // Logging must never take the app down.
-      }
-      if (
-        currentBytes > 0 &&
-        currentBytes + lineBytes > maxFileBytes &&
-        date.getTime() >= nextRotateAttemptMs
-      ) {
-        try {
-          rotate(day);
-          nextRotateAttemptMs = 0;
-        } catch {
-          nextRotateAttemptMs = date.getTime() + ROTATION_RETRY_COOLDOWN_MS;
-        }
-      }
-      try {
-        appendFileSync(activeLogPath(day), payload, { mode: 0o600 });
-        currentBytes += lineBytes;
-      } catch {
-        // Logging must never take the app down.
-      }
       if (options.stderr) process.stderr.write(payload);
+      if (closed) return;
+      const bytes = Buffer.byteLength(payload, "utf8");
+      pending.push({ date, day: utcDay(date), payload, bytes });
+      pendingBytes += bytes;
+      while (
+        pending.length > 1 &&
+        (pending.length > MAX_PENDING_ENTRIES ||
+          pendingBytes > MAX_PENDING_BYTES)
+      ) {
+        const dropped = pending.shift()!;
+        pendingBytes = Math.max(0, pendingBytes - dropped.bytes);
+      }
+      scheduleDrain();
     };
 
-  return { info: write("info"), warn: write("warn"), error: write("error") };
+  return {
+    info: write("info"),
+    warn: write("warn"),
+    error: write("error"),
+    flush,
+    flushSync,
+    close,
+  };
 }
 
 export interface RotatingLogStreamOptions {

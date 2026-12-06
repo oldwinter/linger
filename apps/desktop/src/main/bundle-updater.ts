@@ -74,6 +74,8 @@ export interface BundleUpdaterOptions {
   readonly retryDelayMs?: number;
   readonly manifestTimeoutMs?: number;
   readonly downloadIdleTimeoutMs?: number;
+  readonly progressEmitIntervalMs?: number;
+  readonly now?: () => number;
 }
 
 const CHECK_DELAY_MS = 60_000;
@@ -81,6 +83,7 @@ const CHECK_INTERVAL_MS = 60 * 60_000;
 const RETRY_DELAY_MS = 5 * 60_000;
 const MANIFEST_TIMEOUT_MS = 30_000;
 const DOWNLOAD_IDLE_TIMEOUT_MS = 60_000;
+const PROGRESS_EMIT_INTERVAL_MS = 250;
 const MAX_MANIFEST_BYTES = 1 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES = 64 * 1024;
 const MAX_REDIRECTS = 10;
@@ -571,15 +574,43 @@ export class BundleUpdaterModule implements Module {
     const changedModules = tasks.map((t) => t.id);
     const bytesTotal = tasks.reduce((sum, t) => sum + t.artifact.size, 0);
     let bytesDownloaded = 0;
+    const now = this.#options.now ?? (() => Date.now());
+    const progressEmitIntervalMs = Math.max(
+      0,
+      this.#options.progressEmitIntervalMs ?? PROGRESS_EMIT_INTERVAL_MS,
+    );
+    let lastProgressEmitAt = 0;
+    let lastProgressEmitBytes = -1;
 
-    if (tasks.length > 0) {
-      this.#setState({
+    const reportDownloadProgress = (force: boolean): void => {
+      const nextState: BundleUpdaterState = {
         kind: "downloading",
         version: manifest.appVersion,
         changedModules,
-        bytesDownloaded: 0,
+        bytesDownloaded,
         bytesTotal,
-      });
+      };
+      this.#state = nextState;
+      if (bytesDownloaded === lastProgressEmitBytes) {
+        return;
+      }
+      const currentMs = now();
+      const isTerminalProgress =
+        bytesTotal > 0 && bytesDownloaded >= bytesTotal;
+      if (
+        !force &&
+        !isTerminalProgress &&
+        currentMs - lastProgressEmitAt < progressEmitIntervalMs
+      ) {
+        return;
+      }
+      lastProgressEmitAt = currentMs;
+      lastProgressEmitBytes = bytesDownloaded;
+      this.#ctx?.bus.emit("bundle.update_changed", nextState.kind);
+    };
+
+    if (tasks.length > 0) {
+      reportDownloadProgress(true);
     }
 
     for (const task of tasks) {
@@ -597,13 +628,7 @@ export class BundleUpdaterModule implements Module {
         destFile,
         (attemptBytes) => {
           bytesDownloaded = baseDownloaded + attemptBytes;
-          this.#setState({
-            kind: "downloading",
-            version: manifest.appVersion,
-            changedModules,
-            bytesDownloaded,
-            bytesTotal,
-          });
+          reportDownloadProgress(false);
         },
         stopSignal,
       );
