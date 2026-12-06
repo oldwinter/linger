@@ -1,9 +1,13 @@
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
-  readFileSync,
+  openSync,
+  readSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -56,12 +60,50 @@ const statsSchema = z.object({
   lastTriggerAt: z.string().nullable(),
 });
 
+const MAX_SENTINEL_STORE_BYTES = 4 * 1024 * 1024;
+const MAX_SENTINEL_RULES = 100;
+
+const readOnlyNoFollowFlags = (): number =>
+  fsConstants.O_RDONLY |
+  (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
+
+function readBoundedRegularFileSync(
+  targetPath: string,
+  maxBytes: number,
+): string {
+  const fd = openSync(targetPath, readOnlyNoFollowFlags());
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) {
+      throw new Error(
+        `Ambient Sentinel refuses non-regular storage path: ${targetPath}`,
+      );
+    }
+    if (info.size > maxBytes) {
+      throw new Error(
+        `Ambient Sentinel storage file exceeds ${maxBytes} byte limit`,
+      );
+    }
+    if (info.size === 0) return "";
+    const buffer = Buffer.alloc(info.size);
+    let offset = 0;
+    while (offset < info.size) {
+      const read = readSync(fd, buffer, offset, info.size - offset, offset);
+      if (read <= 0) break;
+      offset += read;
+    }
+    return buffer.subarray(0, offset).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 const persistedStateSchema = z.object({
   version: z.literal(1),
   config: sentinelConfigSchema,
   paused: z.boolean(),
   pausedUntilMs: z.number().int().nullable(),
-  ruleInputs: z.array(sentinelRuleInputSchema),
+  ruleInputs: z.array(sentinelRuleInputSchema).max(MAX_SENTINEL_RULES),
   stats: statsSchema,
   triggers: z.array(triggerRecordSchema),
 });
@@ -153,6 +195,22 @@ export class SentinelStore {
       }
     >,
   ): SentinelConfig {
+    if (
+      patch.sources !== undefined &&
+      (typeof patch.sources !== "object" ||
+        patch.sources === null ||
+        Array.isArray(patch.sources))
+    ) {
+      throw new Error("Invalid sources patch");
+    }
+    if (
+      patch.quietHours !== undefined &&
+      (typeof patch.quietHours !== "object" ||
+        patch.quietHours === null ||
+        Array.isArray(patch.quietHours))
+    ) {
+      throw new Error("Invalid quietHours patch");
+    }
     const merged: SentinelConfig = sentinelConfigSchema.parse({
       ...this.#config,
       ...patch,
@@ -181,6 +239,11 @@ export class SentinelStore {
   }
 
   setRules(inputs: readonly SentinelRuleInput[]): readonly CompiledRule[] {
+    if (inputs.length > MAX_SENTINEL_RULES) {
+      throw new Error(
+        `Ambient Sentinel allows at most ${MAX_SENTINEL_RULES} rules`,
+      );
+    }
     const validated = inputs.map((item) => sentinelRuleInputSchema.parse(item));
     this.#ruleInputs = validated;
     const nowDate = new Date(this.#now());
@@ -196,6 +259,11 @@ export class SentinelStore {
     const existingIndex = this.#ruleInputs.findIndex(
       (item) => item.id === validated.id,
     );
+    if (existingIndex < 0 && this.#ruleInputs.length >= MAX_SENTINEL_RULES) {
+      throw new Error(
+        `Ambient Sentinel allows at most ${MAX_SENTINEL_RULES} rules`,
+      );
+    }
     if (existingIndex >= 0) {
       this.#ruleInputs[existingIndex] = validated;
     } else {
@@ -344,7 +412,10 @@ export class SentinelStore {
     try {
       this.#assertNotSymlink(path.dirname(this.#filePath));
       this.#assertNotSymlink(this.#filePath);
-      raw = readFileSync(this.#filePath, "utf8");
+      raw = readBoundedRegularFileSync(
+        this.#filePath,
+        MAX_SENTINEL_STORE_BYTES,
+      );
     } catch {
       return;
     }

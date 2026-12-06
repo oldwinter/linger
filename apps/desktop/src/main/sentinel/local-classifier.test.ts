@@ -334,5 +334,35 @@ describe("local-classifier", () => {
       },
     );
     expect(oversizedOutcome.kind).toBe("ignored_by_model");
+
+    // Non-2xx classifier response cancels unread response body cleanly.
+    let canceled = false;
+    const cancelClient = createLoopbackModelClassifier({
+      fetchFn: async () =>
+        ({
+          ok: false,
+          status: 502,
+          body: {
+            cancel: async () => {
+              canceled = true;
+            },
+          },
+        }) as unknown as Response,
+    });
+    const res = await cancelClient({
+      systemPrompt: "classify",
+      userPrompt: "invoice",
+      endpointUrl: "http://127.0.0.1:11434/v1/chat/completions",
+      modelId: "test-model",
+      timeoutMs: 5_000,
+      event: invoiceEvent,
+      match: {
+        rule: quickNoteRule,
+        matchedSignals: ["extension:.pdf"],
+        recentOccurrences: 1,
+      },
+    });
+    expect(res.decision).toBe("ignore");
+    expect(canceled).toBe(true);
   });
 });

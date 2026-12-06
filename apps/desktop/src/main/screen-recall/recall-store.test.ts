@@ -192,5 +192,16 @@ describe("RecallStore", () => {
     expect(() => symlinkStore.updateConfig({ enabled: true })).toThrow(
       LocalOnlySecurityError,
     );
+
+    // Search handles NaN/Infinity pagination and huge queries safely without crashing.
+    const safeStore = new RecallStore({ dataDir: tempDirectory() });
+    safeStore.insertRecord(makeRecord("rec-safe", "2026-12-01T10:00:00Z"));
+    const searchRes = safeStore.search({
+      query: "default",
+      limit: Number.NaN,
+      offset: Number.POSITIVE_INFINITY,
+    });
+    expect(searchRes.total).toBe(1);
+    expect(searchRes.items).toHaveLength(1);
   });
 });

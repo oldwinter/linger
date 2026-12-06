@@ -34,6 +34,7 @@ export interface ModelClassificationRequest {
   readonly userPrompt: string;
   readonly event: SentinelEvent;
   readonly match: CandidateMatch;
+  readonly signal?: AbortSignal;
 }
 
 export type LocalModelClassifierFn = (
@@ -46,6 +47,7 @@ export interface LoopbackChatClientOptions {
 
 const HOUR_MS = 60 * 60 * 1000;
 const MAX_CLASSIFIER_RESPONSE_BYTES = 256 * 1024; // 256 KiB
+const MAX_COOLDOWN_ENTRIES = 512;
 
 async function readBoundedJsonResponse<T>(
   response: Response,
@@ -203,6 +205,13 @@ export function createLoopbackModelClassifier(
     request: ModelClassificationRequest,
   ): Promise<ClassificationModelOutput> => {
     const url = assertLoopbackUrl(request.endpointUrl);
+    request.signal?.throwIfAborted();
+    const signal = request.signal
+      ? AbortSignal.any([
+          AbortSignal.timeout(request.timeoutMs),
+          request.signal,
+        ])
+      : AbortSignal.timeout(request.timeoutMs);
     const response = await fetchImpl(url.toString(), {
       method: "POST",
       headers: {
@@ -210,7 +219,7 @@ export function createLoopbackModelClassifier(
         accept: "application/json",
       },
       redirect: "error",
-      signal: AbortSignal.timeout(request.timeoutMs),
+      signal,
       body: JSON.stringify({
         model: request.modelId,
         temperature: 0,
@@ -224,6 +233,7 @@ export function createLoopbackModelClassifier(
     });
 
     if (!response.ok) {
+      await response.body?.cancel?.().catch(() => undefined);
       return {
         decision: "ignore",
         confidence: 0,
@@ -278,6 +288,7 @@ export class AmbientClassifier {
     event: SentinelEvent,
     rules: readonly CompiledRule[],
     config: SentinelConfig,
+    signal?: AbortSignal,
   ): Promise<EvaluationOutcome> {
     const startNs = process.hrtime.bigint();
     const nowMs = this.#now();
@@ -331,6 +342,7 @@ export class AmbientClassifier {
         userPrompt,
         event,
         match: bestMatch,
+        ...(signal ? { signal } : {}),
       });
     } catch (error) {
       return {
@@ -364,6 +376,7 @@ export class AmbientClassifier {
       bestMatch.rule.id,
       nowMs + bestMatch.rule.cooldownMs,
     );
+    this.#pruneCooldowns(nowMs);
     this.#lastTriggerMs = nowMs;
     this.#triggerTimestamps.push(nowMs);
 
@@ -402,6 +415,20 @@ export class AmbientClassifier {
     this.#ruleCooldownUntil.clear();
     this.#triggerTimestamps.length = 0;
     this.#lastTriggerMs = 0;
+  }
+
+  #pruneCooldowns(nowMs: number): void {
+    if (this.#ruleCooldownUntil.size <= MAX_COOLDOWN_ENTRIES) return;
+    for (const [ruleId, expiry] of this.#ruleCooldownUntil) {
+      if (expiry <= nowMs) {
+        this.#ruleCooldownUntil.delete(ruleId);
+      }
+    }
+    while (this.#ruleCooldownUntil.size > MAX_COOLDOWN_ENTRIES) {
+      const oldestKey = this.#ruleCooldownUntil.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#ruleCooldownUntil.delete(oldestKey);
+    }
   }
 
   #isRateLimited(nowMs: number, config: SentinelConfig): boolean {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
@@ -588,6 +588,94 @@ describe("DiagnosticsSender", () => {
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
     }
+  });
+
+  it("blocks HTTPS SSRF upload tickets to loopback/IMDS/private hosts, rejects symlinked bundles and invalid sizes, and handles invalid sender endpoints", async () => {
+    expect(isUploadUrl("https://diagnostics.example.com/\r\n")).toBe(false);
+
+    const { file, data } = zipFile(16);
+    const baseOpts = {
+      file,
+      bytes: data.length,
+      client: { version: "0.16.27", platform: "darwin" },
+    };
+
+    // Public HTTPS endpoint returning HTTPS upload URL to loopback / IMDS / RFC1918 / mapped IPv6 is rejected.
+    for (const ssrfTarget of [
+      "https://127.0.0.1:48210/internal",
+      "https://localhost:8443/internal",
+      "https://169.254.169.254/latest/meta-data/",
+      "https://10.0.0.5/internal",
+      "https://192.168.1.10/internal",
+      "https://[::1]:8443/internal",
+      "https://[::ffff:127.0.0.1]/internal",
+    ]) {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                schema: DIAGNOSTICS_UPLOAD_SCHEMA,
+                reportId: "LD-SSRF2",
+                upload: {
+                  method: "PUT",
+                  url: ssrfTarget,
+                  headers: {},
+                },
+              }),
+              { status: 200 },
+            ),
+        ),
+      );
+      try {
+        await expect(
+          uploadDiagnostics({
+            ...baseOpts,
+            endpoint: "https://diagnostics.example.com/v1/reports",
+          }),
+          ssrfTarget,
+        ).rejects.toThrow(/doesn't understand/i);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+
+    // Negative or NaN byte counts are refused without any network call.
+    await expect(
+      uploadDiagnostics({
+        ...baseOpts,
+        bytes: -1,
+        endpoint: "https://diagnostics.example.com/v1/reports",
+      }),
+    ).rejects.toBeInstanceOf(DiagnosticsUploadError);
+    await expect(
+      uploadDiagnostics({
+        ...baseOpts,
+        bytes: Number.NaN,
+        endpoint: "https://diagnostics.example.com/v1/reports",
+      }),
+    ).rejects.toBeInstanceOf(DiagnosticsUploadError);
+
+    // Symlinked bundle file is refused via O_NOFOLLOW before reading.
+    if (process.platform !== "win32") {
+      const linkBundle = path.join(tempDirectory(), "symlink-bundle.zip");
+      symlinkSync(file, linkBundle);
+      await expect(
+        uploadDiagnostics({
+          ...baseOpts,
+          file: linkBundle,
+          endpoint: "https://diagnostics.example.com/v1/reports",
+        }),
+      ).rejects.toThrow();
+    }
+
+    // DiagnosticsSender handles invalid non-HTTPS endpoint cleanly without throwing.
+    const { instance } = sender(async () => "LD-NOOP", {
+      endpoint: "http://evil.example.com/upload",
+    });
+    await instance.start();
+    expect(instance.state()).toMatchObject({ phase: "failed", retry: false });
   });
 });
 

@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
   statSync,
   symlinkSync,
   utimesSync,
@@ -1126,6 +1127,135 @@ describe("collectDiagnostics", () => {
       expect(entries.has("desktop/config.json")).toBe(false);
       expect(entries.has("desktop/local-server.json")).toBe(false);
       expect(entries.has("linger-home/state/current.json")).toBe(false);
+    },
+  );
+
+  it("redacts URL query/fragment secrets, token-only userinfo, Fal/Stripe/Slack/TeamHub tokens, custom headers, and avoids ReDoS", () => {
+    const stripeRk = ["rk", "_live_", "SyntheticStripeRestricted99"].join("");
+    const stripeWh = ["wh", "sec_", "SyntheticWebhookSecret99"].join("");
+    const slackApp = ["xa", "pp-1-", "SyntheticSlackAppToken99"].join("");
+    const falTok = ["fa", "l_", "SyntheticFalToken12345678"].join("");
+    const thkTok = ["th", "k_", "SyntheticTeamHubToken1234"].join("");
+    const pgpHead = ["-----BEGIN ", "PGP PRIVATE KEY BLOCK-----"].join("");
+    const pgpFoot = ["-----END ", "PGP PRIVATE KEY BLOCK-----"].join("");
+
+    const sample = [
+      "Authorization: Key fal-key-id:fal-key-secret-value",
+      "x-api-key: header_api_secret_111",
+      "x-fal-key: header_fal_secret_222",
+      "anthropic-api-key: header_ant_secret_333",
+      "clone https://pat_userinfo_secret@github.com/org/repo.git",
+      "GET https://api.example.com/v1/x?key=q_key_1&sig=q_sig_2&X-Amz-Signature=amz_sig_3#access_token=frag_tok_4",
+      `keys: ${stripeRk} ${stripeWh} ${slackApp} ${falTok} ${thkTok}`,
+      "cli --fal-key cli_fal_val_5",
+      `${pgpHead}\nPGPBodySecretMaterial\n${pgpFoot}`,
+    ].join("\n");
+
+    const redacted = redactDiagnostics(sample);
+    for (const secret of [
+      "fal-key-secret-value",
+      "header_api_secret_111",
+      "header_fal_secret_222",
+      "header_ant_secret_333",
+      "pat_userinfo_secret",
+      "q_key_1",
+      "q_sig_2",
+      "amz_sig_3",
+      "frag_tok_4",
+      stripeRk,
+      stripeWh,
+      slackApp,
+      falTok,
+      thkTok,
+      "cli_fal_val_5",
+      "PGPBodySecretMaterial",
+    ]) {
+      expect(redacted).not.toContain(secret);
+    }
+
+    // Adversarial ReDoS inputs must complete in linear time (< 100ms).
+    const redosInputs = [
+      `\n${" ".repeat(40_000)}not-a-cookie`,
+      `${"a_".repeat(15_000)}not_secret=1`,
+      `"${"a".repeat(40_000)}`,
+      `${"-----BEGIN RSA PRIVATE KEY-----\n".repeat(100)}tail`,
+    ];
+    const startedAt = Date.now();
+    for (const payload of redosInputs) {
+      redactDiagnostics(payload);
+    }
+    expect(Date.now() - startedAt).toBeLessThan(200);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "blocks intermediate symlinked directories in collectDiagnostics and rejects symlinked outbox",
+    async () => {
+      const root = tempDirectory();
+      const userData = path.join(root, "userData");
+      const home = path.join(root, "home");
+      const output = path.join(root, "out");
+      const outside = path.join(root, "outside");
+      mkdirSync(userData, { recursive: true });
+      mkdirSync(home, { recursive: true });
+      mkdirSync(output, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+
+      write(
+        path.join(outside, "current.json"),
+        JSON.stringify({
+          appVersion: "9.9.9-LEAKED",
+          releaseFile: "releases/9.9.9/release.json",
+          updatedAt: "2026-12-01T00:00:00Z",
+        }),
+      );
+      write(
+        path.join(outside, "config.json"),
+        JSON.stringify({ note: "LEAKED_COMPUTER_CONFIG" }),
+      );
+
+      // Intermediate directories are symlinks pointing outside root.
+      symlinkSync(outside, path.join(home, "state"));
+      symlinkSync(outside, path.join(userData, "computer"));
+
+      const { file } = await collectDiagnostics({
+        userData,
+        homes: [home],
+        output,
+        summary: {},
+      });
+      const entries = unzip(file);
+      const joined = [...entries.values()].join("\n");
+      expect(joined).not.toContain("9.9.9-LEAKED");
+      expect(joined).not.toContain("LEAKED_COMPUTER_CONFIG");
+      expect(entries.has("linger-home/state/current.json")).toBe(false);
+      expect(entries.has("desktop/computer/config.json")).toBe(false);
+
+      // Symlinked outbox planted after startup cleanup is refused cleanly by DiagnosticsSender prepare.
+      const symlinkOutbox = path.join(userData, "symlink-outbox");
+      const diagnostics = new DiagnosticsModule({
+        userData,
+        logs: path.join(userData, "logs"),
+        home,
+        version: "0.16.27",
+        output: () => output,
+        outbox: symlinkOutbox,
+        openFolder: async () => "",
+        showFile: vi.fn(),
+      });
+      const host = testHost([diagnostics], {
+        diagnosticsUploadUrl: "https://diag.example.com/upload",
+      });
+      await host.start();
+      // Complete one prepare/cancel cycle so background startup cleanup has finished,
+      // then replace the outbox path with a symlink pointing outside.
+      await diagnostics.sender.start();
+      await diagnostics.sender.cancel();
+      rmSync(symlinkOutbox, { recursive: true, force: true });
+      symlinkSync(outside, symlinkOutbox);
+      await diagnostics.sender.start();
+      expect(diagnostics.sender.state().phase).toBe("failed");
+      expect(existsSync(path.join(outside, "current.json"))).toBe(true);
+      await host.stop("quit");
     },
   );
 });

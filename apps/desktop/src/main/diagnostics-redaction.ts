@@ -1,47 +1,76 @@
 import { redact } from "@linger/local-installation/redaction";
 
 const PEM_COMPLETE_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
-const PEM_UNTERMINATED_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*/g;
+  /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----/g;
+const PEM_UNTERMINATED_RE =
+  /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY(?: BLOCK)?-----[\s\S]*/g;
 
-// Values of keys that look secret in JSON ("accessToken": "…").
+// Values of keys that look secret in JSON ("accessToken": "...").
+// Segment lengths are bounded to keep matching strictly linear-time (no ReDoS).
 const SECRET_JSON_KEY =
-  /("[\w.-]*(?:token|secret|password|passwd|passphrase|cookie|credential|api[_-]?key|authorization|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|auth[_-]?key|master[_-]?key)[\w.-]*"\s*:\s*)("(?:[^"\\\n]|\\.)*"|[^\s,}\]]+)/gi;
+  /("[\w.-]{0,64}(?:token|secret|password|passwd|passphrase|cookie|credential|api[_-]?key|apikey|fal[_-]?key|authorization|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|auth[_-]?key|master[_-]?key|session[_-]?(?:id|token|key)|jwt)[\w.-]{0,64}"[ \t]*:[ \t]*)("(?:[^"\\\r\n]|\\.)*"|[^\s,}\]]+)/gi;
 
 // HTTP Cookie / Set-Cookie headers (full line so multi-cookie values never leak).
 const COOKIE_LINE_RE =
-  /(^|[\r\n]\s*|\s)((?:set-cookie|cookie)\s*:\s*)[^\r\n]+/gi;
+  /(^|[^\w-])((?:set-cookie|cookie)[ \t]*:[ \t]*)[^\r\n]+/gi;
 
-// HTTP Authorization / Proxy-Authorization headers with any scheme (Bearer, Basic, Token, ApiKey, Digest, AWS4-HMAC-SHA256, etc.).
+// HTTP Authorization / Proxy-Authorization headers with any common auth scheme
+// (Bearer, Basic, Token, ApiKey, Key [Fal], Bot, OAuth, Digest, AWS4-HMAC-SHA256, etc.).
 const AUTH_HEADER_RE =
-  /(\b(?:proxy-)?authorization\s*[:=]\s*(?:Bearer|Basic|Token|ApiKey|Digest|NTLM|Negotiate|AWS4-HMAC-SHA256)\s+)[^\r\n"',}]+/gi;
+  /(\b(?:proxy-)?authorization[ \t]*[:=][ \t]*(?:Bearer|Basic|Token|ApiKey|Key|Bot|OAuth|Digest|NTLM|Negotiate|AWS4-HMAC-SHA256|MAC|HOBA|Mutual|SCRAM-SHA-256)[ \t]+)[^\r\n"',}]+/gi;
+
+// Custom API/session key HTTP headers (e.g. x-api-key, x-fal-key, anthropic-api-key).
+const CUSTOM_SECRET_HEADER_RE =
+  /(^|[^\w-])((?:x-(?:api|fal|auth|access|session|csrf)[-_]?(?:key|token)|anthropic-api-key)[ \t]*[:=][ \t]*)[^\r\n"',}\s]+/gi;
 
 // Standalone Authorization scheme values (e.g. `Bearer <tok>` or `Basic <b64>`).
-const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
+const AUTH_SCHEME_RE = /\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{4,}/gi;
 
-// Space-separated CLI secret flags (e.g. `--api-key secret`, `--token secret`).
+// URL userinfo credentials, both `scheme://user:pass@` and token-only `scheme://token@`.
+const URL_USERINFO_RE =
+  /(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,15}:\/\/)[^\s/@"'<>]+@/gi;
+
+// Sensitive URL query and fragment parameters (`?token=`, `&api_key=`, `#access_token=`, etc.).
+const URL_PARAM_SECRET_RE =
+  /([?&#](?:[\w.-]{0,32}[_-])?(?:token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|key|secret|client[_-]?secret|password|passwd|auth|session|sig|signature|code|jwt|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature)=)[^&#\s"'<>]+/gi;
+
+// Space-separated CLI secret flags (e.g. `--api-key secret`, `--token secret`, `--fal-key secret`).
 const CLI_SECRET_FLAG_RE =
-  /((?:^|\s)--(?:api[_-]?key|token|access[_-]?token|refresh[_-]?token|password|passwd|passphrase|secret|client[_-]?secret)\s+)(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s"']+)/gi;
+  /((?:^|[ \t])--[a-z0-9_-]{0,32}(?:api[_-]?key|apikey|fal[_-]?key|token|password|passwd|passphrase|secret)[ \t]+)(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s"']+)/gi;
 
 // KV / env secrets not already covered by `@linger/local-installation/redaction`.
 const EXTRA_KV_SECRET_RE =
-  /(\b(?:[A-Z_][\w.-]*[_-])?(?:passphrase|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|auth[_-]?key|master[_-]?key)\b["']?\s*[:=]\s*)(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^\s,;}]+)/gi;
+  /(\b(?:[A-Z_][\w.-]{0,64}[_-])?(?:passphrase|private[_-]?key|access[_-]?key|signing[_-]?key|encryption[_-]?key|auth[_-]?key|master[_-]?key|fal[_-]?key)\b["']?[ \t]*[:=][ \t]*)(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^\s,;}]+)/gi;
 
 // Known API key / OAuth secret / cloud credential prefixes and JWTs.
 const KNOWN_SECRET_PREFIX_RE =
-  /\b(?:sk[-_][A-Za-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|GOCSPX-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,})\b/g;
+  /\b(?:sk[-_][A-Za-z0-9_-]{8,}|rk_(?:live|test)_[A-Za-z0-9_-]{10,}|whsec_[A-Za-z0-9_-]{10,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[0-9]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|GOCSPX-[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,}|glpat-[A-Za-z0-9_-]{10,}|npm_[A-Za-z0-9]{20,}|hf_[A-Za-z0-9]{20,}|fal_[A-Za-z0-9_-]{16,}|(?:thk|lng)_[A-Za-z0-9_-]{16,})\b/g;
 
 const JWT_RE =
   /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
 
 export function redactDiagnostics(text: string): string {
-  const preRedacted = text
-    .replace(PEM_COMPLETE_RE, "[REDACTED_PRIVATE_KEY]")
-    .replace(PEM_UNTERMINATED_RE, "[REDACTED_PRIVATE_KEY]")
+  let preRedacted = text;
+  if (preRedacted.includes("-----BEGIN ")) {
+    if (preRedacted.includes("-----END ")) {
+      preRedacted = preRedacted.replace(
+        PEM_COMPLETE_RE,
+        "[REDACTED_PRIVATE_KEY]",
+      );
+    }
+    preRedacted = preRedacted.replace(
+      PEM_UNTERMINATED_RE,
+      "[REDACTED_PRIVATE_KEY]",
+    );
+  }
+  preRedacted = preRedacted
     .replace(SECRET_JSON_KEY, '$1"[REDACTED]"')
     .replace(COOKIE_LINE_RE, "$1$2[REDACTED]")
     .replace(AUTH_HEADER_RE, "$1[REDACTED]")
+    .replace(CUSTOM_SECRET_HEADER_RE, "$1$2[REDACTED]")
     .replace(AUTH_SCHEME_RE, "$1 [REDACTED]")
+    .replace(URL_USERINFO_RE, "$1[REDACTED]@")
+    .replace(URL_PARAM_SECRET_RE, "$1[REDACTED]")
     .replace(CLI_SECRET_FLAG_RE, "$1[REDACTED]")
     .replace(EXTRA_KV_SECRET_RE, "$1[REDACTED]")
     .replace(KNOWN_SECRET_PREFIX_RE, "[REDACTED]")

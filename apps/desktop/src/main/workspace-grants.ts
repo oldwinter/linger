@@ -1,25 +1,130 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import type { WorkspaceGrant } from "./config.js";
 import {
+  isAbsolutePlatformPath,
   isPathWithinRoot,
   normalizePlatformPath,
 } from "./local-models-storage.js";
 import type { Module, ModuleContext } from "./modules.js";
+import { hasControlChars } from "./navigation.js";
+
+const MAX_WORKSPACE_PATH_LENGTH = 4096;
+
+const POSIX_BLOCKED_SYSTEM_ROOTS = [
+  "/etc",
+  "/private/etc",
+  "/System",
+  "/Library",
+  "/usr",
+  "/bin",
+  "/sbin",
+  "/boot",
+  "/dev",
+  "/proc",
+  "/sys",
+  "/root",
+  "/Applications",
+  "/var/db",
+  "/private/var/db",
+  "/var/root",
+  "/private/var/root",
+] as const;
+
+const HOME_SENSITIVE_SUBPATHS = [
+  ".ssh",
+  ".aws",
+  ".gnupg",
+  ".kube",
+  ".docker",
+  ".azure",
+  ".config/gcloud",
+  ".config/gh",
+  ".linger",
+  ".lingerx",
+  ".simplexai",
+  "Library/Keychains",
+  "Library/Application Support/Linger",
+  "Library/Application Support/LingerX",
+  "Library/Application Support/SimplexAI",
+  ".config/Linger",
+  ".config/LingerX",
+  ".local/share/Linger",
+  ".local/share/LingerX",
+  "AppData/Roaming/Linger",
+  "AppData/Roaming/LingerX",
+  "AppData/Local/Linger",
+  "AppData/Local/LingerX",
+] as const;
+
+const HOME_EXACT_PROTECTED_CONTAINERS = [
+  "Library",
+  "Library/Application Support",
+  "AppData",
+  "AppData/Roaming",
+  "AppData/Local",
+] as const;
+
+/**
+ * Normalizes a canonical path for `platform` and strips redundant trailing
+ * separators while preserving filesystem roots (`/`, `C:\`, `\\host\share`).
+ */
+export function normalizeWorkspacePath(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const normalized = normalizePlatformPath(rawPath, platform);
+  if (platform === "win32") {
+    const parsedRoot = path.win32.parse(normalized).root;
+    if (normalized === parsedRoot) return normalized;
+    return normalized.replace(/\\+$/, "");
+  }
+  if (normalized === "/") return "/";
+  return normalized.replace(/\/+$/, "");
+}
+
+function isFilesystemRoot(
+  normalizedPath: string,
+  platform: NodeJS.Platform,
+): boolean {
+  if (platform === "win32") {
+    const parsed = path.win32.parse(normalizedPath);
+    const trimmedRoot = parsed.root.replace(/\\+$/, "");
+    const trimmedPath = normalizedPath.replace(/\\+$/, "");
+    return trimmedPath.length === 0 || trimmedPath === trimmedRoot;
+  }
+  return normalizedPath === "/";
+}
 
 /**
  * Reports whether canonical `targetReal` lies at or beneath canonical
  * `grantRootReal` without prefix-sibling false positives (`/foo/bar-evil` vs
- * `/foo/bar`), handling Windows drive casing and extended-length prefixes.
+ * `/foo/bar`), handling Windows drive casing, trailing separators, and
+ * extended-length prefixes.
  */
 export function isWithinWorkspaceGrant(
   grantRootReal: string,
   targetReal: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  return isPathWithinRoot(grantRootReal, targetReal, platform);
+  if (
+    typeof grantRootReal !== "string" ||
+    typeof targetReal !== "string" ||
+    hasControlChars(grantRootReal) ||
+    hasControlChars(targetReal) ||
+    !isAbsolutePlatformPath(grantRootReal, platform) ||
+    !isAbsolutePlatformPath(targetReal, platform)
+  ) {
+    return false;
+  }
+  return isPathWithinRoot(
+    normalizeWorkspacePath(grantRootReal, platform),
+    normalizeWorkspacePath(targetReal, platform),
+    platform,
+  );
 }
 
 function sameWorkspaceGrantPath(
@@ -27,11 +132,160 @@ function sameWorkspaceGrantPath(
   right: string,
   platform: NodeJS.Platform = process.platform,
 ): boolean {
-  const normalizedLeft = normalizePlatformPath(left, platform);
-  const normalizedRight = normalizePlatformPath(right, platform);
+  const normalizedLeft = normalizeWorkspacePath(left, platform);
+  const normalizedRight = normalizeWorkspacePath(right, platform);
   return platform === "win32"
     ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
     : normalizedLeft === normalizedRight;
+}
+
+export interface ValidateWorkspaceGrantPathOptions {
+  readonly platform?: NodeJS.Platform;
+  readonly homeDir?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly protectedPaths?: readonly string[];
+  readonly tempDir?: string;
+}
+
+/**
+ * Rejects filesystem roots, the user's home root, OS system directories, and
+ * sensitive credential/keychain/LingerX internal state directories so Agents
+ * cannot be granted blanket read/write access to host secrets.
+ */
+export function validateWorkspaceGrantPath(
+  resolvedPath: string,
+  options: ValidateWorkspaceGrantPathOptions = {},
+): void {
+  const platform = options.platform ?? process.platform;
+  if (
+    typeof resolvedPath !== "string" ||
+    resolvedPath.length === 0 ||
+    resolvedPath.length > MAX_WORKSPACE_PATH_LENGTH ||
+    hasControlChars(resolvedPath) ||
+    !isAbsolutePlatformPath(resolvedPath, platform)
+  ) {
+    throw new Error("Workspace path is invalid");
+  }
+
+  const normalized = normalizeWorkspacePath(resolvedPath, platform);
+  if (isFilesystemRoot(normalized, platform)) {
+    throw new Error("Refusing to grant filesystem root as a workspace");
+  }
+
+  const platformPath = platform === "win32" ? path.win32 : path.posix;
+  const env = options.env ?? process.env;
+  const homeDir = options.homeDir ?? os.homedir();
+  const normalizedHome =
+    homeDir && isAbsolutePlatformPath(homeDir, platform)
+      ? normalizeWorkspacePath(homeDir, platform)
+      : undefined;
+
+  if (
+    normalizedHome &&
+    sameWorkspaceGrantPath(normalized, normalizedHome, platform)
+  ) {
+    throw new Error("Refusing to grant the home directory root as a workspace");
+  }
+
+  const blockedSubtrees: string[] = [];
+  if (platform === "win32") {
+    const systemRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+    const systemDrive = env.SystemDrive || "C:";
+    blockedSubtrees.push(
+      systemRoot,
+      `${systemDrive}\\Program Files`,
+      `${systemDrive}\\Program Files (x86)`,
+      `${systemDrive}\\ProgramData`,
+      `${systemDrive}\\System Volume Information`,
+    );
+    if (env.APPDATA && isAbsolutePlatformPath(env.APPDATA, platform)) {
+      if (sameWorkspaceGrantPath(normalized, env.APPDATA, platform)) {
+        throw new Error(
+          "Refusing to grant sensitive application data directory as a workspace",
+        );
+      }
+      blockedSubtrees.push(
+        platformPath.join(env.APPDATA, "Linger"),
+        platformPath.join(env.APPDATA, "LingerX"),
+        platformPath.join(env.APPDATA, "SimplexAI"),
+      );
+    }
+    if (
+      env.LOCALAPPDATA &&
+      isAbsolutePlatformPath(env.LOCALAPPDATA, platform)
+    ) {
+      if (sameWorkspaceGrantPath(normalized, env.LOCALAPPDATA, platform)) {
+        throw new Error(
+          "Refusing to grant sensitive application data directory as a workspace",
+        );
+      }
+      blockedSubtrees.push(
+        platformPath.join(env.LOCALAPPDATA, "Linger"),
+        platformPath.join(env.LOCALAPPDATA, "LingerX"),
+        platformPath.join(env.LOCALAPPDATA, "SimplexAI"),
+      );
+    }
+  } else {
+    blockedSubtrees.push(...POSIX_BLOCKED_SYSTEM_ROOTS);
+  }
+
+  if (normalizedHome) {
+    for (const container of HOME_EXACT_PROTECTED_CONTAINERS) {
+      const candidate = normalizeWorkspacePath(
+        platformPath.join(normalizedHome, ...container.split("/")),
+        platform,
+      );
+      if (sameWorkspaceGrantPath(normalized, candidate, platform)) {
+        throw new Error(
+          "Refusing to grant sensitive system or application container as a workspace",
+        );
+      }
+    }
+    for (const sub of HOME_SENSITIVE_SUBPATHS) {
+      blockedSubtrees.push(
+        platformPath.join(normalizedHome, ...sub.split("/")),
+      );
+    }
+  }
+
+  const rawTempDir = options.tempDir ?? os.tmpdir();
+  const normalizedTempDir =
+    rawTempDir && isAbsolutePlatformPath(rawTempDir, platform)
+      ? normalizeWorkspacePath(rawTempDir, platform)
+      : undefined;
+
+  const lingerHome = env.LINGER_HOME;
+  if (lingerHome && isAbsolutePlatformPath(lingerHome, platform)) {
+    blockedSubtrees.push(normalizeWorkspacePath(lingerHome, platform));
+  }
+
+  if (options.protectedPaths) {
+    for (const extra of options.protectedPaths) {
+      if (extra && isAbsolutePlatformPath(extra, platform)) {
+        blockedSubtrees.push(extra);
+      }
+    }
+  }
+
+  for (const blocked of blockedSubtrees) {
+    if (!isAbsolutePlatformPath(blocked, platform)) continue;
+    const canonicalBlocked = normalizeWorkspacePath(blocked, platform);
+    if (isWithinWorkspaceGrant(canonicalBlocked, normalized, platform)) {
+      // Allow sandboxed test runners whose TMPDIR lives inside LingerX's
+      // application-data directory without relaxing protection of the app-data
+      // root itself or any non-temp path.
+      const insideSandboxedTempDir =
+        options.homeDir === undefined &&
+        normalizedTempDir !== undefined &&
+        !sameWorkspaceGrantPath(canonicalBlocked, normalized, platform) &&
+        isWithinWorkspaceGrant(canonicalBlocked, normalizedTempDir, platform) &&
+        isWithinWorkspaceGrant(normalizedTempDir, normalized, platform);
+      if (insideSandboxedTempDir) continue;
+      throw new Error(
+        "Refusing to grant sensitive system or credential directory as a workspace",
+      );
+    }
+  }
 }
 
 export interface WorkspaceGrantsOptions {
@@ -40,6 +294,9 @@ export interface WorkspaceGrantsOptions {
   // Granted automatically once this computer is connected and nothing else
   // is, so Agents can be created without a setup step. Created if missing.
   readonly defaultDirectory?: string;
+  // Optional overrides for sensitive-path policy checks (mainly tests / userData).
+  readonly homeDir?: string;
+  readonly protectedPaths?: readonly string[];
 }
 
 export interface DefaultWorkspaceGrantFailure {
@@ -54,6 +311,7 @@ export class WorkspaceGrantsModule implements Module {
   #ctx: ModuleContext | undefined;
   #offComputerChanged: (() => void) | undefined;
   #ensuringDefault: Promise<void> | undefined;
+  #mutationChain: Promise<unknown> = Promise.resolve();
   #defaultFailure: DefaultWorkspaceGrantFailure | undefined;
 
   constructor(options: WorkspaceGrantsOptions) {
@@ -70,6 +328,9 @@ export class WorkspaceGrantsModule implements Module {
 
   async stop(): Promise<void> {
     this.#offComputerChanged?.();
+    this.#offComputerChanged = undefined;
+    await this.#ensuringDefault?.catch(() => undefined);
+    await this.#mutationChain.catch(() => undefined);
   }
 
   list(): WorkspaceGrant[] {
@@ -86,15 +347,50 @@ export class WorkspaceGrantsModule implements Module {
     return this.add(picked);
   }
 
-  async add(directory: string): Promise<WorkspaceGrant> {
+  add(directory: string): Promise<WorkspaceGrant> {
+    const run = this.#mutationChain.then(() => this.#addSerialized(directory));
+    this.#mutationChain = run.catch(() => undefined);
+    return run;
+  }
+
+  async #addSerialized(directory: string): Promise<WorkspaceGrant> {
     const ctx = this.#ctx!;
-    if (!directory || directory.includes("\0")) {
+    if (
+      typeof directory !== "string" ||
+      directory.length === 0 ||
+      directory.length > MAX_WORKSPACE_PATH_LENGTH ||
+      hasControlChars(directory) ||
+      !isAbsolutePlatformPath(directory, process.platform)
+    ) {
       throw new Error("Workspace path is invalid");
     }
-    const resolved = normalizePlatformPath(
+    const rawHomeDir = this.#options.homeDir ?? os.homedir();
+    const realHomeDir = rawHomeDir
+      ? await realpath(rawHomeDir).catch(() => rawHomeDir)
+      : undefined;
+    const validationOpts: ValidateWorkspaceGrantPathOptions = {
+      ...(this.#options.homeDir !== undefined
+        ? { homeDir: this.#options.homeDir }
+        : {}),
+      ...(this.#options.protectedPaths !== undefined
+        ? { protectedPaths: this.#options.protectedPaths }
+        : {}),
+    };
+    const resolvedValidationOpts: ValidateWorkspaceGrantPathOptions = {
+      ...(realHomeDir !== undefined ? { homeDir: realHomeDir } : {}),
+      ...(this.#options.protectedPaths !== undefined
+        ? { protectedPaths: this.#options.protectedPaths }
+        : {}),
+    };
+    validateWorkspaceGrantPath(directory, validationOpts);
+    const resolved = normalizeWorkspacePath(
       await realpath(directory),
       process.platform,
     );
+    validateWorkspaceGrantPath(resolved, validationOpts);
+    if (realHomeDir && realHomeDir !== rawHomeDir) {
+      validateWorkspaceGrantPath(resolved, resolvedValidationOpts);
+    }
     if (!(await stat(resolved)).isDirectory())
       throw new Error("Workspace must be a directory");
     const existing = this.list().find((g) =>

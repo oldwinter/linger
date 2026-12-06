@@ -25,6 +25,10 @@ const MAX_VIEWS = 8;
 const MAX_POPUPS = 2;
 // A view whose renderer died reloads once in this window, not in a loop.
 const CRASH_RELOAD_MS = 10_000;
+// Safe native compositor rectangle bounds for preview views.
+const MAX_BOUND_SIZE = 16_384;
+const MIN_BOUND_COORD = -16_384;
+const MAX_BOUND_COORD = 32_768;
 const COMMANDS = new Set<PreviewCommand>(["back", "forward", "reload"]);
 // Permissions a previewed site gets without asking: none that reach the
 // camera, microphone, location or notifications.
@@ -41,6 +45,7 @@ export interface PreviewViewsHost {
 interface Preview {
   readonly view: WebContentsView;
   readonly popups: Set<BrowserWindow>;
+  readonly cleanup: (() => void)[];
   crashedAt?: number;
 }
 
@@ -63,7 +68,10 @@ export function previewUrl(value: unknown): string | undefined {
 }
 
 function previewId(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 && value.length <= 128
+  return typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    !hasControlChars(value)
     ? value
     : undefined;
 }
@@ -83,14 +91,36 @@ export function windowBounds(
   if (!numbers.every((n) => typeof n === "number" && Number.isFinite(n)))
     return undefined;
   const [left, top, w, h] = numbers as [number, number, number, number];
-  if (w < 0 || h < 0) return undefined;
+  if (w < 0 || h < 0 || w > MAX_BOUND_SIZE || h > MAX_BOUND_SIZE)
+    return undefined;
+  if (
+    left < MIN_BOUND_COORD ||
+    left > MAX_BOUND_COORD ||
+    top < MIN_BOUND_COORD ||
+    top > MAX_BOUND_COORD
+  ) {
+    return undefined;
+  }
   const scale = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
-  return {
+  const scaled = {
     x: Math.round(page.x + left * scale),
     y: Math.round(page.y + top * scale),
     width: Math.round(w * scale),
     height: Math.round(h * scale),
   };
+  if (
+    scaled.width < 0 ||
+    scaled.height < 0 ||
+    scaled.width > MAX_BOUND_SIZE ||
+    scaled.height > MAX_BOUND_SIZE ||
+    scaled.x < MIN_BOUND_COORD ||
+    scaled.x > MAX_BOUND_COORD ||
+    scaled.y < MIN_BOUND_COORD ||
+    scaled.y > MAX_BOUND_COORD
+  ) {
+    return undefined;
+  }
+  return scaled;
 }
 
 let previewSession: Session | undefined;
@@ -104,6 +134,9 @@ function ensurePreviewSession(): Session {
   target.setPermissionCheckHandler((_contents, permission) =>
     PREVIEW_PERMISSIONS.has(permission),
   );
+  target.setDevicePermissionHandler?.(() => false);
+  target.setUSBProtectedClassesHandler?.(() => []);
+  target.setDisplayMediaRequestHandler?.((_request, callback) => callback({}));
   previewSession = target;
   return target;
 }
@@ -114,8 +147,13 @@ function previewWebPreferences(): Electron.WebPreferences {
     sandbox: true,
     contextIsolation: true,
     nodeIntegration: false,
+    nodeIntegrationInWorker: false,
+    nodeIntegrationInSubFrames: false,
     webSecurity: true,
     safeDialogs: true,
+    webviewTag: false,
+    allowRunningInsecureContent: false,
+    navigateOnDragDrop: false,
   };
 }
 
@@ -126,23 +164,42 @@ function isAllowedPreviewSubframeUrl(value: unknown): boolean {
   return previewUrl(value) !== undefined;
 }
 
-/** A page, view or popup may load only http and https. */
-function keepToWeb(contents: WebContents): void {
+/** A page, view or popup may load only http and https and cannot block unload. */
+function keepToWeb(contents: WebContents): () => void {
   const allowWeb = (event: { preventDefault(): void }, url: string) => {
     if (!previewUrl(url)) event.preventDefault();
   };
-  contents.on("will-navigate", (event, url) =>
-    allowWeb(event, typeof url === "string" ? url : event.url),
-  );
-  contents.on("will-redirect", (event) => allowWeb(event, event.url));
-  contents.on("will-frame-navigate", (event) => {
+  const onWillNavigate = (
+    event: Electron.Event & { url?: string },
+    url: string,
+  ) => allowWeb(event, typeof url === "string" ? url : (event.url ?? ""));
+  const onWillRedirect = (event: Electron.Event & { url: string }) =>
+    allowWeb(event, event.url);
+  const onWillFrameNavigate = (
+    event: Electron.Event & { isMainFrame: boolean; url: string },
+  ) => {
     if (event.isMainFrame) {
       allowWeb(event, event.url);
     } else if (!isAllowedPreviewSubframeUrl(event.url)) {
       event.preventDefault();
     }
-  });
-  contents.on("will-attach-webview", (event) => event.preventDefault());
+  };
+  const onWillAttachWebview = (event: Electron.Event) => event.preventDefault();
+  const onWillPreventUnload = (event: Electron.Event) => event.preventDefault();
+
+  contents.on("will-navigate", onWillNavigate);
+  contents.on("will-redirect", onWillRedirect);
+  contents.on("will-frame-navigate", onWillFrameNavigate);
+  contents.on("will-attach-webview", onWillAttachWebview);
+  contents.on("will-prevent-unload", onWillPreventUnload);
+
+  return () => {
+    contents.removeListener("will-navigate", onWillNavigate);
+    contents.removeListener("will-redirect", onWillRedirect);
+    contents.removeListener("will-frame-navigate", onWillFrameNavigate);
+    contents.removeListener("will-attach-webview", onWillAttachWebview);
+    contents.removeListener("will-prevent-unload", onWillPreventUnload);
+  };
 }
 
 /**
@@ -153,6 +210,7 @@ function keepToWeb(contents: WebContents): void {
 export class PreviewViews {
   readonly #host: PreviewViewsHost;
   readonly #previews = new Map<string, Preview>();
+  readonly #watchedWindows = new WeakSet<BaseWindow>();
 
   constructor(host: PreviewViewsHost) {
     this.#host = host;
@@ -196,6 +254,7 @@ export class PreviewViews {
   #fromPage(event: IpcMainInvokeEvent): boolean {
     const contents = this.#host.content()?.webContents;
     const server = this.#host.serverUrl();
+    const frameOrigin = event.senderFrame?.origin;
     return Boolean(
       contents &&
       server &&
@@ -203,8 +262,17 @@ export class PreviewViews {
       contents.mainFrame &&
       event.sender === contents &&
       event.senderFrame === contents.mainFrame &&
-      sameOrigin(contents.getURL(), server),
+      sameOrigin(contents.getURL(), server) &&
+      (typeof frameOrigin !== "string" || sameOrigin(frameOrigin, server)),
     );
+  }
+
+  #watchWindowClose(window: BaseWindow): void {
+    if (this.#watchedWindows.has(window)) return;
+    if (typeof window.once === "function") {
+      this.#watchedWindows.add(window);
+      window.once("closed", () => this.closeAll());
+    }
   }
 
   #open(id: string, value: unknown): void {
@@ -223,10 +291,16 @@ export class PreviewViews {
       const view = new WebContentsView({
         webPreferences: previewWebPreferences(),
       });
-      view.setBackgroundColor("#ffffff");
-      view.setVisible(false);
-      window.contentView.addChildView(view);
-      preview = { view, popups: new Set() };
+      try {
+        view.setBackgroundColor("#ffffff");
+        view.setVisible(false);
+        window.contentView.addChildView(view);
+      } catch (error) {
+        if (!view.webContents.isDestroyed()) view.webContents.close();
+        throw error;
+      }
+      this.#watchWindowClose(window);
+      preview = { view, popups: new Set(), cleanup: [] };
       this.#previews.set(id, preview);
       this.#guard(id, preview);
     }
@@ -279,6 +353,7 @@ export class PreviewViews {
     const preview = this.#previews.get(id);
     if (!preview) return;
     this.#previews.delete(id);
+    for (const off of preview.cleanup.splice(0)) off();
     const popups = [...preview.popups];
     preview.popups.clear();
     for (const popup of popups) if (!popup.isDestroyed()) popup.close();
@@ -300,8 +375,9 @@ export class PreviewViews {
   // site so a page cannot pass one off as Linger, and closed with the view.
   #guard(id: string, preview: Preview): void {
     const contents = preview.view.webContents;
-    keepToWeb(contents);
+    preview.cleanup.push(keepToWeb(contents));
     contents.setWindowOpenHandler((details) => {
+      if (this.#previews.get(id) !== preview) return { action: "deny" };
       const url = previewUrl(details.url);
       if (!url) return { action: "deny" };
       if (details.disposition !== "new-window") {
@@ -323,31 +399,54 @@ export class PreviewViews {
         },
       };
     });
+    // Kept attached even after close/destroy so late orphaned popups created in
+    // the same tick are closed immediately rather than leaking.
     contents.on("did-create-window", (popup) => {
-      if (this.#previews.get(id) !== preview) {
+      if (
+        this.#previews.get(id) !== preview ||
+        preview.popups.size >= MAX_POPUPS
+      ) {
         if (!popup.isDestroyed()) popup.close();
         return;
       }
       preview.popups.add(popup);
-      popup.once("closed", () => preview.popups.delete(popup));
-      keepToWeb(popup.webContents);
+      const cleanupPopupWeb = keepToWeb(popup.webContents);
       popup.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       const titleWithHost = () => {
+        if (popup.isDestroyed() || popup.webContents.isDestroyed()) return;
         const host = previewUrl(popup.webContents.getURL());
-        if (host && !popup.isDestroyed()) popup.setTitle(new URL(host).host);
+        if (host) popup.setTitle(new URL(host).host);
       };
-      popup.on("page-title-updated", (event) => event.preventDefault());
+      const preventTitle = (event: Electron.Event) => event.preventDefault();
+      popup.on("page-title-updated", preventTitle);
       popup.webContents.on("did-navigate", titleWithHost);
+      popup.webContents.on("did-redirect-navigation", titleWithHost);
+      popup.once("closed", () => {
+        preview.popups.delete(popup);
+        cleanupPopupWeb();
+        popup.removeListener("page-title-updated", preventTitle);
+        popup.webContents.removeListener("did-navigate", titleWithHost);
+        popup.webContents.removeListener(
+          "did-redirect-navigation",
+          titleWithHost,
+        );
+      });
     });
-    contents.once("destroyed", () => {
+    const onDestroyed = () => {
       if (this.#previews.get(id) === preview) {
         this.#close(id);
       }
-    });
-    const report = () => this.#report(id, contents);
-    contents.on("did-navigate", report);
-    contents.on("did-navigate-in-page", report);
-    contents.on("render-process-gone", (_event, details) => {
+    };
+    contents.once("destroyed", onDestroyed);
+    const report = () => {
+      if (this.#previews.get(id) !== preview) return;
+      this.#report(id, contents);
+    };
+    const onRenderProcessGone = (
+      _event: Electron.Event,
+      details: { reason: string },
+    ) => {
+      if (this.#previews.get(id) !== preview) return;
       this.#host.warn("preview.render_process_gone", {
         reason: details.reason,
       });
@@ -360,12 +459,29 @@ export class PreviewViews {
         return;
       preview.crashedAt = now;
       if (!contents.isDestroyed()) contents.reload();
+    };
+    contents.on("did-navigate", report);
+    contents.on("did-navigate-in-page", report);
+    contents.on("render-process-gone", onRenderProcessGone);
+    preview.cleanup.push(() => {
+      contents.removeListener("destroyed", onDestroyed);
+      contents.removeListener("did-navigate", report);
+      contents.removeListener("did-navigate-in-page", report);
+      contents.removeListener("render-process-gone", onRenderProcessGone);
     });
   }
 
   #report(id: string, contents: WebContents): void {
     const page = this.#host.content()?.webContents;
-    if (!page || page.isDestroyed() || contents.isDestroyed()) return;
+    const server = this.#host.serverUrl();
+    if (
+      !page ||
+      !server ||
+      page.isDestroyed() ||
+      contents.isDestroyed() ||
+      !sameOrigin(page.getURL(), server)
+    )
+      return;
     const state: PreviewViewState = {
       url: contents.getURL(),
       canGoBack: contents.navigationHistory.canGoBack(),

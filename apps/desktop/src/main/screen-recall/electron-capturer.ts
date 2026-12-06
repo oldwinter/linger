@@ -1,7 +1,11 @@
 import { execFile } from "node:child_process";
 
 import type { Logger } from "../log.js";
-import { normalizePrivacyText } from "./privacy-exclusions.js";
+import { hasControlChars } from "../navigation.js";
+import {
+  evaluatePrivacyGuard,
+  normalizePrivacyText,
+} from "./privacy-exclusions.js";
 import type {
   ActiveWindowInfo,
   CapturedFrame,
@@ -141,6 +145,8 @@ export interface SelectedCaptureSource {
   readonly matchedWindow: boolean;
 }
 
+const SAFE_WIN_DIR_RE = /^[A-Za-z]:\\[^;\r\n\0]+$/;
+
 /**
  * Builds a minimal, secret-free environment for OS foreground-window probe
  * subprocesses (`osascript`, `powershell.exe`, `xdotool`, `xprop`).
@@ -153,10 +159,14 @@ export function buildMinimalProbeEnv(
     const env: NodeJS.ProcessEnv = {};
     for (const key of ["SystemRoot", "WINDIR", "ComSpec", "TEMP", "TMP"]) {
       const value = sourceEnv[key];
-      if (value) env[key] = value;
+      if (value && !hasControlChars(value) && !value.includes(";")) {
+        env[key] = value;
+      }
     }
-    const systemRoot =
-      sourceEnv.SystemRoot || sourceEnv.WINDIR || "C:\\Windows";
+    const candidateRoot = env.SystemRoot || env.WINDIR || "";
+    const systemRoot = SAFE_WIN_DIR_RE.test(candidateRoot)
+      ? candidateRoot
+      : "C:\\Windows";
     env.PATH = `${systemRoot}\\System32\\WindowsPowerShell\\v1.0;${systemRoot}\\System32;${systemRoot}`;
     return env;
   }
@@ -173,7 +183,7 @@ export function buildMinimalProbeEnv(
       "XDG_RUNTIME_DIR",
     ]) {
       const value = sourceEnv[key];
-      if (value) env[key] = value;
+      if (value && !hasControlChars(value)) env[key] = value;
     }
   }
   return env;
@@ -191,6 +201,7 @@ function defaultExecCommand(
       [...args],
       {
         timeout: timeoutMs,
+        killSignal: "SIGKILL",
         maxBuffer: PROBE_MAX_BUFFER_BYTES,
         windowsHide: true,
         encoding: "utf8",
@@ -779,19 +790,51 @@ export function createElectronScreenCapturer(
 
       // Fail closed when falling back to a full-screen source if the active
       // window title could not be verified OR if any visible window on screen
-      // is a private/incognito window.
+      // is a private/incognito window, password manager, or sensitive surface.
       if (!selected.matchedWindow) {
         if (!window.windowTitle.trim()) {
           return null;
         }
-        const hasVisiblePrivateWindow = sources.some(
-          (source) =>
-            !isScreenSource(source) &&
-            source.thumbnail &&
-            !source.thumbnail.isEmpty() &&
-            isPrivateWindowTitle(source.name),
-        );
-        if (hasVisiblePrivateWindow) {
+        const hasVisibleSensitiveWindow = sources.some((source) => {
+          if (
+            isScreenSource(source) ||
+            !source.thumbnail ||
+            source.thumbnail.isEmpty()
+          ) {
+            return false;
+          }
+          const title = source.name.trim();
+          if (!title) return false;
+          if (isPrivateWindowTitle(title)) return true;
+          const inferredApp = inferAppNameFromTitle(title) || title;
+          const builtinGuard = {
+            enabled: true,
+            paused: false,
+            exclusions: { blockedApps: [], blockedTitlePatterns: [] },
+          } as const;
+          const inferredVerdict = evaluatePrivacyGuard(
+            {
+              windowId: source.id,
+              appName: inferredApp,
+              windowTitle: title,
+            },
+            builtinGuard,
+          );
+          if (!inferredVerdict.allowed) return true;
+          // Also evaluate with the full window title as appName so titles
+          // formatted as "AppName - Document" (e.g. "KeePassXC - Database.kdbx")
+          // cannot evade password-manager app exclusions.
+          const fullTitleVerdict = evaluatePrivacyGuard(
+            {
+              windowId: source.id,
+              appName: title,
+              windowTitle: title,
+            },
+            builtinGuard,
+          );
+          return !fullTitleVerdict.allowed;
+        });
+        if (hasVisibleSensitiveWindow) {
           return null;
         }
       }

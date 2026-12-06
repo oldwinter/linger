@@ -335,4 +335,81 @@ describe("vision-indexer", () => {
       }),
     ).rejects.toThrow(/exceeds/i);
   });
+
+  it("redacts secrets in extracted_text/summary, strips URL fragment tokens, cancels non-2xx bodies, and respects AbortSignal", async () => {
+    const fakeKey = ["sk", "-proj-", "SyntheticVisibleScreenKey9999"].join("");
+    const vlmUrl = await startLocalServer(() => ({
+      json: {
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                app_name: "Terminal",
+                window_title: "zsh — Authorization: Bearer visible_bearer_123",
+                summary: `Terminal displaying ${fakeKey}`,
+                extracted_text: `export OPENAI_API_KEY=${fakeKey}\nhttps://app.example.com/cb#access_token=frag_secret_99`,
+                visual_tags: ["terminal"],
+                dominant_colors: ["black"],
+                urls: [
+                  "https://app.example.com/cb#access_token=frag_secret_99",
+                ],
+              }),
+            },
+          },
+        ],
+      },
+    }));
+
+    const indexer = new LocalVisionIndexer();
+    const res = await indexer.indexFrame(sampleFrame(), {
+      localVlmUrl: vlmUrl,
+      localVlmModelId: "qwen2.5vl:3b",
+      localOcrUrl: null,
+      inferenceTimeoutMs: 5_000,
+    });
+    expect(res.summary).not.toContain(fakeKey);
+    expect(res.extracted_text).not.toContain(fakeKey);
+    expect(res.extracted_text).not.toContain("frag_secret_99");
+    expect(res.urls).toEqual(["https://app.example.com/cb"]);
+
+    // Non-2xx response cancels body cleanly.
+    let bodyCanceled = false;
+    const cancelIndexer = new LocalVisionIndexer({
+      fetchFn: async () =>
+        ({
+          ok: false,
+          status: 503,
+          body: {
+            cancel: async () => {
+              bodyCanceled = true;
+            },
+          },
+        }) as unknown as Response,
+    });
+    await expect(
+      cancelIndexer.indexFrame(sampleFrame(), {
+        localVlmUrl: "http://127.0.0.1:11434/v1/chat/completions",
+        localVlmModelId: "qwen2.5vl:3b",
+        localOcrUrl: null,
+        inferenceTimeoutMs: 5_000,
+      }),
+    ).rejects.toThrow(/HTTP 503/);
+    expect(bodyCanceled).toBe(true);
+
+    // Pre-aborted signal aborts before sending request.
+    const controller = new AbortController();
+    controller.abort(new Error("stopped"));
+    await expect(
+      indexer.indexFrame(
+        sampleFrame(),
+        {
+          localVlmUrl: vlmUrl,
+          localVlmModelId: "qwen2.5vl:3b",
+          localOcrUrl: null,
+          inferenceTimeoutMs: 5_000,
+        },
+        controller.signal,
+      ),
+    ).rejects.toThrow(/stopped/i);
+  });
 });

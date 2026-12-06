@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { hasControlChars } from "../navigation.js";
+
 export type CaptureReason = "window_switch" | "visual_delta" | "manual";
 
 export interface ActiveWindowInfo {
@@ -176,32 +178,52 @@ export class LocalOnlySecurityError extends Error {
 const LOOPBACK_IPV4_RE =
   /^127\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
 
+const MAX_LOOPBACK_URL_LENGTH = 2_048;
+
+function redactErrorUrl(rawUrl: string): string {
+  return rawUrl
+    .replace(/([a-z][a-z0-9+.-]{0,15}:\/\/)[^\s/@]+@/gi, "$1[REDACTED]@")
+    .slice(0, 256);
+}
+
 /**
  * Validates that a URL targets strictly this computer's loopback interface
  * (`localhost`, `127.0.0.0/8`, or `::1`) without credentials.
  */
 export function assertLoopbackOnlyUrl(rawUrl: string): URL {
+  if (
+    typeof rawUrl !== "string" ||
+    rawUrl.length === 0 ||
+    rawUrl.length > MAX_LOOPBACK_URL_LENGTH ||
+    hasControlChars(rawUrl)
+  ) {
+    throw new LocalOnlySecurityError(
+      "NON_LOOPBACK_ENDPOINT",
+      redactErrorUrl(String(rawUrl)),
+      "invalid URL",
+    );
+  }
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
   } catch {
     throw new LocalOnlySecurityError(
       "NON_LOOPBACK_ENDPOINT",
-      rawUrl,
+      redactErrorUrl(rawUrl),
       "invalid URL",
     );
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new LocalOnlySecurityError(
       "NON_LOOPBACK_ENDPOINT",
-      rawUrl,
+      redactErrorUrl(rawUrl),
       `unsupported protocol ${parsed.protocol}`,
     );
   }
   if (parsed.username || parsed.password) {
     throw new LocalOnlySecurityError(
       "NON_LOOPBACK_ENDPOINT",
-      rawUrl,
+      redactErrorUrl(rawUrl),
       "embedded credentials rejected",
     );
   }
@@ -214,7 +236,7 @@ export function assertLoopbackOnlyUrl(rawUrl: string): URL {
   if (!isLoopback) {
     throw new LocalOnlySecurityError(
       "NON_LOOPBACK_ENDPOINT",
-      rawUrl,
+      redactErrorUrl(rawUrl),
       `host "${host}" is not loopback`,
     );
   }
@@ -222,8 +244,8 @@ export function assertLoopbackOnlyUrl(rawUrl: string): URL {
 }
 
 export const privacyExclusionConfigSchema = z.object({
-  blockedApps: z.array(z.string().trim().min(1).max(120)),
-  blockedTitlePatterns: z.array(z.string().trim().min(1).max(200)),
+  blockedApps: z.array(z.string().trim().min(1).max(120)).max(200),
+  blockedTitlePatterns: z.array(z.string().trim().min(1).max(200)).max(200),
 });
 
 export const screenRecallConfigSchema = z.object({

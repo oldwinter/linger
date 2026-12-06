@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { constants as fsConstants } from "node:fs";
+import { open } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 
@@ -8,6 +9,8 @@ import { z } from "zod";
 import type { Translate } from "../i18n/language.js";
 import type { SetupDiagnosticsSend } from "../shared/setup.js";
 import { dialogMessages as m } from "./dialogs.messages.js";
+import { hasControlChars } from "./navigation.js";
+import { isRestrictedNetworkHost } from "./update-manifest.js";
 
 // Sends the diagnostics zip to a receiver that implements
 // docs/diagnostics-upload.md: one POST asks for a report id and a
@@ -28,6 +31,9 @@ export const HOSTED_DIAGNOSTICS_UPLOAD_URL: string | undefined =
 // Receivers may accept less; this keeps a runaway log from leaving at all.
 export const MAX_DIAGNOSTICS_UPLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_TICKET_RESPONSE_BYTES = 64 * 1024;
+const MAX_UPLOAD_HEADERS = 32;
+const MAX_UPLOAD_HEADER_VALUE_BYTES = 4096;
+const TOTAL_UPLOAD_TIMEOUT_MS = 5 * 60_000;
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 // eslint-disable-next-line no-control-regex
 const HEADER_VALUE_UNSAFE_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
@@ -38,6 +44,13 @@ const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
 // user name or password in the URL, since it is shown on the consent
 // screen and logged.
 export const isUploadUrl = (value: string): boolean => {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    hasControlChars(value)
+  ) {
+    return false;
+  }
   let url: URL;
   try {
     url = new URL(value);
@@ -77,6 +90,14 @@ const RESERVED_HEADERS = new Set([
   "content-length",
   "transfer-encoding",
   "connection",
+  "upgrade",
+  "te",
+  "trailer",
+  "keep-alive",
+  "proxy-authorization",
+  "proxy-connection",
+  "cookie",
+  "expect",
 ]);
 
 export class DiagnosticsUploadError extends Error {
@@ -101,11 +122,42 @@ export interface DiagnosticsUploadOptions {
   readonly onProgress?: (sent: number) => void;
 }
 
+const readOnlyNoFollowFlags = (): number =>
+  fsConstants.O_RDONLY |
+  (process.platform === "win32" ? 0 : (fsConstants.O_NOFOLLOW ?? 0));
+
+const openRegularBundleFile = async (
+  file: string,
+): Promise<Awaited<ReturnType<typeof open>>> => {
+  const handle = await open(file, readOnlyNoFollowFlags());
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw new DiagnosticsUploadError(
+        "The diagnostics bundle is not a regular file",
+        false,
+      );
+    }
+    return handle;
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    throw error;
+  }
+};
+
 const sha256File = async (file: string): Promise<string> => {
+  const handle = await openRegularBundleFile(file);
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file))
-    hash.update(chunk as Buffer);
-  return hash.digest("hex");
+  const stream = handle.createReadStream({ autoClose: true });
+  try {
+    for await (const chunk of stream) {
+      hash.update(chunk as Buffer);
+    }
+    return hash.digest("hex");
+  } catch (error) {
+    stream.destroy();
+    throw error;
+  }
 };
 
 const readBoundedJson = async (
@@ -142,6 +194,9 @@ const readBoundedJson = async (
       }
       chunks.push(value);
     }
+  } catch {
+    await reader.cancel().catch(() => undefined);
+    return undefined;
   } finally {
     reader.releaseLock();
   }
@@ -187,7 +242,11 @@ export const uploadDiagnostics = async (
       "The upload address must use https",
       false,
     );
-  if (options.bytes > MAX_DIAGNOSTICS_UPLOAD_BYTES)
+  if (
+    !Number.isSafeInteger(options.bytes) ||
+    options.bytes < 0 ||
+    options.bytes > MAX_DIAGNOSTICS_UPLOAD_BYTES
+  )
     throw new DiagnosticsUploadError(
       `The diagnostics are larger than ${MAX_DIAGNOSTICS_UPLOAD_BYTES / 1024 / 1024} MB`,
       false,
@@ -230,10 +289,12 @@ export const uploadDiagnostics = async (
   const endpointUrl = new URL(options.endpoint);
   const uploadTargetUrl = new URL(ticket.data.upload.url);
   // Prevent a remote HTTPS receiver from downgrading the upload to plaintext
-  // HTTP or pivoting into loopback services.
+  // HTTP or pivoting into loopback / private-network / cloud-metadata services.
+  const endpointIsPublic = !isRestrictedNetworkHost(endpointUrl.hostname);
   if (
-    endpointUrl.protocol === "https:" &&
-    uploadTargetUrl.protocol !== "https:"
+    (endpointUrl.protocol === "https:" &&
+      uploadTargetUrl.protocol !== "https:") ||
+    (endpointIsPublic && isRestrictedNetworkHost(uploadTargetUrl.hostname))
   ) {
     throw new DiagnosticsUploadError(
       "The server gave an answer this version of LingerX doesn't understand",
@@ -241,14 +302,18 @@ export const uploadDiagnostics = async (
     );
   }
   const headers: Record<string, string> = {};
+  let headerCount = 0;
   for (const [name, value] of Object.entries(ticket.data.upload.headers)) {
+    if (headerCount >= MAX_UPLOAD_HEADERS) break;
     if (
       RESERVED_HEADERS.has(name.toLowerCase()) ||
       !HEADER_NAME_RE.test(name) ||
-      HEADER_VALUE_UNSAFE_RE.test(value)
+      HEADER_VALUE_UNSAFE_RE.test(value) ||
+      Buffer.byteLength(value, "utf8") > MAX_UPLOAD_HEADER_VALUE_BYTES
     )
       continue;
     headers[name] = value;
+    headerCount += 1;
   }
   await put(ticket.data.upload.url, headers, options);
   return ticket.data.reportId;
@@ -256,15 +321,38 @@ export const uploadDiagnostics = async (
 
 // Streams the file with a Content-Length, which object stores require of
 // a presigned PUT, and reports the bytes sent.
-const put = (
+const put = async (
   url: string,
   headers: Record<string, string>,
   options: DiagnosticsUploadOptions,
-): Promise<void> =>
-  new Promise((resolve, reject) => {
+): Promise<void> => {
+  const handle = await openRegularBundleFile(options.file);
+  const source = handle.createReadStream({ autoClose: true });
+  return new Promise((resolve, reject) => {
     const target = new URL(url);
-    const fail = (message: string, retryable = true) =>
+    let settled = false;
+    const totalTimer = setTimeout(() => {
+      request.destroy(new Error("The upload timed out"));
+    }, TOTAL_UPLOAD_TIMEOUT_MS);
+    totalTimer.unref?.();
+
+    const cleanup = () => {
+      clearTimeout(totalTimer);
+      if (!source.destroyed) source.destroy();
+    };
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const fail = (message: string, retryable = true) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(new DiagnosticsUploadError(message, retryable));
+    };
+
     const request = (target.protocol === "https:" ? https : http).request(
       target,
       {
@@ -274,12 +362,15 @@ const put = (
       (response) => {
         response.resume();
         const status = response.statusCode ?? 0;
-        if (status >= 200 && status < 300) resolve();
-        else
+        if (status >= 200 && status < 300) {
+          succeed();
+        } else {
+          if (!request.destroyed) request.destroy();
           fail(
             `The upload was refused (HTTP ${status})`,
             status >= 500 || status === 403,
           );
+        }
       },
     );
     request.setTimeout(60_000, () =>
@@ -287,14 +378,17 @@ const put = (
     );
     request.on("error", (error) => fail(`The upload failed: ${error.message}`));
     let sent = 0;
-    const source = createReadStream(options.file);
     source.on("data", (chunk) => {
       sent += chunk.length;
       options.onProgress?.(sent);
     });
-    source.on("error", (error) => request.destroy(error));
+    source.on("error", (error) => {
+      request.destroy(error);
+      fail(`The upload failed: ${error.message}`);
+    });
     source.pipe(request);
   });
+};
 
 const PROGRESS_INTERVAL_MS = 150;
 
@@ -353,6 +447,14 @@ export class DiagnosticsSender {
         this.#set({
           phase: "failed",
           error: "No diagnostics server is set up.",
+          retry: false,
+        });
+        return;
+      }
+      if (!isUploadUrl(endpoint)) {
+        this.#set({
+          phase: "failed",
+          error: "The upload address must use https",
           retry: false,
         });
         return;
