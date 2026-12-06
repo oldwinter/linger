@@ -20,6 +20,9 @@ import {
   setDesktopNotificationPause,
 } from "./desktop-notification-pause";
 import {
+  needsYouInboxCount,
+  needsYouNoticeKeys,
+  needsYouNotices,
   roomMentionMessages,
   roomMentionNotices,
   useRoomMentionNotifications,
@@ -626,5 +629,191 @@ describe("useRoomMentionNotifications", () => {
     act(() => FakeNotification.shown[1]?.onclick?.());
     expect(showAndFocus).toHaveBeenCalledTimes(2);
     expect(openActionCenter).toHaveBeenCalledOnce();
+  });
+
+  it("handles malformed Needs You inbox payloads without crashing and falls back to zero", () => {
+    const setBadgeCount = vi.fn(async () => {});
+    (window as { lingerDesktop?: unknown }).lingerDesktop = {
+      notifications: { setBadgeCount },
+    };
+    const open = vi.fn();
+
+    const missingCountsInbox = {
+      decisions: [],
+      herdr_terminals: [],
+      waiting_work_items: [],
+    } as unknown as TeamHubNeedsYouInbox;
+
+    const { rerender } = renderHook(
+      (props: {
+        needsYouInbox?: TeamHubNeedsYouInbox;
+        rooms: TeamHubRoomListItem[];
+      }) =>
+        useRoomMentionNotifications({
+          needsYouInbox: props.needsYouInbox,
+          open,
+          roomId: undefined,
+          rooms: props.rooms,
+        }),
+      {
+        initialProps: {
+          needsYouInbox: missingCountsInbox,
+          rooms: [room("a", { mentions: 2 })],
+        },
+      },
+    );
+
+    expect(setBadgeCount).toHaveBeenLastCalledWith(2);
+    expect(FakeNotification.shown).toEqual([]);
+
+    const malformedPayloads: unknown[] = [
+      {
+        counts: null,
+        decisions: null,
+        generated_at: "2026-11-15T10:01:00Z",
+        herdr_terminals: null,
+        waiting_work_items: [],
+      },
+      {
+        counts: "invalid",
+        decisions: "not-an-array",
+        generated_at: "2026-11-15T10:02:00Z",
+        herdr_terminals: 42,
+      },
+      {
+        counts: [1, 2],
+        generated_at: "2026-11-15T10:03:00Z",
+      },
+      {
+        counts: { needs_you: Number.NaN, snoozed: 0, waiting: 0 },
+        decisions: [null, { decision_id: "dec_missing_card", snoozed: false }],
+        generated_at: "2026-11-15T10:04:00Z",
+        herdr_terminals: [null, { id: "term_missing_body", snoozed: false }],
+      },
+      null,
+      "corrupt-payload",
+    ];
+
+    for (const payload of malformedPayloads) {
+      expect(() => {
+        rerender({
+          needsYouInbox: payload as TeamHubNeedsYouInbox,
+          rooms: [room("a", { mentions: 2 })],
+        });
+      }).not.toThrow();
+    }
+
+    expect(setBadgeCount).toHaveBeenLastCalledWith(2);
+    expect(FakeNotification.shown).toEqual([]);
+
+    // Recovers cleanly when a subsequent valid inbox arrives.
+    const validInbox: TeamHubNeedsYouInbox = {
+      counts: { needs_you: 3, snoozed: 0, waiting: 0 },
+      decisions: [],
+      generated_at: "2026-11-15T10:05:00Z",
+      herdr_terminals: [],
+      waiting_work_items: [],
+    };
+    rerender({
+      needsYouInbox: validInbox,
+      rooms: [room("a", { mentions: 2 })],
+    });
+    expect(setBadgeCount).toHaveBeenLastCalledWith(5);
+  });
+});
+
+describe("needsYouInbox helpers defensive guards", () => {
+  it("falls back to 0 when counts is missing, null, non-object, or non-finite", () => {
+    const cases: unknown[] = [
+      undefined,
+      null,
+      "string-inbox",
+      [],
+      { decisions: [], herdr_terminals: [], waiting_work_items: [] },
+      { counts: null },
+      { counts: "3" },
+      { counts: 3 },
+      { counts: true },
+      { counts: [] },
+      { counts: {} },
+      { counts: { needs_you: null } },
+      { counts: { needs_you: "2" } },
+      { counts: { needs_you: Number.NaN } },
+      { counts: { needs_you: Number.POSITIVE_INFINITY } },
+      { counts: { needs_you: -5 } },
+    ];
+    for (const input of cases) {
+      expect(needsYouInboxCount(input as TeamHubNeedsYouInbox)).toBe(0);
+    }
+    expect(
+      needsYouInboxCount({
+        counts: { needs_you: 4, snoozed: 1, waiting: 2 },
+        decisions: [],
+        generated_at: "2026-11-15T10:00:00Z",
+        herdr_terminals: [],
+        waiting_work_items: [],
+      }),
+    ).toBe(4);
+  });
+
+  it("ignores malformed collections and entries in needsYouNoticeKeys and needsYouNotices", () => {
+    expect(needsYouNoticeKeys(undefined)).toEqual(new Set());
+    expect(needsYouNoticeKeys(null)).toEqual(new Set());
+    expect(
+      needsYouNoticeKeys({
+        decisions: null,
+        herdr_terminals: "invalid",
+      } as unknown as TeamHubNeedsYouInbox),
+    ).toEqual(new Set());
+
+    const partialInbox = {
+      decisions: [
+        null,
+        { decision_id: "dec_no_card", snoozed: false },
+        {
+          card: { status: "pending", title: "Approve access" },
+          decision_id: "dec_valid",
+          room_id: "room_1",
+          snoozed: false,
+        },
+      ],
+      generated_at: "2026-11-15T10:00:00Z",
+      herdr_terminals: [
+        null,
+        { snoozed: false },
+        { id: "term_empty", snoozed: false },
+        {
+          block_reason: "Needs sudo password",
+          computer_name: "Studio",
+          id: "term_valid",
+          snoozed: false,
+        },
+      ],
+    } as unknown as TeamHubNeedsYouInbox;
+
+    expect(needsYouNoticeKeys(partialInbox)).toEqual(
+      new Set([
+        "decision:dec_valid",
+        "terminal:term_empty",
+        "terminal:term_valid",
+      ]),
+    );
+    expect(needsYouNotices(partialInbox, new Set())).toEqual([
+      {
+        body: "Approve access",
+        key: "decision:dec_valid",
+        kind: "decision",
+        messageId: undefined,
+        roomId: "room_1",
+        title: "",
+      },
+      {
+        body: "Needs sudo password",
+        key: "terminal:term_valid",
+        kind: "herdr_terminal",
+        roomId: undefined,
+        title: "Studio",
+      },
+    ]);
   });
 });
