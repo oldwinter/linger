@@ -86,7 +86,10 @@ export function WorkItemShareAction({
         </span>
       ) : null}
       {send.isError ? (
-        <span className="text-xs leading-4 text-app-danger" role="alert">
+        <span
+          className="text-xs leading-4 text-(--app-status-danger-text)"
+          role="alert"
+        >
           {send.error.message || t(workM.workItemCouldNotBeSent)}
         </span>
       ) : null}

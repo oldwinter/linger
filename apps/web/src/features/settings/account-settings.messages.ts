@@ -209,6 +209,7 @@ export const accountSettingsMessages = defineMessages("accountSettings", {
   notificationsUnsupported:
     "This browser cannot show desktop notifications, so mentions stay in the Room list.",
   pausedUntil: "Paused until",
+  pausedUntilEnd: ".",
   resumeNow: "Resume now",
   pauseNotifications: "Pause notifications:",
   pauseForHour: "Pause for 1 hour",

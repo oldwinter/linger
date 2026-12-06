@@ -96,7 +96,7 @@ export function AccountSettingsPage() {
         </div>
       ) : accountQuery.error ? (
         <p
-          className="rounded-xl border border-[var(--app-status-danger-border)] bg-[var(--app-status-danger-surface)] p-4 text-sm text-app-danger"
+          className="rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) p-4 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
           role="alert"
         >
           {accountQuery.error.message}
@@ -123,10 +123,10 @@ export function AccountSettingsPage() {
 
       {statusMessage ? (
         <p
-          className="-mt-3 flex items-center gap-2 text-sm text-app-success"
+          className="-mt-3 flex items-center gap-2 text-sm text-app-success [overflow-wrap:anywhere]"
           role="status"
         >
-          <Icon icon={Tick02Icon} size={16} />
+          <Icon className="shrink-0" icon={Tick02Icon} size={16} />
           {statusMessage}
         </p>
       ) : null}
@@ -281,7 +281,7 @@ function AppearanceSettings() {
         </div>
         <div
           aria-labelledby={headingId}
-          className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border bg-muted p-1"
+          className="inline-flex shrink-0 flex-wrap items-center gap-1 self-start rounded-lg border border-border bg-muted p-1 sm:self-auto"
           role="radiogroup"
         >
           {THEME_OPTIONS.map((option) => {

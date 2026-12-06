@@ -164,6 +164,14 @@ export function ChangeAccountDialog({
                 resetFailure();
                 setNewEmail(event.target.value);
               }}
+              onKeyDown={(event) => {
+                if (
+                  event.key === "Enter" &&
+                  (event.nativeEvent.isComposing || event.keyCode === 229)
+                ) {
+                  event.preventDefault();
+                }
+              }}
               placeholder={t(accountSettingsMessages.newSignInEmailPlaceholder)}
               ref={emailRef}
               spellCheck={false}
@@ -184,6 +192,14 @@ export function ChangeAccountDialog({
                 onChange={(event) => {
                   resetFailure();
                   setCurrentPassword(event.target.value);
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Enter" &&
+                    (event.nativeEvent.isComposing || event.keyCode === 229)
+                  ) {
+                    event.preventDefault();
+                  }
                 }}
                 type={showPassword ? "text" : "password"}
                 value={currentPassword}
@@ -210,7 +226,10 @@ export function ChangeAccountDialog({
         </fieldset>
 
         {alertText ? (
-          <p className="mt-4 text-sm text-app-danger" role="alert">
+          <p
+            className="mt-4 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+            role="alert"
+          >
             {alertText}
           </p>
         ) : null}

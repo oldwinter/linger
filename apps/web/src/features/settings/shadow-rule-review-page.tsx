@@ -33,13 +33,13 @@ function formatReviewSummary(
   t: Translate,
 ): string {
   if (deleted === 0) {
-    return reviewResultCopy(promoted, left);
+    return reviewResultCopy(promoted, left, t);
   }
   if (promoted === 0 && left === 0) {
     return t(m.deletedSummary, { count: deleted });
   }
   if (promoted === 0) {
-    return `${reviewResultCopy(0, left)} ${t(m.deletedCountSuffix, { count: deleted })}`;
+    return `${reviewResultCopy(0, left, t)} ${t(m.deletedCountSuffix, { count: deleted })}`;
   }
   const promotedLine = t(m.promotedSummary, { count: promoted });
   if (left === 0) {
@@ -134,7 +134,7 @@ export function ShadowRuleReviewPage() {
       ? newestShadowDivergence(rules.data, currentId)
       : undefined;
   const difference = divergence
-    ? shadowDivergenceLine(divergence)
+    ? shadowDivergenceLine(divergence, t)
     : t(m.noDifferenceYet);
 
   return (
@@ -148,7 +148,7 @@ export function ShadowRuleReviewPage() {
         }
       />
       <Link
-        className="text-sm text-muted-foreground hover:text-foreground"
+        className="self-start rounded-sm text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         to={rulesPath}
       >
         {t(m.backToMyRules)}
@@ -159,7 +159,7 @@ export function ShadowRuleReviewPage() {
         </div>
       ) : rules.isError || !rules.data || !visit ? (
         <div className="flex flex-wrap items-center gap-3">
-          <p className="text-sm text-destructive" role="alert">
+          <p className="text-sm text-(--app-status-danger-text)" role="alert">
             {t(m.loadFailed)}
           </p>
           <Button
@@ -185,7 +185,7 @@ export function ShadowRuleReviewPage() {
           {promoted.length > 0 ? (
             <ul className="list-disc pl-5 text-sm text-foreground">
               {promoted.map((ruleId) => (
-                <li key={ruleId}>
+                <li className="[overflow-wrap:anywhere]" key={ruleId}>
                   {rules.data.rules.find((rule) => rule.id === ruleId)?.text ??
                     ruleId}
                 </li>
@@ -198,7 +198,7 @@ export function ShadowRuleReviewPage() {
           aria-label={current?.text ?? t(m.ruleFallbackLabel)}
           className="flex flex-col gap-4"
         >
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm tabular-nums text-muted-foreground">
             {t(m.ruleProgress, { current: index + 1, total: visit.length })}
           </p>
           {draft !== null ? (
@@ -236,7 +236,9 @@ export function ShadowRuleReviewPage() {
                 }}
                 value={draft}
               />
-              <p className="text-sm text-muted-foreground">{difference}</p>
+              <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
+                {difference}
+              </p>
               <div className="flex items-center gap-3">
                 <Button
                   disabled={command.isPending || !draft.trim() || !current}
@@ -262,8 +264,12 @@ export function ShadowRuleReviewPage() {
             </form>
           ) : (
             <>
-              <h2 className="text-xl text-foreground">{current?.text}</h2>
-              <p className="text-sm text-muted-foreground">{difference}</p>
+              <h2 className="text-xl text-foreground [overflow-wrap:anywhere]">
+                {current?.text}
+              </h2>
+              <p className="text-sm text-muted-foreground [overflow-wrap:anywhere]">
+                {difference}
+              </p>
               <div className="flex flex-wrap items-center gap-3">
                 <Button
                   disabled={command.isPending || !current}
@@ -318,7 +324,7 @@ export function ShadowRuleReviewPage() {
             </>
           )}
           {command.isError ? (
-            <p className="text-sm text-destructive" role="alert">
+            <p className="text-sm text-(--app-status-danger-text)" role="alert">
               {t(m.changeNotSaved)}
             </p>
           ) : null}

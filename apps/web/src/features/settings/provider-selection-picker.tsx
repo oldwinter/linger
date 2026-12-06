@@ -206,7 +206,7 @@ export function ProviderSelectionPicker({
         <h3 className="text-sm font-semibold text-app-ink">
           {t(PICKER_TITLE[provider])}
         </h3>
-        <span className="text-xs text-app-muted">
+        <span className="shrink-0 text-xs tabular-nums text-app-muted">
           {t(accountSettingsMessages.selectedOfMaximum, {
             selected: selections.length,
             maximum,
@@ -268,7 +268,10 @@ export function ProviderSelectionPicker({
         })}
       </div>
       {queryError ? (
-        <p className="mt-2 text-sm text-app-danger" role="alert">
+        <p
+          className="mt-2 text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {queryError.message}
         </p>
       ) : null}

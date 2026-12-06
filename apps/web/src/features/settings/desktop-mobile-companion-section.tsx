@@ -643,7 +643,8 @@ export function DesktopMobileCompanionSection({
               <div className="mt-4" role="status">
                 <FormFeedback tone="success">
                   {t(m.companionPairingSucceeded, {
-                    name: outcome?.deviceName ?? "Mobile",
+                    name:
+                      outcome?.deviceName ?? t(m.companionDefaultDeviceName),
                   })}
                 </FormFeedback>
               </div>
@@ -777,7 +778,9 @@ export function DesktopMobileCompanionSection({
                   {t(m.companionPairedDevices)}
                 </h2>
                 <StatusPill tone="neutral">
-                  {String(state.devices.length)}
+                  <span className="tabular-nums">
+                    {String(state.devices.length)}
+                  </span>
                 </StatusPill>
               </div>
               {state.devices.length > 0 ? (
@@ -794,8 +797,8 @@ export function DesktopMobileCompanionSection({
             </div>
 
             {confirmRevokeAll && state.devices.length > 0 ? (
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs">
-                <p className="font-medium text-destructive">
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-4 py-3 text-xs">
+                <p className="font-medium text-(--app-status-danger-text)">
                   {t(m.companionRevokeAllConfirm, {
                     count: String(state.devices.length),
                   })}
@@ -883,7 +886,7 @@ export function DesktopMobileCompanionSection({
                   {t(m.companionListenPort)}
                 </span>
                 <input
-                  className="rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground"
+                  className="rounded-lg border border-border bg-background px-3 py-1.5 text-sm tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   disabled={busy}
                   max={65535}
                   min={1024}
@@ -898,7 +901,7 @@ export function DesktopMobileCompanionSection({
                   {t(m.companionCustomHost)}
                 </span>
                 <input
-                  className="rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground"
+                  className="rounded-lg border border-border bg-background px-3 py-1.5 text-sm text-foreground placeholder:text-app-placeholder focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   disabled={busy}
                   onChange={(event) => setDraftCustomHost(event.target.value)}
                   placeholder={t(m.companionCustomHostPlaceholder)}
@@ -910,6 +913,7 @@ export function DesktopMobileCompanionSection({
               <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-foreground">
                 <input
                   checked={draftTls}
+                  className="size-4 cursor-pointer accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   disabled={busy}
                   onChange={(event) => setDraftTls(event.target.checked)}
                   type="checkbox"
@@ -920,6 +924,7 @@ export function DesktopMobileCompanionSection({
               <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-foreground">
                 <input
                   checked={draftMdns}
+                  className="size-4 cursor-pointer accent-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   disabled={busy}
                   onChange={(event) => setDraftMdns(event.target.checked)}
                   type="checkbox"
@@ -971,8 +976,8 @@ function CompanionDeviceRow({
 
   return (
     <li className="flex flex-col gap-2 py-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
+      <div className="flex flex-wrap items-center justify-between gap-3 sm:flex-nowrap">
+        <div className="min-w-0 flex-1">
           <p className="truncate text-sm font-medium text-foreground">
             {device.deviceName}
           </p>
@@ -1003,8 +1008,8 @@ function CompanionDeviceRow({
       </div>
 
       {confirming ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs">
-          <span className="font-medium text-destructive">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-(--app-status-danger-border) bg-(--app-status-danger-surface) px-3 py-2 text-xs">
+          <span className="font-medium text-(--app-status-danger-text) [overflow-wrap:anywhere]">
             {t(m.companionRevokeDeviceConfirm, { name: device.deviceName })}
           </span>
           <div className="flex items-center gap-2">

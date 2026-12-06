@@ -37,7 +37,10 @@ export function SaveDiagnosticsButton({
         {t(settingsMessages.saveDiagnostics)}
       </Button>
       {failed ? (
-        <p className="px-2.5 text-xs text-app-danger" role="alert">
+        <p
+          className="px-2.5 text-xs text-(--app-status-danger-text) [overflow-wrap:anywhere]"
+          role="alert"
+        >
           {t(settingsMessages.saveDiagnosticsFailed)}
         </p>
       ) : null}

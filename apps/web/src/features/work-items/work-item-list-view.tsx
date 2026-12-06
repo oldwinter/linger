@@ -154,7 +154,7 @@ export function WorkItemListView({
                   <td className="hidden whitespace-nowrap px-3 py-2.5 align-middle text-xs font-medium tabular-nums text-muted-foreground md:table-cell">
                     #{item.number}
                   </td>
-                  <td className="min-w-0 max-w-sm px-2 py-2.5 align-middle sm:px-3 md:min-w-[14rem]">
+                  <td className="min-w-0 max-w-[11.5rem] px-2 py-2.5 align-middle sm:max-w-sm sm:px-3 md:min-w-[14rem]">
                     <Link
                       aria-current={isFocused ? "location" : undefined}
                       className="block font-medium text-foreground [overflow-wrap:anywhere] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
@@ -180,7 +180,10 @@ export function WorkItemListView({
                     >
                       {item.title}
                     </Link>
-                    <WorkItemSpecialistBadge className="mt-1" item={item} />
+                    <WorkItemSpecialistBadge
+                      className="mt-1 max-w-[10.5rem] sm:max-w-full"
+                      item={item}
+                    />
                   </td>
                   <td className="whitespace-nowrap px-2 py-2.5 align-middle sm:px-3">
                     <ListStatusBadge status={status} />

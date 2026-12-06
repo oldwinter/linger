@@ -85,6 +85,7 @@ export function WorkItemStoryPage() {
       : [];
   const missingAssigneeText = assigneesMissingFromRoomText(
     missingAssignees.map((actor) => actor.name),
+    t,
   );
   const roomId =
     item?.work_room_id ??
@@ -109,7 +110,7 @@ export function WorkItemStoryPage() {
             itemQuery.error.status === 404
           ) ? (
           <div className="space-y-3" role="alert">
-            <p className="text-sm text-app-danger">
+            <p className="text-sm text-(--app-status-danger-text) [overflow-wrap:anywhere]">
               {itemQuery.error.message || t(m.workItemLoadFailed)}
             </p>
             <Button
@@ -131,25 +132,27 @@ export function WorkItemStoryPage() {
         ) : (
           <>
             <header>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-xs tabular-nums text-muted-foreground">
                 {t(item.kind === "issue" ? m.issueNumber : m.taskNumber, {
                   number: item.number,
                 })}
               </p>
-              <h1 className="mt-1 text-xl text-foreground">{item.title}</h1>
+              <h1 className="mt-1 text-xl text-foreground [overflow-wrap:anywhere]">
+                {item.title}
+              </h1>
               <WorkItemSpecialistBadge className="mt-2" item={item} />
               {openedDuring ? (
-                <p className="mt-3 text-sm text-foreground">
-                  {workOpenedDuringMeetingText(openedDuring)}{" "}
+                <p className="mt-3 text-sm text-foreground [overflow-wrap:anywhere]">
+                  {workOpenedDuringMeetingText(openedDuring, t)}{" "}
                   <Link
-                    className="underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    className="rounded-sm underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                     to={openedDuring.href}
                   >
                     {t(m.openThatMeeting)}
                   </Link>
                 </p>
               ) : null}
-              <p className="mt-3 whitespace-pre-wrap text-sm text-foreground">
+              <p className="mt-3 whitespace-pre-wrap text-sm text-foreground [overflow-wrap:anywhere]">
                 {item.description.trim()
                   ? item.description
                   : t(m.noDescriptionYet)}
@@ -159,18 +162,21 @@ export function WorkItemStoryPage() {
                   <p className="text-xs text-muted-foreground">
                     {t(m.pocketNoteFromThatDay)}
                   </p>
-                  <p className="mt-1 whitespace-pre-wrap text-sm text-foreground">
+                  <p className="mt-1 whitespace-pre-wrap text-sm text-foreground [overflow-wrap:anywhere]">
                     {noteQuery.data}
                   </p>
                 </blockquote>
               ) : null}
               {missingAssigneeText ? (
-                <p className="mt-3 text-sm text-foreground" role="status">
+                <p
+                  className="mt-3 text-sm text-foreground [overflow-wrap:anywhere]"
+                  role="status"
+                >
                   {missingAssigneeText}
                 </p>
               ) : null}
               {item.mandate ? (
-                <p className="mt-3 text-sm text-muted-foreground">
+                <p className="mt-3 text-sm text-muted-foreground [overflow-wrap:anywhere]">
                   {t(
                     item.mandate.strength === "create_and_delegate"
                       ? m.mandateStoryCreatedAndHandedOff
@@ -181,7 +187,10 @@ export function WorkItemStoryPage() {
               ) : null}
             </header>
             {timelineQuery.error ? (
-              <p className="text-sm text-destructive" role="alert">
+              <p
+                className="text-sm text-(--app-status-danger-text)"
+                role="alert"
+              >
                 {t(m.storyLoadFailed)}
               </p>
             ) : (
@@ -200,10 +209,10 @@ export function WorkItemStoryPage() {
                           className="rounded-2xl border border-border px-4 py-3"
                           key={entry.comment.id}
                         >
-                          <p className="text-xs text-muted-foreground">
+                          <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
                             {entry.comment.author.display_name}
                           </p>
-                          <p className="mt-1 whitespace-pre-wrap text-sm text-foreground">
+                          <p className="mt-1 whitespace-pre-wrap text-sm text-foreground [overflow-wrap:anywhere]">
                             {entry.comment.body.trim()
                               ? entry.comment.body
                               : t(m.commentWasRemoved)}
@@ -211,10 +220,10 @@ export function WorkItemStoryPage() {
                         </li>
                       ) : (
                         <li
-                          className="text-sm text-foreground"
+                          className="text-sm text-foreground [overflow-wrap:anywhere]"
                           key={entry.activity.id}
                         >
-                          {workItemActivityText(entry.activity)}
+                          {workItemActivityText(entry.activity, t)}
                         </li>
                       ),
                     )}
@@ -228,7 +237,7 @@ export function WorkItemStoryPage() {
             )}
             {roomId ? (
               <Link
-                className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="self-start rounded-sm text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 to={workRoomPath(tenantId, roomId)}
               >
                 {t(m.openWorkRoom)}
@@ -237,7 +246,7 @@ export function WorkItemStoryPage() {
           </>
         )}
         <Link
-          className="text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          className="self-start rounded-sm text-sm text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           to={{
             pathname: dashboardWorkItemPath(tenantId, workItemId),
             search: location.search,

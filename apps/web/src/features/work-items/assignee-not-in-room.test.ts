@@ -1,4 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   assigneesMissingFromRoom,
@@ -6,6 +9,10 @@ import {
 } from "./assignee-not-in-room";
 
 describe("assignee not in the room", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
+
   const jenny = { id: "jenny", name: "Jenny" };
   const codex = { id: "codex", name: "Codex" };
   const alex = { id: "alex", name: "Alex" };
@@ -32,5 +39,20 @@ describe("assignee not in the room", () => {
   it("stays quiet when every assignee is in the room", () => {
     expect(assigneesMissingFromRoom([jenny], new Set(["jenny"]))).toEqual([]);
     expect(assigneesMissingFromRoomText([])).toBeUndefined();
+  });
+
+  it("localizes missing-assignee sentences in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    expect(assigneesMissingFromRoomText(["Codex"])).toBe(
+      zhCN.workItems.assigneeMissingFromRoomSingle.replace("{name}", "Codex"),
+    );
+    expect(assigneesMissingFromRoomText(["Codex", "Alex"])).toBe(
+      zhCN.workItems.assigneeMissingFromRoomMultiple.replace(
+        "{names}",
+        zhCN.workItems.assigneeListTwo
+          .replace("{first}", "Codex")
+          .replace("{second}", "Alex"),
+      ),
+    );
   });
 });

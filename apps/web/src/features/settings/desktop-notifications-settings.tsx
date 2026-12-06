@@ -15,8 +15,9 @@ import {
   type DesktopNotificationPermission,
   requestDesktopNotificationPermission,
 } from "./desktop-notification-permission";
+import { formatLocale } from "@/i18n/language";
 import type { Message } from "@/i18n/messages";
-import { useT } from "@/i18n/use-translation";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { accountSettingsMessages as m } from "./account-settings.messages";
 
@@ -27,12 +28,14 @@ const statusCopy: Record<DesktopNotificationPermission, Message<string>> = {
   unsupported: m.notificationsUnsupported,
 };
 
-const pauseEndFormat = new Intl.DateTimeFormat("en-US", {
-  day: "numeric",
-  hour: "numeric",
-  minute: "2-digit",
-  month: "short",
-});
+function formatPauseEnd(iso: string, locale: string): string {
+  return new Intl.DateTimeFormat(locale, {
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    month: "short",
+  }).format(new Date(iso));
+}
 
 /**
  * The one place in the app that asks for notification permission, so the
@@ -44,7 +47,8 @@ export function DesktopNotificationsSettings({
 }: {
   accountId?: string;
 }) {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const [permission, setPermission] = useState<DesktopNotificationPermission>(
     desktopNotificationPermission,
   );
@@ -96,10 +100,10 @@ export function DesktopNotificationsSettings({
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <p className="text-sm text-foreground" role="status">
               {t(m.pausedUntil)}{" "}
-              <time dateTime={pausedUntil}>
-                {pauseEndFormat.format(new Date(pausedUntil))}
+              <time className="tabular-nums" dateTime={pausedUntil}>
+                {formatPauseEnd(pausedUntil, locale)}
               </time>
-              .
+              {t(m.pausedUntilEnd)}
             </p>
             <Button
               onClick={() => clearDesktopNotificationPause(accountId)}

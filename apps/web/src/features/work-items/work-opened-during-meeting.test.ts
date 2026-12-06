@@ -1,6 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
+import zhCN from "@/i18n/locales/zh-CN.json";
 
 import {
   workOpenedDuringMeeting,
@@ -32,6 +34,10 @@ function meeting(id: string, start: Date): TeamHubMemoryEntry {
 }
 
 describe("work opened during a meeting", () => {
+  afterEach(() => {
+    resetLanguageForTest();
+  });
+
   const start = new Date(2026, 10, 14, 10, 0, 0);
   const entries = [
     meeting("earlier", new Date(2026, 10, 14, 8, 0, 0)),
@@ -69,5 +75,32 @@ describe("work opened during a meeting", () => {
         minutesIn: 0,
       }),
     ).toBe("Opened as Meeting · Nov 14, 10:00 began.");
+  });
+
+  it("localizes meeting timing copy in zh-CN", async () => {
+    await setLanguage("zh-CN");
+    expect(
+      workOpenedDuringMeetingText({
+        href: "/meeting",
+        label: "Meeting · Nov 14, 10:00",
+        minutesIn: 0,
+      }),
+    ).toBe(
+      zhCN.workItems.openedDuringMeetingStart.replace(
+        "{label}",
+        "Meeting · Nov 14, 10:00",
+      ),
+    );
+    expect(
+      workOpenedDuringMeetingText({
+        href: "/meeting",
+        label: "Meeting · Nov 14, 10:00",
+        minutesIn: 18,
+      }),
+    ).toBe(
+      zhCN.workItems.openedDuringMeetingMinutes.other
+        .replace("{count}", "18")
+        .replace("{label}", "Meeting · Nov 14, 10:00"),
+    );
   });
 });

@@ -1,3 +1,6 @@
+import { translate, type Translate } from "@/i18n/language";
+import type { Message } from "@/i18n/messages";
+
 import {
   createWorkItemDashboardFilters,
   workItemDashboardFiltersSearch,
@@ -6,12 +9,20 @@ import {
   createWorkItemDashboardSort,
   workItemDashboardSortSearch,
 } from "./work-item-sort";
+import { workItemsMessages as m } from "./work-items.messages";
 
-const stateLabel: Record<string, string> = {
-  in_progress: "in progress",
-  open: "open",
-  resolved: "resolved",
-  waiting: "waiting",
+const stateMessage: Record<string, Message<string>> = {
+  in_progress: m.pairStateInProgress,
+  open: m.pairStateOpen,
+  resolved: m.pairStateResolved,
+  waiting: m.pairStateWaiting,
+};
+
+const priorityMessage: Record<string, Message<string>> = {
+  high: m.pairPriorityHigh,
+  low: m.pairPriorityLow,
+  medium: m.pairPriorityMedium,
+  urgent: m.pairPriorityUrgent,
 };
 
 /** The fields the side-by-side reading compares. Display only. */
@@ -65,31 +76,49 @@ export function workItemPairPath(
 export function workItemPairContrast(
   left: WorkItemPairFacts,
   right: WorkItemPairFacts,
+  t: Translate = translate,
 ): string {
   const lines: string[] = [];
   if (left.state !== right.state) {
     lines.push(
-      `${left.title} is ${labelState(left.state)}; ${right.title} is ${labelState(right.state)}.`,
+      t(m.pairStateDiff, {
+        leftState: labelState(left.state, t),
+        leftTitle: left.title,
+        rightState: labelState(right.state, t),
+        rightTitle: right.title,
+      }),
     );
   }
   if (left.priority !== right.priority) {
     lines.push(
-      `${left.title} is ${left.priority} priority; ${right.title} is ${right.priority} priority.`,
+      t(m.pairPriorityDiff, {
+        leftPriority: labelPriority(left.priority, t),
+        leftTitle: left.title,
+        rightPriority: labelPriority(right.priority, t),
+        rightTitle: right.title,
+      }),
     );
   }
   if (left.room !== right.room) {
     lines.push(
-      left.room
-        ? `${left.title} has a room doing the work; ${right.title} does not.`
-        : `${right.title} has a room doing the work; ${left.title} does not.`,
+      t(m.pairRoomDiff, {
+        withRoomTitle: left.room ? left.title : right.title,
+        withoutRoomTitle: left.room ? right.title : left.title,
+      }),
     );
   }
   if (lines.length === 0) {
-    return "Same state, same priority, and the same kind of room.";
+    return t(m.pairSameFacts);
   }
   return lines.join(" ");
 }
 
-function labelState(state: string) {
-  return stateLabel[state] ?? state;
+function labelState(state: string, t: Translate) {
+  const message = stateMessage[state];
+  return message ? t(message) : state;
+}
+
+function labelPriority(priority: string, t: Translate) {
+  const message = priorityMessage[priority];
+  return message ? t(message) : priority;
 }

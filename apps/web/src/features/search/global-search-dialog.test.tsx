@@ -79,7 +79,7 @@ describe("Global search dialog", () => {
     ).toBeVisible();
     expect(
       screen.getByRole("button", { name: translate(m.closeSearch) }),
-    ).toHaveClass("h-8");
+    ).toHaveClass("h-8", "focus-visible:ring-app-focus");
     expect(screen.getByRole("listbox")).toHaveClass("workspace-scrollbar");
     // Types are scopes the person steps into, not tabs or filter selects.
     expect(screen.queryByRole("tablist")).toBeNull();
@@ -289,7 +289,10 @@ describe("Global search dialog", () => {
     const messageRow = await results().findByRole("option", {
       name: /Deploy to test after the freeze/,
     });
-    expect(within(messageRow).getByText("in #All hands")).toBeVisible();
+    const inRoom = within(messageRow).getByText("in #All hands");
+    expect(inRoom).toBeVisible();
+    expect(inRoom).toHaveClass("min-w-0", "truncate");
+    expect(inRoom).not.toHaveClass("shrink-0");
     expect(messageRow.querySelector("mark")).toHaveTextContent("Deploy");
     // Messages lead, the first row is active, and group labels carry no counts.
     const rows = results().getAllByRole("option");

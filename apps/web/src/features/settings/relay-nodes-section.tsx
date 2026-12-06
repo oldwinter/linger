@@ -97,7 +97,7 @@ export function RelayNodesSection() {
             ))}
           </ul>
           <form
-            className="flex items-start gap-2"
+            className="flex flex-col gap-2 sm:flex-row sm:items-start"
             onSubmit={(event) => {
               event.preventDefault();
               if (url.trim()) add.mutate();
@@ -113,12 +113,20 @@ export function RelayNodesSection() {
                 setUrl(event.target.value);
                 add.reset();
               }}
+              onKeyDown={(event) => {
+                if (
+                  event.key === "Enter" &&
+                  (event.nativeEvent.isComposing || event.keyCode === 229)
+                ) {
+                  event.preventDefault();
+                }
+              }}
               placeholder="ws://203.0.113.7:7787"
               spellCheck={false}
               value={url}
             />
             <Button
-              className="mt-6"
+              className="self-start sm:mt-6"
               disabled={!url.trim()}
               loading={add.isPending}
               type="submit"
@@ -159,7 +167,7 @@ function RelayNodeRow({
         ? { tone: "success" as const, text: t(m.relayConnected) }
         : { tone: "neutral" as const, text: t(m.relayConnecting) };
   return (
-    <li className="flex items-center gap-3 px-6 py-4">
+    <li className="flex items-center gap-3 px-4 py-3.5 sm:px-6 sm:py-4">
       <div className="min-w-0 flex-1">
         <p className="flex items-center gap-2 text-sm text-foreground">
           <span className="truncate">{node.label}</span>
@@ -167,11 +175,11 @@ function RelayNodeRow({
             {t(node.kind === "official" ? m.relayOfficial : m.relayCustom)}
           </span>
         </p>
-        <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
+        <p className="mt-0.5 flex items-center gap-1.5 text-sm text-muted-foreground">
           <StatusDot tone={state.tone} />
-          {state.text}
+          <span className="shrink-0">{state.text}</span>
           <span aria-hidden>·</span>
-          <span className="truncate font-mono text-xs">{node.url}</span>
+          <span className="min-w-0 truncate font-mono text-xs">{node.url}</span>
         </p>
       </div>
       {node.kind === "custom" ? (
