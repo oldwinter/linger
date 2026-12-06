@@ -19,7 +19,9 @@ const (
 	unfinishedOccurrenceTTL = 24 * time.Hour
 	// precheckTimeout bounds external precheck command execution so a stalled
 	// precheck cannot hold a shared schedule queue worker slot indefinitely.
-	precheckTimeout = 30 * time.Second
+	// Allow a small margin above MaxPrecheckTimeout so a runner configured to
+	// the maximum timeout reports its own timeout detail before the outer guard.
+	precheckTimeout = MaxPrecheckTimeout + 5*time.Second
 )
 
 // fireOccurrence delivers one scheduled occurrence and enqueues the next one in

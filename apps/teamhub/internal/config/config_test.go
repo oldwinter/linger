@@ -11,6 +11,8 @@ import (
 
 var teamhubEnvironment = []string{
 	"TEAMHUB_PERMISSION_REVIEW",
+	"TEAMHUB_ROUTINE_PRECHECK_ENABLED",
+	"TEAMHUB_ROUTINE_PRECHECK_TIMEOUT",
 	"TEAMHUB_MOBILE_ENABLED",
 	"TEAMHUB_MOBILE_LAN_ADDRESS",
 	"TEAMHUB_MOBILE_RELAY_URL",
@@ -521,6 +523,63 @@ func TestMobileEnabledFlag(t *testing.T) {
 		cfg, err = Load()
 		if err != nil || cfg.Mobile.Enabled {
 			t.Fatalf("TEAMHUB_MOBILE_ENABLED=%q must keep mobile off: enabled=%v err=%v", value, cfg.Mobile.Enabled, err)
+		}
+	}
+}
+
+func TestRoutinePrecheckConfiguration(t *testing.T) {
+	clearTeamHubEnvironment(t)
+	t.Setenv("TEAMHUB_DATABASE_URL", "postgres://environment.example/teamhub")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RoutinePrecheck.Enabled {
+		t.Fatal("routine precheck execution must default to disabled")
+	}
+	if cfg.RoutinePrecheck.Timeout != DefaultRoutinePrecheckTimeout {
+		t.Fatalf("default RoutinePrecheck.Timeout = %s, want %s", cfg.RoutinePrecheck.Timeout, DefaultRoutinePrecheckTimeout)
+	}
+
+	t.Setenv("TEAMHUB_ROUTINE_PRECHECK_ENABLED", "yes")
+	if _, err = Load(); err == nil || !strings.Contains(err.Error(), "true or false") {
+		t.Fatalf("invalid boolean must fail: %v", err)
+	}
+	for _, value := range []string{"1", "true", "TRUE"} {
+		t.Setenv("TEAMHUB_ROUTINE_PRECHECK_ENABLED", value)
+		cfg, err = Load()
+		if err != nil || !cfg.RoutinePrecheck.Enabled {
+			t.Fatalf("TEAMHUB_ROUTINE_PRECHECK_ENABLED=%q must enable precheck: enabled=%v err=%v", value, cfg.RoutinePrecheck.Enabled, err)
+		}
+	}
+	for _, value := range []string{"0", "false"} {
+		t.Setenv("TEAMHUB_ROUTINE_PRECHECK_ENABLED", value)
+		cfg, err = Load()
+		if err != nil || cfg.RoutinePrecheck.Enabled {
+			t.Fatalf("TEAMHUB_ROUTINE_PRECHECK_ENABLED=%q must disable precheck: enabled=%v err=%v", value, cfg.RoutinePrecheck.Enabled, err)
+		}
+	}
+
+	t.Setenv("TEAMHUB_ROUTINE_PRECHECK_ENABLED", "true")
+	for _, bad := range []string{"not-a-duration", "0s", "-5s", "61s", "2m"} {
+		t.Setenv("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT", bad)
+		if _, err = Load(); err == nil || !strings.Contains(err.Error(), "positive duration up to 60s") {
+			t.Fatalf("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT=%q must fail: %v", bad, err)
+		}
+	}
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{raw: "5s", want: 5 * time.Second},
+		{raw: "15s", want: 15 * time.Second},
+		{raw: "60s", want: 60 * time.Second},
+	} {
+		t.Setenv("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT", tc.raw)
+		cfg, err = Load()
+		if err != nil || cfg.RoutinePrecheck.Timeout != tc.want {
+			t.Fatalf("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT=%q got %s err=%v, want %s", tc.raw, cfg.RoutinePrecheck.Timeout, err, tc.want)
 		}
 	}
 }

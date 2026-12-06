@@ -657,6 +657,22 @@ export function sanitizeChildEnv(
   }
   return clean;
 }
+
+/**
+ * Applies single-user Desktop local-server defaults to a sanitized child
+ * environment without mutating the source object. Routine prechecks default to
+ * enabled for the local Desktop server while still honoring explicit overrides
+ * such as `TEAMHUB_ROUTINE_PRECHECK_ENABLED=false`.
+ */
+export function applyLocalServerDefaults(
+  source: Readonly<NodeJS.ProcessEnv>,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...source };
+  if (!env.TEAMHUB_ROUTINE_PRECHECK_ENABLED?.trim()) {
+    env.TEAMHUB_ROUTINE_PRECHECK_ENABLED = "true";
+  }
+  return env;
+}
 // Bounded timeout budget for stopping local models via Go Computer Daemon
 // before terminating the Daemon on Desktop quit.
 const QUIT_LOCAL_MODELS_TIMEOUT_MS = 8_000;
@@ -2422,7 +2438,7 @@ export class LocalServerModule implements Module {
       this.#resolveDaemonExecutable(),
       this.#resolveAppVersion(),
     ]);
-    const env = sanitizeChildEnv(process.env);
+    const env = applyLocalServerDefaults(sanitizeChildEnv(process.env));
     if (daemon) {
       env.LINGER_COMPUTER_DAEMON = daemon;
     }

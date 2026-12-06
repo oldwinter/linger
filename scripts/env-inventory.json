@@ -274,6 +274,14 @@
         "TEAMHUB_LOCAL_MEDIA_GATEWAY_TOKEN",
         "TEAMHUB_LOCAL_MEDIA_GATEWAY_URL"
       ]
+    },
+    "routine-precheck": {
+      "owner": "docs",
+      "description": "Optional Routine precheck command executor settings read by TeamHub and defaulted to enabled by the Desktop local-server launcher. Off by default (TEAMHUB_ROUTINE_PRECHECK_ENABLED=false) for multi-tenant safety; TEAMHUB_ROUTINE_PRECHECK_TIMEOUT defaults to 15s (max 60s).",
+      "names": [
+        "TEAMHUB_ROUTINE_PRECHECK_ENABLED",
+        "TEAMHUB_ROUTINE_PRECHECK_TIMEOUT"
+      ]
     }
   }
 }

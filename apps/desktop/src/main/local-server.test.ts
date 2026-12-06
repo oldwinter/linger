@@ -77,6 +77,7 @@ import {
   PasswordChangeError,
   proveLocalServer,
   runChild,
+  applyLocalServerDefaults,
   sanitizeChildEnv,
   RUNTIME_LOOKUP_HINT_MS,
   RUNTIME_LOOKUP_LIMIT_MS,
@@ -248,6 +249,7 @@ if (args.includes("--check-byok")) {
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
       LINGER_APP_VERSION: process.env.LINGER_APP_VERSION,
       LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
+      TEAMHUB_ROUTINE_PRECHECK_ENABLED: process.env.TEAMHUB_ROUTINE_PRECHECK_ENABLED,
     }),
   );
   process.stdout.write(JSON.stringify({ ok: true, protocol: "openai-responses", url: "https://byok.example/v1/responses", modelId: "m" }) + "\n");
@@ -314,6 +316,7 @@ if (args.includes("--prefetch-bifrost")) {
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
       LINGER_APP_VERSION: process.env.LINGER_APP_VERSION,
       LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
+      TEAMHUB_ROUTINE_PRECHECK_ENABLED: process.env.TEAMHUB_ROUTINE_PRECHECK_ENABLED,
     }),
   );
   const hardware = { totalMemoryBytes: 64 * 1024 ** 3, diskFreeBytes: 200 * 1024 ** 3, gpus: [{ name: "RTX 4090" }] };
@@ -438,6 +441,7 @@ if (args.includes("--resume")) {
       LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
       LINGER_APP_VERSION: process.env.LINGER_APP_VERSION,
       LINGER_SYSTEM_HTTPS_PROXY: process.env.LINGER_SYSTEM_HTTPS_PROXY,
+      TEAMHUB_ROUTINE_PRECHECK_ENABLED: process.env.TEAMHUB_ROUTINE_PRECHECK_ENABLED,
     }),
   );
   const code = fs.existsSync(path.join(home, "resume-fails")) ? 1 : 0;
@@ -475,6 +479,7 @@ fs.writeFileSync(
     NODE_OPTIONS: process.env.NODE_OPTIONS,
     PGHOST: process.env.PGHOST,
     LINGER_COMPUTER_DAEMON: process.env.LINGER_COMPUTER_DAEMON,
+    TEAMHUB_ROUTINE_PRECHECK_ENABLED: process.env.TEAMHUB_ROUTINE_PRECHECK_ENABLED,
   }),
 );
 const serveStderr = path.join(home, "serve-stderr");
@@ -9943,6 +9948,151 @@ describe("sanitizeChildEnv", () => {
     expect(sanitized.LINGER_COMPUTER_TOKEN).toBeUndefined();
     expect(sanitized.TEAMHUB_LOCAL_IDENTITY_KEY).toBeUndefined();
     expect(source.LD_PRELOAD).toBe("/tmp/hook.so");
+  });
+});
+
+describe("applyLocalServerDefaults", () => {
+  it("enables TEAMHUB_ROUTINE_PRECHECK_ENABLED by default without mutating source env", () => {
+    const source: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin:/bin",
+    };
+    const next = applyLocalServerDefaults(source);
+    expect(next.TEAMHUB_ROUTINE_PRECHECK_ENABLED).toBe("true");
+    expect(source.TEAMHUB_ROUTINE_PRECHECK_ENABLED).toBeUndefined();
+  });
+
+  it("fills in true when TEAMHUB_ROUTINE_PRECHECK_ENABLED is blank", () => {
+    const next = applyLocalServerDefaults({
+      TEAMHUB_ROUTINE_PRECHECK_ENABLED: "   ",
+    });
+    expect(next.TEAMHUB_ROUTINE_PRECHECK_ENABLED).toBe("true");
+  });
+
+  it("preserves explicit overrides including false and 0", () => {
+    expect(
+      applyLocalServerDefaults({
+        TEAMHUB_ROUTINE_PRECHECK_ENABLED: "false",
+      }).TEAMHUB_ROUTINE_PRECHECK_ENABLED,
+    ).toBe("false");
+    expect(
+      applyLocalServerDefaults({
+        TEAMHUB_ROUTINE_PRECHECK_ENABLED: "0",
+      }).TEAMHUB_ROUTINE_PRECHECK_ENABLED,
+    ).toBe("0");
+    expect(
+      applyLocalServerDefaults({
+        TEAMHUB_ROUTINE_PRECHECK_ENABLED: "true",
+      }).TEAMHUB_ROUTINE_PRECHECK_ENABLED,
+    ).toBe("true");
+  });
+});
+
+describe("LocalServer routine precheck environment wiring", () => {
+  it("injects TEAMHUB_ROUTINE_PRECHECK_ENABLED=true on setup launch and resume by default and honors explicit false", async () => {
+    const daemonPath = "/app/resources/computer/linger-computer-daemon";
+    const seedInstalledRecord = (home: string) => {
+      mkdirSync(path.join(home, "desktop"), { recursive: true });
+      writeFileSync(
+        path.join(home, "desktop", "local-server.json"),
+        JSON.stringify({ repo: "/source", origin: "http://localhost:3000" }),
+      );
+    };
+    const priorPrecheck = process.env.TEAMHUB_ROUTINE_PRECHECK_ENABLED;
+    try {
+      delete process.env.TEAMHUB_ROUTINE_PRECHECK_ENABLED;
+      const defaultLaunch = fixture(
+        (home) => ({
+          ...withCheckout(home),
+          daemonExecutable: daemonPath,
+        }),
+        {},
+        checkout,
+        installerApi(),
+      );
+      await defaultLaunch.host.start();
+      await defaultLaunch.module.begin();
+      const defaultServerEnv = JSON.parse(
+        readFileSync(
+          path.join(defaultLaunch.home, "installer", "server-env.json"),
+          "utf8",
+        ),
+      ) as Record<string, string | undefined>;
+      expect(defaultServerEnv.TEAMHUB_ROUTINE_PRECHECK_ENABLED).toBe("true");
+      await defaultLaunch.host.stop("quit");
+
+      const defaultResume = fixture(
+        {
+          daemonExecutable: daemonPath,
+        },
+        {
+          serverUrl: "http://localhost:3000",
+          computerId: "cmp_1",
+        },
+        seedInstalledRecord,
+      );
+      await defaultResume.host.start();
+      await waitForInstaller(() =>
+        expect(defaultResume.module.status().phase).toBe("ready"),
+      );
+      const defaultResumeEnv = JSON.parse(
+        readFileSync(
+          path.join(defaultResume.home, "installer", "resume-env.json"),
+          "utf8",
+        ),
+      ) as Record<string, string | undefined>;
+      expect(defaultResumeEnv.TEAMHUB_ROUTINE_PRECHECK_ENABLED).toBe("true");
+      await defaultResume.host.stop("quit");
+
+      process.env.TEAMHUB_ROUTINE_PRECHECK_ENABLED = "false";
+      const disabledLaunch = fixture(
+        (home) => ({
+          ...withCheckout(home),
+          daemonExecutable: daemonPath,
+        }),
+        {},
+        checkout,
+        installerApi(),
+      );
+      await disabledLaunch.host.start();
+      await disabledLaunch.module.begin();
+      const disabledServerEnv = JSON.parse(
+        readFileSync(
+          path.join(disabledLaunch.home, "installer", "server-env.json"),
+          "utf8",
+        ),
+      ) as Record<string, string | undefined>;
+      expect(disabledServerEnv.TEAMHUB_ROUTINE_PRECHECK_ENABLED).toBe("false");
+      await disabledLaunch.host.stop("quit");
+
+      const disabledResume = fixture(
+        {
+          daemonExecutable: daemonPath,
+        },
+        {
+          serverUrl: "http://localhost:3000",
+          computerId: "cmp_1",
+        },
+        seedInstalledRecord,
+      );
+      await disabledResume.host.start();
+      await waitForInstaller(() =>
+        expect(disabledResume.module.status().phase).toBe("ready"),
+      );
+      const disabledResumeEnv = JSON.parse(
+        readFileSync(
+          path.join(disabledResume.home, "installer", "resume-env.json"),
+          "utf8",
+        ),
+      ) as Record<string, string | undefined>;
+      expect(disabledResumeEnv.TEAMHUB_ROUTINE_PRECHECK_ENABLED).toBe("false");
+      await disabledResume.host.stop("quit");
+    } finally {
+      if (priorPrecheck === undefined) {
+        delete process.env.TEAMHUB_ROUTINE_PRECHECK_ENABLED;
+      } else {
+        process.env.TEAMHUB_ROUTINE_PRECHECK_ENABLED = priorPrecheck;
+      }
+    }
   });
 });
 

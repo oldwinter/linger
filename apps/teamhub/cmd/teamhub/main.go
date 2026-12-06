@@ -8,6 +8,7 @@ import (
 
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/app"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/config"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/reminder"
 )
 
 func main() {
@@ -26,7 +27,7 @@ func main() {
 	}
 	cfg.ExternalApps.ComposioBaseURL = *composioBaseURL
 	os.Exit(serve(signals, cfg, logger, func(ctx context.Context) (shutdownApplication, error) {
-		application, err := app.New(ctx, cfg, app.Deps{})
+		application, err := app.New(ctx, cfg, appDeps(cfg))
 		if err != nil {
 			return nil, err
 		}
@@ -36,6 +37,20 @@ func main() {
 		}
 		return application, nil
 	}))
+}
+
+// appDeps constructs runtime-wired application dependencies from cfg. Routine
+// precheck execution stays fail-closed unless TEAMHUB_ROUTINE_PRECHECK_ENABLED
+// is explicitly enabled.
+func appDeps(cfg config.Config) app.Deps {
+	var deps app.Deps
+	if cfg.RoutinePrecheck.Enabled {
+		deps.ReminderPrecheckRunner = reminder.NewPrecheckRunner(reminder.PrecheckRunnerConfig{
+			Enabled: true,
+			Timeout: cfg.RoutinePrecheck.Timeout,
+		})
+	}
+	return deps
 }
 
 // TEAMHUB_SKIP_STARTUP_SKILL_RECONCILIATION=1 skips built-in Skill
