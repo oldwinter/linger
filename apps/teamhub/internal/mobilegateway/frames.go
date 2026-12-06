@@ -33,6 +33,9 @@ const (
 	// streamWindow is how many unacknowledged body bytes the phone may send
 	// on one stream before it waits for a window frame.
 	streamWindow = 256 * 1024
+	// maxStreamQueuedFrames bounds the number of unread frames buffered on one
+	// stream so 0-byte or tiny frames cannot grow the queue without bound.
+	maxStreamQueuedFrames = 512
 	// maxOpenStreams bounds the streams one session holds open at once.
 	maxOpenStreams = 64
 	// controlStream carries session-level control messages.
