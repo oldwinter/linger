@@ -364,14 +364,14 @@ SELECT count(*) FROM active_room_members WHERE room_id=$1 AND role='owner';
 -- name: CreateMessage :one
 -- clock_timestamp keeps Messages written in one transaction in write order.
 -- Contexts and attachments arrive already validated, in their order.
-INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, card_context_message_id, message_kind, local_run_id, notice, card_title, card_kind, created_at,
+INSERT INTO messages(id, tenant_id, room_id, author_actor_id, body, segments, card_context_message_id, message_kind, delivery_mode, local_run_id, notice, card_title, card_kind, created_at,
                      reply_to_message_id, context_message_ids, attachments, fired_routine_id, fired_routine_instruction, human_waiting, continues)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, sqlc.narg(notice)::jsonb, sqlc.narg(card_title), sqlc.narg(card_kind), clock_timestamp(),
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, coalesce(nullif(sqlc.arg(delivery_mode)::text,''),'queue'), $9, sqlc.narg(notice)::jsonb, sqlc.narg(card_title), sqlc.narg(card_kind), clock_timestamp(),
         sqlc.narg(reply_to_message_id), coalesce(sqlc.narg(context_message_ids)::text[],'{}'),
         coalesce(sqlc.narg(attachments)::jsonb,'[]'::jsonb), sqlc.narg(fired_routine_id), sqlc.narg(fired_routine_instruction),
         sqlc.arg(human_waiting)::boolean, sqlc.arg(continues)::boolean)
 RETURNING id, tenant_id, room_id, author_actor_id, body, segments,
-          card_context_message_id, message_kind, created_at, local_run_id, card_title;
+          card_context_message_id, message_kind, delivery_mode, created_at, local_run_id, card_title;
 
 -- A Run an Agent request names owns the Message only while it runs, belongs
 -- to the author and shows its status in the Message's collaboration Room.
@@ -386,7 +386,7 @@ WHERE run.run_id=sqlc.arg(run_id)::text AND run.status='running'
 
 -- name: GetMessageForAccount :one
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
-       m.card_context_message_id, m.message_kind, m.notice, m.card_title, m.card_kind,
+       m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
        m.reply_to_message_id,
        (card.message_id IS NOT NULL)::boolean AS has_card,
@@ -443,7 +443,7 @@ WITH message_page AS (
   LIMIT sqlc.arg(page_limit)::int
 )
 SELECT m.id, m.tenant_id, m.room_id, m.room_seq, m.author_actor_id, m.body, m.segments,
-       m.card_context_message_id, m.message_kind, m.notice, m.card_title, m.card_kind,
+       m.card_context_message_id, m.message_kind, m.delivery_mode, m.notice, m.card_title, m.card_kind,
        m.created_at,
        m.reply_to_message_id,
        (card.message_id IS NOT NULL)::boolean AS has_card,

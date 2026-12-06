@@ -110,7 +110,8 @@ func TestRoomRunRedeliversUnconfirmedFollowUps(t *testing.T) {
 	steerMention := func(key string) (string, string) {
 		t.Helper()
 		status, _, body := env.request(alice, http.MethodPost, "/v0/rooms/"+roomID+"/messages", map[string]any{
-			"raw_message": "@official @peer follow up",
+			"delivery_mode": "steer",
+			"raw_message":   "@official @peer follow up",
 			"segments": []map[string]any{
 				{"type": "reference", "content": "@official", "target": "actor_acme_official", "target_type": "agent"},
 				{"type": "text", "content": " "},

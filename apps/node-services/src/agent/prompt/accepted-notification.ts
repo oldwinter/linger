@@ -20,6 +20,7 @@ interface AcceptedNotification {
     body: string;
     author: string;
     mentioned: boolean;
+    deliveryMode?: "queue" | "steer";
     contextMessageIds?: readonly string[];
     resourceReferences?: readonly InboxResourceReference[];
     teamProtocol?: string;

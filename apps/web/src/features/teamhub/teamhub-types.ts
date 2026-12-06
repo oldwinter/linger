@@ -12,6 +12,14 @@ export type TeamHubRoomRunCancelResult =
   components["schemas"]["RoomRunCancelResult"];
 export type TeamHubRoomRunRedeliverResult =
   components["schemas"]["RoomRunRedeliverResult"];
+export type TeamHubRoomQueuedMessage =
+  components["schemas"]["RoomQueuedMessage"];
+export type TeamHubRoomQueuedMessageList =
+  components["schemas"]["RoomQueuedMessageList"];
+export type TeamHubRoomQueuedMessageSteerResult =
+  components["schemas"]["RoomQueuedMessageSteerResult"];
+export type TeamHubRoomQueuedMessageCancelResult =
+  components["schemas"]["RoomQueuedMessageCancelResult"];
 export type TeamHubCreatableAgentType =
   components["schemas"]["CreatableAgentType"];
 export type TeamHubMessageActivityRecord =
@@ -239,6 +247,8 @@ export type TeamHubPersonalProfileGenerationSourceInput =
 export type TeamHubCurrentIdentity = components["schemas"]["CurrentIdentity"];
 export type TeamHubErrorResponse = components["schemas"]["ErrorResponse"];
 export type TeamHubMessage = components["schemas"]["Message"];
+export type TeamHubMessageDeliveryMode =
+  components["schemas"]["MessageDeliveryMode"];
 export type TeamHubMessageReactionId =
   components["schemas"]["MessageReactionId"];
 export type TeamHubMessageReaction = components["schemas"]["MessageReaction"];

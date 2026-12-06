@@ -137,3 +137,85 @@ components:
         redelivered_count:
           type: integer
           minimum: 0
+    RoomQueuedMessage:
+      type: object
+      additionalProperties: false
+      required:
+        - message_id
+        - room_id
+        - raw_message
+        - author
+        - target_agents
+        - run_ids
+        - can_steer
+        - created_at
+      properties:
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        raw_message:
+          type: string
+          maxLength: 50000
+        author:
+          $ref: "./common.yaml#/components/schemas/ActorRef"
+        target_agents:
+          type: array
+          description: Agents whose queued Local Run currently holds this unclaimed Message.
+          items:
+            $ref: "./common.yaml#/components/schemas/ActorRef"
+        run_ids:
+          type: array
+          description: Queued Local Run IDs holding this unclaimed Message.
+          items:
+            type: string
+        can_steer:
+          type: boolean
+          description: True when at least one queued target Agent has an active running Run that can accept a steer.
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+    RoomQueuedMessageList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          description: Unclaimed queued Human conversation Messages waiting for an Agent in this Room or Thread, oldest first.
+          items:
+            $ref: "#/components/schemas/RoomQueuedMessage"
+    RoomQueuedMessageSteerResult:
+      type: object
+      additionalProperties: false
+      required: [message_id, status, steered_count]
+      properties:
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          type: string
+          enum: [steered, not_running, already_claimed, not_queued]
+          x-enum-varnames:
+            - RoomQueuedMessageSteerStatusSteered
+            - RoomQueuedMessageSteerStatusNotRunning
+            - RoomQueuedMessageSteerStatusAlreadyClaimed
+            - RoomQueuedMessageSteerStatusNotQueued
+        steered_count:
+          type: integer
+          minimum: 0
+    RoomQueuedMessageCancelResult:
+      type: object
+      additionalProperties: false
+      required: [message_id, status, canceled_count]
+      properties:
+        message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        status:
+          type: string
+          enum: [canceled, already_claimed, not_queued]
+          x-enum-varnames:
+            - RoomQueuedMessageCancelStatusCanceled
+            - RoomQueuedMessageCancelStatusAlreadyClaimed
+            - RoomQueuedMessageCancelStatusNotQueued
+        canceled_count:
+          type: integer
+          minimum: 0

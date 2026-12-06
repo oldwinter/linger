@@ -48,7 +48,7 @@ WITH pinned AS (
 )
 SELECT pin.message_id,pin.pinned_by_actor_id,pin.created_at AS pinned_at,
        m.id,m.tenant_id,m.room_id,m.room_seq,m.author_actor_id,m.body,m.segments,
-       m.card_context_message_id,m.message_kind,m.notice,m.card_title,m.card_kind,
+       m.card_context_message_id,m.message_kind,m.delivery_mode,m.notice,m.card_title,m.card_kind,
        m.created_at,m.reply_to_message_id,
        (card.message_id IS NOT NULL)::boolean AS has_card,
        author.kind AS author_kind,author.display_name AS author_display_name,

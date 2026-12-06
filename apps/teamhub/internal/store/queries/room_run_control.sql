@@ -224,3 +224,215 @@ WHERE item.tenant_id=sqlc.arg(tenant_id)::text
   AND room_actor_participating(origin_room.id, caller.id)
 ORDER BY item.created_at, item.id
 LIMIT 100;
+
+-- name: ListRoomQueuedMessagesForAccount :many
+-- Unclaimed queued Human conversation Messages waiting for an Agent in this
+-- Room or Thread, oldest first.
+SELECT m.id AS message_id,
+       m.tenant_id,
+       m.room_id,
+       m.body AS raw_message,
+       m.created_at,
+       author.id AS author_id,
+       author.kind AS author_kind,
+       author.display_name AS author_display_name,
+       agent.id AS agent_id,
+       agent.kind AS agent_kind,
+       agent.display_name AS agent_display_name,
+       run.run_id,
+       input.input_sequence,
+       EXISTS (
+           SELECT 1
+           FROM agent_local_runs active_run
+           WHERE active_run.context_key = run.context_key
+             AND active_run.status = 'running'
+             AND NOT active_run.cancellation_requested
+       )::boolean AS has_running_run
+FROM rooms room
+JOIN actors caller
+  ON caller.tenant_id = room.tenant_id
+ AND caller.account_id = sqlc.arg(account_id)::text
+ AND caller.kind = 'human'
+JOIN active_room_members membership
+  ON membership.room_id = collaboration_membership_room_id(room.id)
+ AND membership.actor_id = caller.id
+ AND room_actor_participating(room.id, caller.id)
+JOIN messages m
+  ON m.room_id = room.id
+ AND m.tenant_id = room.tenant_id
+ AND m.message_kind = 'conversation'
+JOIN actors author
+  ON author.id = m.author_actor_id
+ AND author.tenant_id = m.tenant_id
+ AND author.kind = 'human'
+JOIN agent_runtime_inputs input
+  ON input.source_message_id = m.id
+ AND input.source_kind = 'inbox'
+ AND input.status = 'handled'
+JOIN agent_local_run_inputs link
+  ON link.context_key = input.context_key
+ AND link.input_id = input.input_id
+ AND link.relation = 'initial'
+JOIN agent_local_runs run
+  ON run.run_id = link.run_id
+ AND run.context_key = link.context_key
+ AND run.status = 'queued'
+ AND NOT run.cancellation_requested
+JOIN agent_execution_contexts context
+  ON context.context_key = run.context_key
+ AND context.tenant_id = room.tenant_id
+ AND context.context_kind = 'meta'
+JOIN actors agent
+  ON agent.id = context.agent_actor_id
+ AND agent.tenant_id = context.tenant_id
+WHERE room.id = sqlc.arg(room_id)::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM room_agent_message_cancellations cancellation
+      WHERE cancellation.agent_actor_id = context.agent_actor_id
+        AND cancellation.message_id = m.id
+  )
+ORDER BY input.input_sequence, m.created_at, m.id, agent.id;
+
+-- name: GetRoomQueuedMessageControlAuthority :one
+-- Authorizes a Human Room member to promote or cancel a queued Message in the
+-- Room or Thread and tells whether the caller may mutate it (author or owner).
+SELECT m.id AS message_id,
+       m.tenant_id,
+       m.room_id,
+       caller.id AS caller_actor_id,
+       (m.author_actor_id = caller.id OR membership.role = 'owner')::boolean AS allowed
+FROM rooms room
+JOIN actors caller
+  ON caller.tenant_id = room.tenant_id
+ AND caller.account_id = sqlc.arg(account_id)::text
+ AND caller.kind = 'human'
+JOIN active_room_members membership
+  ON membership.room_id = collaboration_membership_room_id(room.id)
+ AND membership.actor_id = caller.id
+ AND room_actor_participating(room.id, caller.id)
+JOIN messages m
+  ON m.id = sqlc.arg(message_id)::text
+ AND m.room_id = room.id
+ AND m.tenant_id = room.tenant_id
+ AND m.message_kind = 'conversation'
+JOIN actors author
+  ON author.id = m.author_actor_id
+ AND author.tenant_id = m.tenant_id
+ AND author.kind = 'human'
+WHERE room.id = sqlc.arg(room_id)::text
+  AND room.deleted_at IS NULL
+  AND room.deletion_started_at IS NULL;
+
+-- name: ListAgentContextKeysForRoomMessage :many
+SELECT DISTINCT input.context_key
+FROM agent_runtime_inputs input
+JOIN agent_execution_contexts context
+  ON context.context_key = input.context_key
+WHERE input.source_message_id = sqlc.arg(message_id)::text
+  AND input.source_kind = 'inbox'
+  AND context.tenant_id = sqlc.arg(tenant_id)::text
+  AND context.context_kind = 'meta'
+ORDER BY input.context_key;
+
+-- name: ListAgentRuntimeInputsForMessageInContext :many
+SELECT input.input_id,
+       input.status AS input_status,
+       input.local_run_id,
+       coalesce(run.run_id, '')::text AS linked_run_id,
+       coalesce(run.status, '')::text AS linked_run_status,
+       coalesce(run.cancellation_requested, false)::boolean AS linked_run_cancellation_requested
+FROM agent_runtime_inputs input
+LEFT JOIN agent_local_run_inputs link
+  ON link.context_key = input.context_key
+ AND link.input_id = input.input_id
+ AND link.relation = 'initial'
+LEFT JOIN agent_local_runs run
+  ON run.run_id = link.run_id
+ AND run.context_key = link.context_key
+WHERE input.context_key = sqlc.arg(context_key)::text
+  AND input.source_message_id = sqlc.arg(message_id)::text
+  AND input.source_kind = 'inbox'
+ORDER BY input.input_sequence, input.input_id;
+
+-- name: HasActiveRunningRunInContext :one
+SELECT EXISTS (
+    SELECT 1
+    FROM agent_local_runs run
+    WHERE run.context_key = sqlc.arg(context_key)::text
+      AND run.status = 'running'
+      AND NOT run.cancellation_requested
+)::boolean;
+
+-- name: PromoteQueuedInboxInputToSteer :execrows
+WITH updated_payload AS (
+    SELECT jsonb_set(
+        payload,
+        '{acceptedNotification,messages,0,deliveryMode}',
+        '"steer"'::jsonb,
+        true
+    ) AS payload
+    FROM agent_runtime_inputs
+    WHERE context_key = sqlc.arg(context_key)::text
+      AND input_id = sqlc.arg(input_id)::text
+      AND status = 'handled'
+)
+UPDATE agent_runtime_inputs input
+SET status = 'steering',
+    local_run_id = NULL,
+    steer_group_id = sqlc.arg(steer_group_id)::text,
+    selection_result = '{"selected":"trusted_inbox_notification"}'::jsonb,
+    payload = updated_payload.payload,
+    payload_hash = sha256(convert_to(updated_payload.payload::text, 'UTF8')),
+    updated_at = clock_timestamp()
+FROM updated_payload
+WHERE input.context_key = sqlc.arg(context_key)::text
+  AND input.input_id = sqlc.arg(input_id)::text
+  AND input.status = 'handled';
+
+-- name: MarkQueuedInboxInputCanceled :execrows
+UPDATE agent_runtime_inputs
+SET local_run_id = NULL,
+    selection_result = '{"selected":"trusted_inbox_notification","effective":"canceled"}'::jsonb,
+    updated_at = clock_timestamp()
+WHERE context_key = sqlc.arg(context_key)::text
+  AND input_id = sqlc.arg(input_id)::text
+  AND status = 'handled';
+
+-- name: CountAgentLocalRunInputs :one
+SELECT count(*)::bigint
+FROM agent_local_run_inputs
+WHERE run_id = sqlc.arg(run_id)::text;
+
+-- name: CancelEmptyQueuedAgentLocalRunSilently :execrows
+UPDATE agent_local_runs
+SET status = 'canceled',
+    terminal = sqlc.arg(terminal)::jsonb,
+    status_room_id = NULL,
+    queue_ahead = NULL,
+    finished_at = clock_timestamp(),
+    updated_at = clock_timestamp()
+WHERE run_id = sqlc.arg(run_id)::text
+  AND context_key = sqlc.arg(context_key)::text
+  AND status = 'queued';
+
+-- name: InsertRoomAgentMessageCancellation :exec
+INSERT INTO room_agent_message_cancellations(tenant_id, room_id, agent_actor_id, message_id)
+VALUES (sqlc.arg(tenant_id)::text, sqlc.arg(room_id)::text, sqlc.arg(agent_actor_id)::text, sqlc.arg(message_id)::text)
+ON CONFLICT DO NOTHING;
+
+-- name: SetMessageDeliveryModeSteer :exec
+UPDATE messages
+SET delivery_mode = 'steer'
+WHERE id = sqlc.arg(message_id)::text
+  AND room_id = sqlc.arg(room_id)::text
+  AND tenant_id = sqlc.arg(tenant_id)::text
+  AND delivery_mode <> 'steer';
+
+-- name: PublishAgentInboxWake :exec
+SELECT publish_teamhub_realtime_wake('agent-inbox:all', sqlc.arg(kind)::text, sqlc.arg(context_key)::text, 0, 0);
+
+-- name: PublishRoomRunStatusInvalidation :exec
+SELECT publish_teamhub_realtime_wake('tenant:' || sqlc.arg(tenant_id)::text, 'invalidate.room-run-status', sqlc.arg(room_id)::text, 0, 0);

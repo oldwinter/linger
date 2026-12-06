@@ -28,6 +28,8 @@ import {
 } from "./message-composer-references";
 import { RoomChatComposerNotices } from "./room-chat-composer-notices";
 import { RoomExecutionDock } from "./message-timeline";
+import { QueuedMessagesBar } from "./queued-messages-bar";
+import { useRoomQueuedMessages } from "./use-room-queued-messages";
 import { roomOffersVoiceMaterials } from "./voice-mode/voice-materials-context";
 import { RoomComposerDock } from "./room-composer-dock";
 import { composerMessages } from "./composer.messages";
@@ -162,13 +164,32 @@ export function RoomChatComposerSection({
       busyAgentIdsKey ? busyAgentIdsKey.split("\0") : EMPTY_BUSY_AGENT_IDS,
     [busyAgentIdsKey],
   );
+  const agentWorking = busyAgentIds.length > 0;
+  const isRoomOwner = useMemo(
+    () =>
+      Boolean(currentActorId) &&
+      members.items.some(
+        (member) =>
+          member.actor.id === currentActorId && member.role === "owner",
+      ),
+    [currentActorId, members.items],
+  );
+  const queuedMessages = useRoomQueuedMessages({
+    client,
+    enabled: room.participation !== "left" && !room.archived_at,
+    roomId,
+    runStatuses: agentStreaming.runStatuses,
+    tenantId,
+  });
+  const peekSuppressedWithQueue =
+    peekSuppressed || queuedMessages.visibleItems.length > 0;
   const agentPeek = useMemo(
     () => ({
       busyAgentIds,
       directAgent: directAgentPeer,
-      suppressed: peekSuppressed,
+      suppressed: peekSuppressedWithQueue,
     }),
-    [busyAgentIds, directAgentPeer, peekSuppressed],
+    [busyAgentIds, directAgentPeer, peekSuppressedWithQueue],
   );
   const roomDocumentItems = roomDocuments.data?.items;
   const roomDocumentIds = useMemo(
@@ -339,9 +360,6 @@ export function RoomChatComposerSection({
     />
   );
 
-  const isOwner = members.items.some(
-    (member) => member.actor.id === currentActorId && member.role === "owner",
-  );
   const isActiveSideChat = Boolean(
     room.side_chat_of_room_id && room.direct_peer_active !== false,
   );
@@ -349,7 +367,10 @@ export function RoomChatComposerSection({
   if (room.participation === "left") return null;
   if (room.archived_at) {
     return (
-      <RoomArchivedBanner owner={isOwner && !isActiveSideChat} room={room} />
+      <RoomArchivedBanner
+        owner={isRoomOwner && !isActiveSideChat}
+        room={room}
+      />
     );
   }
 
@@ -392,9 +413,22 @@ export function RoomChatComposerSection({
       ) : (
         statusDock
       )}
+      <QueuedMessagesBar
+        actionError={queuedMessages.actionError}
+        actorDisplayNames={actorDisplayNames}
+        canManageAll={room.kind === "direct" || isRoomOwner}
+        currentActorId={currentActorId}
+        items={queuedMessages.visibleItems}
+        onCancel={queuedMessages.cancelMessage}
+        onDismissError={queuedMessages.dismissError}
+        onSteer={queuedMessages.steerMessage}
+        pendingActionByMessageId={queuedMessages.pendingActionByMessageId}
+        showTargetAgents={room.kind !== "direct"}
+      />
       <MessageComposer
         agentPeek={agentPeek}
         agentOptionsReady={agentDirectory.isSuccess}
+        agentWorking={agentWorking}
         attachmentDraftKey={`${draftScope.accountId}:${tenantId}:${roomId}`}
         attachmentEnabled
         // eslint-disable-next-line jsx-a11y/no-autofocus -- the field is focused on purpose because the user just opened this dialog or inline editor

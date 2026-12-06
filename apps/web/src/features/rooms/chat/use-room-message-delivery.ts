@@ -235,6 +235,7 @@ export function useRoomMessageDelivery({
       const result = await composition.createMessage({
         attachments: sending.attachmentInputs,
         body: sending.wireBody,
+        deliveryMode: sending.deliveryMode,
         voiceLiveTurn: sending.voiceLiveTurn,
         contextDocumentVersionIds: sending.contextDocumentVersionIds,
         documentReferences: sending.documentReferences,
@@ -403,6 +404,7 @@ export function useRoomMessageDelivery({
         [],
       contextMessages: value.contextMessages ?? [],
       createdAt: Date.now(),
+      deliveryMode: value.deliveryMode,
       idempotencyKey:
         value.messageIdempotencyKey ??
         value.attachmentIdempotencyKey ??
