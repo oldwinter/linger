@@ -203,17 +203,7 @@ func InsertOrWakeTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, opts *ri
 		return err
 	}
 	// A retryable job must count as a duplicate, or it is never found to wake.
-	var wakeOpts river.InsertOpts
-	if opts != nil {
-		wakeOpts = *opts
-	} else if withOpts, ok := args.(river.JobArgsWithInsertOpts); ok {
-		wakeOpts = withOpts.InsertOpts()
-	}
-	if len(wakeOpts.UniqueOpts.ByState) > 0 && !slices.Contains(wakeOpts.UniqueOpts.ByState, rivertype.JobStateRetryable) {
-		wakeOpts.UniqueOpts.ByState = append(slices.Clone(wakeOpts.UniqueOpts.ByState), rivertype.JobStateRetryable)
-	}
-	opts = &wakeOpts
-	result, err := client.InsertTx(ctx, tx, args, opts)
+	result, err := client.InsertTx(ctx, tx, args, mergeWakeInsertOpts(args, opts))
 	if err != nil {
 		return err
 	}
@@ -227,6 +217,32 @@ func InsertOrWakeTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, opts *ri
 		return err
 	}
 	return nil
+}
+
+func mergeWakeInsertOpts(args river.JobArgs, opts *river.InsertOpts) *river.InsertOpts {
+	var wakeOpts river.InsertOpts
+	var argOpts river.InsertOpts
+	hasArgOpts := false
+	if withOpts, ok := args.(river.JobArgsWithInsertOpts); ok {
+		argOpts = withOpts.InsertOpts()
+		hasArgOpts = true
+	}
+	if opts != nil {
+		wakeOpts = *opts
+		if uniqueOptsEmpty(wakeOpts.UniqueOpts) && hasArgOpts && !uniqueOptsEmpty(argOpts.UniqueOpts) {
+			wakeOpts.UniqueOpts = argOpts.UniqueOpts
+		}
+	} else if hasArgOpts {
+		wakeOpts = argOpts
+	}
+	if len(wakeOpts.UniqueOpts.ByState) > 0 && !slices.Contains(wakeOpts.UniqueOpts.ByState, rivertype.JobStateRetryable) {
+		wakeOpts.UniqueOpts.ByState = append(slices.Clone(wakeOpts.UniqueOpts.ByState), rivertype.JobStateRetryable)
+	}
+	return &wakeOpts
+}
+
+func uniqueOptsEmpty(opts river.UniqueOpts) bool {
+	return !opts.ByArgs && opts.ByPeriod == 0 && !opts.ByQueue && len(opts.ByState) == 0 && !opts.ExcludeKind
 }
 
 // errorLogger reports job failures through TeamHub's logger. River still
@@ -280,8 +296,19 @@ func retryableJobFailure(err error) bool {
 	return true
 }
 
-func (h errorLogger) HandlePanic(ctx context.Context, job *rivertype.JobRow, panicVal any, _ string) *river.ErrorHandlerResult {
-	h.log().ErrorContext(ctx, "panic in TeamHub job", "kind", job.Kind, "job_id", job.ID, "attempt", job.Attempt, "panic", panicVal)
+const maxLoggedPanicTraceBytes = 8192
+
+func truncateStackTrace(trace string) string {
+	if len(trace) <= maxLoggedPanicTraceBytes {
+		return trace
+	}
+	return trace[:maxLoggedPanicTraceBytes] + "\n...[truncated]"
+}
+
+func (h errorLogger) HandlePanic(ctx context.Context, job *rivertype.JobRow, panicVal any, trace string) *river.ErrorHandlerResult {
+	h.log().ErrorContext(ctx, "panic in TeamHub job",
+		"kind", job.Kind, "job_id", job.ID, "attempt", job.Attempt,
+		"panic", panicVal, "stack_trace", truncateStackTrace(trace))
 	return nil
 }
 
@@ -298,7 +325,7 @@ type enabledWorker[T river.JobArgs] struct {
 }
 
 func (w *enabledWorker[T]) Work(ctx context.Context, job *river.Job[T]) error {
-	if !w.enabled() {
+	if w.enabled != nil && !w.enabled() {
 		return nil
 	}
 	return w.Worker.Work(ctx, job)

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -255,25 +257,34 @@ func inspectCurrentAttemptRuns(input store.TaskInputRevision, effects []store.Ta
 	}
 	result := currentAttemptRuns{allTerminal: totalRuns > 0 && len(terminals) == totalRuns, lastRun: lastRun}
 	result.allSucceeded = result.allTerminal
-	for _, terminal := range terminals {
+	for _, runRef := range slices.Sorted(maps.Keys(terminals)) {
+		terminal := terminals[runRef]
 		switch terminal.Status {
 		case "succeeded":
 			if rt := strings.TrimSpace(terminal.RuntimeType); rt != "" && result.runtimeType == "" {
 				result.runtimeType = rt
 			}
 		case "failed":
+			code := strings.TrimSpace(terminal.TerminalCode)
+			msg := strings.TrimSpace(terminal.TerminalMessage)
+			if msg == "" {
+				msg = code
+			}
+			if msg == "" {
+				msg = "the Run failed"
+			}
+			// Keep failure classification deterministic across multi-run attempts:
+			// a non-rate-limited failure takes precedence over rate_limited so a
+			// real failure is never masked as a quota pause.
+			replaceFailure := !result.failed || (result.terminalCode == "rate_limited" && code != "rate_limited")
 			result.failed = true
 			result.allSucceeded = false
-			result.terminalCode = strings.TrimSpace(terminal.TerminalCode)
-			result.runtimeType = strings.TrimSpace(terminal.RuntimeType)
-			result.quotaResetsAt = strings.TrimSpace(terminal.QuotaResetsAt)
-			result.profileID = strings.TrimSpace(terminal.ProfileID)
-			result.failureMessage = strings.TrimSpace(terminal.TerminalMessage)
-			if result.failureMessage == "" {
-				result.failureMessage = result.terminalCode
-			}
-			if result.failureMessage == "" {
-				result.failureMessage = "the Run failed"
+			if replaceFailure {
+				result.terminalCode = code
+				result.runtimeType = strings.TrimSpace(terminal.RuntimeType)
+				result.quotaResetsAt = strings.TrimSpace(terminal.QuotaResetsAt)
+				result.profileID = strings.TrimSpace(terminal.ProfileID)
+				result.failureMessage = msg
 			}
 		case "canceled":
 			result.canceled = true

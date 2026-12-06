@@ -69,8 +69,10 @@ func WakeAuthorized(ctx context.Context, queries *store.Queries, source, tenantI
 		return err == nil, err
 	}
 	var grant *GrantReference
-	if err := json.Unmarshal(connectionGrant, &grant); err != nil {
-		return false, err
+	if len(connectionGrant) > 0 {
+		if err := json.Unmarshal(connectionGrant, &grant); err != nil {
+			return false, err
+		}
 	}
 	if source != SourceEvent && grant == nil {
 		return true, nil

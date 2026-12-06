@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -90,21 +91,27 @@ func DeleteTemplateRoutinesTx(ctx context.Context, queries *store.Queries, key s
 }
 
 // lockListenerConnectionsTx verifies the Agent's grant for every connection
-// the listener specs reference and share-locks it for the transaction.
+// the listener specs reference and share-locks them in canonical sorted ID
+// order so multi-connection specs cannot form AB-BA lock cycles.
 func lockListenerConnectionsTx(ctx context.Context, queries *store.Queries, tenantID, agentActorID string, specs []ListenerSpec) error {
-	locked := make(map[string]bool, len(specs))
+	accounts := make([]string, 0, len(specs))
+	seen := make(map[string]struct{}, len(specs))
 	for _, spec := range specs {
-		if locked[spec.Account] {
+		if _, ok := seen[spec.Account]; ok {
 			continue
 		}
+		seen[spec.Account] = struct{}{}
+		accounts = append(accounts, spec.Account)
+	}
+	slices.Sort(accounts)
+	for _, account := range accounts {
 		if _, err := queries.LockGrantedConnectionForListener(ctx, store.LockGrantedConnectionForListenerParams{
-			ConnectionID: spec.Account, AgentActorID: agentActorID, TenantID: tenantID,
+			ConnectionID: account, AgentActorID: agentActorID, TenantID: tenantID,
 		}); errors.Is(err, pgx.ErrNoRows) {
-			return errors.Join(ErrForbidden, errors.New("no active grant for connection "+spec.Account))
+			return errors.Join(ErrForbidden, errors.New("no active grant for connection "+account))
 		} else if err != nil {
 			return err
 		}
-		locked[spec.Account] = true
 	}
 	return nil
 }

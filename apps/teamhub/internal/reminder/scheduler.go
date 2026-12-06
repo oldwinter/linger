@@ -15,7 +15,12 @@ import (
 // unfinishedOccurrenceTTL bounds how long an undelivered wake or non-terminal
 // trigger Message can suppress later fires, so a lost wake cannot wedge a
 // Routine permanently.
-const unfinishedOccurrenceTTL = 24 * time.Hour
+const (
+	unfinishedOccurrenceTTL = 24 * time.Hour
+	// precheckTimeout bounds external precheck command execution so a stalled
+	// precheck cannot hold a shared schedule queue worker slot indefinitely.
+	precheckTimeout = 30 * time.Second
+)
 
 // fireOccurrence delivers one scheduled occurrence and enqueues the next one in
 // the same transaction. found is false when the occurrence is stale or skipped.
@@ -38,11 +43,14 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	if peek.PrecheckCommand.Valid && strings.TrimSpace(peek.PrecheckCommand.String) != "" {
 		precheckRan = true
 		precheckCmd = peek.PrecheckCommand.String
-		if s.precheck == nil {
+		precheckRunner := s.getPrecheck()
+		if precheckRunner == nil {
 			precheckPassed = false
 			precheckDetail = "precheck runner is not configured"
 		} else {
-			res, runErr := s.precheck(ctx, reminderFromRecord(peek))
+			precheckCtx, cancel := context.WithTimeout(ctx, precheckTimeout)
+			res, runErr := precheckRunner(precheckCtx, reminderFromRecord(peek))
+			cancel()
 			if runErr != nil {
 				return ScheduleResult{}, false, runErr
 			}
@@ -139,9 +147,10 @@ func (s *Service) fireOccurrence(ctx context.Context, reminderID string, dueAt t
 	}
 	// Automated quota_reset once_wait Routines directly resume their waiting
 	// Task atomically instead of posting a duplicate chat message.
-	if record.CadenceKind.String == "once_wait" && record.WaitEventSource.String == QuotaWaitEventSource && s.quotaTaskResumer != nil {
+	quotaResumer := s.getQuotaTaskResumer()
+	if record.CadenceKind.String == "once_wait" && record.WaitEventSource.String == QuotaWaitEventSource && quotaResumer != nil {
 		taskID := strings.TrimSpace(record.WaitEventKey.String)
-		resumed, resumeErr := s.quotaTaskResumer(ctx, tx, taskID, "Subscription quota reset window reached; automatically resuming task.")
+		resumed, resumeErr := quotaResumer(ctx, tx, taskID, "Subscription quota reset window reached; automatically resuming task.")
 		if resumeErr != nil {
 			return ScheduleResult{}, false, resumeErr
 		}

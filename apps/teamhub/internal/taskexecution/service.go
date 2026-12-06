@@ -12,6 +12,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,6 +28,7 @@ import (
 
 type Service struct {
 	pool               *pgxpool.Pool
+	mu                 sync.RWMutex
 	quotaWaitScheduler QuotaWaitScheduler
 }
 
@@ -263,11 +265,25 @@ func CreateManagedGeneration(
 	}, nil
 }
 
+// GetExecution loads the Task execution ledger from a single repeatable-read
+// snapshot so concurrent commits cannot produce torn reads across ledger tables.
 func (s *Service) GetExecution(ctx context.Context, taskID string) (Execution, error) {
-	if strings.TrimSpace(taskID) == "" {
+	if s == nil || s.pool == nil || strings.TrimSpace(taskID) == "" {
 		return Execution{}, ErrInvalid
 	}
-	return getExecution(ctx, store.New(s.pool), taskID)
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return Execution{}, err
+	}
+	defer tx.Rollback(ctx)
+	execution, err := getExecution(ctx, store.New(tx), taskID)
+	if err != nil {
+		return Execution{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Execution{}, err
+	}
+	return execution, nil
 }
 
 // GetExecutionForHuman authorizes through the Work Item visibility rule, then

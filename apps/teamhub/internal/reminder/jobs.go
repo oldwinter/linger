@@ -20,6 +20,9 @@ const (
 	// fireMaxAttempts bounds delivery retries for one occurrence. On the last
 	// attempt the occurrence is skipped so later occurrences still run.
 	fireMaxAttempts = 10
+	// maxOverdueEnqueuePerSweep caps one repair sweep transaction so a large
+	// downtime backlog drains across sweeps without holding a single long tx.
+	maxOverdueEnqueuePerSweep = 500
 )
 
 // FireArgs names one scheduled occurrence of a Reminder.
@@ -58,6 +61,9 @@ func enqueueFireTx(ctx context.Context, tx pgx.Tx, reminderID string, dueAt time
 // each delivered occurrence after commit. A scheduled wake for the AnotherMe of
 // a Human's direct Room joins the quiet-wake queue instead of going out at once.
 func AddJobWorkers(workers *river.Workers, service *Service, onFired func(ScheduleResult), logger *slog.Logger) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	river.AddWorker(workers, &fireWorker{service: service, onFired: onFired, logger: logger})
 }
 
@@ -66,6 +72,13 @@ type fireWorker struct {
 	service *Service
 	onFired func(ScheduleResult)
 	logger  *slog.Logger
+}
+
+func (w *fireWorker) log() *slog.Logger {
+	if w.logger != nil {
+		return w.logger
+	}
+	return slog.Default()
 }
 
 func (w *fireWorker) Work(ctx context.Context, job *river.Job[FireArgs]) error {
@@ -80,7 +93,7 @@ func (w *fireWorker) Work(ctx context.Context, job *river.Job[FireArgs]) error {
 			return skipErr
 		}
 		if skipped {
-			w.logger.ErrorContext(ctx, "skip Reminder occurrence after last delivery attempt",
+			w.log().ErrorContext(ctx, "skip Reminder occurrence after last delivery attempt",
 				"reminder_id", args.ReminderID, "due_at", args.DueAt, "error", err)
 		}
 		return nil
@@ -103,6 +116,9 @@ func (s *Service) EnqueueOverdueOccurrences(ctx context.Context) error {
 	rows, err := store.New(tx).ListOverdueRoomReminderOccurrences(ctx)
 	if err != nil {
 		return err
+	}
+	if len(rows) > maxOverdueEnqueuePerSweep {
+		rows = rows[:maxOverdueEnqueuePerSweep]
 	}
 	for _, row := range rows {
 		if err := enqueueFireTx(ctx, tx, row.ID, row.NextRunAt.Time); err != nil {
