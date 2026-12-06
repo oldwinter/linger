@@ -490,11 +490,18 @@ func alterEgoContextKey(agentManagementID, taskID string) (string, error) {
 }
 
 func truncateRunes(text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
 	if utf8.RuneCountInString(text) <= limit {
 		return text
 	}
 	runes := []rune(text)
-	return string(runes[:limit-utf8.RuneCountInString(taskReportTruncation)]) + taskReportTruncation
+	truncLen := utf8.RuneCountInString(taskReportTruncation)
+	if limit <= truncLen {
+		return string(runes[:limit])
+	}
+	return string(runes[:limit-truncLen]) + taskReportTruncation
 }
 
 // TaskView is what a Meta's task check shows about one delegated Task.

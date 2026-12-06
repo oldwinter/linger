@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +25,7 @@ import (
 
 type Service struct {
 	pool             *pgxpool.Pool
+	mu               sync.RWMutex
 	now              func() time.Time
 	feishuMail       FeishuMailFeed
 	precheck         PrecheckRunner
@@ -37,21 +39,66 @@ func New(pool *pgxpool.Pool) *Service {
 // SetPrecheckRunner configures the controlled precheck hook invoked before a
 // scheduled Routine with precheck_command wakes an Agent.
 func (s *Service) SetPrecheckRunner(runner PrecheckRunner) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
 	s.precheck = runner
+	s.mu.Unlock()
+}
+
+func (s *Service) getPrecheck() PrecheckRunner {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	runner := s.precheck
+	s.mu.RUnlock()
+	return runner
+}
+
+func (s *Service) getFeishuMail() FeishuMailFeed {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	feed := s.feishuMail
+	s.mu.RUnlock()
+	return feed
+}
+
+func (s *Service) getQuotaTaskResumer() QuotaTaskResumer {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	resumer := s.quotaTaskResumer
+	s.mu.RUnlock()
+	return resumer
 }
 
 // SetClock overrides the clock used by Service for deterministic testing.
 func (s *Service) SetClock(now func() time.Time) {
-	if now == nil {
-		s.now = time.Now
+	if s == nil {
 		return
 	}
-	s.now = now
+	s.mu.Lock()
+	if now == nil {
+		s.now = time.Now
+	} else {
+		s.now = now
+	}
+	s.mu.Unlock()
 }
 
 func (s *Service) currentTime() time.Time {
-	if s.now != nil {
-		return s.now().UTC()
+	if s != nil {
+		s.mu.RLock()
+		nowFn := s.now
+		s.mu.RUnlock()
+		if nowFn != nil {
+			return nowFn().UTC()
+		}
 	}
 	return time.Now().UTC()
 }

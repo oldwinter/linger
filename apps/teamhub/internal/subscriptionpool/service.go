@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -165,6 +166,7 @@ type UpdateInput struct {
 // Service manages subscription account profiles in PostgreSQL.
 type Service struct {
 	pool           *pgxpool.Pool
+	mu             sync.RWMutex
 	now            func() time.Time
 	onAccountReady func(ctx context.Context, tenantID, runtime string)
 	syncPusher     SyncPusher
@@ -186,7 +188,26 @@ func (s *Service) SetOnAccountReady(fn func(ctx context.Context, tenantID, runti
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
 	s.onAccountReady = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) notifyAccountReady(ctx context.Context, tenantID, runtime string) {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	fn := s.onAccountReady
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(ctx, tenantID, runtime)
+	}
+}
+
+func lockComputerPoolTx(ctx context.Context, tx pgx.Tx, computerID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('subscription_pool:' || $1::text, 0))`, computerID)
+	return err
 }
 
 // NormalizeRuntime validates and lowercases a subscription runtime identifier.
@@ -288,6 +309,9 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID, computerID
 		return Account{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockComputerPoolTx(ctx, tx, computerID); err != nil {
+		return Account{}, err
+	}
 
 	queries := store.New(tx)
 	count, err := queries.CountLocalComputerSubscriptionAccounts(ctx, computerID)
@@ -345,8 +369,8 @@ func (s *Service) Create(ctx context.Context, tenantID, ownerActorID, computerID
 	}
 	created := accountFromRow(row, true)
 	s.pushConfigToDaemon(ctx, tenantID, ownerActorID, computerID, nil)
-	if created.Enabled && created.Status == StatusReady && s.onAccountReady != nil {
-		s.onAccountReady(ctx, tenantID, created.Runtime)
+	if created.Enabled && created.Status == StatusReady {
+		s.notifyAccountReady(ctx, tenantID, created.Runtime)
 	}
 	return created, nil
 }
@@ -367,6 +391,9 @@ func (s *Service) Update(ctx context.Context, tenantID, computerID, accountID st
 		return Account{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockComputerPoolTx(ctx, tx, computerID); err != nil {
+		return Account{}, err
+	}
 
 	queries := store.New(tx)
 	existingRow, err := queries.GetLocalComputerSubscriptionAccount(ctx, store.GetLocalComputerSubscriptionAccountParams{
@@ -456,8 +483,8 @@ func (s *Service) Update(ctx context.Context, tenantID, computerID, accountID st
 
 	updated := accountFromRow(updatedRow, true)
 	s.pushConfigToDaemon(ctx, updated.TenantID, updated.OwnerActorID, computerID, nil)
-	if !wasReady && updated.Enabled && updated.Status == StatusReady && s.onAccountReady != nil {
-		s.onAccountReady(ctx, tenantID, updated.Runtime)
+	if !wasReady && updated.Enabled && updated.Status == StatusReady {
+		s.notifyAccountReady(ctx, tenantID, updated.Runtime)
 	}
 	return updated, nil
 }
@@ -472,6 +499,9 @@ func (s *Service) Delete(ctx context.Context, computerID, accountID string) erro
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockComputerPoolTx(ctx, tx, computerID); err != nil {
+		return err
+	}
 
 	queries := store.New(tx)
 	existing, err := queries.GetLocalComputerSubscriptionAccount(ctx, store.GetLocalComputerSubscriptionAccountParams{
@@ -508,7 +538,16 @@ func (s *Service) ResetCooldown(ctx context.Context, tenantID, computerID, accou
 	if s == nil || s.pool == nil || tenantID == "" || computerID == "" || strings.TrimSpace(accountID) == "" {
 		return Account{}, ErrInvalid
 	}
-	row, err := store.New(s.pool).ResetLocalComputerSubscriptionAccountCooldown(ctx, store.ResetLocalComputerSubscriptionAccountCooldownParams{
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Account{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockComputerPoolTx(ctx, tx, computerID); err != nil {
+		return Account{}, err
+	}
+
+	row, err := store.New(tx).ResetLocalComputerSubscriptionAccountCooldown(ctx, store.ResetLocalComputerSubscriptionAccountCooldownParams{
 		ID:         strings.TrimSpace(accountID),
 		ComputerID: computerID,
 	})
@@ -518,10 +557,13 @@ func (s *Service) ResetCooldown(ctx context.Context, tenantID, computerID, accou
 	if err != nil {
 		return Account{}, err
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return Account{}, err
+	}
 	updated := accountFromRow(row, true)
 	s.pushConfigToDaemon(ctx, updated.TenantID, updated.OwnerActorID, computerID, []string{updated.ID})
-	if updated.Enabled && updated.Status == StatusReady && s.onAccountReady != nil {
-		s.onAccountReady(ctx, tenantID, updated.Runtime)
+	if updated.Enabled && updated.Status == StatusReady {
+		s.notifyAccountReady(ctx, tenantID, updated.Runtime)
 	}
 	return updated, nil
 }
@@ -550,8 +592,13 @@ func (s *Service) listAccounts(ctx context.Context, computerID string, viewerIsO
 }
 
 func (s *Service) currentTime() time.Time {
-	if s != nil && s.now != nil {
-		return s.now().UTC()
+	if s != nil {
+		s.mu.RLock()
+		nowFn := s.now
+		s.mu.RUnlock()
+		if nowFn != nil {
+			return nowFn().UTC()
+		}
 	}
 	return time.Now().UTC()
 }

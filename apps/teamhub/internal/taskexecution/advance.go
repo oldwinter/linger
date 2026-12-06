@@ -38,7 +38,8 @@ func (s *Service) advanceExecution(ctx context.Context, input WorkerTransitionIn
 	if current.Execution.Snapshot.Generation != input.ExecutionGeneration || current.Execution.Snapshot.Revision != input.ExpectedExecutionRevision || current.Execution.Snapshot.ControlRevision != *input.ExpectedControlRevision {
 		return WorkerExecution{}, ErrConflict
 	}
-	for current.Lease != nil {
+	const maxAdvanceSteps = 16
+	for step := 0; current.Lease != nil && step < maxAdvanceSteps; step++ {
 		if err := ctx.Err(); err != nil {
 			return WorkerExecution{}, err
 		}

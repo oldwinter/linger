@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -23,7 +24,10 @@ import (
 const (
 	defaultSyncHTTPTimeout = 10 * time.Second
 	maxSyncBodyBytes       = 256 * 1024
-	maxLastErrorRunes      = 1000
+	// maxLastErrorRunes matches PostgreSQL CHECK (length(last_error) <= 500)
+	// in local_computer_subscription_accounts so long provider error bodies
+	// never abort telemetry reconciliation transactions.
+	maxLastErrorRunes = 500
 )
 
 // ProfileConfigSnapshot carries the authoritative profile configuration fields
@@ -91,7 +95,19 @@ func (s *Service) SetSyncPusher(fn SyncPusher) {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
 	s.syncPusher = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) getSyncPusher() SyncPusher {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	fn := s.syncPusher
+	s.mu.RUnlock()
+	return fn
 }
 
 // SetLogger overrides the logger used for sync diagnostics.
@@ -99,12 +115,19 @@ func (s *Service) SetLogger(logger *slog.Logger) {
 	if s == nil || logger == nil {
 		return
 	}
+	s.mu.Lock()
 	s.logger = logger
+	s.mu.Unlock()
 }
 
 func (s *Service) log() *slog.Logger {
-	if s != nil && s.logger != nil {
-		return s.logger
+	if s != nil {
+		s.mu.RLock()
+		logger := s.logger
+		s.mu.RUnlock()
+		if logger != nil {
+			return logger
+		}
 	}
 	return slog.Default()
 }
@@ -174,6 +197,9 @@ func (s *Service) ReconcileRuntimeTelemetry(
 		return ReconcileTelemetryResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := lockComputerPoolTx(ctx, tx, computerID); err != nil {
+		return ReconcileTelemetryResult{}, err
+	}
 
 	var actualTenantID, actualOwnerActorID, computerStatus string
 	var removedAt pgtype.Timestamptz
@@ -209,12 +235,9 @@ func (s *Service) ReconcileRuntimeTelemetry(
 
 	updatedCount := 0
 	recoveredSet := make(map[string]struct{})
-	for _, reported := range profiles {
-		id := strings.TrimSpace(reported.ID)
-		if id == "" {
-			continue
-		}
-		existing, ok := existingByID[id]
+	canonicalProfiles := dedupeAndSortTelemetry(profiles)
+	for _, reported := range canonicalProfiles {
+		existing, ok := existingByID[reported.ID]
 		if !ok {
 			// TeamHub owns profile existence; ignore profiles deleted in TeamHub.
 			continue
@@ -271,21 +294,16 @@ func (s *Service) ReconcileRuntimeTelemetry(
 	}
 
 	if updatedCount > 0 {
-		queries := store.New(tx)
-		if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
+		s.invalidateBestEffortInTx(ctx, tx, "subscription_pool.invalidate_computers_failed", computerID, realtime.Invalidation{
 			TenantID: tenantID,
 			Resource: realtime.InvalidateComputers,
 			ID:       tenantID,
-		}); err != nil {
-			s.log().Warn("subscription_pool.invalidate_computers_failed", "tenant_id", tenantID, "computer_id", computerID, "error", err)
-		}
-		if err := realtime.Invalidate(ctx, queries, realtime.Invalidation{
+		})
+		s.invalidateBestEffortInTx(ctx, tx, "subscription_pool.invalidate_local_models_failed", computerID, realtime.Invalidation{
 			TenantID: tenantID,
 			Resource: realtime.InvalidateLocalModels,
 			ID:       computerID,
-		}); err != nil {
-			s.log().Warn("subscription_pool.invalidate_local_models_failed", "tenant_id", tenantID, "computer_id", computerID, "error", err)
-		}
+		})
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -295,14 +313,94 @@ func (s *Service) ReconcileRuntimeTelemetry(
 	recovered := make([]string, 0, len(recoveredSet))
 	for runtimeName := range recoveredSet {
 		recovered = append(recovered, runtimeName)
-		if s.onAccountReady != nil {
-			s.onAccountReady(ctx, tenantID, runtimeName)
-		}
+	}
+	slices.Sort(recovered)
+	for _, runtimeName := range recovered {
+		s.notifyAccountReady(ctx, tenantID, runtimeName)
 	}
 	return ReconcileTelemetryResult{
 		Updated:           updatedCount,
 		RecoveredRuntimes: recovered,
 	}, nil
+}
+
+func (s *Service) invalidateBestEffortInTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	warnEvent, computerID string,
+	hint realtime.Invalidation,
+) {
+	subTx, err := tx.Begin(ctx)
+	if err != nil {
+		s.log().Warn(warnEvent, "tenant_id", hint.TenantID, "computer_id", computerID, "error", err)
+		return
+	}
+	if err := realtime.Invalidate(ctx, store.New(subTx), hint); err != nil {
+		_ = subTx.Rollback(ctx)
+		s.log().Warn(warnEvent, "tenant_id", hint.TenantID, "computer_id", computerID, "error", err)
+		return
+	}
+	if err := subTx.Commit(ctx); err != nil {
+		s.log().Warn(warnEvent, "tenant_id", hint.TenantID, "computer_id", computerID, "error", err)
+	}
+}
+
+// dedupeAndSortTelemetry deduplicates profiles by trimmed ID (keeping the
+// newest status observation while monotonically folding token/request counters)
+// and sorts by ID ascending so multi-row updates acquire locks deterministically.
+func dedupeAndSortTelemetry(profiles []ProfileRuntimeTelemetry) []ProfileRuntimeTelemetry {
+	if len(profiles) == 0 {
+		return nil
+	}
+	byID := make(map[string]ProfileRuntimeTelemetry, len(profiles))
+	for _, item := range profiles {
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			continue
+		}
+		item.ID = id
+		prev, exists := byID[id]
+		if !exists {
+			byID[id] = item
+			continue
+		}
+		merged := mergeDuplicateTelemetry(prev, item)
+		byID[id] = merged
+	}
+	out := make([]ProfileRuntimeTelemetry, 0, len(byID))
+	for _, item := range byID {
+		out = append(out, item)
+	}
+	slices.SortFunc(out, func(a, b ProfileRuntimeTelemetry) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
+func mergeDuplicateTelemetry(prev, next ProfileRuntimeTelemetry) ProfileRuntimeTelemetry {
+	preferNext := true
+	if prev.ObservedAt != nil && next.ObservedAt != nil && next.ObservedAt.UTC().Before(prev.ObservedAt.UTC()) {
+		preferNext = false
+	} else if prev.ObservedAt != nil && next.ObservedAt == nil {
+		preferNext = false
+	}
+	winner, other := next, prev
+	if !preferNext {
+		winner, other = prev, next
+	}
+	winner.InputTokens = maxInt64(maxInt64(0, winner.InputTokens), maxInt64(0, other.InputTokens))
+	winner.OutputTokens = maxInt64(maxInt64(0, winner.OutputTokens), maxInt64(0, other.OutputTokens))
+	winner.CacheReadTokens = maxInt64(maxInt64(0, winner.CacheReadTokens), maxInt64(0, other.CacheReadTokens))
+	winner.Requests = maxInt64(maxInt64(0, winner.Requests), maxInt64(0, other.Requests))
+	if other.UsageUpdatedAt != nil && (winner.UsageUpdatedAt == nil || other.UsageUpdatedAt.UTC().After(winner.UsageUpdatedAt.UTC())) {
+		ts := other.UsageUpdatedAt.UTC()
+		winner.UsageUpdatedAt = &ts
+	}
+	if winner.WindowResetAt == nil && other.WindowResetAt != nil {
+		ts := other.WindowResetAt.UTC()
+		winner.WindowResetAt = &ts
+	}
+	return winner
 }
 
 type mergedTelemetryState struct {
@@ -430,7 +528,8 @@ func (s *Service) pushConfigToDaemon(
 	tenantID, ownerActorID, computerID string,
 	resetProfileIDs []string,
 ) {
-	if s == nil || s.syncPusher == nil || tenantID == "" || ownerActorID == "" || computerID == "" {
+	syncPusher := s.getSyncPusher()
+	if s == nil || syncPusher == nil || tenantID == "" || ownerActorID == "" || computerID == "" {
 		return
 	}
 	rows, err := store.New(s.pool).ListLocalComputerSubscriptionAccounts(ctx, store.ListLocalComputerSubscriptionAccountsParams{
@@ -448,7 +547,9 @@ func (s *Service) pushConfigToDaemon(
 		}
 		profiles = append(profiles, configSnapshotFromRow(row))
 	}
-	reconciled, err := s.syncPusher(ctx, ConfigSyncEvent{
+	pushCtx, cancel := context.WithTimeout(ctx, defaultSyncHTTPTimeout)
+	defer cancel()
+	reconciled, err := syncPusher(pushCtx, ConfigSyncEvent{
 		TenantID:        tenantID,
 		OwnerActorID:    ownerActorID,
 		ComputerID:      computerID,
@@ -560,7 +661,16 @@ func NewHTTPPusher(
 		}
 		defer func() { _ = resp.Body.Close() }()
 
-		rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxSyncBodyBytes))
+		rawBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSyncBodyBytes+1))
+		if readErr != nil {
+			return nil, fmt.Errorf("read subscription pool sync response: %w", readErr)
+		}
+		if len(rawBody) > maxSyncBodyBytes {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return nil, fmt.Errorf("subscription pool sync response exceeded %d bytes", maxSyncBodyBytes)
+			}
+			rawBody = rawBody[:maxSyncBodyBytes]
+		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			var parsed nodeServicesSyncResponse
 			if err := json.Unmarshal(rawBody, &parsed); err != nil {

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -218,6 +219,11 @@ func (s *TrackingService) Apply(ctx context.Context, owner TrackingOwner, change
 		return TrackingResult{}, err
 	}
 	defer tx.Rollback(ctx)
+	// Serialize per-owner batch writes and lock rows in deterministic ID order
+	// so concurrent Apply/Prune/Done operations cannot form AB-BA row deadlocks.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('tracking_items:' || $1::text || ':' || $2::text, 0))`, owner.TenantID, owner.ActorID); err != nil {
+		return TrackingResult{}, err
+	}
 	result := TrackingResult{Items: []TrackingItem{}, Deleted: []string{}}
 	var ids []string
 	for _, item := range changes.Create {
@@ -230,7 +236,11 @@ func (s *TrackingService) Apply(ctx context.Context, owner TrackingOwner, change
 		}
 		ids = append(ids, id)
 	}
-	for _, item := range changes.Update {
+	sortedUpdates := slices.Clone(changes.Update)
+	slices.SortFunc(sortedUpdates, func(a, b TrackingUpdate) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	for _, item := range sortedUpdates {
 		tag, e := tx.Exec(ctx, `UPDATE memory_index.tracking_items SET kind=$5,content=$6,due_at=$7,due_text=$8,
  source_ref=$9,source_date=$10::date,source_timezone=$11,status=$12,updated_at=now(),revision=revision+1
  WHERE tenant_id=$1 AND owner_actor_id=$2 AND id=$3 AND revision=$4`, owner.TenantID, owner.ActorID, item.ID, item.ExpectedRevision, item.Kind, item.Content, item.DueAt, item.DueText, item.SourceRef, item.SourceDate, item.SourceTimezone, item.Status)
@@ -240,12 +250,14 @@ func (s *TrackingService) Apply(ctx context.Context, owner TrackingOwner, change
 		if tag.RowsAffected() != 1 {
 			return TrackingResult{}, ErrTrackingConflict
 		}
+	}
+	for _, item := range changes.Update {
 		ids = append(ids, item.ID)
 	}
 	var pruned []string
 	if changes.Prune {
 		rows, e := tx.Query(ctx, `SELECT id FROM memory_index.tracking_items WHERE tenant_id=$1 AND owner_actor_id=$2
- AND (status='done' OR due_at<now() OR created_at<=now()-interval '3 months') FOR UPDATE`, owner.TenantID, owner.ActorID)
+ AND (status='done' OR due_at<now() OR created_at<=now()-interval '3 months') ORDER BY id FOR UPDATE`, owner.TenantID, owner.ActorID)
 		if e != nil {
 			return TrackingResult{}, e
 		}
@@ -262,7 +274,11 @@ func (s *TrackingService) Apply(ctx context.Context, owner TrackingOwner, change
 	if err := DeleteTrackingItemRoutinesTx(ctx, tx, owner.TenantID, deleting); err != nil {
 		return TrackingResult{}, err
 	}
-	for _, item := range changes.Delete {
+	sortedDeletes := slices.Clone(changes.Delete)
+	slices.SortFunc(sortedDeletes, func(a, b TrackingVersion) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	for _, item := range sortedDeletes {
 		tag, e := tx.Exec(ctx, `DELETE FROM memory_index.tracking_items WHERE tenant_id=$1 AND owner_actor_id=$2 AND id=$3 AND revision=$4`, owner.TenantID, owner.ActorID, item.ID, item.ExpectedRevision)
 		if e != nil {
 			return TrackingResult{}, e

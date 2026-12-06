@@ -42,7 +42,9 @@ func (s *Service) SetQuotaTaskResumer(resumer QuotaTaskResumer) {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
 	s.quotaTaskResumer = resumer
+	s.mu.Unlock()
 }
 
 // ScheduleQuotaWaitTx creates or updates one deduplicated once_wait Routine
@@ -128,16 +130,22 @@ func (s *Service) TriggerQuotaResetResume(ctx context.Context, tenantID, taskIDF
 		return 0, err
 	}
 	resumedCount := 0
+	var errs []error
 	for _, record := range records {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
 		resumed, fireErr := s.fireQuotaWaitEarly(ctx, record.ID, tenantID, reason)
 		if fireErr != nil {
-			return resumedCount, fireErr
+			errs = append(errs, fireErr)
+			continue
 		}
 		if resumed {
 			resumedCount++
 		}
 	}
-	return resumedCount, nil
+	return resumedCount, errors.Join(errs...)
 }
 
 func (s *Service) fireQuotaWaitEarly(ctx context.Context, routineID, tenantID, reason string) (bool, error) {
@@ -164,12 +172,13 @@ func (s *Service) fireQuotaWaitEarly(ctx context.Context, routineID, tenantID, r
 	resumed := false
 	fireStatus := "skipped_closed"
 	fireDetail := "task is no longer waiting for quota reset"
-	if s.quotaTaskResumer != nil && strings.TrimSpace(record.WaitEventKey.String) != "" {
+	quotaResumer := s.getQuotaTaskResumer()
+	if quotaResumer != nil && strings.TrimSpace(record.WaitEventKey.String) != "" {
 		wakeReason := strings.TrimSpace(reason)
 		if wakeReason == "" {
 			wakeReason = "Subscription quota account became healthy; resuming task automatically."
 		}
-		ok, resumeErr := s.quotaTaskResumer(ctx, tx, record.WaitEventKey.String, wakeReason)
+		ok, resumeErr := quotaResumer(ctx, tx, record.WaitEventKey.String, wakeReason)
 		if resumeErr != nil {
 			return false, resumeErr
 		}

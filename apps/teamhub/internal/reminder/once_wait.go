@@ -66,19 +66,25 @@ func (s *Service) TriggerOnceWait(ctx context.Context, event OnceWaitEvent) ([]O
 		return nil, nil
 	}
 	results := make([]OnceWaitTriggerResult, 0, len(candidates))
+	var errs []error
 	for _, candidate := range candidates {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
 		if !matchesWaitEventKind(candidate.WaitEventKinds, eventKind) {
 			continue
 		}
 		triggered, ok, err := s.fireOnceWaitByEvent(ctx, candidate.ID, event)
 		if err != nil {
-			return results, err
+			errs = append(errs, err)
+			continue
 		}
 		if ok {
 			results = append(results, triggered)
 		}
 	}
-	return results, nil
+	return results, errors.Join(errs...)
 }
 
 func matchesWaitEventKind(allowed []string, eventKind string) bool {

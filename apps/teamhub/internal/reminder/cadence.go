@@ -2,6 +2,7 @@ package reminder
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -448,8 +449,22 @@ func nextIntervalRunAt(dueAt, now time.Time, interval time.Duration) (time.Time,
 	if now.Before(dueAt) {
 		return dueAt.Add(interval), nil
 	}
-	steps := int64(now.Sub(dueAt)/interval) + 1
-	return dueAt.Add(time.Duration(steps) * interval), nil
+	elapsed := now.Sub(dueAt)
+	// Guard against int64 duration saturation (time.Sub saturates at ~292 years)
+	// and step*interval multiplication overflow, which would otherwise wrap to a
+	// negative duration and schedule a past timestamp.
+	if elapsed == math.MaxInt64 {
+		return now.Add(interval), nil
+	}
+	steps := int64(elapsed/interval) + 1
+	if steps > math.MaxInt64/int64(interval) {
+		return now.Add(interval), nil
+	}
+	next := dueAt.Add(time.Duration(steps) * interval)
+	if !next.After(now) {
+		next = now.Add(interval)
+	}
+	return next, nil
 }
 
 func nextDaily(hour, minute int, timezone string, after time.Time) (time.Time, error) {

@@ -273,7 +273,19 @@ func (s *Service) SetQuotaWaitScheduler(scheduler QuotaWaitScheduler) {
 	if s == nil {
 		return
 	}
+	s.mu.Lock()
 	s.quotaWaitScheduler = scheduler
+	s.mu.Unlock()
+}
+
+func (s *Service) getQuotaWaitScheduler() QuotaWaitScheduler {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	scheduler := s.quotaWaitScheduler
+	s.mu.RUnlock()
+	return scheduler
 }
 
 // DeterministicQuotaResumeAt computes the deterministic resume timestamp for a
@@ -366,6 +378,16 @@ func ResumeQuotaWaitingTaskTx(ctx context.Context, tx pgx.Tx, taskID, reason str
 		snapshot.WakeSource.String != QuotaWakeSource ||
 		snapshot.TaskExecutionStatus.String != "idle" {
 		return false, nil
+	}
+	// Do not wake a Task whose executing Agent was revoked while waiting.
+	if snapshot.ResultAgentActorID != "" {
+		if _, regErr := queries.GetActiveAgentRegistrationForAdmission(ctx, store.GetActiveAgentRegistrationForAdmissionParams{
+			ActorID: snapshot.ResultAgentActorID, TenantID: snapshot.TenantID,
+		}); errors.Is(regErr, pgx.ErrNoRows) {
+			return false, nil
+		} else if regErr != nil {
+			return false, regErr
+		}
 	}
 	body := strings.TrimSpace(reason)
 	if body == "" {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"reflect"
 	"sort"
 	"strings"
@@ -89,7 +90,7 @@ func (s *Service) ClaimExecution(ctx context.Context, input WorkerClaimInput) (W
 		if err != nil {
 			return WorkerExecution{}, false, nil, err
 		}
-		next := time.Duration(delay) * time.Millisecond
+		next := clampClaimDelay(delay)
 		return WorkerExecution{}, false, &next, nil
 	}
 	if err != nil {
@@ -197,7 +198,7 @@ func (s *Service) applyExecutionTransition(ctx context.Context, input WorkerTran
 	case "complete_runtime_cleanup":
 		releaseLease, err = completeRuntimeCleanup(ctx, queries, leaseRow, input)
 	case "reconcile_attempt":
-		releaseLease, err = reconcileTaskAttempt(ctx, tx, queries, leaseRow, input, s.quotaWaitScheduler)
+		releaseLease, err = reconcileTaskAttempt(ctx, tx, queries, leaseRow, input, s.getQuotaWaitScheduler())
 	case "schedule_reconcile":
 		err = scheduleTaskReconcile(ctx, queries, leaseRow, input)
 		releaseLease = err == nil
@@ -634,4 +635,15 @@ func jsonBytesEqual(left, right []byte) bool {
 	var leftValue, rightValue any
 	return json.Unmarshal(left, &leftValue) == nil && json.Unmarshal(right, &rightValue) == nil &&
 		reflect.DeepEqual(leftValue, rightValue)
+}
+
+func clampClaimDelay(delayMs int64) time.Duration {
+	if delayMs <= 0 {
+		return 0
+	}
+	const maxMs = math.MaxInt64 / int64(time.Millisecond)
+	if delayMs >= maxMs {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(delayMs) * time.Millisecond
 }

@@ -2,9 +2,11 @@ package jobs
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"maps"
 	"math"
+	"runtime/debug"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -17,6 +19,12 @@ const (
 	// covering a wake lost while the realtime Listener reconnects.
 	dueNotifierFallback  = time.Minute
 	dueNotifierErrorWait = time.Second
+	// dueNotifierStepTimeout bounds a single database notification step so a
+	// wedged connection or lock cannot freeze due-job notifications indefinitely.
+	dueNotifierStepTimeout = 15 * time.Second
+	// dueNotifierMinDueWait prevents zero or negative timer durations from
+	// spinning CPU/DB when a future timestamp rounds down or arrives skewed.
+	dueNotifierMinDueWait = time.Millisecond
 	// River's producer can lose a notification: a job that finishes while a
 	// fetch is in flight drops the pending "fetch when a slot frees", so a
 	// notified job can stay available until the queue's minute poll. A job
@@ -72,12 +80,18 @@ SELECT (SELECT count(*) FROM notified),
 // first step does the same: River's producers fetch at start but LISTEN only
 // shortly after, and an insert in between would otherwise wait for the poll.
 type DueNotifier struct {
-	pool      *pgxpool.Pool
-	queues    []string
-	notifyAll atomic.Bool
-	logger    *slog.Logger
-	afterStep func()
-	wake      chan struct{}
+	pool         *pgxpool.Pool
+	queues       []string
+	notifyAll    atomic.Bool
+	logger       *slog.Logger
+	afterStep    func()
+	wake         chan struct{}
+	stepTimeout  time.Duration
+	fallback     time.Duration
+	errorWait    time.Duration
+	recheckDelay time.Duration
+	minGap       time.Duration
+	stepFn       func(ctx context.Context, queues []string, recheck bool) (int64, *float64, error)
 }
 
 // NewDueNotifier creates a notifier for the queues of the client that options
@@ -91,6 +105,11 @@ func NewDueNotifier(pool *pgxpool.Pool, options Options, afterStep func()) *DueN
 	n := &DueNotifier{
 		pool: pool, queues: slices.Sorted(maps.Keys(queueConfigs(options))),
 		logger: logger, afterStep: afterStep, wake: make(chan struct{}, 1),
+		stepTimeout:  dueNotifierStepTimeout,
+		fallback:     dueNotifierFallback,
+		errorWait:    dueNotifierErrorWait,
+		recheckDelay: dueRecheckDelay,
+		minGap:       dueNotifierMinGap,
 	}
 	n.notifyAll.Store(true)
 	return n
@@ -99,6 +118,9 @@ func NewDueNotifier(pool *pgxpool.Pool, options Options, afterStep func()) *DueN
 // Wake asks for a step without waiting; wakes before the step collapse.
 // After a Listener reconnect that step notifies every queue.
 func (n *DueNotifier) Wake(reconnect bool) {
+	if n == nil {
+		return
+	}
 	if reconnect {
 		n.notifyAll.Store(true)
 	}
@@ -111,46 +133,63 @@ func (n *DueNotifier) Wake(reconnect bool) {
 // Run steps until ctx ends. A wake is taken before each step, so a commit
 // that wakes it during a step gets another step.
 func (n *DueNotifier) Run(ctx context.Context) {
-	errorWait := dueNotifierErrorWait
+	if n == nil || (n.stepFn == nil && n.pool == nil) {
+		return
+	}
+	logger := n.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	fallback := n.fallback
+	if fallback <= 0 {
+		fallback = dueNotifierFallback
+	}
+	baseErrorWait := n.errorWait
+	if baseErrorWait <= 0 {
+		baseErrorWait = dueNotifierErrorWait
+	}
+	recheckDelay := n.recheckDelay
+	if recheckDelay <= 0 {
+		recheckDelay = dueRecheckDelay
+	}
+	minGap := n.minGap
+	if minGap < 0 {
+		minGap = 0
+	}
+	errorWait := baseErrorWait
 	recheck := false
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-n.wake:
 		default:
 		}
-		var notified int64
-		var dueIn *float64
-		wait := dueNotifierFallback
 		var queues []string
 		stepStart := time.Now()
 		all := n.notifyAll.Swap(false)
 		if all {
 			queues = n.queues
 		}
-		if err := n.pool.QueryRow(ctx, dueStep, queues, recheck && !all, dueRecheckWindow.Seconds()).Scan(&notified, &dueIn); err != nil {
+		notified, dueIn, err := n.executeStep(ctx, queues, recheck && !all)
+		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			if all {
 				n.notifyAll.Store(true)
 			}
-			n.logger.ErrorContext(ctx, "notify due TeamHub jobs", "error", err, "retry_in_ms", errorWait.Milliseconds())
+			logger.ErrorContext(ctx, "notify due TeamHub jobs", "error", err, "retry_in_ms", errorWait.Milliseconds())
 			if !sleep(ctx, errorWait) {
 				return
 			}
-			errorWait = min(2*errorWait, dueNotifierFallback)
+			errorWait = min(2*errorWait, fallback)
 			continue
 		}
-		errorWait = dueNotifierErrorWait
-		if n.afterStep != nil {
-			n.afterStep()
-		}
-		if dueIn != nil {
-			wait = min(wait, time.Duration(math.Ceil(*dueIn*float64(time.Second))))
-		}
-		if notified > 0 {
-			wait = min(wait, dueRecheckDelay)
-		}
+		errorWait = baseErrorWait
+		n.runAfterStep(ctx, logger)
+		wait := computeDueWait(dueIn, notified, fallback, recheckDelay)
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
@@ -159,7 +198,7 @@ func (n *DueNotifier) Run(ctx context.Context) {
 		case <-n.wake:
 			timer.Stop()
 			recheck = false
-			if !sleep(ctx, dueNotifierMinGap-time.Since(stepStart)) {
+			if !sleep(ctx, minGap-time.Since(stepStart)) {
 				return
 			}
 		case <-timer.C:
@@ -169,7 +208,76 @@ func (n *DueNotifier) Run(ctx context.Context) {
 	}
 }
 
+func (n *DueNotifier) executeStep(ctx context.Context, queues []string, recheck bool) (notified int64, dueIn *float64, err error) {
+	timeout := n.stepTimeout
+	if timeout <= 0 {
+		timeout = dueNotifierStepTimeout
+	}
+	stepCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("due notifier step panic: %v\n%s", recovered, truncateStackTrace(string(debug.Stack())))
+		}
+	}()
+	if n.stepFn != nil {
+		return n.stepFn(stepCtx, queues, recheck)
+	}
+	if scanErr := n.pool.QueryRow(stepCtx, dueStep, queues, recheck, dueRecheckWindow.Seconds()).Scan(&notified, &dueIn); scanErr != nil {
+		return 0, nil, scanErr
+	}
+	return notified, dueIn, nil
+}
+
+func (n *DueNotifier) runAfterStep(ctx context.Context, logger *slog.Logger) {
+	if n.afterStep == nil {
+		return
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logger.ErrorContext(ctx, "panic in due notifier afterStep hook", "panic", recovered, "stack_trace", truncateStackTrace(string(debug.Stack())))
+		}
+	}()
+	n.afterStep()
+}
+
+// computeDueWait bounds the sleep duration until the next due job or recheck,
+// guarding against NaN, infinity, negative values, and int64 duration overflow
+// from far-future scheduled timestamps.
+func computeDueWait(dueIn *float64, notified int64, fallback, recheckDelay time.Duration) time.Duration {
+	if fallback <= 0 {
+		fallback = dueNotifierFallback
+	}
+	wait := fallback
+	if dueIn != nil && !math.IsNaN(*dueIn) && !math.IsInf(*dueIn, 0) {
+		secs := *dueIn
+		switch {
+		case secs <= 0:
+			wait = min(wait, dueNotifierMinDueWait)
+		case secs < wait.Seconds():
+			dueWait := time.Duration(math.Ceil(secs * float64(time.Second)))
+			if dueWait < dueNotifierMinDueWait {
+				dueWait = dueNotifierMinDueWait
+			}
+			wait = min(wait, dueWait)
+		}
+	}
+	if notified > 0 && recheckDelay > 0 {
+		wait = min(wait, recheckDelay)
+	}
+	if wait < dueNotifierMinDueWait {
+		return dueNotifierMinDueWait
+	}
+	return wait
+}
+
 func sleep(ctx context.Context, wait time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if wait <= 0 {
+		return true
+	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
