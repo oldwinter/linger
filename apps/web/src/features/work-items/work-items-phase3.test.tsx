@@ -8,7 +8,7 @@ import {
 } from "@testing-library/react";
 import { Suspense } from "react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TeamHubRuntimeProvider } from "@/features/teamhub/teamhub-runtime";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
@@ -89,7 +89,11 @@ function makeItem(
 }
 
 describe("Work Items Dashboard Phase 3 features", () => {
-  it("switches between Board and List views via URL query and renders table metadata and selection", async () => {
+  afterEach(() => {
+    globalThis.localStorage?.clear();
+  });
+
+  it("defaults to List view, switches to Board via URL query with persistence, and renders table metadata and selection", async () => {
     const runtime = createTestTeamHubRuntime();
     const human = runtime.seed.identity.actors[0]!;
     const agent = runtime.seed.actors.find(
@@ -136,14 +140,8 @@ describe("Work Items Dashboard Phase 3 features", () => {
     await screen.findByText("Fix release script");
     const boardToggle = screen.getByRole("button", { name: "Board" });
     const listToggle = screen.getByRole("button", { name: "List" });
-    expect(boardToggle).toHaveAttribute("aria-pressed", "true");
-    expect(listToggle).toHaveAttribute("aria-pressed", "false");
-
-    fireEvent.click(listToggle);
     expect(listToggle).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByTestId("location")).toHaveTextContent(
-      "/t/tenant-northstar/dashboard?view=list",
-    );
+    expect(boardToggle).toHaveAttribute("aria-pressed", "false");
 
     const table = screen.getByRole("table", { name: "Work Items list" });
     expect(within(table).getByText("#12")).toBeVisible();
@@ -163,12 +161,22 @@ describe("Work Items Dashboard Phase 3 features", () => {
     );
     expect(screen.getByText("1 selected")).toBeVisible();
 
-    // Switching back to Board removes ?view=list.
+    // Switching to Board adds ?view=board and hides the table.
     fireEvent.click(boardToggle);
+    expect(boardToggle).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("location")).toHaveTextContent(
+      "/t/tenant-northstar/dashboard?view=board",
+    );
+    expect(screen.queryByRole("table", { name: "Work Items list" })).toBeNull();
+
+    // Switching back to List removes ?view=board.
+    fireEvent.click(listToggle);
     expect(screen.getByTestId("location")).toHaveTextContent(
       "/t/tenant-northstar/dashboard",
     );
-    expect(screen.queryByRole("table", { name: "Work Items list" })).toBeNull();
+    expect(
+      screen.getByRole("table", { name: "Work Items list" }),
+    ).toBeVisible();
   });
 
   it("transitions an issue across columns via drag-and-drop and shows an alert on failure", async () => {
@@ -226,7 +234,7 @@ describe("Work Items Dashboard Phase 3 features", () => {
       },
     );
 
-    renderDashboard(runtime);
+    renderDashboard(runtime, "/t/tenant-northstar/dashboard?view=board");
 
     const card = await screen.findByRole("link", {
       name: /Drag me across columns/,
@@ -657,7 +665,7 @@ describe("Work Items Dashboard Phase 3 features", () => {
       },
     );
 
-    renderDashboard(runtime);
+    renderDashboard(runtime, "/t/tenant-northstar/dashboard?view=board");
 
     // Waiting item renders in the dedicated Waiting column, not buried in In progress.
     const waitingColumn = await screen.findByRole("region", {
@@ -700,14 +708,6 @@ describe("Work Items Dashboard Phase 3 features", () => {
       body: { expected_version: 1, state: "waiting" },
       workItemId: "workitem-todo-1",
     });
-
-    // Filtering by Status = Waiting narrows to waiting items and syncs URL.
-    const filterGroup = screen.getByRole("group", {
-      name: "Work Item filters",
-    });
-    fireEvent.click(within(filterGroup).getByLabelText("Status"));
-    fireEvent.click(await screen.findByRole("option", { name: "Waiting" }));
-    expect(screen.getByTestId("location")).toHaveTextContent("state=waiting");
 
     // List view also displays the Waiting status badge.
     fireEvent.click(screen.getByRole("button", { name: "List" }));

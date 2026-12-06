@@ -19,7 +19,10 @@ import { workItemBoardViewUrl } from "./work-item-board-view-link";
 import { WorkItemCopyStatus } from "./work-item-copy-status";
 import type { WorkItemDashboardFilters } from "./work-item-dashboard-filters";
 import type { WorkItemDashboardSort } from "./work-item-sort";
-import type { WorkItemViewMode } from "./work-item-view-mode";
+import type {
+  WorkItemDashboardScope,
+  WorkItemViewMode,
+} from "./work-item-view-mode";
 import { workItemsMessages as m } from "./work-items.messages";
 
 /**
@@ -31,6 +34,7 @@ export function WorkItemBoardExportMenu({
   csvDisabled,
   filters,
   markdown,
+  scope,
   sort,
   tenantId,
   viewMode,
@@ -39,6 +43,7 @@ export function WorkItemBoardExportMenu({
   csvDisabled: boolean;
   filters: WorkItemDashboardFilters;
   markdown: string;
+  scope?: WorkItemDashboardScope;
   sort: WorkItemDashboardSort;
   tenantId: string;
   viewMode?: WorkItemViewMode;
@@ -71,6 +76,7 @@ export function WorkItemBoardExportMenu({
       workItemBoardViewUrl({
         filters,
         origin: window.location.origin,
+        scope,
         sort,
         tenantId,
         viewMode,

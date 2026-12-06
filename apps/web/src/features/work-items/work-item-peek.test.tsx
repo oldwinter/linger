@@ -121,7 +121,7 @@ describe("Work Item peek", () => {
       return updated;
     });
 
-    renderPage(runtime);
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
     fireEvent.click(
       await screen.findByRole("link", { name: /Fix login failure/ }),
     );
@@ -1116,6 +1116,7 @@ describe("Work Item peek", () => {
       screen.queryByRole("link", { name: /Fix login failure/ }),
     ).not.toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("button", { name: /^More/ }));
     fireEvent.click(
       screen.getByRole("button", { name: translate(m.archived) }),
     );
@@ -2110,7 +2111,7 @@ describe("Work Item peek", () => {
       return updated;
     });
 
-    renderPage(runtime);
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
     const dialog = await openPeek("Fix login failure");
     fireEvent.click(
       within(dialog).getByRole("button", {

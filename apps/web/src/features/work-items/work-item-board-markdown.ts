@@ -55,6 +55,9 @@ function workItemLine(
     `[${item.title}](${link})`,
     `${WORK_ITEM_DASHBOARD_PRIORITY_LABELS[item.priority]} priority`,
   ];
+  if (item.task_execution?.status === "waiting_for_approval") {
+    parts.push("Waiting for approval");
+  }
   const assignees = item.assignees
     .map(({ actor }) => actor.display_name)
     .join(", ");

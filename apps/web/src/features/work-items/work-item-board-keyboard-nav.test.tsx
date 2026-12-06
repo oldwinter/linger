@@ -79,7 +79,10 @@ describe("Work Items board keyboard", () => {
     fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
 
     press("j");
-    press("Enter", screen.getByRole("button", { name: "Collapse closed" }));
+    press(
+      "Enter",
+      screen.getByRole("button", { name: "Expand Closed column (0)" }),
+    );
 
     expect(screen.queryByRole("dialog")).toBeNull();
   });
@@ -188,6 +191,52 @@ describe("Work Items board keyboard", () => {
   });
 });
 
+describe("Work Items list keyboard", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("supports j/k/ArrowDown/ArrowUp/Enter/Escape and skips collapsed status groups", async () => {
+    const runtime = await seededRuntime();
+    renderPage(runtime, "/t/tenant-northstar/dashboard");
+    await boardReady();
+
+    // Grouped Focus List orders In progress (gamma) before Todo (alpha, beta).
+    expect(shownCardIds()).toEqual([
+      "workitem-gamma",
+      "workitem-alpha",
+      "workitem-beta",
+    ]);
+
+    press("j");
+    expect(markedCardId()).toBe("workitem-gamma");
+    press("j");
+    expect(markedCardId()).toBe("workitem-alpha");
+    press("ArrowDown");
+    expect(markedCardId()).toBe("workitem-beta");
+    press("k");
+    expect(markedCardId()).toBe("workitem-alpha");
+
+    // Collapsing the In progress group hides gamma from keyboard navigation.
+    fireEvent.click(
+      screen.getByRole("button", { name: "Toggle In progress group" }),
+    );
+    expect(shownCardIds()).toEqual(["workitem-alpha", "workitem-beta"]);
+    press("ArrowUp");
+    expect(markedCardId()).toBe("workitem-alpha");
+
+    press("Enter");
+    expect(
+      await screen.findByRole("dialog", { name: "Alpha item" }),
+    ).toBeVisible();
+
+    // Closing the peek and pressing Escape clears the focus ring.
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    press("Escape");
+    expect(markedCardId()).toBeUndefined();
+  });
+});
+
 /** How many cards carry the keyboard ring; one at most. */
 function markedCards() {
   return document.querySelectorAll('[data-keyboard-focus="true"]');
@@ -264,14 +313,17 @@ function workItem(
   };
 }
 
-function renderPage(runtime: TestTeamHubRuntime) {
+function renderPage(
+  runtime: TestTeamHubRuntime,
+  initialEntry = "/t/tenant-northstar/dashboard?view=board",
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
-        <MemoryRouter initialEntries={["/t/tenant-northstar/dashboard"]}>
+        <MemoryRouter initialEntries={[initialEntry]}>
           <Suspense fallback={<p>Loading...</p>}>
             <Routes>
               <Route

@@ -307,7 +307,7 @@ describe("Work Items selection", () => {
   it("drops a selected card when its column collapses", async () => {
     const runtime = await seededRuntime();
     archiveRoutes(runtime);
-    renderPage(runtime);
+    renderPage(runtime, "/t/tenant-northstar/dashboard?view=board");
     await boardReady();
     fireEvent.click(screen.getByRole("tab", { name: /^All/ }));
 
@@ -344,11 +344,12 @@ describe("Work Items selection", () => {
     await boardReady();
 
     press("j");
-    expect(ringedCardId()).toBe("workitem-alpha");
+    // In Grouped Focus List, In progress (workitem-gamma) surfaces before Todo (workitem-alpha).
+    expect(ringedCardId()).toBe("workitem-gamma");
     fireEvent.click(selectBox("Beta item"));
 
     expect(await screen.findByText("1 selected")).toBeVisible();
-    expect(ringedCardId()).toBe("workitem-alpha");
+    expect(ringedCardId()).toBe("workitem-gamma");
     expect(screen.queryByRole("dialog")).toBeNull();
 
     // Enter on the checkbox belongs to the checkbox, not the board.
@@ -357,7 +358,7 @@ describe("Work Items selection", () => {
 
     press("Enter");
     expect(
-      await screen.findByRole("dialog", { name: "Alpha item" }),
+      await screen.findByRole("dialog", { name: "Gamma item" }),
     ).toBeVisible();
   });
 
@@ -529,14 +530,17 @@ function workItem(
   };
 }
 
-function renderPage(runtime: TestTeamHubRuntime) {
+function renderPage(
+  runtime: TestTeamHubRuntime,
+  initialEntry = "/t/tenant-northstar/dashboard",
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   render(
     <QueryClientProvider client={queryClient}>
       <TeamHubRuntimeProvider runtime={runtime}>
-        <MemoryRouter initialEntries={["/t/tenant-northstar/dashboard"]}>
+        <MemoryRouter initialEntries={[initialEntry]}>
           <Suspense fallback={<p>Loading...</p>}>
             <Routes>
               <Route
