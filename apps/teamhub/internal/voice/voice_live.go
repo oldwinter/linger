@@ -105,17 +105,31 @@ func (s *Service) executeVoiceLiveToolInTurn(ctx context.Context, session voicel
 	_ = json.Unmarshal([]byte(request.Arguments), &target)
 	target.DocumentID = strings.TrimSpace(target.DocumentID)
 	output, err := s.executeVoiceLiveToolOn(ctx, session, request, target.DocumentID)
-	// A Document the call worked on keeps its email draft ready to send.
+	// A Document mutated by a canvas/document edit keeps its email draft ready to send.
 	var result struct {
 		DocumentID string `json:"document_id"`
 		Error      string `json:"error"`
 	}
-	if err == nil && json.Unmarshal([]byte(output), &result) == nil && result.Error == "" {
+	if err == nil && voiceLiveToolMutatesEmailCanvas(request.Name) && json.Unmarshal([]byte(output), &result) == nil && result.Error == "" {
 		if documentID := cmp.Or(target.DocumentID, result.DocumentID); documentID != "" {
 			s.scheduleVoiceLiveDraftSync(session, request, documentID)
 		}
 	}
 	return output, err
+}
+
+func voiceLiveToolMutatesEmailCanvas(toolName string) bool {
+	switch toolName {
+	case voicelive.ToolOpenEmailCanvas,
+		voicelive.ToolEditEmailCanvas,
+		voicelive.ToolAttachEmailFile,
+		voicelive.ToolEditDocument,
+		voicelive.ToolReplaceDocumentText,
+		voicelive.ToolInsertDocumentImage:
+		return true
+	default:
+		return false
+	}
 }
 
 // executeVoiceLiveToolOn runs one call, holding documentID's in-process lock

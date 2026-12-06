@@ -199,6 +199,9 @@ func (a *App) triggerAgentCliLookAroundRun(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeOperationForbidden, "Triggering Look Around sweeps is forbidden in an external non-Owner context")
 		return
 	}
+	if !a.rejectEmptyAgentBodyExecutionClaims(c) {
+		return
+	}
 	receipt, err := a.lookAround.TriggerRunForAgent(c.Request.Context(), auth, c.Query("agent_id"))
 	if a.writeAgentLookAroundError(c, "trigger Agent CLI Look Around sweep", err) {
 		return

@@ -248,15 +248,18 @@ func (a *App) prepareConnectorMailBody(c *gin.Context) {
 	if !ok {
 		return
 	}
+	_, err := a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
+	if a.writeAgentAuthError(c, "prepare mail body", err) {
+		return
+	}
 	var input struct {
 		Content string `json:"content"`
 	}
 	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 6<<20), &input, "invalid mail body"); err != nil || len(input.Content) > 1<<20 {
+		if a.writeAgentExecutionClaimError(c, err) {
+			return
+		}
 		a.writeAgentAPIError(c, 400, api.AgentApiErrorCodeInvalidInput, "Mail body exceeds its UTF-8 size limit or is invalid")
-		return
-	}
-	_, err := a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
-	if a.writeAgentAuthError(c, "prepare mail body", err) {
 		return
 	}
 	html, err := agentconnectedapps.MailMarkdownHTML(input.Content)
@@ -299,16 +302,19 @@ func (a *App) prepareConnectorNotionBody(c *gin.Context) {
 	if !ok {
 		return
 	}
+	_, err := a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
+	if a.writeAgentAuthError(c, "prepare Notion body", err) {
+		return
+	}
 	var input struct {
 		Content  string `json:"content"`
 		Markdown bool   `json:"markdown"`
 	}
 	if err := decodeStrictJSON(http.MaxBytesReader(c.Writer, c.Request.Body, 6<<20), &input, "invalid body"); err != nil {
+		if a.writeAgentExecutionClaimError(c, err) {
+			return
+		}
 		a.writeAgentAPIError(c, 400, api.AgentApiErrorCodeInvalidInput, "Invalid Notion body")
-		return
-	}
-	_, err := a.agentAuth.Authorize(c.Request.Context(), token, "list_connected_apps")
-	if a.writeAgentAuthError(c, "prepare Notion body", err) {
 		return
 	}
 	result, err := agentconnectedapps.PrepareNotionBody(input.Content, input.Markdown)

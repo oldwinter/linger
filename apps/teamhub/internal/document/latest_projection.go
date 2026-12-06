@@ -172,6 +172,10 @@ func (s *Service) storeAndSettleLatestProjection(
 		}
 	}()
 	defer func() {
+		if s.isLatestProjectionClosed() {
+			discardConnection = true
+			return
+		}
 		unlockContext, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		var unlocked bool

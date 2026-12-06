@@ -318,15 +318,104 @@ func voiceLiveDraftKey(canvas voiceLiveCanvasState, app voiceLiveAppSession) str
 }
 
 // knownVoiceLiveDraft is the draft saved here for the canvas, unless the
-// canvas names another one since.
+// canvas names another one since or the cache entry expired.
 func (s *Service) knownVoiceLiveDraft(key string, canvas voiceLiveCanvasState) (savedCanvasDraft, bool) {
-	loaded, ok := s.savedCanvasDrafts.Load(key)
+	now := time.Now()
+	s.savedCanvasDraftsMu.Lock()
+	saved, ok := s.savedCanvasDrafts[key]
+	if ok && !saved.expiresAt.IsZero() && !now.Before(saved.expiresAt) {
+		delete(s.savedCanvasDrafts, key)
+		ok = false
+	}
+	s.savedCanvasDraftsMu.Unlock()
 	if !ok {
 		return savedCanvasDraft{}, false
 	}
-	saved := loaded.(savedCanvasDraft)
 	named := canvas.fields["external_id"]
 	return saved, named == "" || named == saved.draftID
+}
+
+func (s *Service) storeSavedCanvasDraft(key string, saved savedCanvasDraft, now time.Time) {
+	saved.expiresAt = now.Add(voiceCanvasDraftCacheTTL)
+	s.savedCanvasDraftsMu.Lock()
+	defer s.savedCanvasDraftsMu.Unlock()
+	if s.savedCanvasDrafts == nil {
+		s.savedCanvasDrafts = make(map[string]savedCanvasDraft)
+	}
+	if _, exists := s.savedCanvasDrafts[key]; !exists && len(s.savedCanvasDrafts) >= voiceCacheMaxEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range s.savedCanvasDrafts {
+			if !v.expiresAt.IsZero() && !now.Before(v.expiresAt) {
+				delete(s.savedCanvasDrafts, k)
+				continue
+			}
+			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+				oldestKey, oldestExp = k, v.expiresAt
+			}
+		}
+		if len(s.savedCanvasDrafts) >= voiceCacheMaxEntries && oldestKey != "" {
+			delete(s.savedCanvasDrafts, oldestKey)
+		}
+	}
+	s.savedCanvasDrafts[key] = saved
+}
+
+// clearVoiceLiveCanvasDraft drops cached draft state and any pending pre-save
+// timer once a canvas has been sent.
+func (s *Service) clearVoiceLiveCanvasDraft(key, documentID string) {
+	s.savedCanvasDraftsMu.Lock()
+	delete(s.savedCanvasDrafts, key)
+	s.savedCanvasDraftsMu.Unlock()
+
+	s.canvasDraftJobsMu.Lock()
+	if runner := s.canvasDraftRunners[key]; runner == nil || !runner.running {
+		delete(s.canvasDraftJobs, key)
+	}
+	s.canvasDraftJobsMu.Unlock()
+
+	if documentID != "" {
+		s.canvasDraftSyncsMu.Lock()
+		if entry := s.canvasDraftSyncs[documentID]; entry != nil {
+			if entry.timer != nil {
+				entry.timer.Stop()
+			}
+			delete(s.canvasDraftSyncs, documentID)
+		}
+		s.canvasDraftSyncsMu.Unlock()
+	}
+}
+
+// storeCanvasDraftJobLocked records job in s.canvasDraftJobs while keeping
+// completed entries bounded by voiceCacheMaxEntries and voiceCanvasDraftCacheTTL.
+func (s *Service) storeCanvasDraftJobLocked(key string, job *canvasDraftJob, now time.Time) {
+	if s.canvasDraftJobs == nil {
+		s.canvasDraftJobs = make(map[string]*canvasDraftJob)
+	}
+	if _, exists := s.canvasDraftJobs[key]; !exists && len(s.canvasDraftJobs) >= voiceCacheMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, existing := range s.canvasDraftJobs {
+			if runner := s.canvasDraftRunners[k]; runner != nil && runner.running {
+				continue
+			}
+			select {
+			case <-existing.done:
+				if !existing.completedAt.IsZero() && now.Sub(existing.completedAt) >= voiceCanvasDraftCacheTTL {
+					delete(s.canvasDraftJobs, k)
+					continue
+				}
+				if oldestKey == "" || existing.completedAt.Before(oldestAt) {
+					oldestKey, oldestAt = k, existing.completedAt
+				}
+			default:
+			}
+		}
+		if len(s.canvasDraftJobs) >= voiceCacheMaxEntries && oldestKey != "" {
+			delete(s.canvasDraftJobs, oldestKey)
+		}
+	}
+	s.canvasDraftJobs[key] = job
 }
 
 // voiceLiveCanvasDraft is the canvas's mail draft for its current content:
@@ -355,51 +444,127 @@ func (s *Service) startVoiceLiveCanvasDraft(ctx context.Context, session voiceli
 }
 
 // claimVoiceLiveCanvasDraftJob returns an already-saved draft for canvas,
-// joins a matching save already running, or claims and starts the next save
-// chained after any earlier in-flight save for the same canvas and connection.
-func (s *Service) claimVoiceLiveCanvasDraftJob(ctx context.Context, session voicelive.Session, request teamhubinternal.VoiceLiveToolCall, app voiceLiveAppSession, canvas voiceLiveCanvasState, built agentconnectedapps.CanvasDraft, step string, record, logFailure bool) (savedCanvasDraft, *canvasDraftJob, bool) {
+// joins a matching save already running or pending, or schedules the latest
+// dirty snapshot onto the key's single active runner.
+func (s *Service) claimVoiceLiveCanvasDraftJob(_ context.Context, session voicelive.Session, request teamhubinternal.VoiceLiveToolCall, app voiceLiveAppSession, canvas voiceLiveCanvasState, built agentconnectedapps.CanvasDraft, step string, record, logFailure bool) (savedCanvasDraft, *canvasDraftJob, bool) {
 	key, digest, namedDraftID := voiceLiveDraftKey(canvas, app), canvas.draftDigest(), canvas.fields["external_id"]
-	var previous *canvasDraftJob
+	now := time.Now()
 
-	// Hold canvasDraftJobsMu only for the map lookup and claim, never across
-	// network I/O or waits on a prior job.
+	// Hold canvasDraftJobsMu only for map lookup, coalescing, and claim—never
+	// across network I/O or waits on a prior job.
 	s.canvasDraftJobsMu.Lock()
 	existing := s.canvasDraftJobs[key]
 	if existing != nil {
 		select {
 		case <-existing.done:
-			if existing.digest == digest && existing.err == nil && existing.output == "" && (namedDraftID == "" || namedDraftID == existing.saved.draftID) {
+			expired := !existing.completedAt.IsZero() && now.Sub(existing.completedAt) >= voiceCanvasDraftCacheTTL
+			if !expired && existing.digest == digest && existing.err == nil && existing.output == "" && (namedDraftID == "" || namedDraftID == existing.saved.draftID) {
 				s.canvasDraftJobsMu.Unlock()
 				return existing.saved, nil, true
+			}
+			if expired {
+				delete(s.canvasDraftJobs, key)
 			}
 		default:
 			if existing.digest == digest && (namedDraftID == "" || namedDraftID == existing.namedDraftID) {
 				s.canvasDraftJobsMu.Unlock()
 				return savedCanvasDraft{}, existing, false
 			}
-			previous = existing
 		}
 	}
+
 	job := &canvasDraftJob{digest: digest, namedDraftID: namedDraftID, done: make(chan struct{})}
-	if s.canvasDraftJobs == nil {
-		s.canvasDraftJobs = make(map[string]*canvasDraftJob)
+	req := &canvasDraftRequest{
+		job:        job,
+		session:    session,
+		request:    request,
+		app:        app,
+		canvas:     canvas,
+		built:      built,
+		step:       step,
+		record:     record,
+		logFailure: logFailure,
+		deadline:   now.Add(voiceLiveConfirmedWriteTimeout),
 	}
-	s.canvasDraftJobs[key] = job
+
+	if runner := s.canvasDraftRunners[key]; runner != nil && runner.running {
+		if runner.pending != nil {
+			superseded := runner.pending
+			superseded.job.err = context.Canceled
+			superseded.job.completedAt = now
+			close(superseded.job.done)
+		}
+		runner.pending = req
+		s.storeCanvasDraftJobLocked(key, job, now)
+		s.canvasDraftJobsMu.Unlock()
+		return savedCanvasDraft{}, job, false
+	}
+
+	baseCtx, ok := s.startBackground()
+	if !ok {
+		job.err = context.Canceled
+		job.completedAt = now
+		close(job.done)
+		s.canvasDraftJobsMu.Unlock()
+		return savedCanvasDraft{}, job, false
+	}
+	if s.canvasDraftRunners == nil {
+		s.canvasDraftRunners = make(map[string]*canvasDraftRunner)
+	}
+	runner := &canvasDraftRunner{running: true}
+	s.canvasDraftRunners[key] = runner
+	s.storeCanvasDraftJobLocked(key, job, now)
 	s.canvasDraftJobsMu.Unlock()
 
-	go func() {
-		defer close(job.done)
-		if previous != nil {
-			<-previous.done
+	go func(first *canvasDraftRequest) {
+		defer s.bgWG.Done()
+		current := first
+		for current != nil {
+			s.runCanvasDraftRequest(baseCtx, current)
+
+			s.canvasDraftJobsMu.Lock()
+			next := runner.pending
+			runner.pending = nil
+			if next == nil {
+				runner.running = false
+				if s.canvasDraftRunners[key] == runner {
+					delete(s.canvasDraftRunners, key)
+				}
+				s.canvasDraftJobsMu.Unlock()
+				return
+			}
+			s.canvasDraftJobsMu.Unlock()
+			current = next
 		}
-		run, cancel := context.WithTimeout(context.WithoutCancel(ctx), voiceLiveConfirmedWriteTimeout)
-		defer cancel()
-		job.saved, job.output, job.err = s.storeVoiceLiveCanvasDraft(run, session, request, app, canvas, built, step, record)
-		if logFailure && (job.err != nil || job.output != "") && s.logger != nil {
-			s.logger.Warn("live canvas draft not saved ahead", "voice_session_id", session.ID, "output", job.output, "error", job.err)
-		}
-	}()
+	}(req)
 	return savedCanvasDraft{}, job, false
+}
+
+func (s *Service) runCanvasDraftRequest(baseCtx context.Context, req *canvasDraftRequest) {
+	defer func() {
+		if r := recover(); r != nil {
+			req.job.err = fmt.Errorf("voice live canvas draft panic: %v", r)
+			if s.logger != nil {
+				s.logger.Error("live canvas draft panicked", "voice_session_id", req.session.ID, "panic", r)
+			}
+		}
+		if req.job.completedAt.IsZero() {
+			req.job.completedAt = time.Now()
+		}
+		close(req.job.done)
+	}()
+	run, cancel := context.WithDeadline(baseCtx, req.deadline)
+	defer cancel()
+	if err := run.Err(); err != nil {
+		req.job.err = err
+		return
+	}
+	req.job.saved, req.job.output, req.job.err = s.storeVoiceLiveCanvasDraft(
+		run, req.session, req.request, req.app, req.canvas, req.built, req.step, req.record,
+	)
+	if req.logFailure && (req.job.err != nil || req.job.output != "") && s.logger != nil {
+		s.logger.Warn("live canvas draft not saved ahead", "voice_session_id", req.session.ID, "output", req.job.output, "error", req.job.err)
+	}
 }
 
 // storeVoiceLiveCanvasDraft saves built as the Agent's Gmail draft, or
@@ -434,36 +599,92 @@ func (s *Service) storeVoiceLiveCanvasDraft(ctx context.Context, session voiceli
 		s.recordVoiceLiveCanvasHeader(ctx, session, request, app.principal, canvas, fields, "draft")
 	}
 	saved := savedCanvasDraft{draftID: draft.DraftID, attachments: built.Attachments}
-	s.savedCanvasDrafts.Store(key, saved)
+	s.storeSavedCanvasDraft(key, saved, time.Now())
 	return saved, "", nil
 }
 
 // voiceLiveDraftSyncDelay is how long a canvas stays unchanged before its
 // draft is saved ahead.
-const voiceLiveDraftSyncDelay = 3 * time.Second
+var voiceLiveDraftSyncDelay = 3 * time.Second
 
 // scheduleVoiceLiveDraftSync saves a canvas's draft once the canvas has
 // stayed unchanged for a moment, so sending it later waits only for the
 // send. Each change starts the wait again.
 func (s *Service) scheduleVoiceLiveDraftSync(session voicelive.Session, request teamhubinternal.VoiceLiveToolCall, documentID string) {
-	// The entry exists before its timer can fire, so the timer only ever
-	// reads a value set before it started.
-	entry := &canvasDraftSync{}
-	entry.timer = time.AfterFunc(voiceLiveDraftSyncDelay, func() {
-		s.canvasDraftSyncs.CompareAndDelete(documentID, entry)
-		s.syncVoiceLiveCanvasDraft(session, request, documentID)
-	})
-	if previous, loaded := s.canvasDraftSyncs.Swap(documentID, entry); loaded {
-		previous.(*canvasDraftSync).timer.Stop()
+	if documentID == "" {
+		return
 	}
+	s.lifecycleMu.Lock()
+	if s.closed {
+		s.lifecycleMu.Unlock()
+		return
+	}
+	s.canvasDraftSyncsMu.Lock()
+	if s.canvasDraftSyncs == nil {
+		s.canvasDraftSyncs = make(map[string]*canvasDraftSync)
+	}
+	if prev := s.canvasDraftSyncs[documentID]; prev != nil && prev.timer != nil {
+		prev.timer.Stop()
+	} else if len(s.canvasDraftSyncs) >= voiceCacheMaxEntries {
+		var oldestID string
+		var oldestAt time.Time
+		for id, pending := range s.canvasDraftSyncs {
+			if oldestID == "" || pending.scheduledAt.Before(oldestAt) {
+				oldestID, oldestAt = id, pending.scheduledAt
+			}
+		}
+		if oldestID != "" {
+			if oldest := s.canvasDraftSyncs[oldestID]; oldest != nil && oldest.timer != nil {
+				oldest.timer.Stop()
+			}
+			delete(s.canvasDraftSyncs, oldestID)
+		}
+	}
+	entry := &canvasDraftSync{scheduledAt: time.Now()}
+	s.canvasDraftSyncs[documentID] = entry
+	entry.timer = time.AfterFunc(voiceLiveDraftSyncDelay, func() {
+		s.lifecycleMu.Lock()
+		if s.closed {
+			s.lifecycleMu.Unlock()
+			return
+		}
+		s.canvasDraftSyncsMu.Lock()
+		if s.canvasDraftSyncs[documentID] != entry {
+			s.canvasDraftSyncsMu.Unlock()
+			s.lifecycleMu.Unlock()
+			return
+		}
+		delete(s.canvasDraftSyncs, documentID)
+		s.canvasDraftSyncsMu.Unlock()
+		if s.baseCtx == nil {
+			s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
+		}
+		baseCtx := s.baseCtx
+		s.bgWG.Add(1)
+		s.lifecycleMu.Unlock()
+
+		defer s.bgWG.Done()
+		defer func() {
+			if r := recover(); r != nil && s.logger != nil {
+				s.logger.Error("live canvas draft sync panicked", "voice_session_id", session.ID, "document_id", documentID, "panic", r)
+			}
+		}()
+		if s.syncCanvasDraft != nil {
+			s.syncCanvasDraft(baseCtx, session, request, documentID)
+			return
+		}
+		s.syncVoiceLiveCanvasDraft(baseCtx, session, request, documentID)
+	})
+	s.canvasDraftSyncsMu.Unlock()
+	s.lifecycleMu.Unlock()
 }
 
 // syncVoiceLiveCanvasDraft saves the draft of a Gmail canvas that carries
 // files, whose upload is what a send would wait for; a draft of text alone
 // saves in a moment when asked. Nothing is written into the canvas, which
 // the live model may be changing.
-func (s *Service) syncVoiceLiveCanvasDraft(session voicelive.Session, request teamhubinternal.VoiceLiveToolCall, documentID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), voiceLiveConfirmedWriteTimeout)
+func (s *Service) syncVoiceLiveCanvasDraft(baseCtx context.Context, session voicelive.Session, request teamhubinternal.VoiceLiveToolCall, documentID string) {
+	ctx, cancel := context.WithTimeout(baseCtx, voiceLiveConfirmedWriteTimeout)
 	defer cancel()
 	app, canvas, built, output, err := s.voiceLiveMailCanvas(ctx, session, voicelive.AppArguments{DocumentID: documentID})
 	if err != nil && s.logger != nil {
@@ -570,6 +791,7 @@ func (s *Service) sendVoiceLiveEmailCanvas(ctx context.Context, session voiceliv
 	}
 	switch status {
 	case "succeeded":
+		s.clearVoiceLiveCanvasDraft(voiceLiveDraftKey(canvas, app), canvas.documentID)
 		fields := map[string]string{}
 		for name, value := range canvas.fields {
 			fields[name] = value

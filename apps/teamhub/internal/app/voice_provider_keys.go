@@ -52,6 +52,24 @@ func (a *App) saveVoiceProviderKey(c *gin.Context) {
 	}
 }
 
+// wakeVoiceWorkersAsync triggers a coalesced best-effort voice worker
+// reconcile bound to App's worker lifecycle so flapping local-speech status
+// cannot pile up concurrent 30s reconciles or outlive shutdown.
+func (a *App) wakeVoiceWorkersAsync() {
+	if a.reconcileVoiceWorkers == nil {
+		return
+	}
+	if !a.voiceWorkersReconciling.CompareAndSwap(false, true) {
+		return
+	}
+	if !a.spawnWorker(func(ctx context.Context) {
+		defer a.voiceWorkersReconciling.Store(false)
+		a.awaitVoiceWorkers(ctx)
+	}) {
+		a.voiceWorkersReconciling.Store(false)
+	}
+}
+
 // awaitVoiceWorkers asks Node Services to start the voice workers the saved
 // key enables and waits until they are registered with LiveKit, so a voice
 // session the client starts right after the save finds a worker to dispatch
@@ -64,6 +82,9 @@ func (a *App) awaitVoiceWorkers(requestContext context.Context) {
 	ctx, cancel := context.WithTimeout(requestContext, voiceReconcileTimeout)
 	defer cancel()
 	ready, err := a.reconcileVoiceWorkers(ctx)
+	if a.logger == nil {
+		return
+	}
 	var statusErr voiceReconcileStatusError
 	switch {
 	case errors.As(err, &statusErr):

@@ -273,6 +273,9 @@ func (a *App) importAgentCliPackage(c *gin.Context) {
 			a.writeAgentAPIError(c, http.StatusRequestEntityTooLarge, api.AgentApiErrorCodePayloadTooLarge, "Agent package payload exceeds maximum size")
 			return
 		}
+		if a.writeAgentExecutionClaimError(c, err) {
+			return
+		}
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Agent package import request is invalid")
 		return
 	}

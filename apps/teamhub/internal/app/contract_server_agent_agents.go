@@ -23,6 +23,9 @@ import (
 func (a *App) decodeAgentRequest(c *gin.Context, target any) bool {
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, agentregistry.AgentRequestMaxBytes)
 	if err := decodeStrictJSON(body, target, "request body must contain one JSON object"); err != nil {
+		if a.writeAgentExecutionClaimError(c, err) {
+			return false
+		}
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Agent request is invalid")
 		return false
 	}

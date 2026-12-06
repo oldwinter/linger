@@ -216,17 +216,16 @@ func (a *App) watchPendingBrowserPairing(command roomagent.LocalBrowserConnectio
 		ComputerID:   command.ComputerID,
 	}
 	requestID := pairing.RequestID
-	a.workerWG.Add(1)
-	go func() {
-		defer a.workerWG.Done()
-		defer func() {
-			cancel()
-			a.browserPairingWatchMu.Lock()
-			if cur, ok := a.browserPairingWatchCancel[key]; ok && cur.id == watchID {
-				delete(a.browserPairingWatchCancel, key)
-			}
-			a.browserPairingWatchMu.Unlock()
-		}()
+	cleanup := func() {
+		cancel()
+		a.browserPairingWatchMu.Lock()
+		if cur, ok := a.browserPairingWatchCancel[key]; ok && cur.id == watchID {
+			delete(a.browserPairingWatchCancel, key)
+		}
+		a.browserPairingWatchMu.Unlock()
+	}
+	if !a.spawnWorker(func(context.Context) {
+		defer cleanup()
 		ticker := time.NewTicker(browserPairingWatchInterval)
 		defer ticker.Stop()
 		for {
@@ -257,7 +256,9 @@ func (a *App) watchPendingBrowserPairing(command roomagent.LocalBrowserConnectio
 				return
 			}
 		}
-	}()
+	}) {
+		cleanup()
+	}
 }
 
 func (a *App) writeLocalBrowserConnectionError(c *gin.Context, action roomagent.LocalBrowserConnectionAction, err error) {
