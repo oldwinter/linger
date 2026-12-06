@@ -3,16 +3,7 @@
 Authoritative release-candidate verification checklist for Desktop packages across
 `darwin-arm64`, `linux-x64`, and `win32-x64`.
 
-Use this guide alongside:
-
-- [Desktop Release](desktop-release.md) (build workflow, signing, auto-update,
-  physical Windows acceptance, and packaging layout)
-- [Desktop Client and Local Installer](../.agents/skills/verify-linger/features/desktop-and-installer.md)
-  (full cross-platform journeys and upgrade recipes)
-- [Local Models and BYOK](../.agents/skills/verify-linger/features/local-models-and-byok.md)
-  (hardware planning, model library, BYOK, and sleep/wake/quit matrix)
-- [Local Computer](../.agents/skills/verify-linger/features/local-computer.md)
-  (Computer Daemon, browser/desktop tools, and TCC permission guidance)
+Use this guide alongside the verification scripts under `.agents/skills/verify-linger/scripts/` and the `apps/desktop` / `apps/linger-installer` / `apps/computer/local-daemon` test suites.
 
 ## App Identity and Default Paths
 
@@ -255,8 +246,7 @@ the persisted JSON wrapper `{ "job": { "id": "...", "state": "...", ... }, "even
 ### `UPG-01`, `UPG-02`, and `WIN-10`: Automatic Service Upgrade and Stale Supervisor Handoff
 
 Execute upgrades with services and (where hardware supports it) a local model
-still running, following
-[Upgrade from the previous release](../.agents/skills/verify-linger/features/desktop-and-installer.md#upgrade-from-the-previous-release):
+still running (see `.agents/skills/verify-linger/scripts/verify-desktop-upgrade.mjs`):
 
 - **`UPG-01` (Automatic service update on launch):**
   - The tray menu has **no** `"Update Linger on This Computer"` item.
@@ -293,9 +283,9 @@ still running, following
 
 ### `LIFE-01` and `LIFE-02`: Quit and `Quit and Stop Tasks`
 
-Authoritative contract lives in
-[Desktop Lifecycle Verification (LIFE-01 and LIFE-02)](desktop-release.md#desktop-lifecycle-verification-life-01-and-life-02)
-and is tested across tray Quit, `Cmd+Q`, and Dock / App menu Quit:
+Desktop lifecycle verification (`LIFE-01` and `LIFE-02`) is enforced by
+`.agents/skills/verify-linger/scripts/verify-sleep-quit.mjs` and tested across
+tray Quit, `Cmd+Q`, and Dock / App menu Quit:
 
 - **`LIFE-01` (Quit preserves local background services):** Plain
   **Quit LingerX** (idle) and **Quit and Stop Tasks** (busy) exit the Desktop
@@ -350,6 +340,5 @@ and is tested across tray Quit, `Cmd+Q`, and Dock / App menu Quit:
   `"More information"`), pointing to `iana.org`
   (`https://iana.org/help/example-domains`).
 - Because public websites can change at any time, also run the owned local
-  challenge-page browser journey in
-  [Desktop and browser tools](../.agents/skills/verify-linger/features/local-computer.md#desktop-and-browser-tools)
-  for deterministic form-read and submission proof.
+  challenge-page browser journey for deterministic form-read and submission
+  proof.

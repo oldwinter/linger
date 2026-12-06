@@ -1,11 +1,13 @@
 package localmodels
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -265,6 +267,24 @@ func TestTtsLibraryStatusActionsAndSynthesize(t *testing.T) {
 	snap := lib.Refresh(context.Background())
 	if !snap.Available || len(snap.Models) != 3 || snap.Models[0].ID != "kokoro-v1.1-zh" {
 		t.Fatalf("unexpected tts snapshot: %+v", snap)
+	}
+	rawWire, err := json.Marshal(wire.RunnerLocalTts{
+		Type:            "runner.local_tts",
+		ProtocolVersion: "2",
+		RunnerID:        "runner-1",
+		SentAt:          "2026-12-01T12:00:00Z",
+		Revision:        1,
+		LocalTts:        snap,
+	})
+	if err != nil {
+		t.Fatalf("marshal runner.local_tts frame: %v", err)
+	}
+	if len(rawWire) == 0 ||
+		strings.Contains(string(rawWire), "key_file") ||
+		strings.Contains(string(rawWire), "base_url") ||
+		strings.Contains(string(rawWire), sidecar.URL) ||
+		strings.Contains(string(rawWire), keyFile) {
+		t.Fatalf("wire snapshot must never leak key_file or base_url: %s", string(rawWire))
 	}
 	if len(snap.Models[0].Voices) != 1 || snap.Models[0].Voices[0].ID != "zf_001" {
 		t.Fatalf("expected voices mapped, got %+v", snap.Models[0].Voices)
@@ -1194,5 +1214,157 @@ func TestTtsPostSynthesisSecurityHardening(t *testing.T) {
 		if _, err := lib.postSynthesisStream(context.Background(), redirector.URL, symKey, TtsSynthesizeRequest{Input: "hi"}, nil); err == nil {
 			t.Fatal("expected symlinked tts streaming keyFile to be rejected")
 		}
+	}
+}
+
+type syncedLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncedLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncedLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestTtsSynthesizeAndStreamNeverLogInputOrInstructions(t *testing.T) {
+	const (
+		inputSentinel        = "tts-private-input-sentinel-8c3f1a9e"
+		instructionsSentinel = "tts-private-instructions-sentinel-4d7b2e6c"
+	)
+
+	var logBuf syncedLogBuffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prevLogger)
+
+	keyFile := filepath.Join(t.TempDir(), "tts.key")
+	if err := os.WriteFile(keyFile, []byte("secret-tts-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wav := makeTinyWav(24000, 480)
+	var failNext atomic.Bool
+	var bodyMu sync.Mutex
+	var bodies []map[string]any
+	sidecar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/v1/audio/speech":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			bodyMu.Lock()
+			bodies = append(bodies, body)
+			bodyMu.Unlock()
+			if failNext.Load() {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":{"code":"SYNTH_FAILED","message":"backend error"}}`))
+				return
+			}
+			if body["stream"] == true {
+				w.Header().Set("Content-Type", "audio/pcm")
+				w.Header().Set("X-Audio-Sample-Rate", "48000")
+				w.Header().Set("X-TTS-Model", "moss-tts-nano-100m")
+				w.Header().Set("X-TTS-Voice", "Junhao")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte{1, 2, 3, 4})
+				return
+			}
+			w.Header().Set("Content-Type", "audio/wav")
+			w.Header().Set("X-Audio-Sample-Rate", "24000")
+			w.Header().Set("X-TTS-Model", "kokoro-v1.1-zh")
+			w.Header().Set("X-TTS-Voice", "zf_001")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(wav)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer sidecar.Close()
+
+	fake := newFakeTool(t)
+	lib := NewTts(TtsOptions{
+		Tool:         &fake.tool,
+		Environment:  fakeSpeechEnv(),
+		JobDirectory: filepath.Join(t.TempDir(), "jobs"),
+		HTTPClient:   sidecar.Client(),
+	})
+	lib.mu.Lock()
+	lib.sidecarBaseURL = sidecar.URL
+	lib.sidecarKeyFile = keyFile
+	lib.mu.Unlock()
+
+	slog.Debug("tts.redaction_test.probe", "armed", true)
+
+	req := TtsSynthesizeRequest{
+		Input:        inputSentinel,
+		ModelID:      "kokoro-v1.1-zh",
+		Voice:        "zf_001",
+		Instructions: instructionsSentinel,
+	}
+	if _, err := lib.Synthesize(context.Background(), req); err != nil {
+		t.Fatalf("Synthesize failed: %v", err)
+	}
+
+	var streamed int
+	if _, err := lib.SynthesizeStream(context.Background(), TtsSynthesizeRequest{
+		Input:        inputSentinel,
+		ModelID:      "moss-tts-nano-100m",
+		Voice:        "Junhao",
+		Instructions: instructionsSentinel,
+	}, func(_ TtsStreamMeta, pcm []byte) error {
+		streamed += len(pcm)
+		return nil
+	}); err != nil {
+		t.Fatalf("SynthesizeStream failed: %v", err)
+	}
+	if streamed != 4 {
+		t.Fatalf("expected 4 streamed PCM bytes, got %d", streamed)
+	}
+
+	// Also exercise error paths to confirm neither failure logs user text.
+	failNext.Store(true)
+	if _, err := lib.Synthesize(context.Background(), req); err == nil {
+		t.Fatal("expected Synthesize error when sidecar returns 500")
+	}
+	if _, err := lib.SynthesizeStream(context.Background(), req, func(_ TtsStreamMeta, _ []byte) error { return nil }); err == nil {
+		t.Fatal("expected SynthesizeStream error when sidecar returns 500")
+	}
+
+	// Drain any background runtime refresh triggered by the 500 responses before reading logs.
+	lib.Close()
+
+	bodyMu.Lock()
+	if len(bodies) < 2 {
+		bodyMu.Unlock()
+		t.Fatalf("expected sidecar to receive Synthesize and SynthesizeStream requests, got %d", len(bodies))
+	}
+	for i, body := range bodies {
+		if body["input"] != inputSentinel || body["instructions"] != instructionsSentinel {
+			bodyMu.Unlock()
+			t.Fatalf("request %d did not forward sentinel input/instructions: %+v", i, body)
+		}
+	}
+	bodyMu.Unlock()
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "tts.redaction_test.probe") {
+		t.Fatalf("slog test handler did not capture probe log: %q", logged)
+	}
+	if strings.Contains(logged, inputSentinel) {
+		t.Fatalf("slog output leaked synthesis input sentinel:\n%s", logged)
+	}
+	if strings.Contains(logged, instructionsSentinel) {
+		t.Fatalf("slog output leaked synthesis instructions sentinel:\n%s", logged)
 	}
 }

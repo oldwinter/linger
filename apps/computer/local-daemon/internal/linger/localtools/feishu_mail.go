@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/computerconfig"
+	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/process"
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/provider"
 )
 
@@ -300,6 +301,7 @@ func (m *FeishuMail) loginWait(ctx context.Context, binary string, arguments jso
 func (m *FeishuMail) run(ctx context.Context, binary string, args []string, stdin []byte) ([]byte, map[string]any) {
 	command := exec.CommandContext(ctx, binary, args...)
 	command.Env = append(append([]string(nil), m.env...), "LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1", "LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1")
+	process.Prepare(command)
 	if stdin != nil {
 		command.Stdin = bytes.NewReader(stdin)
 	}

@@ -1008,6 +1008,15 @@ describe("LocalServerModule", () => {
     );
     expect(packaging).toContain(`MINIMUM_MACOS = "${MIN_MACOS}"`);
     expect(packaging).toContain("LSMinimumSystemVersion=MINIMUM_MACOS");
+    const buildDaemon = readFileSync(
+      path.join(import.meta.dirname, "../../scripts/build-daemon.mjs"),
+      "utf8",
+    );
+    expect(buildDaemon).toMatch(
+      new RegExp(
+        `<key>LSMinimumSystemVersion</key>\\s*<string>${MIN_MACOS.replace(".", "\\.")}</string>`,
+      ),
+    );
   });
 
   it("uses the runtime returned by the completed install without another lookup", async () => {

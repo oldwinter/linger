@@ -52,9 +52,8 @@ All non-chat defect, audit, and proposal reports MUST conform to
 
 - Run `evolution/intake/dispatch-planner.mjs` to compute deterministic priority
   order, active WIP headroom, and the Daily 5-Minute Human Batch Digest.
-- Publish or update `team.md` ([docs/team-md.md](../../../../docs/team-md.md))
-  and delegate bounded specialist work via background Tasks
-  ([docs/task-delegation.md](../../../../docs/task-delegation.md)).
+- Publish or update `team.md` and delegate bounded specialist work via
+  background Tasks.
 - Dispatch Green-tier items automatically when WIP slots are available and
   `main` CI is green (or P0/`ci-failure`/`canary-rollback` recovery when `main`
   is red).
@@ -227,8 +226,7 @@ All non-chat defect, audit, and proposal reports MUST conform to
 - Recent git diffs on `oldwinter/linger`, `.github/CODEOWNERS`,
   `evolution/policy.json`, and `evolution/evaluator-guard.mjs` output.
 - Security-sensitive surfaces: TeamHub auth and Tenant isolation, Proactive
-  mandate & human-only Subscription resume rules
-  ([docs/proactive.md](../../../../docs/proactive.md)), Local Computer Daemon
+  mandate & human-only Subscription resume rules, Local Computer Daemon
   wake/approval guards, Desktop diagnostics credential exclusions, and
   `apps/chrome-extension` Native Messaging / loopback CDP isolation.
 
@@ -455,7 +453,7 @@ All non-chat defect, audit, and proposal reports MUST conform to
 
 ### Inputs
 
-- `mobile/` Go/MyGo codebase ([docs/mobile.md](../../../../docs/mobile.md)),
+- `mobile/` Go/MyGo codebase,
   `mobile/internal/i18n/locales/{en,zh-Hans}.json`, and Desktop Companion Gateway
   files.
 - `make -C mobile check` results, theme/i18n unit tests

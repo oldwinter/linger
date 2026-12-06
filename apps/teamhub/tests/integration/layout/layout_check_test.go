@@ -68,7 +68,11 @@ var sharedIdentifiers = map[string]string{
 	"ensureIntegrationSkillArtifactRoot": "shared Skill artifact root",
 }
 
-var fixedPortAddress = regexp.MustCompile(`^(127\.0\.0\.1|localhost|\[::1\])?:0$`)
+var (
+	fixedPortAddress            = regexp.MustCompile(`^(127\.0\.0\.1|localhost|\[::1\])?:0$`)
+	pgIntrospectionPattern      = regexp.MustCompile(`(?i)\b(pg_locks|pg_stat_activity|pg_blocking_pids|pg_terminate_backend)\b`)
+	pgIntrospectionScopePattern = regexp.MustCompile(`(?i)\b(current_database|pg_backend_pid)\s*\(\s*\)`)
+)
 
 type source struct {
 	name string
@@ -337,11 +341,15 @@ func (c *layoutChecker) checkMarker(src source, fn *ast.FuncDecl) {
 	c.serialTests++
 }
 
-// checkParallelBody rejects process-global state, shared fixtures and fixed listeners
-// in a test that may run beside other tests.
+// checkParallelBody rejects process-global state, shared fixtures, fixed listeners,
+// and unscoped PostgreSQL lock/activity introspection in a test that may run beside
+// other tests.
 func (c *layoutChecker) checkParallelBody(src source, fn *ast.FuncDecl) {
-	name := fn.Name.Name
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
+	c.checkParallelNode(src, fn.Name.Name, fn.Body)
+}
+
+func (c *layoutChecker) checkParallelNode(src source, name string, root ast.Node) {
+	ast.Inspect(root, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.SelectorExpr:
 			qualifier, ok := n.X.(*ast.Ident)
@@ -368,9 +376,58 @@ func (c *layoutChecker) checkParallelBody(src source, fn *ast.FuncDecl) {
 			if isListenCall(n) && !listensOnEphemeralPort(n) {
 				c.fail(src, n.Pos(), "%s listens on a fixed port", name)
 			}
+		case *ast.BinaryExpr:
+			if n.Op == token.ADD {
+				lits, other := splitStringConcat(n)
+				if len(lits) > 0 {
+					if view := unscopedPGIntrospection(strings.Join(lits, " ")); view != "" {
+						c.fail(src, n.Pos(), "%s uses unscoped %s; scope it with current_database() or pg_backend_pid()", name, view)
+					}
+					for _, expr := range other {
+						c.checkParallelNode(src, name, expr)
+					}
+					return false
+				}
+			}
+		case *ast.BasicLit:
+			if n.Kind == token.STRING {
+				if text, err := strconv.Unquote(n.Value); err == nil {
+					if view := unscopedPGIntrospection(text); view != "" {
+						c.fail(src, n.Pos(), "%s uses unscoped %s; scope it with current_database() or pg_backend_pid()", name, view)
+					}
+				}
+			}
 		}
 		return true
 	})
+}
+
+func splitStringConcat(expr ast.Expr) (lits []string, other []ast.Expr) {
+	switch node := expr.(type) {
+	case *ast.BinaryExpr:
+		if node.Op == token.ADD {
+			leftLits, leftOther := splitStringConcat(node.X)
+			rightLits, rightOther := splitStringConcat(node.Y)
+			return append(leftLits, rightLits...), append(leftOther, rightOther...)
+		}
+	case *ast.ParenExpr:
+		return splitStringConcat(node.X)
+	case *ast.BasicLit:
+		if node.Kind == token.STRING {
+			if text, err := strconv.Unquote(node.Value); err == nil {
+				return []string{text}, nil
+			}
+		}
+	}
+	return nil, []ast.Expr{expr}
+}
+
+func unscopedPGIntrospection(text string) string {
+	match := pgIntrospectionPattern.FindString(text)
+	if match == "" || pgIntrospectionScopePattern.MatchString(text) {
+		return ""
+	}
+	return strings.ToLower(match)
 }
 
 func isMarkerCall(call *ast.CallExpr) bool {

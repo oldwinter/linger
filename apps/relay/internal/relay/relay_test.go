@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -255,6 +256,147 @@ func TestHostProofVector(t *testing.T) {
 	}
 	if got := hostID(hostKey); got != vectors.HostID {
 		t.Fatalf("host ID %s, want %s", got, vectors.HostID)
+	}
+}
+
+type relayProtocolConstants struct {
+	MaxMessageBytes      int    `json:"max_message_bytes"`
+	MaxControlBytes      int    `json:"max_control_bytes"`
+	MaxNoiseMessageBytes int    `json:"max_noise_message_bytes"`
+	RelayProofLabel      string `json:"relay_proof_label"`
+	RelayCloseCodes      struct {
+		HostOffline int `json:"host_offline"`
+		HostSilent  int `json:"host_silent"`
+		TooLarge    int `json:"too_large"`
+		RateLimited int `json:"rate_limited"`
+	} `json:"relay_close_codes"`
+	SessionCloseCodes struct {
+		Normal   int `json:"normal"`
+		Protocol int `json:"protocol"`
+		Refused  int `json:"refused"`
+		Idle     int `json:"idle"`
+	} `json:"session_close_codes"`
+	FrameTypes struct {
+		Request  byte `json:"request"`
+		Data     byte `json:"data"`
+		End      byte `json:"end"`
+		Response byte `json:"response"`
+		Reset    byte `json:"reset"`
+		Socket   byte `json:"socket"`
+		Text     byte `json:"text"`
+		Control  byte `json:"control"`
+		Window   byte `json:"window"`
+	} `json:"frame_types"`
+}
+
+func checkRelayProtocolConstants(got relayProtocolConstants) error {
+	var mismatches []string
+	checkInt := func(name string, actual, expected int) {
+		if actual != expected {
+			mismatches = append(mismatches, fmt.Sprintf("%s: vector=%d relay=%d", name, actual, expected))
+		}
+	}
+	checkInt("max_message_bytes", got.MaxMessageBytes, MaxMessageBytes)
+	checkInt("max_control_bytes", got.MaxControlBytes, maxControlBytes)
+	if got.MaxNoiseMessageBytes <= 0 || MaxMessageBytes <= got.MaxNoiseMessageBytes {
+		mismatches = append(mismatches, fmt.Sprintf("max_message_bytes (%d) must exceed positive max_noise_message_bytes (%d)", MaxMessageBytes, got.MaxNoiseMessageBytes))
+	}
+	if got.RelayProofLabel != proofLabel {
+		mismatches = append(mismatches, fmt.Sprintf("relay_proof_label: vector=%q relay=%q", got.RelayProofLabel, proofLabel))
+	}
+	checkInt("relay_close_codes.host_offline", got.RelayCloseCodes.HostOffline, CloseHostOffline)
+	checkInt("relay_close_codes.host_silent", got.RelayCloseCodes.HostSilent, CloseHostSilent)
+	checkInt("relay_close_codes.too_large", got.RelayCloseCodes.TooLarge, CloseTooLarge)
+	checkInt("relay_close_codes.rate_limited", got.RelayCloseCodes.RateLimited, CloseRateLimited)
+	if got.SessionCloseCodes.Normal != websocket.CloseNormalClosure {
+		mismatches = append(mismatches, fmt.Sprintf("session_close_codes.normal: vector=%d want=%d", got.SessionCloseCodes.Normal, websocket.CloseNormalClosure))
+	}
+	for name, code := range map[string]int{
+		"session_close_codes.protocol": got.SessionCloseCodes.Protocol,
+		"session_close_codes.refused":  got.SessionCloseCodes.Refused,
+		"session_close_codes.idle":     got.SessionCloseCodes.Idle,
+	} {
+		if code < 4000 || code > 4999 {
+			mismatches = append(mismatches, fmt.Sprintf("%s: %d outside application close range 4000..4999", name, code))
+		}
+	}
+	// Session close codes forwarded through a splice must survive forwardCode intact.
+	for name, code := range map[string]int{
+		"session_close_codes.normal":   got.SessionCloseCodes.Normal,
+		"session_close_codes.protocol": got.SessionCloseCodes.Protocol,
+		"session_close_codes.refused":  got.SessionCloseCodes.Refused,
+		"session_close_codes.idle":     got.SessionCloseCodes.Idle,
+	} {
+		if forwarded := forwardCode(code); forwarded != code {
+			mismatches = append(mismatches, fmt.Sprintf("%s: forwardCode(%d)=%d, want unchanged", name, code, forwarded))
+		}
+	}
+	wantFrames := []struct {
+		name string
+		got  byte
+		want byte
+	}{
+		{"request", got.FrameTypes.Request, 1},
+		{"data", got.FrameTypes.Data, 2},
+		{"end", got.FrameTypes.End, 3},
+		{"response", got.FrameTypes.Response, 4},
+		{"reset", got.FrameTypes.Reset, 5},
+		{"socket", got.FrameTypes.Socket, 6},
+		{"text", got.FrameTypes.Text, 7},
+		{"control", got.FrameTypes.Control, 8},
+		{"window", got.FrameTypes.Window, 9},
+	}
+	for _, f := range wantFrames {
+		if f.got != f.want {
+			mismatches = append(mismatches, fmt.Sprintf("frame_types.%s: vector=%d want=%d", f.name, f.got, f.want))
+		}
+	}
+	if len(mismatches) > 0 {
+		return fmt.Errorf("relay protocol constants mismatch:\n%s", strings.Join(mismatches, "\n"))
+	}
+	return nil
+}
+
+func TestProtocolConstantsParity(t *testing.T) {
+	raw, err := os.ReadFile("../../../../contracts/mobile-session/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		ProtocolConstants relayProtocolConstants `json:"protocol_constants"`
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRelayProtocolConstants(vectors.ProtocolConstants); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProtocolConstantsParityCatchesDrift(t *testing.T) {
+	raw, err := os.ReadFile("../../../../contracts/mobile-session/vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors struct {
+		ProtocolConstants relayProtocolConstants `json:"protocol_constants"`
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	mutations := map[string]func(*relayProtocolConstants){
+		"max_message_bytes": func(c *relayProtocolConstants) { c.MaxMessageBytes = 65536 },
+		"max_control_bytes": func(c *relayProtocolConstants) { c.MaxControlBytes = 2048 },
+		"relay_close":       func(c *relayProtocolConstants) { c.RelayCloseCodes.HostOffline = 4499 },
+		"session_close":     func(c *relayProtocolConstants) { c.SessionCloseCodes.Protocol = 1002 },
+		"frame_type":        func(c *relayProtocolConstants) { c.FrameTypes.Control = 99 },
+	}
+	for name, mutate := range mutations {
+		drifted := vectors.ProtocolConstants
+		mutate(&drifted)
+		if err := checkRelayProtocolConstants(drifted); err == nil {
+			t.Fatalf("%s drift was not reported", name)
+		}
 	}
 }
 

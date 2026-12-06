@@ -24,6 +24,7 @@ import {
 } from "./dictation-asr.js";
 import { asError } from "@linger/service-kit";
 import { VoiceFailure } from "./voice-failure.js";
+import { voiceSessionFromRoom } from "./voice-session.js";
 import { isLocalModelFailure } from "./local-asr.js";
 import {
   DictationBargeInGate,
@@ -1375,12 +1376,7 @@ export const withTimeout = async <T>(
   }
 };
 
-export const voiceSessionFromRoom = (roomName: string) => {
-  if (!roomName.startsWith("voice-voice_session_")) {
-    throw new Error("Voice Runtime received a non-VoiceSession Room");
-  }
-  return roomName.slice("voice-".length);
-};
+export { voiceSessionFromRoom };
 
 export const voiceSessionCreatedAtFromMetadata = (metadata: string) => {
   let createdAt: unknown;

@@ -25,10 +25,11 @@ import (
 )
 
 const (
-	// relayMaxMessage matches the Relay's per-message limit.
-	relayMaxMessage = 70000
+	// relayMaxMessage and relayMaxControlBytes match the Relay's per-message limits.
+	relayMaxMessage      = 70000
+	relayMaxControlBytes = 4096
 	// relaySilenceTimeout matches the Relay's 60-second silence timeout
-	// (pings every 20s per docs/mobile.md) so a half-open control or spare
+	// (pings every 20s) so a half-open control or spare
 	// socket times out and releases its slot instead of hanging indefinitely.
 	relaySilenceTimeout = 60 * time.Second
 )
@@ -483,7 +484,7 @@ func (g *Gateway) relayControl(ctx context.Context, link *relayLink) error {
 	var dataWG sync.WaitGroup
 	defer dataWG.Wait()
 	defer conn.Close()
-	conn.SetReadLimit(4096)
+	conn.SetReadLimit(relayMaxControlBytes)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	afterDone := make(chan struct{})

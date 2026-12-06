@@ -3,6 +3,7 @@ package permission
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -74,6 +75,14 @@ var reusableFields = map[string]map[string]bool{
 	"hotkey":    {"keys": true},
 }
 
+func positiveIntField(arguments map[string]any, field string) (int64, bool) {
+	raw, ok := arguments[field].(float64)
+	if !ok || math.IsNaN(raw) || math.IsInf(raw, 0) || math.Trunc(raw) != raw || raw <= 0 || raw > float64(math.MaxInt64) {
+		return 0, false
+	}
+	return int64(raw), true
+}
+
 func stepReuseKey(name string, arguments map[string]any) (string, bool) {
 	// A foreground input fronts the window and moves the pointer: the judge
 	// sees each one.
@@ -89,15 +98,19 @@ func stepReuseKey(name string, arguments map[string]any) (string, bool) {
 			}
 		}
 	}
-	pid, ok := arguments["pid"].(float64)
+	pid, ok := positiveIntField(arguments, "pid")
 	if !ok {
 		return "", false
 	}
 	window := "-"
-	if id, ok := arguments["window_id"].(float64); ok {
-		window = fmt.Sprint(int64(id))
+	if _, present := arguments["window_id"]; present {
+		id, ok := positiveIntField(arguments, "window_id")
+		if !ok {
+			return "", false
+		}
+		window = fmt.Sprint(id)
 	}
-	target := fmt.Sprintf("@%d/%s", int64(pid), window)
+	target := fmt.Sprintf("@%d/%s", pid, window)
 	switch name {
 	case "scroll":
 		return "scroll" + target, true

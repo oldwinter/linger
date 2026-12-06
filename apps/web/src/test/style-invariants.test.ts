@@ -1,0 +1,182 @@
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+
+const webSrcRoot = path.resolve(import.meta.dirname, "..");
+
+// Frozen allowlist of CSS files under apps/web/src. New UI should use Tailwind
+// utilities rather than adding new feature stylesheets or CSS Modules.
+const ALLOWED_CSS_FILES = [
+  "app/globals.css",
+  "app/live-studio.css",
+  "app/visual-theme.css",
+  "components/knowledge-document.css",
+  "components/read-only-blocknote-document.css",
+  "features/memory/meeting-page.css",
+  "features/memory/wiki-knowledge-graph.css",
+  "features/rooms/agent-creation-progress.module.css",
+  "features/rooms/chat/direct-agent-model-switch.css",
+  "features/rooms/chat/message-markdown.css",
+  "features/rooms/chat/voice-mode/voice-mode.module.css",
+  "features/rooms/documents/room-document-blocknote.css",
+  "features/rooms/documents/room-document-mermaid-code-block.css",
+  "features/rooms/mermaid-svg-preview.css",
+  "features/rooms/voice-control/voice-focus.module.css",
+  "features/wiki/wiki-home-page.css",
+  "features/wiki/wiki-profile-page.css",
+  "features/wiki/wiki-working-card.css",
+].sort();
+
+// Legacy files with pre-existing [aria-label=...] selectors; zero growth allowed.
+const LEGACY_ARIA_LABEL_SELECTOR_FILES = new Set([
+  "app/globals.css",
+  "features/rooms/chat/voice-mode/voice-ui-bridge.ts",
+]);
+
+function walkFiles(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(full, out);
+    } else {
+      out.push(path.relative(webSrcRoot, full).split(path.sep).join("/"));
+    }
+  }
+  return out;
+}
+
+function findTailwindFootguns(relPath: string, content: string): string[] {
+  const issues: string[] = [];
+  if (/font-\[var\(--/.test(content)) {
+    issues.push(
+      `${relPath}: font-[var(--...)] is parsed as font-size in Tailwind v4; use font-sans/font-mono or [font-family:var(--...)]`,
+    );
+  }
+  if (relPath.endsWith(".ts") || relPath.endsWith(".tsx")) {
+    if (
+      /["'`][^"'`]*\bblock\b[^"'`]*\bline-clamp-\d+|\bline-clamp-\d+\b[^"'`]*\bblock\b/.test(
+        content,
+      )
+    ) {
+      issues.push(
+        `${relPath}: do not combine block with line-clamp-* (block overrides display: -webkit-box)`,
+      );
+    }
+  }
+  return issues;
+}
+
+function findAriaLabelSelectors(relPath: string, content: string): string[] {
+  if (LEGACY_ARIA_LABEL_SELECTOR_FILES.has(relPath)) return [];
+  const issues: string[] = [];
+  if (relPath.endsWith(".css") && /\[aria-label\b/.test(content)) {
+    issues.push(
+      `${relPath}: CSS selector matches translated [aria-label=...]; use a class or data-* attribute`,
+    );
+  }
+  if (
+    (relPath.endsWith(".ts") || relPath.endsWith(".tsx")) &&
+    /(?:querySelector|querySelectorAll|closest|matches)\([^)]*\[aria-label\b/.test(
+      content,
+    )
+  ) {
+    issues.push(
+      `${relPath}: DOM selector matches translated [aria-label=...]; use a class or data-* attribute`,
+    );
+  }
+  return issues;
+}
+
+describe("web style and bundle invariants", () => {
+  const allFiles = walkFiles(webSrcRoot).sort();
+
+  it("allows no new CSS files beyond the frozen allowlist", () => {
+    const cssFiles = allFiles.filter((file) => file.endsWith(".css"));
+    const unexpected = cssFiles.filter(
+      (file) => !ALLOWED_CSS_FILES.includes(file),
+    );
+    expect(unexpected).toEqual([]);
+  });
+
+  it("rejects Tailwind v4 footguns across web sources", () => {
+    const violations: string[] = [];
+    for (const file of allFiles) {
+      if (
+        !file.endsWith(".ts") &&
+        !file.endsWith(".tsx") &&
+        !file.endsWith(".css")
+      ) {
+        continue;
+      }
+      if (file.includes(".test.") || file.startsWith("test/")) continue;
+      const content = readFileSync(path.join(webSrcRoot, file), "utf8");
+      violations.push(...findTailwindFootguns(file, content));
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("rejects new CSS or runtime DOM selectors matching translated aria-label text", () => {
+    const violations: string[] = [];
+    for (const file of allFiles) {
+      if (
+        !file.endsWith(".ts") &&
+        !file.endsWith(".tsx") &&
+        !file.endsWith(".css")
+      ) {
+        continue;
+      }
+      if (file.includes(".test.") || file.startsWith("test/")) continue;
+      const content = readFileSync(path.join(webSrcRoot, file), "utf8");
+      violations.push(...findAriaLabelSelectors(file, content));
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it("keeps room-document-local-copies free of editor and Yjs dependencies", () => {
+    const localCopies = readFileSync(
+      path.join(
+        webSrcRoot,
+        "features/rooms/documents/room-document-local-copies.ts",
+      ),
+      "utf8",
+    );
+    const forbidden = [
+      "@blocknote/",
+      "@tiptap/",
+      "@hocuspocus/",
+      '"yjs"',
+      "'yjs'",
+      "y-indexeddb",
+    ];
+    for (const token of forbidden) {
+      expect(localCopies).not.toContain(token);
+    }
+  });
+
+  it("catches synthetic Tailwind footguns and aria-label selectors", () => {
+    expect(
+      findTailwindFootguns(
+        "components/x.tsx",
+        '<div className="font-[var(--font-sans)]" />',
+      ),
+    ).toHaveLength(1);
+    expect(
+      findTailwindFootguns(
+        "components/x.tsx",
+        '<p className="block line-clamp-2" />',
+      ),
+    ).toHaveLength(1);
+    expect(
+      findAriaLabelSelectors(
+        "features/new/foo.css",
+        '[aria-label="Send"] { color: red; }',
+      ),
+    ).toHaveLength(1);
+    expect(
+      findAriaLabelSelectors(
+        "features/new/foo.ts",
+        "el.closest('button[aria-label=\"Close\"]')",
+      ),
+    ).toHaveLength(1);
+  });
+});

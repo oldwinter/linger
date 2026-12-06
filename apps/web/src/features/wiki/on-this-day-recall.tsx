@@ -53,7 +53,7 @@ export function OnThisDayRecall({
           {formatReportDay(recall.day, locale)}
         </time>
         <span
-          className="mt-1.5 line-clamp-3 block min-w-0 text-[15px] leading-relaxed font-medium text-foreground"
+          className="mt-1.5 line-clamp-3 min-w-0 text-[15px] leading-relaxed font-medium text-foreground"
           id={summaryId}
         >
           {summary}

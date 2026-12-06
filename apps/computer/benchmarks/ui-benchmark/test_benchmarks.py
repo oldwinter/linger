@@ -1181,9 +1181,6 @@ rl.on("line", async (line) => {
     def test_release_gate_workflow_syntax_and_verdict_guards(self):
         src = (ROOT / "workflows" / "three_os_release_gate.py").read_text(encoding="utf-8")
         wf_json = (ROOT / "workflows" / "workflow.json").read_text(encoding="utf-8")
-        skill_md = (ROOT.parents[3] / ".agents" / "skills" / "three-os-cua-gate" / "SKILL.md").read_text(
-            encoding="utf-8"
-        )
         parsed_wf = json.loads(wf_json)
         self.assertEqual(parsed_wf["entry"], "three_os_release_gate.py")
         self.assertIn("5-stage", parsed_wf["description"])
@@ -1207,11 +1204,8 @@ rl.on("line", async (line) => {
         self.assertIn("| Browser-Use |", src)
         self.assertIn("GO (All 5 stages passed)", src)
         self.assertIn("LINGER_3OS_BENCH=1 LINGER_BENCH_STRICT=1", src)
-        self.assertIn("5-stage", skill_md)
-        self.assertIn("Browser-Use Pipeline Gate", skill_md)
         self.assertNotIn("192.168.", src)
         self.assertNotIn("192.168.", wf_json)
-        self.assertNotIn("192.168.", skill_md)
 
 
 if __name__ == "__main__":

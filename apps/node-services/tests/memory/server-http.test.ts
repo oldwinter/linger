@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { MemoryScheduleConfig } from "../../src/memory/config.js";
 import { startHttpHost, type HttpHost } from "../../src/http-host.js";
 import { MemoryScheduler } from "../../src/memory/scheduler.js";
-import { startMemoryServer } from "../../src/memory/server.js";
+import { createMemoryApp, startMemoryServer } from "../../src/memory/server.js";
 
 const schedule: MemoryScheduleConfig = {
   concurrency: 1,
@@ -56,18 +56,51 @@ async function startOn(host: HttpHost) {
   return server;
 }
 
-const protectedRoutes: Array<[method: string, path: string]> = [
-  ["GET", "/internal/v1/memory/entries"],
-  ["GET", `/internal/v1/memory/entries/memory_${"a".repeat(24)}`],
-  ["POST", "/internal/v1/personal-knowledge-graph-visualization"],
-  ["POST", "/internal/v1/published-wiki-graph-updates"],
-  ["GET", "/internal/v1/health/failures"],
-  ["POST", "/internal/v1/health/failures:retry"],
-  ["GET", "/internal/v1/rebuild"],
-  ["POST", "/internal/v1/rebuild"],
-  ["POST", "/internal/v1/query"],
-  ["POST", "/internal/v1/personal-knowledge/evidence"],
-];
+const sampleParams: Readonly<Record<string, string>> = {
+  entryId: `memory_${"a".repeat(24)}`,
+};
+
+function materializeRoutePath(routePath: string): string {
+  const materialized = routePath.replace(
+    /(?<=\/):([A-Za-z0-9_]+)/gu,
+    (_, name: string) => {
+      const value = sampleParams[name];
+      if (!value) {
+        throw new Error(
+          `Missing sample parameter for route segment :${name} in ${routePath}`,
+        );
+      }
+      return value;
+    },
+  );
+  expect(materialized).not.toMatch(/\/:/u);
+  return materialized;
+}
+
+function enumerateInternalRoutes(): Array<[method: string, path: string]> {
+  const app = createMemoryApp({
+    dataRoot: os.tmpdir(),
+    scheduler: new MemoryScheduler(schedule, async () => {}),
+    serviceToken: token,
+  });
+  const middlewarePaths = app.routes
+    .filter((route) => route.method === "ALL")
+    .map((route) => route.path);
+  expect(middlewarePaths).toContain("/internal/v1/*");
+
+  const seen = new Set<string>();
+  const routes: Array<[method: string, path: string]> = [];
+  for (const route of app.routes) {
+    if (route.method === "ALL") continue;
+    expect(route.path.startsWith("/internal/v1/")).toBe(true);
+    const materialized = materializeRoutePath(route.path);
+    const key = `${route.method} ${materialized}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    routes.push([route.method, materialized]);
+  }
+  return routes;
+}
 
 describe("Memory HTTP surface", () => {
   it("serves unauthenticated health and readiness routes", async () => {
@@ -105,6 +138,15 @@ describe("Memory HTTP surface", () => {
   });
 
   it("rejects missing, malformed and wrong credentials on every protected route", async () => {
+    const protectedRoutes = enumerateInternalRoutes();
+    expect(protectedRoutes).toContainEqual([
+      "POST",
+      "/internal/v1/pocket-note-tracking-refreshes",
+    ]);
+    expect(protectedRoutes).toContainEqual([
+      "POST",
+      "/internal/v1/profile-memory-syncs",
+    ]);
     const url = await start();
     for (const [method, route] of protectedRoutes) {
       for (const headers of [
@@ -130,6 +172,7 @@ describe("Memory HTTP surface", () => {
   });
 
   it("reports invalid JSON and oversized bodies as invalid requests", async () => {
+    const protectedRoutes = enumerateInternalRoutes();
     const url = await start();
     for (const [method, route] of protectedRoutes) {
       // Without a published Wiki consumer this route fails before reading the body.
