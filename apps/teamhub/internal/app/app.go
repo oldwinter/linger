@@ -897,6 +897,7 @@ func (a *App) startJobs(ctx context.Context, runs func(Worker) bool) error {
 		a.addVoiceJobs(features)
 	}
 	a.addExternalAppJobs(features, runs(ReminderJobs))
+	a.addLookAroundJobs(features)
 	if a.mobileGateway != nil {
 		pushWorker := mobilepush.NewWorker(a.pool, a.mobileGateway.HostID(), &http.Client{
 			Timeout: 20 * time.Second,

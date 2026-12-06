@@ -117,6 +117,30 @@ RETURNING agent_actor_id, tenant_id, enabled, cadence_preset, interval_hours, we
           next_run_at, last_run_at, last_status, last_error, updated_by_actor_id,
           created_at, updated_at;
 
+-- name: ReclaimExpiredRunningAgentLookAroundConfigs :execrows
+UPDATE agent_look_around_configs
+SET last_status = 'idle',
+    updated_at = clock_timestamp()
+WHERE last_status = 'running'
+  AND (
+      last_run_at IS NULL
+      OR last_run_at + make_interval(secs => max_duration_sec + sqlc.arg(grace_seconds)::integer) <= sqlc.arg(now)::timestamptz
+  );
+
+-- name: RecoverInterruptedAgentLookAroundRuns :execrows
+UPDATE agent_look_around_configs
+SET last_status = 'idle',
+    updated_at = clock_timestamp()
+WHERE last_status = 'running';
+
+-- name: ResumeInterruptedLookAroundJobs :execrows
+UPDATE river_job
+SET state = 'available',
+    attempt = GREATEST(attempt - 1, 0)::smallint
+WHERE queue = sqlc.arg(queue)::text
+  AND kind = sqlc.arg(kind)::text
+  AND state = 'running';
+
 -- name: ListDueAgentLookAroundConfigs :many
 SELECT c.agent_actor_id, c.tenant_id, c.enabled, c.cadence_preset, c.interval_hours, c.weekdays_only,
        c.active_hours_start, c.active_hours_end, c.timezone, c.max_duration_sec,

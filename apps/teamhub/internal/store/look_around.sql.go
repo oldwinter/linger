@@ -760,6 +760,45 @@ func (q *Queries) MarkAgentSuggestionSnoozed(ctx context.Context, arg MarkAgentS
 	return i, err
 }
 
+const reclaimExpiredRunningAgentLookAroundConfigs = `-- name: ReclaimExpiredRunningAgentLookAroundConfigs :execrows
+UPDATE agent_look_around_configs
+SET last_status = 'idle',
+    updated_at = clock_timestamp()
+WHERE last_status = 'running'
+  AND (
+      last_run_at IS NULL
+      OR last_run_at + make_interval(secs => max_duration_sec + $1::integer) <= $2::timestamptz
+  )
+`
+
+type ReclaimExpiredRunningAgentLookAroundConfigsParams struct {
+	GraceSeconds int32              `json:"grace_seconds"`
+	Now          pgtype.Timestamptz `json:"now"`
+}
+
+func (q *Queries) ReclaimExpiredRunningAgentLookAroundConfigs(ctx context.Context, arg ReclaimExpiredRunningAgentLookAroundConfigsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reclaimExpiredRunningAgentLookAroundConfigs, arg.GraceSeconds, arg.Now)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const recoverInterruptedAgentLookAroundRuns = `-- name: RecoverInterruptedAgentLookAroundRuns :execrows
+UPDATE agent_look_around_configs
+SET last_status = 'idle',
+    updated_at = clock_timestamp()
+WHERE last_status = 'running'
+`
+
+func (q *Queries) RecoverInterruptedAgentLookAroundRuns(ctx context.Context) (int64, error) {
+	result, err := q.db.Exec(ctx, recoverInterruptedAgentLookAroundRuns)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const refreshAgentSuggestion = `-- name: RefreshAgentSuggestion :one
 UPDATE agent_suggestions
 SET title = $1::text,
@@ -817,6 +856,28 @@ func (q *Queries) RefreshAgentSuggestion(ctx context.Context, arg RefreshAgentSu
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const resumeInterruptedLookAroundJobs = `-- name: ResumeInterruptedLookAroundJobs :execrows
+UPDATE river_job
+SET state = 'available',
+    attempt = GREATEST(attempt - 1, 0)::smallint
+WHERE queue = $1::text
+  AND kind = $2::text
+  AND state = 'running'
+`
+
+type ResumeInterruptedLookAroundJobsParams struct {
+	Queue string `json:"queue"`
+	Kind  string `json:"kind"`
+}
+
+func (q *Queries) ResumeInterruptedLookAroundJobs(ctx context.Context, arg ResumeInterruptedLookAroundJobsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resumeInterruptedLookAroundJobs, arg.Queue, arg.Kind)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const upsertAgentLookAroundConfig = `-- name: UpsertAgentLookAroundConfig :one

@@ -2,10 +2,14 @@ package lookaround
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestBuildSweepPromptIncludesScopeDismissedKeysBudgetAndCLIInstructions(t *testing.T) {
@@ -167,5 +171,167 @@ func TestRuntimeSecurityCapabilitiesAndLookAroundFailClosedGate(t *testing.T) {
 		if !errors.Is(err, ErrForbidden) || !strings.Contains(err.Error(), ErrCodeLookAroundRuntimeUnsupported) {
 			t.Fatalf("ValidateLookAroundRuntime(%q) = %v, want ErrForbidden with %s", unknown, err, ErrCodeLookAroundRuntimeUnsupported)
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestNewLiveRunnerDefaultHTTPClientHasNoHardTimeoutAndFollowsMaxDurationSec(t *testing.T) {
+	t.Parallel()
+
+	// 1. Default client (httpClient == nil) must set Timeout=0 so 10-30m sweeps
+	// are never truncated at 300s by http.Client.
+	defaultRunner := NewLiveRunner(nil, "http://127.0.0.1:4319", "internal-secret", nil, nil)
+	if defaultRunner.httpClient == nil {
+		t.Fatal("NewLiveRunner left httpClient nil")
+	}
+	if defaultRunner.httpClient.Timeout != 0 {
+		t.Fatalf("default httpClient.Timeout = %s, want 0", defaultRunner.httpClient.Timeout)
+	}
+	if got := computeRunnerCallTimeout(0); got != time.Duration(DefaultMaxDurationSec)*time.Second+runnerTimeoutSlack {
+		t.Fatalf("computeRunnerCallTimeout(0) = %s, want %s", got, time.Duration(DefaultMaxDurationSec)*time.Second+runnerTimeoutSlack)
+	}
+	if got := computeRunnerCallTimeout(10); got != minRunnerCallTimeout {
+		t.Fatalf("computeRunnerCallTimeout(10) = %s, want %s", got, minRunnerCallTimeout)
+	}
+	if got := computeRunnerCallTimeout(DefaultMaxDurationSec); got != 630*time.Second {
+		t.Fatalf("computeRunnerCallTimeout(600) = %s, want 630s", got)
+	}
+	if got := computeRunnerCallTimeout(MaxMaxDurationSec); got != 1830*time.Second {
+		t.Fatalf("computeRunnerCallTimeout(1800) = %s, want 1830s", got)
+	}
+
+	targetStub := func(context.Context, SweepDispatchRequest) (liveDispatchTarget, error) {
+		return liveDispatchTarget{
+			agentID:            "agt_test_1",
+			runtimeType:        "codex",
+			modelID:            "gpt-5",
+			workspaceGrantID:   "wg_test_1",
+			assignmentRevision: 1,
+			ownerActorID:       "actor_owner_1",
+			computerID:         "comp_test_1",
+		}, nil
+	}
+
+	// 2. With httpClient == nil, verify short MaxDurationSec-derived callCtx
+	// cancels a slow response and allows responses within the budget.
+	var serverDelay atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		delay := time.Duration(serverDelay.Load())
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-timer.C:
+			}
+		}
+		var body nodeServicesLookAroundRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"run_id":"` + body.RunID + `"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	runner := NewLiveRunner(nil, srv.URL, "internal-secret", nil, nil)
+	runner.resolveTarget = targetStub
+	// Scale MaxDurationSec to milliseconds so the test exercises real HTTP
+	// request deadlines quickly while verifying callCtx tracks MaxDurationSec.
+	runner.callTimeoutFn = func(maxDurationSec int) time.Duration {
+		return time.Duration(maxDurationSec) * time.Millisecond
+	}
+
+	serverDelay.Store(int64(250 * time.Millisecond))
+	err := runner.Run(t.Context(), SweepDispatchRequest{
+		RunID:          "run_short_timeout",
+		TenantID:       "tenant_1",
+		AgentActorID:   "actor_1",
+		PolicyMode:     PolicyModeReadOnlySweep,
+		MaxDurationSec: 50,
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("short callTimeout err = %v, want context.DeadlineExceeded", err)
+	}
+
+	serverDelay.Store(int64(80 * time.Millisecond))
+	if err := runner.Run(t.Context(), SweepDispatchRequest{
+		RunID:          "run_within_budget",
+		TenantID:       "tenant_1",
+		AgentActorID:   "actor_1",
+		PolicyMode:     PolicyModeReadOnlySweep,
+		MaxDurationSec: 400,
+	}); err != nil {
+		t.Fatalf("within-budget run failed unexpectedly: %v", err)
+	}
+
+	// 3. Verify production callCtx deadline for MaxDurationSec=1800 exceeds 300s
+	// and tracks MaxDurationSec + runnerTimeoutSlack (1830s).
+	var observedRemaining time.Duration
+	var hasDeadline bool
+	inspectRunner := NewLiveRunner(nil, srv.URL, "internal-secret", nil, nil)
+	inspectRunner.resolveTarget = targetStub
+	baseTransport := inspectRunner.httpClient.Transport
+	inspectRunner.httpClient = &http.Client{
+		Timeout: inspectRunner.httpClient.Timeout,
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if dl, ok := req.Context().Deadline(); ok {
+				hasDeadline = true
+				observedRemaining = time.Until(dl)
+			}
+			return baseTransport.RoundTrip(req)
+		}),
+		CheckRedirect: inspectRunner.httpClient.CheckRedirect,
+	}
+	serverDelay.Store(0)
+	if err := inspectRunner.Run(t.Context(), SweepDispatchRequest{
+		RunID:          "run_max_1800",
+		TenantID:       "tenant_1",
+		AgentActorID:   "actor_1",
+		PolicyMode:     PolicyModeReadOnlySweep,
+		MaxDurationSec: MaxMaxDurationSec,
+	}); err != nil {
+		t.Fatalf("MaxDurationSec=1800 run failed: %v", err)
+	}
+	if !hasDeadline {
+		t.Fatal("outgoing request had no context deadline")
+	}
+	if observedRemaining <= 1800*time.Second || observedRemaining > 1835*time.Second {
+		t.Fatalf("outgoing request deadline remaining = %s, want in (1800s, 1835s]", observedRemaining)
+	}
+
+	// 4. Default client refuses redirects so the internal bearer token is never forwarded.
+	var redirectTargetHit atomic.Bool
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(targetSrv.Close)
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL, http.StatusFound)
+	}))
+	t.Cleanup(redirectSrv.Close)
+
+	redirectRunner := NewLiveRunner(nil, redirectSrv.URL, "internal-secret", nil, nil)
+	redirectRunner.resolveTarget = targetStub
+	if err := redirectRunner.Run(t.Context(), SweepDispatchRequest{
+		RunID:          "run_redirect",
+		TenantID:       "tenant_1",
+		AgentActorID:   "actor_1",
+		PolicyMode:     PolicyModeReadOnlySweep,
+		MaxDurationSec: 60,
+	}); err == nil {
+		t.Fatal("expected non-2xx error on redirect response")
+	}
+	if redirectTargetHit.Load() {
+		t.Fatal("default LiveRunner httpClient followed redirect and contacted redirect target")
 	}
 }
