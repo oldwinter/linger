@@ -1,12 +1,14 @@
 import { createHmac } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { request as httpRequest } from "node:http";
 import { createConnection } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
-import type {
-  BridgeLimits,
-  BridgeMedia,
-  BridgeMediaHandlers,
+import {
+  VoiceBridge,
+  type BridgeLimits,
+  type BridgeMedia,
+  type BridgeMediaHandlers,
 } from "./bridge.js";
 import { startBridgeServer } from "./bridge-server.js";
 
@@ -721,5 +723,350 @@ describe("Voice Bridge", () => {
         },
       }),
     ).rejects.toThrow("VOICE_BRIDGE_TOKEN is required");
+  });
+
+  it("terminates only the offending socket on oversized (>64 KiB) WebSocket frames without disrupting other sessions", async () => {
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => {
+      uncaught.push(error);
+    };
+    process.on("uncaughtException", onUncaught);
+    try {
+      const test = await bridge({ holdMs: 50 });
+      const healthyId = "voice_session_healthy";
+      const badId = "voice_session_bad";
+
+      const healthy = await test.open("phone_healthy");
+      healthy.start({
+        voice_session_id: healthyId,
+        credential: grant(healthyId),
+        purpose: "chat_dictation",
+      });
+      await healthy.text("published");
+      healthy.socket.send(frame(0));
+      await vi.waitFor(() => expect(healthy.lastAck()).toBe(0));
+
+      // 1. An attached session socket sending an oversized frame (>64 KiB)
+      // must be terminated cleanly without crashing the shared process.
+      const offending = await test.open("phone_bad");
+      offending.socket.on("error", () => undefined);
+      offending.start({
+        voice_session_id: badId,
+        credential: grant(badId),
+        purpose: "chat_dictation",
+      });
+      await offending.text("published");
+      offending.socket.send(Buffer.alloc(65 * 1024));
+      await vi.waitFor(() => expect(offending.closed()).toBeDefined());
+
+      // 2. A pending socket (before `start`) sending an oversized frame must
+      // also be terminated cleanly.
+      const pendingOffending = await test.open("phone_pending");
+      pendingOffending.socket.on("error", () => undefined);
+      pendingOffending.socket.send(Buffer.alloc(65 * 1024));
+      await vi.waitFor(() => expect(pendingOffending.closed()).toBeDefined());
+
+      // 3. A malformed WS frame (RSV1=1 with perMessageDeflate disabled)
+      // pipelined right behind the HTTP upgrade headers must also be caught.
+      await new Promise<void>((resolve, reject) => {
+        const raw = createConnection(test.server.port, "127.0.0.1", () => {
+          const upgradeReq = Buffer.from(
+            "GET /v1/voice-bridge HTTP/1.1\r\n" +
+              `Host: 127.0.0.1:${test.server.port}\r\n` +
+              "Connection: Upgrade\r\n" +
+              "Upgrade: websocket\r\n" +
+              "Sec-WebSocket-Version: 13\r\n" +
+              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+              `Authorization: Bearer ${token}\r\n` +
+              "X-Linger-Phone-Id: phone_pipelined\r\n\r\n",
+            "utf8",
+          );
+          // FIN=1, RSV1=1, opcode=text, MASK=1, payload len=0, mask key=0.
+          const badFrame = Buffer.from([0xc1, 0x80, 0x00, 0x00, 0x00, 0x00]);
+          raw.write(Buffer.concat([upgradeReq, badFrame]));
+        });
+        raw.resume();
+        raw.on("error", () => resolve());
+        raw.on("close", () => resolve());
+        raw.setTimeout(2_000, () => {
+          raw.destroy();
+          reject(new Error("pipelined malformed frame socket did not close"));
+        });
+      });
+
+      // The offending session expires after holdMs while the healthy session
+      // continues streaming uninterrupted.
+      await vi.waitFor(() => expect(test.server.bridge.sessionCount).toBe(1));
+      expect(healthy.closed()).toBeUndefined();
+      healthy.socket.send(frame(1));
+      await vi.waitFor(() => expect(healthy.lastAck()).toBe(1));
+      expect(test.media[0]!.sequences()).toEqual([0, 1]);
+
+      const serializedLogs = JSON.stringify(test.logged);
+      expect(serializedLogs).toContain("voice_bridge.socket_error");
+      expect(serializedLogs).toContain("WS_ERR_UNSUPPORTED_MESSAGE_LENGTH");
+      expect(serializedLogs).toContain("WS_ERR_UNEXPECTED_RSV_1");
+      expect(uncaught).toEqual([]);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+    }
+  });
+
+  it("does not trigger unhandledRejection when a resume_from generation replacement fails connect during capture", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const test = await bridge();
+      const healthyId = "voice_session_healthy";
+
+      const healthy = await test.open("phone_healthy");
+      healthy.start({
+        voice_session_id: healthyId,
+        credential: grant(healthyId),
+        purpose: "chat_dictation",
+      });
+      await healthy.text("published");
+      healthy.socket.send(frame(0));
+      await vi.waitFor(() => expect(healthy.lastAck()).toBe(0));
+
+      const first = await test.open("phone_1");
+      first.start({
+        voice_session_id: id,
+        credential: grant(id, 1),
+        purpose: "chat_dictation",
+      });
+      await first.text("published");
+
+      const firstMedia = test.media[1]!;
+      let resolveCaptureEntered!: () => void;
+      const captureEntered = new Promise<void>((resolve) => {
+        resolveCaptureEntered = resolve;
+      });
+      let rejectInFlightCapture: ((error: Error) => void) | undefined;
+      firstMedia.capture = async () => {
+        resolveCaptureEntered();
+        await new Promise<void>((_resolve, reject) => {
+          rejectInFlightCapture = reject;
+        });
+      };
+      const origClose = firstMedia.close.bind(firstMedia);
+      firstMedia.close = async () => {
+        await origClose();
+        rejectInFlightCapture?.(new Error("audio source closed"));
+      };
+
+      first.socket.send(frame(0));
+      await captureEntered;
+
+      test.connect.mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        throw new Error(
+          `replacement livekit connect failed with secret ${apiSecret}`,
+        );
+      });
+
+      const second = await test.open("phone_1");
+      second.start({
+        voice_session_id: id,
+        credential: grant(id, 2),
+        purpose: "chat_dictation",
+        resume_from: 0,
+      });
+
+      expect((await second.text("error")).code).toBe("CONNECT_FAILED");
+      await vi.waitFor(() => expect(second.closed()?.code).toBe(4000));
+      await vi.waitFor(() => expect(firstMedia.closed).toBe(true));
+      await vi.waitFor(() => expect(test.server.bridge.sessionCount).toBe(1));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(unhandled).toEqual([]);
+      expect(JSON.stringify(test.logged)).not.toContain(apiSecret);
+
+      healthy.socket.send(frame(1));
+      await vi.waitFor(() => expect(healthy.lastAck()).toBe(1));
+      expect(test.media[0]!.sequences()).toEqual([0, 1]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("catches unexpected #play() rejections, closes only that session with ROOM_CLOSED, and keeps other sessions alive", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const test = await bridge({ ackIntervalMs: 1_000 });
+      const healthyId = "voice_session_healthy";
+      const faultyId = "voice_session_faulty";
+
+      const healthy = await test.open("phone_healthy");
+      healthy.start({
+        voice_session_id: healthyId,
+        credential: grant(healthyId),
+        purpose: "chat_dictation",
+      });
+      await healthy.text("published");
+
+      const faulty = await test.open("phone_faulty");
+      faulty.start({
+        voice_session_id: faultyId,
+        credential: grant(faultyId),
+        purpose: "chat_dictation",
+      });
+      await faulty.text("published");
+
+      const faultyMedia = test.media[1]!;
+      Object.defineProperty(faultyMedia, "queuedMs", {
+        get() {
+          throw new Error(`native audio source disposed ${apiSecret}`);
+        },
+      });
+
+      faulty.socket.send(frame(0));
+      expect((await faulty.text("error")).code).toBe("ROOM_CLOSED");
+      await vi.waitFor(() => expect(faulty.closed()?.code).toBe(1000));
+      await vi.waitFor(() => expect(faultyMedia.closed).toBe(true));
+      await vi.waitFor(() => expect(test.server.bridge.sessionCount).toBe(1));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      expect(unhandled).toEqual([]);
+      const serializedLogs = JSON.stringify(test.logged);
+      expect(serializedLogs).toContain("voice_bridge.play_failed");
+      expect(serializedLogs).not.toContain(apiSecret);
+
+      healthy.socket.send(frame(0));
+      await vi.waitFor(() => expect(healthy.lastAck()).toBe(0));
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("passes error callbacks to socket.send() for both text and binary frames and terminates on write error", async () => {
+    class MockWebSocket extends EventEmitter {
+      readyState: number = WebSocket.OPEN;
+      bufferedAmount = 0;
+      terminated = false;
+      sendCallbacksProvided = 0;
+      failNextSend?: Error;
+
+      send(
+        _data: unknown,
+        optionsOrCb?: unknown,
+        maybeCb?: (error?: Error) => void,
+      ) {
+        const cb = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb;
+        if (typeof cb === "function") this.sendCallbacksProvided += 1;
+        const failure = this.failNextSend;
+        this.failNextSend = undefined;
+        if (typeof cb === "function") {
+          queueMicrotask(() => cb(failure));
+        }
+      }
+
+      pause() {
+        return this;
+      }
+
+      resume() {
+        return this;
+      }
+
+      close() {
+        if (this.readyState === WebSocket.CLOSED) return;
+        this.readyState = WebSocket.CLOSED;
+        this.emit("close", 1000, Buffer.alloc(0));
+      }
+
+      terminate() {
+        this.terminated = true;
+        if (this.readyState === WebSocket.CLOSED) return;
+        this.readyState = WebSocket.CLOSED;
+        this.emit("close", 1006, Buffer.alloc(0));
+      }
+    }
+
+    const media: FakeMedia[] = [];
+    const logged: unknown[] = [];
+    const voiceBridge = new VoiceBridge({
+      livekitUrl,
+      livekitApiKey: apiKey,
+      livekitApiSecret: apiSecret,
+      connect: async (input) => {
+        const created = new FakeMedia(input.handlers, input, media.length);
+        media.push(created);
+        return created;
+      },
+      logger: {
+        log: (...entry: unknown[]) => logged.push(entry),
+        child() {
+          return this;
+        },
+      },
+      limits: { holdMs: 50, ackIntervalMs: 1_000 },
+    });
+
+    try {
+      // 1. Binary downlink replyAudio send failure terminates socket and logs safely.
+      const binarySocket = new MockWebSocket();
+      voiceBridge.accept(binarySocket as unknown as WebSocket, "phone_bin");
+      expect(binarySocket.listenerCount("error")).toBeGreaterThan(0);
+      binarySocket.emit(
+        "message",
+        Buffer.from(
+          JSON.stringify({
+            type: "start",
+            sample_rate: 24_000,
+            voice_session_id: "vs_bin",
+            credential: grant("vs_bin"),
+            purpose: "chat_live",
+          }),
+        ),
+        false,
+      );
+      await vi.waitFor(() => expect(media).toHaveLength(1));
+      await vi.waitFor(() =>
+        expect(binarySocket.sendCallbacksProvided).toBeGreaterThan(0),
+      );
+
+      binarySocket.failNextSend = new Error(`write EPIPE ${apiSecret}`);
+      media[0]!.handlers.replyAudio(new Int16Array([1, -2, 3]));
+      await vi.waitFor(() => expect(binarySocket.terminated).toBe(true));
+
+      // 2. Text downlink liveEvent send failure terminates socket and logs safely.
+      const textSocket = new MockWebSocket();
+      voiceBridge.accept(textSocket as unknown as WebSocket, "phone_txt");
+      textSocket.emit(
+        "message",
+        Buffer.from(
+          JSON.stringify({
+            type: "start",
+            sample_rate: 24_000,
+            voice_session_id: "vs_txt",
+            credential: grant("vs_txt"),
+            purpose: "chat_live",
+          }),
+        ),
+        false,
+      );
+      await vi.waitFor(() => expect(media).toHaveLength(2));
+      await vi.waitFor(() =>
+        expect(textSocket.sendCallbacksProvided).toBeGreaterThan(0),
+      );
+
+      textSocket.failNextSend = new Error("write ECONNRESET");
+      media[1]!.handlers.liveEvent({ type: "user_partial", text: "ok" });
+      await vi.waitFor(() => expect(textSocket.terminated).toBe(true));
+
+      const serializedLogs = JSON.stringify(logged);
+      expect(serializedLogs).toContain("voice_bridge.socket_send_failed");
+      expect(serializedLogs).not.toContain(apiSecret);
+    } finally {
+      await voiceBridge.close();
+    }
   });
 });

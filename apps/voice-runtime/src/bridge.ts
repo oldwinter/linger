@@ -170,6 +170,13 @@ export class VoiceBridge {
 
   /** Serves one phone socket: its first text message must be `start`. */
   accept(socket: WebSocket, phoneId: string) {
+    socket.on("error", (error: unknown) => {
+      this.#options.logger.log("warn", "voice_bridge.socket_error", {
+        phone_id: phoneId,
+        error: sanitizeErrorForLog(error, [this.#options.livekitApiSecret]),
+      });
+      socket.terminate();
+    });
     if (this.#closing) {
       sendError(socket, "SHUTTING_DOWN");
       socket.close(1001, "shutting down");
@@ -403,7 +410,16 @@ class BridgeSession {
     this.#bridge = input.bridge;
     this.#limits = input.limits;
     this.#removed = input.removed;
-    void this.#play();
+    void this.#play().catch((error: unknown) => {
+      this.#bridge.logger.log("error", "voice_bridge.play_failed", {
+        voice_session_id: this.id,
+        error: sanitizeErrorForLog(error, [
+          this.#bridge.livekitApiSecret,
+          this.credential,
+        ]),
+      });
+      void this.close("ROOM_CLOSED");
+    });
   }
 
   attach(phone: PhoneSocket, credential: string, grant: Grant) {
@@ -463,11 +479,15 @@ class BridgeSession {
       this.#detach(phone);
       if (!this.#closed) this.#startHold();
     });
-    send(socket, {
-      type: "published",
-      track_sid: media.trackSid,
-      generation: this.#generation,
-    });
+    send(
+      socket,
+      {
+        type: "published",
+        track_sid: media.trackSid,
+        generation: this.#generation,
+      },
+      (error) => this.#logSocketSendError(error),
+    );
     this.#acked = -1;
     this.#ack();
     this.#ackTimer = setInterval(() => this.#ack(), this.#limits.ackIntervalMs);
@@ -503,6 +523,11 @@ class BridgeSession {
               new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength),
             ),
             { binary: true },
+            (error) => {
+              if (!error) return;
+              this.#logSocketSendError(error);
+              socket.terminate();
+            },
           );
         },
         liveEvent: (payload) => {
@@ -511,7 +536,9 @@ class BridgeSession {
             socket?.readyState === WebSocket.OPEN &&
             socket.bufferedAmount <= maxDownlinkBufferedBytes
           )
-            send(socket, { type: "live", payload });
+            send(socket, { type: "live", payload }, (error) =>
+              this.#logSocketSendError(error),
+            );
         },
         disconnected: () => {
           this.#bridge.logger.log("info", "voice_bridge.room_closed", {
@@ -520,6 +547,16 @@ class BridgeSession {
           void this.close("ROOM_CLOSED");
         },
       },
+    });
+  }
+
+  #logSocketSendError(error: Error) {
+    this.#bridge.logger.log("warn", "voice_bridge.socket_send_failed", {
+      voice_session_id: this.id,
+      error: sanitizeErrorForLog(error, [
+        this.#bridge.livekitApiSecret,
+        this.credential,
+      ]),
     });
   }
 
@@ -636,7 +673,9 @@ class BridgeSession {
       (this.#playing?.queuedMs ?? 0) > 0 ? this.#playedBefore : this.#played;
     if (through <= this.#acked || socket?.readyState !== WebSocket.OPEN) return;
     this.#acked = through;
-    send(socket, { type: "ack", through });
+    send(socket, { type: "ack", through }, (error) =>
+      this.#logSocketSendError(error),
+    );
   }
 
   /** Waits for LiveKit's queue to play out, or for more phone audio. */
@@ -676,7 +715,8 @@ class BridgeSession {
       ) {
         let media: BridgeMedia;
         try {
-          media = await this.#media!;
+          if (!this.#media) return;
+          media = await this.#media;
         } catch {
           return;
         }
@@ -690,7 +730,9 @@ class BridgeSession {
         } catch (error) {
           // A replaced Room may refuse the last frame; the next one goes to
           // the new Room.
-          if (this.#closed || (await this.#media) !== media) continue;
+          const current = await this.#media?.catch(() => undefined);
+          if (this.#closed || !current) return;
+          if (current !== media) continue;
           this.#bridge.logger.log("error", "voice_bridge.capture_failed", {
             voice_session_id: this.id,
             error: sanitizeErrorForLog(error, [
@@ -862,11 +904,23 @@ function rawText(data: RawData): string | undefined {
   }
 }
 
-function send(socket: WebSocket, message: Record<string, unknown>) {
-  if (socket.readyState === WebSocket.OPEN)
-    socket.send(JSON.stringify(message));
+function send(
+  socket: WebSocket,
+  message: Record<string, unknown>,
+  onError?: (error: Error) => void,
+) {
+  if (socket.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify(message), (error) => {
+    if (!error) return;
+    onError?.(error);
+    socket.terminate();
+  });
 }
 
-function sendError(socket: WebSocket, code: ErrorCode) {
-  send(socket, { type: "error", code });
+function sendError(
+  socket: WebSocket,
+  code: ErrorCode,
+  onError?: (error: Error) => void,
+) {
+  send(socket, { type: "error", code }, onError);
 }

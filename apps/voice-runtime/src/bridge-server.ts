@@ -7,6 +7,7 @@ import { VoiceBridge, type BridgeOptions } from "./bridge.js";
 import {
   hasAsciiControlChars,
   isLoopbackHostHeader,
+  sanitizeErrorForLog,
 } from "./local-companion/loopback.js";
 
 export const voiceBridgePath = "/v1/voice-bridge";
@@ -33,6 +34,14 @@ export async function startBridgeServer(
     noServer: true,
     maxPayload: 64 * 1024,
     perMessageDeflate: false,
+  });
+  sockets.on("error", (error: unknown) => {
+    options.logger.log("warn", "voice_bridge.ws_server_error", {
+      error: sanitizeErrorForLog(error, [
+        options.livekitApiSecret,
+        options.token,
+      ]),
+    });
   });
   const server = createServer((request, response) => {
     const baseHeaders = {
@@ -105,6 +114,14 @@ export async function startBridgeServer(
       resolve();
     });
   });
+  server.on("error", (error: unknown) => {
+    options.logger.log("warn", "voice_bridge.server_error", {
+      error: sanitizeErrorForLog(error, [
+        options.livekitApiSecret,
+        options.token,
+      ]),
+    });
+  });
   return {
     port: (server.address() as AddressInfo).port,
     bridge,
@@ -124,6 +141,7 @@ export async function startBridgeServer(
 
 function reject(socket: Duplex, status: number, reason: string, extra = "") {
   if (socket.destroyed) return;
+  socket.on("error", () => socket.destroy());
   socket.end(
     `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n${extra}\r\n`,
   );
