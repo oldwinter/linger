@@ -12,8 +12,8 @@ import {
   subscribeRecentWikiPages,
 } from "./recent-wiki-pages";
 import {
+  isWikiPageHidden,
   useWikiDisplayState,
-  wikiPageKey,
   wikiPagePath,
 } from "./wiki-display-state";
 import { wikiDocumentPath } from "./wiki-routes";
@@ -36,9 +36,7 @@ export function WikiOvernightWait({
   const t = useT();
   const pages = (
     documents.data?.pages.flatMap((page) => page.items) ?? []
-  ).filter(
-    (page) => display.decisions[wikiPageKey(wikiPagePath(page))] !== "delete",
-  );
+  ).filter((page) => !isWikiPageHidden(display.decisions, wikiPagePath(page)));
   const [read, setRead] = useState(() =>
     readRecentWikiPages(accountId, tenantId),
   );

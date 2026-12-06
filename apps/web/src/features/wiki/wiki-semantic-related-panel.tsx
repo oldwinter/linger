@@ -11,6 +11,7 @@ import { cn } from "@/lib/cn";
 
 import {
   isWikiCollection,
+  isWikiPageHidden,
   useWikiDisplayState,
   wikiCollections,
 } from "./wiki-display-state";
@@ -118,7 +119,7 @@ export function WikiSemanticRelatedPanel({
     for (const item of rawItems) {
       const key = normalizeWikiSearchKey(item.page_key);
       if (!key || excludedSet.has(key) || seen.has(key)) continue;
-      if (display.decisions[key] === "delete") continue;
+      if (isWikiPageHidden(display.decisions, key)) continue;
       const href =
         hrefs.get(key) ??
         (item.document_id

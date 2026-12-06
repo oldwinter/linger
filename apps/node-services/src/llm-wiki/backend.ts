@@ -28,8 +28,23 @@ export interface WikiChangeSet {
   removed: WikiInputSnapshot[];
 }
 
+export type WikiPageAnnotationKind =
+  | "pinned_fact"
+  | "correction"
+  | "archive_exclude";
+
+export interface WikiPageAnnotation {
+  id: string;
+  pageKey: string;
+  kind: WikiPageAnnotationKind;
+  targetSection?: string;
+  content: string;
+}
+
 export interface LlmWikiGenerateRequest {
   changes: WikiChangeSet;
+  /** Human-authored pinned facts, corrections, and archive exclusions. */
+  annotations?: readonly WikiPageAnnotation[];
   /** The Another Me whose Computer runs the generation. */
   generator: AnotherMeActor;
   existingOutputDirectory: string;

@@ -8,6 +8,8 @@ import type {
   LlmWikiGenerateRequest,
   WikiInput,
   WikiInputSnapshot,
+  WikiPageAnnotation,
+  WikiPageAnnotationKind,
 } from "./backend.js";
 import { WikiOperationState } from "./actor-wiki/wiki-operation-state.js";
 import { ActorAssetError } from "./actor-wiki/actor-asset-client.js";
@@ -43,6 +45,7 @@ interface CandidateRequest {
   added: DecodedSource[];
   modified: DecodedSource[];
   removed: SourceReference[];
+  annotations: WikiPageAnnotation[];
 }
 
 interface DecodedSource {
@@ -246,6 +249,9 @@ export class WikiRefreshCandidateService {
             sourceReferenceToSnapshot(source),
           ),
         },
+        ...(request.annotations.length
+          ? { annotations: request.annotations }
+          : {}),
         existingOutputDirectory,
         onPreviewPage:
           onPreviewPage &&
@@ -525,19 +531,25 @@ function parseCandidateRequest(
   wikiRefreshId: string,
   value: unknown,
 ): CandidateRequest {
+  const baseKeys = [
+    "base_pages",
+    "changes",
+    "generator_agent_actor_id",
+    "mode",
+    "tenant_id",
+    "wiki_refresh_id",
+  ];
   if (
-    !isExactObject(value, [
-      "base_pages",
-      "changes",
-      "generator_agent_actor_id",
-      "mode",
-      "tenant_id",
-      "wiki_refresh_id",
-    ])
+    !isExactObject(value, baseKeys) &&
+    !isExactObject(value, ["annotations", ...baseKeys])
   ) {
     throw invalidRequest();
   }
   const request = value;
+  const annotations =
+    "annotations" in request
+      ? parseAnnotations(request.annotations)
+      : ([] as WikiPageAnnotation[]);
   if (
     !isId(wikiRefreshId) ||
     request.wiki_refresh_id !== wikiRefreshId ||
@@ -607,7 +619,91 @@ function parseCandidateRequest(
     mode: request.mode,
     basePages,
     ...changes,
+    annotations,
   };
+}
+
+const VALID_ANNOTATION_KINDS = new Set<WikiPageAnnotationKind>([
+  "pinned_fact",
+  "correction",
+  "archive_exclude",
+]);
+
+function parseAnnotations(value: unknown): WikiPageAnnotation[] {
+  if (!Array.isArray(value) || value.length > 1000) {
+    throw invalidRequest();
+  }
+  return value.map((item) => {
+    const required = ["content", "id", "kind", "page_key"];
+    if (
+      !isExactObject(item, required) &&
+      !isExactObject(item, [...required, "target_section"].sort())
+    ) {
+      throw invalidRequest();
+    }
+    if (
+      !isId(item.id) ||
+      typeof item.page_key !== "string" ||
+      !isValidAnnotationPageKey(item.page_key) ||
+      typeof item.kind !== "string" ||
+      !VALID_ANNOTATION_KINDS.has(item.kind as WikiPageAnnotationKind) ||
+      typeof item.content !== "string" ||
+      !isBoundedText(item.content.trim(), 2000) ||
+      ("target_section" in item &&
+        (typeof item.target_section !== "string" ||
+          item.target_section.length > 200 ||
+          hasDisallowedControlChars(item.target_section, false))) ||
+      hasDisallowedControlChars(item.content, true)
+    ) {
+      throw invalidRequest();
+    }
+    const targetSection =
+      typeof item.target_section === "string"
+        ? item.target_section.trim()
+        : undefined;
+    return {
+      id: item.id,
+      pageKey: item.page_key
+        .trim()
+        .replace(/^\/+/u, "")
+        .replace(/\.md$/iu, "")
+        .replace(/\/index$/iu, ""),
+      kind: item.kind as WikiPageAnnotationKind,
+      ...(targetSection ? { targetSection } : {}),
+      content: item.content.trim(),
+    };
+  });
+}
+
+function isValidAnnotationPageKey(value: string): boolean {
+  const trimmed = value.trim().replace(/^\/+/u, "");
+  if (
+    !trimmed ||
+    Buffer.byteLength(trimmed) > 512 ||
+    trimmed.includes("\\") ||
+    hasDisallowedControlChars(trimmed, false)
+  ) {
+    return false;
+  }
+  const normalized = trimmed.replace(/\.md$/iu, "").replace(/\/index$/iu, "");
+  if (!normalized) return false;
+  return normalized
+    .split("/")
+    .every((segment) => segment !== "" && segment !== "." && segment !== "..");
+}
+
+function hasDisallowedControlChars(
+  value: string,
+  allowWhitespace: boolean,
+): boolean {
+  for (const ch of value) {
+    const code = ch.charCodeAt(0);
+    if (code === 0x7f) return true;
+    if (code < 0x20) {
+      if (!allowWhitespace || (ch !== "\n" && ch !== "\t")) return true;
+    }
+  }
+  return false;
 }
 
 function parseSourceChanges(

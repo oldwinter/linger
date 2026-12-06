@@ -96,11 +96,29 @@ func writeWikiCandidateRequest(ctx context.Context, w *wikiRequestWriter, reques
 		removed[index] = nodeservicesinternal.WikiRefreshSourceReference{DocumentId: source.DocumentID, DocumentVersionId: source.DocumentVersionID, Filename: SafeSourceFilename(source.Filename)}
 	}
 	// Generate scalar fields from the contract DTO; stream the two content arrays.
-	metadata, err := json.Marshal(nodeservicesinternal.WikiRefreshCandidateGenerationRequest{
+	reqEnvelope := nodeservicesinternal.WikiRefreshCandidateGenerationRequest{
 		GeneratorAgentActorId: request.GeneratorAgentActorID,
 		Mode:                  nodeservicesinternal.WikiRefreshCandidateGenerationRequestMode(request.Mode),
 		TenantId:              request.TenantID, WikiRefreshId: request.RefreshID,
-	})
+	}
+	if len(request.Annotations) > 0 {
+		wireAnnotations := make([]nodeservicesinternal.WikiRefreshPageAnnotation, len(request.Annotations))
+		for index, annotation := range request.Annotations {
+			item := nodeservicesinternal.WikiRefreshPageAnnotation{
+				Id:      annotation.ID,
+				PageKey: annotation.PageKey,
+				Kind:    nodeservicesinternal.WikiRefreshPageAnnotationKind(annotation.Kind),
+				Content: annotation.Content,
+			}
+			if annotation.TargetSection != "" {
+				section := annotation.TargetSection
+				item.TargetSection = &section
+			}
+			wireAnnotations[index] = item
+		}
+		reqEnvelope.Annotations = &wireAnnotations
+	}
+	metadata, err := json.Marshal(reqEnvelope)
 	if err != nil {
 		return err
 	}

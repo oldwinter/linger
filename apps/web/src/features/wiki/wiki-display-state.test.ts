@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { filterWikiGraph } from "./wiki-display-state";
+import { filterWikiGraph, isWikiPageHidden } from "./wiki-display-state";
 import {
   nodeMoments,
   type WikiGraphData,
@@ -50,5 +50,31 @@ describe("Wiki display decisions", () => {
     expect(nodeMoments(shown).has("projects/a")).toBe(false);
     expect(nodeMoments(shown).get(meeting)).toEqual([{ day: "2026-09-24" }]);
     expect(graph).toEqual(snapshot);
+  });
+
+  it("hides both server-persisted hidden and archived states while keeping kept pages visible", () => {
+    const graph: WikiGraphData = {
+      types: ["Project", "Contact", "Topic"],
+      nodes: [
+        node("projects/a", "Project", ["contacts/b", "topics/c"]),
+        node("contacts/b", "Contact", [], ["projects/a"]),
+        node("topics/c", "Topic", [], ["projects/a"]),
+      ],
+      edges: [
+        { source: "projects/a", target: "contacts/b" },
+        { source: "projects/a", target: "topics/c" },
+      ],
+    };
+    const decisions = {
+      "projects/a": "keep" as const,
+      "contacts/b": "hidden" as const,
+      "topics/c": "archived" as const,
+    };
+    expect(isWikiPageHidden(decisions, "/projects/a.md")).toBe(false);
+    expect(isWikiPageHidden(decisions, "/contacts/b.md")).toBe(true);
+    expect(isWikiPageHidden(decisions, "topics/c")).toBe(true);
+    const shown = filterWikiGraph(graph, decisions);
+    expect(shown.nodes.map((n) => n.id)).toEqual(["projects/a"]);
+    expect(shown.edges).toEqual([]);
   });
 });

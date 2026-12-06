@@ -1498,6 +1498,14 @@ type MemorySourceUserMemoryRevision struct {
 	Source                string      `json:"source"`
 }
 
+type MemorySourceWikiPageDisplayState struct {
+	TenantID     string             `json:"tenant_id"`
+	OwnerActorID string             `json:"owner_actor_id"`
+	PageKey      string             `json:"page_key"`
+	State        string             `json:"state"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
 type Message struct {
 	ID                      string             `json:"id"`
 	TenantID                string             `json:"tenant_id"`
@@ -2567,6 +2575,27 @@ type WikiDocumentVerdict struct {
 	SizeBytes  int64              `json:"size_bytes"`
 	DecidedAt  pgtype.Timestamptz `json:"decided_at"`
 	Reason     string             `json:"reason"`
+}
+
+type WikiPageAnnotation struct {
+	ID               string             `json:"id"`
+	TenantID         string             `json:"tenant_id"`
+	OwnerActorID     string             `json:"owner_actor_id"`
+	PageKey          string             `json:"page_key"`
+	Kind             string             `json:"kind"`
+	TargetSection    string             `json:"target_section"`
+	Content          string             `json:"content"`
+	CreatedByActorID string             `json:"created_by_actor_id"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+}
+
+type WikiPageDisplayState struct {
+	TenantID     string             `json:"tenant_id"`
+	OwnerActorID string             `json:"owner_actor_id"`
+	PageKey      string             `json:"page_key"`
+	State        string             `json:"state"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
 
 type WikiSessionSource struct {

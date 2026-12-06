@@ -72,10 +72,10 @@ import {
 } from "./wiki-surprise";
 import {
   isWikiCollection,
+  isWikiPageHidden,
   useWikiDisplayState,
   wikiCollection,
   wikiCollections,
-  wikiPageKey,
   wikiPagePath,
   type WikiCollection,
 } from "./wiki-display-state";
@@ -145,16 +145,17 @@ export function useWikiCollectionPages(tenantId: string) {
       !/\/index\.md$/i.test(wikiPagePath(page)),
   );
   const pages = allWikiPages.filter(
-    (page) => display.decisions[wikiPageKey(wikiPagePath(page))] !== "delete",
+    (page) => !isWikiPageHidden(display.decisions, wikiPagePath(page)),
   );
-  const hiddenPages = allWikiPages.filter(
-    (page) => display.decisions[wikiPageKey(wikiPagePath(page))] === "delete",
+  const hiddenPages = allWikiPages.filter((page) =>
+    isWikiPageHidden(display.decisions, wikiPagePath(page)),
   );
   const of = (collection: WikiCollection) =>
     pages.filter((page) => wikiCollection(page) === collection);
   const hiddenOf = (collection: WikiCollection) =>
     hiddenPages.filter((page) => wikiCollection(page) === collection);
   return {
+    decisions: display.decisions,
     displayReady: display.ready,
     pending: documents.isPending,
     error: Boolean(documents.error),
@@ -167,7 +168,9 @@ export function useWikiCollectionPages(tenantId: string) {
     entries: (collection: WikiCollection, previews: WikiPreviewPage[]) =>
       wikiEntries(
         of(collection),
-        previews.filter((page) => display.decisions[page.key] !== "delete"),
+        previews.filter(
+          (page) => !isWikiPageHidden(display.decisions, page.key),
+        ),
         collection,
       ),
   };
@@ -427,7 +430,7 @@ function WikiOverview({
   const mergedSearch = needle
     ? mergeWikiSearchResults({
         isHidden: (normalizedKey) =>
-          display.decisions[normalizedKey] === "delete",
+          isWikiPageHidden(display.decisions, normalizedKey),
         labelForCollection: (collection) =>
           isWikiCollection(collection)
             ? t(wikiCollections[collection].label)

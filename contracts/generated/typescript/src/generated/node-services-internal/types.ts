@@ -1943,6 +1943,16 @@ export interface components {
       mode: "initialize" | "update";
       base_pages: components["schemas"]["WikiRefreshBasePage"][];
       changes: components["schemas"]["WikiRefreshSourceChanges"];
+      /** @description Human-authored pinned facts, corrections, and archive exclusions injected with highest priority during Wiki candidate synthesis. */
+      annotations?: components["schemas"]["WikiRefreshPageAnnotation"][];
+    };
+    WikiRefreshPageAnnotation: {
+      id: components["schemas"]["TeamHubId"];
+      page_key: string;
+      /** @enum {string} */
+      kind: "pinned_fact" | "correction" | "archive_exclude";
+      target_section?: string;
+      content: string;
     };
     WikiRefreshSourceChanges: {
       added: components["schemas"]["WikiRefreshFrozenSource"][];

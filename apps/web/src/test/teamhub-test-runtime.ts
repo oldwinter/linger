@@ -672,6 +672,52 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
     seed.rooms.find((room) => room.id === roomId);
   const currentActor = () => seed.identity.actors[0]!;
   let previewSessions = 0;
+  const wikiDisplayStatesByTenant = new Map<
+    string,
+    Map<
+      string,
+      {
+        page_key: string;
+        state: "keep" | "hidden" | "archived";
+        updated_at: string;
+      }
+    >
+  >();
+  const wikiDisplayStatesFor = (tenantId: string) => {
+    let bucket = wikiDisplayStatesByTenant.get(tenantId);
+    if (!bucket) {
+      bucket = new Map();
+      wikiDisplayStatesByTenant.set(tenantId, bucket);
+    }
+    return bucket;
+  };
+  const wikiAnnotationsByTenant = new Map<
+    string,
+    Map<
+      string,
+      {
+        id: string;
+        tenant_id: string;
+        owner_actor_id: string;
+        page_key: string;
+        kind: "pinned_fact" | "correction" | "archive_exclude";
+        target_section: string;
+        content: string;
+        created_by_actor_id: string;
+        created_at: string;
+        updated_at: string;
+      }
+    >
+  >();
+  const wikiAnnotationsFor = (tenantId: string) => {
+    let bucket = wikiAnnotationsByTenant.get(tenantId);
+    if (!bucket) {
+      bucket = new Map();
+      wikiAnnotationsByTenant.set(tenantId, bucket);
+    }
+    return bucket;
+  };
+  let nextWikiAnnotationId = 0;
   const mcpServersByAgent = new Map<
     string,
     Array<
@@ -1942,6 +1988,143 @@ function installSeedRoutes(server: TeamHubTestServer, seed: TeamHubTestSeed) {
         items: [],
         mode: "unavailable" as const,
       }),
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/display-states",
+      ({ params }) => ({
+        states: [...wikiDisplayStatesFor(params.tenantId!).values()].sort(
+          (left, right) => left.page_key.localeCompare(right.page_key),
+        ),
+      }),
+    )
+    .on(
+      "PUT",
+      "/v0/tenants/{tenantId}/personal-wiki/display-states",
+      ({ body, params }) => {
+        const tenantStates = wikiDisplayStatesFor(params.tenantId!);
+        const input = body as {
+          updates: Array<{
+            page_key: string;
+            state?: "keep" | "hidden" | "archived";
+          }>;
+        };
+        const now = new Date().toISOString();
+        for (const update of input.updates ?? []) {
+          const pageKey = update.page_key
+            .trim()
+            .replace(/^\/+/, "")
+            .replace(/\.md$/i, "")
+            .replace(/\/index$/i, "");
+          if (!update.state) {
+            tenantStates.delete(pageKey);
+          } else {
+            tenantStates.set(pageKey, {
+              page_key: pageKey,
+              state: update.state,
+              updated_at: now,
+            });
+          }
+        }
+        return {
+          states: [...tenantStates.values()].sort((left, right) =>
+            left.page_key.localeCompare(right.page_key),
+          ),
+        };
+      },
+    )
+    .on(
+      "GET",
+      "/v0/tenants/{tenantId}/personal-wiki/annotations",
+      ({ params, query }) => {
+        const pageKey = query
+          .get("page_key")
+          ?.trim()
+          .replace(/^\/+/, "")
+          .replace(/\.md$/i, "")
+          .replace(/\/index$/i, "");
+        const tenantAnnotations = wikiAnnotationsFor(params.tenantId!);
+        const items = [...tenantAnnotations.values()].filter(
+          (item) => !pageKey || item.page_key === pageKey,
+        );
+        return { items };
+      },
+    )
+    .on(
+      "POST",
+      "/v0/tenants/{tenantId}/personal-wiki/annotations",
+      ({ body, params }) => {
+        const tenantAnnotations = wikiAnnotationsFor(params.tenantId!);
+        const input = body as {
+          page_key: string;
+          kind: "pinned_fact" | "correction" | "archive_exclude";
+          target_section?: string;
+          content: string;
+        };
+        const now = new Date().toISOString();
+        const actor = currentActor();
+        const id = `wanno_${++nextWikiAnnotationId}`;
+        const created = {
+          content: input.content.trim(),
+          created_at: now,
+          created_by_actor_id: actor.id,
+          id,
+          kind: input.kind,
+          owner_actor_id: actor.id,
+          page_key: input.page_key
+            .trim()
+            .replace(/^\/+/, "")
+            .replace(/\.md$/i, "")
+            .replace(/\/index$/i, ""),
+          target_section: (input.target_section ?? "").trim(),
+          tenant_id: params.tenantId!,
+          updated_at: now,
+        };
+        tenantAnnotations.set(id, created);
+        return { body: created, status: 201 };
+      },
+    )
+    .on(
+      "PATCH",
+      "/v0/tenants/{tenantId}/personal-wiki/annotations/{annotationId}",
+      ({ body, params }) => {
+        const tenantAnnotations = wikiAnnotationsFor(params.tenantId!);
+        const existing = tenantAnnotations.get(params.annotationId!);
+        if (!existing) {
+          return teamHubErrorResponse(404, "NOT_FOUND", "Annotation not found");
+        }
+        const input = body as {
+          kind?: "pinned_fact" | "correction" | "archive_exclude";
+          target_section?: string;
+          content?: string;
+        };
+        const updated = {
+          ...existing,
+          content:
+            input.content !== undefined
+              ? input.content.trim()
+              : existing.content,
+          kind: input.kind ?? existing.kind,
+          target_section:
+            input.target_section !== undefined
+              ? input.target_section.trim()
+              : existing.target_section,
+          updated_at: new Date().toISOString(),
+        };
+        tenantAnnotations.set(existing.id, updated);
+        return updated;
+      },
+    )
+    .on(
+      "DELETE",
+      "/v0/tenants/{tenantId}/personal-wiki/annotations/{annotationId}",
+      ({ params }) => {
+        const tenantAnnotations = wikiAnnotationsFor(params.tenantId!);
+        if (!tenantAnnotations.delete(params.annotationId!)) {
+          return teamHubErrorResponse(404, "NOT_FOUND", "Annotation not found");
+        }
+        return { status: 204 };
+      },
     )
     .on("GET", "/v0/tenants/{tenantId}/memory", () => ({ items: [] }))
     .on("GET", "/v0/tenants/{tenantId}/me/proactive-rules", () => ({

@@ -119,8 +119,9 @@ async function setup(
   pageKeys: Record<string, string> = {},
   profileResponse?: object,
   documentsPending = false,
+  existingRuntime?: Awaited<ReturnType<typeof loggedInWikiRuntime>>,
 ) {
-  const runtime = await loggedInWikiRuntime();
+  const runtime = existingRuntime ?? (await loggedInWikiRuntime());
   const pages = ["alpha", "beta"].map((id) => {
     const page = wikiDocument(id, id, "wiki_page");
     page.from[0]!.page_key = pageKeys[id] ?? `projects/${id}.md`;
@@ -830,7 +831,7 @@ describe("Wiki directory", () => {
       screen.queryByRole("navigation", { name: "Topics files" }),
     ).toBeNull();
   });
-  it("persists Keep/Hide locally without deleting Documents and offers inline Undo", async () => {
+  it("persists Keep/Hide on TeamHub without deleting Documents and offers inline Undo", async () => {
     const { runtime, unmount, pages } = await setup(
       "/t/tenant-northstar/documents/alpha",
     );
@@ -869,30 +870,48 @@ describe("Wiki directory", () => {
       runtime.server.requestsTo("DELETE", "/v0/documents/{documentId}"),
     ).toHaveLength(0);
     expect(pages).toHaveLength(2);
+    await waitFor(() =>
+      expect(
+        runtime.server.requestsTo(
+          "PUT",
+          "/v0/tenants/{tenantId}/personal-wiki/display-states",
+        ).length,
+      ).toBeGreaterThanOrEqual(2),
+    );
     unmount();
-    await setup("/t/tenant-northstar/documents/alpha");
+    window.localStorage.clear();
+    await setup(
+      "/t/tenant-northstar/documents/alpha",
+      profileDocument(),
+      {},
+      undefined,
+      false,
+      runtime,
+    );
     const restored = await screen.findByRole("navigation", {
       name: "Projects files",
     });
     expect(
       await within(restored).findByRole("link", { name: "alpha" }),
     ).toBeVisible();
-    expect(within(restored).queryByText("Kept")).toBeNull();
-    expect(
-      within(restored).queryByRole("button", {
-        name: translate(m.keepPage, { title: "alpha" }),
-      }),
-    ).toBeNull();
-    expect(
-      within(restored).queryByRole("button", {
-        name: translate(m.hidePage, { title: "alpha" }),
-      }),
-    ).toBeNull();
-    expect(
-      within(
-        screen.getByRole("navigation", { name: "Projects files" }),
-      ).queryByRole("link", { name: "beta" }),
-    ).toBeNull();
+    await waitFor(() => {
+      expect(within(restored).queryByText("Kept")).toBeNull();
+      expect(
+        within(restored).queryByRole("button", {
+          name: translate(m.keepPage, { title: "alpha" }),
+        }),
+      ).toBeNull();
+      expect(
+        within(restored).queryByRole("button", {
+          name: translate(m.hidePage, { title: "alpha" }),
+        }),
+      ).toBeNull();
+      expect(
+        within(
+          screen.getByRole("navigation", { name: "Projects files" }),
+        ).queryByRole("link", { name: "beta" }),
+      ).toBeNull();
+    });
   });
   it("restores a hidden Wiki page immediately when clicking Undo", async () => {
     await setup("/t/tenant-northstar/documents/alpha");
@@ -912,7 +931,9 @@ describe("Wiki directory", () => {
     fireEvent.click(
       within(status).getByRole("button", { name: translate(m.undo) }),
     );
-    expect(within(files).getByRole("link", { name: "beta" })).toBeVisible();
+    expect(
+      await within(files).findByRole("link", { name: "beta" }),
+    ).toBeVisible();
     expect(within(files).queryByRole("status")).toBeNull();
   });
   it("filters the open collection's files and highlights the match", async () => {
@@ -1049,7 +1070,9 @@ describe("Wiki directory", () => {
       { target: { value: "beta" } },
     );
 
-    expect(within(files).getByRole("link", { name: "beta" })).toBeVisible();
+    expect(
+      await within(files).findByRole("link", { name: "beta" }),
+    ).toBeVisible();
     expect(Object.entries(window.localStorage).sort()).toEqual(before);
   });
   it("opens and focuses the filter with /", async () => {
@@ -1069,7 +1092,9 @@ describe("Wiki directory", () => {
     expect(filter).toHaveFocus();
     fireEvent.change(filter, { target: { value: "BET" } });
     expect(within(files).queryByRole("link", { name: "alpha" })).toBeNull();
-    expect(within(files).getByRole("link", { name: "beta" })).toBeVisible();
+    expect(
+      await within(files).findByRole("link", { name: "beta" }),
+    ).toBeVisible();
     expect(router.state.location.pathname).toBe(
       "/t/tenant-northstar/documents/alpha",
     );
@@ -1247,7 +1272,9 @@ describe("Wiki directory", () => {
         name: translate(m.restorePage, { title: "beta" }),
       }),
     );
-    expect(within(files).getByRole("link", { name: "beta" })).toBeVisible();
+    expect(
+      await within(files).findByRole("link", { name: "beta" }),
+    ).toBeVisible();
     expect(
       within(files).queryByRole("region", {
         name: translate(m.hiddenPagesList),
