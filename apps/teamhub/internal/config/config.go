@@ -22,10 +22,12 @@ import (
 // says otherwise, and never later than SessionMaxLifetime after login. Local
 // desktop installations use LocalSessionTTL and LocalSessionMaxLifetime instead.
 const (
-	DefaultSessionTTL       = 30 * 24 * time.Hour
-	SessionMaxLifetime      = 90 * 24 * time.Hour
-	LocalSessionTTL         = 10 * 365 * 24 * time.Hour
-	LocalSessionMaxLifetime = 100 * 365 * 24 * time.Hour
+	DefaultSessionTTL             = 30 * 24 * time.Hour
+	SessionMaxLifetime            = 90 * 24 * time.Hour
+	LocalSessionTTL               = 10 * 365 * 24 * time.Hour
+	LocalSessionMaxLifetime       = 100 * 365 * 24 * time.Hour
+	DefaultRoutinePrecheckTimeout = 15 * time.Second
+	MaxRoutinePrecheckTimeout     = 60 * time.Second
 )
 
 // Config collects the parsed runtime configuration that service components use.
@@ -89,6 +91,7 @@ type Config struct {
 	Mobile           MobileConfig
 	RoomDocument     RoomDocumentConfig
 	LocalMedia       LocalMediaConfig
+	RoutinePrecheck  RoutinePrecheckConfig
 	// Jobs paces background work. No environment variable sets it; tests
 	// shorten it.
 	Jobs JobsConfig
@@ -232,6 +235,17 @@ type LocalMediaConfig struct {
 	GatewayDescriptorFile string
 }
 
+// RoutinePrecheckConfig configures execution of Routine precheck_command probes.
+type RoutinePrecheckConfig struct {
+	// Enabled is TEAMHUB_ROUTINE_PRECHECK_ENABLED; unset or empty keeps
+	// precheck command execution off (fail-closed for multi-tenant deployments).
+	Enabled bool
+	// Timeout is TEAMHUB_ROUTINE_PRECHECK_TIMEOUT; defaults to
+	// DefaultRoutinePrecheckTimeout (15s) and is capped at
+	// MaxRoutinePrecheckTimeout (60s).
+	Timeout time.Duration
+}
+
 // MigrationConfig contains only the inputs required by the migration runner.
 type MigrationConfig struct {
 	DatabaseURL string
@@ -251,6 +265,9 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if err := applyLocalSpeech(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := applyRoutinePrecheck(&cfg); err != nil {
 		return Config{}, err
 	}
 	if err := applyDerivedCredentials(&cfg); err != nil {
@@ -373,8 +390,9 @@ func Default() Config {
 			LiveKitAPIKey:      defaultLiveKitAPIKey,
 			LiveKitAPISecret:   defaultLiveKitAPISecret,
 		},
-		Mobile:       MobileConfig{LANAddress: "0.0.0.0:7787", PushServiceURL: "https://relay.heylinger.com"},
-		RoomDocument: defaultRoomDocumentConfig(),
+		Mobile:          MobileConfig{LANAddress: "0.0.0.0:7787", PushServiceURL: "https://relay.heylinger.com"},
+		RoomDocument:    defaultRoomDocumentConfig(),
+		RoutinePrecheck: RoutinePrecheckConfig{Timeout: DefaultRoutinePrecheckTimeout},
 		Jobs: JobsConfig{
 			// Every job that becomes due is notified, so the fetch poll
 			// only recovers a notification lost while River's LISTEN connection
@@ -518,6 +536,9 @@ func validate(cfg *Config) error {
 	if cfg.RoomDocument.RuntimeURL != "" && (cfg.NodeServicesInternalToken == "" || cfg.TeamHubInternalToken == "") {
 		return errors.New("LINGER_SECRET_SEED is required when TEAMHUB_DOCUMENT_RUNTIME_URL is set")
 	}
+	if cfg.RoutinePrecheck.Timeout <= 0 || cfg.RoutinePrecheck.Timeout > MaxRoutinePrecheckTimeout {
+		return errors.New("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT must be a positive duration up to 60s")
+	}
 	if err := validateExternalChannels(&cfg.ExternalChannels); err != nil {
 		return err
 	}
@@ -633,6 +654,27 @@ func applyLocalSpeech(cfg *Config) error {
 		cfg.Voice.LocalSpeechEnabled = false
 	default:
 		return errors.New("LINGER_LOCAL_SPEECH must be on or off")
+	}
+	return nil
+}
+
+// applyRoutinePrecheck reads TEAMHUB_ROUTINE_PRECHECK_ENABLED and
+// TEAMHUB_ROUTINE_PRECHECK_TIMEOUT; unset keeps precheck execution off with
+// DefaultRoutinePrecheckTimeout.
+func applyRoutinePrecheck(cfg *Config) error {
+	if value := strings.TrimSpace(os.Getenv("TEAMHUB_ROUTINE_PRECHECK_ENABLED")); value != "" {
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			return errors.New("TEAMHUB_ROUTINE_PRECHECK_ENABLED must be true or false")
+		}
+		cfg.RoutinePrecheck.Enabled = enabled
+	}
+	if value := strings.TrimSpace(os.Getenv("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT")); value != "" {
+		timeout, err := time.ParseDuration(value)
+		if err != nil || timeout <= 0 || timeout > MaxRoutinePrecheckTimeout {
+			return errors.New("TEAMHUB_ROUTINE_PRECHECK_TIMEOUT must be a positive duration up to 60s")
+		}
+		cfg.RoutinePrecheck.Timeout = timeout
 	}
 	return nil
 }
