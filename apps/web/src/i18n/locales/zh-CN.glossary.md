@@ -32,3 +32,16 @@ House-style terminology and non-mechanical phrasing decisions shared by Web, Des
 - Prefer short, natural Chinese phrasing over literal word-for-word English translations.
 - Omit trailing periods on labels, buttons, headings, and menu items; keep Chinese full-width periods (`。`) on complete sentences.
 - Put a single space between CJK characters and adjacent Latin words or numbers where natural.
+
+## Cross-Platform Governance (`zh-CN` vs `zh-Hans`)
+
+Enforced in CI by `scripts/zh-glossary-governance.test.ts` across Web, Desktop, and Mobile (`mobile/internal/i18n/locales/zh-Hans.json`):
+
+- **Universal canonical terms**: `LingerX` (never legacy `Linger` or `linger://pair`), `Another Me` (never `Anotherme`), `Pocket Notes` -> `随手记` (never `便笺` or bare `笔记`), `Mobile Companion` -> `移动端伴侣` (never `手机伴侣`), `Open Pairing` -> `开启配对` (never `打开配对`), `Revoke` -> `撤销` (never `吊销`), `Computer use` -> `电脑操作` (never `桌面操作`).
+- **Platform domain split (`Agent` / `Room`)**: Web/Desktop keep English and forbid `智能体` / `房间`; Mobile localizes them and forbids bare English `Agent` / `Room`.
+
+| Concept         | Web & Desktop (`zh-CN`) | Mobile (`zh-Hans`) |
+| --------------- | ----------------------- | ------------------ |
+| Agent           | `Agent`                 | `智能体`           |
+| Executing Agent | `执行 Agent`            | `执行智能体`       |
+| Room            | `Room`                  | `房间`             |
