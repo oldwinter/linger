@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -293,19 +294,40 @@ func byorOpenSession(ctx context.Context, conn *acpConn, byor BYORSpec, env map[
 	return open()
 }
 
-type byorACPProcess struct {
-	cmd        *exec.Cmd
-	stdin      *os.File
-	stdout     *os.File
-	pipeReader *acpPipeReader
-	conn       *acpConn
-	cancel     context.CancelFunc
-	exited     chan struct{}
-	waitErr    error
-	stopOnce   sync.Once
+const (
+	byorExitWait       = 500 * time.Millisecond
+	byorTermWait       = time.Second
+	byorKillWait       = 2 * time.Second
+	byorGroupWait      = 3 * time.Second
+	byorPipeDrain      = time.Second
+	byorPipeGraceDrain = 50 * time.Millisecond
+)
+
+// byorTreeCheck replaces the process-tree emptiness check in tests.
+var byorTreeCheck atomic.Pointer[func(*exec.Cmd, time.Duration) bool]
+
+func byorTreeGone(cmd *exec.Cmd, budget time.Duration) bool {
+	if check := byorTreeCheck.Load(); check != nil {
+		return (*check)(cmd, budget)
+	}
+	return process.WaitEmpty(cmd, budget)
 }
 
-func startBYORACPProcess(inv Invocation, byor BYORSpec, dir string, handle func(acpFrame), launchArgs []string) (*byorACPProcess, error) {
+type byorACPProcess struct {
+	cmd             *exec.Cmd
+	stdin           *os.File
+	stdout          *os.File
+	pipeReader      *acpPipeReader
+	conn            *acpConn
+	cancel          context.CancelFunc
+	exited          chan struct{}
+	waitErr         error
+	stopOnce        sync.Once
+	stopConfirmed   bool
+	closeStdoutOnce sync.Once
+}
+
+func startBYORACPProcess(inv Invocation, byor BYORSpec, dir string, handle func(*acpConn, acpFrame), launchArgs []string) (*byorACPProcess, error) {
 	stdinRead, stdinWrite, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -342,7 +364,15 @@ func startBYORACPProcess(inv Invocation, byor BYORSpec, dir string, handle func(
 		cancel:     cancel,
 		exited:     make(chan struct{}),
 	}
-	p.conn = newACPConn(stdinWrite, handle)
+	var conn *acpConn
+	var wrappedHandle func(acpFrame)
+	if handle != nil {
+		wrappedHandle = func(frame acpFrame) {
+			handle(conn, frame)
+		}
+	}
+	conn = newACPConn(stdinWrite, wrappedHandle)
+	p.conn = conn
 	go func() {
 		p.waitErr = cmd.Wait()
 		close(p.exited)
@@ -354,27 +384,62 @@ func startBYORACPProcess(inv Invocation, byor BYORSpec, dir string, handle func(
 	return p, nil
 }
 
-func (p *byorACPProcess) stop() {
-	p.stopOnce.Do(func() {
-		_ = p.stdin.Close()
-		select {
-		case <-p.exited:
-		case <-time.After(500 * time.Millisecond):
-			_ = process.Signal(p.cmd, syscall.SIGTERM)
-			select {
-			case <-p.exited:
-			case <-time.After(time.Second):
-				_ = process.Signal(p.cmd, syscall.SIGKILL)
-				select {
-				case <-p.exited:
-				case <-time.After(2 * time.Second):
-				}
-			}
-		}
-		p.cancel()
-		process.Release(p.cmd)
+func (p *byorACPProcess) closeStdout() {
+	p.closeStdoutOnce.Do(func() {
 		_ = p.stdout.Close()
 	})
+}
+
+func (p *byorACPProcess) closeStdoutAsync() {
+	go p.closeStdout()
+}
+
+func (p *byorACPProcess) stop() bool {
+	if p == nil {
+		return true
+	}
+	p.stopOnce.Do(func() {
+		p.stopConfirmed = p.stopTree()
+	})
+	return p.stopConfirmed
+}
+
+func (p *byorACPProcess) stopTree() bool {
+	go func() { _ = p.stdin.Close() }()
+	exited := acpWait(p.exited, byorExitWait)
+	if !exited {
+		_ = process.Signal(p.cmd, syscall.SIGTERM)
+		exited = acpWait(p.exited, byorTermWait)
+		if !exited {
+			_ = process.Signal(p.cmd, syscall.SIGKILL)
+			p.closeStdoutAsync()
+			exited = acpWait(p.exited, byorKillWait)
+		}
+	}
+	confirmed := false
+	if exited {
+		confirmed = byorTreeGone(p.cmd, 100*time.Millisecond)
+		if !confirmed {
+			_ = process.Signal(p.cmd, syscall.SIGKILL)
+			confirmed = byorTreeGone(p.cmd, byorGroupWait)
+		}
+	} else {
+		_ = process.Signal(p.cmd, syscall.SIGKILL)
+	}
+	if !confirmed {
+		p.closeStdoutAsync()
+		acpWait(p.conn.closed, byorPipeDrain)
+		return false
+	}
+	if acpWait(p.conn.closed, byorPipeGraceDrain) {
+		p.closeStdout()
+	} else {
+		p.closeStdoutAsync()
+		acpWait(p.conn.closed, byorPipeDrain)
+	}
+	p.cancel()
+	process.Release(p.cmd)
+	return true
 }
 
 type byorACPRuntime struct {
@@ -489,6 +554,9 @@ type byorACPTurn struct {
 	outcome     chan Outcome
 	releaseTemp func() error
 
+	emitMu       sync.RWMutex
+	eventsClosed bool
+
 	mu          sync.Mutex
 	textID      string
 	output      strings.Builder
@@ -504,34 +572,50 @@ func (t *byorACPTurn) transcriptSnapshot() []permission.TranscriptEntry {
 }
 
 func (t *byorACPTurn) emit(event Event) {
+	t.emitMu.RLock()
+	defer t.emitMu.RUnlock()
+	if t.eventsClosed || t.runCtx.Err() != nil {
+		return
+	}
 	select {
 	case t.events <- event:
 	case <-t.runCtx.Done():
 	}
 }
 
-func (t *byorACPTurn) handleFrame(frame acpFrame) {
+func (t *byorACPTurn) closeEvents() {
+	t.emitMu.Lock()
+	if !t.eventsClosed {
+		t.eventsClosed = true
+		close(t.events)
+	}
+	t.emitMu.Unlock()
+}
+
+func (t *byorACPTurn) handleFrame(conn *acpConn, frame acpFrame) {
 	switch frame.Method {
 	case "session/update":
 		t.handleSessionUpdate(frame.Params)
 	case "session/request_permission":
 		if len(frame.ID) > 0 {
-			go t.handlePermissionRequest(frame.ID, frame.Params)
+			go t.handlePermissionRequest(conn, frame.ID, frame.Params)
 		}
 	default:
-		if len(frame.ID) > 0 {
-			_ = t.proc.conn.respondError(frame.ID, -32601, "method not supported")
+		if len(frame.ID) > 0 && conn != nil {
+			_ = conn.respondError(frame.ID, -32601, "method not supported")
 		}
 	}
 }
 
-func (t *byorACPTurn) handlePermissionRequest(id json.RawMessage, params json.RawMessage) {
+func (t *byorACPTurn) handlePermissionRequest(conn *acpConn, id json.RawMessage, params json.RawMessage) {
 	var req struct {
 		ToolCall acpUpdate             `json:"toolCall"`
 		Options  []acpPermissionOption `json:"options"`
 	}
 	if json.Unmarshal(params, &req) != nil || len(req.Options) == 0 {
-		_ = t.proc.conn.respond(id, acpPermissionOutcome(nil, false))
+		if conn != nil {
+			_ = conn.respond(id, acpPermissionOutcome(nil, false))
+		}
 		return
 	}
 	allow := false
@@ -554,7 +638,9 @@ func (t *byorACPTurn) handlePermissionRequest(id json.RawMessage, params json.Ra
 			allow = verdict.Decision == permission.Allow
 		}
 	}
-	_ = t.proc.conn.respond(id, acpPermissionOutcome(req.Options, allow))
+	if conn != nil {
+		_ = conn.respond(id, acpPermissionOutcome(req.Options, allow))
+	}
 }
 
 func (t *byorACPTurn) handleSessionUpdate(params json.RawMessage) {
@@ -662,25 +748,24 @@ func byorComposePrompt(prompt string, spec RunSpec, resumed bool) string {
 
 func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 	started := time.Now()
-	defer func() {
-		t.cancel()
-		t.proc.stop()
-		if t.releaseTemp != nil {
-			_ = t.releaseTemp()
-		}
-		close(t.events)
-	}()
-
-	finish := func(outcome Outcome) {
-		outcome.ElapsedMs = time.Since(started).Milliseconds()
-		t.outcome <- outcome
-		close(t.outcome)
+	outcome := t.exchange(prompt, mcpServers)
+	outcome.ElapsedMs = time.Since(started).Milliseconds()
+	t.cancel()
+	confirmed := t.proc.stop()
+	outcome.ExitConfirmed = confirmed
+	outcome.ExitUnconfirmed = !confirmed
+	if confirmed && t.releaseTemp != nil {
+		_ = t.releaseTemp()
 	}
+	t.closeEvents()
+	t.outcome <- outcome
+	close(t.outcome)
+}
 
+func (t *byorACPTurn) exchange(prompt string, mcpServers []any) Outcome {
 	if _, err := acpInitialize(t.runCtx, t.proc.conn); err != nil {
 		code, diag := acpErrorFailure(err)
-		finish(Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " initialize failed: " + err.Error()})
-		return
+		return Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " initialize failed: " + err.Error()}
 	}
 
 	var session acpSession
@@ -700,8 +785,7 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 			}
 			resumed = true
 		} else if t.runSpec.ResumeRequired {
-			finish(Outcome{Status: statusFailed, ResumeRefused: true, Error: t.spec.DisplayName + " session resume failed: " + err.Error()})
-			return
+			return Outcome{Status: statusFailed, ResumeRefused: true, Error: t.spec.DisplayName + " session resume failed: " + err.Error()}
 		}
 	}
 
@@ -714,12 +798,10 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 		})
 		if err != nil {
 			code, diag := acpErrorFailure(err)
-			finish(Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " session/new failed: " + err.Error()})
-			return
+			return Outcome{Status: statusFailed, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " session/new failed: " + err.Error()}
 		}
 		if err := json.Unmarshal(raw, &session); err != nil || session.SessionID == "" {
-			finish(Outcome{Status: statusFailed, Error: t.spec.DisplayName + " returned no session ID"})
-			return
+			return Outcome{Status: statusFailed, Error: t.spec.DisplayName + " returned no session ID"}
 		}
 	}
 
@@ -747,16 +829,13 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
-			finish(Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Error: t.spec.DisplayName + " turn was cancelled"})
-			return
+			return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Error: t.spec.DisplayName + " turn was cancelled"}
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
-			finish(Outcome{Status: statusTimeout, SessionID: session.SessionID, TurnID: turnID, Error: t.spec.DisplayName + " turn timed out"})
-			return
+			return Outcome{Status: statusTimeout, SessionID: session.SessionID, TurnID: turnID, Error: t.spec.DisplayName + " turn timed out"}
 		}
 		code, diag := acpErrorFailure(err)
-		finish(Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " session/prompt failed: " + err.Error()})
-		return
+		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, FailureCode: code, Diagnostics: diag, Error: t.spec.DisplayName + " session/prompt failed: " + err.Error()}
 	}
 
 	var promptRes struct {
@@ -770,10 +849,10 @@ func (t *byorACPTurn) drive(prompt string, mcpServers []any) {
 
 	switch promptRes.StopReason {
 	case "", "end_turn":
-		finish(Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output})
+		return Outcome{Status: statusCompleted, SessionID: session.SessionID, TurnID: turnID, Output: output}
 	case "cancelled":
-		finish(Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Output: output, Error: t.spec.DisplayName + " turn was cancelled"})
+		return Outcome{Status: statusAborted, SessionID: session.SessionID, TurnID: turnID, Output: output, Error: t.spec.DisplayName + " turn was cancelled"}
 	default:
-		finish(Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, Output: output, Error: t.spec.DisplayName + " stopped the turn: " + promptRes.StopReason})
+		return Outcome{Status: statusFailed, SessionID: session.SessionID, TurnID: turnID, Output: output, Error: t.spec.DisplayName + " stopped the turn: " + promptRes.StopReason}
 	}
 }
