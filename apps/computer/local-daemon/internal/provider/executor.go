@@ -133,6 +133,11 @@ type Executor struct {
 	// of a models cache for a Context's new home.
 	CodexModelSessionHome string
 	PiMCPExtension        string
+	WindowsGitBashPath    string
+	// WindowsGitBashEnabled gates WindowsGitBashPath dynamically on whether the
+	// connected Agent Service negotiated windows_git_bash. Nil enables
+	// WindowsGitBashPath whenever non-empty.
+	WindowsGitBashEnabled func() bool
 	// ManagedPiRoots resolves the verified Linger-managed Pi profile roots
 	// for syncing managed Pi settings.
 	ManagedPiRoots func() []string
@@ -157,6 +162,13 @@ func (e Executor) currentTime() time.Time {
 		return e.Now().UTC()
 	}
 	return time.Now().UTC()
+}
+
+func (e Executor) activeWindowsGitBashPath() string {
+	if e.WindowsGitBashEnabled != nil && !e.WindowsGitBashEnabled() {
+		return ""
+	}
+	return e.WindowsGitBashPath
 }
 
 // SyncPiCompactionSettings updates Linger-managed Pi compaction overrides for
@@ -825,6 +837,7 @@ func (e Executor) startSingle(ctx context.Context, spec OperationSpec, emit Emit
 	backend, err := newBackend(spec.Provider, native.Profile{
 		Program:             spec.ExecutablePath,
 		ManagedMCPExtension: e.PiMCPExtension,
+		WindowsGitBashPath:  e.activeWindowsGitBashPath(),
 		Env:                 environment,
 		RetainProcessTemp:   retainProcessTemp,
 		TempBase:            e.TempBase,

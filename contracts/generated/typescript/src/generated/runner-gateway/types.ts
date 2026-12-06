@@ -80,7 +80,8 @@ export type ServiceFeature =
   | "subscription_pool_sync"
   | "google_direct"
   | "local_models_forward_compat"
-  | "local_speech_forward_compat";
+  | "local_speech_forward_compat"
+  | "windows_git_bash";
 export type JsonValue =
   | null
   | boolean
@@ -2115,6 +2116,10 @@ export interface RunnerRuntimeDiagnostics {
   sent_at: Timestamp;
   revision: PositiveInteger;
   runtime_diagnostics: RuntimeDiagnostics;
+  /**
+   * Whether this Windows Computer has a usable non-WSL Git Bash runtime for dual-shell Pi runs. Sent only when runner.welcome service_features advertises windows_git_bash.
+   */
+  windows_git_bash?: boolean;
 }
 /**
  * One herdr agent pane that just became blocked, or finished work (working to idle or done), on this Computer. Sent once per pane state change while connected; nothing is resent after a reconnect.

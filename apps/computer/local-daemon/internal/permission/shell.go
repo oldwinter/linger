@@ -61,7 +61,7 @@ func Shell(command, cwd, workspace string, commands []TeamHubCommand) (ShellDeci
 			}
 		}
 		switch {
-		case step.words[0] == "teamhub":
+		case isBareShellTeamHub(step.words[0]):
 			pipeHeredocPending = false
 			allowed := teamhubCommand(step.words, commands)
 			if allowed == nil {
@@ -171,6 +171,13 @@ func Shell(command, cwd, workspace string, commands []TeamHubCommand) (ShellDeci
 		return ShellReview, ""
 	}
 	return ShellAllow, ""
+}
+
+// isBareShellTeamHub reports whether word names the native TeamHub CLI in a
+// POSIX or Git Bash command. Unlike ShellPowerShell, Shell does not reject
+// cmd.exe metacharacters, so teamhub.cmd must always go to review.
+func isBareShellTeamHub(word string) bool {
+	return word == "teamhub" || strings.EqualFold(word, "teamhub.exe")
 }
 
 // tccutil resets privacy grants; an AppleScript aimed at System Settings can
@@ -445,10 +452,28 @@ type shellPaths struct {
 	places    []string
 }
 
+// normalizeMSYSDrivePath converts a Git Bash / MSYS drive path such as
+// "/c/Users/alice/work" into "C:\Users\alice\work" when workspace is a
+// Windows drive path, leaving POSIX paths and non-drive paths untouched.
+func normalizeMSYSDrivePath(path, workspace string) string {
+	if len(workspace) < 3 || workspace[1] != ':' || (workspace[2] != '\\' && workspace[2] != '/') {
+		return path
+	}
+	if len(path) < 3 || path[0] != '/' || path[2] != '/' {
+		return path
+	}
+	drive := path[1]
+	if !((drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')) {
+		return path
+	}
+	return strings.ToUpper(string(drive)) + ":" + strings.ReplaceAll(path[2:], "/", `\`)
+}
+
 func (p *shellPaths) resolveWorkspaceRelative(raw string, checkProtected bool) (string, bool) {
 	if raw == "" || slices.Contains(strings.Split(filepath.ToSlash(raw), "/"), "..") {
 		return "", false
 	}
+	raw = normalizeMSYSDrivePath(raw, p.workspace)
 	// A leading slash or backslash is rooted in POSIX/Git Bash shells and
 	// drive-relative on Windows, never a path relative to the workspace.
 	if (strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`)) && !filepath.IsAbs(raw) {
@@ -476,6 +501,7 @@ func (p *shellPaths) resolveCurrentWorkspaceRelative(raw string) (string, bool) 
 	if len(p.places) == 0 || raw == "" || slices.Contains(strings.Split(filepath.ToSlash(raw), "/"), "..") {
 		return "", false
 	}
+	raw = normalizeMSYSDrivePath(raw, p.workspace)
 	if (strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, `\`)) && !filepath.IsAbs(raw) {
 		return "", false
 	}
@@ -622,12 +648,13 @@ func (p *shellPaths) cd(step shellStep) bool {
 	if words[0] != "cd" || len(words) != 2 || step.pipeIn || step.pipeOut || step.heredoc || len(step.redirects) > 0 || !p.inside(words[1]) {
 		return false
 	}
+	target := normalizeMSYSDrivePath(words[1], p.workspace)
 	for _, place := range p.places {
-		if filepath.IsAbs(words[1]) {
-			p.places = append(p.places, filepath.Clean(words[1]))
+		if filepath.IsAbs(target) {
+			p.places = append(p.places, filepath.Clean(target))
 			break
 		}
-		p.places = append(p.places, filepath.Join(place, words[1]))
+		p.places = append(p.places, filepath.Join(place, target))
 	}
 	return true
 }
