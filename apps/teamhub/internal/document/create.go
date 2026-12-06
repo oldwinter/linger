@@ -151,7 +151,8 @@ func resolveCreateOwner(ctx context.Context, tx createOwnerQuerier, accountID, r
 			JOIN actors actor ON actor.id=placement.owner_human_actor_id
 			  AND actor.tenant_id=placement.tenant_id AND actor.kind='human'
 			WHERE placement.id=$1 AND placement.scope_kind='personal'
-			  AND placement.node_kind='folder' AND actor.account_id=$2`, *parentID, accountID).Scan(&tenantID, &actorID)
+			  AND placement.node_kind='folder' AND placement.deleted_at IS NULL
+			  AND actor.account_id=$2`, *parentID, accountID).Scan(&tenantID, &actorID)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && tenantID != requestedTenantID) {
 			return "", "", ErrNotFound
 		}

@@ -34,10 +34,10 @@ func (s *Service) CreateStoredRoomUploadTx(
 	input.RepresentationFormat = strings.TrimSpace(input.RepresentationFormat)
 	input.MediaType = strings.TrimSpace(input.MediaType)
 	if s == nil || tx == nil || input.AccountID == "" || input.RoomID == "" ||
-		input.CommandID == "" || input.Filename == "" || len(input.Filename) > 255 ||
-		input.RepresentationFormat == "" || len(input.RepresentationFormat) > 120 ||
-		input.MediaType == "" || len(input.MediaType) > 255 || input.Object.Key == "" ||
-		len(input.Object.Key) > 255 || input.Object.Size < 0 {
+		input.CommandID == "" || !validDocumentMetadataField(input.Filename, 255) ||
+		!validDocumentMetadataField(input.RepresentationFormat, 120) ||
+		!validDocumentMetadataField(input.MediaType, 255) ||
+		!validDocumentMetadataField(input.Object.Key, 255) || input.Object.Size < 0 {
 		return Version{}, ErrInvalidInput
 	}
 	tenantID, actorID, roomID, err := resolveUploadOwner(ctx, tx, input.AccountID, nil, uploadDocumentTarget{

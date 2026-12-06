@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -259,7 +260,8 @@ func normalizeWikiCandidates(input []WikiPageCandidate) ([]WikiPageCandidate, st
 	previous := ""
 	for _, candidate := range result {
 		if !validWikiPageKey(candidate.PageKey) || candidate.PageKey == previous ||
-			len(candidate.Markdown) < 1 || len(candidate.Markdown) > 16<<20 {
+			len(candidate.Markdown) < 1 || len(candidate.Markdown) > 16<<20 ||
+			!utf8.Valid(candidate.Markdown) || bytes.IndexByte(candidate.Markdown, 0) >= 0 {
 			return nil, "", ErrInvalidInput
 		}
 		previous = candidate.PageKey
@@ -270,10 +272,37 @@ func normalizeWikiCandidates(input []WikiPageCandidate) ([]WikiPageCandidate, st
 	return result, fmt.Sprintf("%x", hash.Sum(nil)), nil
 }
 
+const maxWikiPreviewTotalBytes = 32 << 20
+
+func validateWikiPreviewPages(pages map[string]string) error {
+	if len(pages) > maxWikiPages {
+		return ErrInvalidInput
+	}
+	var totalBytes int
+	for pagePath, content := range pages {
+		if !validWikiPageKey(pagePath) || len(content) == 0 || len(content) > 16<<20 ||
+			!utf8.ValidString(content) || strings.ContainsRune(content, '\x00') {
+			return ErrInvalidInput
+		}
+		totalBytes += len(pagePath) + len(content)
+		if totalBytes > maxWikiPreviewTotalBytes {
+			return ErrInvalidInput
+		}
+	}
+	return nil
+}
+
 func validWikiPageKey(value string) bool {
-	return len(value) <= 512 && value == strings.ToLower(value) &&
+	return len(value) <= 512 && len(path.Base(value)) <= 255 && value == strings.ToLower(value) &&
 		wikiPageKeyPattern.MatchString(value) && !strings.Contains(value, "//") &&
 		!strings.Contains("/"+value+"/", "/../") && !strings.Contains("/"+value+"/", "/./")
+}
+
+func wikiRefreshRequestHash(tenantID, captureID string) [sha256.Size]byte {
+	if captureID == "" {
+		return sha256.Sum256([]byte(tenantID))
+	}
+	return sha256.Sum256([]byte(tenantID + "\x00" + captureID))
 }
 
 // conflictWikiRefresh ends a staging refresh whose Wiki was published from
@@ -975,7 +1004,7 @@ func (s *Service) RequestWikiRefresh(
 	if input.commandID == "" {
 		input.commandID = idgen.New("wiki_refresh_command")
 	}
-	requestHash := sha256.Sum256([]byte(input.TenantID))
+	requestHash := wikiRefreshRequestHash(input.TenantID, input.CaptureID)
 	// A stored command replays in the transaction below, so it needs no source preparation.
 	_, replayed, lookupErr := idempotency.Lookup(ctx, s.pool, idempotency.AccountKey(input.AccountID, wikiRefreshOperation, input.IdempotencyKey), requestHash[:])
 	if errors.Is(lookupErr, idempotency.ErrConflict) {

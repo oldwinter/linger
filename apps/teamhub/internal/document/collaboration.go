@@ -2,7 +2,9 @@ package document
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,7 +27,43 @@ type IssueCollaborationCredentialInput struct {
 // tokens. TeamHub and the Document Runtime derive it from LINGER_SECRET_SEED
 // with the same label, so the Runtime verifies every token itself.
 func (s *Service) ConfigureConnectionTokens(key string) {
-	s.connectionTokenKey = []byte(key)
+	trimmed := strings.TrimSpace(key)
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	if trimmed == "" {
+		s.connectionTokenKey = nil
+		return
+	}
+	s.connectionTokenKey = []byte(trimmed)
+}
+
+func (s *Service) signingConnectionTokenKey() ([]byte, error) {
+	s.configMu.RLock()
+	if len(s.connectionTokenKey) > 0 {
+		key := append([]byte(nil), s.connectionTokenKey...)
+		s.configMu.RUnlock()
+		return key, nil
+	}
+	if len(s.ephemeralConnectionTokenKey) > 0 {
+		key := append([]byte(nil), s.ephemeralConnectionTokenKey...)
+		s.configMu.RUnlock()
+		return key, nil
+	}
+	s.configMu.RUnlock()
+
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	if len(s.connectionTokenKey) > 0 {
+		return append([]byte(nil), s.connectionTokenKey...), nil
+	}
+	if len(s.ephemeralConnectionTokenKey) == 0 {
+		ephemeral := make([]byte, 32)
+		if _, err := rand.Read(ephemeral); err != nil {
+			return nil, err
+		}
+		s.ephemeralConnectionTokenKey = ephemeral
+	}
+	return append([]byte(nil), s.ephemeralConnectionTokenKey...), nil
 }
 
 func (s *Service) IssueCollaborationCredential(
@@ -109,7 +147,11 @@ func (s *Service) issueCollaborationCredentialTx(ctx context.Context, tx pgx.Tx,
 	if !input.ExpiresAt.After(databaseNow) {
 		return CollaborationCredential{}, ErrInvalidInput
 	}
-	token, err := signConnectionToken(s.connectionTokenKey, ConnectionTokenClaims{
+	signingKey, err := s.signingConnectionTokenKey()
+	if err != nil {
+		return CollaborationCredential{}, err
+	}
+	token, err := signConnectionToken(signingKey, ConnectionTokenClaims{
 		SessionID: "document_session_" + uuid.NewString(), DocumentID: input.DocumentID,
 		ActorID: actorID, Mode: accessMode, ExpiresAtMillis: input.ExpiresAt.UnixMilli(),
 		PermissionCount: permissionCount,

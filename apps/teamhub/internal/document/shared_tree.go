@@ -66,7 +66,7 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 			       '[]'::jsonb access_sources,
 			       false draft_available,folder.updated_at document_updated_at
 			FROM document_placements folder JOIN principal ON principal.id=folder.owner_human_actor_id AND principal.tenant_id=folder.tenant_id
-			WHERE folder.scope_kind='shared' AND folder.node_kind='folder'
+			WHERE folder.scope_kind='shared' AND folder.node_kind='folder' AND folder.deleted_at IS NULL
 			UNION ALL
 			SELECT coalesce(mapping.id,'shared_document_'||md5(accessible.actor_id||E'\\000'||accessible.id)),
 			       'document','',accessible.id,mapping.parent_id,coalesce(mapping.sort_key,accessible.id),
@@ -78,6 +78,7 @@ func (s *Service) GetSharedTree(ctx context.Context, accountID, tenantID string)
 			       accessible.draft_available,accessible.document_updated_at
 			FROM accessible JOIN documents document ON document.id=accessible.id AND document.tenant_id=accessible.tenant_id
 			LEFT JOIN document_placements mapping ON mapping.scope_kind='shared' AND mapping.node_kind='document'
+			 AND mapping.tenant_id=accessible.tenant_id AND mapping.deleted_at IS NULL
 			 AND mapping.owner_human_actor_id=accessible.actor_id AND mapping.document_id=accessible.id
 		)
 		SELECT id,node_kind,name,document_id,parent_id,sort_key,created_at,updated_at,
@@ -141,6 +142,13 @@ func (s *Service) CreateSharedFolder(ctx context.Context, input SharedFolderInpu
 		if _, err = getSharedFolder(ctx, tx, input.AccountID, input.TenantID, *input.ParentID); err != nil {
 			return Placement{}, err
 		}
+		parentDepth, depthErr := folderAncestorDepth(ctx, tx, input.TenantID, *input.ParentID)
+		if depthErr != nil {
+			return Placement{}, depthErr
+		}
+		if parentDepth+1 > maxFolderTreeDepth {
+			return Placement{}, ErrConflict
+		}
 	}
 	id := idgen.New("shared_document_folder")
 	var item Placement
@@ -148,7 +156,10 @@ func (s *Service) CreateSharedFolder(ctx context.Context, input SharedFolderInpu
 	if err != nil {
 		return Placement{}, treeWriteError(err)
 	}
-	return item, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return Placement{}, treeWriteError(err)
+	}
+	return item, nil
 }
 
 func (s *Service) UpdateSharedFolder(ctx context.Context, input UpdateSharedFolderInput) (Placement, error) {
@@ -175,18 +186,22 @@ func (s *Service) UpdateSharedFolder(ctx context.Context, input UpdateSharedFold
 		if _, err = getSharedFolder(ctx, tx, input.AccountID, input.TenantID, *input.ParentID); err != nil {
 			return Placement{}, err
 		}
-		var cycle bool
-		if err = tx.QueryRow(ctx, `WITH RECURSIVE descendants AS (
-			SELECT id FROM document_placements WHERE parent_id=$1
-			UNION ALL SELECT child.id FROM document_placements child JOIN descendants parent ON child.parent_id=parent.id
-		) SELECT EXISTS(SELECT 1 FROM descendants WHERE id=$2)`, item.ID, *input.ParentID).Scan(&cycle); err != nil {
-			return Placement{}, err
+		cycle, folderSubtreeHeight, checkErr := placementSubtreeCheck(ctx, tx, input.TenantID, item.ID, *input.ParentID)
+		if checkErr != nil {
+			return Placement{}, checkErr
 		}
 		if cycle {
 			return Placement{}, ErrConflict
 		}
+		parentDepth, depthErr := folderAncestorDepth(ctx, tx, input.TenantID, *input.ParentID)
+		if depthErr != nil {
+			return Placement{}, depthErr
+		}
+		if parentDepth+folderSubtreeHeight > maxFolderTreeDepth {
+			return Placement{}, ErrConflict
+		}
 	}
-	_, err = tx.Exec(ctx, `UPDATE document_placements SET name=CASE WHEN $2='' THEN name ELSE $2 END,parent_id=CASE WHEN $4 THEN NULL WHEN $3::text IS NOT NULL THEN $3 ELSE parent_id END,updated_at=clock_timestamp() WHERE id=$1`, item.ID, input.Name, input.ParentID, input.MoveToRoot)
+	_, err = tx.Exec(ctx, `UPDATE document_placements SET name=CASE WHEN $2='' THEN name ELSE $2 END,parent_id=CASE WHEN $4 THEN NULL WHEN $3::text IS NOT NULL THEN $3 ELSE parent_id END,updated_at=clock_timestamp() WHERE id=$1 AND tenant_id=$5 AND deleted_at IS NULL`, item.ID, input.Name, input.ParentID, input.MoveToRoot, input.TenantID)
 	if err != nil {
 		return Placement{}, treeWriteError(err)
 	}
@@ -194,7 +209,10 @@ func (s *Service) UpdateSharedFolder(ctx context.Context, input UpdateSharedFold
 	if err != nil {
 		return Placement{}, err
 	}
-	return item, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return Placement{}, treeWriteError(err)
+	}
+	return item, nil
 }
 
 func (s *Service) DeleteSharedFolder(ctx context.Context, input DeleteSharedFolderInput) error {
@@ -214,16 +232,19 @@ func (s *Service) DeleteSharedFolder(ctx context.Context, input DeleteSharedFold
 		return err
 	}
 	var children bool
-	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM document_placements WHERE parent_id=$1)`, item.ID).Scan(&children); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM document_placements WHERE parent_id=$1 AND tenant_id=$2 AND deleted_at IS NULL)`, item.ID, input.TenantID).Scan(&children); err != nil {
 		return err
 	}
 	if children {
 		return ErrFolderNotEmpty
 	}
-	if _, err = tx.Exec(ctx, `DELETE FROM document_placements WHERE id=$1`, item.ID); err != nil {
-		return err
+	if _, err = tx.Exec(ctx, `DELETE FROM document_placements WHERE id=$1 AND tenant_id=$2 AND deleted_at IS NULL`, item.ID, input.TenantID); err != nil {
+		return treeWriteError(err)
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return treeWriteError(err)
+	}
+	return nil
 }
 
 func (s *Service) MoveSharedDocument(ctx context.Context, input MoveSharedDocumentInput) (Placement, error) {
@@ -243,7 +264,12 @@ func (s *Service) MoveSharedDocument(ctx context.Context, input MoveSharedDocume
 		return Placement{}, err
 	}
 	var owner string
-	if err = tx.QueryRow(ctx, `SELECT document.owner_actor_id FROM documents document JOIN LATERAL resolve_human_document_access_v2($1,document.id) access ON true WHERE document.id=$2 AND document.tenant_id=$3 AND document.status='active' AND access.can_read`, input.AccountID, input.DocumentID, input.TenantID).Scan(&owner); errors.Is(err, pgx.ErrNoRows) {
+	if err = tx.QueryRow(ctx, `SELECT document.owner_actor_id FROM documents document
+		JOIN LATERAL resolve_human_document_access_v2($1,document.id) access ON true
+		WHERE document.id=$2 AND document.tenant_id=$3 AND document.status='active' AND access.can_read
+		  AND NOT EXISTS (SELECT 1 FROM document_context_bindings wiki_binding
+		    WHERE wiki_binding.document_id=document.id AND wiki_binding.tenant_id=document.tenant_id
+		      AND wiki_binding.binding_kind='wiki_page' AND wiki_binding.status='active')`, input.AccountID, input.DocumentID, input.TenantID).Scan(&owner); errors.Is(err, pgx.ErrNoRows) {
 		return Placement{}, ErrNotFound
 	} else if err != nil {
 		return Placement{}, err
@@ -263,7 +289,7 @@ func (s *Service) MoveSharedDocument(ctx context.Context, input MoveSharedDocume
 		return Placement{}, treeWriteError(err)
 	}
 	var item Placement
-	err = tx.QueryRow(ctx, `SELECT id,'document','',document_id,parent_id,sort_key,created_at,updated_at FROM document_placements WHERE id=$1 AND owner_human_actor_id=$2 AND scope_kind='shared'`, id, actor).Scan(&item.ID, &item.NodeKind, &item.Name, &item.DocumentID, &item.ParentID, &item.SortKey, &item.CreatedAt, &item.UpdatedAt)
+	err = tx.QueryRow(ctx, `SELECT id,'document','',document_id,parent_id,sort_key,created_at,updated_at FROM document_placements WHERE id=$1 AND tenant_id=$2 AND owner_human_actor_id=$3 AND scope_kind='shared' AND deleted_at IS NULL`, id, input.TenantID, actor).Scan(&item.ID, &item.NodeKind, &item.Name, &item.DocumentID, &item.ParentID, &item.SortKey, &item.CreatedAt, &item.UpdatedAt)
 	if err != nil {
 		return Placement{}, err
 	}
@@ -272,12 +298,15 @@ func (s *Service) MoveSharedDocument(ctx context.Context, input MoveSharedDocume
 		return Placement{}, err
 	}
 	item.Document = placementSummaryFromDocument(value)
-	return item, tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return Placement{}, treeWriteError(err)
+	}
+	return item, nil
 }
 
 func getSharedFolder(ctx context.Context, tx pgx.Tx, accountID, tenantID, id string) (Placement, error) {
 	var item Placement
-	err := tx.QueryRow(ctx, `SELECT folder.id,'folder',folder.name,'',folder.parent_id,folder.sort_key,folder.created_at,folder.updated_at FROM document_placements folder JOIN actors actor ON actor.id=folder.owner_human_actor_id AND actor.tenant_id=folder.tenant_id WHERE actor.account_id=$1 AND actor.tenant_id=$2 AND actor.kind='human' AND folder.id=$3 AND folder.scope_kind='shared' AND folder.node_kind='folder' FOR UPDATE OF folder`, accountID, tenantID, id).Scan(&item.ID, &item.NodeKind, &item.Name, &item.DocumentID, &item.ParentID, &item.SortKey, &item.CreatedAt, &item.UpdatedAt)
+	err := tx.QueryRow(ctx, `SELECT folder.id,'folder',folder.name,'',folder.parent_id,folder.sort_key,folder.created_at,folder.updated_at FROM document_placements folder JOIN actors actor ON actor.id=folder.owner_human_actor_id AND actor.tenant_id=folder.tenant_id WHERE actor.account_id=$1 AND actor.tenant_id=$2 AND actor.kind='human' AND folder.id=$3 AND folder.scope_kind='shared' AND folder.node_kind='folder' AND folder.deleted_at IS NULL FOR UPDATE OF folder`, accountID, tenantID, id).Scan(&item.ID, &item.NodeKind, &item.Name, &item.DocumentID, &item.ParentID, &item.SortKey, &item.CreatedAt, &item.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Placement{}, ErrNotFound
 	}

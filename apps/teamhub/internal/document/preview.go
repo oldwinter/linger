@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -279,7 +280,8 @@ func (s *PreviewService) verifyObject(ctx context.Context, file File) error {
 
 func canonicalRequestPath(requestPath string) (string, error) {
 	trimmed := strings.TrimPrefix(requestPath, "/")
-	if trimmed == "" || strings.ContainsAny(trimmed, "\\\x00") || hasPercentEncodedSequence(trimmed) {
+	if trimmed == "" || !utf8.ValidString(trimmed) || containsASCIIControl(trimmed) ||
+		strings.ContainsAny(trimmed, "\\\x00") || hasPercentEncodedSequence(trimmed) {
 		return "", ErrInvalidPath
 	}
 	segments := strings.Split(trimmed, "/")

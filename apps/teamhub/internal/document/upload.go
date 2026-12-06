@@ -89,9 +89,9 @@ func (s *Service) upload(
 	input.RepresentationFormat = strings.TrimSpace(input.RepresentationFormat)
 	input.MediaType = strings.TrimSpace(input.MediaType)
 	if input.AccountID == "" || len(input.IdempotencyKey) < 8 || len(input.IdempotencyKey) > 128 ||
-		input.Content == nil || input.Filename == "" || len(input.Filename) > 255 ||
-		input.RepresentationFormat == "" || len(input.RepresentationFormat) > 120 ||
-		input.MediaType == "" || len(input.MediaType) > 255 ||
+		input.Content == nil || !validDocumentMetadataField(input.Filename, 255) ||
+		!validDocumentMetadataField(input.RepresentationFormat, 120) ||
+		!validDocumentMetadataField(input.MediaType, 255) ||
 		(input.ParentID != nil && *input.ParentID == "") || (target.Kind == "" && target.TenantID == "") {
 		return UploadDocumentResult{}, ErrInvalidInput
 	}
@@ -113,7 +113,7 @@ func (s *Service) upload(
 	markdownImport := false
 	if native {
 		source, readErr := io.ReadAll(io.LimitReader(input.Content, MaxImportBytes+1))
-		if readErr != nil || len(source) > MaxImportBytes || !utf8.Valid(source) {
+		if readErr != nil || len(source) > MaxImportBytes || !utf8.Valid(source) || bytes.IndexByte(source, 0) >= 0 {
 			return UploadDocumentResult{}, ErrInvalidInput
 		}
 		prepared, prepareErr := PrepareImport(source)
@@ -128,7 +128,7 @@ func (s *Service) upload(
 	var computed ImportedState
 	if native {
 		source, readErr := io.ReadAll(io.LimitReader(input.Content, (16<<20)+1))
-		if readErr != nil || len(source) > 16<<20 || !utf8.Valid(source) {
+		if readErr != nil || len(source) > 16<<20 || !utf8.Valid(source) || bytes.IndexByte(source, 0) >= 0 {
 			return UploadDocumentResult{}, ErrInvalidInput
 		}
 		object.Size = int64(len(source))
@@ -238,7 +238,7 @@ func (s *Service) upload(
 			}
 		}
 		if input.ParentID != nil {
-			if _, parentErr := getPersonalPlacement(ctx, tx, input.AccountID, *input.ParentID, true); parentErr != nil {
+			if _, parentErr := getPersonalPlacement(ctx, tx, input.AccountID, *input.ParentID, true, tenantID); parentErr != nil {
 				return UploadDocumentResult{}, false, parentErr
 			}
 		}

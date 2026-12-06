@@ -280,12 +280,16 @@ func (s *Service) RestoreHistoryEntry(ctx context.Context, input RestoreHistoryE
 		return HistoryRestoreResult{}, err
 	}
 	var targetStateBytes []byte
-	if err := tx.QueryRow(ctx, `SELECT state_bytes FROM document_revisions
-		WHERE id=$1 AND document_id=$2 AND state_status='available'`,
-		entry.RevisionID, input.DocumentID).Scan(&targetStateBytes); errors.Is(err, pgx.ErrNoRows) {
+	var targetStateSHA256 string
+	if err := tx.QueryRow(ctx, `SELECT state_bytes,state_bytes_sha256 FROM document_revisions
+		WHERE id=$1 AND document_id=$2 AND tenant_id=$3 AND state_status='available'`,
+		entry.RevisionID, input.DocumentID, documentValue.TenantID).Scan(&targetStateBytes, &targetStateSHA256); errors.Is(err, pgx.ErrNoRows) {
 		return HistoryRestoreResult{}, ErrNotFound
 	} else if err != nil {
 		return HistoryRestoreResult{}, err
+	}
+	if documentBytesHash(targetStateBytes) != targetStateSHA256 {
+		return HistoryRestoreResult{}, ErrRevisionUnavailable
 	}
 	if _, err := s.runtime.Apply(ctx, ApplyRequest{
 		DocumentID: input.DocumentID, ActorID: actorID,

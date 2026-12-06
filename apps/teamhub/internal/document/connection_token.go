@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 )
 
 // ConnectionTokenClaims is what a Document connection token asserts. The
@@ -22,6 +23,14 @@ type ConnectionTokenClaims struct {
 
 // signConnectionToken encodes claims as base64url(JSON) "." base64url(HMAC).
 func signConnectionToken(key []byte, claims ConnectionTokenClaims) (string, error) {
+	if len(key) == 0 {
+		return "", errors.New("connection token signing key is empty")
+	}
+	if claims.SessionID == "" || claims.DocumentID == "" || claims.ActorID == "" ||
+		(claims.Mode != "read" && claims.Mode != "write") ||
+		claims.ExpiresAtMillis <= 0 || claims.PermissionCount < 0 {
+		return "", ErrInvalidInput
+	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
 		return "", err

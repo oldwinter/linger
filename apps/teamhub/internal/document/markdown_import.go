@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"regexp"
 	"slices"
@@ -41,10 +42,13 @@ const MaxImportBytes = 50 << 20
 // portable downloads parse with GFM alike.
 var markdown = goldmark.New(goldmark.WithExtensions(extension.GFM))
 
-// rawDataMediaPattern matches the embedded media the Runtime refuses in HTML.
-// Import turns only Markdown image syntax into Document Assets, so raw HTML
-// that embeds data is rejected before any Asset or Runtime work.
-var rawDataMediaPattern = regexp.MustCompile(`(?i)\bsrc\s*=\s*(?:"data:|'data:|data:)`)
+// rawHTMLAttrPattern matches HTML attributes that carry URLs or embedded media,
+// and rawHTMLSrcdocPattern matches inline HTML iframe payloads.
+var (
+	rawHTMLAttrPattern   = regexp.MustCompile(`(?is)(?:^|[\s/<])(src|srcset|href|data|action|formaction|xlink:href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))`)
+	rawHTMLUnclosedURI   = regexp.MustCompile(`(?is)(?:^|[\s/<])(?:src|srcset|href|data|action|formaction|xlink:href)\s*=\s*["']?[\x00-\x20]*(?:data|javascript|vbscript)\s*:`)
+	rawHTMLSrcdocPattern = regexp.MustCompile(`(?is)(?:^|[\s/<])srcdoc\s*=`)
+)
 
 // MarkdownAsset is one embedded image an import stores as a Document Asset. Key
 // identifies it across repeated occurrences.
@@ -65,7 +69,7 @@ type Import struct {
 
 // PrepareImport parses source and collects its embedded images.
 func PrepareImport(source []byte) (Import, error) {
-	if len(source) > MaxImportBytes || !utf8.Valid(source) {
+	if len(source) > MaxImportBytes || !utf8.Valid(source) || bytes.IndexByte(source, 0) >= 0 {
 		return Import{}, ErrInvalidMarkdown
 	}
 	root := markdown.Parser().Parse(text.NewReader(source))
@@ -78,22 +82,42 @@ func PrepareImport(source []byte) (Import, error) {
 		if entering {
 			prepared.code = append(prepared.code, codeRanges(n)...)
 		}
-		img, ok := n.(*ast.Image)
-		if !entering || !ok || !strings.HasPrefix(strings.ToLower(string(img.Destination)), "data:") {
+		if !entering {
 			return ast.WalkContinue, nil
 		}
-		asset, err := parseImage(string(img.Destination))
-		if err != nil {
-			return ast.WalkStop, err
-		}
-		if !seen[asset.Key] {
-			if len(prepared.Assets) >= 4096 {
+		switch node := n.(type) {
+		case *ast.Link:
+			if hasDangerousMarkdownScheme(string(node.Destination), true) {
 				return ast.WalkStop, ErrInvalidMarkdown
 			}
-			seen[asset.Key] = true
-			prepared.Assets = append(prepared.Assets, asset)
+			return ast.WalkContinue, nil
+		case *ast.AutoLink:
+			if hasDangerousMarkdownScheme(string(node.URL(source)), true) {
+				return ast.WalkStop, ErrInvalidMarkdown
+			}
+			return ast.WalkContinue, nil
+		case *ast.Image:
+			dest := string(node.Destination)
+			if hasDangerousMarkdownScheme(dest, false) {
+				return ast.WalkStop, ErrInvalidMarkdown
+			}
+			if !strings.HasPrefix(normalizeURISchemeCandidate(dest), "data:") {
+				return ast.WalkContinue, nil
+			}
+			asset, err := parseImage(dest)
+			if err != nil {
+				return ast.WalkStop, err
+			}
+			if !seen[asset.Key] {
+				if len(prepared.Assets) >= 4096 {
+					return ast.WalkStop, ErrInvalidMarkdown
+				}
+				seen[asset.Key] = true
+				prepared.Assets = append(prepared.Assets, asset)
+			}
+			prepared.uris[dest] = asset.Key
+			return ast.WalkContinue, nil
 		}
-		prepared.uris[string(img.Destination)] = asset.Key
 		return ast.WalkContinue, nil
 	})
 	return prepared, err
@@ -118,7 +142,76 @@ func rawHTMLEmbedsData(source []byte, n ast.Node) bool {
 	default:
 		return false
 	}
-	return rawDataMediaPattern.Match(raw.Bytes())
+	return rawHTMLTextUnsafe(raw.String())
+}
+
+func rawHTMLTextUnsafe(text string) bool {
+	candidates := []string{text}
+	if unescaped := html.UnescapeString(text); unescaped != text {
+		candidates = append(candidates, unescaped)
+	}
+	for _, candidate := range candidates {
+		if rawHTMLSrcdocPattern.MatchString(candidate) || rawHTMLUnclosedURI.MatchString(candidate) {
+			return true
+		}
+		for _, match := range rawHTMLAttrPattern.FindAllStringSubmatch(candidate, -1) {
+			attrName := strings.ToLower(match[1])
+			value := match[2]
+			if value == "" {
+				value = match[3]
+			}
+			if value == "" {
+				value = match[4]
+			}
+			if attrName == "srcset" {
+				for _, entry := range strings.Split(value, ",") {
+					if hasDangerousMarkdownScheme(html.UnescapeString(entry), true) {
+						return true
+					}
+				}
+				continue
+			}
+			if hasDangerousMarkdownScheme(html.UnescapeString(value), true) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// normalizeURISchemeCandidate decodes HTML entities and CommonMark ASCII
+// punctuation backslash escapes, removes ASCII control characters (including
+// tabs and newlines that HTML URL parsers ignore inside schemes), and trims
+// leading spaces before lowercasing so obfuscated schemes cannot bypass
+// validation.
+func normalizeURISchemeCandidate(raw string) string {
+	unescaped := html.UnescapeString(raw)
+	var b strings.Builder
+	b.Grow(len(unescaped))
+	for i := 0; i < len(unescaped); i++ {
+		c := unescaped[i]
+		if c == '\\' && i+1 < len(unescaped) && isCommonMarkPunctuation(unescaped[i+1]) {
+			i++
+			c = unescaped[i]
+		}
+		if c <= 0x1f || c == 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return strings.ToLower(strings.TrimSpace(b.String()))
+}
+
+func isCommonMarkPunctuation(b byte) bool {
+	return (b >= '!' && b <= '/') || (b >= ':' && b <= '@') || (b >= '[' && b <= '`') || (b >= '{' && b <= '~')
+}
+
+func hasDangerousMarkdownScheme(raw string, blockData bool) bool {
+	normalized := normalizeURISchemeCandidate(raw)
+	if strings.HasPrefix(normalized, "javascript:") || strings.HasPrefix(normalized, "vbscript:") {
+		return true
+	}
+	return blockData && strings.HasPrefix(normalized, "data:")
 }
 
 func parseImage(uri string) (MarkdownAsset, error) {
@@ -173,6 +266,7 @@ func (p Import) Rewrite(assetIDs map[string]string) ([]byte, error) {
 		if id == "" {
 			return nil, ErrAssetUnresolved
 		}
+		matched := false
 		for offset := 0; ; {
 			index := bytes.Index(p.source[offset:], []byte(uri))
 			if index < 0 {
@@ -182,7 +276,11 @@ func (p Import) Rewrite(assetIDs map[string]string) ([]byte, error) {
 			offset = start + len(uri)
 			if !p.inCode(start) {
 				matches = append(matches, match{start, offset, id})
+				matched = true
 			}
+		}
+		if !matched {
+			return nil, ErrInvalidMarkdown
 		}
 	}
 	slices.SortFunc(matches, func(a, b match) int { return a.start - b.start })
@@ -197,7 +295,22 @@ func (p Import) Rewrite(assetIDs map[string]string) ([]byte, error) {
 		next = m.stop
 	}
 	rewritten.Write(p.source[next:])
-	return rewritten.Bytes(), nil
+	output := rewritten.Bytes()
+	// Verify no embedded data: image survived rewriting (for example via HTML
+	// entities or escapes in a second copy of the same decoded URI).
+	verifyRoot := markdown.Parser().Parse(text.NewReader(output))
+	if err := ast.Walk(verifyRoot, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		if img, ok := n.(*ast.Image); ok && strings.HasPrefix(normalizeURISchemeCandidate(string(img.Destination)), "data:") {
+			return ast.WalkStop, ErrInvalidMarkdown
+		}
+		return ast.WalkContinue, nil
+	}); err != nil {
+		return nil, err
+	}
+	return output, nil
 }
 
 func (p Import) inCode(offset int) bool {
