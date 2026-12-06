@@ -102,37 +102,42 @@ export function BotFmMiniBar({
   return (
     <section
       aria-label={t(m.miniBarLabel)}
-      className="flex h-10 shrink-0 items-center gap-2.5 border-t border-app-border bg-app-surface px-3 text-xs text-app-ink transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) motion-reduce:transition-none"
+      className="flex min-h-11 shrink-0 items-center gap-1.5 border-t border-app-border bg-app-surface px-2.5 py-1 text-xs text-app-ink transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) motion-reduce:transition-none"
       data-bot-fm-status={botFm.audioStatus}
       data-testid="bot-fm-mini-bar"
     >
       <button
         aria-label={botFm.enabled ? t(m.pauseButton) : t(m.playButton)}
-        className="flex size-7 shrink-0 items-center justify-center rounded-full bg-app-action text-app-action-foreground transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) hover:bg-app-action-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+        className="group flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus"
         data-voice-risk="confirm"
         onClick={() => {
           void toggleBotFm();
         }}
         type="button"
       >
-        <Icon
-          className={botFm.enabled ? undefined : "translate-x-px"}
-          icon={botFm.enabled ? PauseIcon : PlayIcon}
-          size={13}
-        />
+        <span
+          aria-hidden="true"
+          className="flex size-8 items-center justify-center rounded-full bg-app-action text-app-action-foreground transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) group-hover:bg-app-action-hover motion-reduce:transition-none"
+        >
+          <Icon
+            className={botFm.enabled ? undefined : "translate-x-px"}
+            icon={botFm.enabled ? PauseIcon : PlayIcon}
+            size={14}
+          />
+        </span>
       </button>
 
       <button
         aria-label={botFm.muted ? t(m.unmuteButton) : t(m.muteButton)}
         aria-pressed={botFm.muted}
-        className="flex size-7 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+        className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-app-muted transition-colors duration-(--app-micro-duration) ease-(--app-ease-spring) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
         data-voice-risk="confirm"
         onClick={toggleBotFmMute}
         type="button"
       >
         <Icon
           icon={botFm.muted ? VolumeMute01Icon : VolumeHighIcon}
-          size={14}
+          size={15}
         />
       </button>
 
@@ -143,7 +148,7 @@ export function BotFmMiniBar({
         </span>
         {botFm.audioStatus === "suspended" ? (
           <button
-            className="inline-flex items-center rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-0.5 text-xs font-medium text-(--app-status-warning-text) transition-colors duration-(--app-micro-duration) hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+            className="inline-flex min-h-8 cursor-pointer items-center rounded-full border border-(--app-status-warning-border) bg-(--app-status-warning-surface) px-2.5 py-1 text-xs font-medium text-(--app-status-warning-text) transition-colors duration-(--app-micro-duration) hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
             data-voice-risk="confirm"
             onClick={() => {
               void resumeSuspendedBotFm();
@@ -159,7 +164,7 @@ export function BotFmMiniBar({
 
       {!isOnBriefingPage ? (
         <Link
-          className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+          className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none md:min-h-8"
           to={briefingHref}
         >
           <span>{t(m.openFullView)}</span>
@@ -170,12 +175,12 @@ export function BotFmMiniBar({
       {!botFm.enabled ? (
         <button
           aria-label={t(m.hideBarButton)}
-          className="flex size-7 shrink-0 items-center justify-center rounded-full text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
+          className="flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-app-muted transition-colors duration-(--app-micro-duration) hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus motion-reduce:transition-none"
           data-voice-close="true"
           onClick={dismissBotFmBar}
           type="button"
         >
-          <Icon icon={Cancel01Icon} size={13} />
+          <Icon icon={Cancel01Icon} size={14} />
         </button>
       ) : null}
     </section>

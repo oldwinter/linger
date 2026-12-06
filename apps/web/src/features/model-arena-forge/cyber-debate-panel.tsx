@@ -354,7 +354,7 @@ export function CyberDebatePanel({
               return (
                 <div
                   className={cn(
-                    "flex max-w-full flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 transition-colors",
+                    "flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border p-1 transition-colors",
                     selected
                       ? "border-app-accent-border bg-app-accent-surface"
                       : "border-border bg-card",
@@ -364,22 +364,24 @@ export function CyberDebatePanel({
                   <button
                     aria-pressed={selected}
                     className={cn(
-                      "min-w-0 text-left text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      "inline-flex min-h-9 min-w-0 cursor-pointer items-center rounded-md px-2 py-1.5 text-left text-xs font-medium transition-colors hover:bg-app-hover/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none md:min-h-8",
                       selected ? "text-app-accent-text" : "text-app-muted",
                     )}
                     data-persona-chip={persona.id}
                     onClick={() => togglePersona(persona.id)}
                     type="button"
                   >
-                    {personaName}
-                    <span className="ml-1 font-normal text-muted-foreground">
-                      ({personaRole})
+                    <span className="min-w-0">
+                      {personaName}
+                      <span className="ml-1 font-normal text-muted-foreground">
+                        ({personaRole})
+                      </span>
                     </span>
                   </button>
                   {selected ? (
                     <select
                       aria-label={`${personaName} ${t(m.debateModelLabel)}`}
-                      className="max-w-full min-w-0 rounded border border-border bg-app-surface px-1.5 py-0.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                      className="min-h-9 max-w-full min-w-0 rounded-md border border-border bg-app-surface px-2 py-1 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 md:min-h-8"
                       disabled={models.length === 0}
                       onChange={(event) =>
                         updatePersonaModel(persona.id, event.target.value)

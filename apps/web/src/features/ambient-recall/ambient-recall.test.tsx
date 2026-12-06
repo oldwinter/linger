@@ -864,4 +864,34 @@ describe("AmbientRecallPage", () => {
       ).not.toBeInTheDocument();
     });
   });
+
+  it("wraps sentinel and recall toggle switches in accessible touch targets and aligns zh-CN My Rules heading", async () => {
+    const { api } = createFakeAmbientRecallApi({
+      sentinelEnabled: true,
+      recallEnabled: true,
+    });
+    renderPage({ api, initialTab: "sentinel" });
+
+    const sentinelSwitches = await screen.findAllByRole("switch");
+    expect(sentinelSwitches.length).toBeGreaterThanOrEqual(6);
+    for (const toggle of sentinelSwitches) {
+      expect(toggle).toHaveClass("h-10", "min-w-11", "md:h-9", "md:min-w-11");
+      expect(toggle).not.toHaveClass("h-5", "w-9");
+    }
+
+    fireEvent.click(screen.getByRole("tab", { name: "Screen Recall" }));
+    const recallSwitch = await screen.findByRole("switch", {
+      name: "Enable Local Screen Recall",
+    });
+    expect(recallSwitch).toHaveClass(
+      "h-10",
+      "min-w-11",
+      "md:h-9",
+      "md:min-w-11",
+    );
+    expect(recallSwitch).not.toHaveClass("h-5", "w-9");
+
+    expect(zhCN.ambientRecall.rulesHeading).toContain(zhCN.settings.myRules);
+    expect(zhCN.ambientRecall.rulesHeading).not.toContain("My Rules");
+  });
 });

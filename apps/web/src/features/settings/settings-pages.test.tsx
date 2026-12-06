@@ -460,10 +460,12 @@ describe("Settings surfaces", () => {
         "min-w-0",
         "flex-nowrap",
         "overflow-x-auto",
+        "scroll-px-6",
         "pb-1",
         "md:flex-col",
         "md:overflow-x-visible",
         "md:overflow-y-auto",
+        "md:scroll-px-0",
         "md:pb-0",
       );
       expect(nav).not.toHaveClass("flex-wrap");
@@ -474,6 +476,38 @@ describe("Settings surfaces", () => {
         block: "nearest",
         inline: "nearest",
       });
+
+      // Horizontal overflow updates edge fade masks smoothly across start, middle, and end scroll positions.
+      let scrollLeftValue = 0;
+      Object.defineProperty(nav, "clientWidth", {
+        configurable: true,
+        get: () => 280,
+      });
+      Object.defineProperty(nav, "scrollWidth", {
+        configurable: true,
+        get: () => 760,
+      });
+      Object.defineProperty(nav, "scrollLeft", {
+        configurable: true,
+        get: () => scrollLeftValue,
+        set: (value: number) => {
+          scrollLeftValue = value;
+        },
+      });
+
+      fireEvent.scroll(nav);
+      expect(nav).toHaveAttribute("data-scroll-fade", "right");
+      expect(nav.className).toContain("max-md:[mask-image:");
+
+      scrollLeftValue = 200;
+      fireEvent.scroll(nav);
+      expect(nav).toHaveAttribute("data-scroll-fade", "both");
+      expect(nav.className).toContain("max-md:[mask-image:");
+
+      scrollLeftValue = 480;
+      fireEvent.scroll(nav);
+      expect(nav).toHaveAttribute("data-scroll-fade", "left");
+      expect(nav.className).toContain("max-md:[mask-image:");
     } finally {
       scrollIntoView.mockRestore();
     }

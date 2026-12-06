@@ -33,6 +33,7 @@ import { useTranslation } from "@/i18n/use-translation";
 import { cn } from "@/lib/cn";
 
 import { ambientRecallStrings as m } from "./ambient-recall.messages";
+import { AmbientToggleSwitch } from "./ambient-toggle-switch";
 import type { AmbientRecallApi } from "./api";
 import {
   useAddSentinelRule,
@@ -58,47 +59,6 @@ export interface AmbientSentinelPanelProps {
     trigger: SentinelTriggerRecord,
     action: SentinelDecisionAction,
   ) => void | Promise<void>;
-}
-
-interface SwitchControlProps {
-  readonly checked: boolean;
-  readonly disabled?: boolean;
-  readonly label: string;
-  readonly onCheckedChange: (checked: boolean) => void;
-}
-
-function ToggleSwitch({
-  checked,
-  disabled = false,
-  label,
-  onCheckedChange,
-}: SwitchControlProps) {
-  return (
-    <button
-      aria-checked={checked}
-      aria-label={label}
-      className={cn(
-        "relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 motion-reduce:transition-none",
-        checked
-          ? "border-transparent bg-primary"
-          : "border-border-hover bg-muted",
-      )}
-      disabled={disabled}
-      onClick={() => onCheckedChange(!checked)}
-      role="switch"
-      type="button"
-    >
-      <span
-        aria-hidden="true"
-        className={cn(
-          "inline-block size-3.5 rounded-full shadow-sm transition-transform duration-150 motion-reduce:transition-none",
-          checked
-            ? "translate-x-4 bg-primary-foreground"
-            : "translate-x-0.5 bg-foreground/75",
-        )}
-      />
-    </button>
-  );
 }
 
 function sourceIcon(source: SentinelSourceKind): IconSvgElement {
@@ -332,7 +292,7 @@ export function AmbientSentinelPanel({
                 {paused ? t(m.sentinelResume) : t(m.sentinelPause)}
               </Button>
             ) : null}
-            <ToggleSwitch
+            <AmbientToggleSwitch
               checked={config.enabled}
               disabled={updateConfig.isPending}
               label={t(m.sentinelMasterLabel)}
@@ -419,7 +379,7 @@ export function AmbientSentinelPanel({
             key={row.key}
           >
             <SettingsRowText description={row.description} title={row.title} />
-            <ToggleSwitch
+            <AmbientToggleSwitch
               checked={config.sources[row.key]}
               disabled={!config.enabled || updateConfig.isPending}
               label={row.title}
@@ -520,8 +480,8 @@ export function AmbientSentinelPanel({
                       ) : null}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
-                      <ToggleSwitch
+                    <div className="flex shrink-0 items-center gap-2.5">
+                      <AmbientToggleSwitch
                         checked={rule.enabled}
                         disabled={toggleRule.isPending}
                         label={t(m.ruleToggleLabel, { name: rule.name })}
