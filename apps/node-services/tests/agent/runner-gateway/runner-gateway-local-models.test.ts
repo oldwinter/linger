@@ -241,6 +241,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -279,6 +280,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -316,6 +318,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -353,6 +356,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -389,6 +393,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -425,6 +430,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -461,6 +467,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -496,6 +503,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -530,6 +538,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -564,6 +573,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -597,6 +607,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -630,6 +641,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -662,6 +674,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     [
@@ -694,6 +707,7 @@ describe("Runner Gateway local models", () => {
         "quota_limit_metadata",
         "local_models_forward_compat",
         "local_speech_forward_compat",
+        "windows_git_bash",
       ],
     ],
     ["0.51.0", undefined],
