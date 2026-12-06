@@ -87,12 +87,16 @@ afterEach(async () => {
 // Each test needs the Daemon binary and the TeamHub CLI at its own path, since
 // the Daemon finds the CLI beside its binary. Build both once per file run from
 // the current sources and copy them per test; nothing is reused across runs.
+let buildRoot: string | undefined;
 let builds: Promise<{ daemon: string; cli: string }> | undefined;
 
 afterAll(async () => {
-  const built = await builds?.catch(() => undefined);
-  if (built)
-    await rm(path.dirname(built.daemon), { recursive: true, force: true });
+  await builds?.catch(() => undefined);
+  if (buildRoot) {
+    const root = buildRoot;
+    buildRoot = undefined;
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 const buildOnce = (): Promise<{ daemon: string; cli: string }> =>
@@ -100,14 +104,16 @@ const buildOnce = (): Promise<{ daemon: string; cli: string }> =>
     const root = await mkdtemp(
       path.join(os.tmpdir(), "linger-go-daemon-build-"),
     );
+    buildRoot = root;
     const daemon = path.join(root, "linger-computer-daemon");
     const cli = path.join(root, "cli");
-    await Promise.all([
+    const results = await Promise.allSettled([
       execFileAsync(
         "go",
         ["build", "-trimpath", "-o", daemon, "./cmd/linger-computer-daemon"],
         {
           cwd: path.resolve(process.cwd(), "../computer/local-daemon"),
+          env: { ...process.env, CGO_ENABLED: "0" },
           timeout: 60_000,
         },
       ),
@@ -121,6 +127,10 @@ const buildOnce = (): Promise<{ daemon: string; cli: string }> =>
         { timeout: 15_000 },
       ),
     ]);
+    const failed = results.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
+    );
+    if (failed) throw failed.reason;
     return { daemon, cli };
   })());
 

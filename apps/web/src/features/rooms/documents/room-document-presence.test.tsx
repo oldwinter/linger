@@ -254,6 +254,38 @@ describe("Room Document presence", () => {
     renderer.destroy();
     cursor.remove();
   });
+
+  it("prunes detached orphan cursors replaced for the same actor so setNames skips them", () => {
+    const renderer = createRoomDocumentCursorRenderer();
+    const detachedSpies: Array<ReturnType<typeof vi.spyOn>> = [];
+    let latestCursor!: HTMLElement;
+
+    for (let index = 0; index < 20; index += 1) {
+      const cursor = renderer.renderCursor({
+        actorId: "actor-bob",
+        color: "#b45309",
+      });
+      document.body.append(cursor);
+      if (index < 19) {
+        cursor.remove();
+        detachedSpies.push(vi.spyOn(cursor, "querySelector"));
+      } else {
+        latestCursor = cursor;
+      }
+    }
+
+    renderer.setNames(new Map([["actor-bob", "Bob Updated"]]));
+
+    for (const spy of detachedSpies) {
+      expect(spy).not.toHaveBeenCalled();
+    }
+    expect(
+      latestCursor.querySelector(".bn-collaboration-cursor__label"),
+    ).toHaveAttribute("data-collaborator-name", "Bob Updated");
+
+    renderer.destroy();
+    latestCursor.remove();
+  });
 });
 
 function roomMember(id: string, displayName: string): TeamHubRoomMember {

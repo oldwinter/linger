@@ -17,6 +17,7 @@ import { useDocumentCardMetadata } from "../files/use-document-card-metadata";
 import {
   hasAgentStreamingStatusDockEntries,
   type MessageTimelineBottomClearance,
+  type RuntimeTimelineViewCache,
 } from "./message-timeline";
 import type { MessageSkillOption } from "./message-composer-references";
 import type { VoiceLiveLine } from "./voice-mode/live/voice-live-arbiter";
@@ -50,6 +51,9 @@ import { useRoomReadBoundary } from "./use-room-read-boundary";
 import type { RoomChatData } from "./use-room-chat-data";
 
 const EMPTY_LIVE_REPLY_IDS: ReadonlySet<string> = new Set();
+const EMPTY_ROOM_DOCUMENTS: TeamHubDocument[] = [];
+const EMPTY_TENANT_AGENTS: TeamHubTenantAgent[] = [];
+const EMPTY_SKILL_MANIFESTS: TeamHubSkillManifest[] = [];
 // Matches TeamHub's 60s post-close acceptance window for live-worker reply
 // persistence retries so late-arriving spoken replies are still recognized.
 const POST_CLOSE_LIVE_REPLY_WINDOW_MS = 60_000;
@@ -109,7 +113,10 @@ export function useRoomChatConversationState({
     pages: onboarding.pages,
   });
   const firstMessageId = orderedMessages[0]?.id;
-  const draftScope = { accountId: identity.account.id, roomId, tenantId };
+  const draftScope = useMemo(
+    () => ({ accountId: identity.account.id, roomId, tenantId }),
+    [identity.account.id, roomId, tenantId],
+  );
   const initialDraft = readRoomComposerDraft(draftScope);
   const currentActorId = identity.actors.find(
     (actor) => actor.tenant_id === tenantId,
@@ -124,16 +131,16 @@ export function useRoomChatConversationState({
   const documentMetadata = useDocumentCardMetadata(
     client,
     tenantId,
-    roomDocuments.data?.items ?? [],
+    roomDocuments.data?.items ?? EMPTY_ROOM_DOCUMENTS,
     interactionMessages,
     { documentsPending: roomDocuments.isPending },
   );
   const { documentOptions, documentTitles, skillOptions } =
     useRoomComposerOptions(
       composerDocuments,
-      agentDirectory.data?.items ?? [],
+      agentDirectory.data?.items ?? EMPTY_TENANT_AGENTS,
       members.items,
-      skillManifests.data ?? [],
+      skillManifests.data ?? EMPTY_SKILL_MANIFESTS,
       tenantId,
     );
   const interactions = useRoomMessageInteractions({
@@ -173,15 +180,51 @@ export function useRoomChatConversationState({
   });
   const t = useT();
   const { agentStreaming, delivery } = conversation;
+  const [dockRuntimeViewCache] = useState<RuntimeTimelineViewCache>(
+    () => new Map(),
+  );
   // Paced setup is local to this Direct Room's one Agent; the Dock shows it
   // only while that Agent has no Run status.
-  const dock = onboarding.typingAgent
-    ? { ...conversation.dock, typingAgent: onboarding.typingAgent }
-    : conversation.dock;
-  const dockVisible = hasAgentStreamingStatusDockEntries({
-    ...dock,
-    t,
-  });
+  const dock = useMemo(
+    () => ({
+      ...conversation.dock,
+      cache: dockRuntimeViewCache,
+      ...(onboarding.typingAgent
+        ? { typingAgent: onboarding.typingAgent }
+        : {}),
+    }),
+    [conversation.dock, dockRuntimeViewCache, onboarding.typingAgent],
+  );
+  const {
+    agentRuntimeUpdatedAtByActorId: dockAgentRuntimeUpdatedAtByActorId,
+    runStatuses: dockRunStatuses,
+    runtimePresentationEventsByRunStatusId:
+      dockRuntimePresentationEventsByRunStatusId,
+    typingAgent: dockTypingAgent,
+    waitingDecisionSince: dockWaitingDecisionSince,
+  } = dock;
+  const dockVisible = useMemo(
+    () =>
+      hasAgentStreamingStatusDockEntries({
+        agentRuntimeUpdatedAtByActorId: dockAgentRuntimeUpdatedAtByActorId,
+        cache: dockRuntimeViewCache,
+        runStatuses: dockRunStatuses,
+        runtimePresentationEventsByRunStatusId:
+          dockRuntimePresentationEventsByRunStatusId,
+        t,
+        typingAgent: dockTypingAgent,
+        waitingDecisionSince: dockWaitingDecisionSince,
+      }),
+    [
+      dockAgentRuntimeUpdatedAtByActorId,
+      dockRunStatuses,
+      dockRuntimePresentationEventsByRunStatusId,
+      dockRuntimeViewCache,
+      dockTypingAgent,
+      dockWaitingDecisionSince,
+      t,
+    ],
+  );
   const backgroundTasks = useRoomBackgroundTasks({
     client,
     enabled: room.participation !== "left",

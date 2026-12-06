@@ -11,7 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,6 +65,133 @@ func (c *blockingDetectConn) waitUntilBlocked(t *testing.T, blockedFor, timeout 
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("server Write did not block for %s within %s", blockedFor, timeout)
+}
+
+// stalledWriteConn wraps a real accepted TCP connection. Before armStall is
+// called, writes pass through to the underlying socket so HTTP response headers
+// and the initial SSE handshake flush normally. Once armed, Write simulates a
+// full kernel send buffer by blocking until SetWriteDeadline expires (or Close
+// is called) and returning os.ErrDeadlineExceeded, proving that sseWriter sets
+// and surfaces the real net/http ResponseController deadline without racing
+// OS-dependent loopback TCP buffer sizes or broker overflow.
+type stalledWriteConn struct {
+	net.Conn
+	mu             sync.Mutex
+	stalled        bool
+	writeDeadline  time.Time
+	deadlineUpdate chan struct{}
+	closed         chan struct{}
+	closeOnce      sync.Once
+	timeoutCount   atomic.Int32
+}
+
+func newStalledWriteConn(conn net.Conn) *stalledWriteConn {
+	return &stalledWriteConn{
+		Conn:           conn,
+		deadlineUpdate: make(chan struct{}, 1),
+		closed:         make(chan struct{}),
+	}
+}
+
+func (c *stalledWriteConn) armStall() {
+	c.mu.Lock()
+	c.stalled = true
+	c.mu.Unlock()
+}
+
+func (c *stalledWriteConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	c.mu.Unlock()
+	select {
+	case c.deadlineUpdate <- struct{}{}:
+	default:
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *stalledWriteConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	c.mu.Unlock()
+	select {
+	case c.deadlineUpdate <- struct{}{}:
+	default:
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *stalledWriteConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+func (c *stalledWriteConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	stalled := c.stalled
+	c.mu.Unlock()
+	if !stalled {
+		return c.Conn.Write(p)
+	}
+	for {
+		c.mu.Lock()
+		deadline := c.writeDeadline
+		c.mu.Unlock()
+
+		if !deadline.IsZero() {
+			wait := time.Until(deadline)
+			if wait <= 0 {
+				c.timeoutCount.Add(1)
+				return 0, &net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+				c.timeoutCount.Add(1)
+				return 0, &net.OpError{Op: "write", Net: "tcp", Err: os.ErrDeadlineExceeded}
+			case <-c.deadlineUpdate:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+			case <-c.closed:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return 0, net.ErrClosed
+			}
+		} else {
+			select {
+			case <-c.deadlineUpdate:
+			case <-c.closed:
+				return 0, net.ErrClosed
+			}
+		}
+	}
+}
+
+// stalledWriteListener wraps accepted connections in stalledWriteConn and
+// reports each accepted server connection to onAccept.
+type stalledWriteListener struct {
+	net.Listener
+	onAccept func(*stalledWriteConn)
+}
+
+func (l *stalledWriteListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	wrapped := newStalledWriteConn(conn)
+	if l.onAccept != nil {
+		l.onAccept(wrapped)
+	}
+	return wrapped, nil
 }
 
 // smallBufferListener shrinks TCP send buffers on accepted sockets so
@@ -147,21 +274,19 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 					c.Set(contractParamsKey, httpapi.StreamEventsParams{})
 					application.streamEvents(c)
 				})
-				pad := strings.Repeat("d", 16*1024)
 				return "/v0/events", func(stop <-chan struct{}) {
+					ticker := time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
 					for i := 0; ; i++ {
+						application.broker.Publish(realtime.Event{
+							Topic:      "tenant:tenant_a",
+							Kind:       "invalidate.document",
+							ResourceID: fmt.Sprintf("doc_%d", i),
+						})
 						select {
 						case <-stop:
 							return
-						default:
-							application.broker.Publish(realtime.Event{
-								Topic:      "tenant:tenant_a",
-								Kind:       "invalidate.document",
-								ResourceID: fmt.Sprintf("doc_%d_%s", i, pad),
-							})
-							if i%8 == 0 {
-								time.Sleep(time.Millisecond)
-							}
+						case <-ticker.C:
 						}
 					}
 				}
@@ -174,21 +299,19 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 					defer close(handlerDone)
 					application.streamAgentWakes(c)
 				})
-				pad := strings.Repeat("c", 16*1024)
 				return "/v0/agent-runtime/wakes", func(stop <-chan struct{}) {
+					ticker := time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
 					for i := 0; ; i++ {
+						application.broker.Publish(realtime.Event{
+							Topic:      realtime.AgentInboxWakeTopic,
+							Kind:       realtime.RunQueuedKind,
+							ContextKey: fmt.Sprintf("ctx_%d", i),
+						})
 						select {
 						case <-stop:
 							return
-						default:
-							application.broker.Publish(realtime.Event{
-								Topic:      realtime.AgentInboxWakeTopic,
-								Kind:       realtime.RunQueuedKind,
-								ContextKey: fmt.Sprintf("ctx_%d_%s", i, pad),
-							})
-							if i%8 == 0 {
-								time.Sleep(time.Millisecond)
-							}
+						case <-ticker.C:
 						}
 					}
 				}
@@ -197,9 +320,6 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 		{
 			name: "voice_live_task_events",
 			setup: func(t *testing.T, application *App, engine *gin.Engine, handlerDone chan struct{}) (string, func(<-chan struct{})) {
-				// Use a deep queue so the stalled TCP write deadline—not broker
-				// overflow—terminates the stream.
-				application.broker = realtime.NewBroker(262144)
 				application.liveReplyRoomGetter = func(context.Context, string) (string, error) {
 					return "room_voice_stalled", nil
 				}
@@ -208,19 +328,21 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 					application.streamVoiceLiveTaskEvents(c)
 				})
 				return "/voice/vs_1/live-events", func(stop <-chan struct{}) {
-					for i := 0; ; i++ {
+					// Pace publishes well below broker queue capacity (64) so
+					// the stalled TCP write deadline—never broker overflow—
+					// terminates the stream.
+					ticker := time.NewTicker(10 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						application.broker.Publish(realtime.Event{
+							Topic:      "voicetasks:room_voice_stalled",
+							Kind:       "voice.tasks.changed",
+							ResourceID: "task_1",
+						})
 						select {
 						case <-stop:
 							return
-						default:
-							application.broker.Publish(realtime.Event{
-								Topic:      "voicetasks:room_voice_stalled",
-								Kind:       "voice.tasks.changed",
-								ResourceID: "task_1",
-							})
-							if i%1024 == 0 {
-								runtime.Gosched()
-							}
+						case <-ticker.C:
 						}
 					}
 				}
@@ -243,14 +365,8 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 						Owner:       agentruntimestate.LocalComputerOwner{TenantID: "tenant_tel", OwnerActorID: "actor_tel"},
 					}, nil
 				}
-				// Emit ~16 KiB telemetry frames rapidly so the kernel TCP buffer
-				// fills in milliseconds.
-				models := make([]nodeservicesinternal.SystemTelemetryLoadedModel, 64)
-				for i := range models {
-					models[i] = nodeservicesinternal.SystemTelemetryLoadedModel{
-						Id:   fmt.Sprintf("model-%02d", i),
-						Name: fmt.Sprintf("model-%02d-%s", i, strings.Repeat("m", 180)),
-					}
+				models := []nodeservicesinternal.SystemTelemetryLoadedModel{
+					{Id: "model-00", Name: "model-00"},
 				}
 				application.localComputers = &fakeSystemTelemetryManagement{
 					snapshot: nodeservicesinternal.SystemTelemetrySnapshot{
@@ -277,7 +393,7 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 						},
 					},
 				}
-				application.systemTelemetryIntervalOverride = time.Millisecond
+				application.systemTelemetryIntervalOverride = 5 * time.Millisecond
 				engine.GET("/v0/tenants/:tenantId/computers/:computerId/system-telemetry/stream", func(c *gin.Context) {
 					defer close(handlerDone)
 					c.Set(principalKey, p)
@@ -315,7 +431,16 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 			if err != nil {
 				t.Fatalf("listen: %v", err)
 			}
-			listener := &smallBufferListener{Listener: rawListener, sendBufBytes: 4096}
+			acceptedCh := make(chan *stalledWriteConn, 1)
+			listener := &stalledWriteListener{
+				Listener: rawListener,
+				onAccept: func(conn *stalledWriteConn) {
+					select {
+					case acceptedCh <- conn:
+					default:
+					}
+				},
+			}
 			server := &http.Server{Handler: compressResponses(engine)}
 			serveErr := make(chan error, 1)
 			go func() { serveErr <- server.Serve(listener) }()
@@ -324,16 +449,14 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 				<-serveErr
 			}()
 
-			// Connect raw TCP client, shrink receive buffer, read HTTP response
-			// headers only, and stop reading completely while keeping socket open.
+			// Connect raw TCP client, read HTTP response headers only, then
+			// stall all subsequent server socket writes until their deadline
+			// expires while keeping the client TCP socket open.
 			conn, err := net.DialTimeout("tcp", listener.Addr().String(), 2*time.Second)
 			if err != nil {
 				t.Fatalf("dial: %v", err)
 			}
 			defer func() { _ = conn.Close() }()
-			if tcp, ok := conn.(*net.TCPConn); ok {
-				_ = tcp.SetReadBuffer(4096)
-			}
 			reqText := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n", path, listener.Addr().String())
 			if _, err := io.WriteString(conn, reqText); err != nil {
 				t.Fatalf("write request: %v", err)
@@ -342,6 +465,8 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 			if !strings.HasPrefix(headers, "HTTP/1.1 200 OK") {
 				t.Fatalf("unexpected HTTP headers: %q", headers)
 			}
+			serverConn := <-acceptedCh
+			serverConn.armStall()
 
 			stopPump := make(chan struct{})
 			pumpDone := make(chan struct{})
@@ -362,6 +487,9 @@ func TestSSEWriteDeadlineExitsAndShutdownSucceedsOnStalledClient(t *testing.T) {
 			close(stopPump)
 			<-pumpDone
 
+			if timeouts := serverConn.timeoutCount.Load(); timeouts < 1 {
+				t.Fatalf("SSE handler %s exited without hitting net.Conn write deadline (timeouts=%d, elapsed=%s)", tc.name, timeouts, elapsed)
+			}
 			if elapsed < writeTimeout/2 {
 				t.Fatalf("SSE handler %s exited too early (%s < %s), expected write deadline to fire", tc.name, elapsed, writeTimeout/2)
 			}

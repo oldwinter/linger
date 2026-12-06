@@ -1,7 +1,7 @@
 .PHONY: contracts-generate contracts-verify computer-release-local source-archive source-dependencies
 .PHONY: check-teamhub-cli check-installer check-desktop check-chrome-extension
 .PHONY: check check-planned check-heavy-lane check-web check-web-static check-web-tests
-.PHONY: check-computer check-computer-go check-computer-release check-node-services check-voice-runtime
+.PHONY: check-computer check-computer-go check-computer-release check-node-services check-node-services-static check-node-services-tests check-voice-runtime
 .PHONY: check-teamhub check-teamhub-tooling check-teamhub-integration
 .PHONY: check-teamhub-integration-process check-teamhub-integration-migrations
 .PHONY: check-contracts check-packages check-scripts check-scripts-fast check-scripts-heavy check-docs check-repository check-repository-gate
@@ -107,8 +107,24 @@ check-web-static:
 check-web-tests:
 	$(WEB_TESTS)$(if $(SHARD), --shard=$(SHARD))
 
+NODE_SERVICES_TYPES = pnpm --filter @linger/node-services typecheck
+NODE_SERVICES_LINT = pnpm --filter @linger/node-services lint
+NODE_SERVICES_TESTS = pnpm --filter @linger/node-services test
+NODE_SERVICES_BUILD = pnpm --filter @linger/node-services build
+
 check-node-services:
 	pnpm --filter @linger/node-services check
+
+# CI runs these as separate jobs (tests in shards, e.g. SHARD=2/2);
+# check-node-services stays the local entry point.
+check-node-services-static:
+	pnpm exec concurrently --success all --names types,lint \
+		"$(NODE_SERVICES_TYPES)" \
+		"$(NODE_SERVICES_LINT)"
+	$(NODE_SERVICES_BUILD)
+
+check-node-services-tests:
+	$(NODE_SERVICES_TESTS)$(if $(SHARD), --shard=$(SHARD))
 
 check-computer:
 	pnpm --filter @linger/computer typecheck

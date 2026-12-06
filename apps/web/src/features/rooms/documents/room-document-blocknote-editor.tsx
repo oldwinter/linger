@@ -32,6 +32,7 @@ import {
 import { useNavigate } from "react-router";
 
 import { teamHubData } from "@/features/teamhub/teamhub-api";
+import { documentHeadingsEqual } from "@/components/document-headings";
 import { translate } from "@/i18n/language";
 import { useT, useTranslation } from "@/i18n/use-translation";
 import type { TeamHubClient } from "@/features/teamhub/teamhub-client";
@@ -408,6 +409,7 @@ export function RoomDocumentBlockNoteEditor({
   });
   const textCountTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textCountedAtRef = useRef(0);
+  const lastReportedHeadingsRef = useRef<RoomDocumentHeading[] | null>(null);
   const updateTextCount = useCallback((target: RoomDocumentEditor) => {
     textCountedAtRef.current = Date.now();
     setTextCount(
@@ -447,6 +449,7 @@ export function RoomDocumentBlockNoteEditor({
   useLayoutEffect(() => {
     editorRef.current = editor;
     if (surfaceEditorRef) surfaceEditorRef.current = editor;
+    lastReportedHeadingsRef.current = null;
     setIsEmptyDocument(roomDocumentBlocksAreEmpty(editor.document));
     // The mount count is not a typing update, so it leaves the throttle window
     // open and the first edit after opening still counts at once.
@@ -573,8 +576,8 @@ export function RoomDocumentBlockNoteEditor({
             roomDocumentBlocksAreEmpty(changedEditor.document),
           );
           scheduleTextCount(changedEditor);
-          onHeadingsChange?.(
-            extractDocumentHeadings(
+          if (onHeadingsChange) {
+            const nextHeadings = extractDocumentHeadings(
               changedEditor.document,
               knowledgeTitle === undefined
                 ? undefined
@@ -582,8 +585,18 @@ export function RoomDocumentBlockNoteEditor({
                     changedEditor.document,
                     knowledgeTitle,
                   ),
-            ),
-          );
+            );
+            if (
+              lastReportedHeadingsRef.current === null ||
+              !documentHeadingsEqual(
+                lastReportedHeadingsRef.current,
+                nextHeadings,
+              )
+            ) {
+              lastReportedHeadingsRef.current = nextHeadings;
+              onHeadingsChange(nextHeadings);
+            }
+          }
         }}
         slashMenu={false}
         theme={resolvedTheme}

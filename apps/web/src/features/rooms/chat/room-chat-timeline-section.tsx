@@ -1,4 +1,10 @@
-import { type ComponentProps, useEffect, useMemo, useState } from "react";
+import {
+  type ComponentProps,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from "react";
 
 import { isRunWorking } from "@/features/teamhub/run-status";
 import type { TeamHubWorkItem } from "@/features/teamhub/teamhub-types";
@@ -138,6 +144,98 @@ export function RoomChatTimelineSection({
     (directRoomWorkItems.active.length > 0 ||
       directRoomWorkItems.recentlyCompleted.length > 0),
   );
+  const mentionableActorIds = useMemo(
+    () => new Set(mentionOptions.map((actor) => actor.id)),
+    [mentionOptions],
+  );
+  const memberActorIds = useMemo(
+    () => new Set(members.items.map((member) => member.actor.id)),
+    [members.items],
+  );
+  const selectedContextMessageIds = useMemo(
+    () =>
+      new Set(
+        interactions.selectedContextMessages.map((message) => message.id),
+      ),
+    [interactions.selectedContextMessages],
+  );
+  const onOpenAgentActivity = useCallback(
+    (actorId: string, runStatusId?: string, runId?: string) => {
+      const actor = actorItems.find((candidate) => candidate.id === actorId);
+      if (actor) {
+        if (runStatusId) navigation.openLiveActivity(actor, runStatusId, runId);
+        else navigation.openAgentActivity(actor);
+      }
+    },
+    [actorItems, navigation],
+  );
+  const onEarlierConversation = useMemo(
+    () =>
+      asOf === undefined && earlierEnd !== undefined
+        ? () => setAsOf(earlierEnd)
+        : undefined,
+    [asOf, earlierEnd],
+  );
+  const { recordTimelineScroll, scrollToLatest } = timeline;
+  const { loadOlderNearTop } = actions;
+  const onJumpToLatest = useCallback(() => {
+    setAsOf(undefined);
+    scrollToLatest();
+  }, [scrollToLatest]);
+  const { composerRef, holdReply } = interactions;
+  const { cancelMessage } = delivery;
+  const onRestoreToDraft = useCallback(
+    async (clientId: string) => {
+      const pending = conversation.pendingMessages.find(
+        (item) => item.clientId === clientId,
+      );
+      if (!pending || !composerRef.current) return;
+      composerRef.current.restoreDraft({
+        body: pending.body,
+        mentions: pending.mentions,
+      });
+      if (pending.contextMessages.length) {
+        holdReply(pending.contextMessages[0]!);
+      }
+      await cancelMessage(clientId);
+    },
+    [cancelMessage, composerRef, conversation.pendingMessages, holdReply],
+  );
+  const viewportOnScroll = useCallback(
+    (event: Parameters<NonNullable<ComponentProps<"div">["onScroll"]>>[0]) => {
+      recordTimelineScroll(event.currentTarget);
+      loadOlderNearTop(event.currentTarget);
+    },
+    [loadOlderNearTop, recordTimelineScroll],
+  );
+  const {
+    data: linkedMessageData,
+    isError: linkedMessageIsError,
+    refetch: refetchLinkedMessage,
+  } = linkedMessage;
+  const linkedSource = useMemo(() => {
+    if (!linkedMessageId || linkedInTimeline) return undefined;
+    if (linkedMessageIsError) {
+      return {
+        kind: "error" as const,
+        retry: () => void refetchLinkedMessage(),
+      };
+    }
+    if (linkedMessageData && linkedPresentedMessage) {
+      return {
+        kind: "ready" as const,
+        message: linkedPresentedMessage,
+      };
+    }
+    return { kind: "loading" as const };
+  }, [
+    linkedInTimeline,
+    linkedMessageData,
+    linkedMessageId,
+    linkedMessageIsError,
+    linkedPresentedMessage,
+    refetchLinkedMessage,
+  ]);
   const showDirectActiveBar = Boolean(
     directAgentPeer &&
     hasVisibleConversation &&
@@ -179,15 +277,8 @@ export function RoomChatTimelineSection({
             />
           ) : undefined
         }
-        onEarlierConversation={
-          asOf === undefined && earlierEnd !== undefined
-            ? () => setAsOf(earlierEnd)
-            : undefined
-        }
-        onJumpToLatest={() => {
-          setAsOf(undefined);
-          timeline.scrollToLatest();
-        }}
+        onEarlierConversation={onEarlierConversation}
+        onJumpToLatest={onJumpToLatest}
         actorDisplayNames={actions.actorDisplayNames}
         canLoadOlder={messages.hasNextPage}
         currentActorId={currentActorId}
@@ -195,21 +286,7 @@ export function RoomChatTimelineSection({
         documentMetadata={documentMetadata}
         initialScrollReady={timeline.initialScrollReady}
         loadingOlder={messages.isFetchingNextPage}
-        linkedSource={
-          linkedMessageId && !linkedInTimeline
-            ? linkedMessage.isError
-              ? {
-                  kind: "error",
-                  retry: () => void linkedMessage.refetch(),
-                }
-              : linkedMessage.data
-                ? {
-                    kind: "ready",
-                    message: linkedPresentedMessage!,
-                  }
-                : { kind: "loading" }
-            : undefined
-        }
+        linkedSource={linkedSource}
         messages={visibleMessages}
         messagesArriving={onboarding.messagesHeld}
         settledLiveReplyMessageIds={settledLiveReplyMessageIds}
@@ -223,8 +300,8 @@ export function RoomChatTimelineSection({
         scopeKey={dock.scopeKey}
         terminalNotice={terminalNotice}
         waitingDecisionSince={dock.waitingDecisionSince}
-        mentionableActorIds={new Set(mentionOptions.map((actor) => actor.id))}
-        memberActorIds={new Set(members.items.map((member) => member.actor.id))}
+        mentionableActorIds={mentionableActorIds}
+        memberActorIds={memberActorIds}
         onCancel={delivery.cancelMessage}
         onCardDecision={actions.timelineActions.onCardDecision}
         onCloseLinkedSource={navigation.closeLinkedMessage}
@@ -243,16 +320,7 @@ export function RoomChatTimelineSection({
         onOpenMessageFile={navigation.openMessageFile}
         onOpenArtifact={navigation.previewArtifact}
         onOpenProfile={actions.openActorProfile}
-        onOpenAgentActivity={(actorId, runStatusId, runId) => {
-          const actor = actorItems.find(
-            (candidate) => candidate.id === actorId,
-          );
-          if (actor) {
-            if (runStatusId)
-              navigation.openLiveActivity(actor, runStatusId, runId);
-            else navigation.openAgentActivity(actor);
-          }
-        }}
+        onOpenAgentActivity={onOpenAgentActivity}
         onOpenDirectChat={actions.openDirectChat}
         onOpenUrl={actions.timelineActions.onOpenUrl}
         onOpenThread={navigation.openThread}
@@ -264,28 +332,11 @@ export function RoomChatTimelineSection({
             ? undefined
             : interactions.stageQuoteReply
         }
-        onRestoreToDraft={async (clientId) => {
-          const pending = conversation.pendingMessages.find(
-            (item) => item.clientId === clientId,
-          );
-          if (!pending || !interactions.composerRef.current) return;
-          interactions.composerRef.current.restoreDraft({
-            body: pending.body,
-            mentions: pending.mentions,
-          });
-          if (pending.contextMessages.length) {
-            interactions.holdReply(pending.contextMessages[0]!);
-          }
-          await delivery.cancelMessage(clientId);
-        }}
+        onRestoreToDraft={onRestoreToDraft}
         onRetry={delivery.retryMessage}
         pendingMessages={conversation.pendingMessages}
         presentations={actions.resolvedPresentations}
-        selectedContextMessageIds={
-          new Set(
-            interactions.selectedContextMessages.map((message) => message.id),
-          )
-        }
+        selectedContextMessageIds={selectedContextMessageIds}
         tenantId={tenantId}
         workspaceAgentIds={actions.workspaceAgentIds}
         focusedMessageId={linkedInTimeline ? linkedMessageId : undefined}
@@ -300,10 +351,7 @@ export function RoomChatTimelineSection({
         }
         unreadDividerIndex={unreadDividerIndex}
         unreadDividerRef={timeline.unreadDividerRef}
-        viewportOnScroll={(event) => {
-          timeline.recordTimelineScroll(event.currentTarget);
-          actions.loadOlderNearTop(event.currentTarget);
-        }}
+        viewportOnScroll={viewportOnScroll}
         viewportRef={timeline.timelineRef}
       />
       <DirectRoomWorkItemInspector

@@ -1,4 +1,5 @@
 import { SidebarLeftIcon } from "@hugeicons/core-free-icons";
+import { useCallback, useMemo } from "react";
 import { Link, Navigate, useParams, useSearchParams } from "react-router";
 import { ReadOnlyBlockNoteDocumentLoader } from "@/components/read-only-blocknote-document-loader";
 import { Button, buttonClassName } from "@/components/ui/button";
@@ -37,8 +38,13 @@ export function WikiPreviewPage() {
   const refresh = usePersonalWikiRefresh(tenantId);
   const documents = useWikiDocuments(tenantId);
   const key = wikiPageKey(path);
-  const page = wikiPreviewPages(refresh.preview).find(
-    (item) => item.key === key,
+  const previewPages = useMemo(
+    () => wikiPreviewPages(refresh.preview),
+    [refresh.preview],
+  );
+  const page = useMemo(
+    () => previewPages.find((item) => item.key === key),
+    [key, previewPages],
   );
   // The preview already names the page, so recording the open needs no request.
   useRecordRecentWikiPage(
@@ -51,26 +57,42 @@ export function WikiPreviewPage() {
         }
       : undefined,
   );
-  const published = documents.data?.pages
-    .flatMap((item) => item.items)
-    .find((document) => wikiPageKey(wikiPagePath(document)) === key);
-  const documentsByKey = new Map(
-    (documents.data?.pages.flatMap((item) => item.items) ?? []).map(
-      (document) => [wikiPageKey(wikiPagePath(document)), document.id],
-    ),
+  const published = useMemo(
+    () =>
+      documents.data?.pages
+        .flatMap((item) => item.items)
+        .find((document) => wikiPageKey(wikiPagePath(document)) === key),
+    [documents.data, key],
   );
-  const previewKeys = new Set(
-    wikiPreviewPages(refresh.preview).map((item) => item.key),
+  const documentsByKey = useMemo(
+    () =>
+      new Map(
+        (documents.data?.pages.flatMap((item) => item.items) ?? []).map(
+          (document) => [wikiPageKey(wikiPagePath(document)), document.id],
+        ),
+      ),
+    [documents.data],
   );
-  const resolveLink = (reference: string) => {
-    const target = resolveWikiPageReference(reference, path);
-    if (!target) return null;
-    const targetKey = wikiPageKey(target.pageKey);
-    if (previewKeys.has(targetKey))
-      return wikiPreviewPath(tenantId, target.pageKey);
-    const id = documentsByKey.get(targetKey);
-    return id ? `${wikiDocumentPath(tenantId, id)}${target.hash}` : null;
-  };
+  const previewKeysSignature = previewPages
+    .map((item) => item.key)
+    .sort()
+    .join("\0");
+  const previewKeys = useMemo(
+    () => new Set(previewKeysSignature ? previewKeysSignature.split("\0") : []),
+    [previewKeysSignature],
+  );
+  const resolveLink = useCallback(
+    (reference: string) => {
+      const target = resolveWikiPageReference(reference, path);
+      if (!target) return null;
+      const targetKey = wikiPageKey(target.pageKey);
+      if (previewKeys.has(targetKey))
+        return wikiPreviewPath(tenantId, target.pageKey);
+      const id = documentsByKey.get(targetKey);
+      return id ? `${wikiDocumentPath(tenantId, id)}${target.hash}` : null;
+    },
+    [documentsByKey, path, previewKeys, tenantId],
+  );
 
   const mobileTreeButton = (
     <Button

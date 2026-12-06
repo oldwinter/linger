@@ -1,4 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import type { RoomDraftScope } from "../room-drafts";
 
 // Presentation-only, bounded to recently visited Rooms in this browser tab.
@@ -360,7 +366,7 @@ export function useRoomTimelineScroll({
     };
   }, [messageCount, pendingMessageCount, timelineElement]);
 
-  function prepareForOlderMessages() {
+  const prepareForOlderMessages = useCallback(() => {
     const timeline = timelineElement;
 
     if (!timeline) {
@@ -371,54 +377,60 @@ export function useRoomTimelineScroll({
       scrollHeight: timeline.scrollHeight,
       scrollTop: timeline.scrollTop,
     };
-  }
+  }, [firstMessageId, timelineElement]);
 
-  function cancelOlderMessagesIfUnchanged(nextFirstMessageId?: string) {
-    if (nextFirstMessageId === pendingPrependRef.current?.firstMessageId) {
-      pendingPrependRef.current = null;
-    }
-  }
-
-  function recordTimelineScroll(timeline: HTMLDivElement) {
-    const corrected = correctedScrollTopRef.current === timeline.scrollTop;
-    correctedScrollTopRef.current = null;
-    const nearBottom = isNearTimelineBottom(timeline);
-    const movingUp = timeline.scrollTop < lastScrollTopRef.current;
-    lastScrollTopRef.current = timeline.scrollTop;
-    if (nearBottom) {
-      glidingRef.current = false;
-    } else if (glidingRef.current && movingUp) {
-      glidingRef.current = false;
-    }
-    setAwayFromLatest(!nearBottom && !glidingRef.current);
-    if (!corrected && !glidingRef.current) {
-      shouldAutoFollowRef.current = nearBottom;
-      readingAnchorRef.current = shouldAutoFollowRef.current
-        ? null
-        : readingAnchor(timeline);
-    }
-    setUnreadDividerVisible(
-      unreadDividerIsInView(timeline, unreadDividerRef.current),
-    );
-    if (scopeKey) {
-      readingPositions.delete(scopeKey);
-      readingPositions.set(scopeKey, {
-        firstMessageId,
-        scrollTop: timeline.scrollTop,
-        atBottom: shouldAutoFollowRef.current,
-      });
-      if (readingPositions.size > 50) {
-        readingPositions.delete(readingPositions.keys().next().value!);
+  const cancelOlderMessagesIfUnchanged = useCallback(
+    (nextFirstMessageId?: string) => {
+      if (nextFirstMessageId === pendingPrependRef.current?.firstMessageId) {
+        pendingPrependRef.current = null;
       }
-    }
-  }
+    },
+    [],
+  );
 
-  function pinToLatest() {
+  const recordTimelineScroll = useCallback(
+    (timeline: HTMLDivElement) => {
+      const corrected = correctedScrollTopRef.current === timeline.scrollTop;
+      correctedScrollTopRef.current = null;
+      const nearBottom = isNearTimelineBottom(timeline);
+      const movingUp = timeline.scrollTop < lastScrollTopRef.current;
+      lastScrollTopRef.current = timeline.scrollTop;
+      if (nearBottom) {
+        glidingRef.current = false;
+      } else if (glidingRef.current && movingUp) {
+        glidingRef.current = false;
+      }
+      setAwayFromLatest(!nearBottom && !glidingRef.current);
+      if (!corrected && !glidingRef.current) {
+        shouldAutoFollowRef.current = nearBottom;
+        readingAnchorRef.current = shouldAutoFollowRef.current
+          ? null
+          : readingAnchor(timeline);
+      }
+      setUnreadDividerVisible(
+        unreadDividerIsInView(timeline, unreadDividerRef.current),
+      );
+      if (scopeKey) {
+        readingPositions.delete(scopeKey);
+        readingPositions.set(scopeKey, {
+          firstMessageId,
+          scrollTop: timeline.scrollTop,
+          atBottom: shouldAutoFollowRef.current,
+        });
+        if (readingPositions.size > 50) {
+          readingPositions.delete(readingPositions.keys().next().value!);
+        }
+      }
+    },
+    [firstMessageId, scopeKey],
+  );
+
+  const pinToLatest = useCallback(() => {
     shouldAutoFollowRef.current = true;
-  }
+  }, []);
 
   /** Returns to the "New messages" divider when it has scrolled out of view. */
-  function jumpToUnreadDivider() {
+  const jumpToUnreadDivider = useCallback(() => {
     const divider = unreadDividerRef.current;
     if (!divider) return;
     // Going back to the divider is the reader's own move, so Messages that
@@ -426,9 +438,9 @@ export function useRoomTimelineScroll({
     shouldAutoFollowRef.current = false;
     glidingRef.current = false;
     divider.scrollIntoView({ block: "center", inline: "nearest" });
-  }
+  }, []);
 
-  function scrollToLatest() {
+  const scrollToLatest = useCallback(() => {
     const timeline = timelineElement;
     if (!timeline) {
       return;
@@ -440,7 +452,7 @@ export function useRoomTimelineScroll({
     timeline.scrollTop = timeline.scrollHeight;
     lastScrollTopRef.current = timeline.scrollTop;
     setAwayFromLatest(false);
-  }
+  }, [timelineElement]);
 
   /** Whether the reader follows the newest Message rather than history. */
   function isFollowingLatest() {

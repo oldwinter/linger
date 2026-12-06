@@ -9,13 +9,20 @@ import { sameMomentStarts } from "./same-moment";
 import { pairedAgentAnswers } from "./paired-agent-answers";
 import { Icon } from "@/components/ui/icon";
 import { runtimeStatusMessages as m } from "../runtime-status/runtime-status.messages";
-import { AgentAvatarStatusContext } from "../members/agent-avatar-status-context";
+import {
+  AgentAvatarStatusContext,
+  createAgentAvatarStatusStore,
+  EMPTY_AGENT_AVATAR_STATUSES,
+} from "../members/agent-avatar-status-context";
 import {
   Fragment,
   type ReactNode,
   type RefObject,
+  useCallback,
+  useLayoutEffect,
   useMemo,
   useRef,
+  useState,
 } from "react";
 import { cn } from "@/lib/cn";
 import { commonMessages } from "@/i18n/common.messages";
@@ -344,29 +351,48 @@ export function MessageTimeline({
       candidateMessages.at(-1)?.created_at,
     ),
   );
-  const avatarContext = useMemo(
-    () => ({
-      statuses: new Map(
+  const [avatarStatusStore] = useState(createAgentAvatarStatusStore);
+  const liveAvatarStatuses = useMemo(
+    () =>
+      new Map(
         runtimeStatusViews.flatMap((row) =>
           isLiveAgentRunStatus(row)
             ? [[row.runStatus.agent.id, avatarStatus(row, t)] as const]
             : [],
         ),
       ),
+    [runtimeStatusViews, t],
+  );
+  const runtimeStatusViewsRef = useRef(runtimeStatusViews);
+  const onOpenAgentActivityRef = useRef(onOpenAgentActivity);
+  useLayoutEffect(() => {
+    runtimeStatusViewsRef.current = runtimeStatusViews;
+    onOpenAgentActivityRef.current = onOpenAgentActivity;
+    avatarStatusStore.update(liveAvatarStatuses);
+  }, [
+    avatarStatusStore,
+    liveAvatarStatuses,
+    onOpenAgentActivity,
+    runtimeStatusViews,
+  ]);
+  const onOpenActivityLog = useCallback((actorId: string) => {
+    const active = runtimeStatusViewsRef.current.find(
+      (row) => row.runStatus.agent.id === actorId && isLiveAgentRunStatus(row),
+    );
+    onOpenAgentActivityRef.current?.(
+      actorId,
+      active?.runStatus.id,
+      active?.runStatus.run_id,
+    );
+  }, []);
+  const avatarContext = useMemo(
+    () => ({
+      statuses: EMPTY_AGENT_AVATAR_STATUSES,
+      statusStore: avatarStatusStore,
       onOpenProfile,
-      onOpenActivityLog: (actorId: string) => {
-        const active = runtimeStatusViews.find(
-          (row) =>
-            row.runStatus.agent.id === actorId && isLiveAgentRunStatus(row),
-        );
-        onOpenAgentActivity?.(
-          actorId,
-          active?.runStatus.id,
-          active?.runStatus.run_id,
-        );
-      },
+      onOpenActivityLog,
     }),
-    [onOpenProfile, onOpenAgentActivity, runtimeStatusViews, t],
+    [avatarStatusStore, onOpenActivityLog, onOpenProfile],
   );
   const renderMessage = (
     message: TeamHubMessage,
@@ -688,6 +714,7 @@ export {
   buildRuntimeTimelineViews,
   hasAgentStreamingStatusDockEntries,
   type AgentStreamingTypingAgent,
+  type RuntimeTimelineViewCache,
 } from "./agent-streaming-status-dock";
 
 function LinkedSourceMessagePanel({

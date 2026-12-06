@@ -22,6 +22,7 @@ import { roomMessagesQueryKey } from "../room-queries";
 import { browserRoomMessageOutbox } from "./room-message-outbox";
 import {
   renderRoomChat,
+  repliedRunScenario,
   restoreProperty,
   createTestStorage,
   withoutRealtime,
@@ -643,5 +644,43 @@ describe("Room Chat", () => {
 
     await screen.findByText("My newly sent message");
     await waitFor(() => expect(timeline.scrollTop).toBe(1040));
+  });
+
+  it("does not force short-timeline layout reads during unrelated streaming updates when no older page exists", async () => {
+    const scenario = repliedRunScenario();
+    const queryClient = testQueryClient();
+
+    await renderRoomChat(scenario.runtime, queryClient);
+
+    const timeline = await screen.findByLabelText("Room timeline");
+    let clientHeightReads = 0;
+    let scrollHeightReads = 0;
+    Object.defineProperty(timeline, "clientHeight", {
+      configurable: true,
+      get: () => {
+        clientHeightReads += 1;
+        return 400;
+      },
+    });
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      get: () => {
+        scrollHeightReads += 1;
+        return 200;
+      },
+    });
+
+    // Reset counts after initial render & scroll setup, then trigger 10 unrelated
+    // RoomChat re-renders (same revision so progressVersion stays stable).
+    clientHeightReads = 0;
+    scrollHeightReads = 0;
+    for (let tick = 1; tick <= 10; tick += 1) {
+      scenario.publish({
+        updated_at: `2026-10-20T02:00:${String(tick + 1).padStart(2, "0")}Z`,
+      });
+    }
+
+    expect(clientHeightReads).toBe(0);
+    expect(scrollHeightReads).toBe(0);
   });
 });

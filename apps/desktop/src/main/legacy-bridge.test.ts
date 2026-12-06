@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -66,15 +66,27 @@ const fakeBridge = (stateDirectory: string, token: string) => {
 };
 
 const servers: net.Server[] = [];
+const tempDirs: string[] = [];
+const createTempDir = () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "bridge-"));
+  tempDirs.push(dir);
+  const socketDir = path.dirname(bridgeSocketPath(dir));
+  if (socketDir !== dir) tempDirs.push(socketDir);
+  return dir;
+};
+
 afterEach(async () => {
   await Promise.all(
     servers.splice(0).map((s) => new Promise((r) => s.close(r))),
   );
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe.skipIf(process.platform === "win32")("legacy bridge socket", () => {
   it("authenticates and asks a running bridge to shut down", async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "bridge-"));
+    const dir = createTempDir();
     writeFileSync(path.join(dir, "ipc-token"), "secret\n");
     const bridge = fakeBridge(dir, "secret");
     servers.push(bridge.server);
@@ -89,7 +101,7 @@ describe.skipIf(process.platform === "win32")("legacy bridge socket", () => {
   });
 
   it("fails to connect with a wrong token", async () => {
-    const dir = mkdtempSync(path.join(os.tmpdir(), "bridge-"));
+    const dir = createTempDir();
     writeFileSync(path.join(dir, "ipc-token"), "stale");
     const bridge = fakeBridge(dir, "secret");
     servers.push(bridge.server);

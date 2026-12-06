@@ -330,29 +330,33 @@ const buildApplicationArchives = async (
   const cliEntries = await validatedApplicationEntries(applicationBundle);
   await assertApplicationBundle(applicationBundle, cliEntries);
   const staging = path.join(temporaryRoot, "app-archives");
-  const archives = await allSettledOrThrow(
-    targets.map(async (target) => {
-      const bundle = path.join(temporaryRoot, "app", target);
-      await cp(applicationBundle, bundle, { recursive: true });
-      await stageGoBinaries(bundle, target, version);
-      for (const entry of [daemonEntry(target), cliEntry(target)]) {
-        if (
-          !hasReleaseExecutableMode(
-            (await stat(path.join(bundle, entry))).mode,
-            hostPlatform,
-          )
+  // Stage Go binaries sequentially so each cross-compilation uses its own
+  // Go build parallelism without launching 5 concurrent Go toolchains.
+  const preparedTargets = [];
+  for (const target of targets) {
+    const bundle = path.join(temporaryRoot, "app", target);
+    await cp(applicationBundle, bundle, { recursive: true });
+    await stageGoBinaries(bundle, target, version);
+    for (const entry of [daemonEntry(target), cliEntry(target)]) {
+      if (
+        !hasReleaseExecutableMode(
+          (await stat(path.join(bundle, entry))).mode,
+          hostPlatform,
         )
-          throw new Error(`Release ${entry} is not executable.`);
-      }
-      if (target === `${process.platform}-${process.arch}`) {
-        const result = await runCapture(path.join(bundle, cliEntry(target)), [
-          "version",
-        ]);
-        if (result.trim() !== `linger-computer ${version}`)
-          throw new Error(
-            "Release CLI version does not match release metadata.",
-          );
-      }
+      )
+        throw new Error(`Release ${entry} is not executable.`);
+    }
+    if (target === `${process.platform}-${process.arch}`) {
+      const result = await runCapture(path.join(bundle, cliEntry(target)), [
+        "version",
+      ]);
+      if (result.trim() !== `linger-computer ${version}`)
+        throw new Error("Release CLI version does not match release metadata.");
+    }
+    preparedTargets.push({ target, bundle });
+  }
+  const archives = await allSettledOrThrow(
+    preparedTargets.map(async ({ target, bundle }) => {
       // Windows does not update itself, so it needs no bash installer.
       const entries = [
         ...cliEntries,

@@ -3,12 +3,13 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { CredentialStore } from "./computer-credential.js";
 import { ConfigStore } from "./config.js";
@@ -19,9 +20,17 @@ import {
 } from "./legacy-migration.js";
 
 const TOKEN = "sr1.legacy-credential-0123456789abcdefghij";
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 const setup = (computerId = "computer-1") => {
   const root = mkdtempSync(path.join(os.tmpdir(), "legacy-migration-"));
+  tempDirs.push(root);
   const layout = {
     bridgeStateDirectory: path.join(root, "bridge"),
     runtimeDirectory: path.join(root, "runtime"),

@@ -47,6 +47,41 @@ describe("wikiReach", () => {
     ).toBeUndefined();
     expect(wikiReach(nodes, "projects/alpha", "missing")).toBeUndefined();
   });
+
+  it("finds shortest paths across a 500-node undirected graph quickly", () => {
+    const large = new Map<string, WikiGraphNode>();
+    for (let index = 0; index < 500; index += 1) {
+      const id = `pages/node-${index}`;
+      const links: string[] = [];
+      // Alternate edge directions to exercise both outgoing and incoming edges.
+      if (index % 2 === 0 && index + 1 < 500) {
+        links.push(`pages/node-${index + 1}`);
+      }
+      if (index % 2 === 1 && index - 1 >= 0) {
+        links.push(`pages/node-${index - 1}`);
+      }
+      if (index % 2 === 1 && index + 1 < 500) {
+        links.push(`pages/node-${index + 1}`);
+      }
+      if (index % 50 === 0 && index + 50 < 500) {
+        links.push(`pages/node-${index + 50}`);
+      }
+      large.set(id, node(id, `Node ${index}`, links));
+    }
+
+    const startedAt = performance.now();
+    const path = wikiReach(large, "pages/node-0", "pages/node-499");
+    const reversePath = wikiReach(large, "pages/node-499", "pages/node-0");
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(path).toBeDefined();
+    expect(path![0]!.id).toBe("pages/node-0");
+    expect(path!.at(-1)!.id).toBe("pages/node-499");
+    // Shortest path jumps 0 -> 50 -> ... -> 450 (9 hops) + 450..499 (49 hops) = 59 nodes.
+    expect(path).toHaveLength(59);
+    expect(reversePath).toHaveLength(59);
+    expect(elapsedMs).toBeLessThan(100);
+  });
 });
 
 describe("pageKeyForHref", () => {

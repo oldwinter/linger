@@ -4,6 +4,22 @@ export interface DocumentHeading {
   text: string;
 }
 
+export function documentHeadingsEqual(
+  left: readonly DocumentHeading[],
+  right: readonly DocumentHeading[],
+): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index]!;
+    const b = right[index]!;
+    if (a.id !== b.id || a.level !== b.level || a.text !== b.text) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function extractRenderedDocumentHeadings(
   root: HTMLElement | null,
 ): DocumentHeading[] {

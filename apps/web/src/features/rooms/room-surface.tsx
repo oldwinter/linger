@@ -509,32 +509,50 @@ function RoomSurfaceContent({
     return composerDraftInserterRef.current?.(text) ?? false;
   }, []);
 
-  const roomOutletContext: RoomOutletContext = {
-    prefetchPanel: prefetchRoomTaskSidebar,
-    focusPanelMessageId: focusMessageId,
-    lastAppliedRoomSeq,
-    messagePresentations,
-    openProfile,
-    openPanelTab: openPanelTabFromRoom,
-    openRoomSearch: shell?.openRoomSearch,
-    recordMessagePresentation,
-    registerComposerDraftInserter,
-    insertComposerDraft,
-    status: realtimeStatus,
-  };
+  const openProfile = useCallback(
+    (actorId: string) => {
+      const actor = actorItems.find((candidate) => candidate.id === actorId);
+      if (actor?.kind === "agent") {
+        openPanelTabFromRoom({
+          kind: "agentInfo",
+          actorId: actor.id,
+          title: actor.display_name,
+        });
+        return;
+      }
+      setSearchParams((current) => roomProfileSearchParams(current, actorId));
+    },
+    [actorItems, openPanelTabFromRoom, setSearchParams],
+  );
 
-  function openProfile(actorId: string) {
-    const actor = actorItems.find((candidate) => candidate.id === actorId);
-    if (actor?.kind === "agent") {
-      openPanelTabFromRoom({
-        kind: "agentInfo",
-        actorId: actor.id,
-        title: actor.display_name,
-      });
-      return;
-    }
-    setSearchParams(roomProfileSearchParams(searchParams, actorId));
-  }
+  const openRoomSearch = shell?.openRoomSearch;
+  const roomOutletContext: RoomOutletContext = useMemo(
+    () => ({
+      prefetchPanel: prefetchRoomTaskSidebar,
+      focusPanelMessageId: focusMessageId,
+      lastAppliedRoomSeq,
+      messagePresentations,
+      openProfile,
+      openPanelTab: openPanelTabFromRoom,
+      openRoomSearch,
+      recordMessagePresentation,
+      registerComposerDraftInserter,
+      insertComposerDraft,
+      status: realtimeStatus,
+    }),
+    [
+      focusMessageId,
+      insertComposerDraft,
+      lastAppliedRoomSeq,
+      messagePresentations,
+      openPanelTabFromRoom,
+      openProfile,
+      openRoomSearch,
+      realtimeStatus,
+      recordMessagePresentation,
+      registerComposerDraftInserter,
+    ],
+  );
 
   function closeProfile() {
     setSearchParams(roomProfileSearchParams(searchParams));
@@ -718,9 +736,14 @@ function RoomCollaborationScope({
     voiceRoomId !== undefined &&
     voiceRoomId !== room.id &&
     voice?.session?.target.tenantId === tenantId;
+  const targetRoomId = remote ? voiceRoomId : room.id;
+  const scope = useMemo(
+    () => ({ accountId, roomId: targetRoomId, tenantId }),
+    [accountId, targetRoomId, tenantId],
+  );
   return (
     <VoiceMaterialsProvider
-      scope={{ accountId, roomId: remote ? voiceRoomId : room.id, tenantId }}
+      scope={scope}
       enabled={voiceEnabled && (remote || roomOffersVoiceMaterials(room))}
       remote={remote}
     >
