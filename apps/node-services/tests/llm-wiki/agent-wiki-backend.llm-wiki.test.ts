@@ -448,6 +448,35 @@ describe("AgentWikiBackend", () => {
     expect(files).toEqual(["index.md"]);
   });
 
+  it("skips a routing or write batch that fails with invalid_output past its attempts instead of aborting the refresh", async () => {
+    for (const prefix of ["route:", "batch:"]) {
+      const model = fakeModel();
+      const answer = model.modelCall;
+      const modelCall = stubModelCall({
+        chain: (spec, body) =>
+          answer.chain(spec, (task) =>
+            body({
+              ...task,
+              call: async (request) => {
+                if (request.step.startsWith(prefix))
+                  throw new ModelCallError(
+                    "invalid_output",
+                    "structured output failed schema validation",
+                  );
+                return task.call(request);
+              },
+            }),
+          ),
+      });
+      const { files, result, request } = await generate(
+        async (directory) => [await chatInput(directory)],
+        { ...model, modelCall },
+      );
+      expect(result.unsettled).toEqual([request.changes.added[0]!.assetKey]);
+      expect(files).toContain("index.md");
+    }
+  });
+
   it("skips a meeting that stalls twice without requiring its Session page", async () => {
     const model = fakeModel();
     const answer = model.modelCall;

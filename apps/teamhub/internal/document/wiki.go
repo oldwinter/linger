@@ -81,6 +81,11 @@ const (
 type RequestWikiRefreshInput struct {
 	AccountID, TenantID, IdempotencyKey string
 	CaptureID                           string
+	// TargetPageKeys and TargetDocumentIDs scope an incremental refresh to the
+	// named Wiki pages' cited sources and/or explicit source Documents. Both
+	// are mutually exclusive with CaptureID.
+	TargetPageKeys    []string
+	TargetDocumentIDs []string
 	// commandID derives the refresh's IDs: the key, or a fresh ID without one.
 	commandID string
 }
@@ -298,13 +303,6 @@ func validWikiPageKey(value string) bool {
 		!strings.Contains("/"+value+"/", "/../") && !strings.Contains("/"+value+"/", "/./")
 }
 
-func wikiRefreshRequestHash(tenantID, captureID string) [sha256.Size]byte {
-	if captureID == "" {
-		return sha256.Sum256([]byte(tenantID))
-	}
-	return sha256.Sum256([]byte(tenantID + "\x00" + captureID))
-}
-
 // conflictWikiRefresh ends a staging refresh whose Wiki was published from
 // another base after admission, without generating against that base.
 func (s *Service) conflictWikiRefresh(ctx context.Context, refreshID string) error {
@@ -324,7 +322,8 @@ func (s *Service) conflictWikiRefresh(ctx context.Context, refreshID string) err
 // nightly request, against the current base.
 func conflictWikiRefreshTx(ctx context.Context, tx pgx.Tx, refreshID string) error {
 	tag, err := tx.Exec(ctx, `UPDATE document_wiki_refreshes
-		SET status='conflicted',preview_pages=NULL,preview_revision=0,outcome='conflicted',updated_at=clock_timestamp()
+		SET status='conflicted',preview_pages=NULL,preview_revision=0,outcome='conflicted',
+			dispatch_last_error_code=NULL,updated_at=clock_timestamp()
 		WHERE id=$1 AND status='staging'`, refreshID)
 	if err != nil || tag.RowsAffected() == 0 {
 		return err
@@ -611,7 +610,7 @@ func publishWikiRevision(
 	}
 	if _, err := tx.Exec(ctx, `UPDATE document_wiki_refreshes
 		SET status='settled',preview_pages=NULL,preview_revision=0,result_wiki_revision_id=$2,outcome='applied',
-			candidate_set_hash=$3,updated_at=clock_timestamp()
+			dispatch_last_error_code=NULL,candidate_set_hash=$3,updated_at=clock_timestamp()
 		WHERE id=$1 AND status='staging'`, refreshID, wikiRevisionID, input.CandidateHash); err != nil {
 		return err
 	}
@@ -1000,11 +999,16 @@ func (s *Service) RequestWikiRefresh(
 		len(input.IdempotencyKey) > 255 || len(input.CaptureID) > 128 {
 		return WikiRefreshResult{}, ErrInvalidInput
 	}
+	cleanPages, cleanDocs, err := normalizeWikiRefreshTargets(input.CaptureID, input.TargetPageKeys, input.TargetDocumentIDs)
+	if err != nil {
+		return WikiRefreshResult{}, err
+	}
+	input.TargetPageKeys, input.TargetDocumentIDs = cleanPages, cleanDocs
 	input.commandID = input.IdempotencyKey
 	if input.commandID == "" {
 		input.commandID = idgen.New("wiki_refresh_command")
 	}
-	requestHash := wikiRefreshRequestHash(input.TenantID, input.CaptureID)
+	requestHash := wikiRefreshRequestHashWithTargets(input.TenantID, input.CaptureID, input.TargetPageKeys, input.TargetDocumentIDs)
 	// A stored command replays in the transaction below, so it needs no source preparation.
 	_, replayed, lookupErr := idempotency.Lookup(ctx, s.pool, idempotency.AccountKey(input.AccountID, wikiRefreshOperation, input.IdempotencyKey), requestHash[:])
 	if errors.Is(lookupErr, idempotency.ErrConflict) {
@@ -1018,7 +1022,7 @@ func (s *Service) RequestWikiRefresh(
 		}
 	}
 	var result WikiRefreshResult
-	err := s.admitWikiRefresh(ctx, input.TenantID, input.AccountID, func(tx pgx.Tx) error {
+	err = s.admitWikiRefresh(ctx, input.TenantID, input.AccountID, func(tx pgx.Tx) error {
 		var admitErr error
 		result, admitErr = s.requestWikiRefreshInTransaction(ctx, tx, input, requestHash)
 		return admitErr
@@ -1067,10 +1071,14 @@ func (s *Service) requestWikiRefreshInTransaction(
 		RefreshID: stableCreateID("document_wiki_refresh_", target.wikiID, input.commandID),
 		TenantID:  input.TenantID, WikiID: target.wikiID, GeneratorID: target.generatorID,
 		BaseRevisionID: target.currentRevisionID, CaptureID: input.CaptureID,
+		TargetPageKeys: input.TargetPageKeys, TargetDocumentIDs: input.TargetDocumentIDs,
 	}
 	admit := admitNightlyWikiRefresh
-	if input.CaptureID != "" {
+	switch {
+	case input.CaptureID != "":
 		admit = admitMeetingWikiRefresh
+	case hasWikiRefreshTargets(input.TargetPageKeys, input.TargetDocumentIDs):
+		admit = s.admitTargetedWikiRefresh
 	}
 	status, err := admit(ctx, tx, admission)
 	if err != nil {
@@ -1170,6 +1178,7 @@ func joinActiveWikiRefresh(
 type wikiRefreshAdmission struct {
 	RefreshID, TenantID, WikiID, GeneratorID string
 	BaseRevisionID, CaptureID                string
+	TargetPageKeys, TargetDocumentIDs        []string
 }
 
 // admitNightlyWikiRefresh stages a refresh over every changed source, or

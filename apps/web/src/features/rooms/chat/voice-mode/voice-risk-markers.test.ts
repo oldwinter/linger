@@ -69,6 +69,8 @@ const notActions: Record<string, string> = {
     "folds the inline revision diff in place; it closes nothing",
   "/src/features/settings/direct-connection-section.tsx: phones.tailscaleHideGuide":
     "folds the Tailscale setup guide in place; it closes nothing",
+  "/src/features/wiki/wiki-refresh-status.tsx: wiki.diagHideDetails":
+    "folds the inline refresh diagnostics panel in place; it closes nothing",
 };
 
 type Need = "confirm" | "never" | "close";

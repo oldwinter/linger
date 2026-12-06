@@ -137,6 +137,12 @@ func (a *App) requestMemoryWikiRefresh(c *gin.Context) {
 	if request.CaptureId != nil {
 		input.CaptureID = *request.CaptureId
 	}
+	if request.PageKeys != nil {
+		input.TargetPageKeys = *request.PageKeys
+	}
+	if request.DocumentIds != nil {
+		input.TargetDocumentIDs = *request.DocumentIds
+	}
 	result, err := a.documents.RequestMemoryWikiRefresh(c.Request.Context(), input)
 	if a.writeMemoryWikiRefreshError(c, "request Memory Wiki refresh", err) {
 		return
