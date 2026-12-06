@@ -84,7 +84,7 @@ export function WikiConnectionsPanel({
               icon={ArrowRight01Icon}
               size={14}
             />
-            Connections
+            {t(m.connections)}
           </summary>
           {connections ? (
             <div className="mt-3 grid gap-4 sm:grid-cols-2">

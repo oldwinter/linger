@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 
 import {
   featuredMemory,
@@ -115,5 +116,14 @@ describe("on this day", () => {
       reportsBesideRecall(entries, recall, 2).map((entry) => entry.date),
     ).toEqual(["2026-11-14", "2026-11-13"]);
     expect(reportsBesideRecall(entries, undefined, 2)).toHaveLength(2);
+  });
+
+  it("localizes recall labels in Chinese", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    const weekRecall = featuredMemory([daily("2026-02-22")], "2026-03-01");
+    const yearRecall = featuredMemory([daily("2022-03-01")], "2026-03-01");
+    expect(memoryRecallLabel(weekRecall!)).toBe("一周前");
+    expect(memoryRecallLabel(yearRecall!)).toBe("4 年前");
   });
 });

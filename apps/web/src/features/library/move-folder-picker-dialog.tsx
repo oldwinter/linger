@@ -118,6 +118,14 @@ export function MoveFolderPickerDialog({
             aria-label={t(m.searchFolders)}
             className="h-10 w-full rounded-lg border border-border bg-card pl-10 pr-10 text-sm text-foreground outline-none transition-colors placeholder:text-app-placeholder hover:border-border-hover focus:border-foreground focus:ring-2 focus:ring-ring"
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229)
+                return;
+              if (event.key !== "Escape" || !query) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setQuery("");
+            }}
             placeholder={t(m.searchFoldersPlaceholder)}
             role="searchbox"
             type="text"
@@ -135,7 +143,7 @@ export function MoveFolderPickerDialog({
           ) : null}
         </label>
 
-        <div className="workspace-scrollbar mt-3 min-h-56 overflow-y-auto rounded-lg border border-app-border bg-app-surface p-1 sm:max-h-[48vh]">
+        <div className="workspace-scrollbar mt-3 max-h-[48vh] min-h-48 overflow-y-auto rounded-lg border border-app-border bg-app-surface p-1 sm:min-h-56">
           {normalizedQuery ? (
             <FolderSearchResults
               currentTargetId={currentTargetId}

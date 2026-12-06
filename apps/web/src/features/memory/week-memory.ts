@@ -1,4 +1,7 @@
+import { type Translate, formatLocale, translate } from "@/i18n/language";
+
 import { formatMeetingDay } from "./meetings-calendar";
+import { memorySubpagesMessages as m } from "./memory-subpages.messages";
 
 export interface WeekMemoryDay {
   daily: boolean;
@@ -28,7 +31,11 @@ export interface WeekMemoryLine {
   text: string;
 }
 
-export function describeWeek(days: readonly WeekMemoryDay[]) {
+export function describeWeek(
+  days: readonly WeekMemoryDay[],
+  t: Translate = translate,
+  locale: string = formatLocale(),
+) {
   const meetings = days.reduce((sum, day) => sum + day.meetings, 0);
   const dailyDays = days.filter((day) => day.daily).length;
   const noteDays = days.filter((day) => day.note).length;
@@ -36,53 +43,50 @@ export function describeWeek(days: readonly WeekMemoryDay[]) {
     return {
       entries: [] as WeekMemoryLine[],
       lines: [] as string[],
-      summary: "This week is still open. No meetings, dailies, or notes yet.",
+      summary: t(m.weekStillOpen),
     };
   }
   const withMeetings = days.filter((day) => day.meetings > 0);
   const sentences: string[] = [];
-  if (meetings === 0) sentences.push("No meetings.");
+  if (meetings === 0) sentences.push(t(m.weekNoMeetings));
   else if (meetings === 1) {
     sentences.push(
-      `You met once, on ${formatMeetingDay(withMeetings[0]!.date)}.`,
+      t(m.weekMetOnce, {
+        day: formatMeetingDay(withMeetings[0]!.date, locale),
+      }),
     );
   } else {
-    sentences.push(`You met ${meetings} times.`);
+    sentences.push(t(m.weekMetTimes, { count: meetings }));
     if (withMeetings.length > 1) {
       const fullest = [...withMeetings].sort(
         (left, right) =>
           right.meetings - left.meetings || right.date.localeCompare(left.date),
       )[0]!;
       sentences.push(
-        `${formatMeetingDay(fullest.date)} was the fullest, with ${fullest.meetings} ${fullest.meetings === 1 ? "meeting" : "meetings"}.`,
+        t(m.weekFullestDay, {
+          count: fullest.meetings,
+          day: formatMeetingDay(fullest.date, locale),
+        }),
       );
     }
   }
   sentences.push(
     dailyDays === 0
-      ? "No daily was written."
-      : dailyDays === 1
-        ? "A daily was written on 1 day."
-        : `A daily was written on ${dailyDays} days.`,
+      ? t(m.weekNoDaily)
+      : t(m.weekDailyDays, { count: dailyDays }),
   );
   sentences.push(
-    noteDays === 0
-      ? "No notes were kept."
-      : noteDays === 1
-        ? "You kept a note on 1 day."
-        : `You kept a note on ${noteDays} days.`,
+    noteDays === 0 ? t(m.weekNoNotes) : t(m.weekNoteDays, { count: noteDays }),
   );
   const entries: WeekMemoryLine[] = days
     .filter((day) => day.meetings > 0 || day.daily || day.note)
     .map((day) => {
-      const parts = [formatMeetingDay(day.date)];
+      const parts = [formatMeetingDay(day.date, locale)];
       if (day.meetings > 0) {
-        parts.push(
-          `${day.meetings} ${day.meetings === 1 ? "meeting" : "meetings"}`,
-        );
+        parts.push(t(m.weekDayMeetingCount, { count: day.meetings }));
       }
-      if (day.daily) parts.push("a daily");
-      if (day.note) parts.push("a note");
+      if (day.daily) parts.push(t(m.weekDayDaily));
+      if (day.note) parts.push(t(m.weekDayNote));
       return { date: day.date, text: parts.join(" · ") };
     });
   return {

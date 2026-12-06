@@ -3435,7 +3435,7 @@
     "sourceRoom": "Room 上下文",
     "sourceTask": "任务上下文",
     "sourceWiki": "Wiki 上下文",
-    "thisDay": "历史上的今天",
+    "thisDay": "这一天",
     "title": "资料库",
     "treeUnavailable": "文档目录树不可用。",
     "typeAll": "全部类型",
@@ -3469,7 +3469,7 @@
     "uploadingFile": "正在上传 {filename}",
     "viewDocuments": "“{view}”中的文档",
     "visibleIn": "可见于 {places}",
-    "whatChangedThisWeek": "本周变化",
+    "whatChangedThisWeek": "本周变更",
     "wikiSidebar": "Wiki 侧边栏"
   },
   "librarySubpages": {
@@ -3480,7 +3480,10 @@
     "loadingLibrary": "正在加载资料库。",
     "moreChanges": "本周还有更多变更未全部显示。",
     "openLibraryPages": "打开资料库页面",
+    "weekFilesChanged": "本周共变更 {count} 个文件，其中 {day} 最多（{most} 个）。",
     "weekInMemory": "本周记忆",
+    "weekOneFileChanged": "本周变更了 1 个文件，在 {day}。",
+    "weekQuiet": "本周资料库没有变更。",
     "weekSubtitle": "{from} 至 {to}。本周内资料库中更新过的文件。",
     "weekTitle": "本周变更"
   },
@@ -4466,6 +4469,12 @@
     "hearingTheOpenAndTheClose": "正在听开头和结尾",
     "hearingThePaceTheySpoke": "正在听他们说话的节奏",
     "hideWhatWasSaid": "收起当时说了什么",
+    "hoursCount": {
+      "other": "{count} 小时"
+    },
+    "hoursPassed": {
+      "other": "过去了 {count} 小时"
+    },
     "jumpToToday": "跳到今天",
     "keepAsPage": "保存为页面",
     "keywords": "关键词",
@@ -4490,6 +4499,12 @@
     "meetingSummary": "会议摘要",
     "meetingsOn": "{date} 的会议",
     "meetingsUnavailable": "会议列表不可用。",
+    "minutesCount": {
+      "other": "{count} 分钟"
+    },
+    "minutesPassed": {
+      "other": "过去了 {count} 分钟"
+    },
     "nextMatch": "下一处匹配",
     "noMatch": "没有与“{query}”匹配的会议。",
     "noMatches": "无匹配",
@@ -4515,6 +4530,8 @@
     "previewUnavailable": "无法预览。请下载录音后打开。",
     "previewUnavailableListen": "无法预览 · 请下载后收听",
     "previousMatch": "上一处匹配",
+    "quiet": "安静",
+    "ranTogether": "{later} 在 {earlier} 开始 {minutes} 后接续开始，当时前一场仍在进行中。",
     "range": "会议范围",
     "rangeAll": "全部会议",
     "rangeToday": "今天",
@@ -4526,14 +4543,19 @@
     "recordingNow": "正在录",
     "resumedAt": "已从 {position} / {duration} 继续播放",
     "retryMeeting": "重试加载会议",
+    "roomQuietFor": "期间安静了 {duration}。",
     "roomsUnavailable": "Rooms 不可用。",
     "search": "搜索会议",
     "searchPlaceholder": "按标题、日期或时间搜索",
     "searchTranscript": "搜索转写内容",
+    "secondsCount": {
+      "other": "{count} 秒"
+    },
     "seekRecording": "调整播放进度",
     "sendToRoom": "发送到 Room",
     "sentToRoom": "已发送到 {room}。",
-    "shapeOfToday": "今日概览",
+    "shapeOfToday": "今日轮廓",
+    "speakerSpokeFor": "{speaker} 发言了 {duration}。",
     "speakersPart": "{speaker} 的部分",
     "speedUnavailable": "倍速不可用",
     "startFromTheBeginning": "从头开始",
@@ -4579,14 +4601,22 @@
     "carryTitle": "同步决定",
     "checkingClock": "正在校准时间。",
     "chooseTimeError": "请为每项待办事项选择提醒时间。",
+    "clockClear": "暂时没有排期。",
     "clockLoadFailed": "无法读取时间。",
+    "countdownHours": {
+      "other": "{count} 小时"
+    },
+    "countdownMinutes": {
+      "other": "{count} 分钟"
+    },
     "createReminderFailed": "无法创建提醒。",
     "createReminders": "创建提醒",
     "creatingReminders": "正在创建提醒",
     "dailyReport": "日报",
+    "dayIsOpen": "今天全天都有空。",
     "dayShapeSubtitle": "空闲时段与穿插其中的会议。时间范围为 08:00 至 19:00，若会议超出该范围会自动扩展。",
-    "dayShapeTitle": "{day} 的日程轮廓",
-    "dayShapeTitleToday": "{day} 的日程轮廓 · 今天",
+    "dayShapeTitle": "{day}日程轮廓",
+    "dayShapeTitleToday": "{day}日程轮廓 · 今天",
     "daysNav": "日期切换",
     "daysWithMemory": "有记录的日期",
     "discardChanges": "放弃修改",
@@ -4604,25 +4634,39 @@
     "loadingReport": "正在加载日报…",
     "loadingThisMeeting": "正在加载这场会议…",
     "loadingWeek": "正在加载本周记录。",
+    "meetingClose": "{label} 即将开始。",
     "meetingCouldNotOpen": "无法打开这场会议。",
     "meetingFallback": "会议",
     "meetingHeading": "会议 · {when}",
     "meetingLoadFailed": "无法加载这场会议。",
     "meetingNamed": "会议 {when}",
+    "meetingNext": "下一场是 {label}。",
     "meetingNotInLibrary": "这场会议不在你的资料库中。",
     "meetingStoryLabel": "会议复述要点",
+    "meetingUnderway": "{label} 正在进行中。",
     "meetings": "会议",
     "meetingsLoadFailed": "无法加载会议。",
+    "meetingsLongestOpen": "共 {count} 场会议，最长连续空闲时段为 {duration}（{from}–{to}）。",
+    "meetingsSitClose": "共 {count} 场会议，排期比较紧凑。",
     "nextDay": "后一天",
     "noDecisionToCarry": "这场会议没有可同步的决定。",
+    "noMeetingComingUp": "接下来没有待开始的会议。",
     "noMeetings": "没有会议。",
     "noRoomToReceive": "没有可接收的 Room。",
     "noStoryYet": "这场会议还没有可复述的要点。",
     "noTodosToRemind": "这场会议没有需要提醒的待办事项。",
     "nothingAskedYet": "还没有向这段录音提过问题。",
     "nothingInPocket": "当天随手记中没有内容。",
+    "oneMeetingDay": "今天只有 1 场会议（{time}），其余时间都有空。",
+    "openHours": {
+      "other": "{count} 小时"
+    },
+    "openMinutes": {
+      "other": "{count} 分钟"
+    },
     "openOnTimeline": "在知识图谱中打开",
     "openRoom": "打开 {room}",
+    "openStretch": "空闲 {duration}",
     "openThisMeeting": "打开这场会议",
     "pageCouldNotBeKept": "无法保留这个页面。",
     "pageName": "页面名称",
@@ -4661,6 +4705,9 @@
     "skip": "跳过",
     "skipTodo": "跳过 {todo}",
     "skipped": "已跳过。",
+    "startedAWhileAgo": "已经开始了一会儿。",
+    "startsInDuration": "还有 {duration} 开始。",
+    "startsNow": "马上开始。",
     "summaryNotWrittenYet": "会议摘要尚未生成，暂时没有可保留为页面的内容。",
     "tabDay": "当日",
     "tabDayShape": "日程轮廓",
@@ -4676,9 +4723,29 @@
     "todayPocketLabel": "今日随手记",
     "upNextSubtitle": "实时倒计时显示最近的一场会议。",
     "upNextTitle": "即将开始",
+    "weekDailyDays": {
+      "other": "共有 {count} 天生成了日报。"
+    },
+    "weekDayDaily": "日报",
+    "weekDayMeetingCount": {
+      "other": "{count} 场会议"
+    },
+    "weekDayNote": "随手记",
+    "weekFullestDay": {
+      "other": "{day} 最多，有 {count} 场会议。"
+    },
     "weekLoadFailed": "无法加载本周记录。",
     "weekMemorySubtitle": "{from} 至 {to}。这一周的会议、日报与随手记。",
     "weekMemoryTitle": "本周记忆",
+    "weekMetOnce": "本周开了 1 场会议，在 {day}。",
+    "weekMetTimes": "本周共开了 {count} 场会议。",
+    "weekNoDaily": "本周尚未生成日报。",
+    "weekNoMeetings": "本周没有会议。",
+    "weekNoNotes": "本周没有记随手记。",
+    "weekNoteDays": {
+      "other": "共有 {count} 天记了随手记。"
+    },
+    "weekStillOpen": "本周还很空闲，暂时没有会议、日报或随手记。",
     "whatChangedThisWeek": "本周变更",
     "whatDoYouWantToKnow": "你想了解什么？",
     "whichDecision": "选择哪项决定",
@@ -7308,11 +7375,15 @@
     "collectionUnavailable": "这组 Wiki 页面不可用。",
     "communicationStyle": "沟通风格",
     "companies": "公司",
+    "companyCount": {
+      "other": "{count} 家公司"
+    },
     "companyFiles": "公司文件",
     "connectSource": "连接 {app}",
     "connectedAccount": "已连接的账号",
     "connectedPages": "相关页面",
     "connectedSource": "{app} · {account}（已连接）",
+    "connections": "关联页面",
     "copyLink": "复制链接",
     "copyList": "复制列表",
     "copyPagesAsMarkdownList": "将当前显示的页面复制为 Markdown 列表",
@@ -7336,6 +7407,18 @@
     "employment": "工作经历",
     "expandMeetings": "展开会议",
     "filterCollection": "筛选 {label}",
+    "filteredCompanyCount": {
+      "other": "显示 {shown} / {count} 家公司"
+    },
+    "filteredPersonCount": {
+      "other": "显示 {shown} / {count} 位人物"
+    },
+    "filteredProjectCount": {
+      "other": "显示 {shown} / {count} 个项目"
+    },
+    "filteredTopicCount": {
+      "other": "显示 {shown} / {count} 个主题"
+    },
     "forgetNamed": "忘记 {name}",
     "generating": "生成中",
     "gettingToKnowYou": "正在了解你…",
@@ -7415,6 +7498,9 @@
     },
     "people": "人物",
     "peopleFiles": "人物文件",
+    "personCount": {
+      "other": "{count} 位人物"
+    },
     "playTheYear": "播放这一年",
     "pointedBackPage": "回指的页面",
     "preferences": "偏好",
@@ -7426,6 +7512,9 @@
     "profileSection": "个人资料章节",
     "profileSources": "个人资料来源",
     "profileTab": "个人资料",
+    "projectCount": {
+      "other": "{count} 个项目"
+    },
     "projectFiles": "项目文件",
     "projects": "项目",
     "reachesPageThrough": "<earlier>页面</earlier>通过<through>中间页面</through>连接到此页面。",
@@ -7472,6 +7561,9 @@
     "surpriseMeHint": "随机打开你的一个 Wiki 页面",
     "timeline": "时间线",
     "title": "Wiki",
+    "topicCount": {
+      "other": "{count} 个主题"
+    },
     "topicFiles": "主题文件",
     "topics": "主题",
     "undo": "撤销",
@@ -7539,6 +7631,8 @@
     "pageOfCollection": "第 {current} / {total} 页 · {collection}",
     "pagesInWikiNow": "这些页面现在已经发布到 Wiki 中。",
     "previous": "上一页",
+    "profileFieldName": "姓名",
+    "profileFieldOverview": "概览",
     "readPagesSoFar": "目前已写好的页面你都看完了。",
     "rememberedLoadFailed": "无法加载 Another Me 的记忆变化。",
     "rememberedSubtitle": "将当前个人资料与上一版对比，查看发生了哪些变化。",
@@ -7551,7 +7645,12 @@
   },
   "wikiTimeline": {
     "alsoOnThisDay": "同一天还有",
+    "arrivingConnectsTo": "它关联到 {links}。",
+    "arrivingOnDay": "{name} 刚刚加入 {day}。",
+    "arrivingOnGraph": "{name} 刚刚加入知识图谱。",
+    "clearDailySearch": "清除日报搜索",
     "clearSearch": "清除搜索",
+    "clearWeeklySearch": "清除周报搜索",
     "contents": "目录",
     "copyFailedSelectReport": "复制失败。请选中报告正文并自行复制。",
     "copyReport": "复制报告",
@@ -7586,6 +7685,10 @@
     "previousMonth": "上个月",
     "previousReport": "更早一篇",
     "previousYear": "上一年",
+    "recallWeekAgo": "一周前",
+    "recallYearsAgo": {
+      "other": "{count} 年前"
+    },
     "repeatedCursor": "加载报告时分页返回了重复的游标。",
     "reportCouldNotBeSent": "未能将报告发送到该 Room。",
     "reportUnavailable": "报告不可用。",

@@ -3,7 +3,8 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { dayReviewPath } from "./day-review";
 import {
@@ -26,7 +27,8 @@ import {
 
 /** One calendar day drawn as open time and the meetings that break it. */
 export function DayShapePage() {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -59,11 +61,14 @@ export function DayShapePage() {
   );
   const placed = useMemo(
     () =>
-      dayShape(dayMeetings.map((item) => ({ id: item.id, time: item.time }))),
-    [dayMeetings],
+      dayShape(
+        dayMeetings.map((item) => ({ id: item.id, time: item.time })),
+        t,
+      ),
+    [dayMeetings, t],
   );
   const next = shiftDay(date, 1);
-  const dayLabel = formatMeetingDay(date);
+  const dayLabel = formatMeetingDay(date, locale);
   const title = t(m.dayShapeTitle, { day: dayLabel });
 
   return (
@@ -144,17 +149,17 @@ export function DayShapePage() {
                 >
                   {segment.kind === "meeting" && meeting ? (
                     <Link
-                      className="text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="min-w-0 truncate text-sm font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       to={meetingPath(tenantId, meeting.id)}
                     >
                       {t(m.meetingNamed, {
-                        when: formatMeetingWhen(date, meeting.time),
+                        when: formatMeetingWhen(date, meeting.time, t, locale),
                       })}
                     </Link>
                   ) : (
-                    <span className="text-sm text-muted-foreground">
+                    <span className="min-w-0 truncate text-sm text-muted-foreground">
                       {segment.kind === "open"
-                        ? openStretchPhrase(segment.minutes)
+                        ? openStretchPhrase(segment.minutes, t)
                         : t(m.meetingFallback)}
                     </span>
                   )}

@@ -1,4 +1,7 @@
+import { type Translate, formatLocale, translate } from "@/i18n/language";
+
 import { formatMeetingWhen } from "./meetings-calendar";
+import { meetingsMessages as m } from "./meetings.messages";
 import { meetingStartMs } from "./up-next";
 
 /** A meeting still counts as underway for this long after it starts. */
@@ -16,6 +19,8 @@ export interface MeetingsRanTogether {
  */
 export function meetingsRanTogether(
   meetings: readonly { date: string; time: string }[],
+  t: Translate = translate,
+  locale: string = formatLocale(),
 ): MeetingsRanTogether | undefined {
   const timed = meetings.flatMap((meeting) => {
     const path = `Meetings/${meeting.date.replaceAll("-", "/")}/Meeting ${meeting.time.replaceAll(":", "-")}`;
@@ -23,7 +28,9 @@ export function meetingsRanTogether(
     if (startMs === undefined) return [];
     return [
       {
-        label: `Meeting · ${formatMeetingWhen(meeting.date, meeting.time)}`,
+        label: t(m.meetingHeading, {
+          when: formatMeetingWhen(meeting.date, meeting.time, t, locale),
+        }),
         startMs,
       },
     ];
@@ -44,7 +51,13 @@ export function meetingsRanTogether(
   return closest;
 }
 
-export function meetingsRanTogetherText(overlap: MeetingsRanTogether) {
-  const unit = overlap.minutesApart === 1 ? "minute" : "minutes";
-  return `${overlap.later} began ${overlap.minutesApart} ${unit} after ${overlap.earlier}, while it was still underway.`;
+export function meetingsRanTogetherText(
+  overlap: MeetingsRanTogether,
+  t: Translate = translate,
+) {
+  return t(m.ranTogether, {
+    earlier: overlap.earlier,
+    later: overlap.later,
+    minutes: t(m.minutesCount, { count: overlap.minutesApart }),
+  });
 }

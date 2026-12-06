@@ -3,6 +3,7 @@ import {
   ArrowRight01Icon,
   ArrowUpRight01Icon,
   Calendar03Icon,
+  Cancel01Icon,
   RefreshIcon,
   Search01Icon,
 } from "@hugeicons/core-free-icons";
@@ -298,23 +299,43 @@ export function WikiReportStream({
       ) : (
         <>
           <div className="mb-7 space-y-3.5">
-            <label className="relative block w-full">
-              <Icon
-                icon={Search01Icon}
-                className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground"
-                size={14}
-              />
+            <label className="flex h-9 w-full items-center gap-2 rounded-lg border border-border bg-card px-3 text-muted-foreground transition-colors duration-150 hover:border-border-hover focus-within:border-foreground focus-within:ring-2 focus-within:ring-ring/40">
+              <Icon icon={Search01Icon} size={14} />
               <input
                 aria-label={t(daily ? m.searchDaily : m.searchWeekly)}
-                className="h-9 w-full rounded-lg border border-border bg-card pr-3 pl-9 text-sm text-foreground transition-colors duration-150 placeholder:text-app-placeholder hover:border-border-hover focus-visible:border-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="min-w-0 flex-1 bg-transparent text-sm text-foreground outline-none placeholder:text-app-placeholder"
                 onChange={(event) => {
                   setQuery(event.target.value);
                   setVisibleCount(PAGE_SIZE);
                 }}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229)
+                    return;
+                  if (event.key !== "Escape" || !query) return;
+                  event.preventDefault();
+                  setQuery("");
+                  setVisibleCount(PAGE_SIZE);
+                }}
                 placeholder={t(daily ? m.searchDaily : m.searchWeekly)}
-                type="search"
+                role="searchbox"
+                type="text"
                 value={query}
               />
+              {query ? (
+                <button
+                  aria-label={t(
+                    daily ? m.clearDailySearch : m.clearWeeklySearch,
+                  )}
+                  className="flex size-8 shrink-0 items-center justify-center rounded-sm text-app-muted hover:bg-app-hover hover:text-app-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  onClick={() => {
+                    setQuery("");
+                    setVisibleCount(PAGE_SIZE);
+                  }}
+                  type="button"
+                >
+                  <Icon icon={Cancel01Icon} size={12} />
+                </button>
+              ) : null}
             </label>
 
             {!needle ? (
@@ -397,14 +418,14 @@ export function WikiReportStream({
                           "h-5 w-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                           daily ? "rounded-[4px]" : "rounded-[3px]",
                           cell.isFuture
-                            ? "bg-muted/40 opacity-35"
+                            ? "bg-app-heat-0/70"
                             : hasReport
-                              ? "bg-muted-foreground/60"
-                              : "bg-muted/70",
+                              ? "bg-app-heat-3"
+                              : "bg-app-heat-1",
                           hasReport
-                            ? "cursor-pointer hover:ring-1 hover:ring-foreground"
+                            ? "cursor-pointer hover:bg-app-ink hover:ring-1 hover:ring-app-ink"
                             : "cursor-default",
-                          cell.isCurrent && "ring-1 ring-foreground",
+                          cell.isCurrent && "ring-1 ring-app-ink",
                         )}
                         disabled={!hasReport}
                         key={cell.day}

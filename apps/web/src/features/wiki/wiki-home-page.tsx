@@ -112,11 +112,11 @@ export function initials(name: string) {
 }
 
 /** When the page last changed, as a short date. */
-export function editedLabel(page: TeamHubDocument) {
+export function editedLabel(page: TeamHubDocument, locale = formatLocale()) {
   const date = new Date(page.updated_at);
   return Number.isNaN(date.valueOf())
     ? ""
-    : new Intl.DateTimeFormat(formatLocale(), {
+    : new Intl.DateTimeFormat(locale, {
         month: "short",
         day: "numeric",
       }).format(date);
@@ -182,6 +182,7 @@ export function WikiHomePage() {
     searchParams.get("tab") === "wiki" ? "wiki" : "profile";
   const refresh = usePersonalWikiRefresh(tenantId);
   const { tabRef, indicator } = useTabIndicator(tab);
+  const tabsId = useId();
   const t = useT();
   return (
     <main className="workspace-content-viewport workspace-scrollbar wiki-landing min-w-0 flex-1 overflow-y-auto bg-app-surface [scrollbar-gutter:stable]">
@@ -203,8 +204,10 @@ export function WikiHomePage() {
           >
             {homeTabs.map((candidate) => (
               <button
+                aria-controls={`${tabsId}-${candidate.id}-panel`}
                 aria-selected={candidate.id === tab}
                 className="workspace-view-tab inline-flex h-8 shrink-0 items-center rounded-md px-3 text-lg font-semibold text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                id={`${tabsId}-${candidate.id}-tab`}
                 key={candidate.id}
                 onClick={() =>
                   setSearchParams(
@@ -221,27 +224,34 @@ export function WikiHomePage() {
             {indicator}
           </div>
           {tab === "wiki" ? (
-            <>
-              <WikiRefreshFailureNotice
-                className="ml-auto"
-                {...refresh}
-                tenantId={tenantId}
-              />
+            <div className="ml-auto flex flex-wrap items-center gap-2">
+              <WikiRefreshFailureNotice {...refresh} tenantId={tenantId} />
               <WikiRefreshButton
                 refreshing={refresh.refreshing}
                 tenantId={tenantId}
               />
               <WikiGraphQuickLink tenantId={tenantId} />
               <WikiSurpriseButton tenantId={tenantId} />
-            </>
+            </div>
           ) : (
             <WikiProfileEditButton tenantId={tenantId} />
           )}
         </header>
         {tab === "wiki" ? (
-          <WikiOverview refresh={refresh} tenantId={tenantId} />
+          <div
+            aria-labelledby={`${tabsId}-wiki-tab`}
+            id={`${tabsId}-wiki-panel`}
+            role="tabpanel"
+          >
+            <WikiOverview refresh={refresh} tenantId={tenantId} />
+          </div>
         ) : (
-          <div className="landing-profile-tab">
+          <div
+            aria-labelledby={`${tabsId}-profile-tab`}
+            className="landing-profile-tab"
+            id={`${tabsId}-profile-panel`}
+            role="tabpanel"
+          >
             <Suspense
               fallback={
                 <p role="status" className="text-sm text-app-muted">
@@ -347,7 +357,8 @@ function WikiOverview({
       ? entry.preview.description
       : nodes.get(entry.key)?.description;
   const subtitle = (entry: WikiEntry) =>
-    description(entry) || (entry.published ? editedLabel(entry.published) : "");
+    description(entry) ||
+    (entry.published ? editedLabel(entry.published, locale) : "");
   const bodyText = (entry: WikiEntry) => {
     const source = entry.preview
       ? entry.preview.markdown
@@ -483,7 +494,7 @@ function WikiOverview({
                 <section aria-label={group.label} key={group.label}>
                   <h2 className="landing-section-title mb-3">
                     {group.label}
-                    <span className="ml-2 inline-flex rounded-full bg-muted px-2 py-0.5 align-middle text-xs font-medium text-muted-foreground">
+                    <span className="ml-2 inline-flex rounded-full bg-muted px-2 py-0.5 align-middle text-xs font-medium text-muted-foreground tabular-nums">
                       {group.matches.length}
                     </span>
                   </h2>
@@ -670,7 +681,7 @@ function DailyReportPreview({
           className="block text-xs font-medium text-muted-foreground tabular-nums"
           dateTime={latestDay}
         >
-          {formatReportDay(latestDay)}
+          {formatReportDay(latestDay, locale)}
         </time>
         <span
           className="mt-1.5 line-clamp-3 min-w-0 text-[15px] leading-relaxed font-medium text-foreground"
@@ -695,7 +706,7 @@ function DailyReportPreview({
                 type="button"
               >
                 <time
-                  className="w-12 shrink-0 text-xs text-muted-foreground tabular-nums"
+                  className="min-w-12 shrink-0 whitespace-nowrap text-xs text-muted-foreground tabular-nums"
                   dateTime={day}
                 >
                   {formatEntryShortDate(day, "daily", locale)}

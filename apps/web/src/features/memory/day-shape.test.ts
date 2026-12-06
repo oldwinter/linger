@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { dayShape, openStretchPhrase, shiftDay } from "./day-shape";
 
 describe("dayShape", () => {
@@ -37,5 +38,18 @@ describe("dayShape", () => {
   it("shifts a calendar day without changing the month math", () => {
     expect(shiftDay("2026-10-01", -1)).toBe("2026-09-30");
     expect(shiftDay("2026-09-30", 1)).toBe("2026-10-01");
+  });
+
+  it("localizes day shape summaries and open stretches in Chinese", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    expect(dayShape([]).summary).toBe("今天全天都有空。");
+    expect(openStretchPhrase(90)).toBe("空闲 1 小时 30 分钟");
+    expect(
+      dayShape([
+        { id: "morning", time: "09:05:00" },
+        { id: "afternoon", time: "17:41:02" },
+      ]).summary,
+    ).toBe("共 2 场会议，最长连续空闲时段为 8 小时 36 分钟（09:05–17:41）。");
   });
 });

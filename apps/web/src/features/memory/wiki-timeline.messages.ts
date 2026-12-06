@@ -14,6 +14,14 @@ export const wikiTimelineMessages = defineMessages("wikiTimeline", {
   hiddenPreferences:
     "This graph cannot display your hidden-file preferences. Refresh the graph to load the current view.",
   graphFrame: "Personal knowledge graph",
+  arrivingOnDay: "{name} just landed on {day}.",
+  arrivingOnGraph: "{name} just landed on the graph.",
+  arrivingConnectsTo: "It connects to {links}.",
+  recallWeekAgo: "A week ago",
+  recallYearsAgo: {
+    one: "A year ago",
+    other: "{count} years ago",
+  },
 
   // Toolbar, heatmap, and stream.
   granularity: "Report view",
@@ -21,6 +29,8 @@ export const wikiTimelineMessages = defineMessages("wikiTimeline", {
   week: "Week",
   searchDaily: "Search daily reports",
   searchWeekly: "Search weekly reports",
+  clearDailySearch: "Clear daily report search",
+  clearWeeklySearch: "Clear weekly report search",
   dailyHeatmap: "Daily report heatmap",
   weeklyHeatmap: "Weekly report heatmap",
   dailyStream: "Daily reports",

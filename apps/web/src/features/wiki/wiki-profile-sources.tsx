@@ -168,7 +168,7 @@ export function WikiProfileSourcesRow({
                   className={cn(
                     "grid size-full place-items-center",
                     source.state !== "connected" &&
-                      "opacity-45 grayscale group-hover/source:opacity-70",
+                      "opacity-60 grayscale group-hover/source:opacity-85",
                   )}
                   data-testid="source-logo"
                 >

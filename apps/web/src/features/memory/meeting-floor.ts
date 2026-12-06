@@ -1,4 +1,7 @@
 import { markdownPlainText } from "@/features/teamhub/markdown-plain-text";
+import { type Translate, translate } from "@/i18n/language";
+
+import { meetingsMessages as m } from "./meetings.messages";
 
 const STRUCTURAL_LINE = /^(?:#{1,6}(?:\s|$)|>)/u;
 const TURN_CUE = /^\[[^\]]*\]\s*/u;
@@ -88,12 +91,20 @@ export function meetingFloor(markdown: string): MeetingFloor | undefined {
 }
 
 /** One sentence for the strip: each voice, then a long quiet if there was one. */
-export function floorSentence(floor: MeetingFloor): string {
-  const voices = floor.shares.map(
-    (share) => `${share.speaker} spoke for ${durationWords(share.seconds)}.`,
+export function floorSentence(
+  floor: MeetingFloor,
+  t: Translate = translate,
+): string {
+  const voices = floor.shares.map((share) =>
+    t(m.speakerSpokeFor, {
+      duration: durationWords(share.seconds, t),
+      speaker: share.speaker,
+    }),
   );
   if (floor.quietSeconds >= 60) {
-    voices.push(`The room was quiet for ${durationWords(floor.quietSeconds)}.`);
+    voices.push(
+      t(m.roomQuietFor, { duration: durationWords(floor.quietSeconds, t) }),
+    );
   }
   return voices.join(" ");
 }
@@ -123,17 +134,17 @@ function clockedTurn(block: string): ClockedTurn | undefined {
   return { end, speaker: label, start };
 }
 
-function durationWords(seconds: number): string {
+function durationWords(seconds: number, t: Translate): string {
   if (seconds < 60) {
     const whole = Math.max(1, Math.round(seconds));
-    return whole === 1 ? "1 second" : `${whole} seconds`;
+    return t(m.secondsCount, { count: whole });
   }
   const minutes = Math.max(1, Math.round(seconds / 60));
   if (minutes < 120) {
-    return minutes === 1 ? "1 minute" : `${minutes} minutes`;
+    return t(m.minutesCount, { count: minutes });
   }
   const hours = Math.max(1, Math.round(minutes / 60));
-  return hours === 1 ? "1 hour" : `${hours} hours`;
+  return t(m.hoursCount, { count: hours });
 }
 
 function clockSeconds(clock: string): number | undefined {

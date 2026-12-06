@@ -8,7 +8,8 @@ import { Icon } from "@/components/ui/icon";
 import type { TeamHubDocument } from "@/features/teamhub/teamhub-types";
 import { Navigate, useParams } from "react-router";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale, type Translate } from "@/i18n/language";
+import { useT, useTranslation } from "@/i18n/use-translation";
 import {
   isWikiCollection,
   wikiCollections,
@@ -81,25 +82,24 @@ export function WikiCollectionPage() {
   );
 }
 
-const wikiCollectionNouns: Record<
-  WikiCollection,
-  { plural: string; singular: string }
-> = {
-  clients: { plural: "companies", singular: "company" },
-  contacts: { plural: "people", singular: "person" },
-  projects: { plural: "projects", singular: "project" },
-  topics: { plural: "topics", singular: "topic" },
-};
+const wikiCollectionCounts = {
+  clients: { filtered: m.filteredCompanyCount, total: m.companyCount },
+  contacts: { filtered: m.filteredPersonCount, total: m.personCount },
+  projects: { filtered: m.filteredProjectCount, total: m.projectCount },
+  topics: { filtered: m.filteredTopicCount, total: m.topicCount },
+} as const;
 
 function formatCollectionCount(
   collection: WikiCollection,
   shown: number,
   total: number,
   filtering: boolean,
+  t: Translate,
 ) {
-  const noun = wikiCollectionNouns[collection];
-  const unit = total === 1 ? noun.singular : noun.plural;
-  return filtering ? `${shown} of ${total} ${unit}` : `${total} ${unit}`;
+  const counts = wikiCollectionCounts[collection];
+  return filtering
+    ? t(counts.filtered, { count: total, shown })
+    : t(counts.total, { count: total });
 }
 
 function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
@@ -109,7 +109,8 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
   const nodes = useWikiGraphNodes(tenantId, hasPublishedWiki);
   const previews = useMemo(() => wikiPreviewPages(preview), [preview]);
   const [query, setQuery] = useState("");
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const all = collections.entries(collection, previews);
   const hiddenPages = collections.hiddenOf(collection).map((page) => {
     const path = wikiPagePath(page);
@@ -168,8 +169,11 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
         <WikiCollectionCopyList label={label} pages={copyPages} />
       </div>
       {needle ? (
-        <p className="mb-4 text-sm text-muted-foreground">
-          {formatCollectionCount(collection, pages.length, all.length, true)}
+        <p
+          className="mb-4 text-sm text-muted-foreground tabular-nums"
+          role="status"
+        >
+          {formatCollectionCount(collection, pages.length, all.length, true, t)}
         </p>
       ) : null}
       {/* Same search field as the Connectors catalog. */}
@@ -206,7 +210,7 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
           {t(m.loadingDocuments)}
         </p>
       ) : collections.error ? (
-        <p role="alert" className="text-sm text-muted-foreground">
+        <p role="alert" className="text-sm text-app-danger">
           {t(m.documentsUnavailable)}
         </p>
       ) : pages.length ? (
@@ -250,7 +254,7 @@ function WikiCollectionContent({ collection }: { collection: WikiCollection }) {
               </span>
               {entry.published ? (
                 <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
-                  {editedLabel(entry.published)}
+                  {editedLabel(entry.published, locale)}
                 </span>
               ) : null}
             </WikiEntryLink>

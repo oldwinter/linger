@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { seedProfile } from "@/test/teamhub-seed";
 
 import {
@@ -43,6 +44,27 @@ describe("memoryChanges", () => {
         history: [revision("current"), revision("older")],
       })?.id,
     ).toBe("older");
+  });
+
+  it("localizes profile section and field labels when Chinese is active", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    const current = structuredClone(seedProfile);
+    current.name = "Jenny Lin";
+    current.communication_style.overview = "简洁直接，优先书面沟通。";
+    const changes = memoryChanges(current, seedProfile);
+    expect(changes).toEqual([
+      expect.objectContaining({
+        kind: "changed",
+        label: "姓名",
+        section: "姓名",
+      }),
+      expect.objectContaining({
+        kind: "changed",
+        label: "概览",
+        section: "沟通风格",
+      }),
+    ]);
   });
 });
 

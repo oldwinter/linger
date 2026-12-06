@@ -8,7 +8,8 @@ import { libraryWeekPath } from "@/features/library/library-week";
 import { teamHubData } from "@/features/teamhub/teamhub-api";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
 import { useTeamHubRuntime } from "@/features/teamhub/teamhub-runtime";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { dayReviewPath } from "./day-review";
 import { useMeetings } from "./memory-queries";
@@ -22,7 +23,8 @@ import { reportDate, usePeriodReports } from "./wiki-period-reports";
 /** One week of meetings, dailies, and notes, as a picture rather than a day. */
 export function WeekMemoryPage() {
   const { client } = useTeamHubRuntime();
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const today = dayKey(new Date());
   const days = weekDays(today);
@@ -58,8 +60,8 @@ export function WeekMemoryPage() {
       meetings: byDate.get(date)?.length ?? 0,
       note: noteDays.has(date),
     }));
-    return describeWeek(memory);
-  }, [dailies.data, daySet, days, meetings.data, notes.data]);
+    return describeWeek(memory, t, locale);
+  }, [dailies.data, daySet, days, locale, meetings.data, notes.data, t]);
 
   return (
     <LibrarySubpageShell
@@ -74,8 +76,8 @@ export function WeekMemoryPage() {
         </Link>
       }
       subtitle={t(m.weekMemorySubtitle, {
-        from: formatMeetingDay(days[0]!),
-        to: formatMeetingDay(days[6]!),
+        from: formatMeetingDay(days[0]!, locale),
+        to: formatMeetingDay(days[6]!, locale),
       })}
       title={t(m.weekMemoryTitle)}
       viewTabs={<MemoryTimelineTabs active="week" tenantId={tenantId} />}

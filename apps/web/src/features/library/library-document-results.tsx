@@ -262,6 +262,7 @@ export function LibraryDocumentResults({
         <LibraryFolderRow
           actions={folderActions}
           folder={folder}
+          hasSelectionColumn={Boolean(onToggleSelected)}
           key={folder.id}
           onOpen={onOpenFolder}
         />
@@ -289,7 +290,7 @@ export function LibraryDocumentResults({
             <strong className="truncate">{upload.filename}</strong>
           </span>
           {upload.status === "uploading" ? (
-            <span aria-hidden="true" className="text-xs">
+            <span aria-hidden="true" className="text-xs tabular-nums">
               {Math.round(upload.progress * 100)}%
             </span>
           ) : null}
@@ -400,6 +401,7 @@ function WorkspaceFileMetadata({
         <span>{owner.display_name}</span>
       </span>
       <time
+        className="tabular-nums"
         dateTime={document.updated_at}
         title={exactTime(document.updated_at, translation)}
       >

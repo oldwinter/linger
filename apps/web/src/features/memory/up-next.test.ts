@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 
 import type { TeamHubMemoryEntry } from "@/features/teamhub/teamhub-types";
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 
 import { chooseUpNext, countdownPhrase, describeUpNext } from "./up-next";
 
@@ -56,5 +57,22 @@ describe("up next", () => {
       "The clock is clear.",
     );
     expect(countdownPhrase(30_000)).toBe("It starts now.");
+  });
+
+  it("localizes up-next headlines and countdown phrases in Chinese", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    const afternoon = new Date(2026, 9, 1, 16, 0, 0);
+    const next = chooseUpNext(entries, afternoon);
+    expect(next?.label).toContain("会议 · ");
+    expect(describeUpNext(next, afternoon)).toMatchObject({
+      detail: "还有 1 小时 42 分钟 开始。",
+      headline: `下一场是 ${next!.label}。`,
+    });
+    expect(describeUpNext(undefined, afternoon)).toMatchObject({
+      detail: "接下来没有待开始的会议。",
+      headline: "暂时没有排期。",
+    });
+    expect(countdownPhrase(30_000)).toBe("马上开始。");
   });
 });

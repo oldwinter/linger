@@ -3,7 +3,8 @@ import { Link, useParams } from "react-router";
 
 import { LibrarySubpageShell } from "@/features/library/library-subpage-shell";
 import { requireRoomRouteParam } from "@/features/rooms/room-route-params";
-import { useT } from "@/i18n/use-translation";
+import { formatLocale } from "@/i18n/language";
+import { useTranslation } from "@/i18n/use-translation";
 
 import { meetingsTabPath } from "./meetings-panel";
 import { useMeetings } from "./memory-queries";
@@ -12,7 +13,8 @@ import { chooseUpNext, describeUpNext, meetingOpenPath } from "./up-next";
 
 /** The next meeting as a clock that moves while you watch. */
 export function UpNextPage() {
-  const t = useT();
+  const { language, t } = useTranslation();
+  const locale = formatLocale(language);
   const tenantId = requireRoomRouteParam(useParams().tenantId, "Tenant");
   const meetings = useMeetings(tenantId);
   const [now, setNow] = useState(() => new Date());
@@ -20,8 +22,8 @@ export function UpNextPage() {
     const timer = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, []);
-  const next = chooseUpNext(meetings.data ?? [], now);
-  const picture = describeUpNext(next, now);
+  const next = chooseUpNext(meetings.data ?? [], now, t, locale);
+  const picture = describeUpNext(next, now, t);
 
   return (
     <LibrarySubpageShell

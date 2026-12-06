@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 
+import { resetLanguageForTest, setLanguage } from "@/i18n/language";
 import { describeWeek, weekDays } from "./week-memory";
 
 describe("week memory", () => {
@@ -25,5 +26,24 @@ describe("week memory", () => {
     expect(describeWeek(days).lines).toContain(
       "Thu, Nov 12 · 2 meetings · a daily",
     );
+  });
+
+  it("localizes weekly summaries and day entries in Chinese", async () => {
+    await setLanguage("zh-CN");
+    onTestFinished(() => resetLanguageForTest());
+    const days = weekDays("2026-11-14").map((date) => ({
+      daily: date === "2026-11-12",
+      date,
+      meetings: date === "2026-11-12" ? 2 : 0,
+      note: date === "2026-11-10",
+    }));
+    const described = describeWeek(days);
+    expect(described.summary).toContain("本周共开了 2 场会议。");
+    expect(described.summary).toContain("共有 1 天生成了日报。");
+    expect(described.summary).toContain("共有 1 天记了随手记。");
+    expect(described.summary).not.toMatch(/meetings|daily|notes/i);
+    expect(
+      described.lines.some((line) => line.includes("2 场会议 · 日报")),
+    ).toBe(true);
   });
 });
