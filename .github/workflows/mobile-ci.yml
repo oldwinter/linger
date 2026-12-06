@@ -35,7 +35,7 @@ env:
 jobs:
   changes:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       mobile: ${{ steps.filter.outputs.mobile }}
@@ -86,21 +86,39 @@ jobs:
     name: Mobile Go Vet, Race Tests & Builds
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
-          cache-dependency-path: mobile/go.sum
+          cache: false
+      # Single writer for the shared Linux mobile Go cache (restored read-only
+      # by the other Linux mobile jobs and release.yml on the same ubuntu-24.04
+      # runner image), eliminating ubuntu24/ubuntu26 splits and parallel races.
+      - id: mobile-go-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
+      - if: github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -exec touch -m -d '2 hours ago' {} +
+          fi
       - name: Install Linux UI build dependencies
         run: |
           sudo apt-get update
+          # Include fonts-noto-cjk so headless Pango layout tests measure real
+          # zh-Hans glyphs instead of oversized missing-glyph hexboxes on ubuntu-24.04.
           sudo apt-get install -y --no-install-recommends \
             libgl1-mesa-dev libwayland-dev libxkbcommon-dev \
             libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev \
-            pkg-config
+            pkg-config fonts-noto-cjk
       - name: Go vet
         working-directory: mobile
         run: make vet
@@ -116,6 +134,22 @@ jobs:
         run: |
           bash -n mobile/scripts/ci-android-emulator.sh
           bash mobile/scripts/ci-android-emulator.test.sh
+      - name: Populate full mobile Go module cache and prune stale build entries
+        if: success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        working-directory: mobile
+        run: |
+          set -euo pipefail
+          go mod download
+          if [ -d ~/.cache/go-build ]; then
+            find ~/.cache/go-build -type f -mmin +60 -delete
+          fi
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
 
   mobile-ios-sim-build:
     name: Mobile iOS Simulator Build
@@ -132,7 +166,15 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
-          cache-dependency-path: mobile/go.sum
+          cache: false
+      - id: mobile-go-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/Library/Caches/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
       - name: Cache pinned MyGo CLI
         id: mygo-cache
         uses: actions/cache@v6
@@ -149,24 +191,39 @@ jobs:
         if: failure()
         working-directory: mobile
         run: mygo doctor || true
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && steps.mobile-go-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/Library/Caches/go-build
+          key: ${{ steps.mobile-go-cache.outputs.cache-primary-key }}
 
   mobile-android-apk-build:
     name: Mobile Android ARM64 APK Build
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
-          cache-dependency-path: mobile/go.sum
+          cache: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-      - uses: actions/cache@v6
+      - id: mobile-gradle-cache
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.gradle/caches
@@ -209,12 +266,19 @@ jobs:
           go mod download
           chmod -R u+w "$(go env GOMODCACHE)/github.com/egoist"
           mygo build -platform android/arm64
+      - uses: actions/cache/save@v6
+        if: success() && github.event_name == 'push' && steps.mobile-gradle-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.mobile-gradle-cache.outputs.cache-primary-key }}
 
   mobile-android-e2e:
     name: Mobile Android Emulator E2E (x86_64)
     needs: changes
     if: needs.changes.outputs.mobile == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
       ANDROID_E2E_SYSTEM_IMAGE: system-images;android-34;aosp_atd;x86_64
@@ -225,12 +289,19 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
-          cache-dependency-path: mobile/go.sum
+          cache: false
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: |
             ~/.gradle/caches
@@ -332,7 +403,7 @@ jobs:
     name: Desktop Companion Gateway Tests & Typecheck
     needs: changes
     if: needs.changes.outputs.desktop == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -351,7 +422,7 @@ jobs:
     name: Cross-Stack Mobile + Companion Gateway TLS 1.3 E2E
     needs: changes
     if: needs.changes.outputs.cross_stack == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -361,7 +432,16 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: mobile/go.mod
-          cache-dependency-path: mobile/go.sum
+          cache: false
+      # Restore-only: never let this fast (~57s) E2E job write a partial Go
+      # cache ahead of mobile-go-test.
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: mobile-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mobile/go.sum') }}
+          restore-keys: mobile-go-${{ runner.os }}-${{ runner.arch }}-
       - name: Run Cross-Stack Go Mobile + Node Companion Gateway TLS 1.3 E2E
         working-directory: mobile
         shell: bash
@@ -379,3 +459,34 @@ jobs:
             echo "ERROR: Expected at least 4 passing TestCrossStackGoMobile tests, got $passed" >&2
             exit 1
           fi
+
+  prune-caches:
+    needs:
+      - mobile-go-test
+      - mobile-ios-sim-build
+      - mobile-android-apk-build
+      - mobile-android-e2e
+    if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prune superseded Mobile Actions caches on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/ci/prune-actions-caches.mjs \
+            --ref refs/heads/main \
+            --keep 1 \
+            --keep-latest mobile-go-Linux-X64- \
+            --keep-latest mobile-go-macOS- \
+            --keep-latest mobile-gradle-Linux- \
+            --keep-latest mobile-android-sysimg-Linux- \
+            --keep-latest mygo-Linux-X64- \
+            --keep-latest mygo-macOS- \
+            --drop-prefix setup-go-Linux-x64-ubuntu26- \
+            --drop-if-present setup-go-Linux-x64-ubuntu24-:mobile-go-Linux-X64- \
+            --drop-if-present setup-go-macOS-:mobile-go-macOS-

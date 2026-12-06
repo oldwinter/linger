@@ -296,14 +296,14 @@ jobs:
           node: false
           install: false
           go: true
+      # Keep Relay's module cache isolated from the root gomod cache (~564 MB)
+      # so a cold Relay run does not duplicate the monorepo's Go modules.
       - id: gomod
         uses: actions/cache/restore@v6
         with:
           path: ~/go/pkg/mod
-          key: gomod-relay-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/relay/go.sum') }}
-          restore-keys: |
-            gomod-relay-${{ runner.os }}-${{ runner.arch }}-
-            gomod-${{ runner.os }}-${{ runner.arch }}-
+          key: gomod-relay-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('apps/relay/go.sum') }}
+          restore-keys: gomod-relay-v2-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/cache/restore@v6
         with:
           path: ~/.cache/go-build
@@ -445,6 +445,10 @@ jobs:
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs['computer-go'] == 'true') }}
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      # Align with teamhub_cli_windows and release builds so both Windows jobs
+      # share one CGO_ENABLED=0 -trimpath GOCACHE entry set.
+      CGO_ENABLED: "0"
     defaults:
       run:
         shell: bash
@@ -459,10 +463,12 @@ jobs:
           echo "::error::The changes job did not succeed ($CHANGES_RESULT); no check can be skipped."
           exit 1
       - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup
         with:
+          node: false
+          install: false
+          go: true
           go-version-file: apps/computer/local-daemon/go.mod
-          cache: false
       # Same cache policy as the Linux Go checks: pull requests restore main's
       # latest entry and only pushes to main save.
       - name: Point the Go caches at the runner temp directory
@@ -493,9 +499,9 @@ jobs:
       # Builds every package and test for Windows, then runs the packages that
       # hold the Windows launcher, process Job, CLI, overlay path, private
       # file, daemon platform worker and update swap helper code.
-      - run: go test -run '^$' ./...
-      - run: go test ./cmd/linger-computer-launcher ./cmd/linger-pi-launcher ./cmd/linger-teamhub-launcher ./internal/computercli ./internal/computerconfig ./internal/localmodels ./internal/process ./internal/platform/winprocess ./internal/platform/privatefs ./internal/platform/winupdate ./cmd/linger-computer-daemon
-      - run: go test -v ./internal/provider -run '^TestWindowsAntigravityProbeUsesPrivateTempBase$'
+      - run: go test -trimpath -run '^$' ./...
+      - run: go test -trimpath ./cmd/linger-computer-launcher ./cmd/linger-pi-launcher ./cmd/linger-teamhub-launcher ./internal/computercli ./internal/computerconfig ./internal/localmodels ./internal/process ./internal/platform/winprocess ./internal/platform/privatefs ./internal/platform/winupdate ./cmd/linger-computer-daemon
+      - run: go test -trimpath -v ./internal/provider -run '^TestWindowsAntigravityProbeUsesPrivateTempBase$'
       # A failed run saves unpruned; the next successful push prunes.
       - if: success() && github.event_name == 'push'
         run: |
@@ -534,11 +540,30 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup
         with:
-          go: false
-      - uses: actions/setup-go@v7
-        with:
+          go: true
           go-version-file: apps/computer/local-daemon/go.mod
-          cache: false
+          # Only Windows Node job in CI, so it alone saves the Windows
+          # node_modules and pnpm-verified caches on main pushes.
+          save-node-modules: ${{ github.event_name == 'push' }}
+      # Restore read-only from the Windows Go module and build caches that
+      # computer_go_windows saves on main.
+      - name: Point the Go caches at the runner temp directory
+        shell: bash
+        run: |
+          echo "GOCACHE=$RUNNER_TEMP/go-build" >>"$GITHUB_ENV"
+          echo "GOMODCACHE=$RUNNER_TEMP/go-mod" >>"$GITHUB_ENV"
+      - uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/go-mod
+          key: gomod-Windows-${{ runner.arch }}-${{ hashFiles('apps/computer/local-daemon/go.sum') }}
+          restore-keys: gomod-Windows-${{ runner.arch }}-
+      - uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/go-build
+          key: go-computer-go-windows-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-computer-go-windows-${{ hashFiles('apps/computer/local-daemon/go.sum') }}-
+            go-computer-go-windows-
       - name: Run Windows private-directory and teamhub-cli tests
         shell: bash
         run: |
@@ -566,7 +591,7 @@ jobs:
             src/file-executor.test.ts \
             src/cli.errors.test.ts
           pnpm --filter @linger/teamhub-cli build
-          (cd apps/computer/local-daemon && go build -o ../../teamhub-cli/dist/teamhub.exe ./cmd/linger-teamhub-launcher)
+          (cd apps/computer/local-daemon && CGO_ENABLED=0 go build -trimpath -o ../../teamhub-cli/dist/teamhub.exe ./cmd/linger-teamhub-launcher)
           node -e '
             const { execFileSync } = require("node:child_process");
             const { mkdtempSync, rmSync } = require("node:fs");
@@ -587,3 +612,64 @@ jobs:
               rmSync(dir, { recursive: true, force: true });
             }
           '
+
+  # Retain only the newest cache entry per rolling SHA and superseded hash
+  # prefix on main so GitHub's 10 GiB Actions cache quota stays well below the
+  # LRU eviction threshold.
+  prune-caches:
+    needs:
+      - repository-gate
+      - packages
+      - desktop
+      - contracts
+      - teamhub
+      - relay
+      - computer_go
+      - computer_go_windows
+      - teamhub_cli_windows
+    if: ${{ always() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prune superseded Actions caches on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/ci/prune-actions-caches.mjs \
+            --ref refs/heads/main \
+            --keep 1 \
+            --keep-latest go-teamhub-Linux- \
+            --keep-latest go-desktop-Linux- \
+            --keep-latest go-computer-go-Linux- \
+            --keep-latest go-computer-go-windows- \
+            --keep-latest go-relay-Linux- \
+            --keep-latest go-contracts-Linux- \
+            --keep-latest golangci-lint-Linux- \
+            --keep-latest gomod-Linux-X64- \
+            --keep-latest gomod-relay-v2-Linux-X64- \
+            --keep-latest gomod-Windows-X64- \
+            --keep-latest node-modules-Linux-X64- \
+            --keep-latest node-modules-Windows-X64- \
+            --keep-latest pnpm-verified-Linux- \
+            --keep-latest pnpm-verified-Windows- \
+            --keep-latest teamhub-tools-Linux- \
+            --keep-latest native-runtimes-Linux- \
+            --keep-latest localmodels-test-kit-Linux-X64- \
+            --keep-latest toolcache-node-Linux-X64- \
+            --keep-latest toolcache-node-Windows-X64- \
+            --keep-latest toolcache-go-Linux-X64- \
+            --keep-latest toolcache-go-Windows-X64- \
+            --keep-latest desktop-gobuild-darwin-arm64- \
+            --keep-latest desktop-gobuild-linux-x64- \
+            --keep-latest desktop-gobuild-win32-x64- \
+            --drop-prefix setup-go-Linux-x64-ubuntu26- \
+            --drop-if-present gomod-relay-Linux-:gomod-relay-v2-Linux- \
+            --drop-if-present node-cache-Linux-x64-pnpm-:node-modules-Linux-X64- \
+            --drop-if-present node-cache-Windows-x64-pnpm-:node-modules-Windows-X64- \
+            --drop-if-present setup-go-Linux-x64-ubuntu24-:mobile-go-Linux-X64- \
+            --drop-if-present setup-go-macOS-:mobile-go-macOS- \
+            --prune-tag-caches
