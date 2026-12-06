@@ -39,6 +39,16 @@ const (
 	// bilingual Chinese/English text rendering.
 	PresetZImageTurboID = "z-image-turbo"
 
+	// MFluxFlux2CLI is the upstream filipstrand/mflux v0.24.0 CLI entrypoint for
+	// FLUX.2 Klein 4B text-to-image generation.
+	MFluxFlux2CLI = "mflux-generate-flux2"
+	// MFluxFlux2EditCLI is the upstream filipstrand/mflux v0.24.0 CLI entrypoint
+	// for FLUX.2 Klein 4B instruction-based image editing (--image-paths).
+	MFluxFlux2EditCLI = "mflux-generate-flux2-edit"
+	// MFluxZImageTurboCLI is the upstream filipstrand/mflux v0.24.0 CLI entrypoint
+	// for Z-Image-Turbo text-to-image generation.
+	MFluxZImageTurboCLI = "mflux-generate-z-image-turbo"
+
 	// DefaultMFluxHost enforces loopback binding for the managed mflux sidecar.
 	DefaultMFluxHost = "127.0.0.1"
 	// DefaultMFluxIdleTTL is the idle lifetime after which the managed mflux
@@ -170,36 +180,47 @@ func LookupImagePreset(modelID string) (ImagePreset, bool) {
 	return ImagePreset{}, false
 }
 
-// MFluxConfig configures an on-demand mflux loopback sidecar adapter.
+// MFluxConfig configures an mflux adapter that runs upstream filipstrand/mflux
+// v0.24.0 one-shot CLIs by default, or attaches to an existing loopback HTTP
+// sidecar when BaseURL is provided.
 type MFluxConfig struct {
-	// BinaryPath names the mflux executable (default: "mflux-serve", falling
-	// back to "mflux"). Must not contain shell metacharacters or traversal.
+	// BinaryPath optionally overrides the mflux executable for all presets
+	// (for example via LINGER_LOCAL_MEDIA_MFLUX_BIN or tests). When empty,
+	// each preset resolves its real upstream mflux CLI binary
+	// (`mflux-generate-flux2`, `mflux-generate-flux2-edit`,
+	// `mflux-generate-z-image-turbo`). Must not contain shell metacharacters
+	// or path traversal.
 	BinaryPath string
-	// BaseURL optionally attaches to an already-running loopback mflux server
-	// (strictly 127.0.0.1 / localhost / ::1 with explicit port). Leave empty
-	// for on-demand managed subprocess lifecycle.
+	// BaseURL optionally attaches to an already-running loopback mflux HTTP
+	// server (strictly 127.0.0.1 / localhost / ::1 with explicit port), such as
+	// mfluxible or mflux-server. Leave empty for controlled one-shot CLI runs.
 	BaseURL string
-	// Port optionally pins the loopback TCP port (0 allocates an ephemeral port).
+	// Port is retained for configuration compatibility and validated in [0, 65535].
 	Port int
-	// IdleTTL is how long the managed sidecar stays alive after the last job
-	// before terminating to release Metal memory. Defaults to 60s.
+	// IdleTTL is retained for status reporting compatibility. Defaults to 60s;
+	// one-shot CLI runs release 100% of Metal memory immediately on exit.
 	IdleTTL time.Duration
-	// StartupTimeout bounds waiting for the launched sidecar to pass /health.
+	// StartupTimeout is retained for configuration compatibility.
 	StartupTimeout time.Duration
-	// RequestTimeout bounds one image generation HTTP round-trip.
+	// RequestTimeout bounds one local image generation CLI run or HTTP call.
 	RequestTimeout time.Duration
-	// GracefulStopTimeout bounds waiting for graceful exit before kill.
+	// GracefulStopTimeout bounds waiting for graceful process-group exit before SIGKILL.
 	GracefulStopTimeout time.Duration
 	// Arbiter optionally coordinates 24 GiB unified memory before generation.
 	Arbiter *MemoryArbiter
-	// HTTPClient optionally overrides the loopback HTTP client (tests).
+	// HTTPClient optionally overrides the loopback HTTP client (attached mode / tests).
 	HTTPClient *http.Client
-	// LookPath optionally overrides exec.LookPath (tests).
+	// LookPath optionally overrides executable discovery (tests). When nil,
+	// discovery searches PATH plus ExtraPathDirs and DefaultUserBinDirs
+	// (~/.local/bin, /opt/homebrew/bin, /usr/local/bin).
 	LookPath func(file string) (string, error)
-	// ExtraArgs appends validated non-network CLI arguments to the sidecar.
+	// ExtraPathDirs optionally lists extra directories searched before
+	// DefaultUserBinDirs when LookPath is nil (for example macOS login-shell PATH).
+	ExtraPathDirs []string
+	// ExtraArgs appends validated non-network CLI arguments to the mflux CLI.
 	ExtraArgs []string
 	// Env optionally appends validated KEY=VALUE environment entries to the
-	// isolated sidecar environment (never inheriting ambient host secrets).
+	// isolated CLI environment (never inheriting ambient host secrets).
 	Env []string
 	// Now overrides time.Now (tests).
 	Now func() time.Time
@@ -264,29 +285,31 @@ type ImageGenerateResult struct {
 	Preset          ImagePreset `json:"preset"`
 }
 
-// MFluxStatus summarizes local image runtime availability and idle lifecycle.
+// MFluxStatus summarizes local image runtime availability and per-preset readiness.
 type MFluxStatus struct {
-	Installed      bool          `json:"installed"`
-	InstallHint    string        `json:"install_hint,omitempty"`
-	Running        bool          `json:"running"`
-	Attached       bool          `json:"attached"`
-	ActiveModel    string        `json:"active_model,omitempty"`
-	IdleTTLSeconds int           `json:"idle_ttl_seconds"`
-	Presets        []ImagePreset `json:"presets"`
+	Installed          bool            `json:"installed"`
+	InstallHint        string          `json:"install_hint,omitempty"`
+	Running            bool            `json:"running"`
+	Attached           bool            `json:"attached"`
+	ActiveModel        string          `json:"active_model,omitempty"`
+	IdleTTLSeconds     int             `json:"idle_ttl_seconds"`
+	PresetAvailability map[string]bool `json:"preset_availability,omitempty"`
+	Presets            []ImagePreset   `json:"presets"`
 }
 
-// MFluxAdapter manages an on-demand loopback mflux sidecar process with
-// automatic 60-second idle teardown and 24 GiB MemoryArbiter coordination.
+// MFluxAdapter runs upstream filipstrand/mflux v0.24.0 one-shot CLIs under
+// 24 GiB MemoryArbiter coordination (or relays to an attached loopback HTTP
+// server when BaseURL is configured).
 type MFluxAdapter struct {
 	cfg                 MFluxConfig
 	attachedBaseURL     string
 	idleTTL             time.Duration
-	startupTimeout      time.Duration
 	requestTimeout      time.Duration
 	gracefulStopTimeout time.Duration
 	arbiter             *MemoryArbiter
 	client              *http.Client
 	lookPath            func(string) (string, error)
+	extraPathDirs       []string
 	now                 func() time.Time
 
 	launchMu    sync.Mutex
@@ -294,11 +317,8 @@ type MFluxAdapter struct {
 	closed      bool
 	cmd         *exec.Cmd
 	exited      chan struct{}
-	sidecarURL  string
 	activeModel string
 	inFlight    int
-	idleTimer   *time.Timer
-	idleGen     uint64
 }
 
 // NewMFluxAdapter constructs a validated MFluxAdapter.
@@ -310,10 +330,6 @@ func NewMFluxAdapter(cfg MFluxConfig) (*MFluxAdapter, error) {
 	if idleTTL <= 0 {
 		idleTTL = DefaultMFluxIdleTTL
 	}
-	startupTimeout := cfg.StartupTimeout
-	if startupTimeout <= 0 {
-		startupTimeout = DefaultMFluxStartupTimeout
-	}
 	requestTimeout := cfg.RequestTimeout
 	if requestTimeout <= 0 {
 		requestTimeout = DefaultMFluxRequestTimeout
@@ -323,9 +339,12 @@ func NewMFluxAdapter(cfg MFluxConfig) (*MFluxAdapter, error) {
 		gracefulStop = DefaultMFluxGracefulStopTimeout
 	}
 	httpClient := wrapLoopbackHTTPClient(cfg.HTTPClient, requestTimeout)
+	extraPathDirs := dedupeCleanDirs(append(slices.Clone(cfg.ExtraPathDirs), extractPathDirsFromEnv(cfg.Env)...))
 	lookPath := cfg.LookPath
 	if lookPath == nil {
-		lookPath = exec.LookPath
+		lookPath = func(file string) (string, error) {
+			return LookPathWithFallback(file, extraPathDirs)
+		}
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -339,29 +358,75 @@ func NewMFluxAdapter(cfg MFluxConfig) (*MFluxAdapter, error) {
 		cfg:                 cfg,
 		attachedBaseURL:     attached,
 		idleTTL:             idleTTL,
-		startupTimeout:      startupTimeout,
 		requestTimeout:      requestTimeout,
 		gracefulStopTimeout: gracefulStop,
 		arbiter:             cfg.Arbiter,
 		client:              httpClient,
 		lookPath:            lookPath,
+		extraPathDirs:       extraPathDirs,
 		now:                 nowFn,
 	}, nil
 }
 
-// Status reports whether mflux is installed, currently running, and lists all
-// supported Apache-2.0 presets. Never crashes when mflux is missing.
-func (a *MFluxAdapter) Status() MFluxStatus {
+// Installed reports whether an attached mflux HTTP server is configured or at
+// least one built-in preset's mflux CLI binary is available on this computer.
+func (a *MFluxAdapter) Installed() bool {
 	if a == nil {
-		return MFluxStatus{
-			Installed:      false,
-			InstallHint:    MFluxInstallHint,
-			IdleTTLSeconds: int(DefaultMFluxIdleTTL.Seconds()),
-			Presets:        BuiltinImagePresets(),
+		return false
+	}
+	if a.attachedBaseURL != "" {
+		return true
+	}
+	for _, preset := range BuiltinImagePresets() {
+		if _, err := a.ResolveBinaryForPreset(preset.ID, false); err == nil {
+			return true
 		}
 	}
-	_, installErr := a.resolveBinary()
-	installed := a.attachedBaseURL != "" || installErr == nil
+	return false
+}
+
+// Status reports whether mflux is installed, per-preset CLI availability,
+// currently running state, and all supported Apache-2.0 presets. Never crashes
+// when mflux is missing.
+func (a *MFluxAdapter) Status() MFluxStatus {
+	presets := BuiltinImagePresets()
+	if a == nil {
+		avail := make(map[string]bool, len(presets)+1)
+		for _, p := range presets {
+			avail[p.ID] = false
+			if p.SupportsEdit {
+				avail[p.ID+":edit"] = false
+			}
+		}
+		return MFluxStatus{
+			Installed:          false,
+			InstallHint:        MFluxInstallHint,
+			IdleTTLSeconds:     int(DefaultMFluxIdleTTL.Seconds()),
+			PresetAvailability: avail,
+			Presets:            presets,
+		}
+	}
+
+	presetAvail := make(map[string]bool, len(presets)+1)
+	installed := a.attachedBaseURL != ""
+	for _, p := range presets {
+		if a.attachedBaseURL != "" {
+			presetAvail[p.ID] = true
+			if p.SupportsEdit {
+				presetAvail[p.ID+":edit"] = true
+			}
+			continue
+		}
+		_, genErr := a.ResolveBinaryForPreset(p.ID, false)
+		presetAvail[p.ID] = genErr == nil
+		if genErr == nil {
+			installed = true
+		}
+		if p.SupportsEdit {
+			_, editErr := a.ResolveBinaryForPreset(p.ID, true)
+			presetAvail[p.ID+":edit"] = editErr == nil
+		}
+	}
 
 	a.mu.Lock()
 	running := a.cmd != nil || a.attachedBaseURL != ""
@@ -373,17 +438,18 @@ func (a *MFluxAdapter) Status() MFluxStatus {
 		hint = MFluxInstallHint
 	}
 	return MFluxStatus{
-		Installed:      installed,
-		InstallHint:    hint,
-		Running:        running,
-		Attached:       a.attachedBaseURL != "",
-		ActiveModel:    activeModel,
-		IdleTTLSeconds: max(1, int(a.idleTTL.Seconds())),
-		Presets:        BuiltinImagePresets(),
+		Installed:          installed,
+		InstallHint:        hint,
+		Running:            running,
+		Attached:           a.attachedBaseURL != "",
+		ActiveModel:        activeModel,
+		IdleTTLSeconds:     max(1, int(a.idleTTL.Seconds())),
+		PresetAvailability: presetAvail,
+		Presets:            presets,
 	}
 }
 
-// Running reports whether a managed mflux sidecar subprocess is currently active.
+// Running reports whether a managed mflux CLI subprocess is currently active.
 func (a *MFluxAdapter) Running() bool {
 	if a == nil {
 		return false
@@ -393,9 +459,10 @@ func (a *MFluxAdapter) Running() bool {
 	return a.cmd != nil
 }
 
-// Generate validates req, enforces MemoryArbiter budgets (Coexist/SoftYield),
-// launches the mflux loopback sidecar on demand, runs generation or editing,
-// and arms the 60s idle auto-destroy timer once finished.
+// Generate validates req, verifies the target preset CLI availability before
+// unloading any LLM, enforces MemoryArbiter budgets (Coexist/SoftYield), and
+// executes either the attached loopback HTTP server or a controlled one-shot
+// upstream mflux CLI subprocess that releases 100% of Metal memory upon exit.
 func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (ImageGenerateResult, error) {
 	if a == nil {
 		return ImageGenerateResult{}, errors.New("mflux adapter is nil")
@@ -404,12 +471,15 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	if err != nil {
 		return ImageGenerateResult{}, err
 	}
+	isEdit := len(normalized.ReferenceImageBytes) > 0
 
 	// Verify mflux availability BEFORE asking MemoryArbiter to soft-yield any
 	// resident LLM so a missing binary never evicts the user's loaded model.
+	var resolvedBin string
 	if a.attachedBaseURL == "" {
-		if _, binErr := a.resolveBinary(); binErr != nil {
-			return ImageGenerateResult{}, binErr
+		resolvedBin, err = a.ResolveBinaryForPreset(preset.ID, isEdit)
+		if err != nil {
+			return ImageGenerateResult{}, err
 		}
 	}
 
@@ -428,13 +498,31 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	}
 
 	startedAt := a.now().UTC()
-	baseURL, releaseSidecar, err := a.acquireSidecar(ctx, preset)
-	if err != nil {
-		return ImageGenerateResult{}, err
+	var imgBytes []byte
+	var contentType string
+	if a.attachedBaseURL != "" {
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			return ImageGenerateResult{}, errors.New("mflux adapter is closed")
+		}
+		a.inFlight++
+		a.activeModel = preset.ID
+		a.mu.Unlock()
+		defer func() {
+			a.mu.Lock()
+			if a.inFlight > 0 {
+				a.inFlight--
+			}
+			if a.inFlight == 0 {
+				a.activeModel = ""
+			}
+			a.mu.Unlock()
+		}()
+		imgBytes, contentType, err = a.invokeSidecar(ctx, a.attachedBaseURL, preset, normalized)
+	} else {
+		imgBytes, contentType, err = a.runOneShotCLI(ctx, resolvedBin, preset, normalized)
 	}
-	defer releaseSidecar()
-
-	imgBytes, contentType, err := a.invokeSidecar(ctx, baseURL, preset, normalized)
 	if err != nil {
 		return ImageGenerateResult{}, err
 	}
@@ -462,30 +550,48 @@ func (a *MFluxAdapter) Generate(ctx context.Context, req ImageGenerateRequest) (
 	return res, nil
 }
 
-// Close immediately terminates any managed mflux sidecar subprocess and cancels
-// pending idle timers.
+// Close immediately terminates any active managed mflux CLI subprocess and its
+// process group.
 func (a *MFluxAdapter) Close(ctx context.Context) error {
 	if a == nil {
 		return nil
 	}
 	a.mu.Lock()
 	a.closed = true
-	if a.idleTimer != nil {
-		a.idleTimer.Stop()
-		a.idleTimer = nil
-	}
 	cmd := a.cmd
 	exited := a.exited
 	a.cmd = nil
 	a.exited = nil
-	a.sidecarURL = ""
 	a.activeModel = ""
 	a.mu.Unlock()
 
 	return a.stopProcess(ctx, cmd, exited)
 }
 
-func (a *MFluxAdapter) resolveBinary() (string, error) {
+// ResolveBinaryForPreset locates the executable for presetID (and edit mode).
+// If BinaryPath (or LINGER_LOCAL_MEDIA_MFLUX_BIN) is explicitly configured, it
+// is validated and resolved directly. Otherwise the real upstream mflux v0.24.0
+// family CLI (`mflux-generate-flux2`, `mflux-generate-flux2-edit`, or
+// `mflux-generate-z-image-turbo`) is looked up via LookPath (which by default
+// also checks ~/.local/bin, /opt/homebrew/bin, and /usr/local/bin).
+func (a *MFluxAdapter) ResolveBinaryForPreset(presetID string, isEdit bool) (string, error) {
+	if a == nil {
+		return "", &MFluxNotInstalledError{Binary: MFluxFlux2CLI, Hint: MFluxInstallHint}
+	}
+	trimmedPreset := strings.TrimSpace(presetID)
+	if trimmedPreset == "" {
+		trimmedPreset = PresetFlux2Klein4BID
+	}
+	preset, ok := LookupImagePreset(trimmedPreset)
+	if !ok {
+		return "", fmt.Errorf("%w: %q (supported: %s, %s)",
+			ErrUnknownImagePreset, trimmedPreset, PresetFlux2Klein4BID, PresetZImageTurboID)
+	}
+	if isEdit && !preset.SupportsEdit {
+		return "", fmt.Errorf("%w: model %q does not support reference image editing; use %s",
+			ErrInvalidImageRequest, preset.ID, PresetFlux2Klein4BID)
+	}
+
 	if configured := strings.TrimSpace(a.cfg.BinaryPath); configured != "" {
 		if err := validateExecutableToken(configured); err != nil {
 			return "", fmt.Errorf("%w: %w", ErrInvalidMFluxConfig, err)
@@ -498,102 +604,100 @@ func (a *MFluxAdapter) resolveBinary() (string, error) {
 			return configured, nil
 		}
 		resolved, err := a.lookPath(configured)
-		if err != nil {
+		if err != nil || strings.TrimSpace(resolved) == "" {
 			return "", &MFluxNotInstalledError{Binary: configured, Hint: MFluxInstallHint}
 		}
 		return resolved, nil
 	}
-	for _, candidate := range []string{"mflux-serve", "mflux"} {
-		if resolved, err := a.lookPath(candidate); err == nil && strings.TrimSpace(resolved) != "" {
-			return resolved, nil
-		}
+
+	candidate := upstreamMFluxBinaryForPreset(preset.ID, isEdit)
+	if resolved, err := a.lookPath(candidate); err == nil && strings.TrimSpace(resolved) != "" {
+		return resolved, nil
 	}
-	return "", &MFluxNotInstalledError{Binary: "mflux-serve", Hint: MFluxInstallHint}
+	return "", &MFluxNotInstalledError{Binary: candidate, Hint: MFluxInstallHint}
 }
 
-func (a *MFluxAdapter) acquireSidecar(ctx context.Context, preset ImagePreset) (string, func(), error) {
-	if a.attachedBaseURL != "" {
-		a.mu.Lock()
-		if a.closed {
-			a.mu.Unlock()
-			return "", nil, errors.New("mflux adapter is closed")
+func upstreamMFluxBinaryForPreset(presetID string, isEdit bool) string {
+	switch presetID {
+	case PresetZImageTurboID:
+		return MFluxZImageTurboCLI
+	case PresetFlux2Klein4BID:
+		if isEdit {
+			return MFluxFlux2EditCLI
 		}
-		a.inFlight++
-		a.activeModel = preset.ID
-		a.mu.Unlock()
-		return a.attachedBaseURL, func() {
-			a.mu.Lock()
-			if a.inFlight > 0 {
-				a.inFlight--
-			}
-			a.mu.Unlock()
-		}, nil
+		return MFluxFlux2CLI
+	default:
+		return MFluxFlux2CLI
 	}
+}
 
+func (a *MFluxAdapter) runOneShotCLI(
+	ctx context.Context,
+	bin string,
+	preset ImagePreset,
+	req ImageGenerateRequest,
+) ([]byte, string, error) {
 	a.launchMu.Lock()
 	defer a.launchMu.Unlock()
 
 	a.mu.Lock()
 	if a.closed {
 		a.mu.Unlock()
-		return "", nil, errors.New("mflux adapter is closed")
+		return nil, "", errors.New("mflux adapter is closed")
 	}
-	if a.idleTimer != nil {
-		a.idleTimer.Stop()
-		a.idleTimer = nil
-	}
-	a.idleGen++
-
-	// Reuse existing running sidecar when serving the same preset.
-	if a.cmd != nil && a.sidecarURL != "" && a.activeModel == preset.ID {
-		urlNow := a.sidecarURL
-		a.inFlight++
-		a.mu.Unlock()
-		return urlNow, a.releaseManagedRef, nil
-	}
-
-	// If another preset was previously loaded, shut it down cleanly before launching.
-	oldCmd := a.cmd
-	oldExited := a.exited
-	a.cmd = nil
-	a.exited = nil
-	a.sidecarURL = ""
-	a.activeModel = ""
-	a.inFlight++
 	a.mu.Unlock()
 
-	if oldCmd != nil {
-		_ = a.stopProcess(ctx, oldCmd, oldExited)
-	}
-
-	bin, err := a.resolveBinary()
+	tmpDir, err := createSecureTempDir("linger-mflux-*")
 	if err != nil {
-		a.releaseManagedRef()
-		return "", nil, err
+		return nil, "", fmt.Errorf("%w: create temporary working directory: %w", ErrMFluxSidecarFailed, err)
 	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	port := a.cfg.Port
-	if port == 0 {
-		allocated, portErr := allocateLoopbackPort()
-		if portErr != nil {
-			a.releaseManagedRef()
-			return "", nil, fmt.Errorf("%w: allocate loopback port: %w", ErrMFluxSidecarFailed, portErr)
+	refImagePath := ""
+	if len(req.ReferenceImageBytes) > 0 {
+		ext := imageExtensionForMime(req.ReferenceImageMimeType)
+		refImagePath = filepath.Join(tmpDir, "reference."+ext)
+		if err := os.WriteFile(refImagePath, req.ReferenceImageBytes, 0o600); err != nil {
+			return nil, "", fmt.Errorf("%w: write reference image temp file: %w", ErrMFluxSidecarFailed, err)
 		}
-		port = allocated
 	}
+	outputPath := filepath.Join(tmpDir, "output.png")
 
-	args := buildMFluxServeArgs(bin, preset, port, a.cfg.ExtraArgs)
+	args := buildMFluxCLIArgs(preset, req, outputPath, refImagePath, a.cfg.ExtraArgs)
+	outputBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd := exec.Command(bin, args...)
-	cmd.Env = buildIsolatedSidecarEnv(os.Environ(), a.cfg.Env)
+	cmd.Env = buildIsolatedCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs)
+	cmd.Stdout = outputBuf
+	cmd.Stderr = outputBuf
 	if err := process.Start(cmd); err != nil {
-		a.releaseManagedRef()
-		return "", nil, fmt.Errorf("%w: start mflux sidecar: %w", ErrMFluxSidecarFailed, err)
+		return nil, "", fmt.Errorf("%w: start mflux CLI: %w", ErrMFluxSidecarFailed, err)
 	}
 
 	exited := make(chan struct{})
-	sidecarURL := fmt.Sprintf("http://%s:%d", DefaultMFluxHost, port)
+	waitErrCh := make(chan error, 1)
+
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		go func() {
+			_ = cmd.Wait()
+			_ = process.Signal(cmd, syscall.SIGKILL)
+			_ = process.WaitEmpty(cmd, 2*time.Second)
+			process.Release(cmd)
+			close(exited)
+		}()
+		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		_ = a.stopProcess(stopCtx, cmd, exited)
+		cancel()
+		return nil, "", errors.New("mflux adapter closed during startup")
+	}
+	a.cmd = cmd
+	a.exited = exited
+	a.activeModel = preset.ID
+	a.mu.Unlock()
+
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
 		_ = process.Signal(cmd, syscall.SIGKILL)
 		_ = process.WaitEmpty(cmd, 2*time.Second)
 		process.Release(cmd)
@@ -601,114 +705,38 @@ func (a *MFluxAdapter) acquireSidecar(ctx context.Context, preset ImagePreset) (
 		if a.cmd == cmd {
 			a.cmd = nil
 			a.exited = nil
-			a.sidecarURL = ""
 			a.activeModel = ""
 		}
 		a.mu.Unlock()
+		waitErrCh <- waitErr
 		close(exited)
 	}()
 
-	if err := a.waitForReady(ctx, sidecarURL, exited); err != nil {
-		_ = a.stopProcess(context.Background(), cmd, exited)
-		a.releaseManagedRef()
-		return "", nil, err
-	}
-
-	a.mu.Lock()
-	if a.closed {
-		a.mu.Unlock()
-		_ = a.stopProcess(context.Background(), cmd, exited)
-		a.releaseManagedRef()
-		return "", nil, errors.New("mflux adapter closed during startup")
-	}
-	a.cmd = cmd
-	a.exited = exited
-	a.sidecarURL = sidecarURL
-	a.activeModel = preset.ID
-	a.mu.Unlock()
-
-	return sidecarURL, a.releaseManagedRef, nil
-}
-
-func (a *MFluxAdapter) releaseManagedRef() {
-	a.mu.Lock()
-	if a.inFlight > 0 {
-		a.inFlight--
-	}
-	if a.inFlight == 0 && !a.closed && a.cmd != nil {
-		a.idleGen++
-		gen := a.idleGen
-		if a.idleTimer != nil {
-			a.idleTimer.Stop()
-		}
-		a.idleTimer = time.AfterFunc(a.idleTTL, func() {
-			a.handleIdleExpiry(gen)
-		})
-	}
-	a.mu.Unlock()
-}
-
-func (a *MFluxAdapter) handleIdleExpiry(gen uint64) {
-	a.mu.Lock()
-	if a.closed || a.inFlight > 0 || a.idleGen != gen || a.cmd == nil {
-		a.mu.Unlock()
-		return
-	}
-	cmd := a.cmd
-	exited := a.exited
-	a.cmd = nil
-	a.exited = nil
-	a.sidecarURL = ""
-	a.activeModel = ""
-	a.idleTimer = nil
-	a.mu.Unlock()
-
-	stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
-	defer cancel()
-	_ = a.stopProcess(stopCtx, cmd, exited)
-}
-
-func (a *MFluxAdapter) waitForReady(ctx context.Context, baseURL string, exited <-chan struct{}) error {
-	waitCtx, cancel := context.WithTimeout(ctx, a.startupTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
 	defer cancel()
 
-	ticker := time.NewTicker(40 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		if a.probeHealth(waitCtx, baseURL) {
-			return nil
+	select {
+	case waitErr := <-waitErrCh:
+		<-exited
+		if waitErr != nil {
+			return nil, "", fmt.Errorf("%w: mflux CLI failed: %s", ErrMFluxSidecarFailed, formatCLIExitError(waitErr, outputBuf.String()))
 		}
-		select {
-		case <-exited:
-			return fmt.Errorf("%w: mflux sidecar exited before becoming ready", ErrMFluxSidecarFailed)
-		case <-waitCtx.Done():
-			return fmt.Errorf("%w: timed out waiting for mflux sidecar readiness: %w", ErrMFluxSidecarFailed, waitCtx.Err())
-		case <-ticker.C:
-		}
+	case <-reqCtx.Done():
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		_ = a.stopProcess(stopCtx, cmd, exited)
+		stopCancel()
+		return nil, "", fmt.Errorf("%w: %w", ErrMFluxSidecarFailed, reqCtx.Err())
 	}
-}
 
-func (a *MFluxAdapter) probeHealth(ctx context.Context, baseURL string) bool {
-	for _, suffix := range []string{"/health", "/v1/models"} {
-		probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, baseURL+suffix, nil)
-		if err != nil {
-			cancel()
-			continue
-		}
-		resp, err := a.client.Do(req)
-		cancel()
-		if err != nil {
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			return true
-		}
+	raw, err := readVerifiedOutputFile(outputPath, MaxGeneratedImageBytes, ErrMFluxSidecarFailed)
+	if err != nil {
+		return nil, "", err
 	}
-	return false
+	detected, ok := detectImageMimeType(raw)
+	if !ok {
+		return nil, "", fmt.Errorf("%w: mflux output is not a valid PNG, JPEG, or WebP image", ErrMFluxSidecarFailed)
+	}
+	return raw, detected, nil
 }
 
 func (a *MFluxAdapter) invokeSidecar(
@@ -818,18 +846,69 @@ func (a *MFluxAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited <-
 	}
 }
 
-func buildMFluxServeArgs(bin string, preset ImagePreset, port int, extra []string) []string {
-	base := strings.ToLower(filepath.Base(bin))
-	args := make([]string, 0, 12+len(extra))
-	if base == "mflux" || base == "mflux.exe" {
-		args = append(args, "serve")
+// buildMFluxCLIArgs builds upstream filipstrand/mflux v0.24.0 CLI arguments
+// while enforcing model-specific CLI guardrails:
+//   - FLUX.2 Klein 4B (`mflux-generate-flux2` / `mflux-generate-flux2-edit`):
+//     never passes `--negative-prompt` (listed in upstream REJECTED_OPTIONS),
+//     and omits `--guidance` unless explicitly 1.0 (distilled checkpoints fail
+//     on any guidance != 1.0).
+//   - Z-Image-Turbo (`mflux-generate-z-image-turbo`): omits both
+//     `--negative-prompt` and `--guidance` (ignored/unsupported by upstream).
+func buildMFluxCLIArgs(
+	preset ImagePreset,
+	req ImageGenerateRequest,
+	outputPath string,
+	refImagePath string,
+	extra []string,
+) []string {
+	args := make([]string, 0, 20+len(extra))
+	switch preset.ID {
+	case PresetFlux2Klein4BID:
+		args = append(args, "--model", preset.UpstreamModel)
+		if refImagePath != "" {
+			args = append(args, "--image-paths", refImagePath)
+		}
+		args = append(args,
+			"--prompt", req.Prompt,
+			"--width", strconv.Itoa(req.Width),
+			"--height", strconv.Itoa(req.Height),
+			"--steps", strconv.Itoa(req.Steps),
+			"-q", "4",
+			"--output", outputPath,
+		)
+		if req.Seed != nil {
+			args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
+		}
+		// Distilled FLUX.2 checkpoints reject any --guidance != 1.0.
+		if req.Guidance != nil && *req.Guidance == 1.0 {
+			args = append(args, "--guidance", "1.0")
+		}
+	case PresetZImageTurboID:
+		args = append(args,
+			"--prompt", req.Prompt,
+			"--width", strconv.Itoa(req.Width),
+			"--height", strconv.Itoa(req.Height),
+			"--steps", strconv.Itoa(req.Steps),
+			"-q", "4",
+			"--output", outputPath,
+		)
+		if req.Seed != nil {
+			args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
+		}
+	default:
+		args = append(args,
+			"--model", preset.UpstreamModel,
+			"--prompt", req.Prompt,
+			"--width", strconv.Itoa(req.Width),
+			"--height", strconv.Itoa(req.Height),
+			"--steps", strconv.Itoa(req.Steps),
+			"-q", "4",
+			"--output", outputPath,
+		)
+		if req.Seed != nil {
+			args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
+		}
 	}
-	args = append(args,
-		"--host", DefaultMFluxHost,
-		"--port", strconv.Itoa(port),
-		"--model", preset.UpstreamModel,
-		"--quantize", "4",
-	)
 	for _, arg := range extra {
 		if trimmed := strings.TrimSpace(arg); trimmed != "" {
 			args = append(args, trimmed)
@@ -1052,7 +1131,15 @@ var blockedSidecarLongFlags = []string{
 	"--listen",
 	"--port",
 	"--model",
+	"--model-dir",
 	"--output",
+	"--output-path",
+	"--image-paths",
+	"--prompt",
+	"--prompt-file",
+	"--negative-prompt",
+	"--guidance",
+	"--guide-scale",
 	"--quantize",
 	"--mcp-config",
 	"--api-key",
@@ -1186,19 +1273,6 @@ func isLoopbackHost(host string) bool {
 	trimmed = strings.TrimPrefix(strings.TrimSuffix(trimmed, "]"), "[")
 	ip := net.ParseIP(trimmed)
 	return ip != nil && ip.IsLoopback()
-}
-
-func allocateLoopbackPort() (int, error) {
-	ln, err := net.Listen("tcp", DefaultMFluxHost+":0")
-	if err != nil {
-		return 0, err
-	}
-	addr, ok := ln.Addr().(*net.TCPAddr)
-	_ = ln.Close()
-	if !ok || addr.Port <= 0 {
-		return 0, errors.New("failed to inspect allocated loopback port")
-	}
-	return addr.Port, nil
 }
 
 func dialLoopbackOnly(ctx context.Context, network, address string) (net.Conn, error) {

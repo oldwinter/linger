@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,6 +94,7 @@ type LocalMediaOptions struct {
 	Arbiter             *multimodal.MemoryArbiter
 	MFlux               *multimodal.MFluxAdapter
 	WanVideo            *multimodal.WanVideoAdapter
+	ExtraPathDirs       []string
 	StateDirectory      string
 	ListenAddress       string
 	BearerToken         string
@@ -150,12 +152,14 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 			PinnedBytes:              multimodal.DefaultPinnedReserveBytes,
 		})
 	}
+	extraPathDirs := append(slices.Clone(opts.ExtraPathDirs), multimodal.DefaultUserBinDirs()...)
 	mflux := opts.MFlux
 	if mflux == nil {
 		var err error
 		mflux, err = multimodal.NewMFluxAdapter(multimodal.MFluxConfig{
-			BinaryPath: strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_MFLUX_BIN")),
-			Arbiter:    arbiter,
+			BinaryPath:    strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_MFLUX_BIN")),
+			ExtraPathDirs: extraPathDirs,
+			Arbiter:       arbiter,
 		})
 		if err != nil {
 			return nil, err
@@ -165,8 +169,10 @@ func NewLocalMediaService(opts LocalMediaOptions) (*LocalMediaService, error) {
 	if wanVideo == nil {
 		var err error
 		wanVideo, err = multimodal.NewWanVideoAdapter(multimodal.WanVideoConfig{
-			BinaryPath: strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_WAN_BIN")),
-			Arbiter:    arbiter,
+			BinaryPath:    strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_WAN_BIN")),
+			ModelDir:      strings.TrimSpace(os.Getenv("LINGER_LOCAL_MEDIA_WAN_MODEL_DIR")),
+			ExtraPathDirs: extraPathDirs,
+			Arbiter:       arbiter,
 		})
 		if err != nil {
 			return nil, err
@@ -359,16 +365,17 @@ func (s *LocalMediaService) StatusPayload() map[string]any {
 	wv := s.wanVideo.Status()
 	arb := s.arbiter.Status()
 	return map[string]any{
-		"available":        true,
-		"installed":        mf.Installed,
-		"install_hint":     mf.InstallHint,
-		"running":          mf.Running,
-		"attached":         mf.Attached,
-		"active_model":     mf.ActiveModel,
-		"idle_ttl_seconds": mf.IdleTTLSeconds,
-		"gateway_url":      s.GatewayURL(),
-		"arbiter":          arb,
-		"models":           mf.Presets,
+		"available":           true,
+		"installed":           mf.Installed,
+		"install_hint":        mf.InstallHint,
+		"running":             mf.Running,
+		"attached":            mf.Attached,
+		"active_model":        mf.ActiveModel,
+		"idle_ttl_seconds":    mf.IdleTTLSeconds,
+		"preset_availability": mf.PresetAvailability,
+		"gateway_url":         s.GatewayURL(),
+		"arbiter":             arb,
+		"models":              mf.Presets,
 		"video": map[string]any{
 			"installed":    wv.Installed,
 			"install_hint": wv.InstallHint,

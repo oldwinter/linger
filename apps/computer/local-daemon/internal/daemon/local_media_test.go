@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -505,5 +506,56 @@ func TestLocalMediaGatewaySecurityBoundaries(t *testing.T) {
 	_ = secondVidResp.Body.Close()
 	if secondVidResp.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("second video status = %d, want 429", secondVidResp.StatusCode)
+	}
+}
+
+func TestResolveDefaultLocalMediaDiscoversHomeLocalBinWithoutPath(t *testing.T) {
+	fakeHome := t.TempDir()
+	localBin := filepath.Join(fakeHome, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatalf("mkdir .local/bin: %v", err)
+	}
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	for _, name := range []string{
+		multimodal.MFluxFlux2CLI,
+		multimodal.MFluxFlux2EditCLI,
+		multimodal.MFluxZImageTurboCLI,
+		multimodal.WanVideoGenerateCLI,
+	} {
+		binPath := filepath.Join(localBin, name+suffix)
+		if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("write stub %s: %v", name, err)
+		}
+	}
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("LINGER_LOCAL_MEDIA_MFLUX_BIN", "")
+	t.Setenv("LINGER_LOCAL_MEDIA_WAN_BIN", "")
+
+	svc := resolveDefaultLocalMedia(nil, t.TempDir(), nil)
+	if svc == nil {
+		t.Fatal("expected resolveDefaultLocalMedia to return a service")
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(ctx)
+	}()
+
+	payload := svc.StatusPayload()
+	if installed, _ := payload["installed"].(bool); !installed {
+		t.Fatalf("expected mflux installed=true via ~/.local/bin fallback, got %+v", payload)
+	}
+	avail, _ := payload["preset_availability"].(map[string]bool)
+	if !avail[multimodal.PresetFlux2Klein4BID] || !avail[multimodal.PresetFlux2Klein4BID+":edit"] || !avail[multimodal.PresetZImageTurboID] {
+		t.Fatalf("expected all mflux presets available via ~/.local/bin, got %+v", avail)
+	}
+	videoMap, _ := payload["video"].(map[string]any)
+	if videoInstalled, _ := videoMap["installed"].(bool); !videoInstalled {
+		t.Fatalf("expected Wan2.1 video installed=true via ~/.local/bin fallback, got %+v", videoMap)
 	}
 }

@@ -5,15 +5,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"math"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -23,7 +23,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
-// tinyPNG is a valid 1x1 PNG image used across mock sidecar tests.
+// tinyPNG is a valid 1x1 PNG image used across mock CLI and attached sidecar tests.
 var tinyPNG = []byte{
 	0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
 	0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -53,26 +53,9 @@ func TestMain(m *testing.M) {
 }
 
 func runMockMFluxHelperProcess(args []string) {
-	host := DefaultMFluxHost
-	port := "0"
-	model := ""
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--host":
-			if i+1 < len(args) {
-				host = args[i+1]
-				i++
-			}
-		case "--port":
-			if i+1 < len(args) {
-				port = args[i+1]
-				i++
-			}
-		case "--model":
-			if i+1 < len(args) {
-				model = args[i+1]
-				i++
-			}
+	if argsFile := os.Getenv("LINGER_TEST_ARGS_PROBE_FILE"); argsFile != "" {
+		if encoded, err := json.Marshal(args); err == nil {
+			_ = os.WriteFile(argsFile, encoded, 0o600)
 		}
 	}
 	if probeFile := os.Getenv("LINGER_TEST_SECRET_PROBE_FILE"); probeFile != "" {
@@ -95,50 +78,67 @@ func runMockMFluxHelperProcess(args []string) {
 			}
 		}
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
-	if err != nil {
+	if sleepMs := os.Getenv("LINGER_TEST_SLEEP_MS"); sleepMs != "" {
+		if ms, err := strconv.Atoi(sleepMs); err == nil && ms > 0 {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+	}
+
+	outputPath := ""
+	refPath := ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--negative-prompt":
+			_, _ = fmt.Fprintln(os.Stderr, "--negative-prompt is not supported for FLUX.2.")
+			os.Exit(2)
+		case "--guidance":
+			if i+1 < len(args) {
+				if args[i+1] != "1.0" && args[i+1] != "1" {
+					_, _ = fmt.Fprintln(os.Stderr, "--guidance is only supported for FLUX.2 base models. Use --guidance 1.0.")
+					os.Exit(2)
+				}
+				i++
+			}
+		case "--output":
+			if i+1 < len(args) {
+				outputPath = args[i+1]
+				i++
+			}
+		case "--image-paths":
+			if i+1 < len(args) {
+				refPath = args[i+1]
+				i++
+			}
+		}
+	}
+	if outputPath == "" {
+		_, _ = fmt.Fprintln(os.Stderr, "missing --output argument")
 		os.Exit(2)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","model":"` + model + `"}`))
-	})
-	mux.HandleFunc("/v1/images/generations", func(w http.ResponseWriter, r *http.Request) {
-		defer func() { _ = r.Body.Close() }()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]string{
-				{"b64_json": base64.StdEncoding.EncodeToString(tinyPNG)},
-			},
-		})
-	})
-	mux.HandleFunc("/v1/images/edits", func(w http.ResponseWriter, r *http.Request) {
-		defer func() { _ = r.Body.Close() }()
-		if err := r.ParseMultipartForm(MaxReferenceImageBytes); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		file, _, err := r.FormFile("image")
+	if refPath != "" {
+		rawRef, err := os.ReadFile(refPath)
 		if err != nil {
-			http.Error(w, "missing image", http.StatusBadRequest)
-			return
+			_, _ = fmt.Fprintf(os.Stderr, "failed to read --image-paths %s: %v\n", refPath, err)
+			os.Exit(2)
 		}
-		_, _ = io.ReadAll(file)
-		_ = file.Close()
-		w.Header().Set("Content-Type", "image/png")
-		_, _ = w.Write(tinyPNG)
-	})
-	srv := &http.Server{Handler: mux}
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
-	go func() {
-		<-sigCh
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	}()
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if _, ok := detectImageMimeType(rawRef); !ok {
+			_, _ = fmt.Fprintln(os.Stderr, "reference image is not a valid image")
+			os.Exit(2)
+		}
+		if refProbe := os.Getenv("LINGER_TEST_REF_PATH_FILE"); refProbe != "" {
+			_ = os.WriteFile(refProbe, []byte(refPath), 0o600)
+		}
+	}
+	if outProbe := os.Getenv("LINGER_TEST_OUTPUT_PATH_FILE"); outProbe != "" {
+		_ = os.WriteFile(outProbe, []byte(outputPath), 0o600)
+	}
+
+	payload := tinyPNG
+	if os.Getenv("LINGER_TEST_BAD_OUTPUT") == "1" {
+		payload = []byte("not-a-valid-png")
+	}
+	if err := os.WriteFile(outputPath, payload, 0o600); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "write output failed: %v\n", err)
 		os.Exit(3)
 	}
 	os.Exit(0)
@@ -188,9 +188,15 @@ func TestMFluxMissingBinaryReturnsActionableHintWithoutUnloadingLLM(t *testing.T
 		t.Fatalf("NewMFluxAdapter: %v", err)
 	}
 
+	if adapter.Installed() {
+		t.Fatal("expected Installed() == false when no mflux CLIs are present")
+	}
 	status := adapter.Status()
 	if status.Installed || status.InstallHint == "" || len(status.Presets) != 2 {
 		t.Fatalf("unexpected missing-mflux status: %+v", status)
+	}
+	if status.PresetAvailability[PresetFlux2Klein4BID] || status.PresetAvailability[PresetZImageTurboID] {
+		t.Fatalf("expected all presets unavailable, got %+v", status.PresetAvailability)
 	}
 
 	_, err = adapter.Generate(t.Context(), ImageGenerateRequest{
@@ -208,12 +214,89 @@ func TestMFluxMissingBinaryReturnsActionableHintWithoutUnloadingLLM(t *testing.T
 	}
 }
 
-func TestMFluxOnDemandLifecycleAndIdleAutoDestroy(t *testing.T) {
+func TestMFluxPresetBinaryResolutionAndHomeLocalBinFallback(t *testing.T) {
+	// 1. Partial installation: only z-image-turbo CLI installed.
+	partial, err := NewMFluxAdapter(MFluxConfig{
+		LookPath: func(file string) (string, error) {
+			if file == MFluxZImageTurboCLI {
+				return "/Users/test/.local/bin/" + MFluxZImageTurboCLI, nil
+			}
+			return "", errors.New("not found")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter partial: %v", err)
+	}
+	if !partial.Installed() {
+		t.Fatal("expected Installed() == true when at least one preset CLI is installed")
+	}
+	status := partial.Status()
+	if !status.Installed || !status.PresetAvailability[PresetZImageTurboID] || status.PresetAvailability[PresetFlux2Klein4BID] || status.PresetAvailability[PresetFlux2Klein4BID+":edit"] {
+		t.Fatalf("unexpected partial preset availability: %+v", status.PresetAvailability)
+	}
+	if got, err := partial.ResolveBinaryForPreset(PresetZImageTurboID, false); err != nil || !strings.HasSuffix(got, MFluxZImageTurboCLI) {
+		t.Fatalf("ResolveBinaryForPreset(z-image-turbo) = %q, %v", got, err)
+	}
+	if _, err := partial.ResolveBinaryForPreset(PresetFlux2Klein4BID, false); !errors.Is(err, ErrMFluxNotInstalled) {
+		t.Fatalf("expected ErrMFluxNotInstalled for missing flux2 CLI, got %v", err)
+	}
+	if _, err := partial.ResolveBinaryForPreset(PresetFlux2Klein4BID, true); !errors.Is(err, ErrMFluxNotInstalled) {
+		t.Fatalf("expected ErrMFluxNotInstalled for missing flux2-edit CLI, got %v", err)
+	}
+
+	// 2. Full installation under $HOME/.local/bin discovered even when PATH omits it
+	//    (simulating macOS Electron GUI LaunchAgent PATH).
+	fakeHome := t.TempDir()
+	localBin := filepath.Join(fakeHome, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatalf("mkdir .local/bin: %v", err)
+	}
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	for _, name := range []string{MFluxFlux2CLI, MFluxFlux2EditCLI, MFluxZImageTurboCLI} {
+		binPath := filepath.Join(localBin, name+suffix)
+		if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("write stub %s: %v", name, err)
+		}
+	}
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("PATH", t.TempDir()) // Empty PATH lacking ~/.local/bin.
+
+	autoAdapter, err := NewMFluxAdapter(MFluxConfig{})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter auto: %v", err)
+	}
+	if !autoAdapter.Installed() {
+		t.Fatal("expected autoAdapter.Installed() == true via ~/.local/bin fallback")
+	}
+	gotFlux2, err := autoAdapter.ResolveBinaryForPreset(PresetFlux2Klein4BID, false)
+	if err != nil || filepath.Dir(gotFlux2) != localBin || !strings.HasPrefix(filepath.Base(gotFlux2), MFluxFlux2CLI) {
+		t.Fatalf("ResolveBinaryForPreset(flux2, false) = %q, %v", gotFlux2, err)
+	}
+	gotFlux2Edit, err := autoAdapter.ResolveBinaryForPreset(PresetFlux2Klein4BID, true)
+	if err != nil || filepath.Dir(gotFlux2Edit) != localBin || !strings.HasPrefix(filepath.Base(gotFlux2Edit), MFluxFlux2EditCLI) {
+		t.Fatalf("ResolveBinaryForPreset(flux2, true) = %q, %v", gotFlux2Edit, err)
+	}
+	gotZImage, err := autoAdapter.ResolveBinaryForPreset(PresetZImageTurboID, false)
+	if err != nil || filepath.Dir(gotZImage) != localBin || !strings.HasPrefix(filepath.Base(gotZImage), MFluxZImageTurboCLI) {
+		t.Fatalf("ResolveBinaryForPreset(z-image-turbo, false) = %q, %v", gotZImage, err)
+	}
+}
+
+func TestMFluxOneShotCLILifecycleEditAndGuardrails(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
 	t.Setenv("LINGER_TEST_MFLUX_HELPER", "1")
+
+	probeDir := t.TempDir()
+	argsFile := filepath.Join(probeDir, "args.json")
+	refPathFile := filepath.Join(probeDir, "ref_path.txt")
+	outPathFile := filepath.Join(probeDir, "out_path.txt")
 
 	llm := &fakeLLMController{
 		models: []LoadedModelInfo{
@@ -227,10 +310,13 @@ func TestMFluxOnDemandLifecycleAndIdleAutoDestroy(t *testing.T) {
 	})
 
 	adapter, err := NewMFluxAdapter(MFluxConfig{
-		BinaryPath:     exe,
-		Env:            []string{"LINGER_TEST_MFLUX_HELPER=1"},
-		IdleTTL:        120 * time.Millisecond,
-		StartupTimeout: 5 * time.Second,
+		BinaryPath: exe,
+		Env: []string{
+			"LINGER_TEST_MFLUX_HELPER=1",
+			"LINGER_TEST_ARGS_PROBE_FILE=" + argsFile,
+			"LINGER_TEST_REF_PATH_FILE=" + refPathFile,
+			"LINGER_TEST_OUTPUT_PATH_FILE=" + outPathFile,
+		},
 		RequestTimeout: 5 * time.Second,
 		Arbiter:        arbiter,
 	})
@@ -240,13 +326,19 @@ func TestMFluxOnDemandLifecycleAndIdleAutoDestroy(t *testing.T) {
 	defer func() { _ = adapter.Close(context.Background()) }()
 
 	if adapter.Running() {
-		t.Fatal("sidecar should not run before first request (on-demand)")
+		t.Fatal("CLI worker should not run before first request")
 	}
 
-	// 1. Text-to-image generation triggers on-demand start + soft-yield of 20B LLM.
+	// 1. FLUX.2 txt2img triggers SoftYield of 20B LLM, strips --negative-prompt
+	//    and non-1.0 --guidance (which upstream FLUX.2 rejects), and exits immediately.
+	nonOneGuidance := 7.5
+	seed := int64(42)
 	res, err := adapter.Generate(t.Context(), ImageGenerateRequest{
-		Model:  PresetFlux2Klein4BID,
-		Prompt: "minimalist studio photograph of a ceramic teacup",
+		Model:          PresetFlux2Klein4BID,
+		Prompt:         "minimalist studio photograph of a ceramic teacup",
+		NegativePrompt: "blurry, watermark",
+		Guidance:       &nonOneGuidance,
+		Seed:           &seed,
 	})
 	if err != nil {
 		t.Fatalf("Generate flux2-klein-4b: %v", err)
@@ -257,14 +349,43 @@ func TestMFluxOnDemandLifecycleAndIdleAutoDestroy(t *testing.T) {
 	if res.ArbiterStrategy != StrategySoftYield || res.YieldReason != "yielded_to_modality:image" {
 		t.Fatalf("expected SoftYield for 20B + flux2-klein-4b, got strategy=%s reason=%q", res.ArbiterStrategy, res.YieldReason)
 	}
-	if !adapter.Running() {
-		t.Fatal("sidecar should stay warm immediately after generation until IdleTTL elapses")
+	if adapter.Running() {
+		t.Fatal("one-shot mflux CLI must exit immediately after generation to release Metal memory")
 	}
 
-	// 2. Instruction edit with reference PNG reuses warm flux2-klein-4b sidecar.
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read args probe: %v", err)
+	}
+	var flux2Args []string
+	if err := json.Unmarshal(rawArgs, &flux2Args); err != nil {
+		t.Fatalf("decode flux2 args: %v", err)
+	}
+	if slices.Contains(flux2Args, "--negative-prompt") {
+		t.Fatalf("flux2 CLI must NEVER pass --negative-prompt, got %v", flux2Args)
+	}
+	if slices.Contains(flux2Args, "--guidance") {
+		t.Fatalf("flux2 CLI must omit non-1.0 --guidance, got %v", flux2Args)
+	}
+	if !slices.Contains(flux2Args, "--model") || !slices.Contains(flux2Args, "flux2-klein-4b") || !slices.Contains(flux2Args, "-q") || !slices.Contains(flux2Args, "--seed") {
+		t.Fatalf("unexpected flux2 CLI args: %v", flux2Args)
+	}
+	// Verify temporary directory was deleted after completion.
+	outPathRaw, _ := os.ReadFile(outPathFile)
+	if outDir := filepath.Dir(strings.TrimSpace(string(outPathRaw))); outDir != "" {
+		if _, statErr := os.Stat(outDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected temp working dir %q to be deleted after Generate, stat err=%v", outDir, statErr)
+		}
+	}
+
+	// 2. Instruction edit with reference PNG passes --image-paths, supports --guidance 1.0,
+	//    and cleans up the 0600 temp reference file afterward.
+	distilledGuidance := 1.0
 	editRes, err := adapter.Generate(t.Context(), ImageGenerateRequest{
 		Model:               PresetFlux2Klein4BID,
 		Prompt:              "turn the teacup cobalt blue",
+		NegativePrompt:      "low quality",
+		Guidance:            &distilledGuidance,
 		ReferenceImageBytes: tinyPNG,
 	})
 	if err != nil {
@@ -273,14 +394,103 @@ func TestMFluxOnDemandLifecycleAndIdleAutoDestroy(t *testing.T) {
 	if editRes.ContentType != "image/png" || editRes.SizeBytes != len(tinyPNG) {
 		t.Fatalf("unexpected edit result: %+v", editRes)
 	}
-
-	// 3. After IdleTTL elapses with zero active jobs, sidecar auto-destroys to free Metal RAM.
-	deadline := time.Now().Add(3 * time.Second)
-	for adapter.Running() && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
+	rawEditArgs, _ := os.ReadFile(argsFile)
+	var editArgs []string
+	_ = json.Unmarshal(rawEditArgs, &editArgs)
+	if !slices.Contains(editArgs, "--image-paths") {
+		t.Fatalf("expected --image-paths in flux2 edit args, got %v", editArgs)
 	}
-	if adapter.Running() {
-		t.Fatal("expected mflux sidecar to auto-destroy after IdleTTL")
+	if slices.Contains(editArgs, "--negative-prompt") {
+		t.Fatalf("flux2 edit must NEVER pass --negative-prompt, got %v", editArgs)
+	}
+	if !slices.Contains(editArgs, "--guidance") || !slices.Contains(editArgs, "1.0") {
+		t.Fatalf("expected explicit --guidance 1.0 to be forwarded for flux2-klein-4b, got %v", editArgs)
+	}
+	refPathRaw, _ := os.ReadFile(refPathFile)
+	if refPath := strings.TrimSpace(string(refPathRaw)); refPath != "" {
+		if _, statErr := os.Stat(refPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected temp reference image %q to be removed after edit, stat err=%v", refPath, statErr)
+		}
+	}
+
+	// 3. Z-Image-Turbo omits --model, --negative-prompt, and --guidance.
+	zRes, err := adapter.Generate(t.Context(), ImageGenerateRequest{
+		Model:          PresetZImageTurboID,
+		Prompt:         "clean bookstore typography poster",
+		NegativePrompt: "noisy",
+		Guidance:       &distilledGuidance,
+	})
+	if err != nil {
+		t.Fatalf("Generate z-image-turbo: %v", err)
+	}
+	if zRes.Model != PresetZImageTurboID || zRes.Steps != 9 {
+		t.Fatalf("unexpected z-image-turbo result: %+v", zRes)
+	}
+	rawZArgs, _ := os.ReadFile(argsFile)
+	var zArgs []string
+	_ = json.Unmarshal(rawZArgs, &zArgs)
+	if slices.Contains(zArgs, "--negative-prompt") || slices.Contains(zArgs, "--guidance") || slices.Contains(zArgs, "--model") {
+		t.Fatalf("z-image-turbo must omit --model, --negative-prompt, and --guidance, got %v", zArgs)
+	}
+}
+
+func TestMFluxCLITimeoutReapsGrandchildrenAndRejectsBadOutput(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	// 1. Timeout cancels in-flight CLI and reaps spawned grandchild process group.
+	tmpDir := t.TempDir()
+	grandchildFile := filepath.Join(tmpDir, "timeout_grandchild.pid")
+	slowAdapter, err := NewMFluxAdapter(MFluxConfig{
+		BinaryPath: exe,
+		Env: []string{
+			"LINGER_TEST_MFLUX_HELPER=1",
+			"LINGER_TEST_SLEEP_MS=10000",
+			"LINGER_TEST_SPAWN_GRANDCHILD_FILE=" + grandchildFile,
+		},
+		RequestTimeout:      250 * time.Millisecond,
+		GracefulStopTimeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter slow: %v", err)
+	}
+	defer func() { _ = slowAdapter.Close(context.Background()) }()
+
+	_, err = slowAdapter.Generate(t.Context(), ImageGenerateRequest{
+		Model:  PresetFlux2Klein4BID,
+		Prompt: "slow render",
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on CLI timeout, got %v", err)
+	}
+	if slowAdapter.Running() {
+		t.Fatal("expected slowAdapter.Running() == false after timeout cleanup")
+	}
+	if pidRaw, readErr := os.ReadFile(grandchildFile); readErr == nil {
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(pidRaw))); convErr == nil && pid > 0 {
+			assertGrandchildReaped(t, pid, 2*time.Second)
+		}
+	}
+
+	// 2. Corrupt non-image output file is rejected cleanly.
+	badOutAdapter, err := NewMFluxAdapter(MFluxConfig{
+		BinaryPath: exe,
+		Env: []string{
+			"LINGER_TEST_MFLUX_HELPER=1",
+			"LINGER_TEST_BAD_OUTPUT=1",
+		},
+		RequestTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewMFluxAdapter bad output: %v", err)
+	}
+	if _, err := badOutAdapter.Generate(t.Context(), ImageGenerateRequest{
+		Model:  PresetFlux2Klein4BID,
+		Prompt: "bad png",
+	}); !errors.Is(err, ErrMFluxSidecarFailed) {
+		t.Fatalf("expected ErrMFluxSidecarFailed for invalid output bytes, got %v", err)
 	}
 }
 
@@ -377,9 +587,13 @@ func TestMFluxSecurityHardening(t *testing.T) {
 		{"--model=evil"},
 		{"-m", "evil"},
 		{"--output=/tmp/pwn"},
+		{"--output-path=/tmp/pwn"},
 		{"-o", "/tmp/pwn"},
 		{"--quantize=8"},
 		{"-q", "8"},
+		{"--negative-prompt=bad"},
+		{"--guidance=7.5"},
+		{"--image-paths=/etc/passwd"},
 		{"--api-key=secret"},
 		{"--config=/tmp/cfg"},
 	}
@@ -435,7 +649,7 @@ func TestMFluxSecurityHardening(t *testing.T) {
 		t.Fatalf("307 redirect err=%v, want ErrMFluxSidecarFailed", err)
 	}
 
-	// 3. Managed sidecar strips host secret env vars AND terminates grandchild worker processes on Close.
+	// 3. Managed CLI strips host secret env vars AND terminates grandchild worker processes on exit.
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -456,13 +670,12 @@ func TestMFluxSecurityHardening(t *testing.T) {
 			"LINGER_TEST_SECRET_PROBE_FILE=" + probeFile,
 			"LINGER_TEST_SPAWN_GRANDCHILD_FILE=" + grandchildFile,
 		},
-		IdleTTL:        5 * time.Second,
-		StartupTimeout: 5 * time.Second,
 		RequestTimeout: 5 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("NewMFluxAdapter managed: %v", err)
 	}
+	defer func() { _ = managed.Close(context.Background()) }()
 	if _, err := managed.Generate(t.Context(), ImageGenerateRequest{
 		Model:  PresetFlux2Klein4BID,
 		Prompt: "alpine lake",
@@ -475,7 +688,7 @@ func TestMFluxSecurityHardening(t *testing.T) {
 		t.Fatalf("read env probe file: %v", err)
 	}
 	if string(verdict) != "CLEAN" {
-		t.Fatalf("sidecar env probe = %q, want CLEAN (host secrets must not leak)", string(verdict))
+		t.Fatalf("CLI env probe = %q, want CLEAN (host secrets must not leak)", string(verdict))
 	}
 
 	pidRaw, err := os.ReadFile(grandchildFile)
@@ -485,12 +698,6 @@ func TestMFluxSecurityHardening(t *testing.T) {
 	grandchildPID, err := strconv.Atoi(strings.TrimSpace(string(pidRaw)))
 	if err != nil || grandchildPID <= 0 {
 		t.Fatalf("invalid grandchild pid %q: %v", string(pidRaw), err)
-	}
-
-	closeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if err := managed.Close(closeCtx); err != nil {
-		t.Fatalf("Close: %v", err)
 	}
 	assertGrandchildReaped(t, grandchildPID, 2*time.Second)
 }

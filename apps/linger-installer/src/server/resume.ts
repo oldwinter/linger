@@ -31,6 +31,7 @@ export interface ResumeOptions {
   sourceRepo: string;
   instanceName: string;
   externalComputer?: boolean;
+  daemonStateDirectory?: string;
   signal: AbortSignal;
   log: (message: string) => void;
   onRuntimeDescriptors?: (descriptors: RuntimeDescriptor[]) => void;
@@ -204,6 +205,9 @@ export async function resumeSourceInstance(
         home: options.home,
         repo: options.sourceRepo,
         externalComputer: options.externalComputer,
+        ...(options.daemonStateDirectory
+          ? { daemonStateDirectory: options.daemonStateDirectory }
+          : {}),
         // A different checkout may pin newer runtimes, so only a resume on the
         // same checkout reuses the installed runtime unconditionally; a
         // cross-version update reuses it when compatible with the pinned baseline.

@@ -390,6 +390,8 @@ it("routes --switch-release baseline to restoreBaselineNativeRelease", async () 
       fileURLToPath(new URL("./main.ts", import.meta.url)),
       "--home",
       "/tmp/linger-baseline-home",
+      "--daemon-state-dir",
+      "/tmp/linger-daemon-state",
       "--instance",
       "desktop",
       "--switch-release",
@@ -404,6 +406,7 @@ it("routes --switch-release baseline to restoreBaselineNativeRelease", async () 
       { name: "desktop" },
       expect.objectContaining({
         home: path.resolve("/tmp/linger-baseline-home"),
+        daemonStateDirectory: path.resolve("/tmp/linger-daemon-state"),
         services: ["teamhub", "node-services", "web"],
       }),
     );

@@ -5,11 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"net"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/signal"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,50 +57,32 @@ func TestMain(m *testing.M) {
 }
 
 func runMockMFluxWorker(args []string) {
-	host := multimodal.DefaultMFluxHost
-	port := "0"
+	outputPath := ""
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
-		case "--host":
+		case "--negative-prompt":
+			_, _ = fmt.Fprintln(os.Stderr, "--negative-prompt is rejected by FLUX.2")
+			os.Exit(2)
+		case "--guidance":
 			if i+1 < len(args) {
-				host = args[i+1]
+				if args[i+1] != "1.0" && args[i+1] != "1" {
+					_, _ = fmt.Fprintln(os.Stderr, "--guidance must be 1.0 for distilled FLUX.2")
+					os.Exit(2)
+				}
 				i++
 			}
-		case "--port":
+		case "--output":
 			if i+1 < len(args) {
-				port = args[i+1]
+				outputPath = args[i+1]
 				i++
 			}
 		}
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
-	if err != nil {
+	if outputPath == "" {
+		_, _ = fmt.Fprintln(os.Stderr, "missing --output")
 		os.Exit(2)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	})
-	mux.HandleFunc("/v1/images/generations", func(w http.ResponseWriter, r *http.Request) {
-		defer func() { _ = r.Body.Close() }()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]string{
-				{"b64_json": base64.StdEncoding.EncodeToString(tinyPNG)},
-			},
-		})
-	})
-	srv := &http.Server{Handler: mux}
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
-	go func() {
-		<-sigCh
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	}()
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := os.WriteFile(outputPath, tinyPNG, 0o600); err != nil {
 		os.Exit(3)
 	}
 	os.Exit(0)
