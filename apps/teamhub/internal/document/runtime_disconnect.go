@@ -51,6 +51,10 @@ func insertRuntimeDisconnect(ctx context.Context, tx pgx.Tx, documentID, actorID
 	if err := tx.QueryRow(ctx, `SELECT txid_current()::text`).Scan(&transactionID); err != nil {
 		return err
 	}
+	return insertRuntimeDisconnectWithTxID(ctx, tx, documentID, actorID, transactionID)
+}
+
+func insertRuntimeDisconnectWithTxID(ctx context.Context, tx pgx.Tx, documentID, actorID, transactionID string) error {
 	return jobs.InsertTx(ctx, tx, RuntimeDisconnectArgs{
 		DocumentID: documentID, ActorID: actorID, TransactionID: transactionID,
 	}, nil)

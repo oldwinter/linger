@@ -29,7 +29,11 @@ func (q *Queries) DeleteExpiredAgentMemoryRevisions(ctx context.Context, rowLimi
 const deleteExpiredAuthSessions = `-- name: DeleteExpiredAuthSessions :execrows
 
 DELETE FROM auth_sessions WHERE id IN (
-  SELECT id FROM auth_sessions WHERE expires_at<now() OR revoked_at IS NOT NULL
+  SELECT id FROM (
+    (SELECT id FROM auth_sessions WHERE expires_at<now() LIMIT $1::int)
+    UNION
+    (SELECT id FROM auth_sessions WHERE revoked_at IS NOT NULL LIMIT $1::int)
+  ) doomed
   LIMIT $1::int)
 `
 

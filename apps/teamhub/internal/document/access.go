@@ -74,32 +74,33 @@ func RecomputeRoomMemberRevocationAccess(
 		return err
 	}
 	rows.Close()
-	for _, documentID := range documentIDs {
-		if err := invalidateActorAccess(
-			ctx, tx, tenantID, documentID, actorID, initiatedByActorID,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
+	return invalidateDocumentsActorsAccess(ctx, tx, tenantID, documentIDs, []string{actorID}, initiatedByActorID)
 }
 
 // LockTaskBoundDocuments takes the advisory Document locks for every Document
 // bound to a Work Item. Work Item writes that also take delivery Accounts call
 // it before those Account locks.
 func LockTaskBoundDocuments(ctx context.Context, tx pgx.Tx, tenantID, workItemID string) error {
+	_, err := lockTaskBoundDocumentIDs(ctx, tx, tenantID, workItemID)
+	return err
+}
+
+func lockTaskBoundDocumentIDs(ctx context.Context, tx pgx.Tx, tenantID, workItemID string) ([]string, error) {
 	rows, err := tx.Query(ctx, `SELECT binding.document_id
 		FROM document_context_bindings binding
 		WHERE binding.tenant_id=$1 AND binding.binding_kind='task' AND binding.work_item_id=$2`,
 		tenantID, workItemID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	documentIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return Lock(ctx, tx, documentIDs)
+	if err := Lock(ctx, tx, documentIDs); err != nil {
+		return nil, err
+	}
+	return documentIDs, nil
 }
 
 // RecomputeTaskActorAccess invalidates the actor's access to every active
@@ -109,7 +110,8 @@ func RecomputeTaskActorAccess(
 	tx pgx.Tx,
 	tenantID, workItemID, actorID, initiatedByActorID string,
 ) error {
-	if err := LockTaskBoundDocuments(ctx, tx, tenantID, workItemID); err != nil {
+	boundIDs, err := lockTaskBoundDocumentIDs(ctx, tx, tenantID, workItemID)
+	if err != nil || len(boundIDs) == 0 {
 		return err
 	}
 	rows, err := tx.Query(ctx, `SELECT document.id
@@ -123,28 +125,11 @@ func RecomputeTaskActorAccess(
 	if err != nil {
 		return err
 	}
-	documentIDs := make([]string, 0)
-	for rows.Next() {
-		var documentID string
-		if err := rows.Scan(&documentID); err != nil {
-			rows.Close()
-			return err
-		}
-		documentIDs = append(documentIDs, documentID)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+	documentIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
 		return err
 	}
-	rows.Close()
-	for _, documentID := range documentIDs {
-		if err := invalidateActorAccess(
-			ctx, tx, tenantID, documentID, actorID, initiatedByActorID,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
+	return invalidateDocumentsActorsAccess(ctx, tx, tenantID, documentIDs, []string{actorID}, initiatedByActorID)
 }
 
 // RecomputeTaskAllActorAccess invalidates the access of every Actor whose
@@ -154,18 +139,42 @@ func RecomputeTaskAllActorAccess(
 	tx pgx.Tx,
 	tenantID, workItemID, initiatedByActorID string,
 ) error {
-	rows, err := tx.Query(ctx, `WITH bound_documents AS MATERIALIZED (
-		SELECT document.id,document.owner_actor_id
+	boundIDs, err := lockTaskBoundDocumentIDs(ctx, tx, tenantID, workItemID)
+	if err != nil || len(boundIDs) == 0 {
+		return err
+	}
+	docRows, err := tx.Query(ctx, `SELECT document.id,document.owner_actor_id
 		FROM document_context_bindings binding
 		JOIN documents document ON document.id=binding.document_id
 		 AND document.tenant_id=binding.tenant_id
 		WHERE binding.tenant_id=$1 AND binding.binding_kind='task'
 		 AND binding.work_item_id=$2 AND binding.status='active' AND document.status='active'
-		FOR KEY SHARE OF binding,document
-	), actors AS (
-		SELECT owner_actor_id AS actor_id FROM bound_documents
-		UNION
-		SELECT item.created_by_actor_id
+		ORDER BY document.id
+		FOR KEY SHARE OF binding,document`, tenantID, workItemID)
+	if err != nil {
+		return err
+	}
+	documentIDs := make([]string, 0)
+	actorIDs := make([]string, 0)
+	for docRows.Next() {
+		var documentID, ownerActorID string
+		if err := docRows.Scan(&documentID, &ownerActorID); err != nil {
+			docRows.Close()
+			return err
+		}
+		documentIDs = append(documentIDs, documentID)
+		actorIDs = append(actorIDs, ownerActorID)
+	}
+	if err := docRows.Err(); err != nil {
+		docRows.Close()
+		return err
+	}
+	docRows.Close()
+	if len(documentIDs) == 0 {
+		return nil
+	}
+	actorRows, err := tx.Query(ctx, `WITH task_actors AS (
+		SELECT item.created_by_actor_id AS actor_id
 		FROM work_items item
 		JOIN actors agent ON agent.id=item.created_by_actor_id AND agent.tenant_id=item.tenant_id
 		 AND agent.kind='agent'
@@ -195,32 +204,16 @@ func RecomputeTaskAllActorAccess(
 		 AND agent.kind='agent'
 		WHERE grant_row.work_item_id=$2 AND grant_row.tenant_id=$1
 	)
-	SELECT actor_id FROM actors ORDER BY actor_id`, tenantID, workItemID)
+	SELECT actor_id FROM task_actors ORDER BY actor_id`, tenantID, workItemID)
 	if err != nil {
 		return err
 	}
-	actorIDs := make([]string, 0)
-	for rows.Next() {
-		var actorID string
-		if err := rows.Scan(&actorID); err != nil {
-			rows.Close()
-			return err
-		}
-		actorIDs = append(actorIDs, actorID)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+	taskActorIDs, err := pgx.CollectRows(actorRows, pgx.RowTo[string])
+	if err != nil {
 		return err
 	}
-	rows.Close()
-	for _, actorID := range actorIDs {
-		if err := RecomputeTaskActorAccess(
-			ctx, tx, tenantID, workItemID, actorID, initiatedByActorID,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
+	actorIDs = append(actorIDs, taskActorIDs...)
+	return invalidateDocumentsActorsAccess(ctx, tx, tenantID, documentIDs, actorIDs, initiatedByActorID)
 }
 
 // RecomputeWikiAllActorAccess invalidates the access of every Actor whose
@@ -312,27 +305,225 @@ func invalidateActorAccess(
 	tx pgx.Tx,
 	tenantID, documentID, actorID, initiatedByActorID string,
 ) error {
-	// One invalidation per Document and transaction tells clients to refetch,
-	// however many Actors the transaction recomputes.
+	return invalidateDocumentsActorsAccess(
+		ctx, tx, tenantID, []string{documentID}, []string{actorID}, initiatedByActorID,
+	)
+}
+
+type documentActorPair struct {
+	documentID string
+	actorID    string
+}
+
+// invalidateDocumentsActorsAccess batches access invalidation across all
+// deduplicated (documentID, actorID) combinations in constant SQL roundtrips:
+// one txid lookup, one lifecycle-event batch insert per document, one
+// permission-count batch update per document, and one set-based write-access
+// check across all pairs.
+func invalidateDocumentsActorsAccess(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID string,
+	documentIDs, actorIDs []string,
+	initiatedByActorID string,
+) error {
+	docs := sortedUniqueNonEmpty(documentIDs)
+	actors := sortedUniqueNonEmpty(actorIDs)
+	if len(docs) == 0 || len(actors) == 0 {
+		return nil
+	}
+	if err := Lock(ctx, tx, docs); err != nil {
+		return err
+	}
 	var transactionID string
 	if err := tx.QueryRow(ctx, `SELECT txid_current()::text`).Scan(&transactionID); err != nil {
 		return err
 	}
-	if err := appendLifecycleEvent(
-		ctx, tx, tenantID, documentID, initiatedByActorID,
-		stableCreateID("document_access_", documentID, transactionID),
-		"access_epoch", "document.access_invalidated",
+	if err := appendAccessInvalidatedEventsBatch(
+		ctx, tx, tenantID, initiatedByActorID, transactionID, docs,
 	); err != nil {
 		return err
 	}
-	if err := incrementPermissionCount(ctx, tx, documentID); err != nil {
+	if err := incrementPermissionCountsBatch(ctx, tx, docs); err != nil {
 		return err
 	}
-	access, err := currentActorAccess(ctx, tx, tenantID, documentID, actorID)
-	if err != nil || access.CanWrite {
+	disconnects, err := actorsWithoutWriteAccess(ctx, tx, tenantID, docs, actors)
+	if err != nil {
 		return err
 	}
-	return insertRuntimeDisconnect(ctx, tx, documentID, actorID)
+	for _, pair := range disconnects {
+		if err := insertRuntimeDisconnectWithTxID(
+			ctx, tx, pair.documentID, pair.actorID, transactionID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sortedUniqueNonEmpty(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	sorted := append([]string(nil), values...)
+	sort.Strings(sorted)
+	unique := sorted[:0]
+	for _, value := range sorted {
+		if value == "" || (len(unique) > 0 && unique[len(unique)-1] == value) {
+			continue
+		}
+		unique = append(unique, value)
+	}
+	return unique
+}
+
+func appendAccessInvalidatedEventsBatch(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID, actorID, transactionID string,
+	documentIDs []string,
+) error {
+	eventIDs := make([]string, len(documentIDs))
+	resourceIDs := make([]string, len(documentIDs))
+	for i, documentID := range documentIDs {
+		operationID := stableCreateID("document_access_", documentID, transactionID)
+		resourceIDs[i] = operationID
+		eventIDs[i] = stableLifecycleID("document_event_", operationID, "document.access_invalidated")
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO document_events(
+		id,tenant_id,document_id,event_type,actor_id,resource_kind,resource_id,projection_version,occurred_at
+	)
+	SELECT input.event_id,$1,input.document_id,'document.access_invalidated',$2,
+	       'access_epoch',input.resource_id,1,GREATEST(clock_timestamp(),document.updated_at)
+	FROM unnest($3::text[],$4::text[],$5::text[]) WITH ORDINALITY AS input(document_id,event_id,resource_id,ord)
+	JOIN documents document ON document.id=input.document_id
+	ORDER BY input.ord
+	ON CONFLICT (id) DO NOTHING`,
+		tenantID, actorID, documentIDs, eventIDs, resourceIDs)
+	return err
+}
+
+func incrementPermissionCountsBatch(ctx context.Context, tx pgx.Tx, documentIDs []string) error {
+	_, err := tx.Exec(ctx, `UPDATE document_permission_counts counts
+		SET permission_count=counts.permission_count+1
+		FROM (SELECT id FROM unnest($1::text[]) AS id ORDER BY id) ordered
+		WHERE counts.document_id=ordered.id`, documentIDs)
+	return err
+}
+
+// actorsWithoutWriteAccess evaluates the exact same five write-access sources
+// as currentActorAccess across the full Cartesian set of (documentIDs x actorIDs)
+// in one query, returning only the pairs that no longer hold write access.
+func actorsWithoutWriteAccess(
+	ctx context.Context,
+	tx pgx.Tx,
+	tenantID string,
+	documentIDs, actorIDs []string,
+) ([]documentActorPair, error) {
+	rows, err := tx.Query(ctx, `WITH target_docs AS (
+		SELECT DISTINCT id AS document_id FROM unnest($2::text[]) AS t(id)
+	), target_actors AS (
+		SELECT DISTINCT id AS actor_id FROM unnest($3::text[]) AS t(id)
+	), doc_state AS (
+		SELECT document.id AS document_id,
+		       document.tenant_id,
+		       document.owner_actor_id,
+		       EXISTS(SELECT 1 FROM document_context_bindings binding
+		         WHERE binding.document_id=document.id AND binding.tenant_id=document.tenant_id
+		           AND binding.binding_kind='wiki_page') AS is_wiki_page
+		FROM target_docs target
+		JOIN documents document
+		  ON document.id=target.document_id AND document.tenant_id=$1 AND document.status='active'
+	), task_items AS (
+		SELECT doc.document_id,
+		       doc.is_wiki_page,
+		       item.id AS work_item_id,
+		       item.tenant_id,
+		       item.created_by_actor_id,
+		       item.archived_at IS NULL AND item.state<>'resolved' AS open
+		FROM doc_state doc
+		JOIN document_context_bindings binding
+		  ON binding.document_id=doc.document_id AND binding.tenant_id=doc.tenant_id
+		 AND binding.status='active' AND binding.binding_kind='task'
+		JOIN work_items item
+		  ON item.id=binding.work_item_id AND item.tenant_id=binding.tenant_id
+	), writable_pairs AS (
+		SELECT doc.document_id,target.actor_id
+		FROM doc_state doc
+		JOIN target_actors target ON target.actor_id=doc.owner_actor_id
+		WHERE NOT doc.is_wiki_page
+		UNION
+		SELECT doc.document_id,target.actor_id
+		FROM doc_state doc
+		JOIN target_actors target ON true
+		JOIN agent_registrations registration
+		  ON registration.actor_id=target.actor_id AND registration.tenant_id=doc.tenant_id
+		 AND registration.status='active'
+		WHERE NOT doc.is_wiki_page
+		UNION
+		SELECT doc.document_id,target.actor_id
+		FROM doc_state doc
+		JOIN document_context_bindings binding
+		  ON binding.document_id=doc.document_id AND binding.tenant_id=doc.tenant_id
+		 AND binding.status='active' AND binding.binding_kind='room'
+		 AND binding.role IN ('editor','manager')
+		JOIN rooms room
+		  ON room.id=binding.room_id AND room.tenant_id=binding.tenant_id
+		 AND room.deletion_started_at IS NULL
+		JOIN active_room_members member
+		  ON member.room_id=binding.room_id AND member.tenant_id=binding.tenant_id
+		JOIN target_actors target ON target.actor_id=member.actor_id
+		WHERE NOT doc.is_wiki_page
+		UNION
+		SELECT doc.document_id,target.actor_id
+		FROM doc_state doc
+		JOIN target_actors target ON true
+		JOIN actors human
+		  ON human.id=target.actor_id AND human.tenant_id=doc.tenant_id AND human.kind='human'
+		WHERE NOT doc.is_wiki_page
+		UNION
+		SELECT item.document_id,target.actor_id
+		FROM task_items item
+		JOIN target_actors target ON true
+		JOIN actors agent
+		  ON agent.id=target.actor_id AND agent.tenant_id=item.tenant_id AND agent.kind='agent'
+		WHERE item.open AND NOT item.is_wiki_page
+		  AND (
+		      item.created_by_actor_id=target.actor_id
+		      OR EXISTS (SELECT 1 FROM work_item_assignments assignment
+		        WHERE assignment.work_item_id=item.work_item_id AND assignment.tenant_id=item.tenant_id
+		          AND assignment.actor_id=target.actor_id)
+		      OR EXISTS (SELECT 1 FROM work_item_description_references reference
+		        WHERE reference.work_item_id=item.work_item_id AND reference.tenant_id=item.tenant_id
+		          AND reference.actor_id=target.actor_id)
+		      OR EXISTS (SELECT 1 FROM work_item_comment_references reference
+		        WHERE reference.work_item_id=item.work_item_id AND reference.tenant_id=item.tenant_id
+		          AND reference.actor_id=target.actor_id)
+		      OR EXISTS (SELECT 1 FROM work_item_access_grants grant_row
+		        WHERE grant_row.work_item_id=item.work_item_id AND grant_row.tenant_id=item.tenant_id
+		          AND grant_row.actor_id=target.actor_id)
+		  )
+	)
+	SELECT doc.document_id,actor.actor_id
+	FROM target_docs doc
+	CROSS JOIN target_actors actor
+	LEFT JOIN writable_pairs writable
+	  ON writable.document_id=doc.document_id AND writable.actor_id=actor.actor_id
+	WHERE writable.document_id IS NULL
+	ORDER BY doc.document_id,actor.actor_id`, tenantID, documentIDs, actorIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	pairs := make([]documentActorPair, 0)
+	for rows.Next() {
+		var pair documentActorPair
+		if err := rows.Scan(&pair.documentID, &pair.actorID); err != nil {
+			return nil, err
+		}
+		pairs = append(pairs, pair)
+	}
+	return pairs, rows.Err()
 }
 
 // incrementPermissionCount makes every connection token of the Document stale.
@@ -449,14 +640,7 @@ func RecomputeRoomMemberAdmissionAccess(
 		return err
 	}
 	rows.Close()
-	for _, documentID := range documentIDs {
-		if err := invalidateActorAccess(
-			ctx, tx, tenantID, documentID, actorID, initiatedByActorID,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
+	return invalidateDocumentsActorsAccess(ctx, tx, tenantID, documentIDs, []string{actorID}, initiatedByActorID)
 }
 
 // invalidateBindingAccess invalidates the access of every Actor that a changed
@@ -547,14 +731,13 @@ func invalidateBindingAccess(
 	if initiatedByActorID == "" {
 		return ErrNotFound
 	}
-	for _, access := range accesses {
-		if err := invalidateActorAccess(
-			ctx, tx, tenantID, documentID, access.actorID, initiatedByActorID,
-		); err != nil {
-			return err
-		}
+	actorIDs := make([]string, len(accesses))
+	for i, access := range accesses {
+		actorIDs[i] = access.actorID
 	}
-	return nil
+	return invalidateDocumentsActorsAccess(
+		ctx, tx, tenantID, []string{documentID}, actorIDs, initiatedByActorID,
+	)
 }
 
 // MaxDocumentTitleCharacters is the Document title bound its contract states as
