@@ -140,6 +140,9 @@ func (a *App) executeAgentConnectedAppTool(c *gin.Context) {
 func (a *App) decodeConnectedAppsRequest(c *gin.Context, target any) bool {
 	body := http.MaxBytesReader(c.Writer, c.Request.Body, agentConnectedAppsRequestMaxBytes)
 	if err := decodeStrictJSON(body, target, "request body must contain one JSON object"); err != nil {
+		if a.writeAgentExecutionClaimError(c, err) {
+			return false
+		}
 		a.writeAgentAPIError(
 			c, http.StatusBadRequest,
 			teamhubagentapi.AgentApiErrorCodeInvalidRequest,

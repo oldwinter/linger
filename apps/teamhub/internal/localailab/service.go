@@ -19,11 +19,15 @@ import (
 )
 
 const (
+	// MaxGlossaryEntries bounds the number of custom Privacy Airlock glossary
+	// entries accepted per Computer.
+	MaxGlossaryEntries = 500
+
 	maxIdentifierLen       = 128
 	maxBlockCategories     = 64
 	maxCategoryLen         = 64
 	maxHighRiskThreshold   = 1000
-	maxGlossaryEntries     = 500
+	maxGlossaryEntries     = MaxGlossaryEntries
 	maxGlossaryTermLen     = 256
 	maxLatencyBudgetMs     = 3_600_000
 	maxRetryOrErrorLimit   = 100

@@ -26,6 +26,9 @@ func (a *App) getAgentComputerPermissions(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !a.rejectEmptyAgentBodyExecutionClaims(c) {
+		return
+	}
 	status, ok := a.readAgentComputerPermissions(c, auth.TenantID, ownerID, computerID)
 	if !ok {
 		return

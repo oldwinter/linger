@@ -327,7 +327,7 @@ func (a *App) recordAgentRuntimeLocalSpeech(c *gin.Context) {
 	// transitions from absent/unavailable to available, not on every progress
 	// refresh during downloads.
 	if becameAvailable {
-		go a.awaitVoiceWorkers(context.Background())
+		a.wakeVoiceWorkersAsync()
 	}
 	c.Status(http.StatusNoContent)
 }

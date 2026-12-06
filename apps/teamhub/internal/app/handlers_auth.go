@@ -186,6 +186,9 @@ func decodeStrictJSON(reader io.Reader, target any, multipleValueMessage string)
 	decoder := json.NewDecoder(reader)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
+		if key := agentExecutionClaimFromDecodeError(err); key != "" {
+			return agentExecutionClaimError{Key: key}
+		}
 		return err
 	}
 	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {

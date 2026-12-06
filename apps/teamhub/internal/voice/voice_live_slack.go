@@ -323,8 +323,9 @@ func (s *Service) voiceLiveSlackSelf(ctx context.Context, app voiceLiveAppSessio
 
 // voiceLiveSlackSelfDM opens the user's own DM once per connection.
 func (s *Service) voiceLiveSlackSelfDM(ctx context.Context, app voiceLiveAppSession, call voiceLiveSlackCall) (string, string, error) {
-	if channel, ok := s.slackSelfDMs.Load(app.connection.ConnectionID); ok {
-		return channel.(string), "", nil
+	now := time.Now()
+	if channel, ok := s.loadSlackSelfDM(app.connection.ConnectionID, now); ok {
+		return channel, "", nil
 	}
 	self, output, err := s.voiceLiveSlackSelf(ctx, app, call)
 	if output != "" || err != nil {
@@ -332,9 +333,51 @@ func (s *Service) voiceLiveSlackSelfDM(ctx context.Context, app voiceLiveAppSess
 	}
 	channel, output, err := voiceLiveSlackDM(call, self)
 	if output == "" && err == nil {
-		s.slackSelfDMs.Store(app.connection.ConnectionID, channel)
+		s.storeSlackSelfDM(app.connection.ConnectionID, channel, time.Now())
 	}
 	return channel, output, err
+}
+
+func (s *Service) loadSlackSelfDM(connectionID string, now time.Time) (string, bool) {
+	s.slackSelfDMsMu.Lock()
+	defer s.slackSelfDMsMu.Unlock()
+	entry, ok := s.slackSelfDMs[connectionID]
+	if !ok {
+		return "", false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(s.slackSelfDMs, connectionID)
+		return "", false
+	}
+	return entry.channel, true
+}
+
+func (s *Service) storeSlackSelfDM(connectionID, channel string, now time.Time) {
+	s.slackSelfDMsMu.Lock()
+	defer s.slackSelfDMsMu.Unlock()
+	if s.slackSelfDMs == nil {
+		s.slackSelfDMs = make(map[string]cachedSlackSelfDM)
+	}
+	if _, exists := s.slackSelfDMs[connectionID]; !exists && len(s.slackSelfDMs) >= voiceCacheMaxEntries {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range s.slackSelfDMs {
+			if !now.Before(v.expiresAt) {
+				delete(s.slackSelfDMs, k)
+				continue
+			}
+			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+				oldestKey, oldestExp = k, v.expiresAt
+			}
+		}
+		if len(s.slackSelfDMs) >= voiceCacheMaxEntries && oldestKey != "" {
+			delete(s.slackSelfDMs, oldestKey)
+		}
+	}
+	s.slackSelfDMs[connectionID] = cachedSlackSelfDM{
+		channel:   channel,
+		expiresAt: now.Add(voiceSlackSelfDMTTL),
+	}
 }
 
 // voiceLiveSlackDM opens the DM with one Slack user.

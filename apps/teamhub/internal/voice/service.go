@@ -23,9 +23,11 @@ import (
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/store"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/typedcard"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicecaptureqa"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicelive"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicemedia"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/voicequicknotes"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/workitem"
+	"github.com/simplexai-labs/linger/contracts-go/teamhubinternal"
 	httpapi "github.com/simplexai-labs/linger/contracts-go/teamhubpublic"
 )
 
@@ -55,6 +57,12 @@ type Deps struct {
 	Logger     *slog.Logger
 }
 
+const (
+	voiceCacheMaxEntries     = 512
+	voiceSlackSelfDMTTL      = 24 * time.Hour
+	voiceCanvasDraftCacheTTL = 6 * time.Hour
+)
+
 // Service runs the voice features' commands and reads.
 type Service struct {
 	pool               *pgxpool.Pool
@@ -75,28 +83,41 @@ type Service struct {
 	quickNotes         voicequicknotes.Writer
 	voiceMedia         voicemedia.Plane
 	logger             *slog.Logger
-	// slackSelfDMs keeps each Slack connection's DM with its own user;
-	// Slack never changes a DM's channel.
-	slackSelfDMs sync.Map
-	// savedCanvasDrafts retains, per canvas and mail connection, the last
-	// saved draft (draftID and metadata) so a subsequent save (including
-	// after a failed job) updates the existing draft in place.
-	savedCanvasDrafts sync.Map
-	// canvasDraftJobsMu guards canvasDraftJobs so concurrent synchronous
-	// and background saves share one claimed slot per canvas and connection.
-	canvasDraftJobsMu sync.Mutex
-	// canvasDraftJobs holds, per canvas and mail connection, the latest
-	// claimed draft save.
-	canvasDraftJobs map[string]*canvasDraftJob
-	// canvasDraftSyncs holds, per Document, the timer that saves its draft
-	// ahead once it stops changing.
-	canvasDraftSyncs sync.Map
+	// lifecycleMu guards closed, baseCtx, and baseCancel, and serializes
+	// bgWG.Add(1) against Close's bgWG.Wait().
+	// Lock order when nested: canvasDraftJobsMu -> lifecycleMu -> canvasDraftSyncsMu.
+	lifecycleMu sync.Mutex
+	closed      bool
+	baseCtx     context.Context
+	baseCancel  context.CancelFunc
+	bgWG        sync.WaitGroup
+	// slackSelfDMsMu guards slackSelfDMs, a bounded TTL cache of each Slack
+	// connection's DM with its own user.
+	slackSelfDMsMu sync.Mutex
+	slackSelfDMs   map[string]cachedSlackSelfDM
+	// savedCanvasDraftsMu guards savedCanvasDrafts, a bounded TTL cache of
+	// the last saved draft per canvas and mail connection so a subsequent save
+	// (including after a failed job) updates the existing draft in place.
+	savedCanvasDraftsMu sync.Mutex
+	savedCanvasDrafts   map[string]savedCanvasDraft
+	// canvasDraftJobsMu guards canvasDraftJobs and canvasDraftRunners so
+	// concurrent synchronous and background saves share one active runner and
+	// coalesce dirty snapshots per canvas and connection.
+	canvasDraftJobsMu  sync.Mutex
+	canvasDraftJobs    map[string]*canvasDraftJob
+	canvasDraftRunners map[string]*canvasDraftRunner
+	// canvasDraftSyncsMu guards canvasDraftSyncs, the bounded map of pending
+	// pre-save timers per Document.
+	canvasDraftSyncsMu sync.Mutex
+	canvasDraftSyncs   map[string]*canvasDraftSync
 	// documentLocksMu guards documentLocks for serializing concurrent live tool
 	// calls that target the same Document without holding a database connection.
 	documentLocksMu sync.Mutex
 	documentLocks   map[string]*voiceLiveDocumentLock
 	// saveMailCanvasDraft overrides s.agentConnectedApps.SaveMailCanvasDraft in unit tests.
 	saveMailCanvasDraft func(ctx context.Context, token, connectionID, target, draftID string, built agentconnectedapps.CanvasDraft) (composio.GmailDraft, error)
+	// syncCanvasDraft overrides s.syncVoiceLiveCanvasDraft in unit tests.
+	syncCanvasDraft func(ctx context.Context, session voicelive.Session, request teamhubinternal.VoiceLiveToolCall, documentID string)
 }
 
 type voiceLiveDocumentLock struct {
@@ -113,11 +134,36 @@ type canvasDraftJob struct {
 	saved        savedCanvasDraft
 	output       string
 	err          error
+	completedAt  time.Time
+}
+
+type canvasDraftRequest struct {
+	job        *canvasDraftJob
+	session    voicelive.Session
+	request    teamhubinternal.VoiceLiveToolCall
+	app        voiceLiveAppSession
+	canvas     voiceLiveCanvasState
+	built      agentconnectedapps.CanvasDraft
+	step       string
+	record     bool
+	logFailure bool
+	deadline   time.Time
+}
+
+type canvasDraftRunner struct {
+	running bool
+	pending *canvasDraftRequest
 }
 
 // canvasDraftSync is a pending save ahead of one canvas's draft.
 type canvasDraftSync struct {
-	timer *time.Timer
+	timer       *time.Timer
+	scheduledAt time.Time
+}
+
+type cachedSlackSelfDM struct {
+	channel   string
+	expiresAt time.Time
 }
 
 // savedCanvasDraft is one mail draft saved from a canvas.
@@ -125,16 +171,58 @@ type savedCanvasDraft struct {
 	draftID string
 	// attachments names the files the draft carries.
 	attachments []string
+	expiresAt   time.Time
 }
 
 // New builds the Service.
 func New(deps Deps) *Service {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &Service{
 		pool: deps.Pool, queries: store.New(deps.Pool), artifacts: deps.Artifacts,
 		documents: deps.Documents, documentComments: deps.DocumentComments, collaboration: deps.Collaboration, canvas: deps.Canvas,
 		agentConnectedApps: deps.AgentConnectedApps, agents: deps.Agents, reminders: deps.Reminders, workItems: deps.WorkItems, typedCards: deps.TypedCards,
 		memory: deps.Memory, localComputers: deps.LocalComputers, answerer: deps.Answerer, quickNotes: deps.QuickNotes, voiceMedia: deps.VoiceMedia, logger: deps.Logger,
+		baseCtx: baseCtx, baseCancel: baseCancel,
 	}
+}
+
+// Close cancels pending draft-sync timers and waits for all background voice
+// goroutines to finish before returning. It is safe to call repeatedly and on
+// a nil receiver.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.lifecycleMu.Lock()
+	s.closed = true
+	cancel := s.baseCancel
+	s.canvasDraftSyncsMu.Lock()
+	for id, entry := range s.canvasDraftSyncs {
+		if entry != nil && entry.timer != nil {
+			entry.timer.Stop()
+		}
+		delete(s.canvasDraftSyncs, id)
+	}
+	s.canvasDraftSyncsMu.Unlock()
+	s.lifecycleMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	s.bgWG.Wait()
+}
+
+func (s *Service) startBackground() (context.Context, bool) {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.closed {
+		return nil, false
+	}
+	if s.baseCtx == nil {
+		s.baseCtx, s.baseCancel = context.WithCancel(context.Background())
+	}
+	s.bgWG.Add(1)
+	return s.baseCtx, true
 }
 
 var internal = collaboration.Internal

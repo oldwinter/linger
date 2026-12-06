@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -740,5 +741,136 @@ func TestLocalAiLabAudioProxySetsNoSniffAndCapsResponseSize(t *testing.T) {
 	application.proxyVoiceCompanionRoute(cHuge)
 	if recHuge.Code != http.StatusBadGateway {
 		t.Fatalf("oversized audio proxy status=%d want 502 (body=%s)", recHuge.Code, recHuge.Body.String())
+	}
+}
+
+func TestLocalAiLabWriteEndpointsBoundRequestBodies(t *testing.T) {
+	application := newLocalAiLabTestApp("", "")
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_1": {
+			ComputerID: "comp_1",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	// 2 MiB JSON payload exceeds decodeJSON's 1 MiB MaxBytesReader limit.
+	oversized := `{"pad":"` + strings.Repeat("a", 2<<20) + `"}`
+	meshParams := gin.Params{{Key: "computerId", Value: "comp_1"}}
+	prParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_1"}}
+	decisionParams := append(append(gin.Params{}, prParams...), gin.Param{Key: "decisionId", Value: "dec_1"})
+	routingParams := append(append(gin.Params{}, prParams...), gin.Param{Key: "taskKind", Value: "meeting_notes"})
+
+	cases := []struct {
+		name    string
+		method  string
+		path    string
+		params  gin.Params
+		handler func(*gin.Context)
+	}{
+		{"compute mesh game mode", http.MethodPut, "/v0/local-computers/comp_1/compute-mesh/game-mode", meshParams, application.setLocalComputerComputeMeshGameMode},
+		{"privacy router policy", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/policy", prParams, application.updatePrivacyRouterPolicy},
+		{"privacy router glossary", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/glossary", prParams, application.updatePrivacyRouterGlossary},
+		{"privacy router decision", http.MethodPost, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/decisions/dec_1", decisionParams, application.submitPrivacyRouterDecision},
+		{"hybrid routing policy", http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/routing/meeting_notes", routingParams, application.updateHybridRoutingPolicy},
+		{"savings reference model", http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/savings/reference-model", prParams, application.setSavingsReferenceModel},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(oversized))
+			req.Header.Set("Content-Type", "application/json")
+			c.Request = req
+			c.Params = tc.params
+			c.Set("request_id", "local-ai-lab-limit-test")
+			c.Set(principalKey, principal{Session: spaceTestSession()})
+
+			tc.handler(c)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("%s status=%d want 413 (body=%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestLocalAiLabGlossaryEntryLimitAndHybridRoutingUnknownFields(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "secret-token")
+	stubLocalAiLabAccess(t, map[string]agentruntimestate.LocalComputer{
+		"comp_1": {
+			ComputerID: "comp_1",
+			Status:     "offline",
+			Owner:      agentruntimestate.LocalComputerOwner{TenantID: "tenant_space", OwnerActorID: "actor_alice"},
+		},
+	}, "account_alice")
+
+	prParams := gin.Params{{Key: "tenantId", Value: "tenant_space"}, {Key: "computerId", Value: "comp_1"}}
+	tooMany := make([]map[string]any, localailab.MaxGlossaryEntries+1)
+	for i := range tooMany {
+		tooMany[i] = map[string]any{"term": "t", "category": "CUSTOM_TERM"}
+	}
+	c, rec := localAiTestContext(http.MethodPut, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/glossary", map[string]any{"entries": tooMany}, prParams)
+	application.updatePrivacyRouterGlossary(c)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized glossary count status=%d want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	routingParams := append(append(gin.Params{}, prParams...), gin.Param{Key: "taskKind", Value: "meeting_notes"})
+	c, rec = localAiTestContext(http.MethodPatch, "/v0/tenants/tenant_space/local-computers/comp_1/privacy-router/routing/meeting_notes", map[string]any{
+		"tier":            "local_only",
+		"unexpected_blob": "reject-me",
+	}, routingParams)
+	application.updateHybridRoutingPolicy(c)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown routing patch field status=%d want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("unknown routing patch reached upstream %d times, want 0", hits)
+	}
+}
+
+func TestLocalAiLabProxyRejectsOversizedNonAudioResponse(t *testing.T) {
+	oversizedJSON := bytes.Repeat([]byte("a"), localAiProxyMaxBodyBytes+64)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/internal/v1/local-arena/chunked" {
+			// Force chunked transfer encoding without Content-Length so LimitReader+1 catches it.
+			flusher, _ := w.(http.Flusher)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(oversizedJSON[:localAiProxyMaxBodyBytes/2])
+			if flusher != nil {
+				flusher.Flush()
+			}
+			_, _ = w.Write(oversizedJSON[localAiProxyMaxBodyBytes/2:])
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(oversizedJSON)
+	}))
+	defer upstream.Close()
+
+	application := newLocalAiLabTestApp(upstream.URL, "internal-secret")
+	stubLocalAiLabAccess(t, nil, "account_alice")
+
+	for _, path := range []string{"/v0/local-arena/scoreboard", "/v0/local-arena/chunked"} {
+		t.Run(path, func(t *testing.T) {
+			c, rec := localAiTestContext(http.MethodGet, path, nil, nil)
+			application.proxyLocalArenaRoute(c)
+			if rec.Code != http.StatusBadGateway {
+				t.Fatalf("%s status=%d want 502 (len=%d)", path, rec.Code, rec.Body.Len())
+			}
+			if !strings.Contains(rec.Body.String(), "UPSTREAM_PAYLOAD_TOO_LARGE") {
+				t.Fatalf("%s expected UPSTREAM_PAYLOAD_TOO_LARGE, got %s", path, rec.Body.String())
+			}
+		})
 	}
 }

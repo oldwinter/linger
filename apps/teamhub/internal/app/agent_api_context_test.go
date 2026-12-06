@@ -1,17 +1,22 @@
 package app
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentauth"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentcredential"
+	"github.com/simplexai-labs/linger/apps/teamhub/internal/agentpackage"
 	"github.com/simplexai-labs/linger/apps/teamhub/internal/messagecreation"
 )
 
@@ -40,10 +45,32 @@ func decodeAgentAPIError(t *testing.T, response *httptest.ResponseRecorder) (cod
 	return body.Error.Code, body.Error.RequestID
 }
 
+type countingReadCloser struct {
+	r io.Reader
+	n atomic.Int64
+}
+
+func (c *countingReadCloser) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+func (c *countingReadCloser) Close() error { return nil }
+
 func TestAgentAPIDoesNotAcceptCallerExecutionAuthority(t *testing.T) {
 	for _, body := range []string{`{"execution_run_ref":"someone-elses-run"}`, `{"context_session_id":"session"}`, `{"expected_manifest_digest":"digest"}`, `{"source_inbox_ids":["room:unrelated"]}`} {
+		app := &App{}
 		router := newAgentAPITargetRouter()
-		router.POST("/api/agent/v1/messages", (&App{}).agentAPITarget, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		router.POST("/api/agent/v1/messages", app.agentAPITarget, func(c *gin.Context) {
+			var req struct {
+				Text string `json:"text"`
+			}
+			if !app.decodeAgentRequest(c, &req) {
+				return
+			}
+			c.Status(http.StatusNoContent)
+		})
 		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/messages", strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer th_agent_"+strings.Repeat("a", 43))
@@ -55,6 +82,171 @@ func TestAgentAPIDoesNotAcceptCallerExecutionAuthority(t *testing.T) {
 		if code, requestID := decodeAgentAPIError(t, response); code != "INVALID_REQUEST" || requestID != "request_test" {
 			t.Errorf("execution claim error code=%q request_id=%q", code, requestID)
 		}
+		if !strings.Contains(response.Body.String(), "Agent commands cannot supply execution authority:") {
+			t.Errorf("execution claim body=%q missing execution authority message", response.Body.String())
+		}
+	}
+}
+
+func TestAgentAPITargetDefersBodyReadUntilAfterAuthAndAllowsLargePackageImport(t *testing.T) {
+	validToken := "th_agent_" + strings.Repeat("a", 43)
+	validAuth := agentauth.Authorization{
+		Principal: &agentcredential.Principal{
+			TenantID:       "tenant_1",
+			AgentID:        "agent_general_1",
+			AgentActorID:   "actor_general_1",
+			AgentType:      "general",
+			SponsorActorID: "actor_sponsor_1",
+		},
+		RoomID: "room_1",
+	}
+	authSvc := &fakeMcpContextService{
+		authorize: func(_ context.Context, token, _ string) (agentauth.Authorization, error) {
+			if token == validToken {
+				return validAuth, nil
+			}
+			return agentauth.Authorization{}, agentauth.ErrCredentialInvalid
+		},
+	}
+	pkgSvc := &stubAgentPackageService{
+		importOutcome: agentpackage.ImportOutcome{
+			DryRun: true,
+			Parsed: agentpackage.ParsedPackage{
+				Manifest: agentpackage.Manifest{
+					SchemaVersion: "1",
+					PackageKind:   "agent",
+					Agent:         agentpackage.ManifestAgent{Name: "Large Bot"},
+				},
+			},
+		},
+	}
+	application := &App{
+		signingKey:          []byte("0123456789abcdef0123456789abcdef"),
+		agentAuth:           authSvc,
+		agentPackages:       pkgSvc,
+		externalAttribution: stubExternalAttribution{},
+	}
+
+	router := newAgentAPITargetRouter()
+	router.POST("/api/agent/v1/agents/package/import", application.agentAPITarget, application.importAgentCliPackage)
+	router.POST("/api/agent/v1/apps/mail-body", application.agentAPITarget, application.prepareConnectorMailBody)
+	router.POST("/api/agent/v1/apps/notion-body", application.agentAPITarget, application.prepareConnectorNotionBody)
+
+	// Build a valid 6 MiB base64 JSON payload (above the old 5 MiB middleware cap,
+	// well under importAgentCliPackage's 24 MiB cap).
+	rawArchive := bytes.Repeat([]byte("A"), 4500<<10) // ~4.5 MiB raw -> ~6 MiB base64
+	b64Archive := base64.StdEncoding.EncodeToString(rawArchive)
+	largeImportBody := `{"archive_base64":"` + b64Archive + `","dry_run":true}`
+	if len(largeImportBody) <= 5<<20 {
+		t.Fatalf("expected test body > 5 MiB, got %d bytes", len(largeImportBody))
+	}
+
+	t.Run("unauthenticated_th_agent_6MiB_returns_401_without_reading_body", func(t *testing.T) {
+		body := &countingReadCloser{r: strings.NewReader(largeImportBody)}
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/import", body)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer th_agent_fake")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status=%d want 401; body=%s", rec.Code, rec.Body.String())
+		}
+		if readBytes := body.n.Load(); readBytes != 0 {
+			t.Fatalf("unauthenticated request read %d body bytes, want 0", readBytes)
+		}
+	})
+
+	t.Run("invalid_th_run_6MiB_returns_401_without_reading_body", func(t *testing.T) {
+		body := &countingReadCloser{r: strings.NewReader(largeImportBody)}
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/import", body)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer th_run_forged")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("status=%d want 401; body=%s", rec.Code, rec.Body.String())
+		}
+		if readBytes := body.n.Load(); readBytes != 0 {
+			t.Fatalf("invalid run token request read %d body bytes, want 0", readBytes)
+		}
+	})
+
+	t.Run("authenticated_6MiB_package_import_not_blocked_by_middleware", func(t *testing.T) {
+		pkgSvc.importCalls = 0
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/import", strings.NewReader(largeImportBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+validToken)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		if pkgSvc.importCalls != 1 {
+			t.Fatalf("ImportForSponsor calls=%d want 1", pkgSvc.importCalls)
+		}
+	})
+
+	t.Run("authenticated_package_import_rejects_execution_claim_after_auth", func(t *testing.T) {
+		claimBody := `{"execution_run_ref":"forged","archive_base64":"` + b64Archive + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/agents/package/import", strings.NewReader(claimBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+validToken)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status=%d want 400; body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "Agent commands cannot supply execution authority: execution_run_ref") {
+			t.Fatalf("unexpected body=%s", rec.Body.String())
+		}
+	})
+
+	t.Run("unauthenticated_mail_and_notion_body_6MiB_returns_401_without_reading_body", func(t *testing.T) {
+		for _, path := range []string{"/api/agent/v1/apps/mail-body", "/api/agent/v1/apps/notion-body"} {
+			body := &countingReadCloser{r: strings.NewReader(`{"content":"` + strings.Repeat("x", (5<<20)+1024) + `"}`)}
+			req := httptest.NewRequest(http.MethodPost, path, body)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer th_agent_fake")
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s status=%d want 401; body=%s", path, rec.Code, rec.Body.String())
+			}
+			if readBytes := body.n.Load(); readBytes != 0 {
+				t.Fatalf("%s unauthenticated request read %d body bytes, want 0", path, readBytes)
+			}
+		}
+	})
+}
+
+func TestAgentAPIBodylessPostRejectsExecutionClaimsAfterAuth(t *testing.T) {
+	app := &App{}
+	router := newAgentAPITargetRouter()
+	router.POST("/api/agent/v1/computer/browser-connection", app.agentAPITarget, func(c *gin.Context) {
+		if !app.rejectEmptyAgentBodyExecutionClaims(c) {
+			return
+		}
+		c.Status(http.StatusNoContent)
+	})
+
+	// Empty JSON object succeeds.
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/browser-connection", strings.NewReader(`{}`))
+	reqOK.Header.Set("Content-Type", "application/json")
+	reqOK.Header.Set("Authorization", "Bearer th_agent_"+strings.Repeat("a", 43))
+	recOK := httptest.NewRecorder()
+	router.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusNoContent {
+		t.Fatalf("empty object status=%d want 204", recOK.Code)
+	}
+
+	// Execution claim is rejected with 400 INVALID_REQUEST.
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/agent/v1/computer/browser-connection", strings.NewReader(`{"execution_run_ref":"forged"}`))
+	reqBad.Header.Set("Content-Type", "application/json")
+	reqBad.Header.Set("Authorization", "Bearer th_agent_"+strings.Repeat("a", 43))
+	recBad := httptest.NewRecorder()
+	router.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("execution claim status=%d want 400; body=%s", recBad.Code, recBad.Body.String())
 	}
 }
 

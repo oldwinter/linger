@@ -172,9 +172,15 @@ type Service struct {
 	connectionTokenKey          []byte
 	ephemeralConnectionTokenKey []byte
 	latestProjectionMu          sync.Mutex
+	latestProjectionClosed      bool
+	latestProjectionBaseCtx     context.Context
+	latestProjectionBaseCancel  context.CancelFunc
+	latestProjectionWG          sync.WaitGroup
 	latestProjectionFlights     map[string]*latestProjectionFlight
-	nativeImportMu              sync.Mutex
-	nativeImportInFlight        map[string]struct{}
+	// materializeProjection overrides materializeLatestProjection in unit tests.
+	materializeProjection func(ctx context.Context, tenantID string, candidate latestProjectionCandidate) (bool, error)
+	nativeImportMu        sync.Mutex
+	nativeImportInFlight  map[string]struct{}
 }
 
 type cursorState struct {

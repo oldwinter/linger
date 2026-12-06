@@ -122,7 +122,10 @@ type App struct {
 	workerContext                   context.Context
 	stopWorkers                     context.CancelFunc
 	workerStartMu                   sync.Mutex
+	workerMu                        sync.Mutex
+	workersClosed                   bool
 	workerWG                        sync.WaitGroup
+	voiceWorkersReconciling         atomic.Bool
 	writeFencePollInterval          time.Duration
 	riverClient                     *river.Client[pgx.Tx]
 	artifacts                       artifactstore.ObjectStore
@@ -816,6 +819,33 @@ func (a *App) closeBuilt() {
 	a.pool.Close()
 }
 
+// spawnWorker runs fn on a goroutine tracked by workerWG, guarded by workerMu
+// so no caller can call workerWG.Add concurrently with or after CloseContext
+// calls workerWG.Wait.
+func (a *App) spawnWorker(fn func(context.Context)) bool {
+	a.workerMu.Lock()
+	if a.workersClosed || a.draining.Load() {
+		a.workerMu.Unlock()
+		return false
+	}
+	ctx := a.workerContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		a.workerMu.Unlock()
+		return false
+	}
+	a.workerWG.Add(1)
+	a.workerMu.Unlock()
+
+	go func() {
+		defer a.workerWG.Done()
+		fn(ctx)
+	}()
+	return true
+}
+
 // StartWorkers starts TeamHub's background work: the built-in Skill install,
 // the River jobs and sweeps, the presentation loop and the Skill Package probe.
 // A process calls it once, after New and before it serves. A test skips the
@@ -830,24 +860,22 @@ func (a *App) StartWorkers(ctx context.Context, skip ...Worker) error {
 	if fenceFile != "" && writeFenceActive(fenceFile) {
 		a.logger.Info("deferring background workers while upgrade write fence is active", "fence_file", fenceFile)
 		skipped := slices.Clone(skip)
-		a.workerWG.Add(1)
-		go func() {
-			defer a.workerWG.Done()
-			started := waitForWriteFence(ctx, a.workerContext, fenceFile, a.writeFencePollInterval, func() error {
+		a.spawnWorker(func(workerCtx context.Context) {
+			started := waitForWriteFence(ctx, workerCtx, fenceFile, a.writeFencePollInterval, func() error {
 				a.workerStartMu.Lock()
 				defer a.workerStartMu.Unlock()
-				if a.draining.Load() || a.workerContext.Err() != nil || ctx.Err() != nil {
+				if a.draining.Load() || workerCtx.Err() != nil || ctx.Err() != nil {
 					return nil
 				}
 				a.logger.Info("upgrade write fence cleared; starting deferred background workers", "fence_file", fenceFile)
-				return a.startWorkersNow(a.workerContext, skipped...)
+				return a.startWorkersNow(workerCtx, skipped...)
 			}, func(err error) {
 				a.logger.Error("start deferred background workers", "error", err)
 			})
 			if !started {
 				a.logger.Info("canceled deferred background workers before upgrade write fence cleared", "fence_file", fenceFile)
 			}
-		}()
+		})
 		return nil
 	}
 	a.workerStartMu.Lock()
@@ -868,37 +896,29 @@ func (a *App) startWorkersNow(ctx context.Context, skip ...Worker) error {
 		}
 	}
 	if runs(SkillPackageProbe) {
-		a.workerWG.Add(1)
-		go func() {
-			defer a.workerWG.Done()
-			a.probeSkillPackageStorage(a.workerContext)
-		}()
+		a.spawnWorker(func(workerCtx context.Context) {
+			a.probeSkillPackageStorage(workerCtx)
+		})
 	} else {
 		a.skillPackageAuditState.Store(skillPackageAuditReady)
 	}
 	if runs(MobileGateway) && a.mobileGateway != nil {
-		a.workerWG.Add(1)
-		go func() {
-			defer a.workerWG.Done()
-			a.startMobileRelays(a.workerContext)
-			a.mobileGateway.Run(a.workerContext)
-		}()
+		a.spawnWorker(func(workerCtx context.Context) {
+			a.startMobileRelays(workerCtx)
+			a.mobileGateway.Run(workerCtx)
+		})
 	}
 	if runs(ExternalChannelTunnel) && a.externalChannelTunnel != nil {
-		a.workerWG.Add(1)
-		go func() {
-			defer a.workerWG.Done()
-			a.externalChannelTunnel.Run(a.workerContext)
-		}()
+		a.spawnWorker(func(workerCtx context.Context) {
+			a.externalChannelTunnel.Run(workerCtx)
+		})
 	}
 	if runs(PresentationLoop) {
-		a.workerWG.Add(1)
-		go func() {
-			defer a.workerWG.Done()
-			a.presentationSequences.Run(a.workerContext, presentationSequenceBatchSize, func(err error) {
+		a.spawnWorker(func(workerCtx context.Context) {
+			a.presentationSequences.Run(workerCtx, presentationSequenceBatchSize, func(err error) {
 				a.logger.Error("drive presentation sequences", "error", err)
 			})
-		}()
+		})
 	}
 	return nil
 }
@@ -994,11 +1014,9 @@ func (a *App) startJobs(ctx context.Context, runs func(Worker) bool) error {
 	// notifier; it is woken on commit and sleeps until the next due time.
 	dueNotifier := jobs.NewDueNotifier(a.pool, riverOptions, nil)
 	a.broker.SetWorkWake(realtime.WorkRiverDueTopic, dueNotifier.Wake)
-	a.workerWG.Add(1)
-	go func() {
-		defer a.workerWG.Done()
-		dueNotifier.Run(a.workerContext)
-	}()
+	a.spawnWorker(func(workerCtx context.Context) {
+		dueNotifier.Run(workerCtx)
+	})
 	return nil
 }
 
@@ -1138,7 +1156,12 @@ func (a *App) CloseContext(ctx context.Context) error {
 	a.closeOnce.Do(func() {
 		a.closeDone = make(chan struct{})
 		a.StopStreams()
-		a.stopWorkers()
+		a.workerMu.Lock()
+		a.workersClosed = true
+		a.workerMu.Unlock()
+		if a.stopWorkers != nil {
+			a.stopWorkers()
+		}
 		go func() {
 			defer close(a.closeDone)
 			a.stopRiverJobs()
@@ -1147,6 +1170,12 @@ func (a *App) CloseContext(ctx context.Context) error {
 			}
 			a.activeStreamsWG.Wait()
 			a.workerWG.Wait()
+			if a.voice != nil {
+				a.voice.Close()
+			}
+			if a.documents != nil {
+				a.documents.Close()
+			}
 			if a.realtimeListener != nil {
 				a.realtimeListener.Close()
 			}

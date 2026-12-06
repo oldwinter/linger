@@ -372,6 +372,9 @@ func (a *App) listAgentCliExternalChannelBindings(c *gin.Context) {
 	if a.writeAgentExternalChannelError(c, "list external channel bindings", err) {
 		return
 	}
+	if !a.rejectEmptyAgentBodyExecutionClaims(c) {
+		return
+	}
 	out := make([]teamhubapi.ExternalChannelBinding, 0, len(items))
 	for _, item := range items {
 		out = append(out, agentExternalBindingModel(item))

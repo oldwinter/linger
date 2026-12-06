@@ -328,6 +328,9 @@ func (a *App) decodeOptionalAgentRequest(c *gin.Context, target any) bool {
 		return true
 	}
 	if err := decodeStrictJSON(bytes.NewReader(raw), target, "request body must contain one JSON object"); err != nil {
+		if a.writeAgentExecutionClaimError(c, err) {
+			return false
+		}
 		a.writeAgentAPIError(c, http.StatusBadRequest, api.AgentApiErrorCodeInvalidRequest, "Agent request is invalid")
 		return false
 	}

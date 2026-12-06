@@ -1,8 +1,8 @@
 package app
 
 import (
-	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"regexp"
@@ -18,9 +18,22 @@ import (
 
 var agentRunIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
+const (
+	agentEmptyBodyCheckMaxBytes = 4 << 10
+	jsonUnknownFieldPrefix      = `json: unknown field "`
+)
+
 // agentExecutionClaimKeys are execution facts an Agent command body must
 // never assert, in JSON or in multipart metadata.
 var agentExecutionClaimKeys = []string{"execution_run_ref", "execution_run_id", "context_session_id", "context_generation_id", "mcp_context_token", "expected_manifest_version", "expected_manifest_digest", "source_inbox_ids"}
+
+type agentExecutionClaimError struct {
+	Key string
+}
+
+func (e agentExecutionClaimError) Error() string {
+	return "Agent commands cannot supply execution authority: " + e.Key
+}
 
 func agentExecutionClaim(fields map[string]json.RawMessage) string {
 	for _, key := range agentExecutionClaimKeys {
@@ -31,10 +44,42 @@ func agentExecutionClaim(fields map[string]json.RawMessage) string {
 	return ""
 }
 
+func agentExecutionClaimFromDecodeError(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if !strings.HasPrefix(msg, jsonUnknownFieldPrefix) || !strings.HasSuffix(msg, `"`) {
+		return ""
+	}
+	key := msg[len(jsonUnknownFieldPrefix) : len(msg)-1]
+	for _, forbidden := range agentExecutionClaimKeys {
+		if key == forbidden {
+			return key
+		}
+	}
+	return ""
+}
+
+// writeAgentExecutionClaimError writes the standard execution-authority error
+// when err resulted from a caller supplying a forbidden execution claim field.
+func (a *App) writeAgentExecutionClaimError(c *gin.Context, err error) bool {
+	var claimErr agentExecutionClaimError
+	if !errors.As(err, &claimErr) {
+		return false
+	}
+	a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", claimErr.Error())
+	return true
+}
+
 // A CLI profile chooses the requested resource for legacy th_agent_* tokens;
 // for server-signed th_run_* Run Tokens, verified signed claims bind the
 // execution context, policy mode, Run ID, and external taint and all client
 // context/run headers are ignored.
+//
+// This middleware never buffers or parses the request body before credential
+// verification; handlers enforce execution-claim rejection after auth using
+// their own route-specific body size bounds.
 func (a *App) agentAPITarget(c *gin.Context) {
 	isAgentAPI := strings.HasPrefix(c.Request.URL.Path, "/api/agent/v1/")
 	var token string
@@ -49,9 +94,6 @@ func (a *App) agentAPITarget(c *gin.Context) {
 	}
 	if len(a.signingKey) > 0 && len(agentcredential.RunTokenSigningKeyFromContext(c.Request.Context())) == 0 {
 		c.Request = c.Request.WithContext(agentcredential.WithRunTokenSigningKey(c.Request.Context(), a.signingKey))
-	}
-	if !a.rejectAgentExecutionClaims(c) {
-		return
 	}
 	tenants, agents := c.Request.Header.Values("X-TeamHub-Expected-Tenant-Id"), c.Request.Header.Values("X-TeamHub-Expected-Agent-Id")
 	if len(tenants) != 0 || len(agents) != 0 {
@@ -172,31 +214,23 @@ func readOnlySweepAllowedRoute(method, fullPath, rawPath string) bool {
 	return false
 }
 
-// An Agent command must never assert a Run's provenance.
-// File endpoints have their own principal-only contracts and accept raw bytes.
-func (a *App) rejectAgentExecutionClaims(c *gin.Context) bool {
-	authHeader := strings.TrimSpace(c.GetHeader("Authorization"))
-	if !strings.HasPrefix(c.Request.URL.Path, "/api/agent/v1/") ||
-		strings.HasPrefix(c.Request.URL.Path, "/api/agent/v1/files") ||
-		(!strings.HasPrefix(authHeader, "Bearer th_agent_") && !strings.HasPrefix(authHeader, "Bearer "+agentcredential.RunTokenPrefix)) ||
-		c.ContentType() != "application/json" || c.Request.Body == nil {
+// rejectEmptyAgentBodyExecutionClaims runs after authentication on POST Agent
+// API routes that do not decode a JSON payload, rejecting caller-supplied
+// execution claims without buffering unauthenticated bodies.
+func (a *App) rejectEmptyAgentBodyExecutionClaims(c *gin.Context) bool {
+	if c.ContentType() != "application/json" || c.Request.Body == nil {
 		return true
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, agentSendMessageRequestMaxBytes))
-	if err != nil {
-		a.writeError(c, http.StatusRequestEntityTooLarge, "INVALID_REQUEST", "Cannot read Agent command body within the size limit")
-		c.Abort()
-		return false
-	}
-	c.Request.Body = io.NopCloser(bytes.NewReader(body))
-	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		// The domain decoder owns validation and its existing error contract.
+	var empty struct{}
+	err := decodeStrictJSON(
+		http.MaxBytesReader(c.Writer, c.Request.Body, agentEmptyBodyCheckMaxBytes),
+		&empty,
+		"request body must contain one JSON object",
+	)
+	if err == nil || errors.Is(err, io.EOF) {
 		return true
 	}
-	if key := agentExecutionClaim(envelope); key != "" {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "Agent commands cannot supply execution authority: "+key)
-		c.Abort()
+	if a.writeAgentExecutionClaimError(c, err) {
 		return false
 	}
 	return true

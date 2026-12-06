@@ -112,6 +112,31 @@ func (a *App) getLocalComputerComputeMesh(c *gin.Context) {
 	})
 }
 
+func (a *App) decodeLocalAiLabJSON(c *gin.Context, target any, invalidMessage string) bool {
+	if c.Request.Body == nil {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", invalidMessage)
+		return false
+	}
+	if err := decodeJSON(c, target); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			a.writeError(c, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "request body exceeds maximum allowed size")
+			return false
+		}
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", invalidMessage)
+		return false
+	}
+	return true
+}
+
+func (a *App) writeLocalAiLabSaveError(c *gin.Context, action string, err error) {
+	if errors.Is(err, localailab.ErrInvalidInput) {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	a.internalError(c, action, err)
+}
+
 func (a *App) setLocalComputerComputeMeshGameMode(c *gin.Context) {
 	computerID := strings.TrimSpace(c.Param("computerId"))
 	computer, online, ok := a.authorizeOwnedLocalComputer(c, "", computerID)
@@ -121,8 +146,7 @@ func (a *App) setLocalComputerComputeMeshGameMode(c *gin.Context) {
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON payload")
+	if !a.decodeLocalAiLabJSON(c, &req, "invalid JSON payload") {
 		return
 	}
 	if _, err := a.localAiLabService().SetComputeMeshGameMode(c.Request.Context(), computer.ComputerID, req.Enabled); err != nil {
@@ -212,8 +236,7 @@ func (a *App) updatePrivacyRouterPolicy(c *gin.Context) {
 		MaxHighRiskBeforeBlock *int     `json:"max_high_risk_before_block"`
 		LocalClassifierEnabled *bool    `json:"local_classifier_enabled"`
 	}
-	if err := c.ShouldBindJSON(&patch); err != nil {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid policy JSON payload")
+	if !a.decodeLocalAiLabJSON(c, &patch, "invalid policy JSON payload") {
 		return
 	}
 	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computer.ComputerID)
@@ -235,7 +258,7 @@ func (a *App) updatePrivacyRouterPolicy(c *gin.Context) {
 	}
 	saved, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg)
 	if err != nil {
-		a.internalError(c, "save privacy router policy", err)
+		a.writeLocalAiLabSaveError(c, "save privacy router policy", err)
 		return
 	}
 	if online {
@@ -259,10 +282,19 @@ func (a *App) updatePrivacyRouterGlossary(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Entries []localailab.GlossaryEntry `json:"entries"`
+		Entries []struct {
+			Term          string `json:"term"`
+			Category      string `json:"category"`
+			CaseSensitive bool   `json:"case_sensitive,omitempty"`
+			WholeWord     bool   `json:"whole_word,omitempty"`
+			Placeholder   string `json:"placeholder,omitempty"`
+		} `json:"entries"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid glossary JSON payload")
+	if !a.decodeLocalAiLabJSON(c, &req, "invalid glossary JSON payload") {
+		return
+	}
+	if len(req.Entries) > localailab.MaxGlossaryEntries {
+		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", fmt.Sprintf("glossary exceeds maximum of %d entries", localailab.MaxGlossaryEntries))
 		return
 	}
 	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computer.ComputerID)
@@ -270,14 +302,19 @@ func (a *App) updatePrivacyRouterGlossary(c *gin.Context) {
 		a.internalError(c, "read privacy router config", err)
 		return
 	}
-	if req.Entries == nil {
-		cfg.Glossary = []localailab.GlossaryEntry{}
-	} else {
-		cfg.Glossary = req.Entries
+	entries := make([]localailab.GlossaryEntry, 0, len(req.Entries))
+	for _, item := range req.Entries {
+		entries = append(entries, localailab.GlossaryEntry{
+			Term:          item.Term,
+			Category:      item.Category,
+			CaseSensitive: item.CaseSensitive,
+			WholeWord:     item.WholeWord,
+		})
 	}
+	cfg.Glossary = entries
 	saved, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg)
 	if err != nil {
-		a.internalError(c, "save privacy router glossary", err)
+		a.writeLocalAiLabSaveError(c, "save privacy router glossary", err)
 		return
 	}
 	if online {
@@ -325,7 +362,10 @@ func (a *App) submitPrivacyRouterDecision(c *gin.Context) {
 	var req struct {
 		Choice string `json:"choice"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Choice) == "" {
+	if !a.decodeLocalAiLabJSON(c, &req, "choice is required") {
+		return
+	}
+	if strings.TrimSpace(req.Choice) == "" {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "choice is required")
 		return
 	}
@@ -354,9 +394,15 @@ func (a *App) updateHybridRoutingPolicy(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "unsupported taskKind")
 		return
 	}
-	var patch map[string]any
-	if err := c.ShouldBindJSON(&patch); err != nil {
-		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "invalid routing policy patch")
+	var patch struct {
+		Tier                         *string  `json:"tier"`
+		LatencyBudgetMs              *float64 `json:"latencyBudgetMs"`
+		MinConfidence                *float64 `json:"minConfidence"`
+		MaxConsecutiveToolErrors     *float64 `json:"maxConsecutiveToolErrors"`
+		MaxSchemaRetries             *float64 `json:"maxSchemaRetries"`
+		RequirePrivacyAirlockOnCloud *bool    `json:"requirePrivacyAirlockOnCloud"`
+	}
+	if !a.decodeLocalAiLabJSON(c, &patch, "invalid routing policy patch") {
 		return
 	}
 	cfg, err := a.localAiLabService().GetPrivacyRouterConfig(c.Request.Context(), tenantID, computer.ComputerID)
@@ -369,35 +415,43 @@ func (a *App) updateHybridRoutingPolicy(c *gin.Context) {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "unsupported taskKind")
 		return
 	}
-	if tier, ok := patch["tier"].(string); ok && strings.TrimSpace(tier) != "" {
-		policy.Tier = strings.TrimSpace(tier)
+	upstreamPatch := make(map[string]any, 6)
+	if patch.Tier != nil && strings.TrimSpace(*patch.Tier) != "" {
+		tier := strings.TrimSpace(*patch.Tier)
+		policy.Tier = tier
+		upstreamPatch["tier"] = tier
 	}
-	if budget, ok := patch["latencyBudgetMs"].(float64); ok && budget > 0 {
-		policy.LatencyBudgetMs = int(budget)
+	if patch.LatencyBudgetMs != nil && *patch.LatencyBudgetMs > 0 {
+		policy.LatencyBudgetMs = int(*patch.LatencyBudgetMs)
+		upstreamPatch["latencyBudgetMs"] = policy.LatencyBudgetMs
 	}
-	if conf, ok := patch["minConfidence"].(float64); ok && conf >= 0 && conf <= 1 {
-		policy.MinConfidence = conf
+	if patch.MinConfidence != nil && *patch.MinConfidence >= 0 && *patch.MinConfidence <= 1 {
+		policy.MinConfidence = *patch.MinConfidence
+		upstreamPatch["minConfidence"] = policy.MinConfidence
 	}
-	if errs, ok := patch["maxConsecutiveToolErrors"].(float64); ok && errs >= 0 {
-		policy.MaxConsecutiveToolErrors = int(errs)
+	if patch.MaxConsecutiveToolErrors != nil && *patch.MaxConsecutiveToolErrors >= 0 {
+		policy.MaxConsecutiveToolErrors = int(*patch.MaxConsecutiveToolErrors)
+		upstreamPatch["maxConsecutiveToolErrors"] = policy.MaxConsecutiveToolErrors
 	}
-	if retries, ok := patch["maxSchemaRetries"].(float64); ok && retries >= 0 {
-		policy.MaxSchemaRetries = int(retries)
+	if patch.MaxSchemaRetries != nil && *patch.MaxSchemaRetries >= 0 {
+		policy.MaxSchemaRetries = int(*patch.MaxSchemaRetries)
+		upstreamPatch["maxSchemaRetries"] = policy.MaxSchemaRetries
 	}
-	if reqAirlock, ok := patch["requirePrivacyAirlockOnCloud"].(bool); ok {
-		policy.RequirePrivacyAirlockOnCloud = reqAirlock
+	if patch.RequirePrivacyAirlockOnCloud != nil {
+		policy.RequirePrivacyAirlockOnCloud = *patch.RequirePrivacyAirlockOnCloud
+		upstreamPatch["requirePrivacyAirlockOnCloud"] = policy.RequirePrivacyAirlockOnCloud
 	}
 	cfg.RoutingPolicies[taskKind] = policy
 	saved, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg)
 	if err != nil {
-		a.internalError(c, "save hybrid routing policy", err)
+		a.writeLocalAiLabSaveError(c, "save hybrid routing policy", err)
 		return
 	}
 	_, _ = a.fetchNodeServicesJSON(
 		c.Request.Context(),
 		http.MethodPatch,
 		"/internal/v1/hybrid-router/routing/"+url.PathEscape(taskKind),
-		patch,
+		upstreamPatch,
 		localAiControlTimeout,
 	)
 	c.JSON(http.StatusOK, saved.RoutingPolicies[taskKind])
@@ -418,7 +472,10 @@ func (a *App) setSavingsReferenceModel(c *gin.Context) {
 	var req struct {
 		ModelID string `json:"model_id"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.ModelID) == "" {
+	if !a.decodeLocalAiLabJSON(c, &req, "model_id is required") {
+		return
+	}
+	if strings.TrimSpace(req.ModelID) == "" {
 		a.writeError(c, http.StatusBadRequest, "INVALID_REQUEST", "model_id is required")
 		return
 	}
@@ -429,7 +486,7 @@ func (a *App) setSavingsReferenceModel(c *gin.Context) {
 	}
 	cfg.ReferenceModelID = strings.TrimSpace(req.ModelID)
 	if _, err := a.localAiLabService().SavePrivacyRouterConfig(c.Request.Context(), cfg); err != nil {
-		a.internalError(c, "save savings reference model", err)
+		a.writeLocalAiLabSaveError(c, "save savings reference model", err)
 		return
 	}
 	if live, liveErr := a.fetchNodeServicesJSON(
@@ -558,9 +615,17 @@ func (a *App) proxyNodeServicesPath(c *gin.Context, publicPrefix, upstreamPrefix
 		return
 	}
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, localAiProxyMaxBodyBytes))
+	if resp.ContentLength > localAiProxyMaxBodyBytes {
+		a.writeError(c, http.StatusBadGateway, "UPSTREAM_PAYLOAD_TOO_LARGE", "Local AI service response exceeds maximum allowed size")
+		return
+	}
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, localAiProxyMaxBodyBytes+1))
 	if err != nil {
 		a.writeError(c, http.StatusBadGateway, "UPSTREAM_READ_FAILED", "failed to read Local AI service response")
+		return
+	}
+	if len(respBytes) > localAiProxyMaxBodyBytes {
+		a.writeError(c, http.StatusBadGateway, "UPSTREAM_PAYLOAD_TOO_LARGE", "Local AI service response exceeds maximum allowed size")
 		return
 	}
 	if contentType == "" {

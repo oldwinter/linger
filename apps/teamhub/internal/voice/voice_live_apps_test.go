@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"strings"
@@ -830,6 +831,285 @@ func TestVoiceLiveCanvasDraftExternalIDChangeDoesNotReuseWrongDraft(t *testing.T
 	for i := range want {
 		if draftIDs[i] != want[i] {
 			t.Fatalf("draftIDs[%d] = %q, want %q", i, draftIDs[i], want[i])
+		}
+	}
+}
+
+func TestVoiceLiveCanvasDraftCoalescesRapidDirtyEdits(t *testing.T) {
+	session, request, app, canvasA, builtA := testVoiceLiveDraftEnv("Subject A", "Body A", "")
+	_, _, _, canvasB, builtB := testVoiceLiveDraftEnv("Subject B", "Body B", "")
+	_, _, _, canvasC, builtC := testVoiceLiveDraftEnv("Subject C", "Body C", "")
+	_, _, _, canvasD, builtD := testVoiceLiveDraftEnv("Subject D", "Body D", "")
+	key := voiceLiveDraftKey(canvasA, app)
+
+	startedA := make(chan struct{}, 1)
+	releaseA := make(chan struct{})
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var digests []string
+
+	svc := &Service{
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		saveMailCanvasDraft: func(_ context.Context, _, _, _, draftID string, built agentconnectedapps.CanvasDraft) (composio.GmailDraft, error) {
+			n := calls.Add(1)
+			mu.Lock()
+			digests = append(digests, built.SourceDigest)
+			mu.Unlock()
+			if n == 1 {
+				startedA <- struct{}{}
+				<-releaseA
+				return composio.GmailDraft{DraftID: "draft-1"}, nil
+			}
+			return composio.GmailDraft{DraftID: draftID}, nil
+		},
+	}
+	t.Cleanup(svc.Close)
+
+	// Start A and block it mid-flight.
+	svc.startVoiceLiveCanvasDraft(t.Context(), session, request, app, canvasA, builtA, true)
+	awaitSignal(t, startedA, "initial save A")
+
+	// Rapidly enqueue B, C, then D while A is still running.
+	// Intermediate dirty snapshots B and C must coalesce into latest D.
+	svc.startVoiceLiveCanvasDraft(t.Context(), session, request, app, canvasB, builtB, true)
+	jobB := currentDraftJob(svc, key)
+	svc.startVoiceLiveCanvasDraft(t.Context(), session, request, app, canvasC, builtC, true)
+	jobC := currentDraftJob(svc, key)
+	svc.startVoiceLiveCanvasDraft(t.Context(), session, request, app, canvasD, builtD, true)
+	jobD := currentDraftJob(svc, key)
+
+	// Superseded jobs B and C complete immediately with context.Canceled so no waiter hangs.
+	awaitSignal(t, jobB.done, "superseded job B done")
+	awaitSignal(t, jobC.done, "superseded job C done")
+	if !errors.Is(jobB.err, context.Canceled) || !errors.Is(jobC.err, context.Canceled) {
+		t.Fatalf("superseded errors = (%v, %v), want context.Canceled", jobB.err, jobC.err)
+	}
+
+	close(releaseA)
+	awaitSignal(t, jobD.done, "coalesced latest job D done")
+	if jobD.err != nil || jobD.saved.draftID != "draft-1" {
+		t.Fatalf("jobD = (%+v, %v), want draft-1", jobD.saved, jobD.err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("SaveMailCanvasDraft calls = %d, want 2 (A then coalesced D)", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(digests) != 2 || digests[0] != canvasA.draftDigest() || digests[1] != canvasD.draftDigest() {
+		t.Fatalf("digests = %v, want [A, D]", digests)
+	}
+}
+
+func TestVoiceLiveCanvasDraftPanicRecoveryAndClose(t *testing.T) {
+	t.Run("recovers_panic_without_crashing_or_hanging_waiters", func(t *testing.T) {
+		session, request, app, canvas, built := testVoiceLiveDraftEnv("Panic", "Body", "")
+		svc := &Service{
+			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			saveMailCanvasDraft: func(context.Context, string, string, string, string, agentconnectedapps.CanvasDraft) (composio.GmailDraft, error) {
+				panic("boom")
+			},
+		}
+		t.Cleanup(svc.Close)
+
+		_, _, err := svc.voiceLiveCanvasDraft(t.Context(), session, request, app, canvas, built)
+		if err == nil || !strings.Contains(err.Error(), "panic") {
+			t.Fatalf("err = %v, want recovered panic error", err)
+		}
+	})
+
+	t.Run("close_cancels_and_drains_inflight_draft_job", func(t *testing.T) {
+		session, request, app, canvas, built := testVoiceLiveDraftEnv("Shutdown", "Body", "")
+		started := make(chan struct{}, 1)
+		var closed atomic.Bool
+		var finishedAfterClose atomic.Int32
+		var calls atomic.Int32
+
+		svc := &Service{
+			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			saveMailCanvasDraft: func(ctx context.Context, _, _, _, _ string, _ agentconnectedapps.CanvasDraft) (composio.GmailDraft, error) {
+				calls.Add(1)
+				started <- struct{}{}
+				<-ctx.Done()
+				if closed.Load() {
+					finishedAfterClose.Add(1)
+				}
+				return composio.GmailDraft{}, ctx.Err()
+			},
+		}
+
+		svc.startVoiceLiveCanvasDraft(t.Context(), session, request, app, canvas, built, true)
+		awaitSignal(t, started, "in-flight draft job start")
+		svc.Close()
+		closed.Store(true)
+
+		if got := finishedAfterClose.Load(); got != 0 {
+			t.Fatalf("%d draft jobs finished after Close returned", got)
+		}
+
+		// Calling after Close returns canceled immediately without running saveMailCanvasDraft.
+		_, _, err := svc.voiceLiveCanvasDraft(t.Context(), session, request, app, canvas, built)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("post-close err = %v, want context.Canceled", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("SaveMailCanvasDraft calls = %d, want 1", got)
+		}
+	})
+}
+
+func TestVoiceServiceDraftSyncTimerRaceAndCloseDrainsCleanly(t *testing.T) {
+	prevDelay := voiceLiveDraftSyncDelay
+	voiceLiveDraftSyncDelay = time.Millisecond
+	t.Cleanup(func() { voiceLiveDraftSyncDelay = prevDelay })
+
+	for iter := range 10 {
+		var closed atomic.Bool
+		var afterClose atomic.Int32
+		svc := New(Deps{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		svc.syncCanvasDraft = func(ctx context.Context, _ voicelive.Session, _ teamhubinternal.VoiceLiveToolCall, _ string) {
+			if closed.Load() {
+				afterClose.Add(1)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(2 * time.Millisecond):
+			}
+			if closed.Load() {
+				afterClose.Add(1)
+			}
+		}
+
+		session := voicelive.Session{ID: "vs-race", RoomID: "room-1", TenantID: "tenant-1"}
+		req := teamhubinternal.VoiceLiveToolCall{VoiceSessionId: "vs-race", CallId: "call-race"}
+
+		const writers = 8
+		var wg sync.WaitGroup
+		wg.Add(writers)
+		start := make(chan struct{})
+		for w := range writers {
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				for j := range 20 {
+					docID := fmt.Sprintf("doc-%d", (id+j)%4)
+					svc.scheduleVoiceLiveDraftSync(session, req, docID)
+				}
+			}(w)
+		}
+		close(start)
+		time.Sleep(time.Millisecond)
+		svc.Close()
+		closed.Store(true)
+		wg.Wait()
+
+		// Schedule after Close must be a no-op.
+		svc.scheduleVoiceLiveDraftSync(session, req, "doc-after-close")
+		time.Sleep(5 * time.Millisecond)
+
+		if got := afterClose.Load(); got != 0 {
+			t.Fatalf("iter %d: %d timer callbacks executed after Close returned", iter, got)
+		}
+		svc.canvasDraftSyncsMu.Lock()
+		remaining := len(svc.canvasDraftSyncs)
+		svc.canvasDraftSyncsMu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("iter %d: %d canvasDraftSyncs entries remained after Close", iter, remaining)
+		}
+	}
+}
+
+func TestVoiceServiceCachesBoundedAndClearedOnSend(t *testing.T) {
+	svc := New(Deps{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	t.Cleanup(svc.Close)
+
+	now := time.Now()
+	total := voiceCacheMaxEntries + 100
+	for i := range total {
+		connID := fmt.Sprintf("conn-%d", i)
+		svc.storeSlackSelfDM(connID, fmt.Sprintf("D%d", i), now.Add(time.Duration(i)*time.Second))
+
+		draftKey := fmt.Sprintf("doc-%d\x00conn-1", i)
+		svc.storeSavedCanvasDraft(draftKey, savedCanvasDraft{draftID: fmt.Sprintf("draft-%d", i)}, now.Add(time.Duration(i)*time.Second))
+
+		job := &canvasDraftJob{
+			digest:      fmt.Sprintf("digest-%d", i),
+			done:        make(chan struct{}),
+			completedAt: now.Add(time.Duration(i) * time.Second),
+		}
+		close(job.done)
+		svc.canvasDraftJobsMu.Lock()
+		svc.storeCanvasDraftJobLocked(draftKey, job, now.Add(time.Duration(i)*time.Second))
+		svc.canvasDraftJobsMu.Unlock()
+	}
+
+	svc.slackSelfDMsMu.Lock()
+	slackLen := len(svc.slackSelfDMs)
+	svc.slackSelfDMsMu.Unlock()
+	if slackLen > voiceCacheMaxEntries {
+		t.Fatalf("slackSelfDMs size = %d, exceeds cap %d", slackLen, voiceCacheMaxEntries)
+	}
+
+	svc.savedCanvasDraftsMu.Lock()
+	savedLen := len(svc.savedCanvasDrafts)
+	svc.savedCanvasDraftsMu.Unlock()
+	if savedLen > voiceCacheMaxEntries {
+		t.Fatalf("savedCanvasDrafts size = %d, exceeds cap %d", savedLen, voiceCacheMaxEntries)
+	}
+
+	svc.canvasDraftJobsMu.Lock()
+	jobsLen := len(svc.canvasDraftJobs)
+	svc.canvasDraftJobsMu.Unlock()
+	if jobsLen > voiceCacheMaxEntries {
+		t.Fatalf("canvasDraftJobs size = %d, exceeds cap %d", jobsLen, voiceCacheMaxEntries)
+	}
+
+	// TTL eviction removes expired entries.
+	if _, ok := svc.loadSlackSelfDM(fmt.Sprintf("conn-%d", total-1), now.Add(voiceSlackSelfDMTTL+time.Hour)); ok {
+		t.Fatal("expected expired slackSelfDM entry to miss")
+	}
+
+	// Clearing a sent canvas removes savedCanvasDrafts, canvasDraftJobs, and pending sync timer.
+	lastKey := fmt.Sprintf("doc-%d\x00conn-1", total-1)
+	lastDoc := fmt.Sprintf("doc-%d", total-1)
+	svc.scheduleVoiceLiveDraftSync(voicelive.Session{ID: "vs-1"}, teamhubinternal.VoiceLiveToolCall{CallId: "c1"}, lastDoc)
+	svc.clearVoiceLiveCanvasDraft(lastKey, lastDoc)
+
+	svc.savedCanvasDraftsMu.Lock()
+	_, hasSaved := svc.savedCanvasDrafts[lastKey]
+	svc.savedCanvasDraftsMu.Unlock()
+	svc.canvasDraftJobsMu.Lock()
+	_, hasJob := svc.canvasDraftJobs[lastKey]
+	svc.canvasDraftJobsMu.Unlock()
+	svc.canvasDraftSyncsMu.Lock()
+	_, hasSync := svc.canvasDraftSyncs[lastDoc]
+	svc.canvasDraftSyncsMu.Unlock()
+	if hasSaved || hasJob || hasSync {
+		t.Fatalf("clearVoiceLiveCanvasDraft left entries: saved=%v job=%v sync=%v", hasSaved, hasJob, hasSync)
+	}
+}
+
+func TestVoiceLiveToolMutatesEmailCanvasFilter(t *testing.T) {
+	for _, tool := range []string{
+		voicelive.ToolOpenEmailCanvas,
+		voicelive.ToolEditEmailCanvas,
+		voicelive.ToolAttachEmailFile,
+		voicelive.ToolEditDocument,
+		voicelive.ToolReplaceDocumentText,
+		voicelive.ToolInsertDocumentImage,
+	} {
+		if !voiceLiveToolMutatesEmailCanvas(tool) {
+			t.Errorf("expected %q to trigger email canvas draft sync", tool)
+		}
+	}
+	for _, tool := range []string{
+		voicelive.ToolReadDocument,
+		voicelive.ToolListComments,
+		voicelive.ToolSendSlack,
+		voicelive.ToolSaveEmailDraft,
+		voicelive.ToolSendEmailCanvas,
+	} {
+		if voiceLiveToolMutatesEmailCanvas(tool) {
+			t.Errorf("expected %q NOT to trigger email canvas draft sync", tool)
 		}
 	}
 }

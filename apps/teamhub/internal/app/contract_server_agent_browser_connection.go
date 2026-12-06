@@ -34,6 +34,9 @@ func (a *App) requestAgentBrowserConnection(c *gin.Context) {
 		a.writeAgentAPIError(c, http.StatusForbidden, api.AgentApiErrorCodeForbidden, "Browser connection requires an Agent identity")
 		return
 	}
+	if !a.rejectEmptyAgentBodyExecutionClaims(c) {
+		return
+	}
 	computerID, ownerID, err := a.agents.LocalComputerPlacement(ctx, auth.TenantID, auth.AgentActorID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		a.writeAgentAPIError(c, http.StatusConflict, api.AgentApiErrorCodeOperationForbidden, "This Agent does not run on a Local Computer, so it has no everyday Chrome to connect")

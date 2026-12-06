@@ -238,6 +238,9 @@ func (a *App) getAgentLocalMediaJob(c *gin.Context) {
 	if !ok {
 		return
 	}
+	if !a.rejectEmptyAgentBodyExecutionClaims(c) {
+		return
+	}
 	jobID := strings.TrimSpace(c.Param("jobId"))
 	job, err := a.localMediaService().GetJob(c.Request.Context(), scope, jobID)
 	if err != nil {
