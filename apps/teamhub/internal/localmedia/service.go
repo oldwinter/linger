@@ -81,7 +81,7 @@ const (
 	// DefaultInstallHint guides users when mflux is not installed locally.
 	DefaultInstallHint = "Install mflux on Apple Silicon macOS with `uv tool install mflux` (or `pipx install mflux`), or set LINGER_LOCAL_MEDIA_MFLUX_BIN to an existing executable, then retry."
 	// DefaultVideoInstallHint guides users when no Wan2.1 MLX video worker is installed locally.
-	DefaultVideoInstallHint = "Install a local MLX Wan2.1 video worker (for example `uv tool install mlx-video`) or set LINGER_LOCAL_MEDIA_WAN_BIN to an existing executable, then retry."
+	DefaultVideoInstallHint = "Install mlx-video from GitHub with `uv tool install git+https://github.com/Blaizzy/mlx-video.git` (providing `mlx_video.wan_2.generate`) or set LINGER_LOCAL_MEDIA_WAN_BIN to an existing executable, then retry."
 )
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{3,127}$`)

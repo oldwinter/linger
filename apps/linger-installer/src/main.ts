@@ -358,6 +358,9 @@ async function resume(options: ReturnType<typeof parseInstallerArguments>) {
           sourceRepo: options.sourceRepo!,
           instanceName: options.instanceName!,
           externalComputer: options.externalComputer,
+          ...(options.daemonStateDirectory
+            ? { daemonStateDirectory: options.daemonStateDirectory }
+            : {}),
           onRuntimeDescriptors: (descriptors) => {
             runtimeDescriptors = descriptors;
           },
@@ -745,6 +748,9 @@ async function switchReleaseCommand(
       options.switchRelease === "baseline"
         ? await restoreBaselineNativeRelease(instance, {
             home: options.home,
+            ...(options.daemonStateDirectory
+              ? { daemonStateDirectory: options.daemonStateDirectory }
+              : {}),
             ...(options.switchServices
               ? { services: options.switchServices }
               : {}),
@@ -755,6 +761,9 @@ async function switchReleaseCommand(
         : await switchNativeRelease(instance, {
             home: options.home,
             appVersion: options.switchRelease!,
+            ...(options.daemonStateDirectory
+              ? { daemonStateDirectory: options.daemonStateDirectory }
+              : {}),
             ...(options.switchServices
               ? { services: options.switchServices }
               : {}),

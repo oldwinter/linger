@@ -746,3 +746,47 @@ test("logs repeated byte-progress stage ticks at most once per step on warm and 
     "model download failed: checksum mismatch\n",
   ]);
 });
+
+test("cold resume forwards daemonStateDirectory to the native engine", async () => {
+  const run = vi.fn(async () => ({
+    code: 0,
+    state: "ready" as const,
+    message: "ok",
+  }));
+  const stateDir = "/tmp/linger-daemon/state";
+  const outcome = await resumeSourceInstance(
+    {
+      home: "/tmp/linger-home",
+      sourceRepo: "/tmp/linger-repo",
+      instanceName: "desktop",
+      daemonStateDirectory: stateDir,
+      signal: AbortSignal.timeout(5_000),
+      log: () => undefined,
+    },
+    {
+      load: async () =>
+        ({
+          name: "desktop",
+          mode: "source-native",
+          root: "/tmp/linger-home/instances/desktop",
+          origin: "http://127.0.0.1:4173",
+          source: { repo: "/tmp/linger-repo" },
+        }) as never,
+      pending: async () => false,
+      supervisorsStale: async () => false,
+      retireManager: async () => false,
+      engines: {
+        "source-native": {
+          run,
+          probe: async () => [{ ready: false }],
+        },
+      },
+    },
+  );
+  expect(outcome.code).toBe(0);
+  expect(run).toHaveBeenCalledWith(
+    expect.objectContaining({
+      daemonStateDirectory: stateDir,
+    }),
+  );
+});

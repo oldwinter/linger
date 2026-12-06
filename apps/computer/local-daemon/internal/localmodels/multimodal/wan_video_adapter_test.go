@@ -2,17 +2,17 @@ package multimodal
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +23,7 @@ import (
 	"github.com/simplexai-labs/linger/apps/computer/local-daemon/internal/localmodels"
 )
 
-// tinyMP4 is a minimal valid ISO BMFF MP4 header used across mock worker tests.
+// tinyMP4 is a minimal valid ISO BMFF MP4 header used across mock CLI & worker tests.
 var tinyMP4 = []byte{
 	0x00, 0x00, 0x00, 0x18, // box size 24
 	'f', 't', 'y', 'p', // ISO BMFF ftyp box
@@ -33,26 +33,9 @@ var tinyMP4 = []byte{
 }
 
 func runMockWanHelperProcess(args []string) {
-	host := DefaultWanVideoHost
-	port := "0"
-	model := ""
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--host":
-			if i+1 < len(args) {
-				host = args[i+1]
-				i++
-			}
-		case "--port":
-			if i+1 < len(args) {
-				port = args[i+1]
-				i++
-			}
-		case "--model":
-			if i+1 < len(args) {
-				model = args[i+1]
-				i++
-			}
+	if argsFile := os.Getenv("LINGER_TEST_ARGS_PROBE_FILE"); argsFile != "" {
+		if encoded, err := json.Marshal(args); err == nil {
+			_ = os.WriteFile(argsFile, encoded, 0o600)
 		}
 	}
 	if probeFile := os.Getenv("LINGER_TEST_SECRET_PROBE_FILE"); probeFile != "" {
@@ -75,34 +58,57 @@ func runMockWanHelperProcess(args []string) {
 			}
 		}
 	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
-	if err != nil {
+	if sleepMs := os.Getenv("LINGER_TEST_SLEEP_MS"); sleepMs != "" {
+		if ms, err := strconv.Atoi(sleepMs); err == nil && ms > 0 {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+	}
+
+	modelDir := ""
+	prompt := ""
+	outputPath := ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--fps":
+			_, _ = fmt.Fprintln(os.Stderr, "unrecognized arguments: --fps")
+			os.Exit(2)
+		case "--guidance":
+			_, _ = fmt.Fprintln(os.Stderr, "unrecognized arguments: --guidance (use --guide-scale)")
+			os.Exit(2)
+		case "--output":
+			_, _ = fmt.Fprintln(os.Stderr, "unrecognized arguments: --output (use --output-path)")
+			os.Exit(2)
+		case "--model-dir":
+			if i+1 < len(args) {
+				modelDir = args[i+1]
+				i++
+			}
+		case "--prompt":
+			if i+1 < len(args) {
+				prompt = args[i+1]
+				i++
+			}
+		case "--output-path":
+			if i+1 < len(args) {
+				outputPath = args[i+1]
+				i++
+			}
+		}
+	}
+	if modelDir == "" || prompt == "" || outputPath == "" {
+		_, _ = fmt.Fprintln(os.Stderr, "missing required --model-dir, --prompt, or --output-path")
 		os.Exit(2)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","model":"` + model + `"}`))
-	})
-	mux.HandleFunc("/v1/videos/generations", func(w http.ResponseWriter, r *http.Request) {
-		defer func() { _ = r.Body.Close() }()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"data": []map[string]string{
-				{"b64_json": base64.StdEncoding.EncodeToString(tinyMP4)},
-			},
-		})
-	})
-	srv := &http.Server{Handler: mux}
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt)
-	go func() {
-		<-sigCh
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-	}()
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if outProbe := os.Getenv("LINGER_TEST_OUTPUT_PATH_FILE"); outProbe != "" {
+		_ = os.WriteFile(outProbe, []byte(outputPath), 0o600)
+	}
+
+	payload := tinyMP4
+	if os.Getenv("LINGER_TEST_BAD_OUTPUT") == "1" {
+		payload = []byte("not-a-valid-mp4-container")
+	}
+	if err := os.WriteFile(outputPath, payload, 0o600); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "write video output failed: %v\n", err)
 		os.Exit(3)
 	}
 	os.Exit(0)
@@ -118,8 +124,12 @@ func TestWanVideoConfigRejectsNonLoopbackAndTraversal(t *testing.T) {
 		{name: "missing port", cfg: WanVideoConfig{BaseURL: "http://127.0.0.1"}},
 		{name: "binary path traversal", cfg: WanVideoConfig{BinaryPath: "../../bin/evil"}},
 		{name: "binary shell injection", cfg: WanVideoConfig{BinaryPath: "mlx-video;rm -rf /"}},
+		{name: "model_dir traversal", cfg: WanVideoConfig{ModelDir: "../../etc/passwd"}},
+		{name: "model_dir shell injection", cfg: WanVideoConfig{ModelDir: "/tmp/wan;id"}},
+		{name: "model_dir leading dash", cfg: WanVideoConfig{ModelDir: "-rf"}},
 		{name: "extra arg host override", cfg: WanVideoConfig{ExtraArgs: []string{"--host=0.0.0.0"}}},
 		{name: "extra arg port override", cfg: WanVideoConfig{ExtraArgs: []string{"--port=9999"}}},
+		{name: "extra arg output-path override", cfg: WanVideoConfig{ExtraArgs: []string{"--output-path=/tmp/pwn.mp4"}}},
 		{name: "extra arg shell meta", cfg: WanVideoConfig{ExtraArgs: []string{"--steps|cat"}}},
 		{name: "port out of range", cfg: WanVideoConfig{Port: 70000}},
 	}
@@ -164,10 +174,13 @@ func TestWanVideoRejects14BModelsAndMissingBinaryWithoutUnloadingLLM(t *testing.
 		}
 	}
 
-	// Missing binary must return actionable hint without unloading any LLM.
+	// Missing binary must return actionable GitHub git+https install hint without unloading any LLM.
 	status := adapter.Status()
 	if status.Installed || status.InstallHint == "" || len(status.Presets) != 1 {
 		t.Fatalf("unexpected uninstalled status: %+v", status)
+	}
+	if !strings.Contains(status.InstallHint, "git+https://github.com/Blaizzy/mlx-video.git") {
+		t.Fatalf("expected GitHub git+https install hint, got %q", status.InstallHint)
 	}
 	_, err = adapter.Generate(t.Context(), VideoGenerateRequest{
 		Model:  PresetWan21T2V13BID,
@@ -176,11 +189,42 @@ func TestWanVideoRejects14BModelsAndMissingBinaryWithoutUnloadingLLM(t *testing.
 	if !errors.Is(err, ErrWanVideoNotInstalled) {
 		t.Fatalf("Generate error = %v, want ErrWanVideoNotInstalled", err)
 	}
-	if !strings.Contains(err.Error(), "LINGER_LOCAL_MEDIA_WAN_BIN") {
+	if !strings.Contains(err.Error(), "LINGER_LOCAL_MEDIA_WAN_BIN") || !strings.Contains(err.Error(), "git+https://github.com/Blaizzy/mlx-video.git") {
 		t.Fatalf("expected actionable install hint, got %q", err.Error())
 	}
 	if unloaded := llm.unloadedIDs(); len(unloaded) != 0 {
 		t.Fatalf("expected zero LLM unloads on missing binary / rejected model, got %v", unloaded)
+	}
+}
+
+func TestWanVideoBinaryResolutionAndHomeLocalBinFallback(t *testing.T) {
+	fakeHome := t.TempDir()
+	localBin := filepath.Join(fakeHome, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatalf("mkdir .local/bin: %v", err)
+	}
+	suffix := ""
+	if runtime.GOOS == "windows" {
+		suffix = ".exe"
+	}
+	wanBin := filepath.Join(localBin, WanVideoGenerateCLI+suffix)
+	if err := os.WriteFile(wanBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write stub %s: %v", wanBin, err)
+	}
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+	t.Setenv("PATH", t.TempDir())
+
+	adapter, err := NewWanVideoAdapter(WanVideoConfig{})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter: %v", err)
+	}
+	if !adapter.Installed() {
+		t.Fatal("expected adapter.Installed() == true via ~/.local/bin fallback")
+	}
+	resolved, err := adapter.ResolveBinary()
+	if err != nil || filepath.Dir(resolved) != localBin || !strings.HasPrefix(filepath.Base(resolved), WanVideoGenerateCLI) {
+		t.Fatalf("ResolveBinary() = %q, %v", resolved, err)
 	}
 }
 
@@ -190,6 +234,11 @@ func TestWanVideoOneShotSubprocessAcquiresExclusiveLeaseAndExitsImmediately(t *t
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
+
+	probeDir := t.TempDir()
+	argsFile := filepath.Join(probeDir, "wan_args.json")
+	outPathFile := filepath.Join(probeDir, "wan_out_path.txt")
+	modelDir := filepath.Join(probeDir, "Wan2.1-T2V-1.3B-MLX")
 
 	llm := &fakeLLMController{
 		models: []LoadedModelInfo{
@@ -202,10 +251,14 @@ func TestWanVideoOneShotSubprocessAcquiresExclusiveLeaseAndExitsImmediately(t *t
 		LLM:                  llm,
 	})
 	adapter, err := NewWanVideoAdapter(WanVideoConfig{
-		BinaryPath:          testBin,
-		Env:                 []string{"LINGER_TEST_WAN_HELPER=1"},
+		BinaryPath: testBin,
+		ModelDir:   modelDir,
+		Env: []string{
+			"LINGER_TEST_WAN_HELPER=1",
+			"LINGER_TEST_ARGS_PROBE_FILE=" + argsFile,
+			"LINGER_TEST_OUTPUT_PATH_FILE=" + outPathFile,
+		},
 		Arbiter:             arbiter,
-		StartupTimeout:      5 * time.Second,
 		RequestTimeout:      10 * time.Second,
 		GracefulStopTimeout: 2 * time.Second,
 	})
@@ -214,10 +267,15 @@ func TestWanVideoOneShotSubprocessAcquiresExclusiveLeaseAndExitsImmediately(t *t
 	}
 	defer func() { _ = adapter.Close(context.Background()) }()
 
+	guidance := 5.0
+	seed := int64(7)
 	res, err := adapter.Generate(t.Context(), VideoGenerateRequest{
 		Model:           PresetWan21T2V13BID,
 		Prompt:          "snow falling softly over cedar trees",
+		NegativePrompt:  "blurry",
 		DurationSeconds: 3,
+		Guidance:        &guidance,
+		Seed:            &seed,
 	})
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
@@ -236,6 +294,36 @@ func TestWanVideoOneShotSubprocessAcquiresExclusiveLeaseAndExitsImmediately(t *t
 	}
 	if res.SizeBytes != len(tinyMP4) || len(res.SHA256) != 64 {
 		t.Fatalf("unexpected video payload size/hash: size=%d sha=%q", res.SizeBytes, res.SHA256)
+	}
+
+	// Verify exact upstream mlx_video.wan_2.generate CLI flags.
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read wan args probe: %v", err)
+	}
+	var wanArgs []string
+	if err := json.Unmarshal(rawArgs, &wanArgs); err != nil {
+		t.Fatalf("decode wan args: %v", err)
+	}
+	if !slices.Contains(wanArgs, "--model-dir") || !slices.Contains(wanArgs, modelDir) {
+		t.Fatalf("expected --model-dir %q in args, got %v", modelDir, wanArgs)
+	}
+	if !slices.Contains(wanArgs, "--output-path") || !slices.Contains(wanArgs, "--num-frames") || !slices.Contains(wanArgs, "49") {
+		t.Fatalf("expected --output-path and --num-frames 49 in args, got %v", wanArgs)
+	}
+	if !slices.Contains(wanArgs, "--guide-scale") || !slices.Contains(wanArgs, "5") {
+		t.Fatalf("expected --guide-scale 5 in args, got %v", wanArgs)
+	}
+	if slices.Contains(wanArgs, "--fps") || slices.Contains(wanArgs, "--guidance") || slices.Contains(wanArgs, "--output") {
+		t.Fatalf("unsupported flags leaked into mlx_video.wan_2.generate args: %v", wanArgs)
+	}
+
+	// Verify temporary directory was deleted after completion.
+	outPathRaw, _ := os.ReadFile(outPathFile)
+	if outDir := filepath.Dir(strings.TrimSpace(string(outPathRaw))); outDir != "" {
+		if _, statErr := os.Stat(outDir); !os.IsNotExist(statErr) {
+			t.Fatalf("expected temp working dir %q to be deleted after Generate, stat err=%v", outDir, statErr)
+		}
 	}
 
 	// Process MUST have exited immediately to return 100% of Metal unified RAM.
@@ -312,7 +400,7 @@ func TestWanVideoConcurrentCallsSerializeUnderExclusiveLease(t *testing.T) {
 	}
 }
 
-func TestWanVideoRejectsInvalidPayloadBytes(t *testing.T) {
+func TestWanVideoRejectsInvalidPayloadBytesAndNon4NPlus1Frames(t *testing.T) {
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "video/mp4")
 		_, _ = w.Write([]byte("not-a-valid-mp4-container"))
@@ -327,10 +415,40 @@ func TestWanVideoRejectsInvalidPayloadBytes(t *testing.T) {
 		t.Fatalf("NewWanVideoAdapter: %v", err)
 	}
 	if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{
+		Model:     PresetWan21T2V13BID,
+		Prompt:    "sunset",
+		NumFrames: 50, // must be 4n+1
+	}); !errors.Is(err, ErrInvalidVideoRequest) {
+		t.Fatalf("expected ErrInvalidVideoRequest for non-4n+1 NumFrames, got %v", err)
+	}
+	if _, err := adapter.Generate(t.Context(), VideoGenerateRequest{
 		Model:  PresetWan21T2V13BID,
 		Prompt: "sunset",
 	}); !errors.Is(err, ErrWanWorkerFailed) {
 		t.Fatalf("expected ErrWanWorkerFailed for invalid video bytes, got %v", err)
+	}
+
+	// CLI mode also rejects corrupt MP4 output.
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	cliBad, err := NewWanVideoAdapter(WanVideoConfig{
+		BinaryPath: testBin,
+		Env: []string{
+			"LINGER_TEST_WAN_HELPER=1",
+			"LINGER_TEST_BAD_OUTPUT=1",
+		},
+		RequestTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter cliBad: %v", err)
+	}
+	if _, err := cliBad.Generate(t.Context(), VideoGenerateRequest{
+		Model:  PresetWan21T2V13BID,
+		Prompt: "sunset",
+	}); !errors.Is(err, ErrWanWorkerFailed) {
+		t.Fatalf("expected ErrWanWorkerFailed for corrupt CLI video output, got %v", err)
 	}
 }
 
@@ -340,7 +458,9 @@ func TestWanVideoSecurityHardening(t *testing.T) {
 		{"-H", "0.0.0.0"},
 		{"-p", "9999"},
 		{"--model=evil"},
+		{"--model-dir=/etc"},
 		{"--output=/tmp/pwn"},
+		{"--output-path=/tmp/pwn"},
 		{"--api-key=secret"},
 		{"--config=/tmp/cfg"},
 	} {
@@ -393,7 +513,7 @@ func TestWanVideoSecurityHardening(t *testing.T) {
 		t.Fatalf("307 redirect err=%v, want ErrWanWorkerFailed", err)
 	}
 
-	// 3. One-shot managed worker strips host secrets AND reaps its grandchild process group on exit.
+	// 3. One-shot managed CLI strips host secrets AND reaps its grandchild process group on exit.
 	testBin, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
@@ -414,7 +534,6 @@ func TestWanVideoSecurityHardening(t *testing.T) {
 			"LINGER_TEST_SECRET_PROBE_FILE=" + probeFile,
 			"LINGER_TEST_SPAWN_GRANDCHILD_FILE=" + grandchildFile,
 		},
-		StartupTimeout:      5 * time.Second,
 		RequestTimeout:      10 * time.Second,
 		GracefulStopTimeout: 2 * time.Second,
 	})
@@ -447,4 +566,32 @@ func TestWanVideoSecurityHardening(t *testing.T) {
 		t.Fatalf("invalid wan grandchild pid %q: %v", string(pidRaw), err)
 	}
 	assertGrandchildReaped(t, grandchildPID, 2*time.Second)
+
+	// 4. Timeout kills in-flight CLI and reaps grandchild process group.
+	timeoutGrandchildFile := filepath.Join(tmpDir, "wan_timeout_grandchild.pid")
+	slowWan, err := NewWanVideoAdapter(WanVideoConfig{
+		BinaryPath: testBin,
+		Env: []string{
+			"LINGER_TEST_WAN_HELPER=1",
+			"LINGER_TEST_SLEEP_MS=10000",
+			"LINGER_TEST_SPAWN_GRANDCHILD_FILE=" + timeoutGrandchildFile,
+		},
+		RequestTimeout:      250 * time.Millisecond,
+		GracefulStopTimeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewWanVideoAdapter slowWan: %v", err)
+	}
+	defer func() { _ = slowWan.Close(context.Background()) }()
+	if _, err := slowWan.Generate(t.Context(), VideoGenerateRequest{
+		Model:  PresetWan21T2V13BID,
+		Prompt: "slow render",
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded on wan timeout, got %v", err)
+	}
+	if pidRaw, readErr := os.ReadFile(timeoutGrandchildFile); readErr == nil {
+		if pid, convErr := strconv.Atoi(strings.TrimSpace(string(pidRaw))); convErr == nil && pid > 0 {
+			assertGrandchildReaped(t, pid, 2*time.Second)
+		}
+	}
 }

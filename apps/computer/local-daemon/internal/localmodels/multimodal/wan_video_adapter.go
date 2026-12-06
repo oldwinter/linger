@@ -30,6 +30,9 @@ const (
 	// PresetWan21T2V13BID is the curated Apache-2.0 MLX short-clip video preset
 	// sized for 24 GiB Apple Silicon Macs (~6.5 GiB peak under ExclusiveLease).
 	PresetWan21T2V13BID = "wan2.1-t2v-1.3b"
+	// WanVideoGenerateCLI is the real upstream Blaizzy/mlx-video CLI entrypoint
+	// installed by `uv tool install git+https://github.com/Blaizzy/mlx-video.git`.
+	WanVideoGenerateCLI = "mlx_video.wan_2.generate"
 
 	// DefaultWanVideoHost enforces loopback-only binding for managed MLX video workers.
 	DefaultWanVideoHost = "127.0.0.1"
@@ -62,7 +65,7 @@ const (
 
 	// WanVideoInstallHint provides actionable setup guidance when no local MLX
 	// Wan2.1 video worker executable is installed.
-	WanVideoInstallHint = "Local MLX video worker for Wan2.1-T2V-1.3B is not installed on this computer. Install an MLX Wan2.1 worker (for example `uv tool install mlx-video`) or set LINGER_LOCAL_MEDIA_WAN_BIN to an existing executable, then retry `teamhub video-gen --provider local --model wan2.1-t2v-1.3b`."
+	WanVideoInstallHint = "Local MLX video worker for Wan2.1-T2V-1.3B is not installed on this computer. Install mlx-video from GitHub with `uv tool install git+https://github.com/Blaizzy/mlx-video.git` (providing `mlx_video.wan_2.generate`) and point LINGER_LOCAL_MEDIA_WAN_MODEL_DIR at your converted Wan2.1-T2V-1.3B MLX weights directory, or set LINGER_LOCAL_MEDIA_WAN_BIN to an existing executable, then retry `teamhub video-gen --provider local --model wan2.1-t2v-1.3b`."
 )
 
 var (
@@ -185,27 +188,38 @@ func IsRejectedHeavyVideoModel(modelID string) bool {
 
 // WanVideoConfig configures an exclusive one-shot Wan2.1-T2V-1.3B MLX worker adapter.
 type WanVideoConfig struct {
-	// BinaryPath names the local MLX video worker executable (default probes
-	// "mlx-video", "mlx_video", and "mlx-diffuser"). Rejects traversal and shell metacharacters.
+	// BinaryPath optionally overrides the local MLX video worker executable
+	// (default probes upstream "mlx_video.wan_2.generate"). Rejects traversal
+	// and shell metacharacters.
 	BinaryPath string
+	// ModelDir optionally names the local converted Wan2.1-T2V-1.3B MLX weights
+	// directory passed to `--model-dir` (for example via
+	// LINGER_LOCAL_MEDIA_WAN_MODEL_DIR). When empty, conventional local model
+	// directories are probed before falling back to preset.UpstreamModel.
+	ModelDir string
 	// BaseURL optionally attaches to an already-running loopback HTTP worker
 	// (strictly 127.0.0.1 / localhost / ::1 with explicit port). Leave empty
-	// for one-shot managed subprocess execution that exits immediately after rendering.
+	// for one-shot managed CLI execution that exits immediately after rendering.
 	BaseURL string
-	// Port optionally pins the loopback TCP port (0 allocates an ephemeral port).
+	// Port is retained for configuration compatibility and validated in [0, 65535].
 	Port int
-	// StartupTimeout bounds waiting for the launched worker to pass /health.
+	// StartupTimeout is retained for configuration compatibility.
 	StartupTimeout time.Duration
-	// RequestTimeout bounds one short-clip video render HTTP round-trip.
+	// RequestTimeout bounds one short-clip video render CLI run or HTTP round-trip.
 	RequestTimeout time.Duration
 	// GracefulStopTimeout bounds waiting for worker exit before SIGKILL.
 	GracefulStopTimeout time.Duration
 	// Arbiter coordinates 24 GiB unified memory via ExclusiveLease before launch.
 	Arbiter *MemoryArbiter
-	// HTTPClient optionally overrides the loopback HTTP client (tests).
+	// HTTPClient optionally overrides the loopback HTTP client (attached mode / tests).
 	HTTPClient *http.Client
-	// LookPath optionally overrides exec.LookPath (tests).
+	// LookPath optionally overrides executable discovery (tests). When nil,
+	// discovery searches PATH plus ExtraPathDirs and DefaultUserBinDirs
+	// (~/.local/bin, /opt/homebrew/bin, /usr/local/bin).
 	LookPath func(file string) (string, error)
+	// ExtraPathDirs optionally lists extra directories searched before
+	// DefaultUserBinDirs when LookPath is nil.
+	ExtraPathDirs []string
 	// ExtraArgs appends validated non-network CLI arguments to the worker.
 	ExtraArgs []string
 	// Env optionally appends validated KEY=VALUE environment entries to the
@@ -215,7 +229,7 @@ type WanVideoConfig struct {
 	Now func() time.Time
 }
 
-// Validate checks loopback-only bindings, port bounds, and executable safety.
+// Validate checks loopback-only bindings, port bounds, model path, and executable safety.
 func (c WanVideoConfig) Validate() error {
 	if strings.TrimSpace(c.BaseURL) != "" {
 		if validatedLoopbackHTTPURL(c.BaseURL) == "" {
@@ -230,11 +244,31 @@ func (c WanVideoConfig) Validate() error {
 			return fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
 		}
 	}
+	if modelDir := strings.TrimSpace(c.ModelDir); modelDir != "" {
+		if err := validateModelDirPath(modelDir); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
+		}
+	}
 	if err := validateSidecarExtraArgs(c.ExtraArgs); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
 	}
 	if err := validateSidecarExtraEnv(c.Env); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
+	}
+	return nil
+}
+
+func validateModelDirPath(modelDir string) error {
+	if strings.ContainsAny(modelDir, "\x00\r\n;|&$`<>") {
+		return errors.New("model_dir contains forbidden control or shell characters")
+	}
+	if strings.HasPrefix(modelDir, "-") {
+		return errors.New("model_dir must not start with '-'")
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(modelDir), "/") {
+		if seg == ".." {
+			return errors.New("model_dir must not contain path traversal segments")
+		}
 	}
 	return nil
 }
@@ -289,17 +323,19 @@ type WanVideoStatus struct {
 }
 
 // WanVideoAdapter executes Wan2.1-T2V-1.3B short-clip generation under an
-// ExclusiveLease and terminates the managed MLX worker process immediately on
-// job completion so 100% of Metal memory returns to macOS before releasing the lease.
+// ExclusiveLease using upstream Blaizzy/mlx-video (`mlx_video.wan_2.generate`)
+// one-shot CLI execution (or an attached loopback HTTP worker when BaseURL is
+// configured) and reaps the worker process group immediately on exit so 100%
+// of Metal memory returns to macOS before releasing the lease.
 type WanVideoAdapter struct {
 	cfg                 WanVideoConfig
 	attachedBaseURL     string
-	startupTimeout      time.Duration
 	requestTimeout      time.Duration
 	gracefulStopTimeout time.Duration
 	arbiter             *MemoryArbiter
 	client              *http.Client
 	lookPath            func(string) (string, error)
+	extraPathDirs       []string
 	now                 func() time.Time
 
 	launchMu    sync.Mutex
@@ -315,10 +351,6 @@ func NewWanVideoAdapter(cfg WanVideoConfig) (*WanVideoAdapter, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	startupTimeout := cfg.StartupTimeout
-	if startupTimeout <= 0 {
-		startupTimeout = DefaultWanStartupTimeout
-	}
 	requestTimeout := cfg.RequestTimeout
 	if requestTimeout <= 0 {
 		requestTimeout = DefaultWanRequestTimeout
@@ -328,9 +360,12 @@ func NewWanVideoAdapter(cfg WanVideoConfig) (*WanVideoAdapter, error) {
 		gracefulStop = DefaultWanGracefulStopTimeout
 	}
 	httpClient := wrapLoopbackHTTPClient(cfg.HTTPClient, requestTimeout)
+	extraPathDirs := dedupeCleanDirs(append(slices.Clone(cfg.ExtraPathDirs), extractPathDirsFromEnv(cfg.Env)...))
 	lookPath := cfg.LookPath
 	if lookPath == nil {
-		lookPath = exec.LookPath
+		lookPath = func(file string) (string, error) {
+			return LookPathWithFallback(file, extraPathDirs)
+		}
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -343,14 +378,27 @@ func NewWanVideoAdapter(cfg WanVideoConfig) (*WanVideoAdapter, error) {
 	return &WanVideoAdapter{
 		cfg:                 cfg,
 		attachedBaseURL:     attached,
-		startupTimeout:      startupTimeout,
 		requestTimeout:      requestTimeout,
 		gracefulStopTimeout: gracefulStop,
 		arbiter:             cfg.Arbiter,
 		client:              httpClient,
 		lookPath:            lookPath,
+		extraPathDirs:       extraPathDirs,
 		now:                 nowFn,
 	}, nil
+}
+
+// Installed reports whether an attached HTTP worker is configured or the
+// upstream `mlx_video.wan_2.generate` CLI (or BinaryPath override) is present.
+func (a *WanVideoAdapter) Installed() bool {
+	if a == nil {
+		return false
+	}
+	if a.attachedBaseURL != "" {
+		return true
+	}
+	_, err := a.ResolveBinary()
+	return err == nil
 }
 
 // Status reports whether a local Wan2.1 MLX worker is installed, currently
@@ -363,8 +411,7 @@ func (a *WanVideoAdapter) Status() WanVideoStatus {
 			Presets:     BuiltinVideoPresets(),
 		}
 	}
-	_, installErr := a.resolveBinary()
-	installed := a.attachedBaseURL != "" || installErr == nil
+	installed := a.Installed()
 
 	a.mu.Lock()
 	running := a.cmd != nil || a.attachedBaseURL != ""
@@ -406,7 +453,7 @@ func (a *WanVideoAdapter) Preflight(req VideoGenerateRequest) (VideoGenerateRequ
 		return VideoGenerateRequest{}, VideoPreset{}, err
 	}
 	if a.attachedBaseURL == "" {
-		if _, binErr := a.resolveBinary(); binErr != nil {
+		if _, binErr := a.ResolveBinary(); binErr != nil {
 			return VideoGenerateRequest{}, VideoPreset{}, binErr
 		}
 	}
@@ -487,7 +534,12 @@ func (a *WanVideoAdapter) Close(ctx context.Context) error {
 	return a.stopProcess(ctx, cmd, exited)
 }
 
-func (a *WanVideoAdapter) resolveBinary() (string, error) {
+// ResolveBinary locates the Wan2.1 MLX CLI executable (`mlx_video.wan_2.generate`
+// or explicit BinaryPath / LINGER_LOCAL_MEDIA_WAN_BIN override).
+func (a *WanVideoAdapter) ResolveBinary() (string, error) {
+	if a == nil {
+		return "", &WanVideoNotInstalledError{Binary: WanVideoGenerateCLI, Hint: WanVideoInstallHint}
+	}
 	if configured := strings.TrimSpace(a.cfg.BinaryPath); configured != "" {
 		if err := validateExecutableToken(configured); err != nil {
 			return "", fmt.Errorf("%w: %w", ErrInvalidWanConfig, err)
@@ -500,17 +552,32 @@ func (a *WanVideoAdapter) resolveBinary() (string, error) {
 			return configured, nil
 		}
 		resolved, err := a.lookPath(configured)
-		if err != nil {
+		if err != nil || strings.TrimSpace(resolved) == "" {
 			return "", &WanVideoNotInstalledError{Binary: configured, Hint: WanVideoInstallHint}
 		}
 		return resolved, nil
 	}
-	for _, candidate := range []string{"mlx-video", "mlx_video", "mlx-diffuser"} {
-		if resolved, err := a.lookPath(candidate); err == nil && strings.TrimSpace(resolved) != "" {
-			return resolved, nil
+	if resolved, err := a.lookPath(WanVideoGenerateCLI); err == nil && strings.TrimSpace(resolved) != "" {
+		return resolved, nil
+	}
+	return "", &WanVideoNotInstalledError{Binary: WanVideoGenerateCLI, Hint: WanVideoInstallHint}
+}
+
+func (a *WanVideoAdapter) resolveModelDir(preset VideoPreset) string {
+	if configured := strings.TrimSpace(a.cfg.ModelDir); configured != "" {
+		return configured
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		for _, candidate := range []string{
+			filepath.Join(home, ".cache", "linger", "models", "Wan2.1-T2V-1.3B-MLX"),
+			filepath.Join(home, ".omlx", "models", "Wan2.1-T2V-1.3B-MLX"),
+		} {
+			if info, statErr := os.Stat(candidate); statErr == nil && info.IsDir() {
+				return candidate
+			}
 		}
 	}
-	return "", &WanVideoNotInstalledError{Binary: "mlx-video", Hint: WanVideoInstallHint}
+	return preset.UpstreamModel
 }
 
 func (a *WanVideoAdapter) runOneShotWorker(
@@ -544,29 +611,32 @@ func (a *WanVideoAdapter) runOneShotWorker(
 	}
 	a.mu.Unlock()
 
-	bin, err := a.resolveBinary()
+	bin, err := a.ResolveBinary()
 	if err != nil {
 		return nil, "", err
 	}
 
-	port := a.cfg.Port
-	if port == 0 {
-		allocated, portErr := allocateLoopbackPort()
-		if portErr != nil {
-			return nil, "", fmt.Errorf("%w: allocate loopback port: %w", ErrWanWorkerFailed, portErr)
-		}
-		port = allocated
+	tmpDir, err := createSecureTempDir("linger-wan-*")
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: create temporary working directory: %w", ErrWanWorkerFailed, err)
 	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
-	args := buildWanWorkerServeArgs(preset, port, a.cfg.ExtraArgs)
+	outputPath := filepath.Join(tmpDir, "output.mp4")
+	modelDir := a.resolveModelDir(preset)
+	args := buildWanCLIArgs(preset, req, modelDir, outputPath, a.cfg.ExtraArgs)
+
+	outputBuf := newBoundedOutputBuffer(maxCapturedCLIOutputBytes)
 	cmd := exec.Command(bin, args...)
-	cmd.Env = buildIsolatedSidecarEnv(os.Environ(), a.cfg.Env)
+	cmd.Env = buildIsolatedCLIEnv(os.Environ(), a.cfg.Env, bin, a.extraPathDirs)
+	cmd.Stdout = outputBuf
+	cmd.Stderr = outputBuf
 	if err := process.Start(cmd); err != nil {
-		return nil, "", fmt.Errorf("%w: start wan video worker: %w", ErrWanWorkerFailed, err)
+		return nil, "", fmt.Errorf("%w: start wan video CLI: %w", ErrWanWorkerFailed, err)
 	}
 
 	exited := make(chan struct{})
-	workerURL := fmt.Sprintf("http://%s:%d", DefaultWanVideoHost, port)
+	waitErrCh := make(chan error, 1)
 
 	a.mu.Lock()
 	if a.closed {
@@ -578,7 +648,9 @@ func (a *WanVideoAdapter) runOneShotWorker(
 			process.Release(cmd)
 			close(exited)
 		}()
-		_ = a.stopProcess(context.Background(), cmd, exited)
+		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		_ = a.stopProcess(stopCtx, cmd, exited)
+		cancel()
 		return nil, "", errors.New("wan video adapter closed during startup")
 	}
 	a.cmd = cmd
@@ -587,7 +659,7 @@ func (a *WanVideoAdapter) runOneShotWorker(
 	a.mu.Unlock()
 
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
 		_ = process.Signal(cmd, syscall.SIGKILL)
 		_ = process.WaitEmpty(cmd, 2*time.Second)
 		process.Release(cmd)
@@ -598,65 +670,37 @@ func (a *WanVideoAdapter) runOneShotWorker(
 			a.activeModel = ""
 		}
 		a.mu.Unlock()
+		waitErrCh <- waitErr
 		close(exited)
 	}()
 
-	// Always terminate and wait for full process exit BEFORE returning so 100%
-	// of Metal unified memory is released back to macOS prior to lease.Release().
-	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
-		defer cancel()
-		_ = a.stopProcess(stopCtx, cmd, exited)
-	}()
-
-	if err := a.waitForReady(ctx, workerURL, exited); err != nil {
-		return nil, "", err
-	}
-
-	return a.invokeWorker(ctx, workerURL, preset, req)
-}
-
-func (a *WanVideoAdapter) waitForReady(ctx context.Context, baseURL string, exited <-chan struct{}) error {
-	waitCtx, cancel := context.WithTimeout(ctx, a.startupTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, a.requestTimeout)
 	defer cancel()
 
-	ticker := time.NewTicker(40 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		if a.probeHealth(waitCtx, baseURL) {
-			return nil
+	// Wait for full process-group exit BEFORE returning so 100% of Metal
+	// unified memory is returned to macOS prior to ExclusiveLease.Release().
+	select {
+	case waitErr := <-waitErrCh:
+		<-exited
+		if waitErr != nil {
+			return nil, "", fmt.Errorf("%w: wan video CLI failed: %s", ErrWanWorkerFailed, formatCLIExitError(waitErr, outputBuf.String()))
 		}
-		select {
-		case <-exited:
-			return fmt.Errorf("%w: wan video worker exited before becoming ready", ErrWanWorkerFailed)
-		case <-waitCtx.Done():
-			return fmt.Errorf("%w: timed out waiting for wan video worker readiness: %w", ErrWanWorkerFailed, waitCtx.Err())
-		case <-ticker.C:
-		}
+	case <-reqCtx.Done():
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), a.gracefulStopTimeout)
+		_ = a.stopProcess(stopCtx, cmd, exited)
+		stopCancel()
+		return nil, "", fmt.Errorf("%w: %w", ErrWanWorkerFailed, reqCtx.Err())
 	}
-}
 
-func (a *WanVideoAdapter) probeHealth(ctx context.Context, baseURL string) bool {
-	for _, suffix := range []string{"/health", "/v1/models"} {
-		probeCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, baseURL+suffix, nil)
-		if err != nil {
-			cancel()
-			continue
-		}
-		resp, err := a.client.Do(req)
-		cancel()
-		if err != nil {
-			continue
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			return true
-		}
+	raw, err := readVerifiedOutputFile(outputPath, MaxGeneratedVideoBytes, ErrWanWorkerFailed)
+	if err != nil {
+		return nil, "", err
 	}
-	return false
+	detected, ok := detectVideoMimeType(raw)
+	if !ok {
+		return nil, "", fmt.Errorf("%w: wan video CLI output is not a valid MP4 or WebM video", ErrWanWorkerFailed)
+	}
+	return raw, detected, nil
 }
 
 func (a *WanVideoAdapter) invokeWorker(
@@ -790,13 +834,44 @@ func (a *WanVideoAdapter) stopProcess(ctx context.Context, cmd *exec.Cmd, exited
 	}
 }
 
-func buildWanWorkerServeArgs(preset VideoPreset, port int, extra []string) []string {
-	args := make([]string, 0, 12+len(extra))
+// buildWanCLIArgs builds upstream Blaizzy/mlx-video (`mlx_video.wan_2.generate`)
+// CLI arguments verified against mlx_video/models/wan_2/generate.py:
+// `--model-dir`, `--prompt`, optional `--negative-prompt`, `--width`, `--height`,
+// `--num-frames` (4n+1), `--steps`, optional `--guide-scale`, optional `--seed`,
+// `--output-path`, and `--tiling auto`. Upstream does not accept `--fps`.
+func buildWanCLIArgs(
+	preset VideoPreset,
+	req VideoGenerateRequest,
+	modelDir string,
+	outputPath string,
+	extra []string,
+) []string {
+	args := make([]string, 0, 22+len(extra))
+	if strings.TrimSpace(modelDir) == "" {
+		modelDir = preset.UpstreamModel
+	}
 	args = append(args,
-		"serve",
-		"--host", DefaultWanVideoHost,
-		"--port", strconv.Itoa(port),
-		"--model", preset.UpstreamModel,
+		"--model-dir", modelDir,
+		"--prompt", req.Prompt,
+	)
+	if req.NegativePrompt != "" {
+		args = append(args, "--negative-prompt", req.NegativePrompt)
+	}
+	args = append(args,
+		"--width", strconv.Itoa(req.Width),
+		"--height", strconv.Itoa(req.Height),
+		"--num-frames", strconv.Itoa(req.NumFrames),
+		"--steps", strconv.Itoa(req.Steps),
+	)
+	if req.Guidance != nil {
+		args = append(args, "--guide-scale", strconv.FormatFloat(*req.Guidance, 'f', -1, 64))
+	}
+	if req.Seed != nil {
+		args = append(args, "--seed", strconv.FormatInt(*req.Seed, 10))
+	}
+	args = append(args,
+		"--output-path", outputPath,
+		"--tiling", "auto",
 	)
 	for _, arg := range extra {
 		if trimmed := strings.TrimSpace(arg); trimmed != "" {
@@ -870,8 +945,8 @@ func normalizeVideoRequest(req VideoGenerateRequest) (VideoGenerateRequest, Vide
 		numFrames = ((raw + 3) / 4 * 4) + 1
 	}
 	maxFrames := MaxVideoDurationSeconds*MaxVideoFPS + 1
-	if numFrames < 5 || numFrames > maxFrames {
-		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: num_frames must be between 5 and %d", ErrInvalidVideoRequest, maxFrames)
+	if numFrames < 5 || numFrames > maxFrames || (numFrames-1)%4 != 0 {
+		return VideoGenerateRequest{}, VideoPreset{}, fmt.Errorf("%w: num_frames must be between 5 and %d and satisfy 4n+1", ErrInvalidVideoRequest, maxFrames)
 	}
 
 	steps := req.Steps
