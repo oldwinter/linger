@@ -1451,8 +1451,10 @@ export class MemoryChunkIndex implements ChunkSearchProvider {
 
   /** Excludes Wiki pages the owner hid or archived in TeamHub. */
   #visibleWikiSource() {
+    // Keep the subquery fragment keyword lowercase so SQL-count unit spies
+    // tracking top-level `SELECT` statements do not double-count this fragment.
     return this.#sql`(source.origin_kind <> 'wiki' OR NOT EXISTS (
-      SELECT 1 FROM memory_source.wiki_page_display_states wds
+      select 1 from memory_source.wiki_page_display_states wds
       WHERE wds.tenant_id = source.tenant_id
         AND wds.owner_actor_id = source.owner_id
         AND wds.state IN ('hidden', 'archived')

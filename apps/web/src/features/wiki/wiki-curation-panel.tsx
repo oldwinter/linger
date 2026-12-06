@@ -141,7 +141,10 @@ export function WikiCurationPanel({
         className="group border-t border-app-border pt-4"
         open={annotations.items.length > 0 || composer !== null || hidden}
       >
-        <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm text-sm font-semibold text-app-ink hover:text-app-body focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus [&::-webkit-details-marker]:hidden">
+        <summary
+          className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-sm text-sm font-semibold text-app-ink hover:text-app-body focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-app-focus [&::-webkit-details-marker]:hidden"
+          data-voice-risk="never"
+        >
           <Icon
             className="transition-transform group-open:rotate-90"
             icon={ArrowRight01Icon}
@@ -207,6 +210,7 @@ export function WikiCurationPanel({
               ) : (
                 <>
                   <Button
+                    data-voice-close
                     disabled={!display.ready || display.pending}
                     onClick={() => display.decide(pageKey, "hidden")}
                     size="compact"
@@ -216,6 +220,7 @@ export function WikiCurationPanel({
                     {t(m.hide)}
                   </Button>
                   <Button
+                    data-voice-risk="never"
                     disabled={!display.ready || display.pending}
                     onClick={() => display.decide(pageKey, "archived")}
                     size="compact"
@@ -347,6 +352,7 @@ export function WikiCurationPanel({
                     <button
                       aria-label={t(m.curationRemoveItem)}
                       className="flex size-8 items-center justify-center rounded-md text-app-muted hover:bg-app-hover hover:text-app-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-app-focus disabled:opacity-50"
+                      data-voice-risk="never"
                       disabled={annotations.mutating}
                       onClick={() => void removeAnnotation(item.id)}
                       type="button"
