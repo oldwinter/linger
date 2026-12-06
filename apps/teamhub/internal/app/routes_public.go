@@ -306,6 +306,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v0/tenants/:tenantId/personal-wiki/annotations", nil, session, a.createPersonalWikiAnnotation),
 		route(http.MethodPatch, "/v0/tenants/:tenantId/personal-wiki/annotations/:annotationId", nil, session, a.updatePersonalWikiAnnotation),
 		route(http.MethodDelete, "/v0/tenants/:tenantId/personal-wiki/annotations/:annotationId", nil, session, a.deletePersonalWikiAnnotation),
+		route(http.MethodPost, "/v0/tenants/:tenantId/personal-wiki/garden-export", nil, session, a.exportPersonalWikiGarden),
 		route(http.MethodGet, "/v0/tenants/:tenantId/inbox/needs-you", httpapi.GetNeedsYouInboxParams{}, session, a.getNeedsYouInbox),
 		route(http.MethodPost, "/v0/tenants/:tenantId/inbox/needs-you/snooze", nil, session, a.snoozeNeedsYouInboxItem),
 		route(http.MethodPost, "/v0/tenants/:tenantId/inbox/needs-you/unsnooze", nil, session, a.unsnoozeNeedsYouInboxItem),

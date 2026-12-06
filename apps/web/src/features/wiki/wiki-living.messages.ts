@@ -96,4 +96,41 @@ export const wikiLivingMessages = defineMessages("wikiLiving", {
   compareWithLatest: "Compare with latest",
   diffTruncatedNotice:
     "Large document diff simplified for responsiveness ({lines} lines).",
+
+  // Public Knowledge Garden sanitized export dialog.
+  gardenExportAction: "Export to Knowledge Garden",
+  gardenExportTitle: "Export to public Knowledge Garden",
+  gardenExportDescription:
+    "Scans for leaked credentials and strips private teamhub:// links, emails, phone numbers, internal IDs, and private contact links before export.",
+  gardenLinkFormatLabel: "Link format",
+  gardenLinkFormatMarkdown: "Markdown (./slug.md)",
+  gardenLinkFormatObsidian: "Obsidian ([[slug]])",
+  gardenIncludeFrontmatter: "Include public YAML frontmatter",
+  gardenAnonymizeContacts: "Anonymize private contact names",
+  gardenScanning: "Scanning for secrets and sanitizing private references…",
+  gardenScanFailed: "Could not prepare Knowledge Garden export right now.",
+  gardenRetryScan: "Re-scan",
+  gardenBlockedTitle: "Export blocked: potential secrets detected",
+  gardenBlockedSummary:
+    "Remove these suspected credentials from your Wiki sources before publishing publicly. Secret values are hidden.",
+  gardenFindingCount: {
+    one: "{count} finding",
+    other: "{count} findings",
+  },
+  gardenSafeBadge: "Secret scan passed",
+  gardenRedactionCount: {
+    one: "{count} private reference stripped",
+    other: "{count} private references stripped",
+  },
+  gardenNoRedactions: "No private links, emails, or internal IDs detected.",
+  gardenTabDiff: "Sanitization diff",
+  gardenTabMarkdown: "Public Markdown",
+  gardenBeforeLabel: "Original Wiki",
+  gardenAfterLabel: "Sanitized public",
+  gardenCopySanitized: "Copy sanitized Markdown",
+  gardenCopied: "Copied sanitized Markdown",
+  gardenCopyFailed: "Copy failed",
+  gardenDownloadSanitized: "Download .md",
+  gardenConfirmHint:
+    "Review the sanitization diff above before copying or downloading for public release.",
 });

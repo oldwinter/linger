@@ -447,6 +447,21 @@ export const commandExamples: Record<string, string[]> = {
     "playground/bot.linger-agent.zip",
     "--dry-run",
   ],
+  sync_wiki_vault: [
+    "--dir",
+    "playground/wiki-vault",
+    "--mode",
+    "bidirectional",
+    "--obsidian",
+    "--dry-run",
+  ],
+  export_wiki_garden: [
+    "--output",
+    "playground/garden",
+    "--collection",
+    "topics",
+    "--dry-run",
+  ],
 };
 
 export const fileExamples = [

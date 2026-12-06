@@ -1077,6 +1077,68 @@ async function respond(request: Request): Promise<Response> {
       },
       findings: [],
     });
+  if (endpoint === "/api/agent/v1/wiki/pages/export") {
+    const md = "# Local AI\n\nNotes on [Architecture](./architecture.md).\n";
+    return Response.json({
+      wiki_revision_id: "document_wiki_revision_one",
+      published_at: "2026-12-06T12:00:00Z",
+      pages: [
+        {
+          document_id: "document_wiki_1",
+          page_key: "topics/local-ai.md",
+          title: "Local AI",
+          collection: "topics",
+          version_id: "version_wiki_1",
+          sha256: digest(md),
+          size_bytes: Buffer.byteLength(md, "utf8"),
+          updated_at: "2026-12-06T12:00:00Z",
+          markdown: md,
+        },
+      ],
+    });
+  }
+  if (endpoint === "/api/agent/v1/wiki/pages/pull-corrections") {
+    const payload = (await request.clone().json()) as {
+      dry_run?: boolean;
+      edits: Array<{ page_key: string }>;
+    };
+    return Response.json({
+      dry_run: payload.dry_run === true,
+      results: payload.edits.map((edit) => ({
+        page_key: edit.page_key,
+        status: payload.dry_run ? "dry_run" : "applied",
+        message: "Validated local Wiki vault edit.",
+        ...(payload.dry_run
+          ? {}
+          : { correction_document_id: "document_corr_1" }),
+      })),
+    });
+  }
+  if (endpoint === "/api/agent/v1/wiki/garden/export") {
+    return Response.json({
+      blocked: false,
+      pages: [
+        {
+          document_id: "document_wiki_1",
+          page_key: "topics/local-ai.md",
+          slug: "local-ai",
+          title: "Local AI",
+          collection: "topics",
+          updated_at: "2026-12-06T12:00:00Z",
+          original_markdown: "# Local AI\n\nPrivate note alice@corp.io.\n",
+          sanitized_markdown:
+            '---\ntitle: "Local AI"\nslug: "local-ai"\npublished_from: lingerx-wiki\nsanitized: true\n---\n\n# Local AI\n\nPrivate note [redacted-email].\n',
+          redactions: [
+            {
+              kind: "personal_emails",
+              count: 1,
+              description: "Redacted personal email addresses",
+            },
+          ],
+        },
+      ],
+    });
+  }
   if (endpoint.endsWith("/web/connect"))
     return Response.json({
       status: "connection_requested",
@@ -1100,6 +1162,14 @@ async function fixture(
   await mkdir(path.join(cwd, "playground/skill/release-check"), {
     recursive: true,
   });
+  await mkdir(path.join(cwd, "playground/wiki-vault/topics"), {
+    recursive: true,
+  });
+  await writeFile(
+    path.join(cwd, "playground/wiki-vault/topics/new-note.md"),
+    "# New Note\n\nDraft thought for pull verification.\n",
+    "utf8",
+  );
   await mkdir(path.join(cwd, "playground/tree"), { recursive: true });
   await writeFile(path.join(cwd, "playground/report.txt"), "report\n");
   await writeFile(path.join(cwd, "playground/card.png"), imageBytes);

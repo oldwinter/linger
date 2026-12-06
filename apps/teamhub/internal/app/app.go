@@ -218,29 +218,31 @@ type App struct {
 	mobilePushServiceURL           string
 	// mobileRelaySync makes each read of the node list and its hand-over to
 	// the Gateway one step, so an older read never lands last.
-	mobileRelaySync        sync.Mutex
-	agents                 *agentregistry.Service
-	agentPackages          agentPackageService
-	pinnedWidgets          pinnedWidgetService
-	agentPackagePreview    agentPackagePreviewService
-	lifeAlchemy            lifeAlchemyService
-	agentMessages          *agentmessages.Service
-	canvas                 *agentconnectedapps.Canvas
-	mailCanvas             *mailcanvas.Service
-	voice                  *voice.Service
-	agentCredentials       *agentcredential.Service
-	tracking               *reminder.TrackingService
-	documentComments       *document.CommentService
-	externalSources        *externalsource.Service
-	googleDirect           *directgoogle.Service
-	googleDirectSyncer     *directgoogle.ReconnectSyncer
-	composioClient         *composio.Client
-	personalInsights       *personalinsight.Service
-	personalProfile        *personalprofile.Service
-	accountProfiles        *account.ProfileService
-	skillPackageAuditState atomic.Int32
-	retention              *retention.Sweeper
-	herdrCoreOps           herdrCoreOpCache
+	mobileRelaySync            sync.Mutex
+	agents                     *agentregistry.Service
+	agentPackages              agentPackageService
+	pinnedWidgets              pinnedWidgetService
+	agentPackagePreview        agentPackagePreviewService
+	lifeAlchemy                lifeAlchemyService
+	wikiSyncStoreOverride      wikiSyncStore
+	wikiCorrectionSinkOverride WikiCorrectionSink
+	agentMessages              *agentmessages.Service
+	canvas                     *agentconnectedapps.Canvas
+	mailCanvas                 *mailcanvas.Service
+	voice                      *voice.Service
+	agentCredentials           *agentcredential.Service
+	tracking                   *reminder.TrackingService
+	documentComments           *document.CommentService
+	externalSources            *externalsource.Service
+	googleDirect               *directgoogle.Service
+	googleDirectSyncer         *directgoogle.ReconnectSyncer
+	composioClient             *composio.Client
+	personalInsights           *personalinsight.Service
+	personalProfile            *personalprofile.Service
+	accountProfiles            *account.ProfileService
+	skillPackageAuditState     atomic.Int32
+	retention                  *retention.Sweeper
+	herdrCoreOps               herdrCoreOpCache
 }
 
 // Deps are the outside systems TeamHub calls, and the seams a test observes

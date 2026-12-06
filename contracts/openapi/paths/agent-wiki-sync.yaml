@@ -1,0 +1,119 @@
+exportPages:
+  post:
+    tags: [Agent Business API]
+    operationId: exportAgentWikiPages
+    summary: Export the bound Sponsor's published Personal Wiki pages for local Git or Obsidian sync.
+    description: >-
+      Returns published Personal Wiki Markdown pages scoped strictly to the calling Agent's
+      bound Sponsor Human, including document IDs, version IDs, and SHA-256 digests for
+      conflict-safe local Vault synchronization.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 30000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/wiki-sync.yaml#/components/schemas/WikiSyncExportRequest"
+    responses:
+      "200":
+        description: Published Personal Wiki pages ready for local Vault synchronization.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiSyncExportResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+pullCorrections:
+  post:
+    tags: [Agent Business API]
+    operationId: pullAgentWikiCorrections
+    summary: Reconcile local Git or Obsidian Vault edits back into the bound Sponsor's Personal Wiki sources.
+    description: >-
+      Detects optimistic version conflicts against live published Wiki pages without overwriting
+      concurrent remote updates, and records non-conflicting human edits as bound Personal Wiki
+      correction source documents.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 30000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/wiki-sync.yaml#/components/schemas/WikiSyncPullRequest"
+    responses:
+      "200":
+        description: Per-page reconciliation results including applied corrections and detected conflicts.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiSyncPullResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
+
+exportGarden:
+  post:
+    tags: [Agent Business API]
+    operationId: exportAgentWikiGarden
+    summary: Scan and sanitize Personal Wiki pages for public Knowledge Garden publishing.
+    description: >-
+      Runs mandatory secret and credential scanning (hard-blocking with HTTP 422 on any finding)
+      and strips internal teamhub:// links, workspace IDs, personal emails, phone numbers, and
+      private contact references before returning public Markdown.
+    security:
+      - agentBearer: []
+    x-deadline-ms: 30000
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenExportRequest"
+    responses:
+      "200":
+        description: Verified sanitized Knowledge Garden Markdown pages and itemized redactions.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenExportResponse"
+      "400":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/BadRequest"
+      "401":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Unauthenticated"
+      "403":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/Forbidden"
+      "404":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/NotFound"
+      "422":
+        description: Export hard-blocked because the secret scanner detected potential credentials.
+        content:
+          application/json:
+            schema:
+              $ref: "../components/wiki-sync.yaml#/components/schemas/WikiGardenBlockedResponse"
+      "503":
+        $ref: "../components/agent-api-errors.yaml#/components/responses/ServiceUnavailable"
+      default:
+        $ref: "../components/agent-api-errors.yaml#/components/responses/InternalError"
