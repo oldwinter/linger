@@ -240,6 +240,7 @@ export function WikiAskDialog({
             </Button>
           ) : null}
           <Button
+            data-voice-risk="never"
             disabled={!anotherMeReady}
             form="wiki-ask-form"
             loading={sendMutation.isPending}
@@ -455,6 +456,7 @@ export function WikiDispatchDialog({
             {t(commonMessages.cancel)}
           </Button>
           <Button
+            data-voice-risk="never"
             disabled={!selectedAgent || !instruction.trim()}
             form="wiki-dispatch-form"
             loading={dispatchMutation.isPending}

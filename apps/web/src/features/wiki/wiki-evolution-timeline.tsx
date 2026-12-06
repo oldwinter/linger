@@ -132,7 +132,12 @@ export function WikiEvolutionTimeline({
         </span>
       }
       footer={
-        <Button onClick={onClose} size="compact" tone="secondary">
+        <Button
+          data-voice-close
+          onClick={onClose}
+          size="compact"
+          tone="secondary"
+        >
           {t(commonMessages.close)}
         </Button>
       }
