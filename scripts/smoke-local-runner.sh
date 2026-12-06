@@ -688,9 +688,9 @@ mkdir -p "$ROOT/apps/computer/dist/daemon" "$ROOT/apps/computer/dist/runtime/bin
 ln -sfn "$(command -v node)" "$ROOT/apps/computer/dist/runtime/bin/node"
 (
   cd "$ROOT/apps/computer/local-daemon"
-  go build -o ../dist/daemon/linger-computer-daemon \
+  CGO_ENABLED=0 go build -trimpath -o ../dist/daemon/linger-computer-daemon \
     ./cmd/linger-computer-daemon
-  go build -o ../dist/cli/linger-computer ./cmd/linger-computer
+  CGO_ENABLED=0 go build -trimpath -o ../dist/cli/linger-computer ./cmd/linger-computer
 )
 
 cat >"$CODEX_FIXTURE" <<EOF

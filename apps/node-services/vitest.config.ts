@@ -5,8 +5,10 @@ const AGENT_PROCESS_TEST = "tests/agent/executor/agent-manager-process.test.ts";
 export default defineConfig({
   root: import.meta.dirname,
   test: {
-    // Real conversion workers run alongside the existing process tests.
-    maxWorkers: 2,
+    // Real conversion workers run alongside the existing process tests; use 3
+    // workers on 4-vCPU CI runners while keeping document and agent-process
+    // isolated via fileParallelism: false and groupOrder.
+    maxWorkers: process.env.CI ? 3 : 2,
     testTimeout: 5_000,
     setupFiles: ["tests/wait-for-interval.ts"],
     environment: "node",

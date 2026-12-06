@@ -6,11 +6,12 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import {
   parseSourceDependenciesArguments,
   prepareSourceDependencies,
@@ -22,10 +23,19 @@ const git = (cwd: string, ...args: string[]) =>
     cwd,
   });
 
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // A committed source with the real install plan and a pnpm that records how
 // it was called and fills the store it was given.
 const repository = () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "source-dependencies-"));
+  tempDirs.push(root);
   mkdirSync(path.join(root, "scripts"));
   for (const file of [
     "source-native.mjs",

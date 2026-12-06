@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type {
   CommandExecutionContext,
@@ -30,9 +30,22 @@ const normalize = (cwd: string, parts: string[], args: string[]) => {
   return def.normalize(parseArguments(args, def.options), reader(cwd));
 };
 
+const tempDirs: string[] = [];
+const createTempDir = async (prefix: string) => {
+  const dir = await mkdtemp(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+};
+
+afterEach(async () => {
+  await Promise.all(
+    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
+  );
+});
+
 describe("docs image commands", () => {
   it("uploads the image, then places it with one operation identity", async () => {
-    const cwd = await mkdtemp(path.join(tmpdir(), "docs-image-"));
+    const cwd = await createTempDir("docs-image-");
     await writeFile(path.join(cwd, "card.png"), png);
     const normalized = await normalize(
       cwd,
@@ -104,7 +117,7 @@ describe("docs image commands", () => {
   });
 
   it("uploads a file and places it as a file block named after it", async () => {
-    const cwd = await mkdtemp(path.join(tmpdir(), "docs-file-"));
+    const cwd = await createTempDir("docs-file-");
     const pdf = Buffer.from("%PDF-1.7 proposal");
     await writeFile(path.join(cwd, "プラン.pdf"), pdf);
     const normalized = await normalize(
@@ -163,7 +176,7 @@ describe("docs image commands", () => {
   });
 
   it("rejects ambiguous placement and missing files before any request", async () => {
-    const cwd = await mkdtemp(path.join(tmpdir(), "docs-image-"));
+    const cwd = await createTempDir("docs-image-");
     await writeFile(path.join(cwd, "card.png"), png);
     await expect(
       normalize(cwd, ["docs", "image", "put"], ["document_one", "card.png"]),
@@ -185,7 +198,7 @@ describe("docs image commands", () => {
   });
 
   it("saves an image block's original and never overwrites a file", async () => {
-    const cwd = await mkdtemp(path.join(tmpdir(), "docs-image-"));
+    const cwd = await createTempDir("docs-image-");
     const normalized = await normalize(
       cwd,
       ["docs", "image", "get"],
@@ -234,7 +247,7 @@ describe("docs image commands", () => {
   });
 
   it("saves a file block's original, accepts video, and never overwrites a file", async () => {
-    const cwd = await mkdtemp(path.join(tmpdir(), "docs-file-get-"));
+    const cwd = await createTempDir("docs-file-get-");
     const pdf = Buffer.from("%PDF-1.7 proposal");
     const clip = Buffer.from("video bytes");
     const blocks = [
@@ -323,7 +336,7 @@ describe("docs image commands", () => {
   });
 
   it("rejects image, non-media and assetless blocks", async () => {
-    const cwd = await mkdtemp(path.join(tmpdir(), "docs-file-get-"));
+    const cwd = await createTempDir("docs-file-get-");
     const get = definition("docs", "file", "get");
     const normalized = await normalize(
       cwd,

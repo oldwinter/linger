@@ -739,6 +739,44 @@ describe("Local Computer release", () => {
     ).toBeLessThanOrEqual(0);
   });
 
+  it("stages Go binaries sequentially across release targets to avoid concurrent Go builds", async ({
+    skip,
+  }) => {
+    if (process.platform === "win32") skip();
+    const root = await temporaryDirectory();
+    const output = path.join(root, "release");
+    const targets = [
+      "darwin-arm64",
+      "darwin-x64",
+      "linux-arm64",
+      "linux-x64",
+      "win32-x64",
+    ];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const stagedTargets: string[] = [];
+    await prepareLocalComputerRelease(
+      ["--targets", targets.join(","), "--output", output],
+      {
+        ...fixtures,
+        environment: {},
+        stageGoBinaries: async (bundle, target, version) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          stagedTargets.push(target);
+          try {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            await fixtures.stageGoBinaries(bundle, target, version);
+          } finally {
+            inFlight -= 1;
+          }
+        },
+      },
+    );
+    expect(maxInFlight).toBe(1);
+    expect(stagedTargets).toEqual(targets);
+  }, 60_000);
+
   it("keeps Web builds independent of CLI packaging", async () => {
     const webPackage = JSON.parse(await readFile(webPackagePath, "utf8")) as {
       scripts: Record<string, string>;

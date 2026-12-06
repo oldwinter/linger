@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -25,8 +26,8 @@ var scriptInterpreters = map[string]bool{
 // judge works from the command alone. A named script that cannot be read from
 // the workspace is reported missing.
 func ScriptEvidence(command, workspace string) *Evidence {
-	fields := strings.Fields(command)
-	if len(fields) < 2 || !scriptInterpreters[filepath.Base(fields[0])] {
+	fields, ok := splitCommandFields(command)
+	if !ok || len(fields) < 2 || !scriptInterpreters[filepath.Base(fields[0])] {
 		return nil
 	}
 	script := ""
@@ -37,7 +38,7 @@ func ScriptEvidence(command, workspace string) *Evidence {
 			}
 			continue
 		}
-		script = strings.Trim(field, `"'`)
+		script = field
 		break
 	}
 	if script == "" || workspace == "" {
@@ -74,4 +75,60 @@ func ScriptEvidence(command, workspace string) *Evidence {
 	}
 	evidence.Script.Body = string(body)
 	return evidence
+}
+
+// splitCommandFields splits a simple shell command into whitespace-separated
+// words while keeping single- and double-quoted segments intact so paths with
+// spaces (such as macOS Application Support or Windows user profiles) stay one
+// token. Unclosed quotes return false so ScriptEvidence attaches nothing.
+func splitCommandFields(command string) ([]string, bool) {
+	var (
+		fields  []string
+		current strings.Builder
+		quote   rune
+		inWord  bool
+	)
+	for i := 0; i < len(command); {
+		r, size := utf8.DecodeRuneInString(command[i:])
+		if quote != 0 {
+			if quote == '"' && r == '\\' && i+size < len(command) && command[i+size] == '"' {
+				current.WriteByte('"')
+				i += size + 1
+				continue
+			}
+			if r == quote {
+				quote = 0
+				i += size
+				continue
+			}
+			current.WriteRune(r)
+			i += size
+			continue
+		}
+		if r == '\'' || r == '"' {
+			quote = r
+			inWord = true
+			i += size
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if inWord {
+				fields = append(fields, current.String())
+				current.Reset()
+				inWord = false
+			}
+			i += size
+			continue
+		}
+		current.WriteRune(r)
+		inWord = true
+		i += size
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	if inWord {
+		fields = append(fields, current.String())
+	}
+	return fields, true
 }

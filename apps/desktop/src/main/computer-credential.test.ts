@@ -1,8 +1,8 @@
-import { mkdtempSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { CredentialStore } from "./computer-credential.js";
 
@@ -12,11 +12,18 @@ const credential = {
   token: "sr1.test-credential-0123456789abcdefghij",
 };
 
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 const store = () => {
-  const file = path.join(
-    mkdtempSync(path.join(os.tmpdir(), "credential-")),
-    "computer/credential.json",
-  );
+  const root = mkdtempSync(path.join(os.tmpdir(), "credential-"));
+  tempDirs.push(root);
+  const file = path.join(root, "computer/credential.json");
   return { file, credentials: new CredentialStore(file) };
 };
 
