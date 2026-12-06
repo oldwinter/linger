@@ -78,3 +78,17 @@ Verify imports against the fork target with
 repository root. The build-tagged
 `TestForkSchema869UpgradesToCurrentMigrations` and `TestFreshPostgresMigration`
 exercise the upgrade and fresh-install paths in disposable databases.
+
+## Phase 2 reserved fork migration versions
+
+To prevent version collisions across parallel Phase 2 feature lanes, the next
+two fork migration slots are reserved as follows:
+
+| Fork version | Reserved owner / scope         |
+| ------------ | ------------------------------ |
+| 00945        | `#06` pinned dashboard widgets |
+| 00946        | `#05` life alchemy             |
+
+Do not claim `00945` or `00946` for unrelated work. Any upstream migration
+imported before those lanes land must coordinate version renumbering explicitly
+in this file.

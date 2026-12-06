@@ -406,7 +406,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodGet, "/v1/voice-companion/voices", nil, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodPost, "/v1/voice-companion/voices", nil, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodDelete, "/v1/voice-companion/voices/:profileId", nil, session, a.proxyVoiceCompanionRoute),
-		route(http.MethodPut, "/v1/voice-companion/voices/roles/:role", nil, session, a.proxyVoiceCompanionRoute),
+		route(http.MethodPut, "/v1/voice-companion/voices/assignments/:role", nil, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodGet, "/v1/voice-companion/briefings/latest", httpapi.GetLatestVoiceCompanionBriefingParams{}, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodPost, "/v1/voice-companion/briefings/generate", nil, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodPost, "/v1/voice-companion/briefings/:briefingId/playback", nil, session, a.proxyVoiceCompanionRoute),
@@ -414,7 +414,7 @@ func (a *App) publicRoutes() []contractRoute {
 		route(http.MethodPost, "/v1/voice-companion/audio/transcribe", nil, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodPost, "/v1/voice-companion/dj/speak", nil, session, a.proxyVoiceCompanionRoute),
 		route(http.MethodGet, "/v1/voice-companion/meeting-coach/state", httpapi.GetVoiceCompanionMeetingCoachStateParams{}, session, a.proxyVoiceCompanionRoute),
-		route(http.MethodPut, "/v1/voice-companion/meeting-coach/quiet-mode", nil, session, a.proxyVoiceCompanionRoute),
-		route(http.MethodPut, "/v1/voice-companion/meeting-coach/cards/:cardId/pin", nil, session, a.proxyVoiceCompanionRoute),
+		route(http.MethodPost, "/v1/voice-companion/meeting-coach/mode", nil, session, a.proxyVoiceCompanionRoute),
+		route(http.MethodPost, "/v1/voice-companion/meeting-coach/cards/:cardId/pin", nil, session, a.proxyVoiceCompanionRoute),
 	}
 }

@@ -9,6 +9,7 @@ import {
 } from "./rule-compiler.js";
 import {
   assertLoopbackUrl,
+  LoopbackEndpointError,
   type CandidateMatch,
   type ClassificationModelOutput,
   type CompiledRule,
@@ -217,6 +218,7 @@ export function createLoopbackModelClassifier(
       headers: {
         "content-type": "application/json",
         accept: "application/json",
+        "X-oMLX-Cache-Store": "off",
       },
       redirect: "error",
       signal,
@@ -231,6 +233,17 @@ export function createLoopbackModelClassifier(
         ],
       }),
     });
+
+    if (
+      response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      await response.body?.cancel?.().catch(() => undefined);
+      throw new LoopbackEndpointError(
+        url.toString(),
+        `HTTP redirect (${response.status}) blocked for loopback-only traffic`,
+      );
+    }
 
     if (!response.ok) {
       await response.body?.cancel?.().catch(() => undefined);

@@ -3,6 +3,7 @@ import { serviceCredential } from "@linger/service-kit/node";
 import {
   assertLoopbackEndpoint,
   hasAsciiControlChars,
+  normalizeLoopbackChatCompletionsUrl,
 } from "./local-companion/loopback.js";
 import { DEFAULT_LOCAL_TTS_ENDPOINT_URL } from "./local-companion/voice-clone.js";
 import { providerProxy, type ProviderProxy } from "./provider-proxy.js";
@@ -215,10 +216,19 @@ export function loadCompanionConfig(
   validateUrl(ttsEndpointUrl, ["http:", "https:"], "VOICE_LOCAL_TTS_URL");
   assertLoopbackEndpoint(ttsEndpointUrl, { label: "VOICE_LOCAL_TTS_URL" });
 
-  const llmEndpointUrl = env.VOICE_LOCAL_LLM_URL?.trim() || undefined;
-  if (llmEndpointUrl) {
-    validateUrl(llmEndpointUrl, ["http:", "https:"], "VOICE_LOCAL_LLM_URL");
-    assertLoopbackEndpoint(llmEndpointUrl, { label: "VOICE_LOCAL_LLM_URL" });
+  const llmCandidate: readonly [string, string] | undefined =
+    env.VOICE_LOCAL_LLM_URL?.trim()
+      ? ["VOICE_LOCAL_LLM_URL", env.VOICE_LOCAL_LLM_URL.trim()]
+      : env.LINGER_LOCAL_INFERENCE_URL?.trim()
+        ? ["LINGER_LOCAL_INFERENCE_URL", env.LINGER_LOCAL_INFERENCE_URL.trim()]
+        : env.OMLX_BASE_URL?.trim()
+          ? ["OMLX_BASE_URL", env.OMLX_BASE_URL.trim()]
+          : undefined;
+  let llmEndpointUrl: string | undefined;
+  if (llmCandidate) {
+    const [label, rawUrl] = llmCandidate;
+    validateUrl(rawUrl, ["http:", "https:"], label);
+    llmEndpointUrl = normalizeLoopbackChatCompletionsUrl(rawUrl, { label });
   }
   const llmModel = env.VOICE_LOCAL_LLM_MODEL?.trim() || "default";
 

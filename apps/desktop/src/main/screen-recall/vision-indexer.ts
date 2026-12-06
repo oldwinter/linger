@@ -322,6 +322,7 @@ export class LocalVisionIndexer implements VisionIndexer {
       headers: {
         "content-type": "application/json",
         accept: "application/json",
+        "X-oMLX-Cache-Store": "off",
       },
       redirect: "error",
       signal: requestSignal,
@@ -336,6 +337,18 @@ export class LocalVisionIndexer implements VisionIndexer {
         ],
       }),
     });
+
+    if (
+      response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      await response.body?.cancel?.().catch(() => undefined);
+      throw new LocalOnlySecurityError(
+        "NON_LOOPBACK_ENDPOINT",
+        vlmUrl.toString(),
+        `HTTP redirect (${response.status}) blocked for loopback-only VLM`,
+      );
+    }
 
     if (!response.ok) {
       await response.body?.cancel?.().catch(() => undefined);

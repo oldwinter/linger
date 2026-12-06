@@ -1025,7 +1025,7 @@ voiceCompanionCoachState:
         $ref: "../components/common.yaml#/components/responses/ServiceUnavailable"
 
 voiceCompanionCoachQuietMode:
-  put:
+  post:
     tags: [Local AI Lab]
     operationId: setVoiceCompanionMeetingCoachQuietMode
     summary: Toggle live meeting coach quiet mode.
@@ -1054,7 +1054,7 @@ voiceCompanionCoachCardPin:
       required: true
       schema:
         type: string
-  put:
+  post:
     tags: [Local AI Lab]
     operationId: pinVoiceCompanionMeetingCoachCard
     summary: Pin or unpin one live meeting coach cue card into meeting notes.

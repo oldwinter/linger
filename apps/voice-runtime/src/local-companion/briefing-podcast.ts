@@ -7,6 +7,7 @@ import {
   assertLoopbackEndpoint,
   createVoiceCompanionLogger,
   fetchLoopbackWithLimit,
+  normalizeLoopbackChatCompletionsUrl,
   parseSafeJson,
   sanitizeErrorForLog,
   VoiceCompanionError,
@@ -302,9 +303,10 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
     readonly maxTokens?: number;
     readonly signal?: AbortSignal;
   }): Promise<string> {
-    const completionUrl = this.endpointUrl.endsWith("/v1/chat/completions")
-      ? this.endpointUrl
-      : `${this.endpointUrl}/v1/chat/completions`;
+    const completionUrl = normalizeLoopbackChatCompletionsUrl(
+      this.endpointUrl,
+      { label: "local LLM endpoint" },
+    );
 
     const { response, body } = await fetchLoopbackWithLimit({
       url: completionUrl,
@@ -312,7 +314,10 @@ export class HttpLoopbackLlmClient implements LocalJsonLlmClient {
       errorCode: "local_llm_failed",
       init: {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "X-oMLX-Cache-Store": "off",
+        },
         body: JSON.stringify({
           model: this.#model,
           temperature: input.temperature ?? 0.3,

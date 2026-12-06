@@ -31,9 +31,14 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"GET", "/v0/tenants/tenant_1/voice-companion/briefing-context"},
 		{"POST", "/v0/tenants/tenant_1/voice-companion/barge-in"},
 		{"GET", "/v0/tenants/tenant_1/studio/snapshot"},
+		{"GET", "/v0/tenants/tenant_1/studio/timelapse"},
 		{"PUT", "/v0/me/phone/live-activity-grant"},
 		{"DELETE", "/v0/me/phone/live-activity-grant"},
 		{"POST", "/v0/tenants/tenant_1/quick-ask"},
+		// Privacy Airlock mobile routes (overview, policy, pending gate decision).
+		{"GET", "/v0/tenants/tenant_1/local-computers/comp_1/privacy-router"},
+		{"PATCH", "/v0/tenants/tenant_1/local-computers/comp_1/privacy-router/policy"},
+		{"POST", "/v0/tenants/tenant_1/local-computers/comp_1/privacy-router/decisions/dec_1"},
 	}
 	for _, tc := range allowedCases {
 		if !allowed(tc.method, tc.path) {
@@ -54,10 +59,29 @@ func TestAllowlistCoversNeedsYouPushGrantAndBlocksRestrictedRoutes(t *testing.T)
 		{"GET", "/internal/health"},
 		{"GET", "/api/v1/computers/comp_1/herdr-core/status"},
 		{"POST", "/v0/me/desktop/handoff-state"},
+		{"POST", "/v0/tenants/ten_1/agents/ag_1/export-package"},
+		{"POST", "/v0/tenants/ten_1/agents/import-package"},
+		// Sensitive Privacy Router sibling routes remain blocked on mobile.
+		{"PUT", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/glossary"},
+		{"DELETE", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/sessions/s1/vault"},
+		{"PATCH", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/routing/chat"},
+		{"PUT", "/v0/tenants/ten_1/local-computers/comp_1/privacy-router/savings/reference-model"},
+		// Local AI Lab admin / arena / training / compute-mesh routes remain blocked.
+		{"POST", "/v0/local-arena/debates"},
+		{"POST", "/v0/local-arena/battles"},
+		{"GET", "/v0/local-arena/scoreboard"},
+		{"GET", "/v0/local-arena/self-refine/proposals"},
+		{"GET", "/v0/lora-forge/overview"},
+		{"GET", "/v0/local-benchmarks/leaderboard"},
+		{"GET", "/v0/local-computers/comp_1/compute-mesh"},
+		// Desktop/web-only Voice Companion routes remain blocked.
 		{"POST", "/v1/voice-companion/dj/speak"},
 		{"GET", "/v1/voice-companion/voices"},
+		{"PUT", "/v1/voice-companion/voices/assignments/host"},
+		{"GET", "/v1/voice-companion/meeting-coach/state"},
+		{"POST", "/v1/voice-companion/meeting-coach/mode"},
+		{"POST", "/v1/voice-companion/meeting-coach/cards/c1/pin"},
 		{"DELETE", "/v1/voice-companion/briefings/brief_1/chapters/0/audio"},
-		{"GET", "/v0/tenants/tenant_1/studio/timelapse"},
 		// Path traversal, duplicate slashes, trailing slashes, encoded delimiters, and control chars.
 		{"GET", "///v0/me///"},
 		{"GET", "/v0/me/"},
