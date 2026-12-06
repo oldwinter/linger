@@ -411,9 +411,11 @@ export class WindowManagerModule implements Module {
       },
       onShellThemeChange((colors) => this.#applyThemeColors(colors)),
       // The title bar's button labels are filled in when it loads.
-      ctx.bus.on("language.changed", () =>
-        this.#titlebar?.webContents.reload(),
-      ),
+      ctx.bus.on("language.changed", () => {
+        if (this.#titlebar && !this.#titlebar.webContents.isDestroyed()) {
+          this.#titlebar.webContents.reload();
+        }
+      }),
     );
     const shouldShow =
       !this.#options.background || this.#pendingShowBeforeStart;
@@ -435,8 +437,11 @@ export class WindowManagerModule implements Module {
     protocol.unhandle("app");
     const win = this.#window;
     const cleanup = this.#cleanupWindow;
-    win?.destroy();
+    // Run window cleanup before destroy() because Electron's BaseWindow.destroy()
+    // tears down the native object before synchronously emitting "closed", making
+    // getters like window.contentView throw "Object has been destroyed".
     cleanup?.();
+    if (win && !win.isDestroyed()) win.destroy();
     this.#window = undefined;
     this.#titlebar = undefined;
     this.#content = undefined;
@@ -866,7 +871,9 @@ export class WindowManagerModule implements Module {
       if (cleanedUp) return;
       cleanedUp = true;
       clearLayoutTimers();
-      window.contentView.off?.("bounds-changed", layout);
+      if (!window.isDestroyed()) {
+        window.contentView.off?.("bounds-changed", layout);
+      }
       this.#voiceWindow?.close();
       this.#previews.closeAll();
       if (titlebar && !titlebar.webContents.isDestroyed())

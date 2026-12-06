@@ -108,14 +108,18 @@ func TestPolicyValidationAndDefaults(t *testing.T) {
 	if len(sensitive) < 6 {
 		t.Fatalf("DefaultSensitivePaths(%q) = %v, want at least 6 paths", home, sensitive)
 	}
-	foundSSH := false
+	found := make(map[string]bool, len(sensitive))
 	for _, p := range sensitive {
-		if p == filepath.Join(home, ".ssh") {
-			foundSSH = true
+		found[p] = true
+	}
+	for _, required := range []string{".ssh", ".aws", ".gnupg", ".kube", ".docker", ".netrc"} {
+		if !found[filepath.Join(home, required)] {
+			t.Fatalf("DefaultSensitivePaths missing %s: %v", required, sensitive)
 		}
 	}
-	if !foundSSH {
-		t.Fatalf("DefaultSensitivePaths missing .ssh: %v", sensitive)
+	keychainsPath := filepath.Join(home, "Library", "Keychains")
+	if found[keychainsPath] {
+		t.Fatalf("DefaultSensitivePaths must not block macOS Keychains (%s): %v", keychainsPath, sensitive)
 	}
 
 	p := ReadOnlySweepPolicy(home, filepath.Join(home, "ws"), filepath.Join(home, "tmp"), filepath.Join(home, "hooks"))
