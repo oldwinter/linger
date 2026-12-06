@@ -211,7 +211,6 @@ func (stubExternalAttribution) ApplyToolWatermark(_ string, args map[string]any,
 }
 
 func TestExportAndImportAgentCliPackageEnforceSelfLockAndExternalIsolation(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	t.Parallel()
 
 	auth := agentauth.Authorization{

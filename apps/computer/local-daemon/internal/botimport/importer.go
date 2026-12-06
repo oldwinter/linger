@@ -485,7 +485,7 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 
 	walkErr := filepath.WalkDir(botDir, func(current string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			return nil
+			return nil //nolint:nilerr // skip unreadable entry and continue scanning remaining files
 		}
 		if current == botDir {
 			return nil
@@ -497,7 +497,7 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 		}
 		rel, relErr := filepath.Rel(botDir, current)
 		if relErr != nil {
-			return nil
+			return nil //nolint:nilerr // skip entry whose relative path cannot be computed
 		}
 		slashRel := filepath.ToSlash(rel)
 		depth := strings.Count(slashRel, "/")
@@ -548,7 +548,7 @@ func inspectBotDirectory(source SourceKind, botDir string, byteBudget int) (Impo
 			var meta safeMetadataFile
 			if json.Unmarshal(raw, &meta) != nil {
 				appendWarning(fmt.Sprintf("Skipped unreadable metadata %s", slashRel))
-				return nil
+				return nil //nolint:nilerr // unreadable metadata is warned and skipped rather than aborting scan
 			}
 			redactedName := RedactSecrets(strings.TrimSpace(meta.Name))
 			redactedDesc := RedactSecrets(strings.TrimSpace(meta.Description))

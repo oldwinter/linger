@@ -27,7 +27,6 @@ func (p *recordingVoicePlane) CreateVoiceSession(_ context.Context, request voic
 // request without a client is the browser's. Mobile voice sessions require
 // TEAMHUB_MOBILE_ENABLED and a paired phone session from the Mobile Gateway.
 func TestVoiceSessionCreateCarriesItsClient(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	for _, tc := range []struct {
 		name          string
 		body, want    string

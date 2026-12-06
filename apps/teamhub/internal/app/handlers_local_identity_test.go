@@ -16,7 +16,6 @@ import (
 )
 
 func localIdentityApp(key string) (*App, *gin.Engine) {
-	gin.SetMode(gin.TestMode)
 	a := &App{
 		cfg: config.ForTest(func(c *config.Config) {
 			c.PublicWebURL = "http://localhost:3000"

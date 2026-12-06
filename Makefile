@@ -130,7 +130,6 @@ check-computer:
 	pnpm --filter @linger/computer typecheck
 	pnpm --filter @linger/computer lint
 	$(COMPUTER_TEST_RUNNER) pnpm --filter @linger/computer test
-	$(MAKE) -C apps/teamhub lint-go-daemon
 	$(MAKE) check-computer-go
 	LINGER_GO_LOCAL_DAEMON_TEST=1 $(COMPUTER_TEST_RUNNER) pnpm --filter @linger/node-services exec vitest run --project agent tests/agent/runner-gateway/go-local-daemon-process.test.ts --maxWorkers=2
 
@@ -160,11 +159,22 @@ check-desktop:
 	# The Go daemon that packaging bundles, for every platform the app ships on.
 	cd apps/desktop && node scripts/build-daemon.mjs --all
 
-# The Go and Python unit tests of check-computer, which CI runs on its own.
+# The Go format, lint, race, and unit checks plus Python unit tests of
+# check-computer, which CI runs on its own.
+COMPUTER_GO_RACE_PACKAGES := ./internal/daemon ./cmd/linger-computer-daemon ./internal/linger/transport ./internal/linger/context ./internal/computerconfig ./internal/localmodels
+
 check-computer-go:
+	@unformatted="$$(cd apps/computer/local-daemon && gofmt -l cmd internal)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "The following Local Computer Daemon Go files are not gofmt-formatted:"; \
+		printf '%s\n' "$$unformatted"; \
+		exit 1; \
+	fi
+	$(MAKE) -C apps/teamhub lint-go-daemon
 	cd apps/computer/local-daemon && go test ./... -run '^$$'
 	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test ./internal/platform/...
-	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/uiruntime$$)')
+	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test -race $(COMPUTER_GO_RACE_PACKAGES)
+	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test $$(go list ./... | grep -vE '(/internal/platform/|/internal/provider/native$$|/internal/uiruntime$$|/internal/daemon$$|/cmd/linger-computer-daemon$$|/internal/linger/transport$$|/internal/linger/context$$|/internal/computerconfig$$|/internal/localmodels$$)')
 	cd apps/computer/local-daemon && $(COMPUTER_TEST_RUNNER) go test ./internal/provider/native ./internal/uiruntime
 	python3 -m unittest discover -s apps/computer/local-daemon/internal/linger/localtools -p '*_test.py'
 

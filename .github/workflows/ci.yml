@@ -8,13 +8,15 @@ name: CI
 # checks the paths its whole group changes, on top of the latest main. Pushes
 # to main run every check. scripts/check-plan.mjs maps paths to checks, here
 # and in `make check`. Only jobs that use BASE check out full history. CI runs
-# the computer daemon's Go unit tests, and on Windows builds every daemon
+# the computer daemon's Go format, lint, core -race, and unit tests plus the
+# @linger/computer TypeScript suite, and on Windows builds every daemon
 # package and tests only its Windows launcher, CLI, config, local-model and
-# process packages; a TeamHub migration change applies every migration to an
-# empty PostgreSQL; the rest of check-computer (TS and process
-# tests) and the heavier suites (voice-runtime, integration, containers and
-# E2E) stay local: run `make check BASE=<target-ref>` and the targets in the
-# Makefile before you open a pull request.
+# process packages; web-static also builds production Web assets and enforces
+# the bundle budgets; a TeamHub migration change applies every migration to an
+# empty PostgreSQL; the daemon-to-node-services process test and the heavier
+# suites (integration, containers and E2E) stay local: run
+# `make check BASE=<target-ref>` and the targets in the Makefile before you
+# open a pull request.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
@@ -45,6 +47,7 @@ jobs:
     outputs:
       web: ${{ steps.filter.outputs.web }}
       packages: ${{ steps.filter.outputs.packages }}
+      voice-runtime: ${{ steps.filter.outputs['voice-runtime'] }}
       teamhub-cli: ${{ steps.filter.outputs.teamhub-cli }}
       chrome-extension: ${{ steps.filter.outputs.chrome-extension }}
       installer: ${{ steps.filter.outputs.installer }}
@@ -105,6 +108,8 @@ jobs:
         with:
           go: false
       - run: make check-web-static BASE="$BASE"
+      - name: Build production Web assets and enforce bundle budgets
+        run: make check-web-build
 
   web-tests:
     name: web tests (${{ matrix.shard }}/2)
@@ -170,6 +175,19 @@ jobs:
       - uses: ./.github/actions/check
         with:
           app: packages
+          changes-result: ${{ needs.changes.result }}
+
+  voice_runtime:
+    name: check (voice-runtime)
+    needs: changes
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft != true) && (needs.changes.result != 'success' || needs.changes.outputs['voice-runtime'] == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/check
+        with:
+          app: voice-runtime
           changes-result: ${{ needs.changes.result }}
 
   teamhub_cli:
@@ -386,6 +404,8 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/check
         with:
           app: computer-go
@@ -400,7 +420,7 @@ jobs:
         with:
           codex: ${{ steps.pins.outputs.codex }}
           claude: ${{ steps.pins.outputs.claude }}
-      - name: Native compatibility of the pinned Runtimes
+      - name: Check @linger/computer TS suite and pinned Runtime compatibility
         env:
           LINGER_CODEX_COMPAT_EXECUTABLE: ${{ steps.runtimes.outputs.codex-executable }}
           LINGER_CLAUDE_COMPAT_EXECUTABLE: ${{ steps.runtimes.outputs.claude-executable }}
@@ -408,7 +428,7 @@ jobs:
           set -euo pipefail
           (cd apps/computer/local-daemon && go test ./internal/provider -count=1 -v \
             -run '^(TestNativeCodexAuthenticationWithoutAuthFile|TestNativeClaudeAuthenticationDoesNotCallModel|TestNativeClaudeFirstRunResume)$')
-          pnpm --filter @linger/computer exec vitest run --config vitest.config.ts tests/codex-native-compat.test.ts
+          pnpm --filter @linger/computer check
 
   # The migration history gate compares only file bytes, so a migration that
   # cannot apply (for example a foreign key to a missing table) needs a real
@@ -694,6 +714,7 @@ jobs:
             --keep-latest go-relay-Linux- \
             --keep-latest go-contracts-Linux- \
             --keep-latest golangci-lint-Linux- \
+            --keep-latest golangci-lint-daemon-Linux- \
             --keep-latest gomod-Linux-X64- \
             --keep-latest gomod-relay-v2-Linux-X64- \
             --keep-latest gomod-Windows-X64- \
