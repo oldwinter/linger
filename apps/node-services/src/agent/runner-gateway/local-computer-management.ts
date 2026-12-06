@@ -13,6 +13,10 @@ import type {
   LocalModelActionCommand,
 } from "./runner-local-models.js";
 import type {
+  LocalModelsKitActionAck,
+  LocalModelsKitActionCommand,
+} from "./runner-local-models-kit.js";
+import type {
   LocalAsrTranscribeCommand,
   LocalAsrTranscribeResult,
   LocalSpeechActionAck,
@@ -340,6 +344,10 @@ export interface LocalComputerManagement {
   actOnLocalModels?(
     command: LocalModelActionCommand,
   ): Promise<LocalModelActionAck>;
+
+  actOnLocalModelsKit?(
+    command: LocalModelsKitActionCommand,
+  ): Promise<LocalModelsKitActionAck>;
 
   actOnLocalSpeech?(
     command: LocalSpeechActionCommand,

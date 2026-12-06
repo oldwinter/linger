@@ -66,6 +66,7 @@ whitelist function that uses the resulting schema.
 | 00915            | 00921        | voice_session_closing_unlock              |
 | 00916            | 00927        | migrate_agent_avatars_to_curated_24       |
 | 00917            | 00933        | personal_profile_activity_sync            |
+| 00918            | 00945        | local_computer_kit_update_snapshots       |
 
 This sequence supports an empty database and an existing fork database,
 including one at version `00869`. Goose records numeric versions without a

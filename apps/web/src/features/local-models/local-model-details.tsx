@@ -43,6 +43,7 @@ import {
   unavailableCopy,
 } from "./local-models-copy";
 import { localModelsMessages as m } from "./local-models.messages";
+import { LocalModelsKitDetailsSection } from "./local-models-kit-update";
 import type { LocalModelPool, LocalModelsView } from "./local-models-queries";
 import {
   contextLabel,
@@ -903,10 +904,12 @@ function PoolBar({
 export function AdvancedDialog({
   isLocalDesktop = false,
   onClose,
+  tenantId,
   view,
 }: {
   isLocalDesktop?: boolean;
   onClose: () => void;
+  tenantId?: string;
   view: LocalModelsView;
 }) {
   const t = useT();
@@ -1031,6 +1034,9 @@ export function AdvancedDialog({
               />
             </div>
           </section>
+        ) : null}
+        {tenantId ? (
+          <LocalModelsKitDetailsSection tenantId={tenantId} view={view} />
         ) : null}
       </div>
     </ModalDialog>
