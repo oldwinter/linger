@@ -97,8 +97,13 @@ ${you}`;
 };
 
 const currentContext = (input: MetaInstructionsInput): string => {
+  const roomDescription = input.sideChatOfRoomId
+    ? `a parallel Side Chat of direct chat ${input.sideChatOfRoomId}${input.forkedFromMessageId ? ` (forked from message ${input.forkedFromMessageId})` : ""}`
+    : input.roomKind === "direct"
+      ? "a direct chat with one Human"
+      : "a collaboration Room";
   const where = `## Current context
-Room ${input.roomId}, ${input.roomKind === "direct" ? "a direct chat with one Human" : "a collaboration Room"} (room_kind=${input.roomKind}). Keep files in ./playground/${input.roomId}/.`;
+Room ${input.roomId}, ${roomDescription} (room_kind=${input.roomKind}). Keep files in ./playground/${input.roomId}/.`;
   const register =
     input.roomKind === "direct"
       ? `In a direct chat, keep continuity and match emotion only as far as supported.`

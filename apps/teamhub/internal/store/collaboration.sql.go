@@ -154,7 +154,8 @@ RETURNING id, tenant_id, name, description, created_by_actor_id,
           deleted_at, deleted_by_actor_id,
           direct_human_actor_id, direct_agent_actor_id, parent_room_id, root_message_id,
           team_md_raw_markdown, team_md_collaborate_pattern, team_md_document,
-          team_md_revision, team_md_updated_at, team_md_updated_by_actor_id
+          team_md_revision, team_md_updated_at, team_md_updated_by_actor_id,
+          side_chat_of_room_id, forked_from_message_id, archived_at, auto_title
 `
 
 type CreateRoomParams struct {
@@ -197,6 +198,10 @@ func (q *Queries) CreateRoom(ctx context.Context, arg CreateRoomParams) (Room, e
 		&i.TeamMdRevision,
 		&i.TeamMdUpdatedAt,
 		&i.TeamMdUpdatedByActorID,
+		&i.SideChatOfRoomID,
+		&i.ForkedFromMessageID,
+		&i.ArchivedAt,
+		&i.AutoTitle,
 	)
 	return i, err
 }
@@ -456,7 +461,8 @@ SELECT r.id, r.tenant_id, r.name, r.description, r.created_by_actor_id,
        r.deleted_at, r.deleted_by_actor_id,
        r.direct_human_actor_id, r.direct_agent_actor_id, r.parent_room_id, r.root_message_id,
        r.team_md_raw_markdown, r.team_md_collaborate_pattern, r.team_md_document,
-       r.team_md_revision, r.team_md_updated_at, r.team_md_updated_by_actor_id
+       r.team_md_revision, r.team_md_updated_at, r.team_md_updated_by_actor_id,
+       r.side_chat_of_room_id, r.forked_from_message_id, r.archived_at, r.auto_title
 FROM rooms r
 JOIN actors caller ON caller.tenant_id=r.tenant_id AND caller.account_id=$2 AND caller.kind='human'
 JOIN rooms access_room
@@ -499,6 +505,10 @@ func (q *Queries) GetRoomForAccount(ctx context.Context, arg GetRoomForAccountPa
 		&i.TeamMdRevision,
 		&i.TeamMdUpdatedAt,
 		&i.TeamMdUpdatedByActorID,
+		&i.SideChatOfRoomID,
+		&i.ForkedFromMessageID,
+		&i.ArchivedAt,
+		&i.AutoTitle,
 	)
 	return i, err
 }
@@ -1071,6 +1081,7 @@ LEFT JOIN LATERAL (
 ) preview ON true
 WHERE r.tenant_id=$2::text
   AND r.deleted_at IS NULL
+  AND r.side_chat_of_room_id IS NULL
   AND (r.parent_room_id IS NULL OR (participation.left_at IS NULL AND EXISTS (
       SELECT 1 FROM thread_room_list_actors listed
       WHERE listed.thread_room_id=r.id AND listed.actor_id=caller.id
@@ -1348,7 +1359,8 @@ RETURNING id,tenant_id,name,description,created_by_actor_id,next_room_seq,create
           deleted_at,deleted_by_actor_id,
           direct_human_actor_id,direct_agent_actor_id,parent_room_id,root_message_id,
           team_md_raw_markdown,team_md_collaborate_pattern,team_md_document,
-          team_md_revision,team_md_updated_at,team_md_updated_by_actor_id
+          team_md_revision,team_md_updated_at,team_md_updated_by_actor_id,
+          side_chat_of_room_id,forked_from_message_id,archived_at,auto_title
 `
 
 type UpdateRoomParams struct {
@@ -1383,6 +1395,10 @@ func (q *Queries) UpdateRoom(ctx context.Context, arg UpdateRoomParams) (Room, e
 		&i.TeamMdRevision,
 		&i.TeamMdUpdatedAt,
 		&i.TeamMdUpdatedByActorID,
+		&i.SideChatOfRoomID,
+		&i.ForkedFromMessageID,
+		&i.ArchivedAt,
+		&i.AutoTitle,
 	)
 	return i, err
 }

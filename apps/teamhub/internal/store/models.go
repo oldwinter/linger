@@ -1849,6 +1849,10 @@ type Room struct {
 	TeamMdRevision           pgtype.Int8        `json:"team_md_revision"`
 	TeamMdUpdatedAt          pgtype.Timestamptz `json:"team_md_updated_at"`
 	TeamMdUpdatedByActorID   pgtype.Text        `json:"team_md_updated_by_actor_id"`
+	SideChatOfRoomID         pgtype.Text        `json:"side_chat_of_room_id"`
+	ForkedFromMessageID      pgtype.Text        `json:"forked_from_message_id"`
+	ArchivedAt               pgtype.Timestamptz `json:"archived_at"`
+	AutoTitle                bool               `json:"auto_title"`
 }
 
 type RoomAgentMessageCancellation struct {

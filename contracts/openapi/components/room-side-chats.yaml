@@ -1,0 +1,107 @@
+components:
+  schemas:
+    SideChatRunState:
+      type: string
+      enum: [running, idle]
+      description: >-
+        Current Meta Agent execution state for this Side Chat.
+    SideChatSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - tenant_id
+        - side_chat_of_room_id
+        - title
+        - run_state
+        - unread_message_count
+        - created_at
+        - updated_at
+      properties:
+        id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        tenant_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        side_chat_of_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        run_state:
+          $ref: "#/components/schemas/SideChatRunState"
+        unread_message_count:
+          type: integer
+          format: int64
+          minimum: 0
+        forked_from_message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+        created_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        updated_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        archived_at:
+          $ref: "./common.yaml#/components/schemas/Timestamp"
+        latest_message:
+          $ref: "./domain.yaml#/components/schemas/LatestMessageSummary"
+      description: >-
+        Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat
+        owns an independent Meta Execution Context so it runs concurrently with the main
+        Direct Room.
+    SideChatList:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SideChatSummary"
+    SideChatCreateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Optional custom title. When omitted, a title is derived or auto-filled from the first prompt.
+        forked_from_message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: Optional message ID in the parent Direct Room to seed the Side Chat with quoted origin context.
+        initial_prompt:
+          type: string
+          minLength: 1
+          maxLength: 50000
+          description: Optional opening Human message posted immediately into the new Side Chat to wake its Agent.
+    SideChatUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 120
+        archived:
+          type: boolean
+    SideChatRecapRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 10000
+          description: Optional edited summary text. When omitted, TeamHub extracts a concise recap from recent Side Chat messages.
+        archive:
+          type: boolean
+          description: When true, archives the Side Chat in the same operation after posting the recap to the main Direct Room.
+    SideChatRecapResult:
+      type: object
+      additionalProperties: false
+      required: [side_chat, message]
+      properties:
+        side_chat:
+          $ref: "#/components/schemas/SideChatSummary"
+        message:
+          $ref: "./messages.yaml#/components/schemas/Message"

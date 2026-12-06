@@ -360,6 +360,16 @@ components:
           description: >-
             Trusted TeamHub Room shape. Present only for a Room-bound Meta
             Context and derived from TeamHub Room authority.
+        side_chat_of_room_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Parent Direct Room ID when this Room-bound Meta Context belongs to
+            a parallel Side Chat. Omitted otherwise.
+        forked_from_message_id:
+          $ref: "./common.yaml#/components/schemas/Id"
+          description: >-
+            Origin Message ID in the parent Direct Room when this Side Chat was
+            forked from a specific Message. Omitted otherwise.
         target_residency:
           type: string
           enum: [active, suspended]

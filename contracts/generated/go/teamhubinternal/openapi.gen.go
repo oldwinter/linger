@@ -3229,6 +3229,9 @@ type AgentExecutionContext struct {
 	CompactionState *AgentRuntimeCompactionState `json:"compaction_state,omitempty"`
 	ContextKey      AgentRuntimeContextKey       `json:"context_key"`
 
+	// ForkedFromMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
+
 	// MembershipEpochId The Room membership a Room-bound Meta Context is bound to. A new membership rebinds the Context; the Agent Service restarts what it prepared under the previous one.
 	MembershipEpochId *string                `json:"membership_epoch_id,omitempty"`
 	NextInputSequence AgentRuntimeInt64      `json:"next_input_sequence"`
@@ -3238,9 +3241,12 @@ type AgentExecutionContext struct {
 	RoomKind *AgentExecutionContextRoomKind `json:"room_kind,omitempty"`
 
 	// SharedTaskScope Trusted identity of the shared Task directory this Context reads or writes. Present for a Room-bound Meta Context (role meta, no task_id) and for an alter_ego Context whose current Task generation is coordinated by a Room-bound Meta Context of the same Agent (role alter_ego, task_id required). The origin Room is that frozen coordinator's Room, never the Task Room.
-	SharedTaskScope *AgentRuntimeSharedTaskScope         `json:"shared_task_scope,omitempty"`
-	StateRevision   AgentRuntimePositiveInt64            `json:"state_revision"`
-	TargetResidency AgentExecutionContextTargetResidency `json:"target_residency"`
+	SharedTaskScope *AgentRuntimeSharedTaskScope `json:"shared_task_scope,omitempty"`
+
+	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SideChatOfRoomId *Id                                  `json:"side_chat_of_room_id,omitempty"`
+	StateRevision    AgentRuntimePositiveInt64            `json:"state_revision"`
+	TargetResidency  AgentExecutionContextTargetResidency `json:"target_residency"`
 
 	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	TenantId       Id                                   `json:"tenant_id"`

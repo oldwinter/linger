@@ -29,6 +29,10 @@ export interface MetaInstructionsInput {
   readonly representedHuman: AgentRepresentedHuman | AgentSponsorIdentity;
   readonly roomId: string;
   readonly roomKind: MetaRoomKind;
+  /** Parent Direct Room ID when this Meta Context is a parallel Side Chat. */
+  readonly sideChatOfRoomId?: string;
+  /** Parent Direct Room Message ID when this Side Chat was forked from a Message. */
+  readonly forkedFromMessageId?: string;
   /** TeamHub has a Composio API key, so the connected app commands work. */
   readonly connectedApps: boolean;
   /** Keys of the apps with an account granted to this Agent. */
@@ -338,8 +342,13 @@ const authority = (agentType: AgentType, roomKind: MetaRoomKind): string => {
 };
 
 const currentContext = (input: MetaInstructionsInput): string => {
+  const roomDescription = input.sideChatOfRoomId
+    ? `a parallel Side Chat of direct chat ${input.sideChatOfRoomId}${input.forkedFromMessageId ? ` (forked from message ${input.forkedFromMessageId})` : ""} running independently alongside the main direct chat with full direct-chat permissions`
+    : input.roomKind === "direct"
+      ? "a direct chat between you and one Human"
+      : "a collaboration Room";
   const where = `## Current context
-This conversation is Room ${input.roomId}, ${input.roomKind === "direct" ? "a direct chat between you and one Human" : "a collaboration Room"} (room_kind=${input.roomKind}). Keep this conversation's files in ./playground/${input.roomId}/.`;
+This conversation is Room ${input.roomId}, ${roomDescription} (room_kind=${input.roomKind}). Keep this conversation's files in ./playground/${input.roomId}/.`;
   const register = input.roomKind === "direct" ? IN_DIRECT_CHAT : IN_ROOM;
   const apps = input.connectedApps
     ? `- Connected apps: when this Run started, ${connectedAppsAtRunStart(input.connectedAppKeys)}.${mailCanvasRule(input.connectedAppKeys)}${connectableAppsRule(input.connectableAppKeys)}`

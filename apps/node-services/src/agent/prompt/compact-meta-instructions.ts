@@ -232,8 +232,13 @@ const authority = (agentType: AgentType, roomKind: MetaRoomKind): string => {
 };
 
 const currentContext = (input: MetaInstructionsInput): string => {
+  const roomDescription = input.sideChatOfRoomId
+    ? `a parallel Side Chat of direct chat ${input.sideChatOfRoomId}${input.forkedFromMessageId ? ` (forked from message ${input.forkedFromMessageId})` : ""}`
+    : input.roomKind === "direct"
+      ? "a direct chat with one Human"
+      : "a collaboration Room";
   const where = `## Current context
-This is Room ${input.roomId}, ${input.roomKind === "direct" ? "a direct chat with one Human" : "a collaboration Room"} (room_kind=${input.roomKind}). Keep files in ./playground/${input.roomId}/.`;
+This is Room ${input.roomId}, ${roomDescription} (room_kind=${input.roomKind}). Keep files in ./playground/${input.roomId}/.`;
   const register = input.roomKind === "direct" ? IN_DIRECT_CHAT : IN_ROOM;
   const apps = input.connectedApps
     ? `- Connected apps: when this Run started, ${connectedAppsAtRunStart(input.connectedAppKeys)}.${mailCanvasRule(input.connectedAppKeys)}${connectableAppsRule(input.connectableAppKeys)}`

@@ -313,6 +313,17 @@ export type TeamHubRuntimePresentationEventPage =
   components["schemas"]["RuntimePresentationEventPage"];
 
 export type TeamHubRoom = components["schemas"]["Room"];
+export type TeamHubSideChatRunState = components["schemas"]["SideChatRunState"];
+export type TeamHubSideChatSummary = components["schemas"]["SideChatSummary"];
+export type TeamHubSideChatList = components["schemas"]["SideChatList"];
+export type TeamHubSideChatCreateInput =
+  components["schemas"]["SideChatCreateRequest"];
+export type TeamHubSideChatUpdateInput =
+  components["schemas"]["SideChatUpdateRequest"];
+export type TeamHubSideChatRecapInput =
+  components["schemas"]["SideChatRecapRequest"];
+export type TeamHubSideChatRecapResult =
+  components["schemas"]["SideChatRecapResult"];
 export type TeamHubDocumentOpenResult =
   components["schemas"]["DocumentOpenResult"];
 export type TeamHubRoomDocumentAsset = components["schemas"]["DocumentAsset"];

@@ -2201,6 +2201,10 @@ export interface components {
        * @enum {string}
        */
       room_kind?: "direct" | "collaboration";
+      /** @description Parent Direct Room ID when this Room-bound Meta Context belongs to a parallel Side Chat. Omitted otherwise. */
+      side_chat_of_room_id?: components["schemas"]["Id"];
+      /** @description Origin Message ID in the parent Direct Room when this Side Chat was forked from a specific Message. Omitted otherwise. */
+      forked_from_message_id?: components["schemas"]["Id"];
       /** @enum {string} */
       target_residency: "active" | "suspended";
       state_revision: components["schemas"]["AgentRuntimePositiveInt64"];

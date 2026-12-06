@@ -284,10 +284,22 @@ func directChat(ctx context.Context, queries *store.Queries, authorization agent
 	if err != nil {
 		return "", "", err
 	}
-	if direct.ID != authorization.RoomID || direct.DeletionStartedAt.Valid {
+	if direct.DeletionStartedAt.Valid {
 		return "", "", ErrNotFromDirectChat
 	}
-	return direct.ID, human, nil
+	if direct.ID == authorization.RoomID {
+		return direct.ID, human, nil
+	}
+	isSideChat, err := queries.IsActiveSideChatOfDirectRoom(ctx, store.IsActiveSideChatOfDirectRoomParams{
+		RoomID: authorization.RoomID, TenantID: authorization.TenantID, ParentRoomID: direct.ID,
+	})
+	if err != nil {
+		return "", "", err
+	}
+	if !isSideChat {
+		return "", "", ErrNotFromDirectChat
+	}
+	return authorization.RoomID, human, nil
 }
 
 // requireHumanRequest admits only the Run the request names when it carries

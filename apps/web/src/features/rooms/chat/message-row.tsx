@@ -5,6 +5,7 @@ import {
   Cancel01Icon,
   CheckListIcon,
   Copy01Icon,
+  GitForkIcon,
   Link01Icon,
   Loading03Icon,
   MailReply01Icon,
@@ -93,6 +94,7 @@ import { ChatNoticeRetryButton } from "./chat-notice-bar";
 import { messageQuoteText } from "./message-quote";
 import { messagePlainText } from "./message-plain-text";
 import { chatMessages } from "./chat.messages";
+import { sideChatMessages } from "../side-chat/side-chat.messages";
 import { MessageCard } from "./message-card";
 import { MessageHtmlFragment } from "./message-html-fragment";
 import { MessageMeetingNotes } from "./message-meeting-notes";
@@ -182,6 +184,7 @@ interface MessageRowProps {
   ) => void;
   onMentionAuthor?: (actor: TeamHubActorRef) => void;
   onCreateIssueMessage?: (message: TeamHubMessage) => void;
+  onForkToSideChat?: (message: TeamHubMessage) => void;
   onForwardMessage?: (message: TeamHubMessage) => void;
   onReply?: (message: TeamHubMessage) => void;
   /** Stages the Message as a Markdown quote in the composer. */
@@ -376,6 +379,7 @@ function ConversationMessageRow({
   onOpenThread,
   onMentionAuthor,
   onCreateIssueMessage,
+  onForkToSideChat,
   onForwardMessage,
   onReply,
   onReplyWithQuote,
@@ -520,6 +524,7 @@ function ConversationMessageRow({
       showReadAloudAction={showReadAloudAction}
       onOpenThread={onOpenThread}
       onCreateIssueMessage={onCreateIssueMessage}
+      onForkToSideChat={onForkToSideChat}
       onForwardMessage={onForwardMessage}
       onReply={onReply}
       onReplyWithQuote={onReplyWithQuote}
@@ -1001,6 +1006,7 @@ function ConversationMessageActions({
   message,
   onOpenThread,
   onCreateIssueMessage,
+  onForkToSideChat,
   onForwardMessage,
   onReply,
   onReplyWithQuote,
@@ -1018,6 +1024,7 @@ function ConversationMessageActions({
   | "currentActorId"
   | "onOpenThread"
   | "onCreateIssueMessage"
+  | "onForkToSideChat"
   | "onForwardMessage"
   | "onReply"
   | "onReplyWithQuote"
@@ -1180,6 +1187,13 @@ function ConversationMessageActions({
             message: message.raw_message,
           }),
         ),
+    });
+  }
+  if (onForkToSideChat && !hasCardPayload) {
+    overflowItems.push({
+      icon: <Icon icon={GitForkIcon} size={14} />,
+      label: t(sideChatMessages.forkToSideChat),
+      onSelect: () => onForkToSideChat(message),
     });
   }
   if (onOpenThread && !hasCardPayload) {

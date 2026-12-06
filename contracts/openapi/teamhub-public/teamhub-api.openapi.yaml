@@ -4628,6 +4628,12 @@ paths:
     $ref: '../paths/room-history-shares.yaml#/revoke'
   /v0/rooms/{roomId}/history-shares/{shareId}/link:
     $ref: '../paths/room-history-shares.yaml#/link'
+  /v0/rooms/{roomId}/side-chats:
+    $ref: '../paths/room-side-chats.yaml#/collection'
+  /v0/rooms/{roomId}/side-chats/{sideChatId}:
+    $ref: '../paths/room-side-chats.yaml#/item'
+  /v0/rooms/{roomId}/side-chats/{sideChatId}/recap:
+    $ref: '../paths/room-side-chats.yaml#/recap'
   /v0/shared-room-history/read:
     $ref: '../paths/room-history-shares.yaml#/read'
   /v0/shared-room-history/asset:

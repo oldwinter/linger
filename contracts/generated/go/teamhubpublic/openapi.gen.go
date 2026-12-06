@@ -6215,6 +6215,24 @@ func (e SearchKeyDecisionViewReason) Valid() bool {
 	}
 }
 
+// Defines values for SideChatRunState.
+const (
+	SideChatRunStateIdle    SideChatRunState = "idle"
+	SideChatRunStateRunning SideChatRunState = "running"
+)
+
+// Valid indicates whether the value is a known member of the SideChatRunState enum.
+func (e SideChatRunState) Valid() bool {
+	switch e {
+	case SideChatRunStateIdle:
+		return true
+	case SideChatRunStateRunning:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SkillManifestAccessScope.
 const (
 	SkillManifestAccessScopeOwner    SkillManifestAccessScope = "owner"
@@ -8053,22 +8071,22 @@ func (e WorkItemPriority) Valid() bool {
 
 // Defines values for WorkItemResolution.
 const (
-	Completed  WorkItemResolution = "completed"
-	Duplicate  WorkItemResolution = "duplicate"
-	Failed     WorkItemResolution = "failed"
-	NotPlanned WorkItemResolution = "not_planned"
+	WorkItemResolutionCompleted  WorkItemResolution = "completed"
+	WorkItemResolutionDuplicate  WorkItemResolution = "duplicate"
+	WorkItemResolutionFailed     WorkItemResolution = "failed"
+	WorkItemResolutionNotPlanned WorkItemResolution = "not_planned"
 )
 
 // Valid indicates whether the value is a known member of the WorkItemResolution enum.
 func (e WorkItemResolution) Valid() bool {
 	switch e {
-	case Completed:
+	case WorkItemResolutionCompleted:
 		return true
-	case Duplicate:
+	case WorkItemResolutionDuplicate:
 		return true
-	case Failed:
+	case WorkItemResolutionFailed:
 		return true
-	case NotPlanned:
+	case WorkItemResolutionNotPlanned:
 		return true
 	default:
 		return false
@@ -14750,12 +14768,18 @@ type ReferenceSegmentTargetType string
 
 // Room A member-scoped collaboration space. Current Room members can read the complete Room history, including data committed before they joined. Non-members and callers from another Tenant receive the same not-found response even if they know the Room ID.
 type Room struct {
+	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
+
 	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
 	CreatedAt        Timestamp `json:"created_at"`
 	CreatedBy        ActorRef  `json:"created_by"`
 	Description      *string   `json:"description,omitempty"`
 	DirectPeer       *ActorRef `json:"direct_peer,omitempty"`
 	DirectPeerActive *bool     `json:"direct_peer_active,omitempty"`
+
+	// ForkedFromMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
 
 	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	Id   Id       `json:"id"`
@@ -14770,6 +14794,9 @@ type Room struct {
 
 	// RootMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
 	RootMessageId *Id `json:"root_message_id,omitempty"`
+
+	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SideChatOfRoomId *Id `json:"side_chat_of_room_id,omitempty"`
 
 	// SnapshotRoomSeq Room event watermark captured before reading this projection. Events at or below this watermark are reflected in the response; newer events may also be reflected. Present on authorized Room detail/member reads. Older servers may omit it.
 	SnapshotRoomSeq *int64 `json:"snapshot_room_seq,omitempty"`
@@ -15605,6 +15632,79 @@ type SharedDocumentMoveRequest struct {
 // SharedDocumentTree defines model for SharedDocumentTree.
 type SharedDocumentTree struct {
 	Items []DocumentPlacementNode `json:"items"`
+}
+
+// SideChatCreateRequest defines model for SideChatCreateRequest.
+type SideChatCreateRequest struct {
+	// ForkedFromMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
+
+	// InitialPrompt Optional opening Human message posted immediately into the new Side Chat to wake its Agent.
+	InitialPrompt *string `json:"initial_prompt,omitempty"`
+
+	// Title Optional custom title. When omitted, a title is derived or auto-filled from the first prompt.
+	Title *string `json:"title,omitempty"`
+}
+
+// SideChatList defines model for SideChatList.
+type SideChatList struct {
+	Items []SideChatSummary `json:"items"`
+}
+
+// SideChatRecapRequest defines model for SideChatRecapRequest.
+type SideChatRecapRequest struct {
+	// Archive When true, archives the Side Chat in the same operation after posting the recap to the main Direct Room.
+	Archive *bool `json:"archive,omitempty"`
+
+	// Summary Optional edited summary text. When omitted, TeamHub extracts a concise recap from recent Side Chat messages.
+	Summary *string `json:"summary,omitempty"`
+}
+
+// SideChatRecapResult defines model for SideChatRecapResult.
+type SideChatRecapResult struct {
+	Message Message `json:"message"`
+
+	// SideChat Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room.
+	SideChat SideChatSummary `json:"side_chat"`
+}
+
+// SideChatRunState Current Meta Agent execution state for this Side Chat.
+type SideChatRunState string
+
+// SideChatSummary Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room.
+type SideChatSummary struct {
+	// ArchivedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	ArchivedAt *Timestamp `json:"archived_at,omitempty"`
+
+	// CreatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	CreatedAt Timestamp `json:"created_at"`
+
+	// ForkedFromMessageId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	ForkedFromMessageId *Id `json:"forked_from_message_id,omitempty"`
+
+	// Id Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	Id            Id                    `json:"id"`
+	LatestMessage *LatestMessageSummary `json:"latest_message,omitempty"`
+
+	// RunState Current Meta Agent execution state for this Side Chat.
+	RunState SideChatRunState `json:"run_state"`
+
+	// SideChatOfRoomId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	SideChatOfRoomId Id `json:"side_chat_of_room_id"`
+
+	// TenantId Opaque, case-sensitive identifier. Clients must not infer type or time from it.
+	TenantId           Id     `json:"tenant_id"`
+	Title              string `json:"title"`
+	UnreadMessageCount int64  `json:"unread_message_count"`
+
+	// UpdatedAt UTC timestamp in RFC 3339 format with an explicit offset.
+	UpdatedAt Timestamp `json:"updated_at"`
+}
+
+// SideChatUpdateRequest defines model for SideChatUpdateRequest.
+type SideChatUpdateRequest struct {
+	Archived *bool   `json:"archived,omitempty"`
+	Title    *string `json:"title,omitempty"`
 }
 
 // SkillIdentifier Stable, case-sensitive logical Skill identifier.
@@ -18334,6 +18434,11 @@ type ListRoomRuntimePresentationRunsParams struct {
 	MessageId *[]Id `form:"message_id,omitempty" json:"message_id,omitempty"`
 }
 
+// ListRoomSideChatsParams defines parameters for ListRoomSideChats.
+type ListRoomSideChatsParams struct {
+	IncludeArchived *bool `form:"include_archived,omitempty" json:"include_archived,omitempty"`
+}
+
 // ListRoomWorkItemsParams defines parameters for ListRoomWorkItems.
 type ListRoomWorkItemsParams struct {
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -18951,6 +19056,15 @@ type CreateRoomRoutineJSONRequestBody = RoutineCreateRequest
 
 // CancelRoomRunJSONRequestBody defines body for CancelRoomRun for application/json ContentType.
 type CancelRoomRunJSONRequestBody = RoomRunCancelRequest
+
+// CreateRoomSideChatJSONRequestBody defines body for CreateRoomSideChat for application/json ContentType.
+type CreateRoomSideChatJSONRequestBody = SideChatCreateRequest
+
+// UpdateRoomSideChatJSONRequestBody defines body for UpdateRoomSideChat for application/json ContentType.
+type UpdateRoomSideChatJSONRequestBody = SideChatUpdateRequest
+
+// RecapRoomSideChatJSONRequestBody defines body for RecapRoomSideChat for application/json ContentType.
+type RecapRoomSideChatJSONRequestBody = SideChatRecapRequest
 
 // CreateVoiceSessionJSONRequestBody defines body for CreateVoiceSession for application/json ContentType.
 type CreateVoiceSessionJSONRequestBody = VoiceSessionCreateRequest

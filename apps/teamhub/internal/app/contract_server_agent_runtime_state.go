@@ -837,6 +837,14 @@ func agentExecutionContextToContract(value agentruntimestate.Context) (teamhubin
 		roomKind := teamhubinternal.AgentExecutionContextRoomKind(value.RoomKind)
 		result.RoomKind = &roomKind
 	}
+	if value.SideChatOfRoomID != "" {
+		sideChatOf := value.SideChatOfRoomID
+		result.SideChatOfRoomId = &sideChatOf
+	}
+	if value.ForkedFromMessageID != "" {
+		forkedFrom := value.ForkedFromMessageID
+		result.ForkedFromMessageId = &forkedFrom
+	}
 	if scope := value.SharedTaskScope; scope != nil {
 		result.SharedTaskScope = &teamhubinternal.AgentRuntimeSharedTaskScope{
 			Version: teamhubinternal.AgentRuntimeSharedTaskScopeVersion(scope.Version), TenantId: scope.TenantID,

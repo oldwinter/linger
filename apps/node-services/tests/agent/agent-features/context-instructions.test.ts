@@ -844,4 +844,45 @@ describe("Windows vs POSIX conditional prompt rendering", () => {
       }
     },
   );
+
+  it.each(["full", "compact", "minimal"] as const)(
+    "identifies parallel Side Chat origin in dynamic instructions without altering static prefix (tier=%s)",
+    (instructionTier) => {
+      const base = assembleExecutionContextDeveloperInstructions({
+        agentName: "Research Partner",
+        agentActorId: "actor:agent-1",
+        agentType: "anotherme",
+        sponsor,
+        representedHuman,
+        contextKind: "meta",
+        roomId: "room-side-1",
+        roomKind: "direct",
+        connectedApps: true,
+        connectedAppKeys: ["gmail"],
+        connectableAppKeys: catalogAppKeys,
+        instructionTier,
+      });
+      const sideChat = assembleExecutionContextDeveloperInstructions({
+        agentName: "Research Partner",
+        agentActorId: "actor:agent-1",
+        agentType: "anotherme",
+        sponsor,
+        representedHuman,
+        contextKind: "meta",
+        roomId: "room-side-1",
+        roomKind: "direct",
+        sideChatOfRoomId: "room-main-1",
+        forkedFromMessageId: "msg-42",
+        connectedApps: true,
+        connectedAppKeys: ["gmail"],
+        connectableAppKeys: catalogAppKeys,
+        instructionTier,
+      });
+
+      expect(sideChat.static).toBe(base.static);
+      expect(sideChat.dynamic).toContain("room-main-1");
+      expect(sideChat.dynamic).toContain("msg-42");
+      expect(sideChat.dynamic).toMatch(/side chat/i);
+    },
+  );
 });

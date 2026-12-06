@@ -75,6 +75,8 @@ export interface FeatureContextView {
   readonly agentName: string;
   readonly agent: Readonly<AgentDefinition>;
   readonly roomKind?: MetaRoomKind;
+  readonly sideChatOfRoomId?: string;
+  readonly forkedFromMessageId?: string;
   /** Deployment capabilities from the Agent Runtime configuration. */
   readonly capabilities: readonly AgentCapability[];
   /** Durable periodic compaction cycle progress hydrated from TeamHub Context state. */

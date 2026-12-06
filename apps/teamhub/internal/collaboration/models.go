@@ -84,6 +84,23 @@ func directRoomModel(room store.Room, creator, peer store.Actor, peerActive bool
 	return model
 }
 
+func sideChatRoomModel(room store.Room, creator, peer store.Actor, peerActive bool) httpapi.Room {
+	model := directRoomModel(room, creator, peer, peerActive)
+	if room.SideChatOfRoomID.Valid {
+		parent := room.SideChatOfRoomID.String
+		model.SideChatOfRoomId = &parent
+	}
+	if room.ForkedFromMessageID.Valid {
+		forked := room.ForkedFromMessageID.String
+		model.ForkedFromMessageId = &forked
+	}
+	if room.ArchivedAt.Valid {
+		archived := room.ArchivedAt.Time
+		model.ArchivedAt = &archived
+	}
+	return model
+}
+
 func threadRoomModel(room store.Room, creator store.Actor, parentRoomID, rootMessageID string) httpapi.Room {
 	model := roomModel(room, creator)
 	model.Kind = httpapi.RoomKindThread

@@ -8,6 +8,7 @@ import { useOutletContext } from "react-router";
 
 import type { RoomRealtimeStatus } from "@/features/teamhub/event-transport";
 import type { TeamHubMessagePresentation } from "@/features/teamhub/teamhub-runtime";
+import type { TeamHubMessage } from "@/features/teamhub/teamhub-types";
 import type { SearchRoomScope } from "@/features/search/room-search-scope";
 
 import type { PanelTabKind } from "./task-sidebar/panel-tab-types";
@@ -37,6 +38,8 @@ export interface RoomOutletContext {
   openPanelTab: (input: OpenPanelTabInput) => void;
   /** Opens global search narrowed to a Room; a Thread passes its Thread Room. */
   openRoomSearch?: (room: SearchRoomScope) => void;
+  /** Forks a Main Direct Room Message into a new parallel Side Chat. */
+  onForkToSideChat?: (message: TeamHubMessage) => void;
   recordMessagePresentation: (
     messageId: string,
     presentation: TeamHubMessagePresentation,

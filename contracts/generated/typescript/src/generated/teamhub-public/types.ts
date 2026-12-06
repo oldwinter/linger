@@ -3878,6 +3878,66 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  "/v0/rooms/{roomId}/side-chats": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    /** List parallel Side Chats of a Direct Room. */
+    get: operations["listRoomSideChats"];
+    put?: never;
+    /** Create a parallel Side Chat for a Direct Room without approval. */
+    post: operations["createRoomSideChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/side-chats/{sideChatId}": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        sideChatId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    /** Rename, archive, or restore a Side Chat. */
+    patch: operations["updateRoomSideChat"];
+    trace?: never;
+  };
+  "/v0/rooms/{roomId}/side-chats/{sideChatId}/recap": {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        sideChatId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /** Post a concise Side Chat recap card back to the parent Direct Room. */
+    post: operations["recapRoomSideChat"];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   "/v0/shared-room-history/read": {
     parameters: {
       query?: never;
@@ -9657,6 +9717,12 @@ export interface components {
       parent_room_id?: components["schemas"]["Id"];
       /** @description Parent-timeline Message this Thread is rooted at. Present only when kind is thread. */
       root_message_id?: components["schemas"]["Id"];
+      /** @description Parent Direct Room ID when this Room is a parallel Side Chat. Omitted otherwise. */
+      side_chat_of_room_id?: components["schemas"]["Id"];
+      /** @description Message ID in the parent Direct Room that this Side Chat forked from. Omitted otherwise. */
+      forked_from_message_id?: components["schemas"]["Id"];
+      /** @description Timestamp when this Side Chat was archived. Omitted while active. */
+      archived_at?: components["schemas"]["Timestamp"];
     };
     /**
      * @description Product-level Message rendering and behavior category. conversation is Human-visible and Agent-inbox material. agent_runtime is Agent Inbox material and must not appear in the Human timeline, unread, latest_message, or room summary. room_notice is a Human-only timeline line about an Agent creation, a new member, or an Agent identity change; it never reaches an Agent and is not counted as unread or shown as latest_message.
@@ -12658,6 +12724,51 @@ export interface components {
     };
     CreateRoomHistoryShare: {
       web_version?: string;
+    };
+    /**
+     * @description Current Meta Agent execution state for this Side Chat.
+     * @enum {string}
+     */
+    SideChatRunState: "running" | "idle";
+    /** @description Summary of a parallel Side Chat attached to a 1:1 Direct Room. Each Side Chat owns an independent Meta Execution Context so it runs concurrently with the main Direct Room. */
+    SideChatSummary: {
+      id: components["schemas"]["Id"];
+      tenant_id: components["schemas"]["Id"];
+      side_chat_of_room_id: components["schemas"]["Id"];
+      title: string;
+      run_state: components["schemas"]["SideChatRunState"];
+      /** Format: int64 */
+      unread_message_count: number;
+      forked_from_message_id?: components["schemas"]["Id"];
+      created_at: components["schemas"]["Timestamp"];
+      updated_at: components["schemas"]["Timestamp"];
+      archived_at?: components["schemas"]["Timestamp"];
+      latest_message?: components["schemas"]["LatestMessageSummary"];
+    };
+    SideChatList: {
+      items: components["schemas"]["SideChatSummary"][];
+    };
+    SideChatCreateRequest: {
+      /** @description Optional custom title. When omitted, a title is derived or auto-filled from the first prompt. */
+      title?: string;
+      /** @description Optional message ID in the parent Direct Room to seed the Side Chat with quoted origin context. */
+      forked_from_message_id?: components["schemas"]["Id"];
+      /** @description Optional opening Human message posted immediately into the new Side Chat to wake its Agent. */
+      initial_prompt?: string;
+    };
+    SideChatUpdateRequest: {
+      title?: string;
+      archived?: boolean;
+    };
+    SideChatRecapRequest: {
+      /** @description Optional edited summary text. When omitted, TeamHub extracts a concise recap from recent Side Chat messages. */
+      summary?: string;
+      /** @description When true, archives the Side Chat in the same operation after posting the recap to the main Direct Room. */
+      archive?: boolean;
+    };
+    SideChatRecapResult: {
+      side_chat: components["schemas"]["SideChatSummary"];
+      message: components["schemas"]["Message"];
     };
     ReadRoomHistoryShare: {
       token: string;
@@ -21914,6 +22025,126 @@ export interface operations {
       };
       401: components["responses"]["Unauthenticated"];
       403: components["responses"]["Forbidden"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  listRoomSideChats: {
+    parameters: {
+      query?: {
+        include_archived?: boolean;
+      };
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Side Chats attached to the Direct Room. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SideChatList"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  createRoomSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["SideChatCreateRequest"];
+      };
+    };
+    responses: {
+      /** @description Created Side Chat. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SideChatSummary"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  updateRoomSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        sideChatId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["SideChatUpdateRequest"];
+      };
+    };
+    responses: {
+      /** @description Updated Side Chat. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SideChatSummary"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
+      404: components["responses"]["NotFound"];
+      409: components["responses"]["Conflict"];
+    };
+  };
+  recapRoomSideChat: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        roomId: components["schemas"]["Id"];
+        sideChatId: components["schemas"]["Id"];
+      };
+      cookie?: never;
+    };
+    requestBody?: {
+      content: {
+        "application/json": components["schemas"]["SideChatRecapRequest"];
+      };
+    };
+    responses: {
+      /** @description Recap posted to the parent Direct Room. */
+      201: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          "application/json": components["schemas"]["SideChatRecapResult"];
+        };
+      };
+      400: components["responses"]["BadRequest"];
+      401: components["responses"]["Unauthenticated"];
       404: components["responses"]["NotFound"];
       409: components["responses"]["Conflict"];
     };
