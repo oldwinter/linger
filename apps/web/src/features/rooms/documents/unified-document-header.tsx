@@ -43,6 +43,7 @@ import type {
   TeamHubDocumentPlacementNode,
 } from "@/features/teamhub/teamhub-types";
 import { WikiCopyLink } from "@/features/wiki/wiki-copy-link";
+import { WikiLivingActions } from "@/features/wiki/wiki-living-actions";
 import { WikiPageActionsMenu } from "@/features/wiki/wiki-page-actions-menu";
 import { WikiSendToRoom } from "@/features/wiki/wiki-send-to-room";
 import { commonMessages } from "@/i18n/common.messages";
@@ -273,6 +274,10 @@ function UnifiedDocumentHeader({
 }) {
   const t = useT();
   const rename = useDocumentRename(tenantId);
+  const [wikiTimelineOpen, setWikiTimelineOpen] = useState(false);
+  const wikiPageKey = document?.from.find(
+    (source) => source.binding_kind === "wiki_page" && source.page_key,
+  )?.page_key;
   const actionsMenu =
     document && !isWikiPage ? (
       <DocumentActionsMenu
@@ -404,9 +409,19 @@ function UnifiedDocumentHeader({
           <Icon icon={TableOfContentsIcon} />
         </Button>
       ) : null}
-      {/* A Wiki page stays read-only: Copy link and Send to Room stand
-          alone, and Copy as Markdown and Download share one menu so the
-          action row keeps its size. */}
+      {/* A Wiki page stays read-only: Living Actions, Copy link, and Send to
+          Room stand beside the overflow menu so the action row stays compact. */}
+      {isWikiPage && document?.capabilities.export ? (
+        <WikiLivingActions
+          documentId={document.id}
+          onTimelineOpenExternalChange={setWikiTimelineOpen}
+          pageKey={wikiPageKey}
+          tenantId={tenantId}
+          timelineOpenExternal={wikiTimelineOpen}
+          title={documentLogicalTitle(document)}
+          updatedAt={document.updated_at}
+        />
+      ) : null}
       {isWikiPage && document ? (
         <WikiCopyLink documentId={document.id} tenantId={tenantId} />
       ) : null}
@@ -423,6 +438,7 @@ function UnifiedDocumentHeader({
           documentId={document.id}
           exportPending={exportPending}
           onExport={onExport}
+          onOpenEvolutionTimeline={() => setWikiTimelineOpen(true)}
         />
       ) : null}
       {shareAction}

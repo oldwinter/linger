@@ -1,4 +1,8 @@
-import { Copy01Icon, Download04Icon } from "@hugeicons/core-free-icons";
+import {
+  Clock01Icon,
+  Copy01Icon,
+  Download04Icon,
+} from "@hugeicons/core-free-icons";
 
 import { ActionMenu, type ActionMenuItem } from "@/components/ui/action-menu";
 import { buttonClassName } from "@/components/ui/button";
@@ -9,24 +13,37 @@ import { useT } from "@/i18n/use-translation";
 
 import { useWikiCopyMarkdown } from "./wiki-copy-markdown";
 import { WikiCopyFeedback } from "./wiki-copy-feedback";
+import { wikiLivingMessages as livingM } from "./wiki-living.messages";
 import { wikiMessages as m } from "./wiki.messages";
 
 /**
- * The Wiki page's copy and download actions, gathered behind one header
- * control so the action row keeps its size beside Copy link and Send to Room.
+ * The Wiki page's copy, download, and version-history actions, gathered behind
+ * one header control so the action row keeps its size beside Living Actions,
+ * Copy link, and Send to Room.
  */
 export function WikiPageActionsMenu({
   documentId,
   exportPending,
   onExport,
+  onOpenEvolutionTimeline,
 }: {
   documentId: string;
   exportPending: boolean;
   onExport: () => void;
+  onOpenEvolutionTimeline?: () => void;
 }) {
   const t = useT();
   const copy = useWikiCopyMarkdown(documentId);
   const items: ActionMenuItem[] = [
+    ...(onOpenEvolutionTimeline
+      ? [
+          {
+            icon: <Icon icon={Clock01Icon} size={14} />,
+            label: t(livingM.evolutionTimeline),
+            onSelect: onOpenEvolutionTimeline,
+          },
+        ]
+      : []),
     {
       disabled: copy.pending,
       icon: <Icon icon={Copy01Icon} size={14} />,
