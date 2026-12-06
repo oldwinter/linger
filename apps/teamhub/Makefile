@@ -180,7 +180,7 @@ check-builtin-skill-immutability:
 
 # Native installs on Windows compile these commands on the user's machine.
 build-windows:
-	GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/teamhub ./cmd/migrate ./cmd/account
+	GOOS=windows GOARCH=amd64 go build -trimpath -o /dev/null ./cmd/teamhub ./cmd/migrate ./cmd/account
 
 check-code: check-builtin-skill-immutability fmt-check lint-go test build-windows
 

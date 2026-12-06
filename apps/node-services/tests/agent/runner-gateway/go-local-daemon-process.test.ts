@@ -105,7 +105,7 @@ const buildOnce = (): Promise<{ daemon: string; cli: string }> =>
     await Promise.all([
       execFileAsync(
         "go",
-        ["build", "-o", daemon, "./cmd/linger-computer-daemon"],
+        ["build", "-trimpath", "-o", daemon, "./cmd/linger-computer-daemon"],
         {
           cwd: path.resolve(process.cwd(), "../computer/local-daemon"),
           timeout: 60_000,
@@ -1046,6 +1046,11 @@ processTest(
   "connects the real Go Local Computer Daemon through Registration reconciliation",
   async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "linger-go-daemon-"));
+    const childCleanups: Array<() => Promise<void>> = [];
+    cleanups.push(async () => {
+      await Promise.all(childCleanups.splice(0).map((cleanup) => cleanup()));
+      await rm(root, { recursive: true, force: true });
+    });
     const binary = path.join(root, "linger-computer-daemon");
     await installDaemonBinary(binary);
     const computerId = "computer-go-canary";
@@ -1177,7 +1182,7 @@ processTest(
     let child = startDaemon(binary, config, root, (value) => {
       stderr += value;
     });
-    cleanups.push(async () => {
+    childCleanups.push(async () => {
       if (child.exitCode !== null || child.signalCode !== null) return;
       child.kill("SIGTERM");
       await new Promise<void>((resolve) => child.once("exit", () => resolve()));
