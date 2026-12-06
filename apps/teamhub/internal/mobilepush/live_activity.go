@@ -165,7 +165,11 @@ func (*LiveActivityWorker) Timeout(*river.Job[LiveActivityArgs]) time.Duration {
 
 // Work delivers one Live Activity lifecycle event to the account's eligible phones.
 func (lw *LiveActivityWorker) Work(ctx context.Context, job *river.Job[LiveActivityArgs]) error {
-	return lw.parent.DeliverLiveActivity(ctx, job.Args)
+	var roundKey string
+	if job != nil && job.JobRow != nil && job.ID > 0 {
+		roundKey = fmt.Sprintf("la:job:%d", job.ID)
+	}
+	return lw.parent.deliverLiveActivity(ctx, job.Args, roundKey)
 }
 
 type liveActivityThrottleEntry struct {
@@ -365,7 +369,12 @@ func HasEligibleLiveActivityTarget(targets []store.ListLiveActivityTargetsForAcc
 // DeliverLiveActivity delivers one Live Activity lifecycle event to every
 // eligible paired phone belonging to args.AccountID.
 func (w *Worker) DeliverLiveActivity(ctx context.Context, args LiveActivityArgs) error {
+	return w.deliverLiveActivity(ctx, args, "")
+}
+
+func (w *Worker) deliverLiveActivity(ctx context.Context, args LiveActivityArgs, roundKey string) error {
 	if w.liveActivityStore == nil || strings.TrimSpace(args.AccountID) == "" || !ValidLiveActivityEvent(args.Event) {
+		w.clearRetryDelivered(roundKey)
 		return nil
 	}
 	targets, err := w.liveActivityStore.ListLiveActivityTargetsForAccount(ctx, args.AccountID)
@@ -373,10 +382,11 @@ func (w *Worker) DeliverLiveActivity(ctx context.Context, args LiveActivityArgs)
 		return fmt.Errorf("list live activity targets: %w", err)
 	}
 	if len(targets) == 0 {
+		w.clearRetryDelivered(roundKey)
 		return nil
 	}
 
-	now := w.now().UTC()
+	now := w.currentTime().UTC()
 	ts := now.Unix()
 	contentState := SanitizeLiveActivityContentState(args.ContentState)
 	if args.Event == LiveActivityEventEnd && strings.TrimSpace(args.ContentState.State) == "" {
@@ -419,6 +429,18 @@ func (w *Worker) DeliverLiveActivity(ctx context.Context, args LiveActivityArgs)
 	}
 
 	digest := liveActivityStateDigest(contentState)
+	if roundKey == "" {
+		roundKey = fmt.Sprintf("la:evt:%s:%s:%s:%s:%s:%s", args.AccountID, args.Event, roomHandle, eventHandle, decisionHandle, digest)
+	}
+	priorDone := w.retryDeliveredSnapshot(roundKey, now)
+	var newlyDone map[string]struct{}
+	markDone := func(key string) {
+		if newlyDone == nil {
+			newlyDone = make(map[string]struct{})
+		}
+		newlyDone[key] = struct{}{}
+	}
+
 	var failed error
 	for _, target := range targets {
 		selected := SelectLiveActivityGrant(args.Event, target)
@@ -427,6 +449,13 @@ func (w *Worker) DeliverLiveActivity(ctx context.Context, args LiveActivityArgs)
 		}
 		serviceURL := ResolveLiveActivityServiceURL(target.PushServiceUrl, w.defaultPushServiceURL)
 		if serviceURL == "" {
+			continue
+		}
+		targetKey := target.ID + ":" + string(selected.Kind)
+		if _, alreadyDone := priorDone[targetKey]; alreadyDone {
+			if w.logger != nil {
+				w.logger.Debug("mobile.live_activity_retry_deduped", "phone_id", target.ID, "grant_kind", selected.Kind, "event", args.Event)
+			}
 			continue
 		}
 		if w.shouldThrottleLiveActivity(target.ID, args.Event, contentState, digest, now) {
@@ -452,18 +481,28 @@ func (w *Worker) DeliverLiveActivity(ctx context.Context, args LiveActivityArgs)
 		case status == http.StatusGone || status == http.StatusUnauthorized:
 			if evictErr := w.evictStaleLiveActivityGrant(ctx, target.ID, selected); evictErr != nil {
 				failed = errors.Join(failed, evictErr)
+			} else {
+				markDone(targetKey)
 			}
 			w.clearThrottleEntry(target.ID)
 			w.logger.Info("mobile.live_activity_grant_dropped", "phone_id", target.ID, "grant_kind", selected.Kind, "status", status)
 		case status == http.StatusTooManyRequests:
+			markDone(targetKey)
 			w.logger.Info("mobile.live_activity_rate_limited", "phone_id", target.ID, "event", args.Event)
 		case status == http.StatusBadRequest:
+			markDone(targetKey)
 			w.logger.Info("mobile.live_activity_rejected", "phone_id", target.ID, "grant_kind", selected.Kind, "event", args.Event)
 		case status >= 300:
 			failed = errors.Join(failed, fmt.Errorf("push service answered %d for liveactivity", status))
 		default:
 			w.recordLiveActivitySent(target.ID, args.Event, contentState.State, digest, now)
+			markDone(targetKey)
 		}
+	}
+	if failed == nil {
+		w.clearRetryDelivered(roundKey)
+	} else if merged := mergeRetryDelivered(priorDone, newlyDone); len(merged) > 0 {
+		w.recordRetryDelivered(roundKey, merged, now)
 	}
 	return failed
 }

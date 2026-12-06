@@ -637,6 +637,143 @@ func (q *Queries) ListDueAgentLookAroundConfigs(ctx context.Context, arg ListDue
 	return items, nil
 }
 
+const listOpenAgentSuggestionsForHuman = `-- name: ListOpenAgentSuggestionsForHuman :many
+WITH authorized_agents AS (
+    SELECT registration.actor_id,
+           coalesce(agent.display_name, '')::text AS agent_display_name
+    FROM agent_registrations registration
+    JOIN actors agent
+      ON agent.id = registration.actor_id
+     AND agent.tenant_id = registration.tenant_id
+    JOIN actors caller
+      ON caller.tenant_id = registration.tenant_id
+    WHERE registration.tenant_id = $2::text
+      AND registration.status = 'active'
+      AND registration.agent_type IN ('general', 'anotherme')
+      AND caller.account_id = $3::text
+      AND caller.kind = 'human'
+      AND (
+          registration.created_by_actor_id = caller.id
+          OR registration.user_artifact_owner_actor_id = caller.id
+          OR (registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id)
+          OR (registration.agent_type = 'general' AND registration.visibility_scope = 'workspace')
+      )
+),
+candidates AS (
+    SELECT s.id, s.tenant_id, s.agent_actor_id, a.agent_display_name,
+           s.title, s.summary, s.rationale, s.category, s.priority,
+           s.dedupe_key, s.source_url,
+           'open'::text AS status,
+           NULL::timestamptz AS snoozed_until,
+           s.promoted_work_item_id, s.created_at, s.updated_at
+    FROM agent_suggestions s
+    JOIN authorized_agents a ON a.actor_id = s.agent_actor_id
+    WHERE s.tenant_id = $2::text
+      AND s.status = 'open'
+    UNION ALL
+    SELECT s.id, s.tenant_id, s.agent_actor_id, a.agent_display_name,
+           s.title, s.summary, s.rationale, s.category, s.priority,
+           s.dedupe_key, s.source_url,
+           'open'::text AS status,
+           NULL::timestamptz AS snoozed_until,
+           s.promoted_work_item_id, s.created_at, s.updated_at
+    FROM agent_suggestions s
+    JOIN authorized_agents a ON a.actor_id = s.agent_actor_id
+    WHERE s.tenant_id = $2::text
+      AND s.status = 'snoozed'
+      AND s.snoozed_until IS NOT NULL
+      AND s.snoozed_until <= $4::timestamptz
+)
+SELECT id, tenant_id, agent_actor_id, agent_display_name,
+       title, summary, rationale, category, priority,
+       dedupe_key, source_url, status, snoozed_until,
+       promoted_work_item_id, created_at, updated_at
+FROM candidates
+ORDER BY
+    CASE priority
+        WHEN 'urgent' THEN 0
+        WHEN 'high' THEN 1
+        WHEN 'medium' THEN 2
+        ELSE 3
+    END,
+    updated_at DESC,
+    created_at DESC,
+    id DESC
+LIMIT $1::integer
+`
+
+type ListOpenAgentSuggestionsForHumanParams struct {
+	MaxRows   int32              `json:"max_rows"`
+	TenantID  string             `json:"tenant_id"`
+	AccountID string             `json:"account_id"`
+	Now       pgtype.Timestamptz `json:"now"`
+}
+
+type ListOpenAgentSuggestionsForHumanRow struct {
+	ID                 string             `json:"id"`
+	TenantID           string             `json:"tenant_id"`
+	AgentActorID       string             `json:"agent_actor_id"`
+	AgentDisplayName   string             `json:"agent_display_name"`
+	Title              string             `json:"title"`
+	Summary            string             `json:"summary"`
+	Rationale          string             `json:"rationale"`
+	Category           string             `json:"category"`
+	Priority           string             `json:"priority"`
+	DedupeKey          string             `json:"dedupe_key"`
+	SourceUrl          pgtype.Text        `json:"source_url"`
+	Status             string             `json:"status"`
+	SnoozedUntil       pgtype.Timestamptz `json:"snoozed_until"`
+	PromotedWorkItemID pgtype.Text        `json:"promoted_work_item_id"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+}
+
+// Read-only batch query across all active Agents readable by the calling Human.
+// Mirrors AuthorizeAgentLookAroundRead predicates verbatim and splits open vs.
+// due snoozed rows via UNION ALL so PostgreSQL uses idx_agent_suggestions_agent_status
+// and idx_agent_suggestions_snoozed_due without issuing UPDATE writes on GET.
+func (q *Queries) ListOpenAgentSuggestionsForHuman(ctx context.Context, arg ListOpenAgentSuggestionsForHumanParams) ([]ListOpenAgentSuggestionsForHumanRow, error) {
+	rows, err := q.db.Query(ctx, listOpenAgentSuggestionsForHuman,
+		arg.MaxRows,
+		arg.TenantID,
+		arg.AccountID,
+		arg.Now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOpenAgentSuggestionsForHumanRow{}
+	for rows.Next() {
+		var i ListOpenAgentSuggestionsForHumanRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.TenantID,
+			&i.AgentActorID,
+			&i.AgentDisplayName,
+			&i.Title,
+			&i.Summary,
+			&i.Rationale,
+			&i.Category,
+			&i.Priority,
+			&i.DedupeKey,
+			&i.SourceUrl,
+			&i.Status,
+			&i.SnoozedUntil,
+			&i.PromotedWorkItemID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markAgentSuggestionDismissed = `-- name: MarkAgentSuggestionDismissed :one
 UPDATE agent_suggestions
 SET status = 'dismissed',

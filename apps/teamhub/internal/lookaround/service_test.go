@@ -1041,3 +1041,205 @@ func TestConcurrentLookAroundServiceOperationsRaceFree(t *testing.T) {
 		t.Fatalf("executed sweeps = %d, want 6", got)
 	}
 }
+
+type fakeBatchSuggestionsDB struct {
+	mu       sync.Mutex
+	calls    int
+	lastArgs []any
+	rows     [][]any
+	err      error
+}
+
+func (f *fakeBatchSuggestionsDB) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, errors.New("unexpected Exec on read-only batch query")
+}
+
+func (f *fakeBatchSuggestionsDB) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if sqlQueryName(sql) != "ListOpenAgentSuggestionsForHuman" {
+		return nil, fmt.Errorf("unexpected Query %q", sqlQueryName(sql))
+	}
+	f.mu.Lock()
+	f.calls++
+	f.lastArgs = append([]any(nil), args...)
+	err := f.err
+	rows := f.rows
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return &fakeRows{rows: rows}, nil
+}
+
+func (f *fakeBatchSuggestionsDB) QueryRow(context.Context, string, ...any) pgx.Row {
+	return fakeRow{err: errors.New("unexpected QueryRow")}
+}
+
+func TestListOpenSuggestionsForHumanUnitAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+
+	t.Run("nil service, nil db, and blank identifiers return empty slice", func(t *testing.T) {
+		t.Parallel()
+
+		var nilSvc *Service
+		items, err := nilSvc.ListOpenSuggestionsForHuman(t.Context(), "acc_1", "tenant_1", 10)
+		if err != nil || len(items) != 0 {
+			t.Fatalf("nilSvc = (%+v, %v), want empty slice and nil err", items, err)
+		}
+
+		noDBSvc := New(nil, nil, nil, nil)
+		items, err = noDBSvc.ListOpenSuggestionsForHuman(t.Context(), "acc_1", "tenant_1", 10)
+		if err != nil || len(items) != 0 {
+			t.Fatalf("noDBSvc = (%+v, %v), want empty slice and nil err", items, err)
+		}
+
+		fakeDB := &fakeBatchSuggestionsDB{}
+		svc := New(nil, nil, nil, nil)
+		svc.queryDB = fakeDB
+		for _, tc := range []struct{ acc, ten string }{
+			{"", "tenant_1"},
+			{"   ", "tenant_1"},
+			{"acc_1", ""},
+			{"acc_1", "   "},
+		} {
+			items, err = svc.ListOpenSuggestionsForHuman(t.Context(), tc.acc, tc.ten, 10)
+			if err != nil || len(items) != 0 {
+				t.Fatalf("blank (%q,%q) = (%+v, %v), want empty", tc.acc, tc.ten, items, err)
+			}
+		}
+		if fakeDB.calls != 0 {
+			t.Fatalf("expected 0 DB calls on blank identifiers, got %d", fakeDB.calls)
+		}
+	})
+
+	t.Run("limit clamping, projection, and expired snoozed mapped as open", func(t *testing.T) {
+		t.Parallel()
+
+		createdAt := fixedNow.Add(-2 * time.Hour)
+		updatedAt := fixedNow.Add(-15 * time.Minute)
+		fakeDB := &fakeBatchSuggestionsDB{
+			rows: [][]any{
+				{
+					"sugg_1",
+					"tenant_1",
+					"agent_alpha",
+					"Alpha Reviewer",
+					"Fix flaky lock",
+					"Two workers raced on cache refresh.",
+					"Seen in nightly CI",
+					"ci_failure",
+					"urgent",
+					"dedupe_1",
+					pgtype.Text{String: "https://example.com/pr/42", Valid: true},
+					"open",
+					pgtype.Timestamptz{}, // expired snoozed returned with NULL snoozed_until and status=open
+					pgtype.Text{},
+					pgtype.Timestamptz{Time: createdAt, Valid: true},
+					pgtype.Timestamptz{Time: updatedAt, Valid: true},
+				},
+			},
+		}
+		svc := New(nil, nil, nil, nil)
+		svc.queryDB = fakeDB
+		svc.SetClock(func() time.Time { return fixedNow })
+
+		// limit <= 0 clamps to default 16.
+		items, err := svc.ListOpenSuggestionsForHuman(t.Context(), "acc_alice", "tenant_1", 0)
+		if err != nil {
+			t.Fatalf("ListOpenSuggestionsForHuman(0): %v", err)
+		}
+		if gotLimit := fakeDB.lastArgs[0].(int32); gotLimit != 16 {
+			t.Fatalf("default clamped limit = %d, want 16", gotLimit)
+		}
+		if gotTenant := fakeDB.lastArgs[1].(string); gotTenant != "tenant_1" {
+			t.Fatalf("tenant arg = %q, want tenant_1", gotTenant)
+		}
+		if gotAccount := fakeDB.lastArgs[2].(string); gotAccount != "acc_alice" {
+			t.Fatalf("account arg = %q, want acc_alice", gotAccount)
+		}
+		if gotNow := fakeDB.lastArgs[3].(pgtype.Timestamptz); !gotNow.Valid || !gotNow.Time.Equal(fixedNow) {
+			t.Fatalf("now arg = %+v, want %v", gotNow, fixedNow)
+		}
+		if len(items) != 1 {
+			t.Fatalf("len(items) = %d, want 1", len(items))
+		}
+		got := items[0]
+		if got.AgentDisplayName != "Alpha Reviewer" {
+			t.Fatalf("AgentDisplayName = %q, want Alpha Reviewer", got.AgentDisplayName)
+		}
+		if got.Suggestion.Id != "sugg_1" ||
+			got.Suggestion.AgentActorId != "agent_alpha" ||
+			got.Suggestion.Status != httpapi.LookAroundSuggestionStatusOpen ||
+			got.Suggestion.SnoozedUntil != nil ||
+			got.Suggestion.Priority != httpapi.LookAroundSuggestionPriorityUrgent ||
+			got.Suggestion.SourceUrl == nil || *got.Suggestion.SourceUrl != "https://example.com/pr/42" {
+			t.Fatalf("unexpected projected suggestion: %+v", got.Suggestion)
+		}
+
+		// limit > 100 clamps to 100.
+		if _, err := svc.ListOpenSuggestionsForHuman(t.Context(), "acc_alice", "tenant_1", 500); err != nil {
+			t.Fatalf("ListOpenSuggestionsForHuman(500): %v", err)
+		}
+		if gotLimit := fakeDB.lastArgs[0].(int32); gotLimit != 100 {
+			t.Fatalf("max clamped limit = %d, want 100", gotLimit)
+		}
+
+		// Valid in-range limit passes through unchanged.
+		if _, err := svc.ListOpenSuggestionsForHuman(t.Context(), "acc_alice", "tenant_1", 24); err != nil {
+			t.Fatalf("ListOpenSuggestionsForHuman(24): %v", err)
+		}
+		if gotLimit := fakeDB.lastArgs[0].(int32); gotLimit != 24 {
+			t.Fatalf("explicit limit = %d, want 24", gotLimit)
+		}
+	})
+
+	t.Run("query error propagation and concurrent race-free reads", func(t *testing.T) {
+		t.Parallel()
+
+		wantErr := errors.New("connection refused")
+		errDB := &fakeBatchSuggestionsDB{err: wantErr}
+		errSvc := New(nil, nil, nil, nil)
+		errSvc.queryDB = errDB
+		if _, err := errSvc.ListOpenSuggestionsForHuman(t.Context(), "acc_1", "tenant_1", 16); !errors.Is(err, wantErr) {
+			t.Fatalf("error = %v, want %v", err, wantErr)
+		}
+
+		okDB := &fakeBatchSuggestionsDB{
+			rows: [][]any{
+				{
+					"sugg_race", "tenant_1", "agent_1", "Bot 1",
+					"Title", "Summary", "", "general", "high", "dk_1",
+					pgtype.Text{}, "open", pgtype.Timestamptz{}, pgtype.Text{},
+					pgtype.Timestamptz{Time: fixedNow, Valid: true},
+					pgtype.Timestamptz{Time: fixedNow, Valid: true},
+				},
+			},
+		}
+		svc := New(nil, nil, nil, nil)
+		svc.queryDB = okDB
+		svc.SetClock(func() time.Time { return fixedNow })
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 8)
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				res, err := svc.ListOpenSuggestionsForHuman(t.Context(), "acc_1", "tenant_1", 16)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if len(res) != 1 || res[0].Suggestion.Id != "sugg_race" {
+					errCh <- fmt.Errorf("unexpected concurrent result: %+v", res)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
+}

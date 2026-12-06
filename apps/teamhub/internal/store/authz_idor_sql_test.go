@@ -33,6 +33,22 @@ func TestAuthorizeReadQueriesEnforceSponsorOrRepresentedHumanOwnership(t *testin
 		}
 	})
 
+	t.Run("ListOpenAgentSuggestionsForHuman mirrors AuthorizeAgentLookAroundRead", func(t *testing.T) {
+		for _, want := range []string{
+			"registration.status = 'active'",
+			"registration.agent_type IN ('general', 'anotherme')",
+			"caller.kind = 'human'",
+			"registration.created_by_actor_id = caller.id",
+			"registration.user_artifact_owner_actor_id = caller.id",
+			"registration.agent_type = 'anotherme' AND registration.represented_human_actor_id = caller.id",
+			"registration.agent_type = 'general' AND registration.visibility_scope = 'workspace'",
+		} {
+			if !strings.Contains(listOpenAgentSuggestionsForHuman, want) {
+				t.Fatalf("listOpenAgentSuggestionsForHuman missing %q:\n%s", want, listOpenAgentSuggestionsForHuman)
+			}
+		}
+	})
+
 	t.Run("AuthorizeAgentSkillBinding restricts private agents and AnotherMe", func(t *testing.T) {
 		for _, want := range []string{
 			"registration.created_by_actor_id=caller.id",
